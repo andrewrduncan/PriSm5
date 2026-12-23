@@ -6968,15 +6968,15 @@ impl Cp {
         let hs_user = user_n(hs_rsrc2);
         let ds_user = user_n(self.reg(Space::Sh, 0x8B));
         let per_instance = args.count.checked_div(in_cp).unwrap_or(0);
-        // (No room for the parameter among the user SGPRs: the first instance alone is drawn.)
-        let instanced = args.instances > 1 && hs_user + tess::HS_PARAMS + tess::INSTANCE_PARAMS <= 16 && ds_user + tess::DS_PARAMS <= 32 && per_instance <= tess::MOST_PER_INSTANCE;
+        // (More patches an instance than the domain pass can be told, `tess::ds_first`: the first instance alone is drawn.)
+        let instanced = args.instances > 1 && per_instance <= tess::MOST_PER_INSTANCE;
         let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
             Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
         } else if args.gpu.is_some() {
             Some("indirect arguments".into())
         } else if domain == tess::DOMAIN_ISOLINE {
             Some("isoline domain".into())
-        } else if hs_user + tess::HS_PARAMS > 16 || ds_user + tess::DS_PARAMS > 32 {
+        } else if hs_user > 32 || ds_user > 32 {
             Some(format!("user SGPRs: HS {hs_user}, DS {ds_user}"))
         } else {
             None
@@ -7002,15 +7002,19 @@ impl Cp {
         }
         let tf_bytes = if domain == tess::DOMAIN_TRI { 16 } else { 24 };
         let slot_log2 = tess_slot_log2();
-        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false, instanced, level: 0 };
+        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false, instanced, level: 0, appended: false };
+        // (The parameters follow a stage's user SGPRs where they fit: the 16 compute registers for
+        // the hull pass, 32 for the domain pass; else they are appended to its data.)
         let hs = Tess { mode: tess::MODE_HS, param_sgpr: 8 + hs_user, ..base };
+        let hs = Tess { appended: hs_user + hs.params() > 16, ..hs };
         // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
         // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
         let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
-        let cull = tess::ds_ring(ring).is_some() && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS <= 32 && tess_cull();
+        let cull = tess::ds_ring(ring).is_some() && tess_cull();
         // (The title's own bound on the factors, VGT_HOS_MAX_TESS_LEVEL, a float; NaN as 1.)
         let level = if cull { f32::from_bits(self.reg(Space::Ctx, 0x286)).ceil().max(1.0).min(tess_level() as f32) as u32 } else { 1 };
         let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, level, ..base };
+        let ds = Tess { appended: ds_user + ds.params() > 32, ..ds };
         {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -7051,7 +7055,7 @@ impl Cp {
         let cs_regs: Vec<u32> = (0x204..0x250).collect();
         let saved_cs: Vec<u32> = cs_regs.iter().map(|&r| self.reg(Space::Sh, r)).collect();
         let ds_param_reg = 0x8C + ds_user;
-        let saved_ds: Vec<u32> = (0..ds.params()).map(|k| self.reg(Space::Sh, ds_param_reg + k)).collect();
+        let saved_ds: Vec<u32> = (0..if ds.appended { 0 } else { ds.params() }).map(|k| self.reg(Space::Sh, ds_param_reg + k)).collect();
         let saved_prim = self.reg(Space::Uc, 0x242);
         let (index_lo, index_hi) = args.index.map_or((0, 0), |(a, _)| (a as u32, (a >> 32) as u32));
         let base_vertex = args.base_vertex.unwrap_or_else(|| (self.reg(Space::Uc, 0x24A).wrapping_add(self.reg(Space::Ctx, 0x102))) as i32);
@@ -7071,28 +7075,33 @@ impl Cp {
             self.set_reg(Space::Sh, 0x207, threads);
             self.set_reg(Space::Sh, 0x208, 1);
             self.set_reg(Space::Sh, 0x209, 1);
-            for i in 0..hs_user {
+            // (Only 16 compute user registers: one with its parameters appended reads all its user
+            // words from the hull stage's registers.)
+            for i in 0..hs_user.min(16) {
                 self.set_reg(Space::Sh, 0x240 + i, self.reg(Space::Sh, 0x10C + i));
             }
-            for (k, v) in [first, n, index_lo, index_hi, base_vertex as u32, per_instance].into_iter().take(hs.params() as usize).enumerate() {
-                self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
+            let hs_params = [first, n, index_lo, index_hi, base_vertex as u32, per_instance, 0, 0];
+            if !hs.appended {
+                for (k, &v) in hs_params.iter().take(hs.params() as usize).enumerate() {
+                    self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
+                }
             }
             let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
             if tess_passes() & 1 != 0 {
-                super::shaders::with_tess_pass(hs.pack(), || self.dispatch([tgs, 1, 1], initiator));
+                super::shaders::with_tess_pass(hs.pack(), hs_params, || self.dispatch([tgs, 1, 1], initiator));
             }
             for (r, v) in cs_regs.iter().zip(&saved_cs) {
                 self.set_reg(Space::Sh, *r, *v);
             }
             // The DS over the pass's patches.
-            let ds_params = [tess::ds_first(first, instanced.then_some(per_instance)), tess::ds_ring(ring).unwrap_or(0)];
-            for (k, v) in ds_params.into_iter().take(saved_ds.len()).enumerate() {
+            let ds_params = [tess::ds_first(first, instanced.then_some(per_instance)), tess::ds_ring(ring).unwrap_or(0), 0, 0, 0, 0, 0, 0];
+            for (k, &v) in ds_params.iter().take(saved_ds.len()).enumerate() {
                 self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
             }
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
             let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
             if tess_passes() & 2 != 0 {
-                super::shaders::with_tess_pass(ds.pack(), || self.draw_plain(dargs));
+                super::shaders::with_tess_pass(ds.pack(), ds_params, || self.draw_plain(dargs));
             }
             for (k, &v) in saved_ds.iter().enumerate() {
                 self.set_reg(Space::Sh, ds_param_reg + k as u32, v);

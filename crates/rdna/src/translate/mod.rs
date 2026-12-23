@@ -2084,6 +2084,19 @@ pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
     learn_slot(learn).map_or(0, |k| (IMAGE_TABLE_LEN + 1) * layout(plan).all()[3 + k])
 }
 
+/// Where a tessellation pass's parameters start in its data when they are appended to it
+/// (`tess::Tess::appended`): after the scalar-load data and the learned tables' words. The data
+/// holds `Tess::params` more words then.
+pub fn tess_params_at(plan: &Plan, learn: Learn) -> u32 {
+    sgpr_data_dwords(plan) + learn_dwords(plan, learn)
+}
+
+/// The words a stage's data holds beyond `tess_params_at`: the appended parameters of a
+/// tessellation pass (`Spec::tess`), else none.
+pub fn tess_appended_dwords(spec: &Spec) -> u32 {
+    tess::Tess::unpack(spec.tess).filter(|t| t.appended).map_or(0, |t| t.params())
+}
+
 pub(crate) struct Types {
     pub bool_: Word,
     pub u32: Word,
@@ -5454,7 +5467,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan) + learn_dwords(plan, spec.learn);
+    let sgpr_dwords = tess_params_at(plan, spec.learn) + tess_appended_dwords(spec);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -11520,14 +11533,16 @@ pub(crate) mod tests {
 
     /// The passes of a tessellated draw: the hull pass reads the draw's indices, the domain pass
     /// its patches' outer factors where it leaves out the discarded ones, four comparisons with
-    /// zero for a quad and three for a triangle.
+    /// zero for a quad and three for a triangle. A stage whose user SGPRs fill the window (30 for a
+    /// hull stage, 32 for a domain stage) takes its parameters appended to its data, the same.
     #[test]
     fn tessellation_passes_translate() {
         use tess::{Tess, DOMAIN_QUAD, DOMAIN_TRI, MODE_DS, MODE_HS};
         let base = Tess { ppt: 4, in_cp: 4, out_cp: 1, domain: DOMAIN_QUAD, slot_log2: 15, tf_bytes: 24, param_sgpr: 12, ..Default::default() };
         let run = |words: &[u32], stage: Stage, t: Tess| {
             let code = crate::decode_program(words).unwrap();
-            let users = (t.param_sgpr - 8 + t.params()) as u16;
+            // (Appended parameters: the stage's own user SGPRs only, here all of them.)
+            let users = if t.appended { if stage == Stage::Vertex { 32 } else { 30 } } else { (t.param_sgpr - 8 + t.params()) as u16 };
             let plan = crate::analysis::analyze(&code, users, 8);
             let mut spec = cs_spec([if stage == Stage::Vertex { 1 } else { t.threads(64) }, 1, 1]);
             spec.stage = stage;
@@ -11560,6 +11575,17 @@ pub(crate) mod tests {
         assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds }), 4);
         // A grid of cells at the hull stage's factors.
         assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, level: 9, ..ds }), 4);
+        // User SGPRs filling the window: the parameters appended to the data.
+        let full = Tess { appended: true, param_sgpr: 0, ..base };
+        let ds_full = Tess { mode: MODE_DS, ..full };
+        assert_eq!(run(&domain, Stage::Vertex, ds_full), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds_full }), 4);
+        for index_size in [0, 2, 4] {
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, instanced: true, ..full });
+        }
+        let t = Tess { mode: MODE_HS, instanced: true, ..full };
+        assert_eq!(Tess::unpack(t.pack()), Some(t));
+        assert_eq!(t.per_instance_param(), Some(tess::HS_PARAMS));
     }
 
     #[test]

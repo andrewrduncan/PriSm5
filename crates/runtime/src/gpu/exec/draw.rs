@@ -3748,7 +3748,8 @@ impl Exec {
         let memo_extra = base_slot.map_or(0, |s| s as u64 + 1) | (batched as u64) << 32;
         #[cfg(gpu_metal)]
         let stage_keys = cp.draw_stage_keys().filter(|_| {
-            !batched && !memo && !fg_composite && !super::super::fe2::on()
+            // (Not a tessellation pass: its parameters may be outside the registers keyed on.)
+            !batched && !memo && !fg_composite && !super::super::fe2::on() && shaders::tess_pass() == 0
                 && (!shaders::gpu_perdraw() || base_slot.is_none())
                 && super::super::tune::buffer_delta() != 2 && !self.held && !super::super::replay::replaying()
         }).and_then(|keys| shaders::draw_cache_gens(vs_addr).map(|generations| (keys, generations))).map(|(keys, generations)| {

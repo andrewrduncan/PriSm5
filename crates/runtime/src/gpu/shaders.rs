@@ -98,6 +98,8 @@ thread_local! {
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Stages prepared for a pass of a tessellated draw (`with_tess_pass`): `Spec::tess`.
     static TESS_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Its parameters, for a pass that takes them appended to its data (`Tess::appended`).
+    static TESS_PARAMS: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2551,6 +2553,8 @@ const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
 /// The hull stage's program (a merged LS-HS pair's back half).
 const HS_PGM_LO: u32 = 0x108;
+/// The hull stage's 32 user-data registers (SPI_SHADER_USER_DATA_HS_0 on).
+const HS_USER_DATA: u32 = 0x10C;
 /// The user-data addresses merged stages start with in s[0:1] (`rdna::analysis::USER_ADDR`).
 const USER_DATA_ADDR_HS: u32 = 0x102;
 const USER_DATA_ADDR_GS: u32 = 0x82;
@@ -3579,7 +3583,11 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     // (A tessellated draw's hull pass, a merged stage: USER_DATA_ADDR_HS after the 32 user
     // words, `rdna::analysis::USER_ADDR`.)
     let hs_pass = rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS);
+    // (Its user words from the hull stage's own 32 registers when its parameters are appended
+    // (`Tess::appended`): the compute registers hold 16.)
+    let hs_full = hs_pass && rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.appended);
     let user: [u32; 34] = std::array::from_fn(|i| match i {
+        0..32 if hs_full => sh(HS_USER_DATA + i as u32),
         0..16 => sh(CS_USER_DATA + i as u32),
         32 | 33 if hs_pass => sh(USER_DATA_ADDR_HS + i as u32 - 32),
         _ => 0,
@@ -4961,14 +4969,23 @@ pub fn tess_pass() -> u64 {
 }
 
 /// Runs `f` with the stages it prepares made for pass `tess` of a tessellated draw
-/// (`rdna::translate::tess`).
-pub fn with_tess_pass<T>(tess: u64, f: impl FnOnce() -> T) -> T {
+/// (`rdna::translate::tess`), with `params` its parameters (the first `Tess::params`, appended to
+/// the data of a pass with `Tess::appended`; the others have theirs in registers).
+pub fn with_tess_pass<T>(tess: u64, params: [u32; 8], f: impl FnOnce() -> T) -> T {
     let old = TESS_PASS.with(|c| c.replace(tess));
+    let old_params = TESS_PARAMS.with(|c| c.replace(params));
     let r = f();
     TESS_PASS.with(|c| c.set(old));
+    TESS_PARAMS.with(|c| c.set(old_params));
     r
 }
 
+/// The parameters a pass appends to its data (`Tess::appended`) and how many: none for other
+/// stages.
+fn tess_appended(spec: &Spec) -> ([u32; 8], usize) {
+    let n = (translate::tess_appended_dwords(spec) as usize).min(8);
+    (if n == 0 { [0; 8] } else { TESS_PARAMS.with(|c| c.get()) }, n)
+}
 /// A spec made for the pass of a tessellated draw being prepared (`with_tess_pass`): its
 /// parameter SGPRs follow the program's user SGPRs, at s8 on (the merged stages' user data);
 /// never batched, never a mesh stage.
@@ -4977,7 +4994,8 @@ fn tess_spec(spec: &mut Spec) {
     let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
     spec.tess = v;
     spec.user_base = 8;
-    spec.user_sgprs = (t.param_sgpr - 8 + t.params()) as u16;
+    // (Appended parameters: `param_sgpr` is the first SGPR after the stage's own user SGPRs.)
+    spec.user_sgprs = if t.appended { (t.param_sgpr - 8) as u16 } else { (t.param_sgpr - 8 + t.params()) as u16 };
     spec.batched = false;
     spec.ngg_mesh = false;
 }
@@ -8696,6 +8714,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             _ => {}
         }
+    }
+    // A tessellation pass whose user SGPRs leave no room for its parameters: they follow the
+    // data (`Tess::appended`, `translate::tess_params_at`).
+    let (params, n) = tess_appended(spec);
+    if n > 0 {
+        let at = translate::tess_params_at(&tr.plan, spec.learn) as usize;
+        sgpr_data.resize(sgpr_data.len().max(at + n), 0);
+        sgpr_data[at..at + n].copy_from_slice(&params[..n]);
     }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());
