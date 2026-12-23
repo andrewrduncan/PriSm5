@@ -5,6 +5,16 @@
 // reaches development tools).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+/// A diagnosis switch's value, read from the environment once and remembered: for checks on
+/// paths every packet, draw, upload or library call passes (reading the environment takes its
+/// lock and walks every variable). `gpu::env_reads_tests` refuses new unremembered reads.
+macro_rules! env_once {
+    ($name:literal) => {{
+        static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        VALUE.get_or_init(|| std::env::var($name).ok()).as_deref()
+    }};
+}
+
 #[macro_use]
 mod hostarch;
 mod platform;

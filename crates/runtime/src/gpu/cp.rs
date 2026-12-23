@@ -7763,7 +7763,7 @@ impl Cp {
                     op::INDIRECT_BUFFER => Some("INDIRECT_BUFFER"),
                     op::PFP_SYNC_ME => Some("PFP_SYNC_ME"),
                     op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT | op::SET_SH_REG | op::SET_CONTEXT_REG | op::SET_UCONFIG_REG => None,
-                    _ if std::env::var("DS_CAPTURE_ALL_PACKETS").ok().as_deref() == Some("1") => Some("PACKET"),
+                    _ if env_once!("DS_CAPTURE_ALL_PACKETS") == Some("1") => Some("PACKET"),
                     _ => None,
                 };
                 if let Some(name) = name {
@@ -8379,14 +8379,14 @@ impl Cp {
                     // deferred effects complete before each dispatch of those shaders.
                     if super::emucheck::sync_before(self) {
                         // (`DS_SYNC_MODE=submit`: the work so far is submitted, not waited for.)
-                        if std::env::var("DS_SYNC_MODE").ok().as_deref() == Some("submit") {
+                        if env_once!("DS_SYNC_MODE") == Some("submit") {
                             if let Some(e) = self.exec.as_mut() {
                                 e.submit_for("sync-before (diagnosis)");
                             }
                         } else {
                             self.sync();
                         }
-                        if std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() == Some("2") {
+                        if env_once!("DS_SYNC_AFTER_WAIT") == Some("2") {
                             super::images::with(|im| im.one_shot_empty());
                         }
                     }
@@ -8403,7 +8403,7 @@ impl Cp {
                     if after {
                         self.sync();
                         // (`DS_SYNC_AFTER_WAIT=1`: and waits for that work to complete.)
-                        match std::env::var("DS_SYNC_AFTER_WAIT").ok().as_deref() {
+                        match env_once!("DS_SYNC_AFTER_WAIT") {
                             Some("1") => {
                                 if let Some(e) = self.exec.as_ref() {
                                     e.wait_own();
@@ -8459,7 +8459,7 @@ impl Cp {
                                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                                 if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
                                     // (Diagnosis: the words once this queue's work so far completed.)
-                                    if std::env::var("DS_ABSURD_RESYNC").is_ok() {
+                                    if env_once!("DS_ABSURD_RESYNC").is_some() {
                                         self.sync();
                                         std::thread::sleep(std::time::Duration::from_millis(20));
                                         let g2 = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
@@ -8583,7 +8583,7 @@ impl Cp {
                     // again on the same inputs (determinism checks with
                     // DS_CAPTURE_DISPATCHES).
                     let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
-                    if opcode == op::DISPATCH_DIRECT && std::env::var("DS_REPEAT_CS").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) == Some(cs) {
+                    if opcode == op::DISPATCH_DIRECT && env_once!("DS_REPEAT_CS").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) == Some(cs) {
                         self.dispatch([p(0), p(1), p(2)], p(3));
                         if let Some(e) = self.exec.as_mut() {
                             e.flush();
@@ -8721,7 +8721,7 @@ impl Cp {
             }
             self.list_dump_before(at, target, size);
             // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
-            if std::env::var("DS_BRANCH_DUMP").is_ok() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
+            if env_once!("DS_BRANCH_DUMP").is_some() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
                 let w = unsafe { std::slice::from_raw_parts(target as *const u32, (size as usize).min(400)) };
                 crate::info!("BRANCH target {target:#x} size {size}: {}", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
             }

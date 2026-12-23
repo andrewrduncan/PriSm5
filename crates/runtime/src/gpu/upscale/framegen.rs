@@ -336,7 +336,7 @@ static ONLY_GENERATED: AtomicU8 = AtomicU8::new(2);
 /// The multiplier chosen (1: off): a test's (`framegen <n>`, `DS_FRAMEGEN`) over the player's.
 pub fn wanted() -> u32 {
     let t = TEST_CHOICE.load(Relaxed);
-    let n = if t != 0 { t } else { std::env::var("DS_FRAMEGEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or_else(|| PLAYER_CHOICE.load(Relaxed)) };
+    let n = if t != 0 { t } else { env_once!("DS_FRAMEGEN").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or_else(|| PLAYER_CHOICE.load(Relaxed)) };
     n.clamp(1, 4)
 }
 

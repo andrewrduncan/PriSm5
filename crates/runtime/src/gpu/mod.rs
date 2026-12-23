@@ -4608,3 +4608,76 @@ pub mod framegen;
 #[cfg(gpu_metal)]
 #[path = "hal/metal/framegen.rs"]
 pub mod framegen;
+
+/// Settings read from the environment in the draw path's files: each read is remembered
+/// (`env_once!`, a OnceLock, a cached atomic) or listed here as start-up, bench or diagnosis
+/// code that a normal launch does not run per draw (MAIN 2026-12-23: "nothing should be looked up
+/// over and over").
+#[cfg(test)]
+mod env_reads_tests {
+    const FILES: &[(&str, &str, &[&str])] = &[
+        ("cp.rs", include_str!("cp.rs"), &[]),
+        ("exec.rs", include_str!("exec.rs"), &["DS_GDS_POLL", "DS_GPU", "DS_MEM_POLL", "DS_PROFILE_TOP", "DS_PT_SPV_DIR", "DS_SLOT_SEGS", "DS_TAA_PROBE", "DS_TAP_GRID", "DS_WATCH_WRITES", "(computed)"]),
+        ("exec/draw.rs", include_str!("exec/draw.rs"), &[]),
+        ("shaders.rs", include_str!("shaders.rs"), &[]),
+        ("shaders_lean.rs", include_str!("shaders_lean.rs"), &[]),
+        ("images.rs", include_str!("images.rs"), &["(computed)"]),
+        ("fe2.rs", include_str!("fe2.rs"), &["DS_FE2_AUDIT", "DS_FE2_AUDIT_PAGES", "DS_FE2_FAULT_LOG", "DS_FE2_SCATTER_BENCH", "DS_FE2_WORD", "DS_PROT_TEST", "DS_WB_BUCKETS_SPLIT", "DS_WB_OLD"]),
+        ("resident.rs", include_str!("resident.rs"), &["DS_LINUX_DIRECT_FAULT", "DS_LINUX_FAULT_TIMING", "DS_LINUX_VOLATILE_BACKOFF", "DS_MIXED_TEST", "DS_PROTECT_TEST", "DS_RANGED_TAKES", "DS_REMAP_RANGE_GATE", "DS_SECTION_TEST", "PRISM5_TRACKING_TEST"]),
+        ("forward.rs", include_str!("forward.rs"), &[]),
+        ("par.rs", include_str!("par.rs"), &[]),
+        ("upscale/framegen.rs", include_str!("upscale/framegen.rs"), &["DS_FRAMEGEN_ONLY_GENERATED"]),
+        ("hle/libs/audio2.rs", include_str!("../hle/libs/audio2.rs"), &[]),
+    ];
+    const REMEMBERED: &[&str] = &["get_or_init", "OnceLock", "LazyLock", "Lazy", "once(", "get_or_insert_with", "env_once!"];
+
+    /// The settings a file reads without remembering them ("(computed)": a name not written out).
+    fn unremembered(src: &str) -> Vec<String> {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let t = l.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let Some(at) = ["env::var(", "env::var_os("].iter().find_map(|k| l.find(k).map(|p| p + k.len())) else { continue };
+            if lines[i.saturating_sub(8)..=i].iter().any(|w| REMEMBERED.iter().any(|m| w.contains(m))) {
+                continue;
+            }
+            let rest = l[at..].trim_start();
+            let name = rest.strip_prefix('"').and_then(|r| r.split('"').next()).map_or("(computed)".to_string(), str::to_string);
+            out.push(name);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn the_draw_paths_files_read_no_setting_over_and_over() {
+        for (file, src, listed) in FILES {
+            let new: Vec<String> = unremembered(src).into_iter().filter(|n| !listed.contains(&n.as_str())).collect();
+            assert!(new.is_empty(), "{file} reads {new:?} from the environment each time: use env_once! (or list it here if start-up or diagnosis code alone runs it)");
+        }
+    }
+
+    #[test]
+    fn the_scan_finds_an_unremembered_read_and_passes_a_remembered_one() {
+        assert_eq!(unremembered("fn f() {\n    if std::env::var(\"DS_X\").is_ok() {}\n}"), ["DS_X"]);
+        assert!(unremembered("fn f() {\n    if env_once!(\"DS_X\").is_some() {}\n}").is_empty());
+        assert!(unremembered("    // std::env::var(\"DS_X\")").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod env_once_tests {
+    #[test]
+    fn a_switch_is_read_once_and_remembered() {
+        let read = || env_once!("DS_ENV_ONCE_TEST");
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("DS_ENV_ONCE_TEST", "first") };
+        assert_eq!(read(), Some("first"));
+        unsafe { std::env::set_var("DS_ENV_ONCE_TEST", "second") };
+        assert_eq!(read(), Some("first"), "the value read first stays");
+    }
+}
