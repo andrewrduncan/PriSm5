@@ -2031,7 +2031,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
     let clear_z = has_z && g.db_render & 1 != 0;
     let clear_s = has_s && g.db_render & 2 != 0;
     let depth = if z_test || s_test || clear_z || clear_s { dformat } else { None };
-    let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
+    let mem_writes = vs.tr.binding_facts.mem_writes || ps.is_some_and(|p| p.tr.binding_facts.mem_writes);
     if !any_color && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
         return None;
     }
@@ -4244,7 +4244,7 @@ impl Exec {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
                 lap.mark(6);
-                let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.as_ref().is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
+                let mem_writes = vs.tr.binding_facts.mem_writes || ps.as_ref().is_some_and(|p| p.tr.binding_facts.mem_writes);
                 // A stencil test that never passes, on both faces, with nothing it stores: the
                 // draw has no effect (`DS_NEVER_STENCIL=keep`: drawn as before, for A/B).
                 // Madden 27's interface draws its masks' shapes so (stencil_ctl 0x3003, write

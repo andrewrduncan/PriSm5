@@ -93,12 +93,15 @@ pub struct BindingFacts {
     /// Descriptors its bindings take in a push descriptor set (`exec::push_fits`: every draw and
     /// dispatch asked it of the bindings).
     pub push_bindings: u32,
+    /// One of its plan's resources is written (draws asked it of every resource, twice).
+    pub mem_writes: bool,
 }
 impl BindingFacts {
     pub fn new(plan: &rdna::analysis::Plan, bindings: &[rdna::translate::Binding]) -> Self {
         use rdna::translate::{self, BindingKind as B};
         let mut f = Self { res_info: translate::res_info_offset(plan) as usize,
-            addr_info: translate::addr_info_offset(plan) as usize, marks: false, address: false, storage_image: false, uniform: false, push_bindings: 0 };
+            addr_info: translate::addr_info_offset(plan) as usize, marks: false, address: false, storage_image: false, uniform: false, push_bindings: 0,
+            mem_writes: plan.resources.iter().any(|r| r.written) };
         for b in bindings {
             if !matches!(b.kind, B::Address(_)) {
                 f.push_bindings += super::exec::binding_count(b.kind);
