@@ -78,6 +78,8 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
 #[derive(Default, Clone, Copy)]
 struct Cycle {
     buf: u64,
+    /// When this thread first wrote to the buffer through us.
+    first: Option<std::time::Instant>,
     start: Option<std::time::Instant>,
     last_up: u64,
     cycles: u64,
@@ -88,21 +90,25 @@ struct Cycle {
     peak_ms: u64,
     /// Most dwords taken from the top so far in this cycle.
     cur_top: u64,
-    /// When this thread last wrote its summary line, and the peaks since then.
+    /// When this buffer's summary line was last written, and the peaks since then.
     report: Option<std::time::Instant>,
     win_cycles: u64,
     win_top: u64,
     win_ms: u64,
 }
 
+/// Large buffers followed per thread: a thread may take turns between buffers (one being
+/// filled while the GPU reads the other), and each keeps its own cycles.
+const CYCLE_SLOTS: usize = 4;
+
 thread_local! {
-    static CYCLE: std::cell::Cell<Cycle> = const { std::cell::Cell::new(Cycle { buf: 0, start: None, last_up: 0, cycles: 0, peak_top: 0, peak_up: 0, peak_ms: 0, cur_top: 0, report: None, win_cycles: 0, win_top: 0, win_ms: 0 }) };
+    static CYCLES: std::cell::RefCell<[Cycle; CYCLE_SLOTS]> = std::cell::RefCell::new([Cycle::default(); CYCLE_SLOTS]);
 }
 
 /// Buffers this large get the cycle census (Astro's Draw Shadow buffer is 4 MiB).
 const CYCLE_MIN_BYTES: u64 = 1 << 20;
 
-/// Follows the largest command buffer this thread writes through us, one cycle at a time,
+/// Follows the large command buffers this thread writes through us, one cycle at a time,
 /// so that a buffer near full says whether one frame asked for that much or frames piled up
 /// without it being started over. Astro (eboot+0x4a0c3e) asserted "too many objects/batches"
 /// in Draw Shadow with 831k of 1M dwords taken from the top by 24 KiB blocks.
@@ -112,58 +118,68 @@ fn cycle_census(buf: u64, up_before: u64) {
     if !(CYCLE_MIN_BYTES..=1 << 32).contains(&size) {
         return;
     }
-    let mut c = CYCLE.get();
-    if c.buf != buf {
-        c = Cycle { buf, ..Default::default() };
-    }
     let now = std::time::Instant::now();
-    // Started over: the cursor went back (normally to the bottom) since our last allocation.
-    if c.start.is_none() || up_before < c.last_up {
-        if let Some(st) = c.start {
-            c.cycles += 1;
-            c.peak_ms = c.peak_ms.max(now.duration_since(st).as_millis() as u64);
-            c.peak_up = c.peak_up.max(c.last_up.wrapping_sub(bottom) / 4);
-            c.peak_top = c.peak_top.max(c.cur_top);
-            let ms = now.duration_since(st).as_millis() as u64;
-            c.win_cycles += 1;
-            c.win_top = c.win_top.max(c.cur_top);
-            c.win_ms = c.win_ms.max(ms);
-            // Every 10 s: how full the fullest cycle got, so runs without a crash show the margin.
-            let rep = *c.report.get_or_insert(now);
-            if now.duration_since(rep).as_secs() >= 10 {
-                crate::info!(
-                    "agc: cycles of command buffer {buf:#x}: {} in {} s, longest {} ms, most taken from the top {} of {} dw",
-                    c.win_cycles,
-                    now.duration_since(rep).as_secs(),
-                    c.win_ms,
-                    c.win_top,
-                    size / 4
-                );
-                c.report = Some(now);
-                (c.win_cycles, c.win_top, c.win_ms) = (0, 0, 0);
+    CYCLES.with_borrow_mut(|slots| {
+        let k = match slots.iter().position(|c| c.buf == buf) {
+            Some(k) => k,
+            None => {
+                // A buffer new to this thread takes the slot used longest ago.
+                let k = (0..CYCLE_SLOTS).min_by_key(|&k| slots[k].start).unwrap_or(0);
+                slots[k] = Cycle { buf, first: Some(now), ..Default::default() };
+                static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    crate::info!("agc: large command buffer {buf:#x} first written here: {} dw at {bottom:#x}", size / 4);
+                }
+                k
             }
+        };
+        let c = &mut slots[k];
+        // Started over: the cursor went back (normally to the bottom) since our last allocation.
+        if c.start.is_none() || up_before < c.last_up {
+            if let Some(st) = c.start {
+                let ms = now.duration_since(st).as_millis() as u64;
+                c.cycles += 1;
+                c.peak_ms = c.peak_ms.max(ms);
+                c.peak_up = c.peak_up.max(c.last_up.wrapping_sub(bottom) / 4);
+                c.peak_top = c.peak_top.max(c.cur_top);
+                c.win_cycles += 1;
+                c.win_top = c.win_top.max(c.cur_top);
+                c.win_ms = c.win_ms.max(ms);
+                // Every 10 s: how full the fullest cycle got, so runs without a crash show the margin.
+                let rep = *c.report.get_or_insert(now);
+                if now.duration_since(rep).as_secs() >= 10 {
+                    crate::info!(
+                        "agc: cycles of command buffer {buf:#x}: {} in {} s, longest {} ms, most taken from the top {} of {} dw",
+                        c.win_cycles,
+                        now.duration_since(rep).as_secs(),
+                        c.win_ms,
+                        c.win_top,
+                        size / 4
+                    );
+                    c.report = Some(now);
+                    (c.win_cycles, c.win_top, c.win_ms) = (0, 0, 0);
+                }
+            }
+            c.cur_top = 0;
+            c.start = Some(now);
         }
-        c.cur_top = 0;
-        c.start = Some(now);
-    }
-    c.last_up = up_before;
-    // Dwords taken from the top so far in this cycle (the title only lowers the downward cursor).
-    let taken = top.wrapping_sub(unsafe { rd64(buf + cb::CURSOR_DOWN) }) / 4;
-    c.cur_top = c.cur_top.max(taken);
-    CYCLE.set(c);
+        c.last_up = up_before;
+        // Dwords taken from the top so far in this cycle (the title only lowers the downward cursor).
+        let taken = top.wrapping_sub(unsafe { rd64(buf + cb::CURSOR_DOWN) }) / 4;
+        c.cur_top = c.cur_top.max(taken);
+    });
 }
 
 /// What the cycle census knows of `buf` on this thread, for the near-full line.
 fn cycle_note(buf: u64) -> String {
-    let c = CYCLE.get();
-    if c.buf != buf {
-        return String::new();
-    }
-    let age = c.start.map(|s| s.elapsed().as_millis()).unwrap_or(0);
-    format!(
-        "; this cycle {age} ms old, {} cycles before it (longest {} ms, most written up {} dw, most taken from the top {} dw)",
-        c.cycles, c.peak_ms, c.peak_up, c.peak_top
-    )
+    CYCLES.with_borrow(|slots| {
+        let Some(c) = slots.iter().find(|c| c.buf == buf) else { return String::new() };
+        let ms = |t: Option<std::time::Instant>| t.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        format!(
+            "; first written here {} ms ago; this cycle {} ms old, {} cycles before it (longest {} ms, most written up {} dw, most taken from the top {} dw)",
+            ms(c.first), ms(c.start), c.cycles, c.peak_ms, c.peak_up, c.peak_top
+        )
+    })
 }
 
 /// A command buffer past 80% of its space for the first time (the first 8 buffers): the
