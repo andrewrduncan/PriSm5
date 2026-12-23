@@ -29270,9 +29270,11 @@ fn htile_line() -> String {
 
 fn clear_pass_line() -> String {
     format!(
-        "    fast-clear resolutions: {}, {} of them ending a rendering instance\n",
+        "    fast-clear resolutions: {}, {} of them ending a rendering instance; eliminate passes: {} targets first bound with their metadata, {} looked at for a clear\n",
         CLEAR_RESOLVES[0].load(Ordering::Relaxed),
-        CLEAR_RESOLVES[1].load(Ordering::Relaxed)
+        CLEAR_RESOLVES[1].load(Ordering::Relaxed),
+        draw::ELIMINATES_BOUND.load(Ordering::Relaxed),
+        draw::ELIMINATES_CLEARED.load(Ordering::Relaxed)
     )
 }
 

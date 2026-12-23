@@ -613,6 +613,24 @@ mod clear_tests {
         }
     }
 
+    /// A target only metadata passes see (SAROS' display buffers): its clear reaches it once the
+    /// pass has bound it, and an earlier target of the same metadata doesn't stand for it.
+    #[test]
+    fn an_eliminated_target_takes_the_clears_of_its_metadata() {
+        let (a, b) = (key(0x1000), key(0x2000));
+        let mut metadata = std::collections::BTreeMap::new();
+        assert_eq!(bound_to(&metadata, 0x8000, a.base, [0; 2]), None, "never bound: the pass binds it");
+        assert!(bind_clear_metadata(&mut metadata, 0x8000, (a, [0; 2])));
+        assert_eq!(bound_to(&metadata, 0x8000, a.base, [0; 2]), Some(a));
+        assert_eq!(bound_to(&metadata, 0x8000, a.base, [1; 2]), None, "another clear colour is another binding");
+        assert_eq!(bound_to(&metadata, 0x8000, b.base, [0; 2]), None, "another target of the same block");
+        assert_eq!(bound_to(&metadata, 0x9000, a.base, [0; 2]), None);
+        // The next fill of the block now waits at that target, and the pass finds it there.
+        let mut pending = std::collections::HashMap::new();
+        merge_clear(&mut pending, metadata[&0x8000].0, 0x8000, Some(0), 0);
+        assert!(pending.remove(&a).is_some());
+    }
+
     #[test]
     fn fractional_ui_clear_after_metadata_rebind() {
         // CPU offscreen model: 240x135 logical at 1.6 density, two moving UI rectangles.
@@ -936,6 +954,9 @@ fn surface_key(s: &Surface) -> SurfaceKey {
 /// hide a later rebind after another layout/image used the same metadata allocation.
 /// NOTE_GEN alone invalidates write notes, not those attachment lookups.
 pub(crate) static METADATA_REBINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn bound_to(map: &std::collections::BTreeMap<u64, (ImageKey, [u32; 2])>, meta: u64, base: u64, clear: [u32; 2]) -> Option<ImageKey> {
+    map.get(&meta).filter(|(k, words)| k.base == base && *words == clear).map(|(k, _)| *k)
+}
 fn bind_clear_metadata(map: &mut std::collections::BTreeMap<u64, (ImageKey, [u32; 2])>, meta: u64, binding: (ImageKey, [u32; 2])) -> bool {
     let previous = map.insert(meta, binding);
     if previous == Some(binding) { return false; }
@@ -13649,6 +13670,12 @@ impl Images {
     /// The images with a fast clear pending.
     pub fn pending_clear_keys(&self) -> Vec<ImageKey> {
         self.pending_clears.keys().copied().collect()
+    }
+
+    /// The image whose clears the metadata at `meta` holds, when it is the target at `base` with
+    /// these clear words; None: that target is still to be bound with it (`Surface::meta`).
+    pub fn bound_with(&self, meta: u64, base: u64, clear: [u32; 2]) -> Option<ImageKey> {
+        bound_to(&self.meta_of, meta, base, clear)
     }
 
     /// Whether any of `keys` has a fast clear pending.
