@@ -4515,7 +4515,7 @@ const SPI_PS_INPUT_CNTL_0: u32 = 0x28644;
 const SPI_PS_INPUT_ADDR: u32 = 0x286D0;
 /// SPI_BARYC_CNTL: FRONT_FACE_ALL_BITS (bit 24) changes what the front-face input reads
 /// (`translate::PS_FRONT_FACE_ALL_BITS`).
-const SPI_BARYC_CNTL: u32 = 0x2878C;
+const SPI_BARYC_CNTL: u32 = 0x286E0;
 const SPI_PS_IN_CONTROL: u32 = 0x286D8;
 /// DB_SHADER_CONTROL (bit 12 DEPTH_BEFORE_SHADER: `Spec::early_tests`;
 /// bits 0-2 depth and stencil exports, 6 KILL_ENABLE, 7-8 coverage
@@ -5763,6 +5763,25 @@ pub fn ps_addr_run<R: RegRead + ?Sized>(r: &R) -> u64 {
         return 0;
     }
     ps_addr_of(r)
+}
+
+#[cfg(test)]
+mod front_face_tests {
+    use super::*;
+
+    /// The register by its number: at another (0x2878C, CB_BLEND3_CONTROL) the mark never came.
+    #[test]
+    fn all_bits_come_from_spi_baryc_cntl() {
+        let regs = |reads: u32, baryc: u32| move |a: u32| match a {
+            0x286D0 => reads,
+            0x286E0 => baryc,
+            _ => 0,
+        };
+        let marked = |reads, baryc| ps_input_addr(&regs(reads, baryc)) & translate::PS_FRONT_FACE_ALL_BITS != 0;
+        assert!(marked(0x1702, 1 << 24));
+        assert!(!marked(0x1702, 0));
+        assert!(!marked(0x0702, 1 << 24), "the input isn't read");
+    }
 }
 
 #[cfg(test)]
