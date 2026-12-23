@@ -1833,7 +1833,7 @@ impl Ctx {
         let h = (0..n).filter(|i| !local(i)).max_by_key(|&i| props.memory_heaps[i].size);
         let sizes = d.map_or(0, |i| props.memory_heaps[i].size) + h.map_or(0, |i| props.memory_heaps[i].size);
         if let Some(i) = d {
-            let l = limit::settle(props.memory_heaps[i].size.min(vram_cap()), budget.heap_budget[i].min(vram_cap()), sim_vram_limit());
+            let l = limit::settle(gate_clock_ms(), props.memory_heaps[i].size.min(vram_cap()), budget.heap_budget[i].min(vram_cap()), sim_vram_limit());
             limit::LEDGER.read(gate_clock_ms(), budget.heap_usage[i], before, l);
         }
         let most = vram_cap().min(sim_vram_limit().unwrap_or(u64::MAX)).min(match limit::now() { 0 => u64::MAX, l => l });
@@ -2054,6 +2054,7 @@ impl Ctx {
             return;
         }
         FAILURE_GATE.open(size);
+        DRIVER_FAILED_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
         GATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note_refused_by(at, 0);
         super::images::note_pressure();
@@ -2685,6 +2686,16 @@ impl Gate {
 
 /// The window after a failure, the driver's or `DS_SIM_VRAM_MIB`'s: refuses every such request.
 static FAILURE_GATE: Gate = Gate::new();
+/// When the driver itself last failed a request (`gate_clock_ms`; 0: never).
+static DRIVER_FAILED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the driver had no video memory in the last 10 s though the limit let the request
+/// through: other programs hold it, and the images give more back than the limit's marks say.
+pub fn driver_failed_lately() -> bool {
+    let at = DRIVER_FAILED_MS.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && gate_clock_ms() < at + 10_000
+}
+
 /// The window after an image was refused for this process's budget (`Ctx::past_budget`): refuses
 /// what would pass the budget itself, never what fits.
 static BUDGET_GATE: Gate = Gate::new();

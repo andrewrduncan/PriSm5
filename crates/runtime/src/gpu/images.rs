@@ -3700,7 +3700,7 @@ pub fn written_to_promote() -> Option<ImageKey> {
         SAY_NEXT_MS.store(ms + 10_000, Relaxed);
         let census = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.system_census(super::FRAMES.load(Relaxed), 14)));
         let (used, budget) = hal::device_budget().unwrap_or_default();
-        crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, (budget / 100 * super::tune::vram_high()) >> 20, under_pressure());
+        crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, marks(budget).0 >> 20, under_pressure());
     }
     if !on || under_pressure() {
         return None;
@@ -3710,7 +3710,7 @@ pub fn written_to_promote() -> Option<ImageKey> {
     }
     PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
     let (used, budget) = hal::device_budget()?;
-    let room = (budget / 100 * super::tune::vram_high()).saturating_sub(used);
+    let room = marks(budget).0.saturating_sub(used);
     let g = IMAGES.try_lock()?;
     g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room)
 }
@@ -3802,6 +3802,37 @@ impl Drop for TextureAlloc {
 /// And any image of `size` bytes that would pass the video memory limit (`vk::limit`).
 pub fn past_budget_to_system(size: u64) -> bool {
     making_texture() || hal::card_room() < SMALL_CARD || combined_room_short() || past_the_limit(size)
+}
+
+/// Where the clean-up starts and stops for a budget: the video memory limit's marks
+/// (`vk::limit::marks`), without one `tune vram_high` and `vram_low` percent of it.
+fn marks(budget: u64) -> (u64, u64) {
+    #[cfg(gpu_vulkan)]
+    if super::vk::limit::now() != 0 {
+        return super::vk::limit::marks(budget.min(super::vk::limit::now()));
+    }
+    (budget / 100 * super::tune::vram_high(), budget / 100 * super::tune::vram_low())
+}
+
+/// Where the clean-up starts under the video memory limit; None without one.
+fn limit_start(budget: u64) -> Option<u64> {
+    #[cfg(gpu_vulkan)]
+    if super::vk::limit::now() != 0 {
+        return Some(marks(budget).0);
+    }
+    let _ = budget;
+    None
+}
+
+/// What the clean-up frees under the video memory limit (`vk::limit::to_free`); None without one.
+#[cfg(gpu_vulkan)]
+fn limit_to_free(used: u64, marks: (u64, u64), refused: bool) -> Option<u64> {
+    (super::vk::limit::now() != 0 && !super::vk::driver_failed_lately()).then(|| super::vk::limit::to_free(used, marks, refused))
+}
+
+#[cfg(not(gpu_vulkan))]
+fn limit_to_free(_used: u64, _marks: (u64, u64), _refused: bool) -> Option<u64> {
+    None
 }
 
 /// Whether this thread makes a texture's memory now (`TEXTURE_ALLOC`).
@@ -4255,7 +4286,8 @@ pub fn maybe_evict() {
     // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
     // Until 2026-12-17 all of it went past the mark, just before the next move asked for it.)
     if hal::keeps_image_memory() {
-        let over = if budget > 0 { raw_used.saturating_sub(budget / 100 * KEEP_UNDER_PCT) } else { 0 };
+        let under = limit_start(budget).unwrap_or(budget / 100 * KEEP_UNDER_PCT);
+        let over = if budget > 0 { raw_used.saturating_sub(under) } else { 0 };
         hal::trim_image_memory(if under_pressure() { u64::MAX } else { over });
     }
     // (Cold textures parked, their memory purgeable: at most the budget of them kept.)
@@ -4287,7 +4319,7 @@ pub fn maybe_evict() {
             crate::warn!("{}", over_budget_line(raw_used, budget));
         }
     }
-    let (mut high, mut low) = (budget / 100 * super::tune::vram_high(), budget / 100 * super::tune::vram_low());
+    let (mut high, mut low) = marks(budget);
     // What the heap leaves beside other processes' dedicated memory, less
     // `vram_others` MiB (high) and a GiB more (low), but never under
     // OTHERS_FLOOR_PCT of the budget: others' memory that grows over a day
@@ -4344,11 +4376,18 @@ pub fn maybe_evict() {
     }
     // (Under its mark but an allocation failed, `under_pressure`: memory the budget leaves out,
     // other processes' on RADV, which reports the whole heap. A GiB at a check.)
+    // (With the video memory limit a refusal is our own, its room this process's: down to the lower
+    // mark and no further, `limit::to_free`.)
     let pressed = budget > 0 && used <= high && under_pressure();
     if (budget == 0 || used <= high) && !pressed {
         return;
     }
-    let want = if pressed { 1 << 30 } else { used.saturating_sub(low) };
+    let want = match limit_to_free(used, (high, low), pressed) {
+        Some(0) => return,
+        Some(n) => n,
+        None if pressed => 1 << 30,
+        None => used.saturating_sub(low),
+    };
     let requested = super::timeline::mark();
     let Some(mut g) = IMAGES.try_lock() else { return };
     let timing = CacheTiming::acquired(requested);

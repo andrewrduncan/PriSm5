@@ -71,11 +71,28 @@ fn at_start(card: u64, granted: u64, chosen: Option<u64>) -> u64 {
     chosen.map_or(auto, |c| c.min(auto))
 }
 
-/// The limit after a reading of what is granted: it only falls, when the grant leaves less than
-/// 256 MiB above it.
+/// What `granted` leaves of the limit: all of it, unless less than 256 MiB of the grant would be
+/// free above it.
 fn after(limit: u64, granted: u64) -> u64 {
     const KEEP: u64 = 256 << 20;
     if granted == 0 { limit } else { limit.min(granted.saturating_sub(KEEP)) }
+}
+
+/// Where the image cache's clean-up starts and where it stops, for a limit (or a budget below it)
+/// of `limit` bytes: a little under the textures' line, so that room is made before a request is
+/// refused, and 4 % (at least 512 MiB) further down, so that it does not start again at once.
+pub fn marks(limit: u64) -> (u64, u64) {
+    let start = Class::Texture.line(limit).saturating_sub((limit / 100 * 2).max(128 << 20));
+    (start, start.saturating_sub((limit / 100 * 4).max(512 << 20)))
+}
+
+/// What the clean-up has to free with `used` bytes in use, the marks `(start, stop)`, and whether
+/// a request was refused lately (`refused`: then down to the lower mark too, though the upper one
+/// was not reached: the request was larger than what lies between it and the line). Nothing under
+/// the lower mark: what is refused there does not fit for its size, and dropping what the title
+/// draws with only has it made again.
+pub fn to_free(used: u64, (start, stop): (u64, u64), refused: bool) -> u64 {
+    if used > start || refused { used.saturating_sub(stop) } else { 0 }
 }
 
 /// The account. All sizes in bytes; atomics only, touched where memory is allocated or read.
@@ -185,8 +202,52 @@ impl Ledger {
 
 pub static LEDGER: Ledger = Ledger::new();
 
-/// The limit now; 0 before the first reading.
-static LIMIT: AtomicU64 = AtomicU64::new(0);
+/// The limit over the launch. A grant that no longer covers it holds requests back at once; once
+/// that has lasted `HOLDS_MS`, the limit itself falls, to the most granted in that time, and stays
+/// there. (One low reading alone, another program's start, does not make the session's limit.)
+pub struct Limit {
+    /// 0: not known yet.
+    limit: AtomicU64,
+    current: AtomicU64,
+    /// Since when (ms; 0: not) the grant is short, and the most it left since.
+    short_since: AtomicU64,
+    short_most: AtomicU64,
+}
+
+const HOLDS_MS: u64 = 2000;
+
+impl Limit {
+    pub const fn new() -> Self {
+        const Z: AtomicU64 = AtomicU64::new(0);
+        Limit { limit: Z, current: Z, short_since: Z, short_most: Z }
+    }
+
+    /// A reading of what is `granted`, at `now` ms (from 1).
+    fn reading(&self, now: u64, granted: u64) -> u64 {
+        let limit = self.limit.load(Relaxed);
+        let left = after(limit, granted).max(1);
+        self.current.store(left, Relaxed);
+        if left >= limit {
+            self.short_since.store(0, Relaxed);
+            return left;
+        }
+        let since = self.short_since.load(Relaxed);
+        if since == 0 {
+            self.short_most.store(left, Relaxed);
+            self.short_since.store(now, Relaxed);
+            return left;
+        }
+        let most = self.short_most.fetch_max(left, Relaxed).max(left);
+        if now >= since + HOLDS_MS {
+            self.limit.store(most, Relaxed);
+            self.short_since.store(0, Relaxed);
+            crate::info!("gpu: video memory limit {} MiB from now on, {} before: the driver grants {} MiB", most >> 20, limit >> 20, granted >> 20);
+        }
+        left
+    }
+}
+
+static LIMIT: Limit = Limit::new();
 
 /// `DS_VRAM_LIMIT_MIB`: a lower limit than the automatic one; 0: none.
 fn chosen() -> Option<u64> {
@@ -201,19 +262,19 @@ pub fn on() -> bool {
 
 /// The limit requests are held to; 0: none, or not known yet.
 pub fn now() -> u64 {
-    if on() { LIMIT.load(Relaxed) } else { 0 }
+    if on() { LIMIT.current.load(Relaxed) } else { 0 }
 }
 
 /// The limit after a reading: set at the first from the card's size, what is granted and
-/// `simulated` (`DS_SIM_VRAM_MIB`: that very number, no margin), then only falling.
-pub fn settle(card: u64, granted: u64, simulated: Option<u64>) -> u64 {
-    let now = LIMIT.load(Relaxed);
-    if now != 0 {
-        return LIMIT.fetch_min(after(now, granted).max(1), Relaxed).min(after(now, granted).max(1));
+/// `simulated` (`DS_SIM_VRAM_MIB`: that very number, no margin), then only falling (`Limit::reading`).
+pub fn settle(now: u64, card: u64, granted: u64, simulated: Option<u64>) -> u64 {
+    if LIMIT.limit.load(Relaxed) != 0 {
+        return LIMIT.reading(now, granted);
     }
     let first = simulated.unwrap_or_else(|| at_start(card, granted, chosen().filter(|&c| c != 0))).max(1);
-    match LIMIT.compare_exchange(0, first, Relaxed, Relaxed) {
+    match LIMIT.limit.compare_exchange(0, first, Relaxed, Relaxed) {
         Ok(_) => {
+            LIMIT.current.store(first, Relaxed);
             crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}){}", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB" } else { "" }, if on() { "" } else { "; counted only, DS_VRAM_LIMIT_MIB=0" });
             first
         }
@@ -223,7 +284,7 @@ pub fn settle(card: u64, granted: u64, simulated: Option<u64>) -> u64 {
 
 /// The status line ("" before the first reading).
 pub fn line() -> String {
-    match LIMIT.load(Relaxed) {
+    match LIMIT.current.load(Relaxed) {
         0 => String::new(),
         l => LEDGER.line(l),
     }
@@ -238,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_leaves_the_desktop_its_part_and_only_falls() {
+    fn the_limit_leaves_the_desktop_its_part() {
         assert_eq!(at_start(m(16_304), m(15_500), None), m(15_500) - m(16_304) / 20);
         assert_eq!(at_start(m(8_192), 0, None), m(8_192 - 512), "a small card's margin is 512 MiB");
         assert_eq!(at_start(m(16_304), m(15_500), Some(m(10_240))), m(10_240));
@@ -246,8 +307,21 @@ mod tests {
         let l = m(10_000);
         assert_eq!(after(l, m(15_000)), l);
         assert_eq!(after(l, m(10_100)), m(10_100 - 256));
-        assert_eq!(after(after(l, m(9_000)), m(15_000)), m(9_000 - 256), "it does not come back up");
         assert_eq!(after(l, 0), l, "not told");
+    }
+
+    #[test]
+    fn the_limit_only_falls_and_not_for_one_low_reading() {
+        let l = Limit::new();
+        l.limit.store(m(10_000), Relaxed);
+        assert_eq!(l.reading(1, m(15_000)), m(10_000));
+        assert_eq!(l.reading(100, m(3_000)), m(2_744), "held back at once");
+        assert_eq!(l.reading(150, m(15_000)), m(10_000), "one low reading is over with it");
+        l.reading(5_000, m(8_000));
+        l.reading(6_000, m(9_000));
+        l.reading(7_000, m(8_500));
+        assert_eq!(l.limit.load(Relaxed), m(9_000 - 256), "2 s of it: the most granted in them");
+        assert_eq!(l.reading(9_000, m(15_000)), m(9_000 - 256), "it does not come back up");
     }
 
     /// Bytes are counted from the request on, through the driver's answer, to the reading that
@@ -305,6 +379,32 @@ mod tests {
         }
         assert_eq!(l.held(), limit - DRIVER_KEEPS);
         assert!(!l.past(Class::Frame, m(100_000), 0), "no limit");
+    }
+
+    #[test]
+    fn the_marks_lie_under_the_textures_line() {
+        for l in [6, 8, 10, 12, 16, 24].map(|g| g << 30) {
+            let (start, stop) = marks(l);
+            assert!(stop + (512 << 20) <= start && start + (128 << 20) <= Class::Texture.line(l), "{l}");
+            assert!(stop > l / 2, "{l}");
+        }
+    }
+
+    /// A set of images that comes back every few flips and does not all fit: with the marks the
+    /// clean-up ends; asking for a GiB at every look while requests are refused, as before, it
+    /// went on at any fill (one race on a 16 GB card, 2026-12-23: 93 GB evicted).
+    #[test]
+    fn the_clean_up_ends_under_the_lower_mark() {
+        let marks = marks(8 << 30);
+        assert_eq!(to_free(marks.0, marks, false), 0);
+        let mut used = marks.0 + m(100);
+        let n = to_free(used, marks, false);
+        used -= n;
+        assert_eq!(used, marks.1);
+        assert_eq!(to_free(used, marks, true), 0, "refused all the same: nothing more to drop");
+        used += m(300);
+        assert_eq!(to_free(used, marks, false), 0, "what came back does not start it again");
+        assert_eq!(to_free(used, marks, true), m(300));
     }
 
     /// Four threads on the last room: what is let through never passes the line.
