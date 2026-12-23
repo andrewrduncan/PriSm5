@@ -21555,6 +21555,9 @@ impl Exec {
         self.barrier();
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let depth = super::images::is_depth(g.key.format);
+            if depth {
+                occlusion::clear_seen(occlusion::ClearSeen::Gated, g.key.base);
+            }
             for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
                 cmd.begin_conditional(buf, region * i as u64 + 4 * (CLEAR_OPEN_AT as u64 + j as u64));
                 for &(view, width, height) in &g.views {
@@ -21793,6 +21796,8 @@ impl Exec {
                     let told = [(hal::Aspects::DEPTH, occlusion::DEPTH), (hal::Aspects::STENCIL, occlusion::STENCIL)];
                     let told = told.iter().filter(|t| aspects.contains(t.0)).fold(0, |m, t| m | t.1);
                     self.occlusion_cleared(k.base, (k.width, k.height), told);
+                } else {
+                    occlusion::clear_seen(occlusion::ClearSeen::Layers, k.base);
                 }
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {

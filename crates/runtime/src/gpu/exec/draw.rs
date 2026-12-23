@@ -5031,6 +5031,13 @@ impl Exec {
                     // DB_DEPTH_CONTROL bit 3; DB_DEPTH_BOUNDS_MIN / MAX.
                     depth_bounds: (reg(0x28800) & 8 != 0).then(|| [f32r(reg(0x28020)).clamp(0.0, 1.0), f32r(reg(0x28024)).clamp(0.0, 1.0)]),
                 };
+                if clear.is_some()
+                    && let Some(s) = depth_surface(cp)
+                {
+                    let sc = st.scissor;
+                    let whole = sc.x <= 0 && sc.y <= 0 && sc.width >= s.width && sc.height >= s.height;
+                    super::occlusion::clear_seen(if whole { super::occlusion::ClearSeen::DrawWhole } else { super::occlusion::ClearSeen::DrawPart }, s.base);
+                }
                 if emit_state(cmd, dc, &st, clear, colors.iter().all(Option::is_none)) {
                     self.occ.uncounted();
                     return Ok(true);

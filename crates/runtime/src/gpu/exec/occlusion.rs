@@ -77,6 +77,36 @@ pub(super) const DEPTH: u8 = 1;
 pub(super) const STENCIL: u8 = 2;
 static LEFT_OUT: Mutex<Option<LeftOutDepths>> = Mutex::new(None);
 
+/// Clears recorded of depth targets in doubt, by kind: only the first kind lifts the doubt.
+#[derive(Clone, Copy)]
+pub(super) enum ClearSeen {
+    /// A fast clear of the whole target, recorded in order.
+    Told,
+    /// One recorded by a parallel chunk or in a held stretch.
+    Unsure,
+    /// One of some layers.
+    Layers,
+    /// The title's own draw (DB_RENDER_CONTROL), its scissor the whole target.
+    DrawWhole,
+    /// The same over a part of it.
+    DrawPart,
+    /// A fast clear decided on the GPU.
+    Gated,
+}
+static CLEARS_SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const CLEAR_NAMES: [&str; 6] = ["whole, in order", "in a chunk or held", "some layers", "by a draw, whole", "by a draw, a part", "decided on the GPU"];
+
+/// `Doubt::Depth` by what it was.
+static DEPTH_WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const DEPTH_NAMES: [&str; 7] = ["none bound", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible"];
+
+/// A clear of the depth target at `base` was recorded.
+pub(super) fn clear_seen(kind: ClearSeen, base: u64) {
+    if on() && LEFT_OUT.lock().as_ref().is_some_and(|l| l.0.contains_key(&base)) {
+        CLEARS_SEEN[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl LeftOutDepths {
     /// A draw that writes `aspects` of the target at `base` was left out.
     fn note(&mut self, base: u64, size: (u32, u32), aspects: u8) {
@@ -406,6 +436,7 @@ impl Exec {
     /// `aspects` of the whole depth target at `base` are cleared here. (Not told by what may be
     /// dropped and recorded again, or by a chunk recorded before the ones it follows.)
     pub(super) fn occlusion_cleared(&self, base: u64, size: (u32, u32), aspects: u8) {
+        clear_seen(if self.occlusion_unsure() { ClearSeen::Unsure } else { ClearSeen::Told }, base);
         if on() && !self.occlusion_unsure() {
             if let Some(l) = LEFT_OUT.lock().as_mut() {
                 l.cleared(base, size, aspects);
@@ -444,15 +475,34 @@ impl Exec {
     /// title's would. None: it is the whole of its depth target, with its sample count, nothing (a
     /// clear, a reload, a copy from a view) is still to be done to it, and no draw is missing in it.
     pub(super) fn occlusion_depth_doubt(&self, cp: &crate::gpu::cp::Cp) -> Option<Doubt> {
-        let Some(t) = self.rendering.as_ref().and_then(|r| r.depth.as_ref()) else { return Some(Doubt::Depth) };
+        let depth = |why: usize| {
+            DEPTH_WHY[why].fetch_add(1, Ordering::Relaxed);
+            Some(Doubt::Depth)
+        };
+        let Some(t) = self.rendering.as_ref().and_then(|r| r.depth.as_ref()) else { return depth(0) };
         let surface = draw::depth_surface(cp);
         if surface.as_ref().is_some_and(|s| LEFT_OUT.lock().as_ref().is_some_and(|l| l.0.contains_key(&s.base))) {
             return Some(Doubt::DepthLeftOut);
         }
-        let same = surface.is_some_and(|s| (s.width, s.height) == (t.width, t.height));
+        let Some(s) = surface else { return depth(1) };
+        if (s.width, s.height) != (t.width, t.height) {
+            return depth(2);
+        }
         // (PA_SC_AA_CONFIG: more than one sample is rendered as one.)
-        let whole = same && draw::ctx_reg(cp, 0x28BE0) & 7 == 0 && !pending_for(&[t.key]) && !crate::gpu::images::with(|im| im.clears_pending(&[t.key]) || im.overwrites_pending(&[t.key]) || im.depth_feed_possible(&[t.key]));
-        (!whole).then_some(Doubt::Depth)
+        if draw::ctx_reg(cp, 0x28BE0) & 7 != 0 {
+            return depth(3);
+        }
+        if pending_for(&[t.key]) {
+            return depth(4);
+        }
+        let (work, feed) = crate::gpu::images::with(|im| (im.clears_pending(&[t.key]) || im.overwrites_pending(&[t.key]), im.depth_feed_possible(&[t.key])));
+        if work {
+            return depth(5);
+        }
+        if feed {
+            return depth(6);
+        }
+        None
     }
 
     /// The batch is closed, its rendering instance ended before: a query open across its end stays
@@ -473,7 +523,16 @@ pub(super) fn line() -> String {
         return String::new();
     }
     let kept: Vec<String> = NAMES.iter().zip(&KEPT).map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed))).collect();
-    format!("; pairs with their real count {}, left visible: {}; open across command buffers {}", REAL.load(Ordering::Relaxed), kept.join(", "), STRAY.load(Ordering::Relaxed))
+    let named = |names: &[&str], counts: &[AtomicU64]| names.iter().zip(counts).map(|(n, c)| format!("{n} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", ");
+    let targets = LEFT_OUT.lock().as_ref().map_or(0, |l| l.0.len());
+    format!(
+        "; pairs with their real count {}, left visible: {}; open across command buffers {}; draws by why their depth target is in doubt: {}; {targets} targets in doubt for a draw left out, clears of such: {}",
+        REAL.load(Ordering::Relaxed),
+        kept.join(", "),
+        STRAY.load(Ordering::Relaxed),
+        named(&DEPTH_NAMES, &DEPTH_WHY),
+        named(&CLEAR_NAMES, &CLEARS_SEEN)
+    )
 }
 
 /// Whether a draw's stencil test can write: DB_DEPTH_CONTROL has it on, DB_STENCILREFMASK of
