@@ -39,11 +39,18 @@ pub fn set_dir(shaders: PathBuf) {
     let _ = DIR.set(shaders);
 }
 
-/// Fixed addresses are asked for unless `DS_FIXED_ADDRS=0` (on since 2026-12-20: with them
-/// programs read what all lanes share by scalar loads, `rdna::translate`'s scalar reads).
+/// Fixed addresses are asked for only with `DS_FIXED_ADDRS=1` (on by default from 2026-12-20 to
+/// 2026-12-23; Andrew 2026-12-23: one way on every system, programs take the addresses as start
+/// values, [`base_push_wanted`]).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FIXED_ADDRS").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| ways(std::env::var("DS_FIXED_ADDRS").ok().as_deref(), None).0)
+}
+
+/// From `DS_FIXED_ADDRS` and `DS_BASE_PUSH`: (fixed addresses asked for, start values wanted).
+/// Start values by default, everywhere; fixed addresses only when asked by name.
+fn ways(fixed: Option<&str>, push: Option<&str>) -> (bool, bool) {
+    (fixed == Some("1"), push != Some("0"))
 }
 
 /// Whether capture and replay of device addresses is asked for on this system and driver
@@ -67,7 +74,7 @@ pub fn replay_wanted(driver: i32) -> bool {
     } else if wanted() {
         "not asked for on AMD's Windows driver (issue #7; DS_FIXED_ADDRS=1 asks for it): programs load their addresses"
     } else {
-        "not asked for (DS_FIXED_ADDRS=0)"
+        "not asked for (programs take the addresses as start values or load them; DS_FIXED_ADDRS=1 asks for fixed ones)"
     };
     crate::info!("gpu: capture and replay of device addresses {why}");
     on
@@ -148,23 +155,27 @@ pub fn init() {
     // (Where the addresses aren't fixed: handed to programs as start values, when asked.)
     // (Not on Metal until someone has run it there.)
     #[cfg(not(gpu_vulkan))]
-    if base_push_wanted() {
+    if std::env::var("DS_BASE_PUSH").is_ok_and(|v| v == "1") {
         crate::warn!("gpu: DS_BASE_PUSH=1 is for Vulkan alone so far: not taken");
     }
     #[cfg(gpu_vulkan)]
     if base_push_wanted() && !rdna::translate::has_fixed_addresses() {
         let b = base_push_for(super::vk::driver_radv());
-        crate::info!("gpu: programs take the base addresses as start values (DS_BASE_PUSH=1){}", if b.long_from_header { "; long programs read them anew from their header (RADV)" } else { "" });
+        crate::info!("gpu: programs take the base addresses as start values (DS_BASE_PUSH=0: from their header){}", if b.long_from_header { "; long programs read them anew from their header (RADV)" } else { "" });
         rdna::translate::set_base_push(b);
+    }
+    // (One line names the session's form, so that no launch is counted for the wrong one.)
+    if !rdna::translate::has_fixed_addresses() && rdna::translate::base_push().is_none() {
+        crate::info!("gpu: programs load the base addresses from their data's header{}", if base_push_wanted() { "" } else { " (DS_BASE_PUSH=0)" });
     }
     SETTLED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// `DS_BASE_PUSH=1` (experiment, off by default until measured): where the addresses aren't
-/// fixed, programs take them as start values (push constants, `rdna::translate::set_base_push`)
-/// instead of reading them from their data's header: no address in programs or their keys.
+/// Where the addresses aren't fixed, programs take them as start values (push constants,
+/// `rdna::translate::set_base_push`) instead of reading them from their data's header: no address
+/// in programs or their keys. By default on Vulkan; `DS_BASE_PUSH=0`: from their header.
 fn base_push_wanted() -> bool {
-    std::env::var("DS_BASE_PUSH").is_ok_and(|v| v == "1")
+    ways(None, std::env::var("DS_BASE_PUSH").ok().as_deref()).1
 }
 
 /// How the bases are pushed on a driver: long programs keep their header reads anew on RADV, whose
@@ -234,6 +245,14 @@ mod tests {
         assert!(replay_for(true, nvidia, true, false));
         // DS_FIXED_ADDRS=0: off everywhere.
         assert!(!replay_for(false, radv, false, false));
+    }
+
+    #[test]
+    fn start_values_are_the_default_and_fixed_addresses_are_asked_for_by_name() {
+        assert_eq!(ways(None, None), (false, true));
+        assert_eq!(ways(Some("1"), None), (true, true));
+        assert_eq!(ways(Some("0"), Some("0")), (false, false));
+        assert_eq!(ways(Some("bench"), Some("1")), (false, true));
     }
 
     #[test]
