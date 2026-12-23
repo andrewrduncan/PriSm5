@@ -10,7 +10,8 @@
 //! * Any other FS-relative instruction (PS5 libc stores error codes with
 //!   `mov dword ptr fs:[28h], imm32`) jumps to a generic trampoline that
 //!   executes it against the guest thread pointer (`fs_trampoline`); forms
-//!   that cannot be rewritten are listed at load time.
+//!   that cannot be rewritten are listed at load time. One shorter than the
+//!   jump takes the instructions after it along (`followers`).
 //! * Diagnostic hooks (`DS_TEXT_HOOK`): a `jmp` to a trampoline that saves the
 //!   registers, calls a host function with them, replays the displaced
 //!   instructions and jumps back (`hook`).
@@ -114,11 +115,13 @@ impl<'a> Patcher<'a> {
     /// the instruction does not use, executes the instruction with that
     /// register as the base (FS prefix dropped), restores the scratch register
     /// and jumps back. Flags are untouched (lea/push/pop/mov/jmp only) and the
-    /// System V red zone below rsp is skipped before pushing.
-    fn fs_trampoline(&mut self, ins: &Instruction) -> Result<(), String> {
+    /// System V red zone below rsp is skipped before pushing. The instructions
+    /// `after` it, which the jump covers too, run in the trampoline behind it.
+    fn fs_trampoline(&mut self, ins: &Instruction, after: &[Instruction]) -> Result<(), String> {
         use iced_x86::{BlockEncoder, BlockEncoderOptions, Code, FlowControl, InstructionBlock, InstructionInfoFactory, MemoryOperand};
-        if ins.len() < 5 {
-            return Err(format!("{} bytes: too short for a jump", ins.len()));
+        let len = ins.len() + after.iter().map(|i| i.len()).sum::<usize>();
+        if len < 5 {
+            return Err(format!("{len} bytes: too short for a jump"));
         }
         if ins.flow_control() != FlowControl::Next {
             return Err("control-flow instruction".into());
@@ -185,7 +188,9 @@ impl<'a> Patcher<'a> {
         list.push(rewritten);
         list.push(e(Instruction::with1(Code::Pop_r64, scratch))?);
         list.push(e(Instruction::with2(Code::Lea_r64_m, Register::RSP, MemoryOperand::with_base_displ(Register::RSP, 0x80)))?);
-        list.push(e(Instruction::with_branch(Code::Jmp_rel32_64, ins.next_ip()))?);
+        // (The encoder gives branches and RIP-relative operands their distance from here.)
+        list.extend_from_slice(after);
+        list.push(e(Instruction::with_branch(Code::Jmp_rel32_64, ins.ip() + len as u64))?);
         let at = self.tramp_base + self.tramp_used as u64;
         let enc = BlockEncoder::encode(64, InstructionBlock::new(&list, at), BlockEncoderOptions::NONE).map_err(|e| e.to_string())?;
         let t = self.emit_trampoline(&enc.code_buffer).ok_or("trampoline space exhausted")?;
@@ -193,13 +198,38 @@ impl<'a> Patcher<'a> {
         let j = enc_jmp(ins.ip(), t).ok_or("trampoline out of rel32 range")?;
         let off = (ins.ip() - self.base) as usize;
         self.image[off..off + 5].copy_from_slice(&j);
-        for b in &mut self.image[off + 5..off + ins.len()] {
-            *b = 0xCC; // never executed: control returns to next_ip
+        for b in &mut self.image[off + 5..off + len] {
+            *b = 0xCC; // never executed: control returns behind them
         }
         Ok(())
     }
 
-    fn handle_fs(&mut self, ins: &Instruction, range: (u64, u64), stats: &mut PatchStats, fmt: &mut iced_x86::FastFormatter) {
+    /// The instructions after `ins` that a 5-byte jump in its place covers too, `code` being its
+    /// function's at `ip`. Madden 27's stack guards read `fs:[rbx]` in four bytes and store the
+    /// value, or compare it and branch. Refused: calls (their return address would lie in the
+    /// trampoline), jumps and returns, another FS access, and a function with a branch to one of
+    /// the covered instructions.
+    fn followers(ins: &Instruction, code: &[u8], ip: u64) -> Result<Vec<Instruction>, String> {
+        let mut after: Vec<Instruction> = Vec::new();
+        let end = |after: &[Instruction]| after.last().unwrap_or(ins).next_ip();
+        let mut dec = Decoder::with_ip(64, &code[(ins.next_ip() - ip) as usize..], ins.next_ip(), DecoderOptions::NONE);
+        while end(&after) < ins.ip() + 5 {
+            let i = if dec.can_decode() { dec.decode() } else { Instruction::default() };
+            if i.is_invalid() || !matches!(i.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch) || i.segment_prefix() == Register::FS || has_fs_mem(&i) {
+                return Err(format!("{} bytes: too short for a jump, and the next instruction cannot be moved", ins.len()));
+            }
+            after.push(i);
+        }
+        let covered = ins.ip() + 1..end(&after);
+        for i in Decoder::with_ip(64, code, ip, DecoderOptions::NONE).iter() {
+            if i.op_count() > 0 && i.op0_kind() == OpKind::NearBranch64 && covered.contains(&i.near_branch64()) {
+                return Err(format!("{} bytes: too short for a jump, and a branch leads behind it", ins.len()));
+            }
+        }
+        Ok(after)
+    }
+
+    fn handle_fs(&mut self, ins: &Instruction, code: &[u8], range: (u64, u64), stats: &mut PatchStats, fmt: &mut iced_x86::FastFormatter) {
         let rel = ins.ip() - self.base;
         let off = rel as usize;
         let len = ins.len();
@@ -250,7 +280,8 @@ impl<'a> Patcher<'a> {
         }
         let mut text = String::new();
         fmt.format(ins, &mut text);
-        match self.fs_trampoline(ins) {
+        let after = if len < 5 { Self::followers(ins, code, self.base + range.0) } else { Ok(Vec::new()) };
+        match after.and_then(|after| self.fs_trampoline(ins, &after)) {
             Ok(()) => stats.fs_tramp += 1,
             Err(why) => {
                 // Not patched: usually bytes that are not instructions (decoder
@@ -434,7 +465,7 @@ impl<'a> Patcher<'a> {
                 }
             }
             for s in fs_sites {
-                self.handle_fs(&s, (start, end), stats, &mut fmt);
+                self.handle_fs(&s, &code, (start, end), stats, &mut fmt);
             }
             for rel in sys_sites {
                 let off = rel as usize;
@@ -527,6 +558,63 @@ mod linux_tests {
         tls::set(0, previous);
         assert_eq!(result, tp);
         assert_eq!(tcb[5] as u32, 0xa0020307);
+    }
+
+    /// Runs `code` as a guest function with a thread block whose word at 28h is `guard`.
+    fn run_patched(code: &[u8], guard: u64) -> u64 {
+        let area = vm::Reservation::new_at(0, 8192).unwrap();
+        area.protect(0, 8192, vm::READ | vm::WRITE).unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(area.base() as *mut u8, 8192) };
+        bytes[..code.len()].copy_from_slice(code);
+        let (image, tramp) = bytes.split_at_mut(4096);
+        let mut p = Patcher { image, base: area.base() as u64, tls_slot_disp: teb_tls_slot_offset(0), tramp_base: area.base() as u64 + 4096, tramp, tramp_used: 0 };
+        let mut stats = PatchStats::default();
+        p.patch_functions(&[(0, code.len() as u64)], &mut stats);
+        assert!(stats.fs_unknown.is_empty() && stats.fs_tramp == 2, "{stats:?}");
+        area.protect(0, 8192, vm::READ | vm::EXEC).unwrap();
+        let mut tcb = [0u64; 16];
+        tcb[0] = tcb.as_ptr() as u64;
+        tcb[5] = guard;
+        let previous = tls::get(0);
+        tls::set(0, tcb[0]);
+        let f: guest_ty!(unsafe fn() -> u64) = unsafe { std::mem::transmute(area.base()) };
+        let result = unsafe { f() };
+        tls::set(0, previous);
+        result
+    }
+
+    /// A stack guard as Madden 27 has it: 7 where the guard is whole, 1 where it is not.
+    #[test]
+    fn a_short_fs_access_takes_the_next_instruction_along() {
+        let guarded = |between: &[u8]| {
+            let mut c = vec![0x53, 0xbb, 0x28, 0, 0, 0]; // push rbx; mov ebx,28h
+            c.extend([0x64, 0x48, 0x8b, 0x03, 0x48, 0x89, 0x44, 0x24, 0xf8, 0x31, 0xc0]); // mov rax,fs:[rbx]; mov [rsp-8],rax; xor eax,eax
+            c.extend([0x48, 0x8b, 0x44, 0x24, 0xf8]); // mov rax,[rsp-8]
+            c.extend(between);
+            c.extend([0x64, 0x48, 0x33, 0x03, 0x75, 0x07]); // xor rax,fs:[rbx]; jne bad
+            c.extend([0xb8, 7, 0, 0, 0, 0x5b, 0xc3]); // mov eax,7; pop rbx; ret
+            c.extend([0xb8, 1, 0, 0, 0, 0x5b, 0xc3]); // bad: mov eax,1; pop rbx; ret
+            c
+        };
+        assert_eq!(run_patched(&guarded(&[]), 0x1234_5678_9abc_def0), 7);
+        assert_eq!(run_patched(&guarded(&[0x48, 0xff, 0xc0]), 0x1234_5678_9abc_def0), 1); // inc rax
+    }
+
+    #[test]
+    fn a_short_fs_access_stays_where_the_next_instruction_cannot_move() {
+        let left = |code: &[u8]| {
+            let (mut image, mut tramp) = (code.to_vec(), [0; 256]);
+            let mut p = Patcher { image: &mut image, base: 0x10000, tls_slot_disp: teb_tls_slot_offset(0), tramp_base: 0x20000, tramp: &mut tramp, tramp_used: 0 };
+            let mut stats = PatchStats::default();
+            p.patch_functions(&[(0, code.len() as u64)], &mut stats);
+            assert_eq!(image, code);
+            stats.fs_unknown.len()
+        };
+        // jne to the store behind mov rax,fs:[rbx]; a return and a call behind it; the end of the function.
+        assert_eq!(left(&[0x75, 0x04, 0x64, 0x48, 0x8b, 0x03, 0x48, 0x89, 0x44, 0x24, 0xf8, 0xc3]), 1);
+        assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03, 0xc3]), 1);
+        assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03, 0xe8, 0, 0, 0, 0, 0xc3]), 1);
+        assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03]), 1);
     }
 
     #[test]
