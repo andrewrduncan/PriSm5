@@ -4674,6 +4674,19 @@ fn patient_import(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
 
 const PATIENT_BUDGET_MS: u64 = 50;
 
+/// `DS_RACED_HOME=1` (diagnosis): written bindings take the raced path's home at once (the
+/// binding site), its stores then reach guest memory only by the homes' write-back.
+fn raced_home_test() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_RACED_HOME").is_ok_and(|v| v == "1");
+        if on {
+            crate::warn!("gpu: DS_RACED_HOME=1: written buffers are homed as raced imports' are (diagnosis)");
+        }
+        on
+    })
+}
+
 /// [`patient_import`]: got it, gave up, longest wait (us).
 static PATIENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -26101,8 +26114,17 @@ impl Exec {
                         // A written buffer whose import mapping changes met on every try can't be copied
                         // (its stores would be lost): tried again over its own pages, bounded
                         // (`patient_import`). A stutter once against a title waiting for ever.
-                        if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written && import_miss_over(base, size) == Some(ImportMiss::Raced) {
-                            span = patient_import(base, size);
+                        // (`DS_RACED_HOME=1`, diagnosis: every sized written binding outside homes and the
+                        // mirror goes the way of one mapping changes met on every try, home first, so
+                        // that the path's stores are seen reaching guest memory in a game that runs.)
+                        let forced = raced_home_test() && sized && span.is_some() && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written;
+                        if forced {
+                            span = None;
+                        }
+                        if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() && found.tr.plan.resources[i].written && (forced || import_miss_over(base, size) == Some(ImportMiss::Raced)) {
+                            if !forced {
+                                span = patient_import(base, size);
+                            }
                             // Still none: a video-memory home of its range (copied in, written back
                             // after the batch, `homes`), as R2 2026-12-23: never zeros for mapped memory.
                             if span.is_none() && super::homes::create(base, size) {
