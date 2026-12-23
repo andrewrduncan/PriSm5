@@ -161,8 +161,8 @@ fn inline_int(op: u16) -> Option<u32> {
 /// The instructions a function's flow reaches from its first word: fall-through and branch
 /// targets, ending at returns and jumps (`s_setpc_b64`, `s_branch`) and program ends, in address
 /// order; a jump to an address made from `s_getpc_b64` is followed too (`static_target`; one
-/// through a table is not). None when a reached word does not decode, a branch's target lies
-/// outside `words`, or the flow runs past their end.
+/// through a table is not), and so is a call's target within `words`. None when a reached word does
+/// not decode, a branch's target lies outside `words`, or the flow runs past their end.
 pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
     let mut seen = std::collections::BTreeMap::new();
     let mut todo = vec![0usize];
@@ -183,7 +183,8 @@ pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
             }
             let name = inst.name();
             if name == Some("s_call_b64") {
-                todo.push((next as i64 + inst.simm16() as i16 as i64).try_into().ok().filter(|&t| t < words.len())?);
+                // (A helper outside `words`, before the function for one, is not followed.)
+                todo.extend(usize::try_from(next as i64 + inst.simm16() as i16 as i64).ok().filter(|&t| t < words.len()));
             }
             let computed = name == Some("s_setpc_b64");
             let stop = matches!(name, Some("s_setpc_b64" | "s_branch" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
@@ -303,6 +304,8 @@ mod tests {
         // A function it calls by a relative call lies behind it: 0: s_call_b64 s[2:3], 2 ;
         // 1: s_setpc_b64 s[30:31] ; 2: data ; 3: s_setpc_b64 s[2:3]
         assert_eq!(callee_words(&[0xBB02_0002, 0xBE80_201E, 0xE403_0010, 0xBE80_2002, 0]), Some(4));
+        // One before it is not part of its words: 0: s_call_b64 s[2:3], -3 ; 1: s_setpc_b64 s[30:31]
+        assert_eq!(callee_words(&[0xBB02_FFFD, 0xBE80_201E, 0xE403_0010]), Some(2));
         assert_eq!(callee_words(&[0xBF80_0000]), None);
     }
 
