@@ -14338,6 +14338,11 @@ impl Images {
         self.grow_layers(key, key.layers)?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.volume_guest_span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, volume, layout, mip_gens, block_gen, overwritten, writer);
+        // (Indexed as it was made anew, before its spans were known again.)
+        #[cfg(target_os = "linux")]
+        if let Some(index) = self.native_buffer_spans.as_mut() {
+            index.insert(key.base, i.native_overlap_span(), key);
+        }
         let moved = !<hal::B as hal::Backend>::in_system(&i.mem);
         PROMOTE_WENT[if moved { 2 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if moved {
@@ -17463,7 +17468,9 @@ mod promote_tests {
                 im.one_shot(|cmd| {
                     hal::Cmd::raw(cmd).copy_buffer_to_image(src, image, hal::Layout::General, &regions);
                 });
-                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, volume_guest_span: 0, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, volume_guest_span: size * 4, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
+                #[cfg(target_os = "linux")]
+                assert!(indexed_native_buffers_alias_images_locked(im, &[], &[]).is_none());
                 open.store(1, SeqCst);
                 assert!(!im.promote_image(k).unwrap(), "a batch is open");
                 assert!(im.map[&k].image == image);
@@ -17476,6 +17483,8 @@ mod promote_tests {
                 let i = &im.map[&k];
                 assert!(i.image != image && !<hal::B as hal::Backend>::in_system(&i.mem));
                 assert_eq!((i.write_gen, i.span, i.writer, i.gpu_written), (7, size, 5, true));
+                #[cfg(target_os = "linux")]
+                assert!(im.native_buffer_spans.as_ref().unwrap().find_overlap(k.base + size * 4 - 4, 4, |o| o == k).is_some(), "indexed with its whole span");
                 let new = i.image;
                 im.one_shot(|cmd| {
                     hal::Cmd::raw(cmd).copy_image_to_buffer(new, hal::Layout::General, dst, &regions);
