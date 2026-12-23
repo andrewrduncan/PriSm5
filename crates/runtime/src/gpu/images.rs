@@ -15598,7 +15598,7 @@ impl Images {
         }
         let vkey = attachment_view_key(key.format, 0, 0);
         let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
-        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height })
+        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height, layers: 1 })
     }
 
     #[cfg(target_os = "linux")]
