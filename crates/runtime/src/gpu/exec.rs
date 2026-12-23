@@ -10315,6 +10315,41 @@ mod float_modes_tests {
 mod span_lookup_tests {
     use super::*;
 
+    /// Two mappings side by side that go on in the direct memory are one piece of one import. A
+    /// change of either drops that import, wherever in it the changed one lies: the card must not
+    /// reach pages that belong to someone else by then.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn an_import_over_two_joined_views_is_dropped_with_either() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let half = (0x1_0000u64).next_multiple_of(PAGE);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 2 * half, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        for changed in 0..2 {
+            let a = crate::mem::MMAP_BASE + 0x4000_0000 + changed * 0x1000_0000;
+            for i in 0..2 {
+                MEM.lock().map(a + i * half, half, VmaKind::Direct, prot, phys + i * half, 0, "joined views test").unwrap();
+            }
+            let pieces = crate::platform::os::section_pieces(a as usize, 2 * half as usize).unwrap();
+            assert_eq!(pieces.len(), 1, "one piece of the section");
+            let (_, start, end) = span(a, 2 * half).expect("an import over both");
+            assert!(start <= a && a + 2 * half <= end);
+            let covering = || spans_read().iter().filter(|s| s.valid && s.start < a + 2 * half && a < s.end).map(|s| (s.start, s.end)).collect::<Vec<_>>();
+            assert!(!covering().is_empty());
+
+            let (gone, kept) = (a + changed * half, a + (1 - changed) * half);
+            MEM.lock().unmap_range(gone, gone + half);
+            assert!(span(a, 2 * half).is_none(), "nothing is imported over an unmapped half");
+            assert!(covering().iter().all(|&(s, e)| e <= gone || gone + half <= s), "an import still reaches the unmapped half: {:x?}", covering());
+            let (_, s, e) = span(kept, half).expect("the other half, imported again");
+            assert!(e <= gone || gone + half <= s, "{s:#x}..{e:#x} over the unmapped half");
+            MEM.lock().unmap_range(kept, kept + half);
+        }
+    }
+
     #[test]
     fn a_known_import_is_found_for_any_range_inside_it() {
         let (w, b) = (window_bytes(), hal::Buffer::default());
