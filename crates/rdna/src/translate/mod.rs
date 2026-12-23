@@ -824,6 +824,18 @@ pub const PT_MISS_SHIFT: u32 = 16;
 /// per region, as [`PT_REGIONS`]'s, from this many bytes into the feedback words, set to 1. The
 /// runtime pages in every region so reported, not only the last address.
 pub const PT_MISS_REGIONS: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
+/// Set in a directory entry (`PT_DIR`; a leaf's address, its low bits free): the runtime knows
+/// that programs read the block. A program that finds it clear, and the page's entry in the leaf
+/// mapped, stores the block's number (guest address >> `PT_DIR_SHIFT`) into its slot of
+/// [`PT_BLOCK_READS`], so reads outside the span cost that only until the runtime has looked. (Not
+/// [`PT_KNOWN`]: with direct walks a directory entry meets the fast path's test of that bit.)
+pub const PT_BLOCK_READ: u64 = 4;
+/// Byte offset into the feedback words of [`PT_BLOCK_SLOTS`] u32: the last block read outside the
+/// span whose directory entry lacked [`PT_BLOCK_READ`], by its number modulo the slots (0: none
+/// since the runtime took it; block 0 has no leaf).
+pub const PT_BLOCK_READS: u64 = PT_MISS_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
+/// (A power of two.)
+pub const PT_BLOCK_SLOTS: u64 = 256;
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
@@ -10192,6 +10204,47 @@ pub(crate) mod tests {
         spec.pt_linear = true;
         let b = translate(&code, &plan, &spec).unwrap();
         assert_eq!(atomics(&a.spirv), atomics(&b.spirv) + 2, "with the table / linear");
+    }
+
+    /// The buffer load of `gpu_resolved_loads_report_misses_past_their_first_page` (`Spec::gpu_res`),
+    /// for tests elsewhere: code and spec.
+    fn gpu_resolved_load_program() -> (Vec<crate::Inst>, crate::analysis::Plan, Spec) {
+        let words = [0xE030_2000, 0x8000_0100, 0xE070_2000, 0x8001_0100, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.addresses = true;
+        let r = plan.resources.iter().position(|r| r.read && !r.written).expect("the loaded buffer");
+        spec.gpu_res = 1 << r;
+        (code, plan, spec)
+    }
+
+    /// A read through the table outside its span reports its 2 MiB block (`PT_BLOCK_READS`), so
+    /// the runtime keeps what programs read there (R3's F1 outside the span, 2026-12-23); a
+    /// linear table has no directory and reports none.
+    #[test]
+    fn reads_outside_the_span_report_their_block() {
+        let (code, plan, mut spec) = gpu_resolved_load_program();
+        // (A 64-bit OpConstant of the slots' offset.)
+        let has = |w: &[u32], v: u64| {
+            let mut i = 5;
+            while i < w.len() {
+                let n = (w[i] >> 16).max(1) as usize;
+                if w[i] & 0xFFFF == 43 && n == 5 && (w[i + 3] as u64 | (w[i + 4] as u64) << 32) == v {
+                    return true;
+                }
+                i += n;
+            }
+            false
+        };
+        let a = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&a.spirv).unwrap();
+        assert!(has(&a.spirv, PT_BLOCK_READS));
+        spec.pt_linear = true;
+        let b = translate(&code, &plan, &spec).unwrap();
+        assert!(!has(&b.spirv, PT_BLOCK_READS));
     }
 
     /// A program of one store each of 1, 2, 3 and 4 dwords, a byte and a short, through s[0:3].

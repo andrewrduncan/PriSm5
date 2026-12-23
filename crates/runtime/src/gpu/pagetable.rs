@@ -22,7 +22,7 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_REGIONS, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_BLOCK_READ, PT_BLOCK_READS, PT_BLOCK_SLOTS, PT_MISSES, PT_MISS_REGIONS, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -43,8 +43,8 @@ const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_MISS_REGIONS + 4 * REGIONS as u64;
-const _: () = assert!(PT_MISS_REGIONS == PT_REGIONS + 4 * REGIONS as u64);
+const FEEDBACK_BYTES: u64 = PT_BLOCK_READS + 4 * PT_BLOCK_SLOTS;
+const _: () = assert!(PT_MISS_REGIONS == PT_REGIONS + 4 * REGIONS as u64 && PT_BLOCK_READS == PT_MISS_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -98,7 +98,7 @@ fn regions_of(start: u64, end: u64) -> std::ops::Range<usize> {
 /// names such memory, so nothing stamps its import window as used: `exec::window_cold` asks here.
 pub(super) fn programs_read(start: u64, end: u64, flips: u32) -> bool {
     let now = flip_now();
-    regions_of(start, end).any(|r| read_lately(READ_AT[r].load(Ordering::Relaxed), now, flips))
+    regions_of(start, end).any(|r| read_lately(READ_AT[r].load(Ordering::Relaxed), now, flips)) || blocks_read(start, end, now, flips)
 }
 
 /// Tests: the region of guest `a` was read at flip `at` (0: never).
@@ -116,7 +116,11 @@ fn reads_line() -> String {
         ever += 1;
         lately += read_lately(a, now, 0) as u32;
     }
-    format!("    regions read through the table: {ever} ever, {lately} in the last {} flips\n", 2 * ASK_FLIPS)
+    let (bever, blately) = {
+        let m = BLOCKS_READ.lock();
+        (m.len(), m.values().filter(|&&(at, _)| read_lately(at, now, 0)).count())
+    };
+    format!("    regions read through the table: {ever} ever, {lately} in the last {} flips; blocks of 2 MiB outside its span: {bever} ever, {blately} lately\n", 2 * ASK_FLIPS)
 }
 
 #[cfg(test)]
@@ -153,6 +157,122 @@ fn an_asked_regions_entries_lose_only_the_known_bit() {
     assert_eq!(e, [0x1000 | PT_KNOWN | PT_IN_MIRROR, 0, 0x3000 | PT_KNOWN]);
 }
 
+/// Blocks outside the table's span (2 MiB, `PT_DIR_SHIFT`) programs reported reading: the flip of
+/// the last report, and whether their directory entry says so now (`PT_BLOCK_READ`). Outside the
+/// span no region is known, so without these a heap read only through the table was dropped at
+/// every trim age, read as zeros and imported again on the misses (R3's F1, NBA 2K27's heaps at
+/// 8 TiB, 2026-12-23).
+static BLOCKS_READ: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, (u32, bool)>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether programs reported reading a block of guest [start, end) outside the span in the last
+/// `flips` flips (as of flip `now`).
+fn blocks_read(start: u64, end: u64, now: u32, flips: u32) -> bool {
+    let parts = blocks(start, end.saturating_sub(start));
+    if parts.is_empty() {
+        return false;
+    }
+    let m = BLOCKS_READ.lock();
+    !m.is_empty() && parts.iter().any(|p| m.get(&p.0).is_some_and(|&(at, _)| read_lately(at, now, flips)))
+}
+
+/// The directory entry updates for `reports` (blocks read, from `PT_BLOCK_READS`) and for the
+/// blocks whose turn it is to be asked again at flip `now`: stamps them in `read`, and gives each
+/// changed block's entry, `leaf_at` naming its leaf's address (blocks without one are left).
+fn block_updates(read: &mut std::collections::HashMap<u64, (u32, bool)>, reports: &[u64], now: u32, leaf_at: impl Fn(u64) -> Option<u64>) -> Vec<Run> {
+    let mut runs = Vec::new();
+    for &b in reports {
+        let Some(leaf) = leaf_at(b) else { continue };
+        let e = read.entry(b).or_insert((0, false));
+        e.0 = now.max(1);
+        if !e.1 {
+            e.1 = true;
+            runs.push(Run::table(PT_DIR / 8 + b, 1, leaf | PT_BLOCK_READ));
+        }
+    }
+    // (Each at its own flip of `ASK_FLIPS`, so that a level's blocks are not all asked at once.)
+    for (&b, e) in read.iter_mut() {
+        if e.1 && now.wrapping_add(b as u32) % ASK_FLIPS == 0 && !reports.contains(&b) {
+            if let Some(leaf) = leaf_at(b) {
+                e.1 = false;
+                runs.push(Run::table(PT_DIR / 8 + b, 1, leaf));
+            }
+        }
+    }
+    runs
+}
+
+/// Entry `k` of a run into the directory or a leaf (`Run`): a page's device address without
+/// flags, or 0; a directory entry is a leaf's address with its own flag, `PT_BLOCK_READ`, as given.
+fn other_word(buf: u32, first: u64, k: u64, dev: u64) -> u64 {
+    if dev == 0 {
+        0
+    } else if buf == 0 && first >= PT_DIR / 8 {
+        dev
+    } else {
+        (dev + k * PAGE) & !PT_FLAGS
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_blocks_directory_entry_says_it_is_read_until_its_turn_to_be_asked_again() {
+    let mut read = std::collections::HashMap::new();
+    let leaf = |b: u64| (b != 7).then_some(0xffff_8000_0000_0000 + b * 4096);
+    let (b, now) = (0x4000u64, 1000u32);
+    let runs = block_updates(&mut read, &[b, 7], now, leaf);
+    assert_eq!(runs.len(), 1, "no leaf: nothing to say it in");
+    assert_eq!((runs[0].first, runs[0].dev), (PT_DIR / 8 + b, leaf(b).unwrap() | PT_BLOCK_READ));
+    assert_eq!(other_word(runs[0].buf, runs[0].first, 0, runs[0].dev), leaf(b).unwrap() | PT_BLOCK_READ, "the flag reaches the table");
+    assert_eq!(other_word(1, 5, 2, 0x1000_0003), 0x1000_2000, "a leaf's entries carry no flags");
+    assert!(block_updates(&mut read, &[b], now + 1, leaf).is_empty(), "reported again before the entry changed: a stamp only");
+    assert_eq!(read[&b].0, now + 1);
+    let turn = (0..ASK_FLIPS).map(|f| now + 2 + f).find(|&f| f.wrapping_add(b as u32) % ASK_FLIPS == 0).unwrap();
+    assert!(block_updates(&mut read, &[], turn - 1, leaf).is_empty());
+    let asked = block_updates(&mut read, &[], turn, leaf);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].dev, leaf(b).unwrap(), "asked again: the flag goes");
+    assert!(!read[&b].1 && read[&b].0 == now + 1, "the stamp stays until a read reports");
+    assert_eq!(block_updates(&mut read, &[b], turn + 3, leaf)[0].dev, leaf(b).unwrap() | PT_BLOCK_READ);
+}
+
+#[cfg(test)]
+#[test]
+fn memory_outside_the_span_programs_read_is_read_until_they_stop() {
+    let a = 0x800_0000_0000u64 + (3 << PT_DIR_SHIFT);
+    let w = 64u64 << 20;
+    let b = (a + w / 2) >> PT_DIR_SHIFT;
+    assert!(!blocks_read(a, a + w, 5000, 600));
+    BLOCKS_READ.lock().insert(b, (4500, true));
+    assert!(blocks_read(a, a + w, 5000, 600) && !blocks_read(a + w, a + 2 * w, 5000, 600));
+    assert!(blocks_read(a, a + w, 4500 + 599, 600) && !blocks_read(a, a + w, 4500 + 600, 600), "until no read was seen for the age");
+    assert!(!blocks_read(PT_BASE, PT_BASE + w, 5000, 600), "inside the span: the regions' business");
+    BLOCKS_READ.lock().remove(&b);
+}
+
+/// Once a flip: the blocks outside the span programs reported reading (`PT_BLOCK_READS`), taken.
+fn note_blocks(t: &Table, now: u32) {
+    let mut reports = Vec::new();
+    for k in 0..PT_BLOCK_SLOTS as usize {
+        // SAFETY: host-visible words the shaders store block numbers into.
+        let w = unsafe { std::sync::atomic::AtomicU32::from_ptr(t.feedback.add(PT_BLOCK_READS as usize / 4 + k)) };
+        let b = w.load(Ordering::Relaxed);
+        if b != 0 {
+            w.store(0, Ordering::Relaxed);
+            reports.push(b as u64);
+        }
+    }
+    let mut read = BLOCKS_READ.lock();
+    if reports.is_empty() && read.is_empty() {
+        return;
+    }
+    // (Lock order: the leaves, then the queue.)
+    let l = LEAVES.lock();
+    let runs = block_updates(&mut read, &reports, now, |b| l.of.get(&b).map(|&x| l.pools[(x / POOL_LEAVES) as usize].1 + x % POOL_LEAVES * LEAF * 8));
+    if !runs.is_empty() {
+        PENDING.lock().extend(runs);
+    }
+}
+
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and
 /// their pages are checked and read in the mirror (`point_at_mirror`). A known region's entries stop
 /// saying so once in `ASK_FLIPS` flips, until a read reports it again: when it was last read
@@ -160,6 +280,7 @@ fn an_asked_regions_entries_lose_only_the_known_bit() {
 pub fn note_regions() {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
     let now = flip_now();
+    note_blocks(t, now);
     for (k, w) in KNOWN.iter().enumerate() {
         for b in 0..64.min(REGIONS - k * 64) {
             let r = k * 64 + b;
@@ -931,9 +1052,9 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
             at += b - a;
         }
         for &Run { buf, first, n, dev } in &others {
-            // (The directory, or a leaf: no flags, so no copy of them is kept.)
+            // (The directory, or a leaf: no copy of them is kept.)
             for k in 0..n {
-                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
+                words.add((at + k) as usize).write(other_word(buf, first, k, dev));
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
@@ -1657,6 +1778,25 @@ mod tests {
         hal::destroy_cmd_pool(pool);
         hal::destroy_timeline(gate);
         hal::free_buffer(src, src_mem);
+    }
+
+    /// The driver takes a program that reads through the table, with the report of blocks read
+    /// outside its span (`rdna`'s `report_block`; spirv-val is not on every machine).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_program_reporting_blocks_outside_the_span_compiles() {
+        super::super::vk::init().unwrap();
+        use rdna::translate::{ResSpec, Spec};
+        // buffer_load_dword v1, v0, s[0:3] idxen; buffer_store_dword v1, v0, s[4:7] idxen.
+        let insts = rdna::decode_program(&[0xE030_2000, 0x8000_0100, 0xE070_2000, 0x8001_0100, 0xbf81_0000]).unwrap();
+        let plan = rdna::analysis::analyze(&insts, 8, 0);
+        let mut spec = Spec { user_sgprs: 8, addresses: true, ..Spec::compute([64, 1, 1]) };
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.gpu_res = 1 << plan.resources.iter().position(|r| r.read && !r.written).expect("the loaded buffer");
+        let out = rdna::translate::translate(&insts, &plan, &spec).expect("translates");
+        let t = super::super::shaders::translated_for_test(&insts, out, plan, spec);
+        super::super::exec::store_compute_pipeline(&t).expect("compiles");
     }
 
     /// Guest ranges outside the table's span are cut at 2 MiB blocks and at the span; inside it
