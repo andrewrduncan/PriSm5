@@ -326,7 +326,7 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
     if tr.base.is_some() && tr.spec.pt_linear {
         tr.base = Some(pt);
     } else if tr.base.is_some() {
-        let k = tr.u64c(super::BLOCK_TABLE);
+        let k = tr.u64c(super::block_table());
         tr.base = Some(e(tr.b.i_sub(u64t, None, pt, k))?);
     }
     if super::mirror_pages() {

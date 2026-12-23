@@ -794,12 +794,82 @@ pub const PT_DIR_SHIFT: u32 = 21;
 /// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
 pub const PT_SPACE: u64 = 1 << 43;
 
-/// Where the zero page and the guest page table lie from the mirror's first byte on
-/// (`gpu::block`): one reservation holds all three, so its address alone reaches them. The mirror
-/// is guest [PT_BASE, PT_END) at guest offsets; the zero page lies right behind it, the table 2 MiB
-/// on (at the same place within a large page as the zero page).
-pub const BLOCK_ZERO: u64 = PT_END - PT_BASE;
-pub const BLOCK_TABLE: u64 = BLOCK_ZERO + (2 << 20);
+/// The block (`gpu::block`): one reservation that holds the mirror, behind it the zero page
+/// ([`block_zero`]) and 2 MiB on the guest page table ([`block_table`]), so that its address alone
+/// reaches all three. It comes in two sizes, one a session ([`set_block_packed`]): the mirror holds
+/// all of guest [PT_BASE, PT_END) at guest offsets, or, for a driver that makes no buffer so large,
+/// only the two areas titles use, the second right behind the first ([`mirror_offset`]). What lies in
+/// neither goes through the page table alone, as memory past PT_END does.
+///
+/// The areas, as offsets from PT_BASE: the system's area (from PT_BASE on, 22 GiB) and the
+/// application's (from 64 GiB on, 20 GiB; titles map there by addresses of their own).
+#[cfg(not(target_os = "macos"))]
+pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, 22 << 30), (0x10_0000_0000 - PT_BASE, 20 << 30)];
+/// (macOS: the whole span is 32 GiB, one area.)
+#[cfg(target_os = "macos")]
+pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, PT_END - PT_BASE), (PT_END - PT_BASE, 0)];
+/// How far the second area lies below its guest offset in the packed mirror.
+pub const MIRROR_MOVED: u64 = MIRROR_AREAS[1].0 - MIRROR_AREAS[0].1;
+const _: () = assert!(MIRROR_AREAS[0].0 == 0 && MIRROR_AREAS[1].0 >= MIRROR_AREAS[0].1 && MIRROR_AREAS[1].0 + MIRROR_AREAS[1].1 <= PT_END - PT_BASE);
+
+static BLOCK_PACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the session's block be the small one. Before the first translation and the first use of the
+/// mirror; part of every program's key.
+pub fn set_block_packed(on: bool) {
+    BLOCK_PACKED.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub fn block_packed() -> bool {
+    #[cfg(test)]
+    if let Some(b) = TEST_BLOCK_PACKED.with(|c| c.get()) {
+        return b;
+    }
+    BLOCK_PACKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's session setting for [`block_packed`] on its own thread.
+    static TEST_BLOCK_PACKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the mirror holds the byte `rel` past PT_BASE, None where it doesn't. The one place that
+/// says so to the runtime; programs and kernels work out the same ([`mem::mirror_place`] and the
+/// write-back's `build_scatter`), and the tests hold the three against each other.
+#[inline]
+pub fn mirror_offset(rel: u64) -> Option<u64> {
+    if !block_packed() {
+        return (rel < PT_END - PT_BASE).then_some(rel);
+    }
+    let [(_, first), (at, second)] = MIRROR_AREAS;
+    if rel < first {
+        Some(rel)
+    } else if rel.wrapping_sub(at) < second {
+        Some(rel - MIRROR_MOVED)
+    } else {
+        None
+    }
+}
+
+/// The byte past PT_BASE that the mirror's byte `off` holds ([`mirror_offset`]'s inverse).
+#[inline]
+pub fn mirror_rel(off: u64) -> u64 {
+    if block_packed() && off >= MIRROR_AREAS[0].1 { off + MIRROR_MOVED } else { off }
+}
+
+/// The mirror's size, and so the zero page's place in the block.
+#[inline]
+pub fn block_zero() -> u64 {
+    if block_packed() { MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1 } else { PT_END - PT_BASE }
+}
+
+/// The page table's place in the block (at the same place within a large page as the zero page).
+#[inline]
+pub fn block_table() -> u64 {
+    block_zero() + (2 << 20)
+}
 
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
@@ -1239,7 +1309,7 @@ impl Spec {
         // (Where it's pushed: the layout, not an address, so one key serves every start; and
         // the long programs' way, which depends on the driver.)
         if let Some(b) = base_push() {
-            (0x4250_5348u32, BASE_PUSH_OFFSET, BLOCK_ZERO, BLOCK_TABLE, b).hash(state);
+            (0x4250_5348u32, BASE_PUSH_OFFSET, block_zero(), block_table(), b).hash(state);
         }
         if self.bvh_hw {
             0x4256_4857u32.hash(state);
@@ -1616,8 +1686,8 @@ pub fn has_fixed_addresses() -> bool {
 }
 
 /// Bytes of a program's push constants that hold the block's device address where the session
-/// pushes it ([`set_base_push`]): the mirror's first byte, the zero page [`BLOCK_ZERO`] and the page
-/// table [`BLOCK_TABLE`] bytes on.
+/// pushes it ([`set_base_push`]): the mirror's first byte, the zero page [`block_zero`] and the page
+/// table [`block_table`] bytes on.
 pub const BASE_PUSH_OFFSET: u32 = 32;
 pub const BASE_PUSH_BYTES: u32 = 8;
 /// The push-constant bytes a translated pipeline's layout covers where bases are pushed (one range
@@ -2465,7 +2535,7 @@ pub(crate) struct T<'a> {
     pub volatile_data: bool,
     pub zero_addr: Option<Word>,
     /// The block's device address as pushed ([`set_base_push`]), loaded in the entry block: the
-    /// mirror, with the zero page and the page table at fixed distances ([`BLOCK_ZERO`]).
+    /// mirror, with the zero page and the page table at fixed distances ([`block_zero`]).
     pub base: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
@@ -11671,9 +11741,56 @@ pub(crate) mod tests {
             m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant).filter_map(|i| if let Operand::LiteralBit64(x) = i.operands[0] { Some(x) } else { None }).collect()
         };
         let handed = consts(&with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap());
-        assert!(handed.contains(&BLOCK_ZERO) && handed.contains(&BLOCK_TABLE) && !handed.contains(&PT_MIRROR));
+        assert!(handed.contains(&block_zero()) && handed.contains(&block_table()) && !handed.contains(&PT_MIRROR));
         let header = consts(&with_base_push(None, || translate(&code, &plan, &spec)).unwrap());
-        assert!(header.contains(&PT_MIRROR) && !header.contains(&BLOCK_TABLE));
+        assert!(header.contains(&PT_MIRROR) && !header.contains(&block_table()));
+    }
+
+    /// The small block holds the two areas one behind the other, every byte at a place of its own and
+    /// back again; what lies between them, before the first or past the second is in no place. The
+    /// size is in the key, and a program of the small block works places out as `mirror_offset` does.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_small_block_holds_both_areas_and_nothing_between() {
+        let packed = |on: bool, f: &mut dyn FnMut()| {
+            TEST_BLOCK_PACKED.with(|c| c.set(Some(on)));
+            f();
+            TEST_BLOCK_PACKED.with(|c| c.set(None));
+        };
+        let gib = |g: u64| (g << 30).wrapping_sub(PT_BASE);
+        packed(false, &mut || {
+            assert_eq!(block_zero(), 84 << 30);
+            assert_eq!((mirror_offset(gib(40)), mirror_offset(gib(96)), mirror_offset(gib(11))), (Some(28 << 30), None, None));
+        });
+        packed(true, &mut || {
+            assert_eq!((block_zero(), block_table()), (42 << 30, (42 << 30) + (2 << 20)));
+            assert_eq!((mirror_offset(gib(12)), mirror_offset(gib(34) - 1)), (Some(0), Some((22 << 30) - 1)));
+            assert_eq!((mirror_offset(gib(64)), mirror_offset(gib(84) - 1)), (Some(22 << 30), Some((42 << 30) - 1)));
+            for out in [gib(34), gib(63), gib(64) - 1, gib(84), gib(96), gib(11), gib(0), u64::MAX] {
+                assert_eq!(mirror_offset(out), None, "{out:#x}");
+            }
+            for off in (0..42u64 << 30).step_by((1 << 30) - 4096) {
+                assert_eq!(mirror_offset(mirror_rel(off)), Some(off));
+            }
+        });
+        // global_load_dword v2, v[0:1], off offset:16; s_endpgm
+        let code = crate::decode_program(&[0xdc308010, 0x027d0000, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = cs_spec([64, 1, 1]);
+        let mut seen = Vec::new();
+        for on in [false, true] {
+            packed(on, &mut || {
+                with_base_push(Some(BasePush { long_from_header: false }), || {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    spec.hash(&mut h);
+                    let out = translate(&code, &plan, &spec).unwrap();
+                    spirv_val(&out.spirv).unwrap();
+                    seen.push((h.finish(), out.spirv));
+                })
+            });
+        }
+        assert!(seen[0].0 != seen[1].0 && seen[0].1 != seen[1].1);
     }
 
     /// The ray function is a function of its own: with pushed bases it uses no value the program's

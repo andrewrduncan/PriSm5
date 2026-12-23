@@ -1078,7 +1078,7 @@ pub fn run_any(run: u64) -> bool {
 #[inline]
 pub fn run_shared(p: u64, run: u64, chunk: u32) -> bool {
     let (Some(t), Some(words)) = (RUN_UP.get(), RUN_WORD.get()) else { return false };
-    if !(MIRROR_BASE..MIRROR_END).contains(&p) {
+    if !super::resident::holds(p) {
         return false;
     }
     let i = ((p - MIRROR_BASE) / PAGE) as usize;
@@ -1360,12 +1360,12 @@ pub fn on() -> bool {
 /// Whether guest [base, base+size) lies in the mirror's span.
 #[inline]
 pub fn in_span(base: u64, size: u64) -> bool {
-    base >= MIRROR_BASE && base.saturating_add(size) <= MIRROR_END
+    super::resident::holds_range(base, size)
 }
 
 #[inline]
 fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
-    if !(MIRROR_BASE..MIRROR_END).contains(&addr) {
+    if !super::resident::holds(addr) {
         return None;
     }
     let slot = &TABLE[((addr - MIRROR_BASE) >> CHUNK_SHIFT) as usize];
@@ -5135,7 +5135,10 @@ pub fn hash_clear_uploads(cmd: hal::CmdBuffer, copies: &[(hal::Buffer, hal::Buff
     let Some(h) = HASHES.get() else { return };
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
     // (The uploads' pages as disjoint runs: several uploads may cover a page.)
-    let mut runs: Vec<(u64, u64)> = copies.iter().filter(|c| c.1 == mbuf).map(|c| (c.2.dst_offset / PAGE, (c.2.dst_offset + c.2.size).div_ceil(PAGE))).collect();
+    let mut runs: Vec<(u64, u64)> = copies.iter().filter(|c| c.1 == mbuf).map(|c| {
+        let p = (super::resident::guest_at(c.2.dst_offset) - MIRROR_BASE) / PAGE;
+        (p, p + (c.2.dst_offset % PAGE + c.2.size).div_ceil(PAGE))
+    }).collect();
     runs.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
     for (a, b) in runs {
@@ -5241,7 +5244,7 @@ const HELD_MAP_WORDS: usize = ((MIRROR_END - MIRROR_BASE) / PAGE / 32) as usize;
 /// was set.
 fn held_mark(page: u64, on: bool) -> bool {
     let Some(m) = HELD_MAP.get() else { return false };
-    if !(MIRROR_BASE..MIRROR_END).contains(&page) {
+    if !super::resident::holds(page) {
         return false;
     }
     let i = ((page - MIRROR_BASE) / PAGE) as usize;
@@ -5294,7 +5297,7 @@ static HOLD_YOUNG: AtomicU64 = AtomicU64::new(0);
 
 /// Whether page `p` faulted while held before (`hold_once`).
 fn never_hold(p: u64) -> bool {
-    if !hold_once() || !(MIRROR_BASE..MIRROR_END).contains(&p) {
+    if !hold_once() || !super::resident::holds(p) {
         return false;
     }
     let i = ((p - MIRROR_BASE) / PAGE) as usize;
@@ -5304,7 +5307,7 @@ fn never_hold(p: u64) -> bool {
 /// Whether page `p` was written back lately (`WB_RECENT`).
 fn wb_recent(p: u64) -> bool {
     let Some(r) = WB_RECENT.get() else { return false };
-    if !(MIRROR_BASE..MIRROR_END).contains(&p) {
+    if !super::resident::holds(p) {
         return false;
     }
     let i = ((p - MIRROR_BASE) / PAGE) as usize;
@@ -5407,7 +5410,7 @@ fn note_hold_fault(page: u64, write: bool, rip: u64) {
     if origin == 0 {
         crate::engine::note_count(if write { crate::engine::C_HOLD_TW } else { crate::engine::C_HOLD_TR }, page);
     }
-    if hold_once() && (MIRROR_BASE..MIRROR_END).contains(&page) {
+    if hold_once() && super::resident::holds(page) {
         let i = ((page - MIRROR_BASE) / PAGE) as usize;
         if no_hold()[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed) >> (i % 32) & 1 == 0 {
             NO_HOLD_PAGES.fetch_add(1, Ordering::Relaxed);
@@ -5555,7 +5558,7 @@ fn wb_lazy_bits() -> &'static [AtomicU64] {
 /// A fault the host answered (`watch`): counted when its page lies in a lazy
 /// bucket (`wbb lazy`), the first 30 logged with their code.
 fn note_wb_lazy_fault(page: u64, write: bool, rip: u64) {
-    if !wb_buckets() || !(MIRROR_BASE..MIRROR_END).contains(&page) {
+    if !wb_buckets() || !super::resident::holds(page) {
         return;
     }
     let k = ((page - MIRROR_BASE) >> (rdna::kernels::WB_BUCKET_SHIFT as u64 + 12)) as usize;
@@ -6346,7 +6349,7 @@ fn self_test() -> Result<String, String> {
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let (table, table_at) = super::pagetable::buffer().ok_or("no page table")?;
-    let guest = MIRROR_END - PAGE;
+    let guest = super::resident::held_end() - PAGE;
     let page = (guest - MIRROR_BASE) / PAGE;
     let pattern: Vec<u8> = (0..1024u32).flat_map(|i| (0x5000_0000 + i).to_le_bytes()).collect();
     super::resident::upload_now(guest, &pattern)?;
@@ -6441,7 +6444,7 @@ fn scatter_bench() -> Result<String, String> {
     };
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let (table, table_at) = super::pagetable::buffer().ok_or("no page table")?;
-    let guest = MIRROR_END - bench_pages * PAGE;
+    let guest = super::resident::held_end() - bench_pages * PAGE;
     let p0 = (guest - MIRROR_BASE) / PAGE;
     if p0 % 32 != 0 {
         return Err("its pages do not start a word of touched bits".into());
@@ -6520,7 +6523,7 @@ fn scatter_bench() -> Result<String, String> {
                             let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
                             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[all], &[]);
                             if k == 6 {
-                                hal::Cmd::raw(cmd).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
+                                hal::Cmd::raw(cmd).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: super::resident::mirror_at(guest), dst_offset: 0, size: bytes }]);
                             } else {
                                 hal::Cmd::raw(cmd).fill_buffer(if k == 8 { drv } else { hb }, 0, bytes, 0);
                             }
@@ -6566,7 +6569,7 @@ fn scatter_bench() -> Result<String, String> {
                         let cb = hal::allocate_cmds(pool, 1).map_err(|e| format!("copy cmd: {e}"))?[0];
                         hal::begin(cb, true).map_err(|e| format!("begin: {e}"))?;
                         for _ in 0..BENCH_REPS {
-                            hal::Cmd::raw(cb).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: guest - MIRROR_BASE, dst_offset: 0, size: bytes }]);
+                            hal::Cmd::raw(cb).copy_buffer(mirror, hb, &[hal::BufferCopy { src_offset: super::resident::mirror_at(guest), dst_offset: 0, size: bytes }]);
                             let ww = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE | hal::Access::HOST_READ);
                             hal::Cmd::raw(cb).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER | hal::Stages::HOST, &[ww], &[]);
                         }
@@ -6976,7 +6979,7 @@ fn c5_record_clearing(cmd: hal::CmdBuffer, pages: Option<&[u64]>, clear: bool) -
     let cleared: std::collections::HashMap<usize, u32> = match (clear, pages) {
         (true, Some(pages)) => {
             let mut h = std::collections::HashMap::new();
-            for &p in pages.iter().filter(|&&p| (MIRROR_BASE..MIRROR_END).contains(&p)) {
+            for &p in pages.iter().filter(|&&p| super::resident::holds(p)) {
                 let i = ((p - MIRROR_BASE) / PAGE) as usize;
                 *h.entry(i / 32).or_insert(0u32) |= 1u32 << (i % 32);
             }
@@ -6990,7 +6993,7 @@ fn c5_record_clearing(cmd: hal::CmdBuffer, pages: Option<&[u64]>, clear: bool) -
     match pages {
         None => runs.push((0, HELD_MAP_WORDS)),
         Some(pages) => {
-            let mut ws: Vec<usize> = pages.iter().filter(|&&p| (MIRROR_BASE..MIRROR_END).contains(&p)).map(|&p| ((p - MIRROR_BASE) / PAGE / 32) as usize).collect();
+            let mut ws: Vec<usize> = pages.iter().filter(|&&p| super::resident::holds(p)).map(|&p| ((p - MIRROR_BASE) / PAGE / 32) as usize).collect();
             ws.sort_unstable();
             ws.dedup();
             for w in ws {
@@ -7959,7 +7962,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         let mut by_buf: Vec<(hal::Buffer, Vec<hal::BufferCopy>)> = Vec::new();
         for (i, &p) in pages.iter().enumerate() {
             let Some((buf, off)) = wins[i] else { continue };
-            let region = hal::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: off, size: PAGE };
+            let region = hal::BufferCopy { src_offset: super::resident::mirror_at(p), dst_offset: off, size: PAGE };
             match by_buf.iter_mut().find(|x| x.0 == buf) {
                 Some(x) => match x.1.last_mut() {
                     Some(l) if l.src_offset + l.size == region.src_offset && l.dst_offset + l.size == region.dst_offset => l.size += PAGE,
@@ -7976,7 +7979,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             super::zk::clear(cmd, p, PAGE);
         }
         if let Some((sbuf, _, _)) = &staged {
-            let regions: Vec<hal::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: pages[i] - MIRROR_BASE, dst_offset: j as u64 * PAGE, size: PAGE }).collect();
+            let regions: Vec<hal::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: super::resident::mirror_at(pages[i]), dst_offset: j as u64 * PAGE, size: PAGE }).collect();
             hal::Cmd::raw(cmd).copy_buffer(mbuf, *sbuf, &regions);
         }
         // (The pages' mask words cleared: their dwords are stored.)
@@ -8226,7 +8229,7 @@ pub fn record_fallback(cmd: hal::CmdBuffer, on_c: bool, ranges: &[(u64, u64, u64
             let part = &pages[si * FB_PART..((si + 1) * FB_PART).min(pages.len())];
             let (mut pr, mut mr): (Vec<hal::BufferCopy>, Vec<hal::BufferCopy>) = (Vec::new(), Vec::new());
             for (j, &(p, _)) in part.iter().enumerate() {
-                let (src, dst) = (p - MIRROR_BASE, j as u64 * PAGE);
+                let (src, dst) = (super::resident::mirror_at(p), j as u64 * PAGE);
                 match pr.last_mut() {
                     Some(r) if r.src_offset + r.size == src && r.dst_offset + r.size == dst => r.size += PAGE,
                     _ => pr.push(hal::BufferCopy { src_offset: src, dst_offset: dst, size: PAGE }),

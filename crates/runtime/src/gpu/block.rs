@@ -1,5 +1,5 @@
 //! The block programs reach by address: one sparse buffer with the mirror at its start and, at
-//! fixed distances behind it (`rdna::translate::BLOCK_ZERO`, `BLOCK_TABLE`), the zero page and the
+//! fixed distances behind it (`rdna::translate::block_zero`, `block_table`), the zero page and the
 //! guest page table. The driver chooses where it lies; its address alone reaches all three.
 //!
 //! Without a mirror (front end 2 off, or the driver makes no such buffer) the zero page and the
@@ -7,13 +7,15 @@
 //! address less the mirror's span: the distances stay the same, and nothing is read between.
 
 use super::{hal, pagetable, resident};
-use rdna::translate::{BLOCK_TABLE, BLOCK_ZERO};
+use rdna::translate::{block_table, block_zero};
 use std::sync::OnceLock;
 
 /// The table with what lies past its last entry (`pagetable::PAST`).
 const TABLE_BYTES: u64 = pagetable::BYTES + pagetable::PAST;
-/// The whole block.
-pub const BYTES: u64 = (BLOCK_TABLE + TABLE_BYTES).next_multiple_of(LARGE_PAGE);
+/// The whole block, in the size the session's is.
+pub fn bytes() -> u64 {
+    (block_table() + TABLE_BYTES).next_multiple_of(LARGE_PAGE)
+}
 /// What a card maps by one entry where addresses and memory agree within it.
 const LARGE_PAGE: u64 = 2 << 20;
 
@@ -34,13 +36,13 @@ pub fn tail() -> Result<&'static Tail, String> {
         if let Some((buf, _)) = resident::mirror_buffer() {
             let base = resident::mirror_address();
             crate::info!("gpu: zero page and page table behind the mirror (base {base:#x})");
-            return Ok(Tail { buf, at: BLOCK_ZERO, base });
+            return Ok(Tail { buf, at: block_zero(), base });
         }
         if !hal::caps().device_addresses {
             return Err("no device addresses".into());
         }
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC;
-        let (buf, _, va) = hal::device_buffer_addressed(BLOCK_TABLE - BLOCK_ZERO + TABLE_BYTES, usage)?;
+        let (buf, _, va) = hal::device_buffer_addressed(block_table() - block_zero() + TABLE_BYTES, usage)?;
         crate::info!("gpu: zero page and page table without a mirror, in a buffer of their own at {va:#x}");
         Ok(Tail { buf, at: 0, base: base_without_mirror(va) })
     })
@@ -51,7 +53,7 @@ pub fn tail() -> Result<&'static Tail, String> {
 /// The base with which `va` is the zero page's address. (It may wrap: only sums with the block's
 /// distances are ever addresses.)
 fn base_without_mirror(va: u64) -> u64 {
-    va.wrapping_sub(BLOCK_ZERO)
+    va.wrapping_sub(block_zero())
 }
 
 /// The block's address: the mirror's first byte, whether or not there is a mirror (0: no tail).
@@ -74,9 +76,9 @@ pub struct TailBinds {
 /// For a block at `va` with sparse pages of `page` bytes: the table in one piece, its device address
 /// and its place in memory the same within a large page; the zero page behind it in the memory.
 pub fn tail_binds(va: u64, page: u64) -> TailBinds {
-    let first = va.wrapping_add(BLOCK_TABLE) % LARGE_PAGE;
+    let first = va.wrapping_add(block_table()) % LARGE_PAGE;
     let table = TABLE_BYTES.next_multiple_of(page);
-    TailBinds { binds: [(BLOCK_TABLE, first, table), (BLOCK_ZERO, first + table, page)], bytes: first + table + page }
+    TailBinds { binds: [(block_table(), first, table), (block_zero(), first + table, page)], bytes: first + table + page }
 }
 
 #[cfg(test)]
@@ -94,8 +96,8 @@ mod tests {
                 let t = tail_binds(va, page);
                 let [(at, off, n), (zat, zoff, zn)] = t.binds;
                 assert_eq!((va.wrapping_add(at)) % LARGE_PAGE, off % LARGE_PAGE);
-                assert!(at >= BLOCK_ZERO && n >= TABLE_BYTES && at + n <= BYTES);
-                assert!(zat >= BLOCK_ZERO && zat + zn <= at);
+                assert!(at >= block_zero() && n >= TABLE_BYTES && at + n <= bytes());
+                assert!(zat >= block_zero() && zat + zn <= at);
                 assert!(off + n <= zoff && zoff + zn <= t.bytes);
                 for x in [at, off, n, zat, zoff, zn] {
                     assert_eq!(x % page, 0);
@@ -109,8 +111,8 @@ mod tests {
     fn the_base_without_a_mirror_leads_to_the_same_places() {
         for va in [0x1_0000u64, 0xffff_8000_0020_0000] {
             let b = base_without_mirror(va);
-            assert_eq!(b.wrapping_add(BLOCK_ZERO), va);
-            assert_eq!(b.wrapping_add(BLOCK_TABLE), va + (BLOCK_TABLE - BLOCK_ZERO));
+            assert_eq!(b.wrapping_add(block_zero()), va);
+            assert_eq!(b.wrapping_add(block_table()), va + (block_table() - block_zero()));
         }
     }
 }

@@ -23,7 +23,7 @@ use crate::gpu::hal;
 
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
-use rdna::translate::{BLOCK_TABLE, BLOCK_ZERO};
+use rdna::translate::{block_table, block_zero};
 use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -358,7 +358,7 @@ fn table() -> Option<&'static Table> {
             let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
             // (On Vulkan behind the mirror, reached from the same address: `block`.)
             #[cfg(gpu_vulkan)]
-            let made = super::block::tail().map(|t| (t.buf, t.at + (BLOCK_TABLE - BLOCK_ZERO), super::block::base().wrapping_add(BLOCK_TABLE)));
+            let made = super::block::tail().map(|t| (t.buf, t.at + (block_table() - block_zero()), super::block::base().wrapping_add(block_table())));
             #[cfg(not(gpu_vulkan))]
             let made = hal::device_buffer_addressed(BYTES + PAST, usage).map(|(b, _, va)| (b, 0, va));
             let (buf, at, va) = match made {
