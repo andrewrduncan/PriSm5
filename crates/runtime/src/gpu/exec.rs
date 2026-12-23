@@ -10506,6 +10506,8 @@ mod span_lookup_tests {
     /// change of either drops that import, wherever in it the changed one lies: the card must not
     /// reach pages that belong to someone else by then.
     #[test]
+    // (Vulkan builds only: it opens the Vulkan device, which macOS builds do not have.)
+    #[cfg(gpu_vulkan)]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn an_import_over_two_joined_views_is_dropped_with_either() {
         use crate::mem::{MEM, PAGE, VmaKind};
