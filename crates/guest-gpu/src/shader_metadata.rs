@@ -91,9 +91,10 @@ pub fn shader_registrations() -> u64 {
     REGISTRATIONS.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// How many shader objects have finished publishing their metadata.
+/// How many shader objects have finished publishing their metadata (`register_shader` stores
+/// the count only after the insert, so it is the published one).
 pub fn published_shader_registrations() -> u64 {
-    SHADERS_GEN.load(std::sync::atomic::Ordering::Acquire)
+    REGISTRATIONS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The registration number of the shader object whose program is at `addr`.
