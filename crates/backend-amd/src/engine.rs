@@ -944,6 +944,8 @@ fn ptr(read: &mut dyn FnMut(u64) -> Option<u32>, p: &Ptr, user: &[u32], code_bas
         }
         Ptr::Pair(lo, hi, clear) => Some((u(*lo)? & !clear) as u64 | (u(*hi)? as u64 & 0xFFFF) << 32),
         Ptr::Pc(o) => code_base.checked_add(*o),
+        // (Computed words: only the Vulkan path evaluates them.)
+        Ptr::Words(_) => None,
     }
 }
 
