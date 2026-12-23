@@ -25894,7 +25894,13 @@ impl Exec {
                                     && super::pagetable::address() != 0
                                     && super::holes::guest_mapped_behind(end, base + size)
                                 {
-                                    super::holes::note(p.addr, i);
+                                    // (Only a stage that reads through the page table already
+                                    // (R2): others would change more than the hole asks.)
+                                    if found.tr.out.guest_reads {
+                                        super::holes::note(p.addr, i);
+                                    } else {
+                                        super::holes::refused(p.addr, i);
+                                    }
                                 }
                                 if end > base {
                                     size = end - base;

@@ -62,6 +62,17 @@ pub fn note(addr: u64, r: usize) {
     }
 }
 
+/// Programs whose buffer goes on past a hole but which don't read through the page table
+/// otherwise (`Output::guest_reads`): left with the short binding, logged once each (up to 16).
+pub fn refused(addr: u64, r: usize) {
+    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() < 16 && !seen.contains(&(addr, r)) {
+        seen.push((addr, r));
+        crate::warn!("gpu: program {addr:#x}: resource {r} goes on past a hole in the guest's mappings, but the program reads nothing else through the page table: left bound up to the hole");
+    }
+}
+
 /// Whether the guest has memory mapped in [`run_end`, `end`), behind the end of the mapped run a
 /// binding from its base stops at (`mappings`: (start, end, usable) in address order; usable:
 /// not a reservation, accessible).
@@ -105,6 +116,22 @@ mod tests {
         assert!(!mapped_behind(hole, hole + 0x1_0000, pieces[2..].iter().copied()));
         // No hole at all: nothing behind.
         assert!(!mapped_behind(base + 0x10a_0000, end, std::iter::empty()));
+    }
+
+    /// A hole that appears after the first bind (the title reserves and commits as it goes): the
+    /// first binds see one run and nothing is noted; once a reservation cuts the run, a later
+    /// bind finds the memory behind it. (Each frame's binds go through the clamp again: reused
+    /// bindings hold within a frame, `exec::bind_gens`.)
+    #[test]
+    fn a_hole_that_appears_later_is_found_then() {
+        let base = 0x87f_0000_0000u64;
+        let end = base + 0x100_0000;
+        let whole = [(base, end, true)];
+        let run_end = whole[0].1;
+        assert!(!mapped_behind(run_end, end, std::iter::empty()), "one run to the end: no cut");
+        let hole = base + 0xa0_0000;
+        let later = [(base, hole, true), (hole, hole + 0x1_0000, false), (hole + 0x1_0000, end, true)];
+        assert!(mapped_behind(hole, end, later.iter().copied().filter(|p| p.0 >= hole)));
     }
 
     #[test]
