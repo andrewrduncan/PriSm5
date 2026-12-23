@@ -6927,6 +6927,17 @@ pub fn refused_line() -> String {
     REFUSED.lock().as_ref().map_or_else(String::new, refused_text) + &absent
 }
 
+#[cfg(test)]
+#[test]
+fn a_program_with_calls_and_empty_textures_is_left_out() {
+    let mut plan = Plan { absent: 1, ..Default::default() };
+    assert!(refused(&plan).is_none());
+    plan.calls.push((0, Prov::Unknown, Prov::Unknown));
+    assert!(refused(&plan).is_some_and(|w| w.contains("DS_STANDIN_CALLS")));
+    plan.absent = 0;
+    assert!(refused(&plan).is_none());
+}
+
 fn refused_text(all: &HashMap<(Stage, u64), u64>) -> String {
     let mut most: Vec<_> = all.iter().map(|(&(stage, addr), &n)| (n, addr, stage)).collect();
     most.sort_by_key(|&(n, addr, _)| (std::cmp::Reverse(n), addr));
@@ -6964,6 +6975,14 @@ fn refused(plan: &Plan) -> Option<String> {
     static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !plan.errors.is_empty() {
         return Some(plan.errors.join("; "));
+    }
+    // `DS_STANDIN_CALLS=1` (development): programs run that call functions and read textures as
+    // empty. Spider-Man 2's first ray program to do so took pointers out of registers that held
+    // vectors (50 million reads of unmapped addresses in one dispatch) and the driver took the card
+    // away after 2 s (2026-12-23): left out until that is understood.
+    static STANDIN_CALLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if plan.absent > 0 && !plan.calls.is_empty() && !*STANDIN_CALLS.get_or_init(|| std::env::var("DS_STANDIN_CALLS").is_ok_and(|v| v == "1")) {
+        return Some(format!("{} of its textures are only known as it runs, and it calls functions (DS_STANDIN_CALLS)", plan.absent));
     }
     // `DS_PICKED_WRITES=1` (GTA VI): programs run that write a buffer whose V# they pick from a
     // list, through the first one only, the stores through any other dropped
@@ -8991,9 +9010,6 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             r.plan = Some(plan.clone());
         }
     }
-    if plan.absent > 0 {
-        note_absent(spec.stage, addr, plan.absent);
-    }
     if let Some(why) = refused(&plan) {
         *REFUSED.lock().get_or_insert_with(HashMap::new).entry((spec.stage, addr)).or_insert(0) += 1;
         // (The refused program saved once, as `capture::save_program` allows: development
@@ -9001,6 +9017,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
         return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
+    }
+    if plan.absent > 0 {
+        note_absent(spec.stage, addr, plan.absent);
     }
     if !plan.flats.is_empty() && VERTEX_WORDS_OF.with(|c| c.get()) != plan_key {
         return Err(VERTEX_WORDS_MISSING.into());
