@@ -1507,7 +1507,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     #[test]
-    fn affected_radeon_rejects_corrupt_weighted_4k_but_keeps_main_profile() {
+    fn affected_radeon_rejects_corrupt_weighted_avc_at_any_size_but_keeps_main_profile() {
         use crate::video_decode::vaapi::corrupt_reference_path;
         let (mut sm, mut pm) = sets(OT_SPS, OT_PPS);
         let s = sm.get_mut(&0).unwrap();
@@ -1526,6 +1526,17 @@ mod tests {
         assert!(!corrupt_reference_path(true, s, p));
         s.max_num_ref_frames = 4;
         p.num_ref_idx_l0_default_minus1 = 3;
+        assert!(!corrupt_reference_path(true, s, p));
+        // Not only at 4K: the same stream coded at 1920x1080 (120x68 macroblocks) is guarded too,
+        // and still only with 16 weighted references.
+        s.max_num_ref_frames = 16;
+        p.num_ref_idx_l0_default_minus1 = 15;
+        s.pic_width_in_mbs_minus1 = 119;
+        s.pic_height_in_map_units_minus1 = 67;
+        assert_eq!(s.coded_size(), (1920, 1088));
+        assert!(corrupt_reference_path(true, s, p));
+        assert!(!corrupt_reference_path(false, s, p));
+        p.weighted_pred = false;
         assert!(!corrupt_reference_path(true, s, p));
         let (sm, pm) = sets(LOGOS_SPS, LOGOS_PPS);
         assert!(!corrupt_reference_path(true, &sm[&0], &pm[&0]));

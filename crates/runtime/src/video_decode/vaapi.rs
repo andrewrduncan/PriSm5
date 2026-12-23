@@ -12,21 +12,26 @@ use std::ptr;
 
 const SURFACES: usize = 17;
 
-// Both verified devices return success with identical wrong pixels on
-// weighted 4K AVC with 16 references. The 15-reference weighted and
-// 16-reference unweighted controls decode correctly on both cards.
+// Weighted High-profile AVC with 16 references decodes to wrong pixels from about picture 31
+// on both AMD cards tested, of two generations (RX 9070 XT 1002:7550 and Strix Halo 1002:1586,
+// the driver reporting success); the 15-reference weighted and 16-reference unweighted controls
+// decode correctly on both. Being in both generations, it is taken as the AMD VA-API decoder's
+// (R3's C4): the guard is keyed on the vendor, so other AMD cards (an RX 7800 XT, a Steam Deck)
+// are covered too, and never on one device ID.
 fn has_weighted_avc_quirk(uevent: &str) -> bool {
-    uevent
-        .lines()
-        .any(|line| matches!(line, "PCI_ID=1002:1586" | "PCI_ID=1002:7550"))
+    uevent.lines().any(|line| {
+        line.strip_prefix("PCI_ID=").and_then(|id| id.split_once(':')).is_some_and(|(vendor, device)| {
+            vendor.eq_ignore_ascii_case("1002") && device.len() == 4 && device.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    })
 }
 
 // AvPlayer caps level_idc for OpenH264, so check the actual reference
-// requirements of the stream.
+// requirements of the stream. Not tied to 3840x2160: the fault was found at 4K, and no smaller
+// weighted 16-reference stream has been decoded as a control, so every size is guarded.
 pub(super) fn corrupt_reference_path(affected_radeon: bool, sps: &Sps, pps: &Pps) -> bool {
     affected_radeon
         && sps.profile_idc == 100
-        && sps.coded_size() == (3840, 2160)
         && sps.max_num_ref_frames == 16
         && pps.weighted_pred
         && pps.num_ref_idx_l0_default_minus1 == 15
@@ -504,7 +509,7 @@ impl Decoder {
         let pps = self.pps.get(&sh.pps_id).ok_or("missing H.264 PPS")?;
         let sps = self.sps.get(&pps.sps_id).ok_or("missing H.264 SPS")?;
         if corrupt_reference_path(self.device.affected_radeon, sps, pps) {
-            return Err("unreliable 4K 16-reference weighted AVC on this Radeon".into());
+            return Err("unreliable 16-reference weighted AVC on the AMD VA-API decoder".into());
         }
         let profile = match sps.profile_idc {
             66 if sps.constraints & 2 != 0 => 13, // VAProfileH264ConstrainedBaseline
@@ -901,19 +906,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weighted_avc_guard_matches_only_confirmed_pci_devices() {
-        for id in ["1002:1586", "1002:7550"] {
+    fn weighted_avc_guard_matches_every_amd_device_and_no_other_vendor() {
+        // The two tested cards, other AMD cards of other generations (RX 7800 XT, RX 6700 XT, the
+        // Steam Deck's APU) and the hex digits in either case.
+        for id in ["1002:1586", "1002:7550", "1002:747e", "1002:73DF", "1002:163f"] {
             let info = format!("DRIVER=amdgpu\nPCI_ID={id}\nPCI_SLOT_NAME=0000:01:00.0\n");
-            assert!(has_weighted_avc_quirk(&info));
+            assert!(has_weighted_avc_quirk(&info), "{id}");
         }
         for info in [
             "",
+            "DRIVER=amdgpu",
             "PCI_ID=8086:7550",
-            "PCI_ID=1002:7551",
+            "PCI_ID=10de:2684",
             "PCI_ID=1002:75500",
+            "PCI_ID=1002:75g0",
+            "PCI_ID=10020:7550",
             "SUBPCI_ID=1002:1586",
         ] {
-            assert!(!has_weighted_avc_quirk(info));
+            assert!(!has_weighted_avc_quirk(info), "{info:?}");
         }
     }
 
