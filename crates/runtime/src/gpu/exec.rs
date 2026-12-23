@@ -8873,8 +8873,6 @@ fn ask_for_fixes(fixes: &[(super::images::ImageKey, std::sync::Arc<std::sync::at
 /// Plain labels [held back, written again before that, left to the CPU, reads of the command
 /// processor that found one held back] (`Exec::late_label`, `Cp::sync_reads`).
 pub static LATE_LABELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Whether one of the labels held back (address, value, bytes) lies in one of `reads`
-/// (address, bytes).
 /// Whether the words of an occlusion-counter dump at `a` (8 bytes of each 16) lie partly in those of
 /// a dump at `b`: neither the same words nor the other half of the pairs.
 fn counters_cross(a: u64, b: u64) -> bool {
@@ -8904,6 +8902,8 @@ fn a_querys_two_dumps_become_one_write() {
     assert!(counters_in(&[(0x1000, 1)], 0x10F0, 8) && !counters_in(&[(0x1000, 1)], 0x10F8, 8));
 }
 
+/// Whether one of the labels held back (address, value, bytes) lies in one of `reads`
+/// (address, bytes).
 fn labels_in_reads(labels: &[(u64, u64, u8)], reads: &[(u64, u64)]) -> bool {
     labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
 }
