@@ -5,9 +5,11 @@
 //! So before a start makes the mirror on AMD's Windows driver, a process of ours (`prism5
 //! --probe-mirror`, `run_child`) opens the same device and makes what the start makes
 //! (`resident::make_for_fe2`: the mirror, one page bound, written and read back through it, the
-//! written-bit maps), one line before and after each call, and ends. A fault, a refusal or no end
-//! within `PROBE_SECS`: front end 2 is off for this start (`DS_FE2=0`, for the processes it
-//! starts too), one line in the log (`report`), and the game runs the slower way. The answer is
+//! written-bit maps), one line before and after each call, and ends. It asks for the block's large
+//! size; after a fault or a refusal another process asks for the small one (`DS_BLOCK_GIB`,
+//! `resident::make_mirror`), which the start then makes. Neither, or no end within `PROBE_SECS`:
+//! front end 2 is off for this start (`DS_FE2=0`, for the processes it starts too), one line in the
+//! log (`report`), and the game runs the slower way. The answer is
 //! kept by the graphics devices and drivers Vulkan lists and by PriSm5's build
 //! (`mirror-probe.txt` in the cache folder), so it is asked once; an answer out of time is kept
 //! for this start only (a busy disk or a scanner can do that).
@@ -22,7 +24,7 @@ pub const REFUSED: u32 = 3;
 pub const TIMED_OUT: u32 = 4;
 /// Its own limit; the start waits a little longer.
 pub const PROBE_SECS: u64 = 20;
-/// The answer, for the processes a start starts (the hosted game): "yes" or "no", a tab, the line.
+/// The answer, for the processes a start starts (the hosted game): `Answer::word`, a tab, the line.
 pub const SAID_ENV: &str = "DS_MIRROR_PROBE_SAID";
 
 /// How the separate process ended.
@@ -66,50 +68,88 @@ pub fn asks(mode: Mode, drivers: &[i32]) -> bool {
     }
 }
 
-/// The start's answer from the separate process's end: (the mirror allowed, kept for later starts).
-pub fn verdict(end: &End, mode: Mode) -> (bool, bool) {
-    let keep = !matches!(mode, Mode::Crash);
-    match end {
-        End::Ended(c) if *c == MADE => (true, keep),
-        End::Ended(_) | End::Faulted(_) => (false, keep),
-        End::Other(_) => (false, false),
+/// What a start may make.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Answer {
+    /// The block in its large size (and the small one should that be refused after all).
+    Large,
+    /// The small one alone.
+    Small,
+    /// No mirror: front end 2 off.
+    Off,
+}
+
+impl Answer {
+    /// As kept and as handed to a start's processes.
+    pub fn word(self) -> &'static str {
+        match self {
+            Answer::Large => "yes",
+            Answer::Small => "42",
+            Answer::Off => "no",
+        }
+    }
+
+    pub fn of(word: &str) -> Option<Answer> {
+        [Answer::Large, Answer::Small, Answer::Off].into_iter().find(|a| a.word() == word)
     }
 }
 
-/// The kept answer for `key` in the kept file's text (`key`, a tab, yes or no, a tab, the line).
-pub fn kept(text: &str, key: &str) -> Option<(bool, String)> {
+/// Whether to ask for the small size after the large one ended so: the driver answered (no answer
+/// in time says nothing of a size), and it isn't the crash test.
+pub fn asks_small(large: &End, mode: Mode) -> bool {
+    mode != Mode::Crash && *large != End::Ended(MADE) && !matches!(large, End::Other(_))
+}
+
+/// The start's answer from the separate processes' ends (the large size's, then the small one's if
+/// asked): (what it may make, kept for later starts).
+pub fn verdict(large: &End, small: Option<&End>, mode: Mode) -> (Answer, bool) {
+    let keep = mode != Mode::Crash;
+    match (large, small) {
+        (End::Ended(c), _) if *c == MADE => (Answer::Large, keep),
+        (End::Other(_), _) | (_, Some(End::Other(_))) => (Answer::Off, false),
+        (_, Some(End::Ended(c))) if *c == MADE => (Answer::Small, keep),
+        _ => (Answer::Off, keep),
+    }
+}
+
+/// The kept answer for `key` in the kept file's text (`key`, a tab, `Answer::word`, a tab, the line).
+pub fn kept(text: &str, key: &str) -> Option<(Answer, String)> {
     text.lines().filter_map(|l| {
         let mut f = l.splitn(3, '\t');
         let (k, a, line) = (f.next()?, f.next()?, f.next().unwrap_or(""));
-        (k == key && (a == "yes" || a == "no")).then(|| (a == "yes", line.to_string()))
+        (k == key).then(|| Answer::of(a)).flatten().map(|a| (a, line.to_string()))
     }).last()
 }
 
 /// The kept file's text with `key`'s answer set (other keys' kept, the newest 16).
-pub fn keep(text: &str, key: &str, yes: bool, line: &str) -> String {
+pub fn keep(text: &str, key: &str, answer: Answer, line: &str) -> String {
     let mut lines: Vec<&str> = text.lines().filter(|l| !l.is_empty() && l.split('\t').next() != Some(key)).collect();
-    let new = format!("{key}\t{}\t{}", if yes { "yes" } else { "no" }, line.replace(['\t', '\n', '\r'], " "));
+    let new = format!("{key}\t{}\t{}", answer.word(), line.replace(['\t', '\n', '\r'], " "));
     lines.push(&new);
     let from = lines.len().saturating_sub(16);
     lines[from..].join("\n") + "\n"
 }
 
-/// The log's line for the answer (`what`: how it ended, `last`: the separate process's last line).
-pub fn line(end: &End, mode: Mode, secs: f32, last: &str) -> String {
-    let (yes, keep) = verdict(end, mode);
+/// How one separate process ended, for the log (`last`: its last line).
+pub fn how(gib: u32, end: &End, secs: f32, last: &str) -> String {
     let how = match end {
         End::Ended(c) if *c == MADE => "made the mirror".to_string(),
         End::Ended(_) => "was refused".to_string(),
         End::Faulted(c) => format!("faulted (code {c:#x})"),
         End::Other(why) => why.clone(),
     };
-    let then = if yes {
-        "front end 2 on".to_string()
-    } else {
-        format!("front end 2 off for {} (the game runs the slower way; DS_FE2=1 forces it)", if keep { "this device, driver and build" } else { "this start" })
-    };
     let last = if last.is_empty() { String::new() } else { format!("; its last line: '{last}'") };
-    format!("mirror check: the separate process {how} in {secs:.2} s{last}: {then}{}", if mode == Mode::Crash { " (DS_MIRROR_PROBE=crash)" } else { "" })
+    format!("the separate process for {gib} GiB {how} in {secs:.2} s{last}")
+}
+
+/// The log's line for the answer (`hows`: [`how`] of each process asked).
+pub fn line(answer: Answer, keep: bool, mode: Mode, hows: &str) -> String {
+    let then = match answer {
+        Answer::Large => "front end 2 on".to_string(),
+        Answer::Small => "front end 2 on with the small mirror (42 GiB)".to_string(),
+        Answer::Off => format!("front end 2 off for {} (the game runs the slower way; DS_FE2=1 forces it)", if keep { "this device, driver and build" } else { "this start" }),
+    };
+    format!("mirror check: {hows}: {then}{}", if mode == Mode::Crash { " (DS_MIRROR_PROBE=crash)" } else { "" })
 }
 
 /// Whether front end 2 may make its mirror on this PC (`fe2::wanted`'s default): asked of a
@@ -132,7 +172,7 @@ pub fn report() {
     }
     let Ok(said) = std::env::var(SAID_ENV) else { return };
     match said.split_once('\t') {
-        Some(("yes", l)) => crate::info!("{l}"),
+        Some(("yes" | "42", l)) => crate::info!("{l}"),
         Some((_, l)) => crate::warn!("{l}"),
         None => {}
     }
@@ -180,7 +220,7 @@ mod win {
     pub fn allows() -> bool {
         // (The hosted game and the start's other processes: their start asked.)
         if let Ok(said) = std::env::var(SAID_ENV) {
-            return said.starts_with("yes\t");
+            return !said.starts_with("no\t");
         }
         let mode = mode(std::env::var("DS_MIRROR_PROBE").ok().as_deref());
         if mode == Mode::Never {
@@ -201,40 +241,50 @@ mod win {
         let file = cache.join("mirror-probe.txt");
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         if mode == Mode::Default
-            && let Some((yes, l)) = kept(&text, &key)
+            && let Some((answer, l)) = kept(&text, &key)
         {
-            return said(yes, &format!("{l} (asked before, kept in {})", file.display()));
+            return said(answer, &format!("{l} (asked before, kept in {})", file.display()));
         }
-        let t0 = std::time::Instant::now();
-        let (end, out) = run(mode);
-        let secs = t0.elapsed().as_secs_f32();
-        let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-        let l = line(&end, mode, secs, &last);
-        let (yes, keep_it) = verdict(&end, mode);
+        let mut hows = Vec::new();
+        let mut out = String::new();
+        let mut ask = |gib: u32| {
+            let t0 = std::time::Instant::now();
+            let (end, said) = run(mode, gib);
+            let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            hows.push(how(gib, &end, t0.elapsed().as_secs_f32(), &last));
+            out += &format!("{gib} GiB:\n{said}");
+            end
+        };
+        let large = ask(84);
+        let small = asks_small(&large, mode).then(|| ask(42));
+        let (answer, keep_it) = verdict(&large, small.as_ref(), mode);
+        let l = line(answer, keep_it, mode, &hows.join("; "));
         let _ = std::fs::create_dir_all(&cache);
         if keep_it {
-            let _ = std::fs::write(&file, keep(&text, &key, yes, &l));
+            let _ = std::fs::write(&file, keep(&text, &key, answer, &l));
         }
         // (Every line of the separate process, for a player's report: which call it ended in.)
         let _ = std::fs::write(cache.join("mirror-probe-last.txt"), format!("{key}\n{l}\n{out}"));
-        said(yes, &l)
+        said(answer, &l)
     }
 
     /// The answer for this start and the processes it starts.
-    fn said(yes: bool, l: &str) -> bool {
+    fn said(answer: Answer, l: &str) -> bool {
         // SAFETY: at the start, before the threads that read the environment.
         unsafe {
-            std::env::set_var(SAID_ENV, format!("{}\t{l}", if yes { "yes" } else { "no" }));
-            if !yes {
-                std::env::set_var("DS_FE2", "0");
+            std::env::set_var(SAID_ENV, format!("{}\t{l}", answer.word()));
+            match answer {
+                Answer::Large => {}
+                Answer::Small => std::env::set_var("DS_BLOCK_GIB", "42"),
+                Answer::Off => std::env::set_var("DS_FE2", "0"),
             }
         }
-        yes
+        answer != Answer::Off
     }
 
-    /// Runs `prism5 --probe-mirror` (front end 2 on for it, its output read) and waits up to
+    /// Runs `prism5 --probe-mirror` for the block of `gib` GiB (front end 2 on for it, its output read) and waits up to
     /// `PROBE_SECS` and a little more.
-    fn run(mode: Mode) -> (End, String) {
+    fn run(mode: Mode, gib: u32) -> (End, String) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe = match std::env::current_exe() {
@@ -244,6 +294,7 @@ mod win {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--probe-mirror")
             .env("DS_FE2", "1")
+            .env("DS_BLOCK_GIB", gib.to_string())
             .env_remove(SAID_ENV)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -357,28 +408,34 @@ mod tests {
         assert!(!asks(Mode::Never, &[1]));
         assert!(asks(Mode::Always, &[4]) && asks(Mode::Crash, &[]));
         assert_eq!((mode(None), mode(Some("0")), mode(Some("1")), mode(Some("crash"))), (Mode::Default, Mode::Never, Mode::Always, Mode::Crash));
-        // Made: on, kept. Refused or faulted: off, kept. Out of time or ended from outside: off,
-        // this start only. The crash test: never kept.
-        assert_eq!(verdict(&End::Ended(MADE), Mode::Default), (true, true));
-        assert_eq!(verdict(&End::Ended(REFUSED), Mode::Default), (false, true));
-        assert_eq!(verdict(&End::Faulted(0xC000_0005), Mode::Default), (false, true));
-        assert_eq!(verdict(&End::Other("did not end within 20 s".into()), Mode::Default), (false, false));
-        assert_eq!(verdict(&End::Faulted(0xC000_0005), Mode::Crash), (false, false));
-        // The log's line names how it ended, its last line, and what follows.
-        let l = line(&End::Faulted(0xC000_0005), Mode::Default, 1.5, "1.234 s mirror: making a sparse buffer of 84 GiB");
-        assert!(l.contains("faulted (code 0xc0000005) in 1.50 s") && l.contains("'1.234 s mirror: making") && l.contains("front end 2 off for this device, driver and build"), "{l}");
-        assert!(line(&End::Other("did not end within 20 s".into()), Mode::Default, 25.0, "").contains("front end 2 off for this start"));
-        assert!(line(&End::Ended(MADE), Mode::Default, 0.8, "x").ends_with("front end 2 on"));
+        // The large size made: on, kept, nothing more asked. Refused or faulted: the small one is
+        // asked, and its answer kept. Out of time or ended from outside: off, this start only, no
+        // second process. The crash test: one process, never kept.
+        let (made, refused, fault, late) = (End::Ended(MADE), End::Ended(REFUSED), End::Faulted(0xC000_0005), End::Other("did not end within 20 s".into()));
+        assert!(!asks_small(&made, Mode::Default) && asks_small(&refused, Mode::Default) && asks_small(&fault, Mode::Always) && !asks_small(&late, Mode::Default) && !asks_small(&fault, Mode::Crash));
+        assert_eq!(verdict(&made, None, Mode::Default), (Answer::Large, true));
+        assert_eq!(verdict(&fault, Some(&made), Mode::Default), (Answer::Small, true));
+        assert_eq!(verdict(&refused, Some(&fault), Mode::Default), (Answer::Off, true));
+        assert_eq!(verdict(&fault, Some(&late), Mode::Default), (Answer::Off, false));
+        assert_eq!(verdict(&late, None, Mode::Default), (Answer::Off, false));
+        assert_eq!(verdict(&fault, None, Mode::Crash), (Answer::Off, false));
+        // The log's line names how each ended, its last line, and what follows.
+        let h = how(84, &fault, 1.5, "1.234 s mirror: making the sparse buffer");
+        assert!(h.contains("for 84 GiB faulted (code 0xc0000005) in 1.50 s") && h.contains("'1.234 s mirror: making"), "{h}");
+        assert!(line(Answer::Off, true, Mode::Default, &h).contains("front end 2 off for this device, driver and build"));
+        assert!(line(Answer::Off, false, Mode::Default, &h).contains("front end 2 off for this start"));
+        assert!(line(Answer::Small, true, Mode::Default, &h).ends_with("front end 2 on with the small mirror (42 GiB)"));
+        assert!(line(Answer::Large, true, Mode::Default, "x").ends_with("front end 2 on"));
         // Kept answers: by key, the newest for a key, other keys left, tabs in a line flattened.
-        let t = keep("", "a", false, "no\there");
-        let t = keep(&t, "b", true, "fine");
-        assert_eq!(kept(&t, "a"), Some((false, "no here".into())));
-        let t = keep(&t, "a", true, "now fine");
-        assert_eq!((kept(&t, "a"), kept(&t, "b"), kept(&t, "c")), (Some((true, "now fine".into())), Some((true, "fine".into())), None));
+        let t = keep("", "a", Answer::Off, "no\there");
+        let t = keep(&t, "b", Answer::Large, "fine");
+        assert_eq!(kept(&t, "a"), Some((Answer::Off, "no here".into())));
+        let t = keep(&t, "a", Answer::Small, "now fine");
+        assert_eq!((kept(&t, "a"), kept(&t, "b"), kept(&t, "c")), (Some((Answer::Small, "now fine".into())), Some((Answer::Large, "fine".into())), None));
         assert_eq!(t.lines().count(), 2);
         let mut t = String::new();
         for i in 0..20 {
-            t = keep(&t, &format!("k{i}"), true, "");
+            t = keep(&t, &format!("k{i}"), Answer::Large, "");
         }
         assert_eq!((t.lines().count(), kept(&t, "k3"), kept(&t, "k19").is_some()), (16, None, true));
     }
