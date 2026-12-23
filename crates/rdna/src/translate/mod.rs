@@ -11553,7 +11553,11 @@ pub(crate) mod tests {
         assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, domain: DOMAIN_TRI, tf_bytes: 16, ..ds }), 3);
         for index_size in [0, 2, 4] {
             run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, ..base });
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, instanced: true, ..base });
         }
+        // Several instances: the factors read stay the same.
+        assert_eq!(run(&domain, Stage::Vertex, Tess { instanced: true, ..ds }), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds }), 4);
     }
 
     #[test]

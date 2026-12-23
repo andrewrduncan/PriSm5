@@ -15,7 +15,9 @@
 //! index giving the patch and the corner. The pass's parameters reach both stages in user
 //! SGPRs after the program's own ([`Tess::param_sgpr`]): HS first patch, patches, the index
 //! buffer's address (low, high) and the base vertex; DS the first patch and the factor ring's
-//! address. The tessellator discards a patch with an outer factor that is not above zero (how
+//! address. A draw of several instances numbers its patches through all of them, as the console
+//! fills its threadgroups: patch g is patch g % n of instance g / n, n (the patches an instance has)
+//! being one more parameter of both stages ([`Tess::instanced`]). The tessellator discards a patch with an outer factor that is not above zero (how
 //! hull programs cull; such a patch's outputs may never have been written): the domain pass reads
 //! its patch's outer factors and gives a discarded one three times the same corner.
 
@@ -34,6 +36,8 @@ pub const HS_PARAMS: u32 = 5;
 pub const DS_PARAMS: u32 = 1;
 /// The factor ring's address (low, high), after [`DS_PARAMS`] where [`Tess::cull`] is set.
 pub const DS_CULL_PARAMS: u32 = 2;
+/// The patches an instance has, last, where [`Tess::instanced`] is set.
+pub const INSTANCE_PARAMS: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Tess {
@@ -56,6 +60,8 @@ pub struct Tess {
     pub ccw: bool,
     /// Domain pass: patches the hull stage discarded are left out (the ring's address is known).
     pub cull: bool,
+    /// The draw has several instances ([`INSTANCE_PARAMS`]).
+    pub instanced: bool,
 }
 
 impl Tess {
@@ -71,6 +77,7 @@ impl Tess {
             | ((self.tf_bytes / 4) as u64 & 0xF) << 39
             | (self.ccw as u64) << 43
             | (self.cull as u64) << 44
+            | (self.instanced as u64) << 45
     }
 
     pub fn unpack(v: u64) -> Option<Tess> {
@@ -86,16 +93,23 @@ impl Tess {
             tf_bytes: ((v >> 39) & 0xF) as u32 * 4,
             ccw: (v >> 43) & 1 != 0,
             cull: (v >> 44) & 1 != 0,
+            instanced: (v >> 45) & 1 != 0,
         };
         (matches!(t.mode, MODE_HS | MODE_DS) && t.ppt > 0 && t.in_cp > 0 && t.out_cp > 0).then_some(t)
     }
 
     /// SGPRs the pass's parameters take.
     pub fn params(&self) -> u32 {
-        match self.mode {
+        let own = match self.mode {
             MODE_HS => HS_PARAMS,
             _ => DS_PARAMS + if self.cull { DS_CULL_PARAMS } else { 0 },
-        }
+        };
+        own + if self.instanced { INSTANCE_PARAMS } else { 0 }
+    }
+
+    /// The SGPR with the patches an instance has (`instanced`).
+    pub fn per_instance_sgpr(&self) -> Option<u32> {
+        self.instanced.then(|| self.param_sgpr + self.params() - 1)
     }
 
     /// Outer factors of a patch, the first ones of its record in the factor ring.
@@ -137,11 +151,17 @@ mod tests {
 
     #[test]
     fn pack_round_trip() {
-        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false };
+        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false, instanced: false };
         assert_eq!(Tess::unpack(t.pack()), Some(t));
         let d = Tess { mode: MODE_DS, ccw: false, param_sgpr: 14, cull: true, ..t };
         assert_eq!(Tess::unpack(d.pack()), Some(d));
         assert_eq!((t.params(), d.params(), Tess { cull: false, ..d }.params()), (5, 3, 1));
+        // Several instances: one more parameter, the last, and no other bit moves.
+        let (ti, di) = (Tess { instanced: true, ..t }, Tess { instanced: true, ..d });
+        assert_eq!((Tess::unpack(ti.pack()), Tess::unpack(di.pack())), (Some(ti), Some(di)));
+        assert_eq!(ti.pack() ^ t.pack(), 1 << 45);
+        assert_eq!((ti.params(), di.params()), (6, 4));
+        assert_eq!((t.per_instance_sgpr(), ti.per_instance_sgpr(), di.per_instance_sgpr()), (None, Some(22), Some(17)));
         assert_eq!(Tess::unpack(0), None);
     }
 
