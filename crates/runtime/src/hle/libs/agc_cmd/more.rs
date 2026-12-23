@@ -196,8 +196,14 @@ sysv! {
     fn sceAgcAsyncCondExecPatchSetEnd(cmd: u64, end: u64) -> i32 {
         if opcode(cmd) != Some(op::COND_EXEC) { return ERR_WRONG_PACKET; }
         if end < cmd + 20 { return ERR_INVALID; }
+        let words = (end - (cmd + 20)) / 4;
+        if words > 0x3FFF {
+            // (The field holds 14 bits, as on the console, which keeps the low ones too; said
+            // once, R3's N2.)
+            crate::hle::stub_log("sceAgcAsyncCondExecPatchSetEnd: a block longer than 0x3FFF dwords cut to 14 bits", words as i64);
+        }
         let c = dw(cmd, 4);
-        *c = (*c & !0x3FFF) | (((end - (cmd + 20)) / 4) as u32 & 0x3FFF);
+        *c = (*c & !0x3FFF) | (words as u32 & 0x3FFF);
         OK
     }
     /// (DeS, Silent Hill.)
@@ -220,8 +226,8 @@ sysv! {
         if opcode(cmd) != Some(op::WRITE_DATA) { return ERR_WRONG_PACKET; }
         let (sel, engine) = agc_sel(dst);
         let c = dw(cmd, 1);
+        // (As `sceAgcWriteDataPatchSetDst`, write confirmation left as it is, R3's N1.)
         *c = (*c & !(0xF00 | (1 << 30))) | (sel << 8) | (engine << 30);
-        if sel == 0 { *c &= !(1 << 20); }
         OK
     }
     /// The cache policy at bits 25-26, as `write_data` puts it (DeS).
@@ -402,9 +408,9 @@ mod tests {
             assert_eq!(sceAgcAsyncWriteDataPatchSetCachePolicy(w, 4), ERR_INVALID);
             assert_eq!(sceAgcAsyncWriteDataPatchSetDst(w, 5 << 1 | 1), OK);
             assert_eq!(wd[1] & (0xF00 | 1 << 30 | 1 << 20), 5 << 8 | 1 << 30 | 1 << 20);
-            // (Register destination: no write confirm.)
+            // (Register destination: write confirmation left as it was, as the plain form does.)
             assert_eq!(sceAgcAsyncWriteDataPatchSetDst(w, 0), OK);
-            assert_eq!(wd[1] & (0xF00 | 1 << 20), 0);
+            assert_eq!(wd[1] & (0xF00 | 1 << 20), 1 << 20);
             assert_eq!(sceAgcAsyncWriteDataPatchSetAddressOrOffset(w, 0x5_0000_0010), OK);
             assert_eq!((wd[2], wd[3]), (0x10, 5));
 
