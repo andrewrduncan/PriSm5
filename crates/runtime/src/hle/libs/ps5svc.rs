@@ -61,6 +61,16 @@ fn uds_set(obj: u64, key: *const u8, v: crate::achievements::Value) -> i32 {
 fn uds_check(p: u64) -> i32 {
     if p == 0 { UDS_ERROR_INVALID_ARGUMENT } else { 0 }
 }
+/// A nested object or array set into `parent`: the one given, or a new one when NULL, is
+/// returned through `out` for the title to fill.
+fn uds_child(parent: u64, v: u64, out: *mut u64) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = if v != 0 { v } else { uds_alloc() } };
+    }
+    uds_check(parent)
+}
+/// Bytes of `sceNpUniversalDataSystemGetStorageStat`'s statistics: seven 64-bit counts.
+const UDS_STORAGE_STAT: usize = 7 * 8;
 /// Handles allocated here (only these are freed; titles may pass their own).
 static UDS_LIVE: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
@@ -508,6 +518,33 @@ sysv! {
         if !out.is_null() { *out = if v != 0 { v } else { uds_alloc() }; }
         uds_check(arr)
     }
+    // The rest of the property setters Ratchet & Clank, Spider-Man 2, Wolverine, Galactic Racer,
+    // SAROS, Silent Hill f and GT7 import. Offline only the top-level whole numbers and strings
+    // are kept (the achievements read those); floats, booleans, array elements and nested
+    // objects are accepted and dropped.
+    fn sceNpUniversalDataSystemEventPropertyObjectSetFloat64(obj: u64, key: *const u8, v: f64) -> i32 { uds_check(obj) }
+    /// (object, key, object or NULL, *object used), as `ObjectSetArray`.
+    fn sceNpUniversalDataSystemEventPropertyObjectSetObject(obj: u64, key: *const u8, v: u64, out: *mut u64) -> i32 {
+        uds_child(obj, v, out)
+    }
+    fn sceNpUniversalDataSystemEventPropertyArraySetBool(arr: u64, v: bool) -> i32 { uds_check(arr) }
+    fn sceNpUniversalDataSystemEventPropertyArraySetInt32(arr: u64, v: i32) -> i32 { uds_check(arr) }
+    fn sceNpUniversalDataSystemEventPropertyArraySetUInt32(arr: u64, v: u32) -> i32 { uds_check(arr) }
+    fn sceNpUniversalDataSystemEventPropertyArraySetInt64(arr: u64, v: i64) -> i32 { uds_check(arr) }
+    fn sceNpUniversalDataSystemEventPropertyArraySetUInt64(arr: u64, v: u64) -> i32 { uds_check(arr) }
+    fn sceNpUniversalDataSystemEventPropertyArraySetFloat64(arr: u64, v: f64) -> i32 { uds_check(arr) }
+    /// (array, array or NULL, *array used), as `ArraySetObject`.
+    fn sceNpUniversalDataSystemEventPropertyArraySetArray(arr: u64, v: u64, out: *mut u64) -> i32 {
+        uds_child(arr, v, out)
+    }
+    /// (context, 56-byte statistics: events in, out, lost, the most memory in use, events now,
+    /// memory in use and free): all zero, as no event is ever stored (Ratchet & Clank,
+    /// Spider-Man 2, Wolverine).
+    fn sceNpUniversalDataSystemGetStorageStat(ctx: i32, stat: *mut u64) -> i32 {
+        if stat.is_null() { return UDS_ERROR_INVALID_ARGUMENT; }
+        std::ptr::write_bytes(stat as *mut u8, 0, UDS_STORAGE_STAT);
+        0
+    }
     fn sceNpUniversalDataSystemPostEvent(ctx: i32, h: i32, ev: u64, options: u64) -> i32 {
         // The trophies' events reach the port's achievements; nothing goes to a network.
         let e = {
@@ -677,6 +714,11 @@ pub fn register(r: &mut Registry) {
         sceNpUniversalDataSystemEventPropertyObjectSetUInt64, sceNpUniversalDataSystemEventPropertyObjectSetArray,
         sceNpUniversalDataSystemEventPropertyArraySetString, sceNpUniversalDataSystemEventPropertyArraySetFloat32,
         sceNpUniversalDataSystemEventPropertyArraySetObject, sceNpUniversalDataSystemPostEvent,
+        sceNpUniversalDataSystemEventPropertyObjectSetFloat64, sceNpUniversalDataSystemEventPropertyObjectSetObject,
+        sceNpUniversalDataSystemEventPropertyArraySetBool, sceNpUniversalDataSystemEventPropertyArraySetInt32,
+        sceNpUniversalDataSystemEventPropertyArraySetUInt32, sceNpUniversalDataSystemEventPropertyArraySetInt64,
+        sceNpUniversalDataSystemEventPropertyArraySetUInt64, sceNpUniversalDataSystemEventPropertyArraySetFloat64,
+        sceNpUniversalDataSystemEventPropertyArraySetArray, sceNpUniversalDataSystemGetStorageStat,
     ]);
     reg!(r, "libSceGameUpdate", [sceGameUpdateCreateRequest, sceGameUpdateDeleteRequest, sceGameUpdateAbortRequest, sceGameUpdateCheck]);
     reg!(r, "libSceHttp2", [
@@ -694,7 +736,7 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use super::{addon_label, labels_in_bytes, unified_list_end};
+    use super::*;
 
     /// A title reading the store's list page by page stops after the first.
     #[test]
@@ -757,5 +799,28 @@ mod tests {
         assert!(labels_in_bytes(b"PPSA01341 PPSA0134").is_empty());
         assert!(labels_in_bytes(b"EP9000-PPSA01341_00-DEMONSSOULSGIF").is_empty());
         assert!(labels_in_bytes(b"").is_empty());
+    }
+
+    #[test]
+    fn nested_properties_hand_back_a_handle_and_storage_stats_are_zero() {
+        unsafe {
+            let obj = uds_alloc();
+            let mut child = 0u64;
+            assert_eq!(sceNpUniversalDataSystemEventPropertyObjectSetObject(obj, c"k".as_ptr().cast(), 0, &mut child), 0);
+            assert_ne!(child, 0, "a new object for a NULL one");
+            let mut same = 0u64;
+            assert_eq!(sceNpUniversalDataSystemEventPropertyArraySetArray(child, child, &mut same), 0);
+            assert_eq!(same, child, "the one given");
+            assert_eq!(sceNpUniversalDataSystemEventPropertyObjectSetObject(0, c"k".as_ptr().cast(), 0, std::ptr::null_mut()), UDS_ERROR_INVALID_ARGUMENT);
+            assert_eq!(sceNpUniversalDataSystemEventPropertyArraySetInt64(0, 1), UDS_ERROR_INVALID_ARGUMENT);
+            assert_eq!(sceNpUniversalDataSystemEventPropertyArraySetFloat64(child, 1.5), 0);
+            let mut stat = [u64::MAX; 8];
+            assert_eq!(sceNpUniversalDataSystemGetStorageStat(1, stat.as_mut_ptr()), 0);
+            assert_eq!(stat[..7], [0; 7]);
+            assert_eq!(stat[7], u64::MAX, "56 bytes, no more");
+            assert_eq!(sceNpUniversalDataSystemGetStorageStat(1, std::ptr::null_mut()), UDS_ERROR_INVALID_ARGUMENT);
+            uds_free(child);
+            uds_free(obj);
+        }
     }
 }
