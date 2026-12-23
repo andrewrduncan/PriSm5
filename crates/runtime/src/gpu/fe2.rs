@@ -7935,23 +7935,119 @@ fn c4_release_thread() {
     }
 }
 
-/// Whether a release waits for writer batch `seq` (`c4_release_pages`): only one the driver has
-/// (every batch up to `handed` was submitted, in order).
-fn writer_to_wait_for(seq: u64, handed: u64) -> bool {
-    if seq > handed {
-        C4X[X_UNSUBMITTED].fetch_add(1, Ordering::Relaxed);
-        return false;
+/// The writer batch a release waits for (`c4_release_pages`): the latest unfinished one at or
+/// below `handed` (every batch up to it was given to the driver, in order). A newer writer the
+/// driver has not got yet is not waited for, and is counted; an older one given to it still is
+/// (R3 F1, 2026-12-23: batch 40 running, 41 held up on the CPU, the page must wait for 40).
+fn writer_to_wait_for(newest: Option<u64>, newest_handed: impl FnOnce() -> Option<u64>, handed: u64) -> Option<u64> {
+    match newest {
+        None => None,
+        Some(s) if s <= handed => Some(s),
+        Some(_) => {
+            C4X[X_UNSUBMITTED].fetch_add(1, Ordering::Relaxed);
+            newest_handed()
+        }
     }
-    true
 }
 
 #[cfg(test)]
 #[test]
-fn a_writer_the_driver_has_not_got_is_not_waited_for() {
+fn a_writer_the_driver_has_not_got_is_not_waited_for_but_an_older_one_it_has_is() {
     let was = C4X[X_UNSUBMITTED].load(Ordering::Relaxed);
-    assert!(writer_to_wait_for(10, 10) && writer_to_wait_for(9, 10));
-    assert!(!writer_to_wait_for(11, 10));
-    assert_eq!(C4X[X_UNSUBMITTED].load(Ordering::Relaxed), was + 1);
+    let none = || -> Option<u64> { panic!("not asked") };
+    assert_eq!(writer_to_wait_for(None, none, 10), None);
+    assert_eq!(writer_to_wait_for(Some(10), none, 10), Some(10));
+    assert_eq!(writer_to_wait_for(Some(9), none, 10), Some(9));
+    // (41 held up on the CPU, 40 with the driver: 40 is waited for.)
+    assert_eq!(writer_to_wait_for(Some(41), || Some(40), 40), Some(40));
+    assert_eq!(writer_to_wait_for(Some(41), || None, 40), None);
+    assert_eq!(C4X[X_UNSUBMITTED].load(Ordering::Relaxed), was + 2);
+}
+
+/// What a release records between its first barrier and the zero-known bits (`record_take`).
+trait TakeRec {
+    fn fill(&mut self, buf: hal::Buffer, off: u64, size: u64);
+    fn transfer_barrier(&mut self);
+    fn copy(&mut self, src: hal::Buffer, dst: hal::Buffer, regions: &[hal::BufferCopy]);
+}
+
+impl TakeRec for hal::CmdBuffer {
+    fn fill(&mut self, buf: hal::Buffer, off: u64, size: u64) {
+        hal::Cmd::raw(*self).fill_buffer(buf, off, size, 0);
+    }
+    fn transfer_barrier(&mut self) {
+        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+        hal::Cmd::raw(*self).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
+    }
+    fn copy(&mut self, src: hal::Buffer, dst: hal::Buffer, regions: &[hal::BufferCopy]) {
+        hal::Cmd::raw(*self).copy_buffer(src, dst, regions);
+    }
+}
+
+/// A release's take of held `pages` out of the mirror `mbuf`: their mask words in `maps`
+/// cleared, a barrier, then whole pages copied (into their windows `by_buf`, the others into
+/// `staged`). Cleared first: a writer on another queue meanwhile (released beside) stores a
+/// dword before it marks it (`rdna`'s `mark_dwords`), so a store before the copies is in them
+/// and a mark after the clear stays for its write-back. Cleared after the copies, a store
+/// between the two lost its mark and was never stored.
+fn record_take(r: &mut impl TakeRec, mbuf: hal::Buffer, maps: &[hal::Buffer], pages: &[u64], by_buf: &[(hal::Buffer, Vec<hal::BufferCopy>)], staged: Option<(hal::Buffer, &[hal::BufferCopy])>) {
+    for &m in maps {
+        for &p in pages {
+            r.fill(m, (p - MIRROR_BASE) / PAGE * 128, 128);
+        }
+    }
+    r.transfer_barrier();
+    for (buf, regions) in by_buf {
+        r.copy(mbuf, *buf, regions);
+    }
+    if let Some((sbuf, regions)) = staged {
+        r.copy(mbuf, sbuf, regions);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_release_clears_the_marks_then_waits_then_copies() {
+    use hal::AsRaw;
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Fill(u64, u64),
+        Barrier,
+        Copy(u64, u64),
+    }
+    struct Log(Vec<Step>);
+    impl TakeRec for Log {
+        fn fill(&mut self, buf: hal::Buffer, off: u64, size: u64) {
+            assert_eq!(size, 128, "a page's mask words");
+            self.0.push(Step::Fill(buf.as_raw(), off));
+        }
+        fn transfer_barrier(&mut self) {
+            self.0.push(Step::Barrier);
+        }
+        fn copy(&mut self, src: hal::Buffer, dst: hal::Buffer, regions: &[hal::BufferCopy]) {
+            for r in regions {
+                self.0.push(Step::Copy(src.as_raw(), dst.as_raw() ^ r.src_offset));
+            }
+        }
+    }
+    let b = |x: u64| hal::Buffer::from_raw(x);
+    let pages = [MIRROR_BASE + 3 * PAGE, MIRROR_BASE + 9 * PAGE];
+    let win = vec![(b(0x40), vec![hal::BufferCopy { src_offset: 3 * PAGE, dst_offset: 0, size: PAGE }])];
+    let staged = [hal::BufferCopy { src_offset: 9 * PAGE, dst_offset: 0, size: PAGE }];
+    let mut log = Log(Vec::new());
+    record_take(&mut log, b(0x10), &[b(0x20), b(0x30)], &pages, &win, Some((b(0x50), &staged)));
+    assert_eq!(
+        log.0,
+        vec![
+            Step::Fill(0x20, 3 * 128),
+            Step::Fill(0x20, 9 * 128),
+            Step::Fill(0x30, 3 * 128),
+            Step::Fill(0x30, 9 * 128),
+            Step::Barrier,
+            Step::Copy(0x10, 0x40 ^ (3 * PAGE)),
+            Step::Copy(0x10, 0x50 ^ (9 * PAGE)),
+        ]
+    );
 }
 
 /// Releases held `pages` (sorted, at most 16,384): see the section's head.
@@ -7988,7 +8084,8 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     // 2026-12-23).
     let gate = loop {
         let g = super::exec::NOTE_GATE.write();
-        if let Some(seq) = super::exec::inflight_latest(&ranges).filter(|&s| writer_to_wait_for(s, super::exec::handed_to_driver())) {
+        let handed = super::exec::handed_to_driver();
+        if let Some(seq) = writer_to_wait_for(super::exec::inflight_latest(&ranges), || super::exec::inflight_latest_upto(&ranges, handed), handed) {
             drop(g);
             let t = std::time::Instant::now();
             C4X[X_WAITS].fetch_add(1, Ordering::Relaxed);
@@ -8026,18 +8123,6 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         }
-        // (The pages' mask words cleared before the pages are copied: their dwords are in the
-        // copies. A writer on another queue meanwhile (released beside) stores a dword before it
-        // marks it, `rdna`'s `mark_dwords`: a store before the copies is in them, a mark after the
-        // clear stays for its write-back. Cleared after the copies, a store between the two lost
-        // its mark and was never stored.)
-        for &m in &maps {
-            for &p in pages {
-                hal::Cmd::raw(cmd).fill_buffer(m, (p - MIRROR_BASE) / PAGE * 128, 128, 0);
-            }
-        }
-        let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
         // (Whole pages into their windows, a copy per window.)
         let mut by_buf: Vec<(hal::Buffer, Vec<hal::BufferCopy>)> = Vec::new();
         for (i, &p) in pages.iter().enumerate() {
@@ -8051,16 +8136,12 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
                 None => by_buf.push((buf, vec![region])),
             }
         }
-        for (buf, regions) in &by_buf {
-            hal::Cmd::raw(cmd).copy_buffer(mbuf, *buf, regions);
-        }
+        let regions: Vec<hal::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: pages[i] - MIRROR_BASE, dst_offset: j as u64 * PAGE, size: PAGE }).collect();
+        let mut rec = cmd;
+        record_take(&mut rec, mbuf, &maps, pages, &by_buf, staged.as_ref().map(|s| (s.0, &regions[..])));
         // (Guest memory's copies of the pages change: their zero-known bits cleared.)
         for &p in pages.iter() {
             super::zk::clear(cmd, p, PAGE);
-        }
-        if let Some((sbuf, _, _)) = &staged {
-            let regions: Vec<hal::BufferCopy> = cpu.iter().enumerate().map(|(j, &i)| hal::BufferCopy { src_offset: pages[i] - MIRROR_BASE, dst_offset: j as u64 * PAGE, size: PAGE }).collect();
-            hal::Cmd::raw(cmd).copy_buffer(mbuf, *sbuf, &regions);
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ | hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
         hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);

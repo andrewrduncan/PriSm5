@@ -11916,6 +11916,16 @@ pub fn inflight_latest(ranges: &[(u64, u64)]) -> Option<u64> {
     INFLIGHT.latest(ranges)
 }
 
+/// The latest unfinished batch at most `cap` noted as writing into `ranges` (a newer writer
+/// does not hide it).
+pub fn inflight_latest_upto(ranges: &[(u64, u64)], cap: u64) -> Option<u64> {
+    let done = done_seq();
+    if cap <= done {
+        return None;
+    }
+    super::lockstat::WRITE_LOGS.read(&INFLIGHT.log).latest_upto(ranges, done, cap)
+}
+
 /// The import windows held still (front end 4's releases): none leaves the
 /// list or the graveyard, so none is freed, until the guard drops (the
 /// graveyard's lock first, as the audit takes them).

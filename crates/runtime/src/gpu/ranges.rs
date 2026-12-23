@@ -333,6 +333,15 @@ impl SeqRanges {
         None
     }
 
+    /// The latest batch after `done` and at most `cap` that writes into any of `reads`: a newer
+    /// one does not hide it.
+    pub fn latest_upto(&self, reads: &[(u64, u64)], done: u64, cap: u64) -> Option<u64> {
+        if reads.is_empty() || !self.may_overlap(reads, done) {
+            return None;
+        }
+        self.by_seq.range(done + 1..=cap).rev().find(|(_, r)| r.overlaps_any(reads)).map(|(&s, _)| s)
+    }
+
     pub fn clear(&mut self) {
         self.by_seq.clear();
         self.summary.clear();
@@ -348,6 +357,22 @@ impl SeqRanges {
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    /// A newer writer past the cap does not hide an older one under it.
+    #[test]
+    fn the_latest_writer_up_to_a_cap() {
+        let mut s = SeqRanges::new();
+        s.insert(5, 0x1_0000_0000, 0x100);
+        s.insert(6, 0x2_0000_0000, 0x1000_0000);
+        s.insert(7, 0x1_0000_0000, 0x100);
+        let r = [(0x1_0000_0080, 4)];
+        assert_eq!(s.latest(&r, 0), Some(7));
+        assert_eq!(s.latest_upto(&r, 0, 7), Some(7));
+        assert_eq!(s.latest_upto(&r, 0, 6), Some(5));
+        assert_eq!(s.latest_upto(&r, 5, 6), None);
+        assert_eq!(s.latest_upto(&r, 0, 4), None);
+        assert_eq!(s.latest_upto(&[(0x2_0800_0000, 4)], 0, 6), Some(6));
+    }
 
     /// The summary never hides a write of an unfinished batch.
     #[test]
