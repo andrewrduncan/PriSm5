@@ -13,6 +13,42 @@ const ERR_INVALID_BUFFER_INFO: i32 = 0x804A_0207u32 as i32;
 const ERR_INVALID_SYSTEM_HANDLE: i32 = 0x804A_0230u32 as i32;
 const ERR_INVALID_RACK_HANDLE: i32 = 0x804A_0261u32 as i32;
 const ERR_INVALID_VOICE_HANDLE: i32 = 0x804A_0300u32 as i32;
+const ERR_INVALID_PAN_UNIT_ANGLE: i32 = 0x804A_8450u32 as i32;
+const ERR_INVALID_PAN_SPEAKER: i32 = 0x804A_8451u32 as i32;
+const ERR_INVALID_PAN_MATRIX_FORMAT: i32 = 0x804A_8452u32 as i32;
+const ERR_INVALID_PAN_WORK: i32 = 0x804A_8453u32 as i32;
+const ERR_INVALID_PAN_PARAM: i32 = 0x804A_8454u32 as i32;
+const ERR_INVALID_NUM_CHANNELS: i32 = 0x804A_8052u32 as i32;
+
+/// A system's options (`sceNgs2SystemResetOption`): 144 bytes, {size: u64, name[64],
+/// job scheduler options [u64; 4], flags, the largest and the usual grain in samples, the
+/// sample rate, the most channels a voice has, reserved [u32; 5]}.
+const SYSTEM_OPTION_BYTES: usize = 144;
+
+/// The panner's work area (`sceNgs2PanInit`): speaker angles [f32; 8] (the first again, a turn
+/// on, after the last), the unit of a turn (360 or 2π), the speaker count; 40 bytes.
+#[repr(C)]
+struct PanWork {
+    angles: [f32; 8],
+    unit: f32,
+    speakers: u32,
+}
+
+/// Speaker counts the panner lays out (stereo, quad, 5 and 7 around the listener), and their
+/// usual angles in degrees from the front, clockwise.
+fn pan_layout(speakers: u32) -> Option<&'static [f32]> {
+    match speakers {
+        2 => Some(&[90.0, 270.0]),
+        4 => Some(&[40.0, 110.0, 250.0, 320.0]),
+        5 => Some(&[0.0, 40.0, 110.0, 250.0, 320.0]),
+        7 => Some(&[0.0, 40.0, 110.0, 150.0, 210.0, 250.0, 320.0]),
+        _ => None,
+    }
+}
+
+fn pan_unit(unit: f32) -> bool {
+    unit == 360.0 || unit == std::f32::consts::TAU
+}
 
 /// What a handle names; a rack and a voice with the handle above them.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -115,6 +151,43 @@ sysv! {
         std::ptr::write_bytes(state, 0, size as usize);
         0
     }
+    /// A voice's state flags: none (stopped, as every voice here).
+    fn sceNgs2VoiceGetStateFlags(voice: u64, flags: *mut u32) -> i32 {
+        if flags.is_null() { return ERR_INVALID_OUT_ADDRESS; }
+        if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
+        *flags = 0;
+        0
+    }
+    /// The default options: 256-sample grains of at most 512, 48 kHz, voices of up to 8 channels.
+    fn sceNgs2SystemResetOption(option: *mut u8) -> i32 {
+        if option.is_null() { return ERR_INVALID_OUT_ADDRESS; }
+        std::ptr::write_bytes(option, 0, SYSTEM_OPTION_BYTES);
+        (option as *mut u64).write_unaligned(SYSTEM_OPTION_BYTES as u64);
+        let words = option.add(8 + 64 + 32 + 4) as *mut u32;
+        for (k, v) in [512u32, 256, 48_000, 8].into_iter().enumerate() {
+            words.add(k).write_unaligned(v);
+        }
+        0
+    }
+    /// (work, the speakers' angles or NULL for the usual ones, the unit of a turn, the speaker
+    /// count; none and NULL: 7 speakers). The title's angles come in its channel order; they
+    /// are kept as given, within one turn.
+    fn sceNgs2PanInit(work: *mut PanWork, angles: *const f32, unit: f32, speakers: u32) -> i32 {
+        if work.is_null() { return ERR_INVALID_OUT_ADDRESS; }
+        pan_init(&mut *work, (!angles.is_null()).then(|| std::slice::from_raw_parts(angles, speakers.min(8) as usize)), unit, speakers)
+    }
+    /// (work, {angle, distance, level, LFE level} per input channel, their count, output
+    /// channels (1, 2, 6 or 8), the matrix out): checked, and all zero, as nothing is mixed.
+    fn sceNgs2PanGetVolumeMatrix(work: *const PanWork, params: *const u8, num: u32, format: u32, out: *mut f32) -> i32 {
+        if work.is_null() { return ERR_INVALID_PAN_WORK; }
+        if params.is_null() { return ERR_INVALID_PAN_PARAM; }
+        if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
+        let r = pan_check(&*work, num, format);
+        if r == 0 {
+            std::ptr::write_bytes(out, 0, (num * format) as usize);
+        }
+        r
+    }
     /// An output port's connection: none.
     fn sceNgs2VoiceGetPortInfo(voice: u64, port: u32, info: *mut u8, size: u64) -> i32 {
         if info.is_null() { return ERR_INVALID_OUT_ADDRESS; }
@@ -146,11 +219,46 @@ sysv! {
     }
 }
 
+fn pan_init(work: &mut PanWork, angles: Option<&[f32]>, unit: f32, speakers: u32) -> i32 {
+    if angles.is_some() && !pan_unit(unit) {
+        return ERR_INVALID_PAN_UNIT_ANGLE;
+    }
+    let speakers = if angles.is_none() && speakers == 0 { 7 } else { speakers };
+    let Some(usual) = pan_layout(speakers) else { return ERR_INVALID_PAN_SPEAKER };
+    let unit = if pan_unit(unit) { unit } else { 360.0 };
+    *work = PanWork { angles: [0.0; 8], unit, speakers };
+    for k in 0..speakers as usize {
+        work.angles[k] = match angles {
+            Some(a) => a[k].rem_euclid(unit),
+            None => usual[k] * unit / 360.0,
+        };
+    }
+    work.angles[speakers as usize] = work.angles[0] + unit;
+    0
+}
+
+fn pan_check(work: &PanWork, num: u32, format: u32) -> i32 {
+    if !matches!(format, 1 | 2 | 6 | 8) {
+        return ERR_INVALID_PAN_MATRIX_FORMAT;
+    }
+    if pan_layout(work.speakers).is_none() {
+        return ERR_INVALID_PAN_SPEAKER;
+    }
+    if !pan_unit(work.unit) {
+        return ERR_INVALID_PAN_UNIT_ANGLE;
+    }
+    if num > 8 {
+        return ERR_INVALID_NUM_CHANNELS;
+    }
+    0
+}
+
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceNgs2", [
         sceNgs2SystemCreateWithAllocator, sceNgs2SystemDestroy, sceNgs2SystemRender, sceNgs2RackCreateWithAllocator,
         sceNgs2RackDestroy, sceNgs2RackGetVoiceHandle, sceNgs2VoiceControl, sceNgs2VoiceRunCommands, sceNgs2VoiceGetState,
         sceNgs2VoiceGetPortInfo, sceNgs2CalcWaveformBlock, sceNgs2ReportRegisterHandler,
+        sceNgs2VoiceGetStateFlags, sceNgs2SystemResetOption, sceNgs2PanInit, sceNgs2PanGetVolumeMatrix,
     ]);
 }
 
@@ -186,5 +294,32 @@ mod tests {
             assert_eq!(sceNgs2SystemDestroy(s, std::ptr::null_mut()), 0);
         }
         assert!(one[..16] == [0; 16] && one[16..] == [0xff; 8] && two == [0; 8]);
+    }
+
+    #[test]
+    fn the_panner_lays_out_its_speakers_and_checks_the_matrix() {
+        let mut w = PanWork { angles: [0.0; 8], unit: 0.0, speakers: 0 };
+        assert_eq!(pan_init(&mut w, None, 0.0, 0), 0);
+        assert_eq!((w.speakers, w.unit, w.angles[1], w.angles[7]), (7, 360.0, 40.0, 360.0), "7 by default, the first again after the last");
+        assert_eq!(pan_init(&mut w, None, std::f32::consts::TAU, 2), 0);
+        assert!((w.angles[0] - std::f32::consts::FRAC_PI_2).abs() < 1e-6, "the usual angles in the unit asked");
+        assert_eq!(pan_init(&mut w, Some(&[-30.0, 30.0]), 360.0, 2), 0);
+        assert_eq!(w.angles[..3], [330.0, 30.0, 690.0], "within one turn");
+        assert_eq!(pan_init(&mut w, Some(&[0.0; 3]), 360.0, 3), ERR_INVALID_PAN_SPEAKER);
+        assert_eq!(pan_init(&mut w, Some(&[0.0; 2]), 100.0, 2), ERR_INVALID_PAN_UNIT_ANGLE);
+        assert_eq!(pan_check(&w, 2, 3), ERR_INVALID_PAN_MATRIX_FORMAT);
+        assert_eq!(pan_check(&w, 9, 2), ERR_INVALID_NUM_CHANNELS);
+        assert_eq!(pan_check(&w, 2, 8), 0);
+    }
+
+    #[test]
+    fn default_options_are_written_where_titles_read_them() {
+        let mut o = [0xFFu8; SYSTEM_OPTION_BYTES + 4];
+        unsafe { assert_eq!(sceNgs2SystemResetOption(o.as_mut_ptr()), 0) };
+        assert_eq!(u64::from_le_bytes(o[..8].try_into().unwrap()), 144);
+        let at = |k: usize| u32::from_le_bytes(o[108 + 4 * k..112 + 4 * k].try_into().unwrap());
+        assert_eq!((at(0), at(1), at(2), at(3)), (512, 256, 48_000, 8));
+        assert_eq!(o[104..108], [0; 4], "no flags");
+        assert_eq!(o[SYSTEM_OPTION_BYTES], 0xFF, "144 bytes, no more");
     }
 }
