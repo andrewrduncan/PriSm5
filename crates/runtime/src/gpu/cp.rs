@@ -6397,6 +6397,7 @@ impl Cp {
             // Held batches: nothing they do may happen before the work they
             // follow (CPU-side effects are not held).
             drop(f);
+            super::par::EFFECT_STOPS[(self.cur_opcode & 0xFF) as usize][write.is_some() as usize].fetch_add(1, Ordering::Relaxed);
             self.held_stop("CP effect", self.cur_packet);
             return None;
         }
