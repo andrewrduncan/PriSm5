@@ -1079,9 +1079,14 @@ pub fn unmap_view(va: u64) -> Result<(), String> {
 /// Maps the alias of the guest mapping [va, va+n) (`sec` at `off`) in the
 /// first slot whose range is free, preferring a slot whose alias views
 /// adjoin it (one import may then span both: a binding over two mappings
-/// whose aliases lie in different slots cannot be imported). Returns the
-/// slot.
+/// whose aliases lie in different slots cannot be imported). An alias left
+/// there for an import (`alias_unref`) that maps the very same pages serves
+/// the new mapping too: a title that unmaps and maps one heap again and again
+/// then needs no further slot. Returns the slot.
 pub fn map_alias(va: u64, n: u64, sec: Sec, off: u64, hooks: SectionHooks) -> Result<u8, String> {
+    if let Some(slot) = take_back_alias(va, n, sec, off) {
+        return Ok(slot);
+    }
     let adjoins = |slot: u8| {
         STATE.lock().as_ref().is_some_and(|s| {
             s.aliases.range(..(slot, va)).next_back().is_some_and(|(&(sl, st), a)| sl == slot && st + a.size == va) || s.aliases.contains_key(&(slot, va + n))
@@ -1095,6 +1100,21 @@ pub fn map_alias(va: u64, n: u64, sec: Sec, off: u64, hooks: SectionHooks) -> Re
         }
     }
     Err(format!("no free alias slot for {va:#x}+{n:#x}"))
+}
+
+/// References again an alias view of exactly guest [va, va+n) without a reference, still mapped
+/// for an import, that maps `sec` at `off`. (Under the list's lock: one that `retry_deferred`
+/// has taken to look at is not in it, and is left alone.)
+fn take_back_alias(va: u64, n: u64, sec: Sec, off: u64) -> Option<u8> {
+    let mut deferred = DEFERRED.lock();
+    let mut g = STATE.lock();
+    let s = g.as_mut()?;
+    let i = deferred.iter().position(|&key| {
+        key.1 == va && s.aliases.get(&key).is_some_and(|a| a.refs == 0 && a.size == n && a.sec == sec && a.off == off)
+    })?;
+    let key = deferred.swap_remove(i);
+    s.aliases.get_mut(&key)?.refs = n;
+    Some(key.0)
 }
 
 /// Maps the alias of guest [va, va+n) (`sec` at `off`) in `slot`, when no
@@ -1277,6 +1297,25 @@ mod tests {
         anon_free(a, k);
         anon_free(b, 2 * k);
         assert_eq!(anon_alloc(64 << 20), Some(0));
+        // An alias an import still holds serves the same pages mapped there again; other pages,
+        // or a second mapping of them, need a slot of their own, and it goes once no import is left.
+        let at = base + (5 << 20);
+        let held = |_, _, _| true;
+        let first = map_alias(at, k, Sec::Dmem, 0, test_hooks()).unwrap();
+        for _ in 0..2 * ALIAS_SLOTS_MAX {
+            alias_unref(at, k, first, held);
+            assert_eq!(map_alias(at, k, Sec::Dmem, 0, test_hooks()), Ok(first));
+        }
+        assert_ne!(map_alias(at, k, Sec::Dmem, 0, test_hooks()), Ok(first), "referenced");
+        alias_unref(at, k, first, held);
+        assert_ne!(map_alias(at, k, Sec::Dmem, k, test_hooks()), Ok(first), "other pages");
+        retry_deferred(held);
+        assert!(!alias_free(at, k, first));
+        assert_eq!(map_alias(at, k, Sec::Dmem, 0, test_hooks()), Ok(first));
+        retry_deferred(|_, _, _| false);
+        assert!(!alias_free(at, k, first), "referenced again, so not let go");
+        alias_unref(at, k, first, |_, _, _| false);
+        assert!(alias_free(at, k, first));
         // A new view of anonymous offsets freed after use reads zeros.
         let at = base + (2 << 20);
         map_new_view(at, 4 * k, Sec::Anon, 0, PAGE_READWRITE, test_hooks()).unwrap();
