@@ -6246,7 +6246,9 @@ impl Cp {
                         }
                     }
                 }
-                Op::State(State::Load { bank: Bank::Uconfig, .. }) => {}
+                // (A draw's pipeline depends on the primitive type, which titles load this way with
+                // `sceAgcDcbSetUcRegistersIndirect`; a dispatch's depends on none of them.)
+                Op::State(State::Load { bank: Bank::Uconfig, .. }) if !want_gfx => {}
                 // (Of these the scan keeps one register: the words of the others are not read.)
                 Op::State(State::Set { bank: Bank::Uconfig, first, values }) if !(first..first.saturating_add(values.count)).contains(&REG_PRIMITIVE_TYPE) => {}
                 Op::State(state @ (State::Set { .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::DispatchIndirectBase(_) | State::DrawIndirectBase(_))) => {
@@ -10640,6 +10642,18 @@ mod scan_path_tests {
             })
             .collect();
         assert_eq!(seen, [(first, true, [100, 200, 0]), (first + 4 * one.len() as u64, true, [102, 202, 2])]);
+
+        // The primitive type loaded as a pair from memory counts as one set in the buffer does.
+        let pairs = at(9);
+        for (k, v) in [0x243, 7, REG_PRIMITIVE_TYPE, 1].into_iter().enumerate() {
+            unsafe { ((pairs + 4 * k as u64) as *mut u32).write(v) };
+        }
+        let draw = || packet(op::DRAW_INDEX_AUTO, &[3, 2]);
+        let load = packet(op::LOAD_UCONFIG_REG, &[pairs as u32, (pairs >> 32) as u32, 2]);
+        let (g, _) = put(7, &[packet(op::SET_UCONFIG_REG, &[REG_PRIMITIVE_TYPE, 4]), draw(), load, draw()]);
+        let f = Fetched { base: at(7), words: Vec::new(), live: false };
+        let (cmds, _, _) = gfx.scan_commands(&f, at(7), end(7, g), Some(&|_, _| false), true);
+        assert_eq!(cmds.iter().map(|c| c.gfx.as_ref().unwrap().points()).collect::<Vec<_>>(), [false, true]);
     }
 }
 
