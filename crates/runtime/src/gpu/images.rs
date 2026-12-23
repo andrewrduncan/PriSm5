@@ -2123,6 +2123,10 @@ pub fn linear_store(t: &Tsharp, image: hal::Image) -> Option<LinearStore> {
     if is_block(t.format) || is_rgb32(t.format) {
         return refuse("block or 96-bit format");
     }
+    // (A copy would give the CPU the host's bits, not the guest's.)
+    if !host_bits_same(t.format) {
+        return refuse("held rotated");
+    }
     let Some(el) = elem_log2(t.format) else { return refuse("unknown format") };
     let Some(lay) = tiling::layout(0, el, t.width, t.height, t.last_level + 1, false) else { return refuse("no layout") };
     let Some(mip) = lay.mips.get(t.base_level as usize) else { return refuse("level past the layout") };
@@ -2551,6 +2555,28 @@ mod layout_tests {
         assert_eq!(super::shader_order(1, 0x800), 0x800);
         assert_eq!(super::shader_order(1, 0x924), 0);
         assert_eq!(super::shader_order(56, 0xFAC), 0);
+    }
+
+    /// Formats held in another channel order: each stored component arrives in the host channel
+    /// that holds the memory component its DST_SEL names, whatever the T#'s own order.
+    #[test]
+    fn stores_to_formats_held_in_another_order() {
+        for fmt in [43u16, 44, 48, 133, 134, 135, 136] {
+            let l = img_layout(fmt).unwrap();
+            let parts = if matches!(fmt, 43 | 133) { 3 } else { 4 };
+            for sel in [[4u16, 5, 6, 7], [6, 5, 4, 7], [7, 6, 5, 4]] {
+                if parts == 3 && sel[0] == 7 {
+                    continue;
+                }
+                let order = super::shader_order(fmt, sel[0] | sel[1] << 3 | sel[2] << 6 | sel[3] << 9);
+                for k in 0..parts {
+                    let memory = sel[k] as usize - 4;
+                    assert_eq!(order >> (3 * k) & 7, 4 + l.channel[memory] as u16, "format {fmt} order {sel:?} component {k}");
+                }
+            }
+        }
+        // (A constant stays one: loads through the view give it.)
+        assert_eq!(super::shader_order(43, 0x3AC) >> 9, 1);
     }
 
     /// Every colour target format, number type and COMP_SWAP `cb_layout` takes: each memory
@@ -3048,8 +3074,16 @@ fn storage_order(f: hal::Format, dst_sel: u16) -> Result<hal::Format, ()> {
 
 /// The T#'s DST_SEL when a storage view of it cannot give its channel order, so the program's own
 /// stores and loads must (`ResSpec::Image::order`); else 0.
+///
+/// A format the host holds in another channel order ([`HostLayout::channel`]) always gives one: the
+/// view has the host's channels, so the program's order names those. (Such views were refused until
+/// 2026-12-23, and with them every dispatch that stored to one.)
 pub fn shader_order(format: u16, dst_sel: u16) -> u16 {
     match img_layout(format) {
+        Some(l) if !l.identity() => {
+            let sel = std::array::from_fn(|k| (dst_sel >> (3 * k) & 7) as u8);
+            l.view_swizzle(sel).iter().rev().fold(0, |o, &c| o << 3 | c as u16)
+        }
         Some(l) if !is_depth(l.format) && storage_order(storage_format(l.format), dst_sel).is_err() => dst_sel,
         _ => 0,
     }
@@ -13754,9 +13788,17 @@ impl Images {
         if depth && storage {
             return Err(format!("texture {:#x} aliases a depth surface (storage access not supported)", t.base));
         }
-        // (Storage views take no swizzle and image stores no conversion.)
+        // (Storage views take no swizzle: a program stores to a format held in another order by the
+        // host's channels, `shader_order`. The driver packs the texel, so a rotated one is right too.)
         if storage && !layout.identity() {
-            return Err(format!("texture {:#x} format {} is held in another channel order or bit layout (storage access not supported)", t.base, t.format));
+            if !<hal::B as hal::Backend>::format_caps(storage_format(req)).contains(hal::FormatCaps::STORAGE) {
+                return Err(format!("texture {:#x} format {} is held as {req:?}, which the device cannot store to", t.base, t.format));
+            }
+            static SEEN: Mutex<Option<std::collections::HashSet<(u64, u16)>>> = Mutex::new(None);
+            let sh = BINDING_SHADER.with(|s| s.get());
+            if SEEN.lock().get_or_insert_with(Default::default).insert((sh, t.format)) {
+                crate::info!("images: shader {sh:#x} stores to format {} in the host's channel order ({req:?}); first {:#x} {}x{}", t.format, t.base, t.width, t.height);
+            }
         }
         // Rendered depth is sampled through a view of its depth aspect (the
         // value arrives in R, like the 32-bit float texture the title reads).
@@ -13765,7 +13807,7 @@ impl Images {
         } else if storage {
             let f = storage_format(req);
             // (An order no host format holds: the program reorders, `shader_order`.)
-            storage_order(f, t.dst_sel).unwrap_or(f)
+            if layout.identity() { storage_order(f, t.dst_sel).unwrap_or(f) } else { f }
         } else {
             req
         };

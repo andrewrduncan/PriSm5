@@ -309,10 +309,101 @@ pub fn conformance() -> i32 {
             }
         }
     }
+    let stored = stored_images();
+    for (name, r) in &stored {
+        match r {
+            Ok(()) => println!("PASS {name}"),
+            Err(e) => {
+                failed += 1;
+                println!("FAIL {name}: {e}");
+            }
+        }
+    }
     let (bad, draws) = super::rundraw::conformance();
-    let (failed, all) = (failed + bad, cases.len() + draws);
+    let (failed, all) = (failed + bad, cases.len() + stored.len() + draws);
     println!("conformance: {} of {all} cases pass", all - failed);
     (failed != 0) as i32
+}
+
+/// Image stores to the formats the host holds in another channel order (`images::HostLayout`): a
+/// program stores a colour and loads it back through the same T#, then another reads the texel
+/// through a sampled view, in the T#'s order and in memory's. (What a load gives: the stored
+/// value in the format's bits, one for a constant.)
+fn stored_images() -> Vec<(String, Result<(), String>)> {
+    // DST_SEL: memory's order, the same with a constant 1, and both with X and Z swapped.
+    const XYZW: u32 = 0xFAC;
+    const XYZ1: u32 = 0x3AC;
+    const ZYXW: u32 = 0xF2E;
+    const ZYX1: u32 = 0x32E;
+    const OUT: u64 = 0x7000_0000_0000;
+    let v_mov = |vd: u32, src: u32| 0x3F << 25 | vd << 17 | 1 << 9 | src;
+    // (2D, unnormalised, all four components; the address in v4 and v5, the T# in s0 to s7.)
+    let mimg = |op: u32, vdata: u32| [0x3C << 26 | op << 18 | 1 << 12 | 0xF << 8 | 1 << 3, 4 | vdata << 8];
+    // buffer_store_dwordx4 v8 to the V# in s8 to s11.
+    let out = [0x38 << 26 | 0x1E << 18, 8 << 8 | 2 << 16 | 0x80 << 24];
+    let ends = |body: &[u32]| [&[v_mov(4, 0x80), v_mov(5, 0x80)], body, &out, &[0xBF81_0000]].concat();
+    let load = ends(&mimg(0, 8));
+    let colour: Vec<u32> = (0..4).map(|k| v_mov(k, 12 + k)).collect();
+    let store = ends(&[&colour[..], &mimg(8, 0), &mimg(0, 8)].concat());
+    let run = |code: &[u32], at: u64, format: u32, sel: u32, value: [u32; 4]| -> Result<[u32; 4], String> {
+        // 64x64, 64 KiB tiles (R_X).
+        let t = [(at >> 8) as u32, (at >> 40) as u32 | format << 20 | 3 << 30, 63 >> 2 | 63 << 14, sel | 27 << 20 | 9 << 28, 0, 0, 0, 0];
+        let v = [OUT as u32, (OUT >> 32) as u32, 16, XYZW | 22 << 12 | 1 << 24 | 3 << 28];
+        let d = Dispatch {
+            wave64: false,
+            rsrc1: RSRC1_TITLE,
+            rsrc2: 16 << 1,
+            threads: [1, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 1 << 60,
+            code: code.to_vec(),
+            user: [&t[..], &v, &value].concat(),
+            buffers: vec![(OUT, vec![0xEE; 16])],
+            computes_addresses: false,
+        };
+        Ok(words(&d.run()?[0]).try_into().unwrap())
+    };
+    let mut done = Vec::new();
+    for (format, name, wide) in [(43, "11_11_10 float", false), (44, "10_10_10_2 unorm", true), (48, "10_10_10_2 uint", true), (133, "5_6_5", false), (134, "1_5_5_5", true), (135, "5_5_5_1", true), (136, "4_4_4_4", true)] {
+        let uint = format == 48;
+        // (Values each format holds apart from the others, in whichever channel they land.)
+        let value: [u32; 4] = if uint { [3, 2, 1, 0] } else { [1.0f32, 0.5, 0.25, 0.0].map(f32::to_bits) };
+        let one = if uint { 1 } else { 1.0f32.to_bits() };
+        let same = |got: [u32; 4], want: [u32; 4]| {
+            // (Half and a quarter are not in the unorm formats; one bit makes a quarter 0.)
+            let near = |g: u32, w: u32, k: usize| {
+                let one_bit = matches!((format, k), (134, 3) | (135, 0 | 2));
+                g == w || !uint && (f32::from_bits(g) - f32::from_bits(w)).abs() <= if one_bit { 0.3 } else { 0.17 }
+            };
+            (0..4).all(|k| near(got[k], want[k], k))
+        };
+        for swapped in [false, true] {
+            let (sel, memory) = match (wide, swapped) {
+                (true, false) => (XYZW, XYZW),
+                (true, true) => (ZYXW, XYZW),
+                (false, false) => (XYZ1, XYZ1),
+                (false, true) => (ZYX1, XYZ1),
+            };
+            let w = if wide { value[3] } else { one };
+            let own = [value[0], value[1], value[2], w];
+            let plain = if swapped { [value[2], value[1], value[0], w] } else { own };
+            let check = || {
+                let at = guest(0x3_0000, "stored image")?.next_multiple_of(0x1_0000);
+                let show = |v: [u32; 4]| if uint { format!("{v:?}") } else { format!("{:?}", v.map(f32::from_bits)) };
+                for (what, code, sel, want) in [("loaded by the program", &store, sel, own), ("sampled", &load, sel, own), ("sampled in memory's order", &load, memory, plain)] {
+                    let got = run(code, at, format, sel, value)?;
+                    if !same(got, want) {
+                        return Err(format!("{what}: {} for {}", show(got), show(want)));
+                    }
+                }
+                Ok(())
+            };
+            done.push((format!("stores to {name} images{}", if swapped { ", X and Z swapped" } else { "" }), check()));
+        }
+    }
+    done
 }
 
 /// Rays per dispatch of `bvh_check`.
