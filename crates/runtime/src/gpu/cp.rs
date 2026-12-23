@@ -251,7 +251,7 @@ pub fn reset_draw_state() {
     }
 }
 
-/// For the status report (`DRAW_STATE`, `DRAW_RUNS`).
+/// For the status report (`DRAW_STATE`, `DRAW_RUNS`; counted with `DS_PROFILE_GPU=1` only).
 pub fn draw_state_line() -> String {
     let d: Vec<u64> = DRAW_STATE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if d[0] == 0 {
@@ -6979,15 +6979,20 @@ impl Cp {
         // Measurement: draws with the last draw's context registers (and
         // programs and primitive type), as a draw that took its targets,
         // dynamic state and pipeline from the last one could.
+        // (The counts, `DRAW_STATE` and `DRAW_RUNS`, with the profile only: three shared adds a
+        // draw from every queue's thread otherwise, for a status line nothing acts on.)
+        let census = super::exec::profiling_on();
         let progs = (super::shaders::ngg_addr(self), super::shaders::ps_addr(self), self.reg(Space::Uc, 0x242));
-        DRAW_STATE[0].fetch_add(1, Ordering::Relaxed);
+        if census {
+            DRAW_STATE[0].fetch_add(1, Ordering::Relaxed);
+        }
         // (The context registers and the primitive type alone: `Exec::draw_same_ctx`.)
         let same_ctx = !self.ctx_dirty && progs.2 == self.last_draw_progs.2;
         if self.ctx_dirty || std::mem::take(&mut self.ps_dirty) || self.ps_epoch == 0 {
             self.ps_epoch = PS_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
         }
         let same = same_ctx && progs == self.last_draw_progs;
-        if !self.ctx_dirty {
+        if census && !self.ctx_dirty {
             DRAW_STATE[1].fetch_add(1, Ordering::Relaxed);
             if same {
                 DRAW_STATE[2].fetch_add(1, Ordering::Relaxed);
@@ -6997,7 +7002,9 @@ impl Cp {
         if same {
             self.same_run += 1;
         } else {
-            note_draw_run(self.same_run);
+            if census {
+                note_draw_run(self.same_run);
+            }
             self.same_run = 1;
         }
         self.ctx_dirty = false;
