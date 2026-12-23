@@ -8822,6 +8822,51 @@ fn trace_binds() -> (u64, u64) {
     })
 }
 
+/// `DS_TRACE_BASE=<hex address>` (diagnosis): how much of a buffer at exactly that address a program
+/// is given, told once per program and again whenever it changes.
+fn trace_base(queue: &str, shader: u64, base: u64, bound: u64, range: u64, placement: Placement) {
+    static AT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let at = *AT.get_or_init(|| std::env::var("DS_TRACE_BASE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    if at == 0 || base != at {
+        return;
+    }
+    static LAST: Mutex<Option<HashMap<u64, (u64, u64, u8)>>> = Mutex::new(None);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let now = (bound, range, placement as u8);
+    let old = LAST.lock().get_or_insert_with(HashMap::new).insert(shader, now);
+    if old != Some(now) && LINES.fetch_add(1, Ordering::Relaxed) < 2000 {
+        crate::info!("gpu[{queue}]: base {base:#x} of shader {shader:#x}: bound {bound:#x} bytes, the binding's range {range:#x}, {placement:?} (before: {old:x?}) at flip {}", super::FRAMES.load(Ordering::Relaxed));
+    }
+}
+
+/// Diagnosis (`importmem`): guest [a, a+n) as the card reads it through each live import over it,
+/// against guest memory: a line per import, and the bytes of the last one.
+pub fn import_audit(a: u64, n: u64) -> Result<(String, Vec<u8>), String> {
+    let wins: Vec<(hal::Buffer, u64, u64, u64)> = spans_read().iter().filter(|s| s.valid && s.start <= a && a + n <= s.end).map(|s| (s.buffer, s.start, s.end, s.born)).collect();
+    let mut out = format!("mapped from there to {:#x}", crate::mem::readable_to(a, a + (4 << 30)));
+    let mut last = Vec::new();
+    for (buffer, start, end, born) in wins {
+        let (hb, hmem, hptr) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST)?;
+        let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(buffer, hb, &[hal::BufferCopy { src_offset: a - start, dst_offset: 0, size: n }]));
+        if r.is_ok() {
+            last = unsafe { std::slice::from_raw_parts(hptr, n as usize) }.to_vec();
+        }
+        hal::free_buffer(hb, hmem);
+        r?;
+        let own = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+        let (mut odd, mut zero) = (0, 0);
+        for (c, o) in last.chunks_exact(4).zip(own.chunks_exact(4)) {
+            odd += (c != o) as u64;
+            zero += (c != o && c == [0; 4]) as u64;
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("; import {start:#x}..{end:#x} of flip {born}: {odd} of {} words differ, {zero} of them zero on the card", n / 4));
+    }
+    if last.is_empty() {
+        out.push_str("; no live import holds it");
+    }
+    Ok((out, last))
+}
+
 /// `DS_TRACE_PLACE=<hex shader>` and `DS_TRACE_PLACE_FROM=<flip>` ((0, 0): none).
 fn trace_place() -> (u64, u64) {
     static TRACE_PLACE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -26892,6 +26937,7 @@ impl Exec {
                                 }
                             }
                         }
+                        trace_base(&self.name, p.addr, base, bound_size, info.range, placement);
                         let ri = res_info + RES_INFO_DWORDS as usize * i;
                         p.sgpr_data[ri] = bias as u32;
                         p.sgpr_data[ri + 1] = stride;

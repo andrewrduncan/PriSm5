@@ -763,6 +763,28 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 info!("control: ptaudit at flip {flip}: {}; {}", gpu::exec::pt_audit(), gpu::pagetable::audit_outside());
                 Ok(())
             }
+            "importmem" => {
+                // Diagnosis: `importmem <hex address> <hex length>`: guest memory as the card reads
+                // it through the live imports over it, against guest memory; the card's bytes go to
+                // import-<address>.bin in the run directory.
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                match (hex(parts.next()), hex(parts.next())) {
+                    (Some(a), Some(n)) if a % 4 == 0 && n % 4 == 0 && n > 0 && n <= 16 << 20 => {
+                        if crate::mem::guest_readable(a, n) {
+                            gpu::exec::import_audit(a, n).and_then(|(line, card)| {
+                                info!("control: importmem {a:#x}+{n:#x} at flip {flip}: {line}");
+                                match crate::run_dir() {
+                                    Some(dir) if !card.is_empty() => std::fs::write(dir.join(format!("import-{a:x}.bin")), &card).map_err(|e| e.to_string()),
+                                    _ => Ok(()),
+                                }
+                            })
+                        } else {
+                            Err(format!("{a:#x}+{n:#x} is not readable memory"))
+                        }
+                    }
+                    _ => Err("usage: importmem <hex address> <hex length up to 0x1000000>, both multiples of 4".into()),
+                }
+            }
             "cardmem" => {
                 // Diagnosis: `cardmem <hex address> <hex length>`: the card's copy of guest memory
                 // (the mirror) and guest memory itself, into card-<address>.bin and
