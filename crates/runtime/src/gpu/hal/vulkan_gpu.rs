@@ -619,7 +619,7 @@ impl GpuBackend for Vulkan {
         crate::gpu::vk::sparse_images()
     }
     fn memory_lines() -> [String; 4] {
-        [crate::gpu::vk::ctx_heaps(), crate::gpu::vk::gate_line(), crate::gpu::vk::system_line(), crate::gpu::vk::mem_owners_line()]
+        [crate::gpu::vk::ctx_heaps(), crate::gpu::vk::gate_line() + &crate::gpu::vk::limit::line(), crate::gpu::vk::system_line(), crate::gpu::vk::mem_owners_line()]
     }
     fn note_gpu_range(buf: vk::Buffer, va: u64, size: u64, what: &dyn Fn() -> String) {
         crate::gpu::vk::note_gpu_range(buf, va, size, what)

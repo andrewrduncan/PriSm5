@@ -2120,7 +2120,7 @@ fn refill_spare(m: &Mirror) {
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
         let ta = std::time::Instant::now();
         SPARE_ALLOCATING.store(true, Release);
-        let r = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) };
+        let r = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Mirror) };
         SPARE_ALLOCATING.store(false, Release);
         if let Ok(mem) = r {
             super::vk::note_alloc("a spare mirror block", BLOCK, ta);
@@ -2260,7 +2260,7 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
     if let Some(why) = c.mirror_refused(m.mem_type, BLOCK) {
         return Err(format!("vkAllocateMemory (mirror block): {} ({why})", super::vk::SIM_OOM));
     }
-    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
+    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Mirror) }.map_err(|e| {
         c.note_alloc_fail(m.mem_type, BLOCK);
         format!("vkAllocateMemory (mirror block): {e}")
     })?;
@@ -2535,7 +2535,7 @@ fn back_tail(m: &Mirror, va: u64, note: &dyn Fn(&str)) -> Result<(), String> {
     let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let ai = vk::MemoryAllocateInfo::default().allocation_size(t.bytes).memory_type_index(m.mem_type);
     let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
-    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
+    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Frame) }.map_err(|e| {
         c.note_alloc_fail(m.mem_type, t.bytes);
         format!("vkAllocateMemory (page table, {} MiB): {e}", t.bytes >> 20)
     })?;

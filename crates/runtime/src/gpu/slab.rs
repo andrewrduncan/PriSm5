@@ -294,7 +294,7 @@ fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, vk::Result> {
     }
     let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
     let t0 = std::time::Instant::now();
-    let r = unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai) };
+    let r = unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai, crate::gpu::vk::limit::Class::Image) };
     match r {
         Ok(m) => super::vk::track_mem(m, Some("image slabs"), std::panic::Location::caller(), size, ctx().is_local(ty)),
         Err(_) => ctx().note_alloc_fail(ty, size),
@@ -374,7 +374,7 @@ fn in_floor(ty: u32, size: u64) -> Result<Mem, String> {
         return refused("past this process's video memory budget and its floor");
     }
     let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
-    match unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai) } {
+    match unsafe { crate::gpu::vk::timed_alloc(&ctx().device, &ai, crate::gpu::vk::limit::Class::Image) } {
         Ok(memory) => {
             super::vk::track_mem(memory, Some("images in video memory's floor"), std::panic::Location::caller(), size, ctx().is_local(ty));
             IN_FLOOR[0].fetch_add(1, Relaxed);
@@ -402,7 +402,7 @@ pub fn alloc_export(image: vk::Image, req: vk::MemoryRequirements, handle: vk::E
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
     let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut export).push_next(&mut dedicated);
     let t0 = std::time::Instant::now();
-    let memory = unsafe { super::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
+    let memory = unsafe { super::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Image) }.map_err(|e| {
         c.note_alloc_fail(ty, req.size);
         format!("export image allocation: {e}")
     })?;
