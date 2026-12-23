@@ -2653,7 +2653,9 @@ impl<'a, E: Env> Group<'a, E> {
         let exec = self.waves[w].exec();
         let r = ins.mimg_srsrc() as usize;
         let mut tw = [0u32; 8];
-        tw.copy_from_slice(&self.waves[w].s[r..r + 8]);
+        // (A 128-bit T#, R128: dwords 4-7 are 0.)
+        let n = if ins.mimg_r128() { 4 } else { 8 };
+        tw[..n].copy_from_slice(&self.waves[w].s[r..r + n]);
         let t = tsharp(&tw);
         let sr = ins.mimg_ssamp() as usize;
         let samp = [self.waves[w].s[sr], self.waves[w].s[sr + 1], self.waves[w].s[sr + 2], self.waves[w].s[sr + 3]];

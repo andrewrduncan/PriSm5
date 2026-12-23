@@ -2846,13 +2846,20 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
         Enc::Mimg => {
             let base = ins.mem_srsrc();
             let mut dwords: Vec<Prov> = (0..8).map(|k| st.get(base + k)).collect();
+            // A 128-bit T# (R128): dwords 4-7 are 0, whatever the registers after it hold (the
+            // run-time-loaded material T#s of a tiled lighting pass, beside a saved EXEC mask).
+            if ins.mimg_r128() {
+                dwords[4..].fill(Prov::Const(0));
+            }
             let store = name.starts_with("image_store") || name.starts_with("image_atomic");
             // A T# the records of a buffer name: the table it was loaded from stays, with those
             // entries. (Known here, not at the load: engines load material data as wide as T#s.)
             if let Prov::Table(pc, _) = dwords[0] {
                 plan.table_picks.remove(&pc);
             } else if of_record(&dwords[0]) {
-                let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && **w == dwords).map(|(&pc, _)| pc).min();
+                // (With R128 its first four words: an 8-dword load still names it, as before.)
+                let r128 = ins.mimg_r128();
+                let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && (**w == dwords || r128 && w[..4] == dwords[..4])).map(|(&pc, _)| pc).min();
                 if let (Some(pc), Prov::Expr(e)) = (load, &dwords[0]) {
                     if let Expr::Buf(l) = &**e {
                         plan.table_picks.insert(pc, (**l).clone());
@@ -3002,6 +3009,22 @@ mod tests {
         let plan = analyze(&code, 0, 0);
         assert!(plan.errors.is_empty() && plan.inst_res.is_empty(), "{:?}", plan.errors);
         assert!(crate::translate::guest_access(&code, &plan));
+    }
+
+    /// A 128-bit T# (MIMG R128, bit 15) is its four SGPRs; dwords 4-7 are 0, not the registers
+    /// after it (which may hold a saved EXEC mask and leave the image unresolvable).
+    #[test]
+    fn a_128_bit_tsharp_has_four_dwords() {
+        // image_load v0, v1, s[8:15] dmask:0x1 dim:1D (R128 or not); s_endpgm
+        let dwords = |w0: u32| {
+            let code = crate::decode_program(&[w0, 0x0002_0001, 0xBF81_0000]).unwrap();
+            assert_eq!(code[0].name(), Some("image_load"));
+            let plan = analyze(&code, 32, 0);
+            plan.resources.iter().find(|r| r.kind == ResKind::Image).expect("an image").dwords.clone()
+        };
+        let user = |k: u16| Prov::User(k);
+        assert_eq!(dwords(0xF000_8100), [user(8), user(9), user(10), user(11), Prov::Const(0), Prov::Const(0), Prov::Const(0), Prov::Const(0)]);
+        assert_eq!(dwords(0xF000_0100), (8..16).map(user).collect::<Vec<_>>());
     }
 
     /// T#s that are members of structures: the multiplication that makes the load's offset

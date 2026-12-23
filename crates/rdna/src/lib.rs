@@ -406,6 +406,11 @@ impl Inst {
     pub fn mimg_unorm(&self) -> bool {
         bits(self.w0, 12, 1) != 0
     }
+    /// R128 (bit 15): the T# is 128 bits, its four SGPRs only; the hardware takes dwords 4-7 as 0
+    /// (the registers after it may hold anything, a saved EXEC mask).
+    pub fn mimg_r128(&self) -> bool {
+        bits(self.w0, 15, 1) != 0
+    }
     pub fn mimg_srsrc(&self) -> u16 {
         (bits(self.w1, 16, 5) * 4) as u16
     }
@@ -1029,7 +1034,7 @@ pub fn disasm(inst: &Inst) -> String {
                 inst.vdst(),
                 addrs.join(","),
                 inst.mimg_srsrc(),
-                inst.mimg_srsrc() + 7,
+                inst.mimg_srsrc() + if inst.mimg_r128() { 3 } else { 7 },
                 inst.mimg_ssamp(),
                 inst.mimg_ssamp() + 3,
                 inst.mimg_dmask(),
