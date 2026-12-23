@@ -22885,6 +22885,7 @@ impl Exec {
         if self.held || self.deferred || self.stopped {
             return;
         }
+        super::images::move_out_written();
         let Some(key) = super::images::written_to_promote() else { return };
         self.end_rendering();
         self.flush_for("image to video memory");

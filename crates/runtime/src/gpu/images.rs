@@ -3448,7 +3448,8 @@ fn evicted_again_part() -> String {
         .zip(&EVICTED_AGAIN)
         .map(|(s, c)| format!("{s} s: {} ({} MiB)", c[0].load(std::sync::atomic::Ordering::Relaxed), c[1].load(std::sync::atomic::Ordering::Relaxed) >> 20))
         .collect();
-    format!(", of them made again within {}", v.join(", "))
+    let moved = [0, 1].map(|k| MOVED_OUT[k].load(std::sync::atomic::Ordering::Relaxed));
+    format!(", of them made again within {}; GPU-written images moved to system memory with their contents {} ({} MiB)", v.join(", "), moved[0], moved[1] >> 20)
 }
 /// An uploaded image is evicted under pressure only when unused for this
 /// many frames. GPU-written ones, whose contents guest memory does not
@@ -3917,8 +3918,111 @@ const PROMOTE_USED: u64 = 4;
 /// memory.
 static PROMOTE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The GPU-written image to move back from system memory now, if any (`DS_PROMOTE_WRITTEN=1`;
-/// off by default). Images made while video memory was short (a level's load) stay in system memory
+/// What decides whether a GPU-written image may move to system memory for the video memory limit.
+/// The card's own work is nowhere else, so it is moved with its contents and never dropped for room.
+struct MoveOut {
+    written: bool,
+    /// Blocks written through views of another shape (`gpu_parts`), which a copy would not note.
+    parts: bool,
+    /// A volume: the copy is by layers.
+    volume: bool,
+    bytes: u64,
+    /// Flips since its last use.
+    unused: u64,
+}
+
+impl MoveOut {
+    /// Flips after which no batch in flight names it: the recorded work need not be ended first.
+    const AGE: u64 = 60;
+    const LEAST: u64 = 1 << 20;
+
+    fn may(&self) -> bool {
+        self.written && !self.parts && !self.volume && self.bytes >= Self::LEAST && self.unused >= Self::AGE
+    }
+}
+
+/// Video memory the last clean-up still wanted when no texture was left to drop (`maybe_evict`).
+static MOVE_OUT_WANT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MOVE_OUT_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GPU-written images moved to system memory for the video memory limit: [count, bytes].
+static MOVED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Images copied out by the batched uploads, with the flip they were: those go ahead of the next
+/// batch, which the graveyard's rule (`exec::reap_dead_images`: the batches submitted so far) does
+/// not wait for. So they are buried `LEAVES_AFTER` flips later, batches after the copy submitted.
+static LEAVING: parking_lot::Mutex<Vec<(u64, Evicted)>> = parking_lot::Mutex::new(Vec::new());
+const LEAVES_AFTER: u64 = 4;
+
+/// Those of `v` copied `LEAVES_AFTER` flips or more before `frame`, taken out.
+fn left_by<T>(v: &mut Vec<(u64, T)>, frame: u64) -> Vec<T> {
+    let (go, stay) = std::mem::take(v).into_iter().partition::<Vec<_>, _>(|(at, _)| frame >= at + LEAVES_AFTER);
+    *v = stay;
+    go.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Moves one GPU-written image, unused for `MoveOut::AGE` flips, to system memory while the
+/// clean-up wants room that textures could not give. Asked once a flip by the graphics command
+/// processor; at most one every 50 ms.
+pub fn move_out_written() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MOVED_OUT[0].load(Relaxed) != 0 {
+        let gone = left_by(&mut LEAVING.lock(), super::FRAMES.load(Relaxed));
+        super::exec::bury_images(gone);
+    }
+    if MOVE_OUT_WANT.load(Relaxed) == 0 || pressure_clock_ms() < MOVE_OUT_NEXT_MS.load(Relaxed) {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock() else { return };
+    let Some(im) = g.as_mut() else { return };
+    MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 50, Relaxed);
+    let Some(key) = im.written_to_move_out(super::FRAMES.load(Relaxed)) else {
+        MOVE_OUT_WANT.store(0, Relaxed);
+        return;
+    };
+    let bytes = im.map.get(&key).map_or(0, |i| i.bytes);
+    if !hal::system_can_take(bytes) {
+        MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 1000, Relaxed);
+        return;
+    }
+    match im.move_image(key, true) {
+        Ok(true) => {
+            let _ = MOVE_OUT_WANT.fetch_update(Relaxed, Relaxed, |w| Some(w.saturating_sub(bytes)));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 10_000, Relaxed);
+            crate::warn!("images: moving image {:#x} to system memory: {e}", key.base);
+        }
+    }
+}
+
+#[cfg(test)]
+mod move_out_tests {
+    use super::*;
+
+    /// The copy is submitted with the next batch: the old image must outlive it.
+    #[test]
+    fn a_moved_image_is_let_go_flips_later() {
+        let mut v = vec![(10, 'a'), (12, 'b')];
+        assert!(left_by(&mut v, 13).is_empty());
+        assert_eq!(left_by(&mut v, 14), ['a']);
+        assert_eq!((left_by(&mut v, 100), v.len()), (vec!['b'], 0));
+    }
+
+    #[test]
+    fn only_what_nothing_uses_now_moves_out() {
+        let old = || MoveOut { written: true, parts: false, volume: false, bytes: 32 << 20, unused: 60 };
+        assert!(old().may());
+        assert!(!MoveOut { unused: 59, ..old() }.may(), "a batch in flight may name it");
+        assert!(!MoveOut { written: false, ..old() }.may(), "a texture is dropped, not moved");
+        assert!(!MoveOut { parts: true, ..old() }.may());
+        assert!(!MoveOut { volume: true, ..old() }.may());
+        assert!(!MoveOut { bytes: 4096, ..old() }.may());
+    }
+}
+
+/// The GPU-written image to move back from system memory now, if any (`DS_PROMOTE_WRITTEN=1`, or
+/// once the video memory limit has moved one out; else off). Images made while video memory was short (a level's load) stay in system memory
 /// for as long as they live: a texture comes back by an eviction and an upload (`promote`), but an
 /// image the GPU wrote has its contents nowhere else. Off: in the race it was made for, the images
 /// left there were ones the title had stopped using, and the frame rate was the same (2026-12-17).
@@ -3928,7 +4032,8 @@ pub fn written_to_promote() -> Option<ImageKey> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     const PROMOTE_EVERY_MS: u64 = 250;
-    let on = *ON.get_or_init(|| std::env::var("DS_PROMOTE_WRITTEN").is_ok_and(|v| v == "1"));
+    let moved_out = MOVED_OUT[0].load(Relaxed) != 0;
+    let on = moved_out || *ON.get_or_init(|| std::env::var("DS_PROMOTE_WRITTEN").is_ok_and(|v| v == "1"));
     if hal::memory_stats().system_bytes == 0 {
         return None;
     }
@@ -3949,7 +4054,9 @@ pub fn written_to_promote() -> Option<ImageKey> {
     }
     PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
     let (used, budget) = hal::device_budget()?;
-    let room = marks(budget).0.saturating_sub(used);
+    // (Under the lower mark for what the limit moved out: not out again at the next look.)
+    let (high, low) = marks(budget);
+    let room = if moved_out { low } else { high }.saturating_sub(used);
     let g = IMAGES.try_lock()?;
     g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room)
 }
@@ -4632,6 +4739,9 @@ pub fn maybe_evict() {
     let timing = CacheTiming::acquired(requested);
     let Some(im) = g.as_mut() else { return };
     let out = im.evict(frame, want);
+    if limit_start(0).is_some() {
+        MOVE_OUT_WANT.store(want.saturating_sub(out.1), Relaxed);
+    }
     // (Over budget: the GPU-written images' census beside the warning, at most every 10 s.)
     static LAST_CENSUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if raw_used > budget && ms >= LAST_CENSUS.load(Relaxed) + 10_000 {
@@ -12636,14 +12746,21 @@ impl Images {
     /// contents (layers above stay cleared). The caller has completed the
     /// work that used `old`.
     pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
+        self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), false)
+    }
+
+    /// `grow_layers`, the new image's memory system memory first with `system_first`. With `idle`
+    /// nothing in flight uses `old`: its copy goes with the batched uploads ahead of the next batch
+    /// and is not waited for (`LEAVING`).
+    fn remake(&mut self, old: ImageKey, layers: u32, system_first: bool, idle: bool) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&old) { return Err("grow involves native image work".into()); }
         let new_key = ImageKey { layers, ..old };
-        let (image, mem, bytes) = self.create_in(new_key, big_on_small_card(&new_key))?;
+        let (image, mem, bytes) = self.create_in(new_key, system_first)?;
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         let aspect = aspects(old.format);
-        self.one_shot(|cmd| {
+        let copy = |cmd: hal::CmdBuffer| {
             let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             let regions: Vec<hal::ImageCopy> = (0..old.levels)
@@ -12655,7 +12772,12 @@ impl Images {
             hal::Cmd::raw(cmd).copy_image(prev.image, hal::Layout::General, image, hal::Layout::General, &regions);
             let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
-        });
+        };
+        // (Another queue's work may not be ordered after the uploads: waited for there.)
+        let rides = idle && super::tune::upload_batch() && hal::timelines().compute.is_none() && record_batched(None, 0, &copy).is_ok();
+        if !rides {
+            self.one_shot(copy);
+        }
         self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
@@ -12685,9 +12807,14 @@ impl Images {
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         // Destroyed once the batches that may name it are done.
-        super::exec::bury_images(vec![Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes }]);
-        self.depth_grows += 1;
-        if self.depth_grows <= 16 {
+        let gone = Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes };
+        if rides {
+            LEAVING.lock().push((super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), gone));
+        } else {
+            super::exec::bury_images(vec![gone]);
+        }
+        self.depth_grows += (layers != old.layers) as u64;
+        if layers != old.layers && self.depth_grows <= 16 {
             crate::info!("images: array {:#x} {}x{} {:?} grown from {} to {} layers", old.base, old.width, old.height, old.format, old.layers, layers);
         }
         Ok(new_key)
@@ -14643,6 +14770,18 @@ impl Images {
             .map(|(k, _)| *k)
     }
 
+    /// The GPU-written image in video memory to move to system memory next, unused the longest.
+    fn written_to_move_out(&self, frame: u64) -> Option<ImageKey> {
+        self.map
+            .iter()
+            .filter(|(k, i)| {
+                let last = MoveOut { written: i.gpu_written, parts: !i.gpu_parts.is_empty(), volume: k.ty3d, bytes: i.bytes, unused: frame.saturating_sub(i.used.get()) };
+                last.may() && !<hal::B as hal::Backend>::in_system(&i.mem) && !pinned_image(k) && !self.refreshing.contains_key(*k)
+            })
+            .min_by_key(|(_, i)| i.used.get())
+            .map(|(k, _)| *k)
+    }
+
     /// The images in system memory, largest first, with what decides whether they move back.
     fn system_census(&self, frame: u64, n: usize) -> String {
         let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(_, i)| <hal::B as hal::Backend>::in_system(&i.mem)).collect();
@@ -14656,20 +14795,44 @@ impl Images {
     /// Makes GPU-written image `key` again in video memory, with its contents: what is known of it
     /// stays. The caller has completed the work that used it. False: no video memory was had.
     pub fn promote_image(&mut self, key: ImageKey) -> Result<bool, String> {
+        self.move_image(key, false)
+    }
+
+    /// `promote_image`, or with `out` the other way: GPU-written image `key` made again in system
+    /// memory with its contents. False: it stays where it was.
+    pub fn move_image(&mut self, key: ImageKey, out: bool) -> Result<bool, String> {
         let Some(i) = self.map.get(&key) else { return Ok(false) };
         let (bytes, span, layout, mip_gens, block_gen, overwritten, writer) = (i.bytes, i.span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer);
-        self.grow_layers(key, key.layers)?;
+        // (Moved out for its age: that stays, or it would look used now.)
+        let used = i.used.get();
+        self.remake(key, key.layers, out || big_on_small_card(&key), out)?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, layout, mip_gens, block_gen, overwritten, writer);
-        let moved = !<hal::B as hal::Backend>::in_system(&i.mem);
-        if moved {
+        let moved = out == <hal::B as hal::Backend>::in_system(&i.mem);
+        if out {
+            i.used = UseStamp::new(used);
+            if moved {
+                MOVED_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MOVED_OUT[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if moved {
             hal::note_promoted(1);
         } else {
             PROMOTE_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         gpu_images_changed(3);
-        crate::info!("images: GPU-written {:#x} {}x{}x{} {:?} ({} MiB) {}", key.base, key.width, key.height, key.layers, key.format, bytes >> 20, if moved { "moved back to video memory" } else { "stays in system memory: no video memory was had" });
+        let what = match (out, moved) {
+            (false, true) => "moved back to video memory",
+            (false, false) => "stays in system memory: no video memory was had",
+            (true, true) => "moved to system memory, its contents with it: the video memory limit",
+            (true, false) => "stays in video memory: no system memory was had",
+        };
+        if !out || MOVED_OUT[0].load(std::sync::atomic::Ordering::Relaxed) <= 16 {
+            crate::info!("images: GPU-written {:#x} {}x{}x{} {:?} ({} MiB) {what}", key.base, key.width, key.height, key.layers, key.format, bytes >> 20);
+        }
         Ok(moved)
     }
 
@@ -14945,7 +15108,12 @@ impl Images {
             .filter(|(k, i)| !pinned_image(k) && !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { short } else { age })
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
-        let superseded = self.superseded(frame);
+        let mut superseded = self.superseded(frame);
+        // (Under the video memory limit what the card alone holds is never dropped for room when it
+        // is too large to be written back at its drop: it moves out with its contents, `MoveOut`.)
+        if limit_start(0).is_some() {
+            superseded.retain(|(_, k)| self.map.get(k).is_some_and(|i| i.bytes <= WRITE_BACK_MAX));
+        }
         cands.extend(superseded);
         cands.sort_unstable_by_key(|c| c.0);
         let now = std::time::Instant::now();
