@@ -8613,7 +8613,8 @@ impl CallTable {
 }
 
 /// The most callees a program is linked with, and a table's addresses read. A call to a callee left
-/// out returns at once.
+/// out ends the program for the wave that makes it: gone on, the program could take an address out of
+/// registers the callee should have set (40629475, the card lost in Spider-Man 2).
 const MOST_CALLEES: usize = 128;
 /// How long a callee may be missing from its table before it can make room for others.
 const CALLEE_KEPT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -8852,7 +8853,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
                 let over = merge_seen(seen, &found, std::time::Instant::now(), MOST_CALLEES);
                 if over > 0 && CALLEES_OVER.fetch_max(over as u64, std::sync::atomic::Ordering::Relaxed) < over as u64 {
-                    crate::warn!("{:?} shader {addr:#x}: {over} callees of its table left out, {MOST_CALLEES} linked: a call to one returns at once", spec.stage);
+                    crate::warn!("{:?} shader {addr:#x}: {over} callees of its table left out, {MOST_CALLEES} linked: a call to one ends the program for its wave", spec.stage);
                 }
                 in_table = found;
                 seen.iter().map(|s| s.0).collect()

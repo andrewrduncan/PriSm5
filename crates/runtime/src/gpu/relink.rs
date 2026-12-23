@@ -1,7 +1,7 @@
 //! A compute program whose table of called functions grew is linked, analysed and compiled again
 //! beside the game. Until its new version is ready, the version before it runs, in which a call to
-//! one of the new functions returns at once: what they would shade is wrong for a second or two,
-//! instead of the game standing for that long (Spider-Man 2's two ray programs at every new set of
+//! one of the new functions ends the program for that wave: its pixels keep what they had for a
+//! second or two, instead of the game standing for that long (Spider-Man 2's two ray programs at every new set of
 //! materials: 69 analyses of 1.3 s on the command processor's thread in a launch of 578 s,
 //! 2026-12-23).
 //!

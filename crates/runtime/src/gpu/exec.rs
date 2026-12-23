@@ -29826,7 +29826,7 @@ fn callees_line() -> String {
     if n + flow + gone + over == 0 {
         return String::new();
     }
-    format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing), decoded by their flow: {flow}, forgotten as gone from their table: {gone}, left out for lack of room: {over} at most at once (a call to one returns at once)\n")
+    format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing), decoded by their flow: {flow}, forgotten as gone from their table: {gone}, left out for lack of room: {over} at most at once (a call to one ends the program for its wave)\n")
 }
 
 pub fn status() -> String {
