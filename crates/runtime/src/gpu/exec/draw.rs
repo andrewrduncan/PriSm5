@@ -2405,6 +2405,27 @@ fn inline_spent(frame: u64, reserved: u64, ns: u64) {
     INLINE_STATS[1].fetch_add(ns, Ordering::Relaxed);
 }
 
+/// Diagnosis, to go again: `DS_FIRST_USE_STALL=<ms>:<n>` holds the command processor for <ms> at
+/// every n-th first use of a graphics pipeline, as making it would (does a slow start alone
+/// lose what a title loads?).
+fn first_use_stall() {
+    static HOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    static USES: AtomicU64 = AtomicU64::new(0);
+    let how = HOW.get_or_init(|| {
+        let v = std::env::var("DS_FIRST_USE_STALL").ok()?;
+        let (ms, n) = v.split_once(':')?;
+        Some((ms.parse().ok()?, n.parse::<u64>().ok()?.max(1)))
+    });
+    let Some((ms, every)) = how else { return };
+    let n = USES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % every == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(*ms));
+        if (n / every) % 20 == 0 {
+            crate::info!("first-use stall: {} of {ms} ms so far, {n} first uses", n / every);
+        }
+    }
+}
+
 /// Leaves a draw out while its pipeline is made in the background: true when
 /// it is (queued now or before), false when the draw must make or wait for
 /// it itself (its creation failed in the background, or it is made now).
@@ -4564,6 +4585,7 @@ impl Exec {
                                 crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
                             }
                         }
+                        first_use_stall();
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         p
