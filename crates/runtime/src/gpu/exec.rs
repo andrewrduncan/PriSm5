@@ -9410,13 +9410,62 @@ pub(crate) fn clamp_place(s: ClampSeen) -> ClampPlace {
 pub(crate) struct Unseen {
     in_batch: bool,
     since_barrier: bool,
+    /// What it was since the batch began (`unseen` bits, for `CLAMP_WHY`).
+    why: u8,
+}
+
+/// The kinds of unseen work (`Unseen::why`).
+pub(crate) mod unseen {
+    /// The batch's first barrier may be cut at a seam: no work of the batch itself.
+    pub const SEAM: u8 = 1;
+    pub const DRAW: u8 = 2;
+    pub const IMAGE_STORE: u8 = 4;
+    /// A program that computes the addresses it writes or reads.
+    pub const COMPUTED: u8 = 8;
+    /// Loads or resources the card resolves.
+    pub const GPU_RESOLVED: u8 = 16;
+    /// Writes through a shadow copy, copied back after it.
+    pub const SHADOW: u8 = 32;
+    /// A linear image written back.
+    pub const LINEAR: u8 = 64;
+    /// Commands appended to an open run.
+    pub const APPENDED: u8 = 128;
+    pub const NAMES: [&str; 8] = ["seam at the batch's start", "draw", "image store", "computed address", "resolved on the card", "shadow copy", "linear image", "appended commands"];
+}
+
+/// Clamps kept out of the prologue by unseen work alone, by the kinds the batch had until then.
+static CLAMP_WHY: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// Clamps kept out of it by something else too: not allowed here (Metal, a held stretch, a batch
+/// joined by another), its arguments written in the batch, or since the last barrier.
+static CLAMP_ELSE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Of clamps counted by the kinds their batch had, those that would go into the prologue if the
+/// kinds in `free` did not count.
+fn clamps_freed(by: &[u64; 256], free: u8) -> u64 {
+    by.iter().enumerate().filter(|&(k, _)| k as u8 & !free == 0).map(|(_, n)| n).sum()
+}
+
+/// Status lines of `CLAMP_WHY` and `CLAMP_ELSE`.
+fn clamp_why_lines() -> String {
+    use unseen::*;
+    let by: [u64; 256] = std::array::from_fn(|k| CLAMP_WHY[k].load(Ordering::Relaxed));
+    let e: [u64; 3] = std::array::from_fn(|k| CLAMP_ELSE[k].load(Ordering::Relaxed));
+    let has: Vec<String> = (0..8).map(|b| format!("{} {} ({} alone)", NAMES[b], by.iter().enumerate().filter(|(k, _)| k >> b & 1 != 0).map(|(_, n)| n).sum::<u64>(), by[1 << b])).collect();
+    let mut top: Vec<(u64, usize)> = by.iter().copied().enumerate().map(|(k, n)| (n, k)).filter(|x| x.0 != 0).collect();
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = top.iter().take(6).map(|(n, k)| format!("{k:#04x} {n}")).collect();
+    format!(
+        "    clamps kept out of the prologue: {} by unseen work alone; not allowed there {}, arguments written in the batch {}, since the last barrier {}\n    ... by the unseen work their batch had: {}; none named {}; most met together: {}\n    ... into the prologue if these did not count: the seam {}, draws {}, image stores {}, draws and image stores {}, all three {}\n",
+        by.iter().sum::<u64>(), e[0], e[1], e[2], has.join(", "), by[0], top.join(", "),
+        clamps_freed(&by, SEAM), clamps_freed(&by, DRAW), clamps_freed(&by, IMAGE_STORE), clamps_freed(&by, DRAW | IMAGE_STORE), clamps_freed(&by, SEAM | DRAW | IMAGE_STORE),
+    )
 }
 
 /// Nothing is known of what came before a recorder's first barrier: earlier batches, other
 /// recorders' (a parallel run's workers, a held stretch).
 impl Default for Unseen {
     fn default() -> Self {
-        Unseen { in_batch: false, since_barrier: true }
+        Unseen { in_batch: false, since_barrier: true, why: 0 }
     }
 }
 
@@ -9427,13 +9476,14 @@ impl Unseen {
     }
 
     /// Such work is about to be recorded; barriers may still come before it.
-    fn coming(&mut self) {
+    fn coming(&mut self, why: u8) {
+        self.why |= why;
         self.in_batch = true;
     }
 
     /// Such work was recorded: after every barrier that comes before it.
-    fn recorded(&mut self) {
-        *self = Unseen { in_batch: true, since_barrier: true };
+    fn recorded(&mut self, why: u8) {
+        *self = Unseen { in_batch: true, since_barrier: true, why: self.why | why };
     }
 
     /// A full barrier was recorded.
@@ -9464,7 +9514,7 @@ mod unseen_tests {
     fn right_after_unseen_work() {
         let mut u = begun();
         assert_eq!(place(u), ClampPlace::Prologue);
-        u.recorded();
+        u.recorded(unseen::DRAW);
         assert_eq!(place(u), ClampPlace::AfterBarrier);
     }
 
@@ -9473,7 +9523,7 @@ mod unseen_tests {
     #[test]
     fn a_barrier_between_is_enough() {
         let mut u = begun();
-        u.recorded();
+        u.recorded(unseen::DRAW);
         u.barrier();
         assert_eq!(place(u), ClampPlace::InPlace);
         u.barrier();
@@ -9484,9 +9534,9 @@ mod unseen_tests {
     #[test]
     fn its_own_barrier_comes_before_it() {
         let mut u = begun();
-        u.coming();
+        u.coming(unseen::COMPUTED);
         u.barrier();
-        u.recorded();
+        u.recorded(unseen::DRAW);
         assert_eq!(place(u), ClampPlace::AfterBarrier);
     }
 
@@ -9495,7 +9545,7 @@ mod unseen_tests {
     #[test]
     fn its_own_clamp_needs_no_barrier() {
         let mut u = begun();
-        u.coming();
+        u.coming(unseen::COMPUTED);
         assert_eq!(place(u), ClampPlace::InPlace);
     }
 
@@ -9504,9 +9554,9 @@ mod unseen_tests {
     #[test]
     fn work_after_the_barrier_counts_again() {
         let mut u = begun();
-        u.recorded();
+        u.recorded(unseen::DRAW);
         u.barrier();
-        u.recorded();
+        u.recorded(unseen::DRAW);
         assert_eq!(place(u), ClampPlace::AfterBarrier);
     }
 
@@ -9516,7 +9566,7 @@ mod unseen_tests {
     fn a_start_is_not_a_barrier() {
         assert_eq!(place(Unseen::default()), ClampPlace::AfterBarrier);
         let (ordered, mut open) = (begun(), begun());
-        open.recorded();
+        open.recorded(unseen::DRAW);
         for mut last in [ordered, open] {
             last.batch_begins();
             assert_eq!(place(last), ClampPlace::AfterBarrier);
@@ -9529,7 +9579,7 @@ mod unseen_tests {
     #[test]
     fn a_first_barrier_that_may_be_cut() {
         let mut u = begun();
-        u.recorded();
+        u.recorded(unseen::DRAW);
         assert_eq!(place(u), ClampPlace::AfterBarrier);
     }
 
@@ -9537,12 +9587,38 @@ mod unseen_tests {
     #[test]
     fn a_stretch_of_clamps_pays_once() {
         let mut u = begun();
-        u.recorded();
+        u.recorded(unseen::DRAW);
         assert_eq!(place(u), ClampPlace::AfterBarrier);
         u.barrier();
         assert_eq!(place(u), ClampPlace::InPlace);
     }
+
+    /// The kinds add up over the batch, a barrier does not forget them, the next batch does.
+    #[test]
+    fn a_batch_names_its_unseen_work() {
+        let mut u = begun();
+        u.recorded(unseen::DRAW);
+        u.barrier();
+        u.coming(unseen::COMPUTED);
+        assert_eq!(u.why, unseen::DRAW | unseen::COMPUTED);
+        u.batch_begins();
+        assert_eq!(u.why, 0);
+    }
+
+    /// A clamp is freed only when every kind its batch had is.
+    #[test]
+    fn a_clamp_is_freed_by_all_its_kinds() {
+        let mut by = [0u64; 256];
+        by[unseen::DRAW as usize] = 5;
+        by[(unseen::DRAW | unseen::IMAGE_STORE) as usize] = 7;
+        by[(unseen::DRAW | unseen::COMPUTED) as usize] = 11;
+        assert_eq!(clamps_freed(&by, unseen::DRAW), 5);
+        assert_eq!(clamps_freed(&by, unseen::IMAGE_STORE), 0);
+        assert_eq!(clamps_freed(&by, unseen::DRAW | unseen::IMAGE_STORE), 12);
+        assert_eq!(clamps_freed(&by, 255), 23);
+    }
 }
+
 
 #[test]
 fn clamp_after_unseen_writer() {
@@ -15769,6 +15845,7 @@ pub fn shader_profile() -> String {
         ));
         let c = CLAMPED_HOW.each_ref().map(|c| c.load(Ordering::Relaxed));
         s.push_str(&format!("    indirect dispatch sizes clamped in a prologue {}, among dispatches with one barrier {}, with two {} (`DS_CLAMP_EARLY`)\n", c[0], c[1], c[2]));
+        s.push_str(&clamp_why_lines());
         s.push_str(&format!("    submissions ended at a batch a thread waited for {} (`DS_SPLIT_AWAITED`)\n", SPLIT_AWAITED.load(Ordering::Relaxed)));
         s.push_str(&format!("    image fixes whose batch went on (`DS_FIXES_OPEN`): {}; uses in another queue that waited for one {} ({:.1} ms), given up {}\n", f[0], f[1], f[2] as f64 / 1e3, f[3]));
         s.push_str(&format!("    batches by what ended them: {} (command-buffer ends left open: {})\n", list.join(", "), super::cp::CMDBUF_MERGED.load(Ordering::Relaxed)));
@@ -18573,7 +18650,7 @@ impl Exec {
                 super::defer::seam_mark(self.cmd(), super::defer::SEAM_LEAD, false);
                 // (The barrier may be cut at a seam: what ran before it is not in the lists.)
                 self.since_unknown = true;
-                self.unseen.recorded();
+                self.unseen.recorded(unseen::SEAM);
             }
         }
         self.barrier_wanted = false;
@@ -20940,14 +21017,24 @@ impl Exec {
         let [lx, ly, lz] = local.unwrap_or([1, 1, 1]).map(|l| l.clamp(1, 0x7FF));
         let pc: Vec<u8> = [src, slot * 4, clamp_max_groups(), lx | ly << 11 | lz << 22, ((loff - lbase) / 4) as u32].iter().flat_map(|x| x.to_le_bytes()).collect();
         let r = [(a, 12u64)];
-        let place = clamp_place(ClampSeen {
+        let seen = ClampSeen {
             early: clamp_early(),
             prologue_ok: !self.held && !self.past_grow && !self.batch_c,
             blind: self.unseen.in_batch,
             blind_since_barrier: self.unseen.since_barrier,
             listed: self.pending.overlaps_any(&r),
             since_barrier: self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12),
-        });
+        };
+        let place = clamp_place(seen);
+        if place != ClampPlace::Prologue {
+            let not_here = !seen.early || !seen.prologue_ok;
+            for (k, on) in [not_here, seen.listed, seen.since_barrier].into_iter().enumerate() {
+                CLAMP_ELSE[k].fetch_add(on as u64, Ordering::Relaxed);
+            }
+            if !not_here && !seen.listed && !seen.since_barrier {
+                CLAMP_WHY[self.unseen.why as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         CLAMPED_HOW[place as usize].fetch_add(1, Ordering::Relaxed);
         if place == ClampPlace::Prologue {
             let _ = self.open_pre();
@@ -27795,7 +27882,7 @@ impl Exec {
         }
         let t4 = tsc();
         self.since_unknown = true;
-        self.unseen.recorded();
+        self.unseen.recorded(unseen::APPENDED);
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
@@ -28760,8 +28847,16 @@ impl Exec {
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
         // (Marked again once it is recorded: its own barriers come before it.)
         let unseen = unknown || !bound.stored.is_empty();
+        let why = [
+            (!bound.stored.is_empty(), unseen::IMAGE_STORE),
+            (reaches_computed(&p.tr.out), unseen::COMPUTED),
+            (p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0, unseen::GPU_RESOLVED),
+            (!bound.shadows.is_empty(), unseen::SHADOW),
+            (!bound.linear_stores.is_empty(), unseen::LINEAR),
+        ];
+        let why = why.iter().filter(|w| w.0).fold(0, |a, w| a | w.1);
         if unseen {
-            self.unseen.coming();
+            self.unseen.coming(why);
         }
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
@@ -29258,7 +29353,7 @@ impl Exec {
             self.capture_framegen_inputs(&p);
         }
         if unseen {
-            self.unseen.recorded();
+            self.unseen.recorded(why);
         }
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);

@@ -3315,7 +3315,7 @@ impl Exec {
 
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
-        self.unseen.recorded();
+        self.unseen.recorded(super::unseen::DRAW);
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
         let color_atts: Vec<Option<hal::ColorAttachment<hal::ImageView>>> = colors[..n].iter().map(|t| t.as_ref().map(|t| hal::ColorAttachment { view: t.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })).collect();
         let depth_att = depth.as_ref().map(|t| hal::DepthAttachment { view: t.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: t.format.aspects().contains(hal::Aspects::DEPTH), stencil: images::has_stencil(t.format) });
@@ -5187,12 +5187,12 @@ impl Exec {
                     hal::Cmd::raw(cmd).write_timestamp(qp, super::STAMPS * ti + k);
                 }
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
-                self.unseen.recorded();
+                self.unseen.recorded(super::unseen::DRAW);
             } else {
                 // The batch's commands (its GPU time by kind: `note_batch_by`,
                 // the hitch reports; slow and lost batches name them).
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
-                self.unseen.recorded();
+                self.unseen.recorded(super::unseen::DRAW);
             }
         }
         #[cfg(unix)]
@@ -5876,7 +5876,7 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        self.unseen.recorded();
+        self.unseen.recorded(super::unseen::DRAW);
         stats[0].fetch_add(1, Ordering::Relaxed);
         DRAWN.fetch_add(1, Ordering::Relaxed);
         mark(4);
