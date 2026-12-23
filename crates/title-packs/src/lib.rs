@@ -5,8 +5,9 @@
 //! - `cpu.patches`: the translator's patches (`recomp::patches` reads them);
 //! - `gpu.patches`: the Metal backend's technique patches (format designed, nothing reads them
 //!   yet);
-//! - `env.defaults`: `KEY=VALUE` lines, settings the title needs on the Mac, applied at boot
-//!   where the environment doesn't set them (`recomp::patches::env_defaults`);
+//! - `env.defaults`: `KEY=VALUE` lines, settings the title needs, applied at boot where the
+//!   environment doesn't set them: on the Mac every line (`recomp::patches::env_defaults`), on
+//!   Linux only lines marked `# on: both` or `# on: linux` (the runtime's `pack_env`);
 //! - `README.md`: what the pack does, measured, and why each part can't be generic.
 //!
 //! Built in, so a translation's key covers them. Data only: each reader parses its own files.

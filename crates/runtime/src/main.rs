@@ -50,6 +50,7 @@ mod sections;
 mod spatial;
 mod patch;
 mod pcsettings;
+mod pack_env;
 #[cfg(windows)]
 mod perfhud;
 #[cfg(unix)]

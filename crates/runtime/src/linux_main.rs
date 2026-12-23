@@ -367,6 +367,10 @@ fn run() -> Result<(), String> {
             unsafe { std::env::set_var(&k, &v) };
         }
     }
+    // Elsewhere only the settings marked for Linux ('# on: linux' or 'both'); unmarked ones stay
+    // the Mac's (pack_env).
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    crate::pack_env::apply_linux(&game.id);
     game::set_profile(game.profile);
     crate::startprogress::start();
     // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic

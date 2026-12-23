@@ -30,6 +30,8 @@ gpu-backend = { path = "../gpu-backend" }
 sce-elf = { path = "../sce-elf" }
 dsconfig = { path = "../dsconfig" }
 rdna = { path = "../rdna" }
+# Title packs' env.defaults, read on Linux too (pack_env).
+title-packs = { path = "../title-packs" }
 getrandom = "0.4"
 rspirv = "0.13"
 parking_lot = "0.12"
