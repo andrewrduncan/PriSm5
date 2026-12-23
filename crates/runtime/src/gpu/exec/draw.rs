@@ -929,7 +929,7 @@ pub static ABSURD_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// and draws again.
 pub const NEEDS_CPU_ARGS: &str = "indirect arguments needed on the CPU";
 
-fn ctx_reg(cp: &Cp, a: u32) -> u32 {
+pub(super) fn ctx_reg(cp: &Cp, a: u32) -> u32 {
     cp.reg(Space::Ctx, (a - 0x28000) / 4)
 }
 
@@ -2917,7 +2917,9 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
+        self.occ.asked();
         let r = self.draw_inner(cp, &args, false);
+        self.occ.drawn(matches!(r, Ok(true)));
         set_snap_verts(None);
         self.ui_sub = None;
         self.ui_job = None;
@@ -3226,7 +3228,7 @@ impl Exec {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = crate::gpu::timeline::detail("record: repeat draw");
         // (`skipvs` / `vslist`: every draw through the full path, which checks and counts them.)
-        if diag_full_path() {
+        if diag_full_path() || self.occ.open() {
             return false;
         }
         let Some(mut r) = self.repeat.take() else { return false };
@@ -3272,13 +3274,14 @@ impl Exec {
 
     /// Whether the draw just recorded can be repeated (`draw_repeat`).
     pub fn repeat_ready(&self) -> bool {
-        self.repeat.is_some_and(|r| r.uses == self.cmd_uses.get() && r.batch == self.batch_count)
+        !self.occ.open() && self.repeat.is_some_and(|r| r.uses == self.cmd_uses.get() && r.batch == self.batch_count)
     }
 
     /// Ends the active rendering instance; its attachment writes become
     /// visible to later commands.
     #[track_caller]
     pub(super) fn end_rendering(&mut self) {
+        self.occlusion_pass_ends();
         if self.rendering.take().is_some() {
             self.pair_ring_n = 0;
             hal::Cmd::raw(self.cmd()).end_rendering();
@@ -3299,7 +3302,9 @@ impl Exec {
     pub(super) fn end_rendering_before_barrier(&mut self) {
         if !super::super::tune::merge_barriers() {
             self.end_rendering();
-        } else if self.rendering.take().is_some() {
+        } else if self.rendering.is_some() {
+            self.occlusion_pass_ends();
+            self.rendering = None;
             hal::Cmd::raw(self.cmd()).end_rendering();
             self.ops[super::OP_PASS_ENDS] += 1;
             MERGED_PASS_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4254,12 +4259,13 @@ impl Exec {
                     && !clear_z
                     && !clear_s
                     && !mem_writes
+                    && !self.occ.open()
                     && !never_stencil_kept();
                 if never {
                     NEVER_STENCIL_SKIPS.fetch_add(1, Ordering::Relaxed);
                     return Ok(false);
                 }
-                if colors.iter().all(Option::is_none) && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
+                if colors.iter().all(Option::is_none) && !z_write && !s_write && !clear_z && !clear_s && !mem_writes && !self.occ.open() {
                     #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: no writable attachments", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                     return Ok(false);
@@ -5036,6 +5042,10 @@ impl Exec {
             };
             let timed = qp != hal::QueryPool::default() && ti < super::max_timed() && super::stamp_worth(Some(work), 16384);
             untimed = !timed;
+            if self.occ.open() {
+                let trusted = self.occlusion_depth_trusted(cp);
+                self.occlusion_draw(trusted);
+            }
             if timed {
                 for k in 0..2 {
                     hal::Cmd::raw(cmd).write_timestamp(qp, super::STAMPS * ti + k);
