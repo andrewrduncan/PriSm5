@@ -29804,7 +29804,7 @@ fn tess_line() -> String {
 fn callees_line() -> String {
     match super::shaders::CALLEES_EMPTY.load(Ordering::Relaxed) {
         0 => String::new(),
-        n => format!("    shader calls: {n} callee(s) not readable, returned from at once\n"),
+        n => format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing)\n"),
     }
 }
 

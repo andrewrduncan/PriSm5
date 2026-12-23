@@ -8379,7 +8379,7 @@ mod call_table_tests {
     }
 }
 
-/// Callees that do not decode, linked as functions that return at once (status line).
+/// Callees that do not decode, by their code, linked as functions that return at once (status line).
 pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `s_setpc_b64 s[k:k+1]`, by k: a callee that returns at once to a call that left its return
@@ -8419,6 +8419,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     static UNREAD: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    static STUBBED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
     // Every callee a table call has met, by program, code and call: linked as one set that only
     // grows (`merge_seen`), so a program is linked again only for a callee new to it. (Linked from
     // each dispatch's own table, Spider-Man 2's two ray programs met a different set of 5 to 48
@@ -8481,8 +8482,10 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         let (words, hash) = match callee_error(hash, words) {
             None => (words, hash),
             Some(why) => {
-                if UNREAD.lock().get_or_insert_with(Default::default).insert((addr, target)) {
+                if STUBBED.lock().get_or_insert_with(Default::default).insert(hash) {
                     CALLEES_EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if UNREAD.lock().get_or_insert_with(Default::default).insert((addr, target)) {
                     crate::warn!("{:?} shader {addr:#x}: callee {target:#x} is not read ({why}): it returns at once instead", spec.stage);
                 }
                 let w = &RETURNS[back as usize & 127][..];
