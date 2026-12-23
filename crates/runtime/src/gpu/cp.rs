@@ -408,6 +408,12 @@ pub struct Cp {
     /// execute and the buffer's end (`tune compile_ahead`): scanned when
     /// the dispatch's pipeline is missing (`prefetch_compiles`).
     compile_ctx: std::cell::Cell<Option<(u64, u64, u64)>>,
+    /// Where the buffers that called the one being run go on, outermost first (the packet after
+    /// the call, the buffer's end; None: its packets are streamed, not to be scanned), and the
+    /// command buffers of the submission being run: what a scan for missing pipelines reads after
+    /// the buffer it starts in (`ScanPath`).
+    callers: Vec<Option<(u64, u64)>>,
+    pub sub_bufs: Vec<(u64, u32)>,
     /// The buffer, the packet after it and the buffer's end of the label
     /// wait about to execute (`tune wait_ahead`): scanned if it blocks.
     wait_ctx: Option<(Fetched, u64, u64)>,
@@ -3371,6 +3377,8 @@ impl Cp {
             cur_ahead: std::cell::RefCell::new([None, None]),
             scan_regs: std::cell::RefCell::new((Vec::new(), Vec::new())),
             compile_ctx: std::cell::Cell::new(None),
+            callers: Vec::new(),
+            sub_bufs: Vec::new(),
             wait_ctx: None,
             par: None,
             par_skip: (0, 0),
@@ -5950,7 +5958,7 @@ impl Cp {
     /// command (they prepare their own). The stages are prepared by this
     /// command processor while it waits (`wait`), not handed to workers.
     fn scan_through(&mut self, f: &Fetched, from: u64, end: u64) -> Vec<AheadCmd> {
-        let (cmds, why, ns) = self.scan_commands(f, from, end, false, false);
+        let (cmds, why, ns) = self.scan_commands(f, from, end, None, false);
         super::ahead::note_wait_scan(cmds.len(), why, ns);
         cmds
     }
@@ -5959,12 +5967,12 @@ impl Cp {
     /// state): the commands after it in its buffer are scanned as at a label
     /// wait (`scan_commands`, through synchronization and long runs) and
     /// their compute stages handed to the compile workers (`gpu::compile`).
-    pub fn prefetch_compiles(&self) {
+    pub fn prefetch_compiles(&self, written: &dyn Fn(u64, u64) -> bool) {
         let Some((base, from, end)) = self.compile_ctx.take() else { return };
         // Read in place (the scan does not copy the buffer).
         let f = Fetched { base, words: Vec::new(), live: false };
-        let (cmds, why, ns) = self.scan_commands(&f, from, end, true, false);
-        super::compile::note_scan_end(why, cmds.len());
+        let (cmds, why, ns) = self.scan_commands(&f, from, end, Some(written), false);
+        super::compile::note_scan_end(false, why, cmds.len());
         let slots: Vec<Arc<super::ahead::Slot>> = cmds.into_iter().filter_map(|c| c.stages[0].clone()).collect();
         super::compile::submit(slots, ns);
     }
@@ -5977,11 +5985,12 @@ impl Cp {
     /// first: the draws after it find theirs made or in flight instead of compiling them one
     /// after another (2026-11-19: a new player's first walk waited 13.1 s at 125 draws, 73 of
     /// them on the graphics command processor in bursts of 10-21).
-    pub fn prefetch_gfx(&self) {
+    pub fn prefetch_gfx(&self, written: &dyn Fn(u64, u64) -> bool) {
         let Some((base, from, end)) = self.compile_ctx.take() else { return };
         let f = Fetched { base, words: Vec::new(), live: false };
-        let (cmds, why, ns) = self.scan_commands(&f, from, end, true, true);
+        let (cmds, why, ns) = self.scan_commands(&f, from, end, Some(written), true);
         let found = cmds.len();
+        super::compile::note_scan_end(true, why, found);
         let draws: Vec<_> = cmds
             .into_iter()
             .filter_map(|c| {
@@ -6097,11 +6106,15 @@ impl Cp {
     }
 
     /// The scan of `scan_through` (`whole`: also through runs the parallel
-    /// workers would record): the commands, why it ended, its nanoseconds.
-    fn scan_commands(&self, f: &Fetched, from: u64, end: u64, whole: bool, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
+    /// workers would record, and on through the buffers the command processor
+    /// reads next, `ScanPath`, but for one GPU work still writes, as it
+    /// answers for a range): the commands, why it ended, its nanoseconds.
+    fn scan_commands(&self, f: &Fetched, from: u64, end: u64, whole: Option<&dyn Fn(u64, u64) -> bool>, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
         use super::ahead::{END_ARGS, END_BUFFER, END_HEADER, END_INVALID, END_MAX, END_PREDICATED};
         const WAIT_SCAN_MAX: usize = 1024;
         let t0 = Instant::now();
+        let goes_on = whole.filter(|_| super::compile::scan_goes_on());
+        let whole = whole.is_some();
         // Runs this command processor would split among parallel workers.
         let par_min = if !whole && f.words.is_empty() && !super::capture::capturing() && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) {
             if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() }
@@ -6109,6 +6122,10 @@ impl Cp {
             usize::MAX
         };
         let mut why = END_BUFFER;
+        let mut path = match goes_on {
+            Some(written) => ScanPath::new(&self.callers, self.sub_bufs.get(self.cur_buf + 1..).unwrap_or(&[]), written),
+            None => ScanPath::new(&[], &[], &|_, _| false),
+        };
         let (mut sh, mut ctx) = std::mem::take(&mut *self.scan_regs.borrow_mut());
         sh.clear();
         sh.extend_from_slice(&self.regs.sh);
@@ -6127,8 +6144,20 @@ impl Cp {
         // compiled it unbatched first, then it was made again batched: 11-25
         // first uses, 5.7-7.5 s in a first session's walk).
         let mut streak = (0u64, 0u32);
-        let mut cur = from;
-        while cur < end {
+        let (mut cur, mut end) = (from, end);
+        loop {
+            if cur >= end {
+                match path.leave() {
+                    Some(r) => {
+                        (cur, end) = r;
+                        continue;
+                    }
+                    None => {
+                        why = path.stop;
+                        break;
+                    }
+                }
+            }
             if cmds.len() >= WAIT_SCAN_MAX {
                 why = END_MAX;
                 break;
@@ -6197,6 +6226,22 @@ impl Cp {
                 Op::Release(_) | Op::Wait(_) if self.run_pass_here(&node.op).is_some() => {}
                 Op::Draw(Draw::IndirectMulti { .. }) if self.run_multi(opcode) => {}
                 Op::Sync(IrSync::Event { .. } | IrSync::Acquire { .. }) | Op::Release(_) | Op::Wait(_) | Op::Memory(Memory::Write { .. }) => sync = true,
+                // (A copy by the command processor and its wait for the ones before change no
+                // state the scan keeps.)
+                Op::Sync(IrSync::PfpSyncMe) | Op::Memory(Memory::Dma(_)) if whole => sync = true,
+                // As the command processor goes: into the buffer, and after a called one back.
+                Op::Control(Control::Buffer { address, words, chain }) if goes_on.is_some() => {
+                    match path.enter(address, words, (!chain).then_some((next, end))) {
+                        Some(r) => {
+                            (cur, end) = r;
+                            continue;
+                        }
+                        None => {
+                            why = path.stop;
+                            break;
+                        }
+                    }
+                }
                 Op::State(State::Load { bank: Bank::Uconfig, .. }) => {}
                 // (Of these the scan keeps one register: the words of the others are not read.)
                 Op::State(State::Set { bank: Bank::Uconfig, first, values }) if !(first..first.saturating_add(values.count)).contains(&REG_PRIMITIVE_TYPE) => {}
@@ -6294,6 +6339,7 @@ impl Cp {
             cmds.truncate(run_first);
         }
         *self.scan_regs.borrow_mut() = (st.sh, st.ctx);
+        super::compile::note_scan_buffers(path.entered);
         (cmds, why, t0.elapsed().as_nanos() as u64)
     }
 
@@ -7760,7 +7806,15 @@ impl Cp {
                 }
             }
             drop(decode);
+            // (What a scan inside a called buffer goes on with.)
+            let call = matches!(node.op, Op::Control(Control::Buffer { chain: false, .. }));
+            if call {
+                self.callers.push((!f.live).then_some((next, end)));
+            }
             let flow = self.packet(&node, &p);
+            if call {
+                self.callers.pop();
+            }
             self.wait_ctx = None;
             self.compile_ctx.set(None);
             class_end(class, t);
@@ -10362,6 +10416,166 @@ fn held_rewind() -> bool {
 fn held_chain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_HELD_CHAIN").ok().as_deref() != Some("0"))
+}
+
+/// The buffers a scan for missing pipelines goes on through, in the command processor's order: a
+/// called or chained buffer, then the callers' rest, then the submission's next buffers. (Scans
+/// ended with the buffer they began in: 38 of 40 logged in a Wolverine first start, whose longest
+/// frame, 32 s, made 41 graphics pipelines one after another, none asked for ahead, 2026-12-23.)
+struct ScanPath<'a> {
+    callers: Vec<Option<(u64, u64)>>,
+    bufs: std::slice::Iter<'a, (u64, u32)>,
+    /// Buffers gone into so far, at most SCAN_BUFFERS_MAX: a jump back would go round for ever.
+    entered: u32,
+    /// Whether GPU work still writes a range: its packets aren't known yet.
+    written: &'a dyn Fn(u64, u64) -> bool,
+    /// Why there is nothing to go on with, once there is not.
+    stop: usize,
+}
+
+const SCAN_BUFFERS_MAX: u32 = 1024;
+
+impl<'a> ScanPath<'a> {
+    fn new(callers: &[Option<(u64, u64)>], bufs: &'a [(u64, u32)], written: &'a dyn Fn(u64, u64) -> bool) -> Self {
+        ScanPath { callers: callers.to_vec(), bufs: bufs.iter(), entered: 0, written, stop: super::ahead::END_BUFFER }
+    }
+
+    /// The buffer at `address`, if it can be read now; `back`: where its caller goes on (None: chained).
+    fn enter(&mut self, address: u64, words: u32, back: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        let bytes = 4 * words as u64;
+        if self.entered >= SCAN_BUFFERS_MAX || address & 3 != 0 || (bytes > 0 && !guest_readable(address, bytes)) {
+            self.stop = super::ahead::END_JUMP;
+            return None;
+        }
+        if bytes > 0 && (self.written)(address, bytes) {
+            self.stop = super::ahead::END_WRITTEN;
+            return None;
+        }
+        self.entered += 1;
+        if back.is_some() {
+            self.callers.push(back);
+        }
+        Some((address, address + bytes))
+    }
+
+    /// Where reading goes on after a buffer's end.
+    fn leave(&mut self) -> Option<(u64, u64)> {
+        match self.callers.pop() {
+            // (None: the caller's packets are streamed; nothing after them is known yet.)
+            Some(back) => back,
+            None => {
+                let &(address, words) = self.bufs.next()?;
+                self.enter(address, words, None)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod scan_path_tests {
+    use super::*;
+    use crate::mem::{self, MEM, PAGE, VmaKind};
+
+    fn packet(opcode: u32, words: &[u32]) -> Vec<u32> {
+        let mut v = vec![3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8];
+        v.extend_from_slice(words);
+        v
+    }
+
+    fn dispatch() -> Vec<u32> {
+        packet(op::DISPATCH_DIRECT, &[100, 100, 1, 0x8001])
+    }
+
+    fn jump(to: u64, words: u32, chain: bool) -> Vec<u32> {
+        packet(op::INDIRECT_BUFFER, &[to as u32, (to >> 32) as u32, words | (chain as u32) << 20])
+    }
+
+    /// A scan for missing pipelines reads what the command processor reads next: a called and a
+    /// chained buffer, the callers' rest, the submission's next buffers; a jump back ends it, and
+    /// so does a buffer that isn't mapped or that GPU work still writes.
+    /// (In a child process: it maps guest memory.)
+    #[test]
+    fn a_scan_goes_on_where_the_command_processor_does() {
+        const CHILD: &str = "PRISM5_SCAN_PATH_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::scan_path_tests::a_scan_goes_on_where_the_command_processor_does", "--nocapture"])
+                // (Batching asks for the card's abilities, and there is no card here.)
+                .env(CHILD, "1")
+                .env("DS_BATCH_CS", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let base = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "scan test").unwrap();
+            va
+        };
+        let at = |k: u64| base + 0x100 * k;
+        // Writes a buffer; returns its size in dwords and its dispatches' addresses.
+        let put = |k: u64, packets: &[Vec<u32>]| {
+            let (mut a, mut found) = (at(k), Vec::new());
+            for p in packets {
+                if p[0] == dispatch()[0] {
+                    found.push(a);
+                }
+                for &w in p {
+                    unsafe { (a as *mut u32).write(w) };
+                    a += 4;
+                }
+            }
+            (((a - at(k)) / 4) as u32, found)
+        };
+        let (c, cd) = put(2, &[dispatch()]);
+        let (b, bd) = put(1, &[dispatch(), jump(at(2), c, true), dispatch()]);
+        let (a, ad) = put(0, &[dispatch(), jump(at(1), b, false), dispatch()]);
+        let (d, dd) = put(3, &[packet(op::PFP_SYNC_ME, &[0]), packet(op::DMA_DATA, &[0, 0, 0, 0, 0, 0]), dispatch()]);
+        let (round, rd) = put(4, &[dispatch(), jump(at(4), 0, true)]);
+
+        let mut cp = Cp::new("test-scan", true);
+        let written = std::cell::Cell::new(0);
+        let scan = |cp: &Cp, from: u64, end: u64, whole: bool| {
+            let f = Fetched { base: from, words: Vec::new(), live: false };
+            let unstored = |a: u64, _: u64| a == written.get();
+            let (cmds, why, _) = cp.scan_commands(&f, from, end, if whole { Some(&unstored) } else { None }, false);
+            (cmds.iter().map(|c| c.at).collect::<Vec<_>>(), why)
+        };
+        let end = |k: u64, words: u32| at(k) + 4 * words as u64;
+        // From the first dispatch of a submission's first buffer: the call, the chain in it (what
+        // follows a chain is not read), back after the call, the next buffer.
+        cp.sub_bufs = vec![(at(0), a), (at(3), d)];
+        let after = ad[0] + 4 * dispatch().len() as u64;
+        assert_eq!(scan(&cp, after, end(0, a), true), (vec![bd[0], cd[0], ad[1], dd[0]], super::super::ahead::END_BUFFER));
+        // One that GPU work still writes isn't read, called or next.
+        written.set(at(1));
+        assert_eq!(scan(&cp, after, end(0, a), true), (vec![], super::super::ahead::END_WRITTEN));
+        written.set(at(3));
+        assert_eq!(scan(&cp, after, end(0, a), true), (vec![bd[0], cd[0], ad[1]], super::super::ahead::END_WRITTEN));
+        written.set(0);
+        // At a label wait the scan keeps to its buffer.
+        assert!(scan(&cp, after, end(0, a), false).0.is_empty());
+        // From inside the chained buffer: the caller's rest, then the next buffer.
+        cp.callers = vec![Some((ad[1], end(0, a)))];
+        assert_eq!(scan(&cp, end(2, c), end(2, c), true).0, vec![ad[1], dd[0]]);
+        // A caller whose packets are streamed: nothing after it is known.
+        cp.callers = vec![None];
+        assert_eq!(scan(&cp, at(2), end(2, c), true).0, vec![cd[0]]);
+        cp.callers.clear();
+        // The last buffer of the submission.
+        cp.cur_buf = 1;
+        assert_eq!(scan(&cp, at(3), end(3, d), true).0, vec![dd[0]]);
+        // A buffer that jumps to itself ends at a limit; one that isn't mapped isn't read.
+        unsafe { ((end(4, round) - 4) as *mut u32).write(round | 1 << 20) };
+        let (found, why) = scan(&cp, at(4), end(4, round), true);
+        assert!(found.len() <= 1025 && found.iter().all(|&x| x == rd[0]) && why != super::super::ahead::END_BUFFER);
+        put(5, &[jump(base + (1 << 30), 64, false)]);
+        assert_eq!(scan(&cp, at(5), at(5) + 16, true), (vec![], super::super::ahead::END_JUMP));
+    }
 }
 
 #[cfg(test)]

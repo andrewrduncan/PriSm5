@@ -4398,7 +4398,7 @@ impl Exec {
                                     // The draws after this one: their pipelines queued
                                     // meanwhile (`Cp::prefetch_gfx`).
                                     if crate::gpu::compile::gfx_ahead() {
-                                        cp.prefetch_gfx();
+                                        cp.prefetch_gfx(&|a, n| self.writes_unfinished(a, n));
                                     }
                                 }
                             }
