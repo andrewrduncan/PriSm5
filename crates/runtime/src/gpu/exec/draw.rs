@@ -2949,6 +2949,8 @@ impl Exec {
             Err(e) => {
                 DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 let s = format!("skipped: {e}");
+                let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
+                self.lose(cp, super::super::lost::Work::Draw, [shaders::ngg_addr(cp), ps], &e);
                 self.report(e);
                 s.into()
             }
