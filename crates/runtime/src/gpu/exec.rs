@@ -23513,7 +23513,7 @@ impl Exec {
     /// Held back until something can tell, as the plain labels are (`late_label`), and written with
     /// the others of its batch behind one barrier (`write_late_counters`): the event orders nothing,
     /// and the title learns that a query is done from a label after it. Written one by one, each
-    /// ended the render pass and waited for all earlier work (Silent Hill: 825 a frame).
+    /// ended the render pass and waited for all earlier work (825 a frame seen).
     pub fn gpu_cp_counters(&mut self, a: u64, v: u64) -> bool {
         if self.recording && self.actions.is_empty() && self.unimported.is_empty() && late_labels_on() && a % 8 == 0 && self.late_counters.len() < 4096 && !super::cp::cp_waited(a) && !super::homes::overlaps(a, ZPASS_BYTES) && span(a, ZPASS_BYTES).is_some() {
             if self.late_counters.iter().any(|&(b, _)| counters_cross(a, b)) {
