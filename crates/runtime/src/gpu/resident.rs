@@ -2456,6 +2456,10 @@ fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     if super::block::settled() {
         return Err("the zero page and the page table were made before the mirror".into());
     }
+    // (A test switch can ask for a mirror without front end 2.)
+    if range() == AddressRange::Off {
+        return Err("the graphics address range is off".into());
+    }
     rdna::translate::set_block_packed(range() == AddressRange::Small);
     make_mirror_sized(note).inspect_err(|_| rdna::translate::set_block_packed(false))
 }
