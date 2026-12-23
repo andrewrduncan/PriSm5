@@ -13594,6 +13594,9 @@ impl Images {
         }
         self.loose_fills.insert(base, LooseFill { word: v, len, frame: now, doubted: false });
         mark_note_pages(base, 4);
+        if trace_clears() {
+            crate::info!("trace clears: loose fill {base:#x}+{len:#x} of {v:#x} (no known target's metadata; frame {now}, for flip {})", crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1);
+        }
     }
 
     /// The fill that gave the metadata at `meta` its value before any target was bound with it.
@@ -15638,6 +15641,13 @@ impl Images {
         } else if s.meta != 0 && self.cmask_meta.remove(&s.meta) {
             // (The block holds another kind of metadata now: transient memory.)
             self.cmask_expanded.remove(&s.meta);
+        }
+        // (Every bind of a target with metadata while loose fills are kept, with them: which it
+        // took and which it didn't, `traceclears on`.)
+        if s.meta != 0 && !self.loose_fills.is_empty() && trace_clears() {
+            let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            let fills: Vec<String> = self.loose_fills.iter().map(|(b, f)| format!("{b:#x}+{:#x} frame {}", f.len, f.frame)).collect();
+            crate::info!("trace clears: {:#x} ({:?} {}x{}) bound with metadata {:#x} (frame {now}); loose fills kept: {}", k.base, k.format, k.width, k.height, s.meta, fills.join(", "));
         }
         if s.meta != 0
             && !self.loose_fills.is_empty()
