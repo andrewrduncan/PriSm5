@@ -4515,12 +4515,6 @@ fn write_back_before_cp_write(pending: bool) -> bool {
     pending && *ON.get_or_init(|| std::env::var("DS_LINEAR_BEFORE_LABEL").ok().as_deref() != Some("0"))
 }
 
-/// `DS_LINEAR_WRITE_BACK_ALL=1`: `Exec::linear_write_back` writes back every linear image stored to.
-fn linear_write_back_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LINEAR_WRITE_BACK_ALL").ok().as_deref() == Some("1"))
-}
-
 /// The status line's part for linear images: written back, and held back (the most stored first).
 fn linear_line() -> String {
     let (n, b) = (LINEAR_WRITE_BACKS[0].load(Ordering::Relaxed), LINEAR_WRITE_BACKS[1].load(Ordering::Relaxed));
@@ -4531,8 +4525,7 @@ fn linear_line() -> String {
     }
     held.sort_unstable_by_key(|e| std::cmp::Reverse(*e.1));
     let h: Vec<String> = held.iter().take(8).map(|((a, w, h), c)| format!("{a:#x} {w}x{h} {c} batches")).collect();
-    let all = if linear_write_back_all() { " (DS_LINEAR_WRITE_BACK_ALL=1: written back all the same)" } else { "" };
-    format!("    linear images written back: {n} ({} MiB; {} times before a CP write the GPU performs, DS_LINEAR_BEFORE_LABEL=0: at the batch's end); stored to with no CPU write to their memory seen{all}: {} images [{}]\n", b >> 20, LINEAR_BEFORE_CP_WRITE.load(Ordering::Relaxed), held.len(), h.join(", "))
+    format!("    linear images written back: {n} ({} MiB; {} times before a CP write the GPU performs, DS_LINEAR_BEFORE_LABEL=0: at the batch's end); stored to with no CPU write to their memory seen: {} images [{}]\n", b >> 20, LINEAR_BEFORE_CP_WRITE.load(Ordering::Relaxed), held.len(), h.join(", "))
 }
 
 fn guest_pieces(a: u64, n: u64) -> Vec<(hal::Buffer, u64, u64, u64)> {
@@ -18967,22 +18960,19 @@ impl Exec {
     fn linear_write_back(&mut self) {
         use super::resident as res;
         let mut stores = std::mem::take(&mut self.linear_written);
-        // `DS_LINEAR_WRITE_BACK_ALL=1` (diagnosis, Ratchet's missing collision, MAIN 20:55Z): every
-        // linear image the batch stored to is written back, as another emulator does for its
-        // Ratchet, also those whose memory the CPU only reads. Otherwise only images whose memory
-        // the CPU wrote (a title preparing what it will read back, as
-        // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
-        // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
-        // every batch).
-        let all = linear_write_back_all();
+        // Only images whose memory the CPU wrote are written back (a title preparing what it will
+        // read back, as the -1.0 sentinel above; from then on every time): the rest are GPU work's
+        // own (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
+        // every batch). Writing back every one, as another emulator does for Ratchet, changed
+        // nothing there (0 held back, R2 2026-12-22 21:17Z); that diagnosis switch is gone.
         stores.retain(|ls| {
             let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
             if !keep {
                 // (Counted, and named once: GPU results the CPU might only read, `linear_line`.)
                 if note_linear_held(ls) {
-                    crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}) stored by GPU work and not written back: no CPU write to its memory seen (DS_LINEAR_WRITE_BACK_ALL=1 writes it back); {}", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch, crate::mem::memory_note(ls.base));
+                    crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}) stored by GPU work and not written back: no CPU write to its memory seen; {}", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch, crate::mem::memory_note(ls.base));
                 }
-                return all;
+                return false;
             }
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
