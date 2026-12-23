@@ -9411,19 +9411,9 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// ahead of the GPU. Slots are created when first used.
 pub const MAX_SLOTS: usize = 12;
 
-/// The most slots the main graphics command processor may rotate through when `tune slots_gfx`
-/// asks for more than 12: in Astro Bot's Sky Garden it waited for a free one 1,046 times in 1.7 s
-/// (421 ms, up to 2 ms each, the GPU 12 batches behind; timeline of c5a7aa7b, 2026-12-23).
-const GFX_SLOTS_MAX: usize = 32;
-
-/// Graphics can opt into the same depth its held recording already supports, or more with
-/// `tune slots_gfx` (`DS_GPU_SLOTS_GFX`; default 12, as before).
+/// Graphics can opt into the same depth its held recording already supports.
 fn rotation_limit(name: &str) -> usize {
-    if name == "gpu-gfx" { gfx_rotation_limit(super::tune::slots_gfx()) } else { MAX_SLOTS }
-}
-
-fn gfx_rotation_limit(want: u64) -> usize {
-    (want as usize).clamp(HELD_SLOTS, GFX_SLOTS_MAX)
+    if name == "gpu-gfx" { HELD_SLOTS } else { MAX_SLOTS }
 }
 
 #[cfg(test)]
@@ -9446,10 +9436,6 @@ fn every_command_processor_can_rotate_through_twelve_slots() {
     for name in ["gpu-gfx", "gpu-gfx-par0", "gpu-acb0x20", "gpu-acb0x50"] {
         assert_eq!(rotation_limit(name), 12, "{name}");
     }
-    // (The graphics one further when asked, to a limit.)
-    assert_eq!(gfx_rotation_limit(4), 12);
-    assert_eq!(gfx_rotation_limit(24), 24);
-    assert_eq!(gfx_rotation_limit(100), 32);
 }
 
 /// Largest read-only binding of memory the driver cannot import that is
