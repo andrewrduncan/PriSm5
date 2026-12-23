@@ -13709,6 +13709,23 @@ pub(super) fn batch_stamps() -> bool {
 const DRAW_KEY: u64 = 1 << 63;
 
 /// Whether DS_PROFILE_GPU is on (other modules' profile statistics).
+/// Whether any of the start-only diagnostics that a draw or dispatch would ask in turn is set:
+/// `DS_SKIP_DEPTH`, `DS_SKIP_NGG`, `DS_SKIP_PS`, `DS_IMM_CHECK` (draws); `DS_DELAY_CS`,
+/// `DS_RACE_CHECK`, `DS_RES_HASH`, `DS_SYNC_BEFORE`, `DS_RACE_WATCH`, `DS_SYNC_AFTER`
+/// (dispatches). Read once, at the first command; each is read from the environment at the start
+/// only, so none can be set later (a restart sets them). Off, every command asks this alone.
+pub(crate) fn diag_armed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        const VARS: [&str; 10] = ["DS_SKIP_DEPTH", "DS_SKIP_NGG", "DS_SKIP_PS", "DS_IMM_CHECK", "DS_DELAY_CS", "DS_RACE_CHECK", "DS_RES_HASH", "DS_SYNC_BEFORE", "DS_RACE_WATCH", "DS_SYNC_AFTER"];
+        let set: Vec<&str> = VARS.into_iter().filter(|v| std::env::var_os(v).is_some()).collect();
+        if !set.is_empty() {
+            crate::info!("gpu: command diagnostics armed: {}", set.join(", "));
+        }
+        !set.is_empty()
+    })
+}
+
 pub fn profiling_on() -> bool {
     profiling()
 }

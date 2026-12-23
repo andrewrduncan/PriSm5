@@ -8430,24 +8430,28 @@ impl Cp {
                 let mut gpu_read = false;
                 match dispatch {
                 Dispatch::Direct { groups, initiator } => {
+                    // (Start-only diagnostics, all behind one switch: `exec::diag_armed`.)
+                    let diag = super::exec::diag_armed();
                     // DS_DELAY_CS=<shader>:<ms>: wait before that shader's
                     // dispatches (diagnosis of CPU/GPU data races).
                     static DELAY: std::sync::OnceLock<Option<(Vec<u64>, u64)>> = std::sync::OnceLock::new();
-                    if let Some((list, ms)) = DELAY.get_or_init(|| {
+                    if let Some((list, ms)) = diag.then(|| DELAY.get_or_init(|| {
                         let v = std::env::var("DS_DELAY_CS").ok()?;
                         let (a, ms) = v.split_once(':')?;
                         Some((a.split(',').filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect(), ms.parse().ok()?))
-                    }) {
+                    }).as_ref()).flatten() {
                         let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
                         if list.contains(&cs) {
                             std::thread::sleep(std::time::Duration::from_millis(*ms));
                         }
                     }
-                    super::emucheck::race_check(self, initiator);
-                    super::emucheck::res_hash(self, initiator);
+                    if diag {
+                        super::emucheck::race_check(self, initiator);
+                        super::emucheck::res_hash(self, initiator);
+                    }
                     // `DS_SYNC_BEFORE=<shader>[,...]` (diagnosis): this queue's earlier GPU work and
                     // deferred effects complete before each dispatch of those shaders.
-                    if super::emucheck::sync_before(self) {
+                    if diag && super::emucheck::sync_before(self) {
                         // (`DS_SYNC_MODE=submit`: the work so far is submitted, not waited for.)
                         if std::env::var("DS_SYNC_MODE").ok().as_deref() == Some("submit") {
                             if let Some(e) = self.exec.as_mut() {
@@ -8460,7 +8464,9 @@ impl Cp {
                             super::images::with(|im| im.one_shot_empty());
                         }
                     }
-                    super::emucheck::race_watch(self, initiator);
+                    if diag {
+                        super::emucheck::race_watch(self, initiator);
+                    }
                     // DS_EMU_CHECK: interpret a sample of the groups first.
                     let check = if super::exec::enabled() && super::emucheck::wanted(self) {
                         self.sync();
@@ -8468,7 +8474,7 @@ impl Cp {
                     } else {
                         None
                     };
-                    let after = super::emucheck::sync_after(self);
+                    let after = diag && super::emucheck::sync_after(self);
                     self.dispatch(groups, initiator);
                     if after {
                         self.sync();

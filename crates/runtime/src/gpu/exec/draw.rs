@@ -2858,25 +2858,28 @@ impl Exec {
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`tune skip_cmds`)".into();
         }
-        // Diagnosis (`DS_SKIP_DEPTH=<hex depth base>`): draws into that depth target left out
-        // (Forlorn Outpost's odd-flip culls: the occluders' 1024x512 depth, 0x10f6470000).
-        if let Some(d) = skip_depth() {
-            if depth_surface(cp).is_some_and(|s| s.base == d) {
-                DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                return "skipped (`DS_SKIP_DEPTH`)".into();
+        // (Start-only diagnostics, all behind one switch: `diag_armed`.)
+        if super::diag_armed() {
+            // Diagnosis (`DS_SKIP_DEPTH=<hex depth base>`): draws into that depth target left out
+            // (Forlorn Outpost's odd-flip culls: the occluders' 1024x512 depth, 0x10f6470000).
+            if let Some(d) = skip_depth() {
+                if depth_surface(cp).is_some_and(|s| s.base == d) {
+                    DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return "skipped (`DS_SKIP_DEPTH`)".into();
+                }
             }
-        }
-        // Diagnosis (`DS_SKIP_NGG` / `DS_SKIP_PS=<hex lo>-<hex hi>[;...]`, 2026-11-19): draws
-        // whose NGG or pixel program's code hash lies in a listed range left out (the Nexus
-        // triangles' bisection by program: code hashes are the same in every boot, the
-        // programs' addresses are not).
-        if skip_progs_on() && skip_by_program(cp) {
-            DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return "skipped (`DS_SKIP_NGG` / `DS_SKIP_PS`)".into();
-        }
-        if let Some(t) = imm_check() {
-            if shaders::ngg_addr(cp) == t {
-                imm_check_draw(cp, &args, t);
+            // Diagnosis (`DS_SKIP_NGG` / `DS_SKIP_PS=<hex lo>-<hex hi>[;...]`, 2026-11-19): draws
+            // whose NGG or pixel program's code hash lies in a listed range left out (the Nexus
+            // triangles' bisection by program: code hashes are the same in every boot, the
+            // programs' addresses are not).
+            if skip_progs_on() && skip_by_program(cp) {
+                DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return "skipped (`DS_SKIP_NGG` / `DS_SKIP_PS`)".into();
+            }
+            if let Some(t) = imm_check() {
+                if shaders::ngg_addr(cp) == t {
+                    imm_check_draw(cp, &args, t);
+                }
             }
         }
         let t_prog = super::prog_census().then(std::time::Instant::now);
