@@ -4499,6 +4499,10 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         }
     }
+    let raced = exec::raced_imports_line();
+    if !raced.is_empty() {
+        s.push_str(&format!("    {raced}\n"));
+    }
     let hidden = present::hidden_line();
     if !hidden.is_empty() {
         s.push_str(&format!("    {hidden}

@@ -2370,6 +2370,13 @@ fn absent_buffers_are_told_once_whatever_their_size() {
 /// A failed import's exit is told for the binding it was made for, on the thread that tried it.
 #[cfg(test)]
 #[test]
+fn the_status_line_of_raced_imports_is_empty_until_one_is_met() {
+    assert_eq!(raced_imports_text(0, 0, 0, [0, 0, 0], 0, 0), "");
+    let l = raced_imports_text(2, 1, 0, [1, 0, 7000], 0, 0);
+    assert!(l.contains("own pages 2") && l.contains("every try 1") && l.contains("after waiting 1") && l.contains("longest wait 7 ms") && l.contains("zeros 0"), "{l}");
+}
+
+#[test]
 fn an_import_met_by_mapping_changes_is_tried_over_the_bindings_pages_then_copied() {
     // Three tries over the window, then three over the binding's pages where the window is the
     // default one; none over the binding's pages for residency's or a caller's own windows.
@@ -4686,6 +4693,31 @@ static RACED_ZEROS: AtomicU64 = AtomicU64::new(0);
 /// every try (status line).
 static IMPORTS_NARROWED: AtomicU64 = AtomicU64::new(0);
 static IMPORTS_RACED_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// The status line of imports mapping changes kept meeting (empty while none was): players' logs
+/// carry it, the profile report the window's whole import line.
+pub(super) fn raced_imports_line() -> String {
+    raced_imports_text(
+        IMPORTS_NARROWED.load(Ordering::Relaxed),
+        IMPORTS_RACED_OUT.load(Ordering::Relaxed),
+        RACED_SNAPS.load(Ordering::Relaxed),
+        [0, 1, 2].map(|i| PATIENT[i].load(Ordering::Relaxed)),
+        RACED_HOMES.load(Ordering::Relaxed),
+        RACED_ZEROS.load(Ordering::Relaxed),
+    )
+}
+
+fn raced_imports_text(narrowed: u64, raced: u64, copied: u64, patient: [u64; 3], homed: u64, zeros: u64) -> String {
+    if narrowed == 0 && raced == 0 && copied == 0 && patient[0] == 0 && patient[1] == 0 && homed == 0 && zeros == 0 {
+        return String::new();
+    }
+    format!(
+        "imports met by mapping changes: imported over the binding's own pages {narrowed}, met on every try {raced} (copied for the work {copied}; written ones imported after waiting {}, not {}, longest wait {} ms; homed {homed}; left at zeros {zeros})",
+        patient[0],
+        patient[1],
+        patient[2] / 1000
+    )
+}
 
 /// The most bytes of a binding no import could give that are copied for the work instead of read as
 /// zeros: read-only ones only (a copy would lose a program's stores). Beyond the small constants of
