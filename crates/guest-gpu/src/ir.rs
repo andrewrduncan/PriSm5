@@ -393,7 +393,9 @@ fn decode_op(opcode: u32, header: u32, n: u64, read: &impl Fn(u64) -> u32) -> Op
         op::SET_CONFIG_REG | op::SET_SH_REG_OFFSET => Op::Unmodelled,
         // (A translation prefetch hint; global data share atomics, which no title we run has been
         // seen to depend on and we have no data share for: `sceAgcAcbAtomicGds_0900`.)
-        op::PRIME_UTCL2 | op::ATOMIC_GDS => Op::Unmodelled,
+        // (ATOMIC_MEM and MEM_SEMAPHORE: carried out by the runtime's command processor from the
+        // packet's words, `Cp::atomic_mem` and `Cp::mem_semaphore`.)
+        op::PRIME_UTCL2 | op::ATOMIC_GDS | op::ATOMIC_MEM | op::MEM_SEMAPHORE => Op::Unmodelled,
         op::CLEAR_STATE => Op::State(State::ClearContext),
         op::CONTEXT_CONTROL => Op::State(State::ContextControl),
         op::PFP_SYNC_ME => Op::Sync(Sync::PfpSyncMe),
