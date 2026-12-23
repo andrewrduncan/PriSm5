@@ -11537,7 +11537,7 @@ impl Images {
                 let c = by.entry((k.base, k.width, k.height, format!("{:?}", k.format), site, self.marked_only.contains_key(k))).or_default();
                 *c = [c[0] + 1, img.span];
                 // (`DS_TRACE_IMAGE=overwritten`: also the first image reloaded here 100 times.)
-                if c[0] > 100 && std::env::var("DS_TRACE_IMAGE").ok().as_deref() == Some("overwritten") {
+                if c[0] > 100 && env_once!("DS_TRACE_IMAGE") == Some("overwritten") {
                     let _ = TRACE_FIRST_OVERWRITTEN.compare_exchange(0, k.base, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
                 }
             }
