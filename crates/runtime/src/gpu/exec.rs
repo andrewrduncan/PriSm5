@@ -22260,7 +22260,7 @@ impl Exec {
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(b.key.base) {
                 crate::info!(
-                    "images: {:#x} {}x{} {:?}: mips {:?} of blocks copied in from its GPU-written {}x{} view{}",
+                    "images: {:#x} {}x{} {:?}: mips {:?} of blocks copied in from its GPU-written {}x{} view{} ({})",
                     b.key.base,
                     b.key.width,
                     b.key.height,
@@ -22268,7 +22268,8 @@ impl Exec {
                     b.mips,
                     b.width,
                     b.height,
-                    b.tail.as_ref().map_or(String::new(), |(_, r)| format!(", mips {}..{} from its tail block's view", r.first().map_or(0, |x| x.0), r.last().map_or(0, |x| x.0)))
+                    b.tail.as_ref().map_or(String::new(), |(_, r)| format!(", mips {}..{} from its tail block's view", r.first().map_or(0, |x| x.0), r.last().map_or(0, |x| x.0))),
+                    b.note
                 );
             }
         }
