@@ -929,9 +929,10 @@ pub mod tr_set {
     pub const NO_WATCHDOG_SGPRS: u32 = 32;
     /// `DS_TR_NATIVE_FLOAT=1023`, where the device's float instructions are on at all.
     pub const NATIVE_FLOAT: u32 = 64;
-    /// The fixed addresses, where the session has them (`DS_FIXED_ADDRS=1` at its start); without
-    /// the bit the program loads them.
-    pub const FIXED_ADDRS: u32 = 128;
+    /// Once the fixed addresses (gone 2026-12-23: programs are handed the bases). Means nothing
+    /// now; taken out of every set in force (the runtime's `tr_set_in_force`), so that [`SEVEN`]
+    /// and [`ALL`] keep their values and no key differs by it.
+    pub const RETIRED: u32 = 128;
     /// `DS_BUF_RUNS`'s two bits, from this one up.
     pub const BUF_RUNS: u32 = 256;
     /// The seven the rig measured together (2026-12-19: the card busy 50.6 ms a flip against
@@ -1225,9 +1226,6 @@ impl Spec {
         }
         if mem::buf_runs() != 0 {
             (0x4252_554Eu32, mem::buf_runs()).hash(state);
-        }
-        if let Some(a) = fixed_addresses() {
-            (0x4649_5841u32, a, address_checks()).hash(state);
         }
         // (Where they're pushed: the layout, not an address, so one key serves every start; and
         // the long programs' way, which depends on the driver.)
@@ -1585,29 +1583,6 @@ pub fn mirror_pages() -> bool {
     MIRROR_PAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The device addresses of the zero page, the guest page table and the mirror, where they are the
-/// same in every session and so may stand in the programs ([`set_fixed_addresses`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FixedAddresses {
-    pub zero: u64,
-    pub table: u64,
-    pub mirror: u64,
-}
-
-static FIXED_ADDRESSES: std::sync::OnceLock<FixedAddresses> = std::sync::OnceLock::new();
-
-/// Has programs take these addresses as constants in place of loading them from their data's header
-/// and the table (part of every program's key). To be called once, before the first translation.
-pub fn set_fixed_addresses(a: FixedAddresses) {
-    let _ = FIXED_ADDRESSES.set(a);
-}
-
-/// Whether the session has fixed addresses at all ([`set_fixed_addresses`]), whatever a spec's set
-/// says of them.
-pub fn has_fixed_addresses() -> bool {
-    FIXED_ADDRESSES.get().is_some()
-}
-
 /// Bytes of a program's push constants that hold the zero page's, the page table's and the
 /// mirror's device addresses, in that order, where the session pushes them ([`set_base_push`]).
 pub const BASE_PUSH_OFFSET: u32 = 32;
@@ -1616,7 +1591,7 @@ pub const BASE_PUSH_BYTES: u32 = 24;
 /// with all its stages: a layout names a stage in one range only).
 pub const PUSH_BYTES_WITH_BASES: u32 = BASE_PUSH_OFFSET + BASE_PUSH_BYTES;
 
-/// How the session hands programs the three base addresses where they aren't fixed: as start values,
+/// How the session hands programs the three base addresses: as start values,
 /// pushed with every translated dispatch and draw ([`BASE_PUSH_OFFSET`]). Programs then hold no
 /// address and their keys none, so one translation serves every start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1629,19 +1604,16 @@ pub struct BasePush {
 static BASE_PUSH: std::sync::OnceLock<BasePush> = std::sync::OnceLock::new();
 
 /// Has programs take the base addresses from push constants (part of every program's key). Once,
-/// before the first translation; not with fixed addresses, which take precedence.
+/// before the first translation.
 pub fn set_base_push(b: BasePush) {
     let _ = BASE_PUSH.set(b);
 }
 
-/// The session's pushed bases, if any (never with fixed addresses).
+/// The session's pushed bases, if any (none: programs read them from their data's header).
 pub fn base_push() -> Option<BasePush> {
     #[cfg(test)]
     if let Some(b) = TEST_BASE_PUSH.with(|c| c.get()) {
         return b;
-    }
-    if FIXED_ADDRESSES.get().is_some() {
-        return None;
     }
     BASE_PUSH.get().copied()
 }
@@ -1652,14 +1624,7 @@ thread_local! {
     static TEST_BASE_PUSH: std::cell::Cell<Option<Option<BasePush>>> = const { std::cell::Cell::new(None) };
 }
 
-pub fn fixed_addresses() -> Option<FixedAddresses> {
-    if tr_set_says(tr_set::FIXED_ADDRS) == Some(false) {
-        return None;
-    }
-    FIXED_ADDRESSES.get().copied()
-}
-
-/// Scalar reads (on where the addresses are fixed or handed in as start values; `DS_SCALAR_READS=0`: not): what a program only reads, through pointers, is said to be read only: the
+/// Scalar reads (on where the addresses are handed in as start values; `DS_SCALAR_READS=0`: not): what a program only reads, through pointers, is said to be read only: the
 /// page table's entries, and the guest memory its scalar loads read ([`T::read_ptr`]). RADV reads
 /// at one address for all lanes by scalar loads only then; else by vector loads, whose results lie
 /// in vector registers, and with them all that is computed from them: the address of the next
@@ -1669,7 +1634,7 @@ fn scalar_reads() -> bool {
     // the addresses into scalar registers and more of them spill, 2,921 in one program; the tie
     // was register pressure, not correctness (R2, 2026-12-23): what a program only reads is read
     // only wherever its base came from.)
-    let addressed = fixed_addresses().is_some() || base_push().is_some();
+    let addressed = base_push().is_some();
     if let Some(v) = tr_set_says(tr_set::SCALAR_READS) {
         return v && addressed;
     }
@@ -1689,13 +1654,6 @@ pub fn scalar_reads_line() -> String {
     }
     let n = |i: usize| SCALAR_PROGRAMS[i].load(std::sync::atomic::Ordering::Relaxed);
     format!("scalar reads in {} programs, {} long ones without (their bases from the header)", n(0), n(1))
-}
-
-/// Whether long programs check the addresses they load from though the table's, the mirror's and the
-/// zero page's stand in them (`DS_ADDRESS_CHECKS=0`: not).
-fn address_checks() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_ADDRESS_CHECKS").map_or(true, |v| v != "0"))
 }
 
 /// `T::vec_view`'s element count for the view of 64-bit integers.
@@ -3283,7 +3241,7 @@ impl<'a> T<'a> {
     /// `uses_pushed_bases`): there the addresses lie in scalar registers and more of them spill
     /// (R2's condition, 2026-12-23).
     fn scalar_reads_here(&self) -> bool {
-        scalar_reads() && !(fixed_addresses().is_none() && base_push().is_some() && !uses_pushed_bases(self))
+        scalar_reads() && !(base_push().is_some() && !uses_pushed_bases(self))
     }
 
     /// The variable a scalar load reads buffer variable `var` through: with [`scalar_reads`] one of
@@ -5576,7 +5534,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         addr_info_at: addr_info_offset(plan),
         addr_vals: HashMap::default(),
         fresh_header: code.len() >= fresh_header_insts(),
-        check_addresses: code.len() >= fresh_header_insts() && (fixed_addresses().is_none() || address_checks()),
+        check_addresses: code.len() >= fresh_header_insts(),
         volatile_data: false,
         zero_addr: None,
         bases: None,
@@ -6120,7 +6078,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
-    } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && fixed_addresses().is_none() && tr.bases.is_none() {
+    } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && tr.bases.is_none() {
         mem::preload_table(&mut tr)?;
     }
     mem::stage_inputs(&mut tr)?;
@@ -11176,9 +11134,9 @@ pub(crate) mod tests {
             x.finish()
         };
         let mut seen = vec![h(tr_set::GIVEN)];
-        // (Scalar reads only with the fixed addresses, which another test may have given this
-        // process.)
-        assert!(has_fixed_addresses() || h(tr_set::GIVEN | tr_set::SCALAR_READS) == seen[0]);
+        // (Scalar reads only where the bases are handed in, which this thread's test setting
+        // doesn't say: the given bit alone changes nothing.)
+        assert!(base_push().is_some() || h(tr_set::GIVEN | tr_set::SCALAR_READS) == seen[0]);
         for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE] {
             let x = h(tr_set::GIVEN | bit);
             assert!(!seen.contains(&x), "bit {bit}");
@@ -11194,7 +11152,7 @@ pub(crate) mod tests {
         assert_eq!(tr_set_now(), 0);
         // (No set given: the switches' own defaults, which are not "every switch off" since
         // 2026-12-20.)
-        if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) && !has_fixed_addresses() {
+        if std::env::vars().all(|(k, _)| !k.starts_with("DS_")) && base_push().is_none() {
             assert!(native_waves() && undef_regs() && !watchdog_sgprs() && !scalar_reads());
             assert_ne!(h(0), seen[0]);
         }

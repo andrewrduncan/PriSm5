@@ -68,7 +68,6 @@ page table 90 to 280, a formatted load 100.
 | `DS_TR_NATIVE_FLOAT=1023` | adds bit 512 (conversions) to the default parts |
 | `DS_UNDEF_REGS=1` | VGPRs of compute programs start without a value instead of zero |
 | `DS_SCALAR_READS=1` | table entries and what scalar loads read are said to be read only |
-| `DS_FIXED_ADDRS=1` | the three addresses are the same in every session and constants in the programs |
 | `DS_BUF_RUNS=3` | loads through one run-time V# at constant offsets from the same registers look their pages up once (bit 1 vector loads, bit 2 scalar ones) |
 
 They are also one live switch, `tune tr_set` (`DS_TR_SET`), so one game load compares them: 1
@@ -76,9 +75,9 @@ turns every one off, 255 the seven on that the rig measured together (the card b
 against 59.9, 2026-12-19), 0 leaves them to the environment. The bits after the first: 2 native
 waves, 4 native masks, 8 undefined registers, 16 scalar reads, 32 no SGPRs in the watchdog's
 record, 64 the float conversions (without it the default parts, whatever `DS_TR_NATIVE_FLOAT` was
-at the start), 128 the fixed addresses, 256 and 512 the two bits of `DS_BUF_RUNS`. The fixed
-addresses need `DS_FIXED_ADDRS=1` at the start; without them their bit and scalar reads' are taken
-out of the set, and the log says which set is in force. A program is translated and compiled the
+at the start), 128 nothing (once the fixed addresses, gone 2026-12-23: programs are handed the
+base addresses as start values; the bit is taken out of every set), 256 and 512 the two bits of
+`DS_BUF_RUNS`. The log says which set is in force. A program is translated and compiled the
 first time it is used under a set, and a stored spec keeps its set, so the next session prepares
 it. With any of the eight variables in the environment the translation and pipeline stores are
 off; with the tune alone they stay on.
@@ -161,8 +160,9 @@ list loads the map once per 128 bytes and the page's bit once a page, where each
 and waited for each. 2048: the words about a resource (bounds, address, mark word) are loaded
 once, at the program's start, in programs short enough to read their header once.
 
-`DS_SCALAR_READS` moves values into scalar registers, and more of them spill. It belongs together
-with `DS_FIXED_ADDRS`, which keeps the addresses out of registers. Of 100 compute programs of 800
+`DS_SCALAR_READS` moves values into scalar registers, and more of them spill. (Measured below with
+the fixed addresses of the time, which kept the addresses out of registers; they are gone, and
+long programs that read their bases from the header keep scalar reads off.) Of 100 compute programs of 800
 to 2,309 guest instructions (under the 3,000 where the header is read fresh), 50 spill scalar
 registers by default, one of them 1,950 (a wave64 program of 1,907 instructions; the next 244);
 with those two switches alone 58 spill and that one 2,921; with all eight switches 21 spill, the
@@ -177,7 +177,7 @@ hole in that (a compare's mask counted after passing through a saveexec).
 Before and after, the seven switches of the table all on; the 45 programs are the dearest with a
 known specialization, the first 16 shown. Weighted by each program's share of the time on the card
 before: instructions 0.83, vector arithmetic 0.72, vector memory 0.69 of what they were. These are
-static counts with a made-up set of fixed addresses. **The time on the card is not measured yet.**
+static counts with a made-up set of fixed addresses (as the compile bench had them then). **The time on the card is not measured yet.**
 
 | program | instructions | vector arithmetic | vector memory | spilled SGPRs |
 |---|---|---|---|---|

@@ -4403,24 +4403,15 @@ fn marks_held_wanted() -> bool {
 }
 
 /// The translation switches specs are made with (`tune tr_set`, `Spec::tr_set`): what was asked
-/// for less what the session cannot give. Without fixed addresses (no `DS_FIXED_ADDRS=1` at the
-/// start, or the device offers none) their bit goes and with it scalar reads', which without them
-/// spill registers by the thousand. Each new pair is logged once, so a comparison's log says what
-/// its two sides were.
+/// for less the retired bit (`tr_set::RETIRED`, once the fixed addresses), so that no key differs
+/// by it. (Scalar reads stand on their own, in a given set too: `rdna::translate::scalar_reads`.)
+/// Each new pair is logged once, so a comparison's log says what its two sides were.
 fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
-    let mut set = asked;
-    if set & bit::GIVEN == 0 {
+    let set = set_in_force(asked);
+    if set == 0 {
         return 0;
-    }
-    if !rdna::translate::has_fixed_addresses() {
-        set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
-    }
-    // (Scalar reads are of fixed addresses: without that bit in the set the translator leaves
-    // them off, `rdna::translate::scalar_reads`.)
-    if set & bit::FIXED_ADDRS == 0 {
-        set &= !bit::SCALAR_READS;
     }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let pair = (asked as u64) << 32 | set as u64;
@@ -4432,9 +4423,33 @@ fn tr_set_in_force() -> u32 {
         } else {
             "the default native float parts"
         };
-        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; fixed addresses, and scalar reads without them, are off" } else { "" });
+        crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
     set
+}
+
+/// [`tr_set_in_force`]'s rule: a set without its `GIVEN` bit is none, a given one loses the retired
+/// bit and nothing else (scalar reads included).
+fn set_in_force(asked: u32) -> u32 {
+    use rdna::translate::tr_set as bit;
+    if asked & bit::GIVEN == 0 { 0 } else { asked & !bit::RETIRED }
+}
+
+#[cfg(test)]
+mod set_in_force_tests {
+    use rdna::translate::tr_set as bit;
+
+    /// The bit the fixed addresses had is taken out of every given set and nothing else is: the
+    /// measured seven keep their scalar reads.
+    #[test]
+    fn a_given_set_loses_the_retired_bit_alone() {
+        use super::set_in_force as f;
+        assert_eq!(f(0), 0);
+        assert_eq!(f(bit::SEVEN), 0, "no GIVEN bit: none");
+        assert_eq!(f(bit::GIVEN | bit::SEVEN), bit::GIVEN | (bit::SEVEN & !bit::RETIRED));
+        assert_ne!(f(bit::GIVEN | bit::SCALAR_READS) & bit::SCALAR_READS, 0);
+        assert_eq!(f(bit::GIVEN | bit::RETIRED), bit::GIVEN);
+    }
 }
 
 /// Each lane marks for itself (`Spec::marks_lean`, `tune marks_lean`).

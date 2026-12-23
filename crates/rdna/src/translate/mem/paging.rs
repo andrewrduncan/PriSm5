@@ -4,9 +4,6 @@ use super::*;
 
 /// The guest page table's device address ([`crate::translate::PT_BASE`]).
 pub(in crate::translate) fn page_table(tr: &mut T) -> R<Word> {
-    if let Some(a) = crate::translate::fixed_addresses().filter(|_| !tr.spec.pt_linear) {
-        return Ok(tr.u64c(a.table));
-    }
     // (Pushed: the table's, or under `pt_linear` the mirror's, which the header holds there.)
     if let Some([_, table, mirror]) = tr.bases {
         return Ok(if tr.spec.pt_linear { mirror } else { table });
@@ -23,9 +20,6 @@ pub(in crate::translate) fn page_table(tr: &mut T) -> R<Word> {
 
 /// The mirror's device address, kept behind the page table's entries ([`crate::translate::PT_MIRROR`]).
 pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word> {
-    if let Some(a) = crate::translate::fixed_addresses() {
-        return Ok(tr.u64c(a.mirror));
-    }
     if let Some([_, _, mirror]) = tr.bases {
         return Ok(mirror);
     }
@@ -40,9 +34,6 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
 
 /// The zero page's device address (loaded once in the entry block).
 pub(in crate::translate) fn zero_page(tr: &mut T) -> R<Word> {
-    if let Some(a) = crate::translate::fixed_addresses() {
-        return Ok(tr.u64c(a.zero));
-    }
     if let Some([zero, _, _]) = tr.bases {
         return Ok(zero);
     }
