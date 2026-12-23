@@ -200,7 +200,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
         Ptr::Pc(o) => Some(Root::Pc(*o)),
         // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
         Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
-        Ptr::Pair(..) => None,
+        Ptr::Pair(..) | Ptr::Words(_) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
                 return Some(Root::Node(i as u16));

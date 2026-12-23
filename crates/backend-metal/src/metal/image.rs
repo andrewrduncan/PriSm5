@@ -307,6 +307,8 @@ impl Resolver<'_> {
                 })
             }
             Ptr::Pc(offset) => Some(self.code_base.wrapping_add(*offset)),
+            // (Computed words are not evaluated here: such a program is not admitted.)
+            Ptr::Words(_) => None,
         }
     }
 
