@@ -9309,10 +9309,19 @@ fn record_upload_unmarked(cmd: hal::CmdBuffer, entries: &[(u64, u64, u64)], madd
 /// The status line of `UNMARKED`.
 pub(super) fn unmarked_line() -> String {
     let v: Vec<u64> = UNMARKED.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    let ours = if super::fe2::over_ours_on() {
+        format!(
+            "    uploads into the mirror over pages the card wrote with no CPU write found since (`DS_UPLOAD_HAZARD`): {} ({} pages)\n",
+            super::fe2::OVER_OURS[0].load(Ordering::Relaxed),
+            super::fe2::OVER_OURS[1].load(Ordering::Relaxed)
+        )
+    } else {
+        String::new()
+    };
     if v[U_COPIES] + v[U_PLAIN] == 0 {
-        return String::new();
+        return ours;
     }
-    format!(
+    ours + &format!(
         "    uploads into the mirror keeping the card's unstored dwords (`DS_UPLOAD_UNMARKED`): {} copies ({} MiB) in {} dispatches; the rule kept {} dwords in {} copies; {} copies left plain (no device address)\n",
         v[U_COPIES], (4 * v[U_DWORDS]) >> 20, v[U_DISPATCHES], v[U_KEPT], v[U_KEPT_COPIES], v[U_PLAIN]
     )
@@ -20268,6 +20277,7 @@ impl Exec {
         }
         if upload_hazard_on() {
             self.note_upload_hazard(a, b);
+            super::fe2::upload_over_ours(a, b, &self.name);
         }
         let _ = self.open_pre();
         let run = self.fe2_share();
