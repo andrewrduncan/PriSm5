@@ -4083,8 +4083,48 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
     // Without them, where the device's compute subgroups are exactly 32: a wave64 needing whole
     // masks as a pair of them (the translator decides per program, `Spec::pair_waves`).
-    spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && crate::gpu::hal::translation().compute_subgroups32;
+    // Asked for on Metal by default, on Vulkan only with `DS_PAIR_WAVES=1` (`pair_waves_wanted`);
+    // the choice is the spec's own, so stored translations made under the other one aren't read.
+    spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(crate::gpu::hal::translation().compute_subgroups32);
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
+}
+
+/// Whether pair waves are asked for on a device whose compute subgroups are exactly 32 lanes
+/// (`hal::Translation::compute_subgroups32`), said once where such a Vulkan device goes without.
+fn pair_waves_here(subgroups32: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    subgroups32
+        && *ON.get_or_init(|| {
+            let on = pair_waves_wanted(cfg!(gpu_metal), std::env::var("DS_PAIR_WAVES").ok().as_deref());
+            if !on && !cfg!(gpu_metal) {
+                crate::info!("shaders: compute subgroups are 32 lanes and none of 64: pair waves would serve wave64 programs that need whole masks, off on Vulkan until shown on such a card (DS_PAIR_WAVES=1 asks for them)");
+            }
+            on
+        })
+}
+
+/// Pair waves (`rdna::translate::Spec::pair_waves`) by backend and `DS_PAIR_WAVES`: on Metal unless
+/// `=0`; on Vulkan only with `=1`. (Vulkan's 32-lane-only cards, NVIDIA's and Intel's, are not ones
+/// we run: there wave64 programs keep today's per-lane masks until the path is shown on one.)
+fn pair_waves_wanted(metal: bool, switch: Option<&str>) -> bool {
+    match switch {
+        Some("0") => false,
+        Some("1") => true,
+        _ => metal,
+    }
+}
+
+#[cfg(test)]
+mod pair_waves_tests {
+    /// Pair waves: off on Vulkan unless asked for, on on Metal unless refused, never on a device
+    /// without 32-lane compute subgroups.
+    #[test]
+    fn pair_waves_are_asked_for_on_metal_and_only_by_the_switch_on_vulkan() {
+        use super::pair_waves_wanted as w;
+        assert!(!w(false, None) && !w(false, Some("")) && !w(false, Some("0")) && w(false, Some("1")));
+        assert!(w(true, None) && w(true, Some("")) && !w(true, Some("0")) && w(true, Some("1")));
+        assert!(!super::pair_waves_here(false));
+    }
 }
 
 /// Whether every compute program runs in the mode the translator picks from its code alone, the
