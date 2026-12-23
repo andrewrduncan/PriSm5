@@ -23319,6 +23319,12 @@ impl Exec {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
     }
 
+    /// Whether work recorded here, or unfinished on any queue, writes into [a, a+n), or its
+    /// written words lie in a home and not in guest memory yet (no wait).
+    pub(super) fn writes_unfinished(&self, a: u64, n: u64) -> bool {
+        self.overlaps_pending_ro(&[(a, n)]) || pending_writes(a, n).is_some_and(|s| s > done_seq()) || super::homes::any_stale(&[(a, n)])
+    }
+
     /// Whether recorded or unfinished work of this executor writes into `reads` (no wait).
     pub(super) fn writes_pending(&mut self, reads: &[(u64, u64)]) -> bool {
         self.overlaps_pending(reads)
@@ -28178,7 +28184,7 @@ impl Exec {
                 // are compiled meanwhile (`gpu::compile`).
                 let t = std::time::Instant::now();
                 if super::compile::at_first_uses() && !compute_pipe_known(&p) && !async_queued(&p) {
-                    cp.prefetch_compiles();
+                    cp.prefetch_compiles(&|a, n| self.writes_unfinished(a, n));
                 }
                 // A first use of a per-frame effect's program (`tune
                 // async_particles`; particle programs too with 1): its

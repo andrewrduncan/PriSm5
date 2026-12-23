@@ -199,6 +199,7 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64, u64)>, name: &s
     cp.sub_index = k.index;
     cp.new_submission();
     let nbufs = k.bufs.len();
+    cp.sub_bufs.clone_from(&k.bufs);
     let (mut i, mut at) = match from {
         Some((b, a, e)) => (b, Some((a, e))),
         None => (0, None),
@@ -235,6 +236,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, name: &str) {
     cp.sub_index = batch.index;
     cp.new_submission();
     let nbufs = batch.bufs.len();
+    cp.sub_bufs.clone_from(&batch.bufs);
     // (Recording past a parallel run may go back to an earlier buffer of
     // the submission: `Cp::take_rewind`.)
     let mut i = 0usize;
