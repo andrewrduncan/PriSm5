@@ -935,7 +935,16 @@ unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
                     unsafe { crate::hle::call_guest(p.callback, &[p.event_object, ev as u64, 0, 0]) };
                 }
             }
-            None => p.stop(State::Ended, "end of stream"),
+            None => {
+                // (The clock a title without sound has to go by: SAROS's prologue film.)
+                let g = p.inner.lock().unwrap();
+                if let Some((m, s)) = g.media.as_ref().and_then(|m| Some((m, Player::schedule(m, 0)?))) {
+                    let last = g.next[0].checked_sub(1).map_or(0, |k| s.stamp(k));
+                    crate::info!("avplayer: last picture handed out: frame {} of {}, stamp {last} us; the stream lasts {} us", g.next[0], s.per_loop, m.duration_us);
+                }
+                drop(g);
+                p.stop(State::Ended, "end of stream")
+            }
         }
     }
 }
