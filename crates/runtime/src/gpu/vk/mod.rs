@@ -58,9 +58,11 @@ pub struct Ctx {
     pub device: ash::Device,
     pub queue: Mutex<vk::Queue>,
     pub queue_family: u32,
-    /// A second queue of the graphics family, for the hidden present of runs without a window
-    /// (`present::Hidden`) alone: its submissions never wait behind the main queue's work and
-    /// its presents never hold the main queue's lock (None: the family has one queue).
+    /// A second queue of the graphics family, for the frames' copies to the screen
+    /// (`present::through_present_queue`: they wait for the display, the main queue does not) and
+    /// the hidden present of runs without a window (`present::Hidden`): its submissions never wait
+    /// behind the main queue's work and its presents never hold the main queue's lock (None: the
+    /// family has one queue).
     pub present_queue: Option<Mutex<vk::Queue>>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
@@ -669,9 +671,9 @@ fn init_inner() -> Result<(), String> {
         } else {
             None
         };
-        // (Two queues of the graphics family when it has them: the second for the hidden
-        // present, `Ctx::present_queue`.)
-        let prio2 = [1.0f32, 0.5];
+        // (Two queues of the graphics family when it has them: the second for the frames' copies to
+        // the screen and the hidden present, `Ctx::present_queue`; its little work goes first.)
+        let prio2 = [1.0f32, 1.0];
         // (With Streamline's queues too, frame generation's: `up_dev` below.)
         let mut prio_all: Vec<f32> = Vec::new();
         // (`DS_PRESENT_QUEUE=0`: one queue, as on a device with one in that family: a test.)

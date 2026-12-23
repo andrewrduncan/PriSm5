@@ -13,6 +13,9 @@ use ash::vk;
 use parking_lot::Mutex;
 
 const FRAMES: usize = 2;
+/// The frames on their way to the screen on the present queue (`Shown`): one more than the main
+/// queue's, since these wait for the display.
+const SHOWN: usize = 3;
 
 /// An intermediate image of the halving chain.
 struct Half {
@@ -21,6 +24,20 @@ struct Half {
     format: vk::Format,
     width: u32,
     height: u32,
+}
+
+/// One frame on its way to the screen through the present queue: drawn into `image` on the main
+/// queue, copied from there into the swapchain's image on the present queue, which alone waits
+/// until the display lets go of that image (`acquire`).
+struct Shown {
+    image: Option<Half>,
+    cmd: vk::CommandBuffer,
+    /// The main queue finished `image`.
+    drawn: vk::Semaphore,
+    acquire: vk::Semaphore,
+    copied: vk::Fence,
+    /// The copy was submitted, `copied` not waited for since.
+    pending: bool,
 }
 
 struct Presenter {
@@ -33,6 +50,8 @@ struct Presenter {
     cmds: Vec<vk::CommandBuffer>,
     fences: Vec<vk::Fence>,
     acquire: Vec<vk::Semaphore>,
+    /// The frames shown through the present queue (`through_present_queue`).
+    shown: Vec<Shown>,
     done: Vec<vk::Semaphore>,
     frame: usize,
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
@@ -177,7 +196,7 @@ fn latency_part() -> String {
 pub fn stats_line() -> String {
     let s = PW_STATS.lock();
     if s.1 == 0 {
-        return String::new();
+        return present_queue_line();
     }
     let pct = |n: u64| 100.0 * n as f64 / s.1 as f64;
     let refresh = crate::displayclock::snapshot().map_or(1000.0 / 60.0, |x| x.period.as_secs_f64() * 1e3);
@@ -194,7 +213,159 @@ pub fn stats_line() -> String {
         refresh,
         s.2,
         latency_part()
-    )
+    ) + &present_queue_line()
+}
+
+/// The images asked for over the surface's minimum (`DS_PRESENT_IMAGES`, diagnosis; 1).
+fn images_over_minimum() -> u32 {
+    std::env::var("DS_PRESENT_IMAGES").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(1)
+}
+
+/// Whether frames go to the screen through the present queue: in Windows, where the driver has a
+/// second queue of the graphics family (`DS_PRESENT_QUEUE=0`: neither made nor used; 1: on other
+/// systems too). An acquire may return an image the display still shows; work on it then waits
+/// for the display, and on the main queue all of the title's work submitted after it waits too:
+/// AMD's driver for Windows left the GPU idle for 6 to 28 ms after up to every seventh present.
+/// (On Linux Mesa's acquire returned free images in all presents looked at: nothing to gain for
+/// the copy.) Not through Streamline, which has its own queue rules.
+fn through_present_queue(p: &Presenter) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PRESENT_QUEUE").map_or(cfg!(windows), |v| v != "0"))
+        && ctx().present_queue.is_some()
+        && p.proxy.is_none()
+        && crate::gpu::upscale::present_hook().is_none()
+}
+
+/// Frames through the present queue; those that found the frame before not yet copied, the
+/// display holding its image; waits for a slot over 1 ms and the longest, in microseconds.
+static PRESENT_QUEUE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+
+fn present_queue_line() -> String {
+    let s = *PRESENT_QUEUE.lock();
+    if s[0] == 0 {
+        return String::new();
+    }
+    format!("    frames through the present queue: {} ({} with the frame before still waiting for the display; {} waits for a slot over 1 ms, longest {:.1} ms)\n", s[0], s[1], s[2], s[3] as f64 / 1000.0)
+}
+
+/// The slot of the frame about to be recorded: its last copy done, its image the swapchain's
+/// size and format. None (the main queue then) when that image cannot be made.
+unsafe fn shown_slot(c: &super::Ctx, p: &mut Presenter) -> Option<usize> {
+    let v = p.frame % SHOWN;
+    let before = &p.shown[(v + SHOWN - 1) % SHOWN];
+    let (format, extent) = (p.format, p.extent);
+    unsafe {
+        let behind = before.pending && c.device.get_fence_status(before.copied) == Ok(false);
+        let s = &mut p.shown[v];
+        let t = std::time::Instant::now();
+        if s.pending {
+            c.device.wait_for_fences(&[s.copied], true, u64::MAX).ok();
+            s.pending = false;
+        }
+        {
+            let us = t.elapsed().as_micros() as u64;
+            let mut n = PRESENT_QUEUE.lock();
+            n[0] += 1;
+            n[1] += behind as u64;
+            n[2] += (us > 1000) as u64;
+            n[3] = n[3].max(us);
+        }
+        if s.image.as_ref().is_none_or(|i| (i.format, i.width, i.height) != (format, extent.width, extent.height)) {
+            if let Some(old) = s.image.take() {
+                c.device.destroy_image(old.image, None);
+                c.device.free_tracked(old.memory, None);
+            }
+            match own_image(c, format, extent.width, extent.height) {
+                Ok(i) => s.image = Some(i),
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("present: no {}x{} image for the present queue ({e}): shown from the main queue", extent.width, extent.height));
+                    return None;
+                }
+            }
+        }
+    }
+    Some(v)
+}
+
+/// The copy of slot `v`'s finished frame into the swapchain's image `idx`, submitted to the
+/// present queue behind the main queue's drawing and the display's release of that image.
+unsafe fn copy_to_screen(c: &super::Ctx, p: &mut Presenter, v: usize, idx: usize) -> Result<(), String> {
+    let q = c.present_queue.as_ref().ok_or("no present queue")?;
+    let (screen, done, extent) = (p.images[idx], p.done[idx], p.extent);
+    let s = &mut p.shown[v];
+    let from = s.image.as_ref().ok_or("no image of the frame")?.image;
+    unsafe {
+        c.device.reset_command_buffer(s.cmd, vk::CommandBufferResetFlags::empty()).ok();
+        c.device
+            .begin_command_buffer(s.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+            .map_err(|e| format!("present queue's commands: {e}"))?;
+        barrier(c, s.cmd, screen, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let region = vk::ImageCopy {
+            src_subresource: layers,
+            src_offset: vk::Offset3D::default(),
+            dst_subresource: layers,
+            dst_offset: vk::Offset3D::default(),
+            extent: vk::Extent3D { width: extent.width, height: extent.height, depth: 1 },
+        };
+        c.device.cmd_copy_image(s.cmd, from, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, screen, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        barrier(c, s.cmd, screen, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+        c.device.end_command_buffer(s.cmd).map_err(|e| format!("present queue's commands: {e}"))?;
+        c.device.reset_fences(&[s.copied]).ok();
+        let (waits, cmds, signals) = ([s.drawn, s.acquire], [s.cmd], [done]);
+        // (All stages: the first barrier's layout change waits too.)
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS; 2];
+        let si = vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals);
+        let q = q.lock();
+        c.device.queue_submit(*q, &[si], s.copied).map_err(|e| format!("vkQueueSubmit (present queue): {e}"))?;
+        s.pending = true;
+    }
+    Ok(())
+}
+
+/// Every copy on the present queue done, and the queue idle (its presents read the swapchain).
+unsafe fn finish_shown(c: &super::Ctx, p: &mut Presenter) {
+    let mut any = false;
+    for s in p.shown.iter_mut().filter(|s| s.pending) {
+        unsafe { c.device.wait_for_fences(&[s.copied], true, u64::MAX) }.ok();
+        s.pending = false;
+        any = true;
+    }
+    if let (true, Some(q)) = (any, c.present_queue.as_ref()) {
+        let q = q.lock();
+        unsafe { c.device.queue_wait_idle(*q) }.ok();
+    }
+}
+
+/// A device-local image the size and format of the swapchain's, copied to and from.
+unsafe fn own_image(c: &super::Ctx, format: vk::Format, width: u32, height: u32) -> Result<Half, String> {
+    let ici = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D { width, height, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+    unsafe {
+        let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let bound = c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL).and_then(|memory| match c.device.bind_image_memory(image, memory, 0) {
+            Ok(()) => Ok(memory),
+            Err(e) => {
+                c.device.free_tracked(memory, None);
+                Err(e.to_string())
+            }
+        });
+        match bound {
+            Ok(memory) => Ok(Half { image, memory, format, width, height }),
+            Err(e) => {
+                c.device.destroy_image(image, None);
+                Err(e)
+            }
+        }
+    }
 }
 
 /// An overlay's image (BGRA8 UNORM), its staging buffers (one per presenter slot) and the
@@ -516,6 +687,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             // a surface made through its proxy.)
             if p.swapchain != vk::SwapchainKHR::null() {
                 c.device.wait_for_fences(&p.fences, true, u64::MAX).ok();
+                finish_shown(c, p);
                 {
                     let q = c.queue.lock();
                     c.device.queue_wait_idle(*q).ok();
@@ -613,7 +785,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
                 crate::warn!("swapchain: the surface is {}x{}, the window's client {cw}x{ch} (Windows display scaling applied to this thread?)", extent.width, extent.height);
             }
         }
-        let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+        let count = (caps.min_image_count + images_over_minimum()).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
         let old = p.swapchain;
         // FIFO (each frame at a refresh); with frame generation not: on Vulkan it has no VSync
         // (Streamline's guide, section 22.5) and presents the real and generated frames itself,
@@ -679,6 +851,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             // idle under the queue's lock (a device-wide idle wait touches the queue while the
             // GPU threads submit to it).
             c.device.wait_for_fences(&p.fences, true, u64::MAX).ok();
+            finish_shown(c, p);
             {
                 let q = c.queue.lock();
                 c.device.queue_wait_idle(*q).ok();
@@ -1052,8 +1225,19 @@ pub fn init(title: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let cmds = c
             .device
-            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32))
+            .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count((FRAMES + SHOWN) as u32))
             .map_err(|e| e.to_string())?;
+        let mut shown = Vec::with_capacity(SHOWN);
+        for &cmd in &cmds[FRAMES..] {
+            shown.push(Shown {
+                image: None,
+                cmd,
+                drawn: c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?,
+                acquire: c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?,
+                copied: c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?,
+                pending: false,
+            });
+        }
         let mut p = Presenter {
             surface,
             swapchain: vk::SwapchainKHR::null(),
@@ -1064,6 +1248,7 @@ pub fn init(title: &str) -> Result<(), String> {
             cmds,
             fences: (0..FRAMES).map(|_| c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).unwrap()).collect(),
             acquire: (0..FRAMES).map(|_| c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap()).collect(),
+            shown,
             done: Vec::new(),
             frame: 0,
             staging: None,
@@ -1180,6 +1365,9 @@ pub fn present(src: Source) -> bool {
         let f = p.frame % FRAMES;
         p.frame += 1;
         c.device.wait_for_fences(&[p.fences[f]], true, u64::MAX).ok();
+        // The present queue's place for this frame, None on the main queue alone.
+        let via = if through_present_queue(p) { shown_slot(c, p) } else { None };
+        let free = via.map_or(p.acquire[f], |v| p.shown[v].acquire);
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
@@ -1188,13 +1376,13 @@ pub fn present(src: Source) -> bool {
         let acquired = match p.proxy {
             Some(fns) => {
                 let mut i = 0u32;
-                match (fns.acquire)(c.device.handle(), p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null(), &mut i) {
+                match (fns.acquire)(c.device.handle(), p.swapchain, u64::MAX, free, vk::Fence::null(), &mut i) {
                     vk::Result::SUCCESS => Ok((i, false)),
                     vk::Result::SUBOPTIMAL_KHR => Ok((i, true)),
                     e => Err(e),
                 }
             }
-            None => c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null()),
+            None => c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, free, vk::Fence::null()),
         };
         let (idx, _) = match acquired {
             Ok(r) => r,
@@ -1209,11 +1397,13 @@ pub fn present(src: Source) -> bool {
         };
         #[cfg(unix)]
         let record_start = std::time::Instant::now();
-        c.device.reset_fences(&[p.fences[f]]).ok();
         let cmd = p.cmds[f];
         c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
         c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-        let dst = p.images[idx as usize];
+        let (dst, dst_ends) = match via.and_then(|v| p.shown[v].image.as_ref()) {
+            Some(i) => (i.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+            None => (p.images[idx as usize], vk::ImageLayout::PRESENT_SRC_KHR),
+        };
         barrier(c, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let (src_img, src_format, src_layout, sw, sh) = match src {
             Source::Image { image, format, layout, width, height, .. } => {
@@ -1364,17 +1554,17 @@ pub fn present(src: Source) -> bool {
                         .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                         .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
                     c.device.cmd_copy_image_to_buffer(cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
-                    barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+                    barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst_ends);
                     Some((buf, mem, ptr, w, h))
                 }
                 Err(e) => {
                     crate::warn!("window shot: {e}");
-                    barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+                    barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, dst_ends);
                     None
                 }
             }
         } else {
-            barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+            barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, dst_ends);
             None
         };
         c.device.end_command_buffer(cmd).ok();
@@ -1384,7 +1574,14 @@ pub fn present(src: Source) -> bool {
         let acquire_stage = vk::PipelineStageFlags::ALL_COMMANDS;
         #[cfg(windows)]
         let acquire_stage = vk::PipelineStageFlags::TRANSFER;
-        if let Err(e) = c.submit(cmd, &[(p.acquire[f], acquire_stage)], &[done], p.fences[f]) {
+        // (Reset only here: a return before the submission leaves the fence signalled, or this
+        // slot's next frame would wait for it for ever.)
+        c.device.reset_fences(&[p.fences[f]]).ok();
+        let submitted = match via {
+            Some(v) => c.submit(cmd, &[], &[p.shown[v].drawn], p.fences[f]).and_then(|()| copy_to_screen(c, p, v, idx as usize)),
+            None => c.submit(cmd, &[(free, acquire_stage)], &[done], p.fences[f]),
+        };
+        if let Err(e) = submitted {
             crate::error!("{e}");
             return false;
         }
@@ -1446,7 +1643,10 @@ pub fn present(src: Source) -> bool {
         if pw {
             pi = pi.push_next(&mut pid);
         }
-        let q = c.queue.lock();
+        let q = match (via, c.present_queue.as_ref()) {
+            (Some(_), Some(q)) => q.lock(),
+            _ => c.queue.lock(),
+        };
         // (Frame generation's markers for the frame this buffer shows, and its options.)
         let fg_frame = crate::gpu::upscale::framegen::present_begin(buffer);
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
