@@ -24,6 +24,12 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
     // (A title submission: never a replay's control entry, which a stretch
     // held past a run or label wait must not run into.)
     cp.more_follows = Some(Box::new(move || q.pending.lock().front().is_some_and(|b| b.ctl.is_none())));
+    // (Up to a replay's control entry. While kept submissions run again (`run_kept`) those between
+    // are missing: a scan then prepares from older registers, at worst for nothing.)
+    cp.queued_bufs = Some(Box::new(move || {
+        let g = q.pending.lock();
+        g.iter().take_while(|b| b.ctl.is_none()).flat_map(|b| b.bufs.iter().copied()).take(cp::SCAN_BUFFERS_MAX as usize).collect()
+    }));
     // Register states kept for a frame replay (`Ctl::Save`).
     let mut saved: [Option<cp::ChunkState>; 2] = [None, None];
     // Submissions a stretch past a label wait runs through.
