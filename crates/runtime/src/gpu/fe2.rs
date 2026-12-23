@@ -861,6 +861,49 @@ pub fn up_census_on() -> bool {
     *W.get_or_init(|| std::env::var("DS_FE2_UPCENSUS").ok().as_deref() == Some("1"))
 }
 
+/// `DS_UPLOAD_HAZARD=1` (diagnosis): uploads into the mirror over pages the card wrote with no
+/// CPU write found since (`Chunk::ours`) are counted and the first ones logged, with caller and
+/// path (`upload_over_ours`): marks or not, guest memory may lack what the card wrote there.
+pub fn over_ours_on() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("DS_UPLOAD_HAZARD").ok().as_deref() == Some("1"))
+}
+
+/// Uploads over pages the card wrote (`over_ours_on`): [uploads, pages].
+pub static OVER_OURS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts and logs an upload of [a, b) over pages the card wrote with no CPU write found since
+/// (`over_ours_on`); `who`: the uploading batch.
+pub fn upload_over_ours(a: u64, b: u64, who: &str) {
+    let (mut n, mut first) = (0u64, 0u64);
+    let mut x = a & !(PAGE - 1);
+    while x < b {
+        if let Some(c) = chunk(x, false) {
+            let i = idx(x);
+            if c.ours[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 {
+                if n == 0 {
+                    first = x;
+                }
+                n += 1;
+            }
+        }
+        x += PAGE;
+    }
+    if n == 0 {
+        return;
+    }
+    OVER_OURS[1].fetch_add(n, Ordering::Relaxed);
+    if OVER_OURS[0].fetch_add(1, Ordering::Relaxed) < 64 {
+        let (caller, kind) = (CALLER.with(|c| c.get()), UP_KIND.with(|c| c.get()));
+        crate::info!(
+            "fe2: {who} uploads {a:#x}..{b:#x} into the mirror over {n} pages the card wrote with no CPU write found since (first {first:#x}); caller {}, path {}, flip {}",
+            CALLER_NAMES.get(caller).copied().unwrap_or("?"),
+            UP_KINDS.get(kind).copied().unwrap_or("?"),
+            super::FRAMES.load(Ordering::Relaxed)
+        );
+    }
+}
+
 /// The paths that upload pages into the mirror (`up_census_on`).
 const UP_KINDS: [&str; 5] = ["other", "written lately", "a take of the epoch looked at", "after another's take", "after a take"];
 
@@ -875,7 +918,7 @@ struct UpKind(usize);
 impl UpKind {
     #[inline]
     fn new(k: usize) -> UpKind {
-        if !up_census_on() {
+        if !up_census_on() && !over_ours_on() {
             return UpKind(usize::MAX);
         }
         UpKind(UP_KIND.with(|c| c.replace(k)))
