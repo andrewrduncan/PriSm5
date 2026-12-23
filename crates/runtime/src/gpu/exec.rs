@@ -16971,6 +16971,12 @@ pub struct Exec {
     compute_cp: bool,
     /// Queue 0x50's (its own place class in the bind-step profile).
     acb50: bool,
+    /// This queue's copy kernels' results are forwarded (`forward::compute`): the graphics queue's,
+    /// and the compute queues' with `DS_FORWARD_COMPUTE=2`. Settled when the executor is made.
+    forward_queue: bool,
+    /// `DS_GPU_SYNC` names this queue, for direct dispatches [0] and those with GPU arguments [1]
+    /// (`sync_mode_on`; read from the environment at the start only).
+    sync_queue: [bool; 2],
     /// The dispatch whose writes are being noted (`DS_TRACE_NOTE`).
     noting: u64,
     /// A command label is open in the batch's command buffer (`label`).
@@ -18788,6 +18794,8 @@ impl Exec {
                 alt_id,
                 compute_cp: name.starts_with("gpu-acb"),
                 acb50: name == "gpu-acb0x50",
+                forward_queue: name == "gpu-gfx" || (name.starts_with("gpu-acb") && super::forward::compute_makes()),
+                sync_queue: [sync_mode_on(name, false), sync_mode_on(name, true)],
                 noting: 0,
                 label_open: false,
                 batch_c: false,
@@ -25512,7 +25520,7 @@ impl Exec {
     fn barrier(&mut self) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Barrier);
         if profiling() {
-            let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
+            let class = if self.deferred { 3 } else if self.acb50 { 2 } else if self.compute_cp { 1 } else { 0 };
             let l = std::panic::Location::caller();
             *BARRIER_QUEUE_SITES.lock().get_or_insert_with(HashMap::new).entry((class, l.file(), l.line())).or_default() += 1;
         }
@@ -27983,7 +27991,7 @@ impl Exec {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
             }
-        } else if sync_mode_on(&self.name, false) || (!self.deferred && sync_cs(cs_addr(cp))) {
+        } else if self.sync_queue[0] || (!self.deferred && sync_cs(cs_addr(cp))) {
             self.flush();
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 let cs = ((cp.reg(Space::Sh, 0x20C) as u64) | ((cp.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
@@ -28695,7 +28703,7 @@ impl Exec {
         // Indirect dispatches whose arguments the CPU read profile as such.
         let indirect = indirect || CPU_INDIRECT.with(|c| c.get());
         indirect as usize
-            + if self.name == "gpu-acb0x50" {
+            + if self.acb50 {
                 6
             } else if self.alt_id != 0 {
                 2
@@ -28767,7 +28775,7 @@ impl Exec {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 self.report(e);
             }
-        } else if sync_mode_on(&self.name, true) {
+        } else if self.sync_queue[1] {
             self.flush();
         }
         true
@@ -29235,7 +29243,7 @@ impl Exec {
         // program order still: its copies forward as before. As buffer
         // updates, `tune copy_update`, they were level under front end 2 and
         // had corrupted meshes during loads: removed on 2026-11-01.)
-        let forward_here = super::tune::forward_copies() && (!self.deferred || self.past_grow || (self.past && super::forward::held())) && indirect.is_none() && (self.name == "gpu-gfx" || (self.name.starts_with("gpu-acb") && super::forward::compute_makes())) && !super::resident::mirror_mode();
+        let forward_here = super::tune::forward_copies() && (!self.deferred || self.past_grow || (self.past && super::forward::held())) && indirect.is_none() && self.forward_queue && !super::resident::mirror_mode();
         // Diagnosis (`DS_FE2_CHECK_COPIES=1`): a copy kernel's dispatch on a
         // queue whose copies are not forwarded (compute queues, the graphics
         // queue's workers) is checked once its batch completed against the
@@ -29546,7 +29554,7 @@ impl Exec {
             }
             let mut free = false;
             if profiling() || self.skip_free {
-                let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
+                let class = if self.deferred { 3 } else if self.acb50 { 2 } else if self.compute_cp { 1 } else { 0 };
                 let hazard = self.dispatch_hazard(&bound, &writes_here, indirect, unknown);
                 TITLE_BARRIERS[class][hazard].fetch_add(1, Ordering::Relaxed);
                 free = hazard == 0 && self.skip_free && !self.deferred;
