@@ -13590,6 +13590,37 @@ impl Images {
         waits
     }
 
+    /// Diagnosis (sports/htile-cuts, not for main): the bytes a mark padded to 512x512 pixels would
+    /// write for this clear beyond the title's own fill, [start, end), and what is known to lie there:
+    /// images and other surfaces' metadata. None: the fill reaches as far as the padded mark.
+    pub fn htile_cut(&self, key: ImageKey, meta: u64, layers: Option<u32>) -> Option<(u64, u64, String)> {
+        let len = match (layers, meta_layer_bytes(&key)) {
+            (Some(n), Some(per)) => n as u64 * per,
+            _ => htile_bytes(key.width, key.height) * key.layers.max(1) as u64,
+        };
+        let filled = self.htile_cleared.covered(meta, len);
+        if filled >= len {
+            return None;
+        }
+        let (a, e) = (meta + filled, meta + len);
+        let mut there: Vec<String> = Vec::new();
+        for m in &self.owned.by_size {
+            for (&base, v) in m.range(..e) {
+                for (span, k) in v {
+                    if base + *span > a {
+                        there.push(format!("image {base:#x}+{span:#x} {}x{}x{} {:?}", k.width, k.height, k.layers, k.format));
+                    }
+                }
+            }
+        }
+        for (&m, (k, _)) in self.meta_of.range(a..e) {
+            there.push(format!("metadata {m:#x} of {:#x} {}x{} {:?}", k.base, k.width, k.height, k.format));
+        }
+        let n = there.len();
+        there.truncate(12);
+        Some((a, e, format!("{n} known there: {}", there.join("; "))))
+    }
+
     /// The mark on `block` of `key` was not recorded.
     pub fn htile_not_marked(&mut self, key: ImageKey, block: (u64, u64)) {
         self.htile_cleared.put_back(key, block);

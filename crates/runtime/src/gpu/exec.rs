@@ -370,6 +370,8 @@ pub static FAST_CLEARS_KNOWN: AtomicU64 = AtomicU64::new(0);
 /// Depth clears applied from HTILE whose block then waits for its mark (`Exec::expand_htile`), and
 /// those that mark nothing (no known fill); marks made, their bytes, and marks not recorded.
 static HTILE_MARKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Diagnosis: depth clears by HTILE looked at, and those a padded mark would outreach (`htile cut`).
+static HTILE_CUTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `DS_CLEAR_CHECK=1` (diagnosis, 2026-11-21): known fast clears' layers checked against their
 /// metadata read after the GPU work, and those that differed.
 pub static FAST_CLEARS_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -21690,6 +21692,38 @@ impl Exec {
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
                 // (A clear read from memory, or one a later write was noted over, tells nothing of
                 // how much of the block is still the title's fill: not marked.)
+                {
+                    HTILE_CUTS[0].fetch_add(1, Ordering::Relaxed);
+                    let layers = run.map(|r| r.1);
+                    if let Some((a, e, there)) = super::images::with(|im| im.htile_cut(k, c.meta, layers)) {
+                        HTILE_CUTS[1].fetch_add(1, Ordering::Relaxed);
+                        static SAID: Mutex<Option<std::collections::HashSet<(u64, u64, u64, String)>>> = Mutex::new(None);
+                        let new = {
+                            let mut g = SAID.lock();
+                            let g = g.get_or_insert_with(Default::default);
+                            g.len() < 400 && g.insert((c.meta, a, e, there.clone()))
+                        };
+                        if new {
+                            // (The processor's view: what the card wrote last may not be in it yet.)
+                            let (mut words, mut expanded, mut zero, mut first) = (0u64, 0u64, 0u64, Vec::new());
+                            let mut at = a;
+                            while at < e && super::cp::guest_readable(at, 4) {
+                                let w = unsafe { std::ptr::read_volatile(at as *const u32) };
+                                words += 1;
+                                expanded += (w == super::images::HTILE_EXPANDED) as u64;
+                                zero += (w == 0) as u64;
+                                if w != 0 && first.len() < 8 {
+                                    first.push(format!("{at:#x}={w:08x}"));
+                                }
+                                at += 4;
+                            }
+                            crate::warn!(
+                                "htile cut: depth {:#x} {}x{}x{} layers {layers:?} metadata {:#x} known fill {} filled {:#x} padded {:#x}: a padded mark also writes [{a:#x}, {e:#x}); {there}; {words} words readable, {zero} zero, {expanded} expanded, first others {}; {}",
+                                k.base, k.width, k.height, k.layers, c.meta, c.known.is_some(), a - c.meta, e - c.meta, first.join(" "), crate::mem::describe_host(a, e - a).replace('\n', " | ")
+                            );
+                        }
+                    }
+                }
                 if super::tune::htile_marks() {
                     let waits = c.known.is_some() && super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
                     HTILE_MARKS[if waits { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
@@ -29039,7 +29073,9 @@ fn note_clear_resolve(rendering: bool) {
 fn htile_line() -> String {
     let n = |i: usize| HTILE_MARKS[i].load(Ordering::Relaxed);
     format!(
-        "    depth clears by HTILE: {} to be marked expanded, {} without a known fill (not marked); {} marks made ({} KiB), {} not recorded; {} fills with their word in a user register\n",
+        "    htile cuts: {} of {} clears end before the padded length\n    depth clears by HTILE: {} to be marked expanded, {} without a known fill (not marked); {} marks made ({} KiB), {} not recorded; {} fills with their word in a user register\n",
+        HTILE_CUTS[1].load(Ordering::Relaxed),
+        HTILE_CUTS[0].load(Ordering::Relaxed),
         n(0),
         n(1),
         n(2),
