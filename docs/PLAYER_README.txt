@@ -12,7 +12,7 @@ developer, publisher or other rights holder.
 
 This is an early version. Read "Known issues" below before you play.
 
-News, help and more ports: join the Discord at https://discord.gg/rSr5JhxxtZ
+News and help: join the Discord at https://discord.gg/f5nU8nqPpE
 Bug reports: https://github.com/andrewrduncan/PriSm5/issues
 
 
