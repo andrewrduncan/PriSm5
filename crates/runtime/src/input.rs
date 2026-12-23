@@ -328,14 +328,24 @@ fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
     Some((s.stroke, along(s.from.0, s.to.0), along(s.from.1, s.to.1)))
 }
 
-/// The finger on the touch pad now (stroke, x, y), without a click.
+/// Whether the last poll's input went to one of our own dialogs instead of the game (`pad_state`).
+static WITHHELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The finger on the touch pad now (contact, x, y), clicked or not: a scripted stroke's, else the
+/// controller's. None while the game gets no input.
 pub fn finger() -> Option<(u32, u16, u16)> {
+    if WITHHELD.load(Relaxed) {
+        return None;
+    }
     let mut g = SWIPE.lock();
-    let f = finger_at(g.as_ref()?, std::time::Instant::now());
-    if f.is_none() {
+    if let Some(s) = g.as_ref() {
+        let f = finger_at(s, std::time::Instant::now());
+        if f.is_some() {
+            return f;
+        }
         *g = None;
     }
-    f
+    crate::pspad::finger()
 }
 
 /// The scripted presses and sticks into `st`.
@@ -1283,6 +1293,7 @@ pub fn pad_state() -> PadState {
     // (The port's Advanced Settings panel likewise while it is open: `panel`. It also sees the
     // pad while closed, for the buttons that open it.)
     let panel = !ime && !list && crate::panel::pad_input(phys | script_bits, lx, ly);
+    WITHHELD.store(ime || list || panel, Relaxed);
     if ime || list || panel {
         SCRIPT_KEPT.store(script_bits, Relaxed);
         return PadState::default();

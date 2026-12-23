@@ -165,6 +165,12 @@ pub fn parse_report(model: Model, bluetooth: bool, r: &[u8]) -> Option<Gamepad> 
     Some(Gamepad { buttons: w, lt: l2, rt: r2, lx: axis_x(d[0]), ly: axis_y(d[1]), rx: axis_x(d[2]), ry: axis_y(d[3]), touch_x })
 }
 
+/// The finger on the touch pad for the game to follow (contact, x, y). Not read from the reports on
+/// Windows yet: a click still finds its half, `finger_right`.
+pub fn finger() -> Option<(u32, u16, u16)> {
+    None
+}
+
 /// Whether a PlayStation controller's first finger is on the touch pad's right half (None: no
 /// finger on any, or none connected): a touch pad click is on that half (`input`).
 pub fn finger_right() -> Option<bool> {

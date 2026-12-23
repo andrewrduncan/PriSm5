@@ -233,59 +233,75 @@ fn note_pad_buffer(data: *mut PadData, how: &str) {
     }
 }
 
-/// The touch data of a touch pad click (ScePadTouchData: touchNum, 3 reserved bytes, a reserved
-/// word, then two ScePadTouch of x: u16, y: u16, id: u8 and 3 reserved bytes): a finger in the
-/// middle of the half the click is on (`input::TOUCH_LEFT` / `TOUCH_RIGHT`; the touch surface is
-/// 1920x1080, each half 960 wide), both halves two fingers, each contact's id new with each press
-/// as the DualSense numbers them (0-127, wrapping). The game tells a click's half by the finger's
-/// place: with no finger reported the click did nothing (the Tool Belt, a Discord report on 0.1.7,
-/// 2026-11-25). With no click, `finger` (contact number, x, y): one drawn across the pad
-/// (`input::swipe`).
+/// The pad's touch data (ScePadTouchData: touchNum, 3 reserved bytes, a reserved word, then two
+/// ScePadTouch of x: u16, y: u16, id: u8 and 3 reserved bytes; the surface is 1920x1080, each half
+/// 960 wide). `finger` (contact, x, y) is reported where it is, touching or clicking. A click from a
+/// binding with no finger there gets one in the middle of its half (`input::TOUCH_LEFT` /
+/// `TOUCH_RIGHT`), both halves two: the game tells a click's half by the finger's place, and with no
+/// finger reported the click did nothing (the Tool Belt, a Discord report on 0.1.7, 2026-11-25).
+/// Each contact's id is new, as the DualSense numbers them (0-127, wrapping).
 fn touch_of(buttons: u32, finger: Option<(u32, u16, u16)>) -> [u8; 24] {
-    use crate::input::{BTN_TOUCHPAD, TOUCH_RIGHT, TOUCH_SIDES};
-    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
-    // (The sides held at the last read, and the next contact id.)
-    static WAS: AtomicU32 = AtomicU32::new(0);
-    // (The finger's contact at the last read, plus one.)
-    static STROKE: AtomicU32 = AtomicU32::new(0);
-    static NEXT_ID: AtomicU8 = AtomicU8::new(0);
-    static IDS: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
-    let mut t = [0u8; 24];
-    if buttons & BTN_TOUCHPAD == 0 {
-        WAS.store(0, Relaxed);
-        if let Some((stroke, x, y)) = finger {
-            if STROKE.swap(stroke.wrapping_add(1), Relaxed) != stroke.wrapping_add(1) {
-                IDS[0].store(NEXT_ID.fetch_add(1, Relaxed) & 0x7f, Relaxed);
+    static TOUCH: parking_lot::Mutex<Touch> = parking_lot::Mutex::new(Touch { sides: 0, contact: None, next_id: 0, ids: [0; 2] });
+    TOUCH.lock().data(buttons, finger)
+}
+
+/// What the last read of the touch pad reported (`touch_of`).
+struct Touch {
+    /// The halves held by a click's own fingers, and the real finger's contact.
+    sides: u32,
+    contact: Option<u32>,
+    next_id: u8,
+    ids: [u8; 2],
+}
+
+impl Touch {
+    fn new_id(&mut self) -> u8 {
+        let id = self.next_id;
+        self.next_id = (id + 1) & 0x7f;
+        id
+    }
+
+    fn data(&mut self, buttons: u32, finger: Option<(u32, u16, u16)>) -> [u8; 24] {
+        use crate::input::{BTN_TOUCHPAD, TOUCH_LEFT, TOUCH_RIGHT, TOUCH_SIDES};
+        // (A click without a side, from no binding of ours, is on the left half.)
+        let clicked = match (buttons & BTN_TOUCHPAD != 0, buttons & TOUCH_SIDES) {
+            (false, _) => 0,
+            (true, 0) => TOUCH_LEFT,
+            (true, s) => s,
+        };
+        let half = finger.map(|(_, x, _)| if x < 960 { TOUCH_LEFT } else { TOUCH_RIGHT });
+        // (The real finger, unless a binding clicks somewhere else.)
+        let finger = finger.filter(|_| clicked == 0 || Some(clicked) == half);
+        let mut t = [0u8; 24];
+        let mut put = |n: usize, x: u16, y: u16, id: u8| {
+            let o = 8 + n * 8;
+            t[o..o + 2].copy_from_slice(&x.to_le_bytes());
+            t[o + 2..o + 4].copy_from_slice(&y.to_le_bytes());
+            t[o + 4] = id;
+            t[0] = n as u8 + 1;
+        };
+        if let Some((contact, x, y)) = finger {
+            if self.contact != Some(contact) {
+                self.ids[0] = self.new_id();
             }
-            t[0] = 1;
-            t[8..10].copy_from_slice(&x.to_le_bytes());
-            t[10..12].copy_from_slice(&y.to_le_bytes());
-            t[12] = IDS[0].load(Relaxed);
+            put(0, x, y, self.ids[0]);
+        } else {
+            let mut n = 0;
+            for (i, (side, x)) in [(TOUCH_LEFT, 480u16), (TOUCH_RIGHT, 1440u16)].into_iter().enumerate() {
+                if clicked & side == 0 {
+                    continue;
+                }
+                if self.sides & side == 0 {
+                    self.ids[i] = self.new_id();
+                }
+                put(n, x, 540, self.ids[i]);
+                n += 1;
+            }
         }
-        return t;
+        self.sides = if finger.is_some() { 0 } else { clicked };
+        self.contact = finger.map(|f| f.0);
+        t
     }
-    // (A click without a side, from no binding of ours, is on the left half.)
-    let sides = match buttons & TOUCH_SIDES {
-        0 => crate::input::TOUCH_LEFT,
-        s => s,
-    };
-    let was = WAS.swap(sides, Relaxed);
-    let mut n = 0usize;
-    for (i, (side, x)) in [(crate::input::TOUCH_LEFT, 480u16), (TOUCH_RIGHT, 1440u16)].into_iter().enumerate() {
-        if sides & side == 0 {
-            continue;
-        }
-        if was & side == 0 {
-            IDS[i].store(NEXT_ID.fetch_add(1, Relaxed) & 0x7f, Relaxed);
-        }
-        let o = 8 + n * 8;
-        t[o..o + 2].copy_from_slice(&x.to_le_bytes());
-        t[o + 2..o + 4].copy_from_slice(&540u16.to_le_bytes());
-        t[o + 4] = IDS[i].load(Relaxed);
-        n += 1;
-    }
-    t[0] = n as u8;
-    t
 }
 
 fn read_pad() -> PadData {
@@ -543,7 +559,29 @@ pub fn register(r: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use super::motion_of;
+    use super::{motion_of, Touch};
+
+    /// A finger on the touch pad is reported where it is, one contact while it stays down; a
+    /// click without one gets a finger in its half.
+    #[test]
+    fn the_touch_pads_finger_reaches_the_game() {
+        use crate::input::{TOUCHPAD_L, TOUCHPAD_R};
+        let read = |t: [u8; 24]| (t[0], u16::from_le_bytes([t[8], t[9]]), u16::from_le_bytes([t[10], t[11]]), t[12]);
+        let mut p = Touch { sides: 0, contact: None, next_id: 126, ids: [0; 2] };
+        assert_eq!(p.data(0, None)[0], 0);
+        assert_eq!(read(p.data(0, Some((5, 100, 200)))), (1, 100, 200, 126));
+        assert_eq!(read(p.data(0, Some((5, 300, 250)))), (1, 300, 250, 126));
+        // Clicked under the finger: the same contact.
+        assert_eq!(read(p.data(TOUCHPAD_L, Some((5, 310, 250)))), (1, 310, 250, 126));
+        assert_eq!(p.data(0, None)[0], 0);
+        assert_eq!(read(p.data(0, Some((6, 1, 2)))), (1, 1, 2, 127));
+        // A binding's click on the other half, then with no finger at all: the half's middle.
+        assert_eq!(read(p.data(TOUCHPAD_R, Some((6, 1, 2)))), (1, 1440, 540, 0));
+        assert_eq!(read(p.data(TOUCHPAD_R, None)), (1, 1440, 540, 0));
+        let both = p.data(TOUCHPAD_L | TOUCHPAD_R, None);
+        assert_eq!((both[0], both[8 + 4], both[16 + 4]), (2, 1, 0));
+    }
+
 
     #[test]
     fn a_shaken_pad_swings_and_a_resting_one_reads_one_g_up() {

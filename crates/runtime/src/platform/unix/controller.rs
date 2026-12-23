@@ -29,6 +29,24 @@ pub fn set_type(kind: sdl3::gamepad::GamepadType) {
     use sdl3::gamepad::GamepadType::*;
     PROMPT_STYLE.store(if matches!(kind, PS3 | PS4 | PS5) { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }
+/// The first finger on the controller's touch pad (contact, x, y; the pad's own 1920x1080 units).
+static FINGER: Mutex<Option<(u32, u16, u16)>> = Mutex::new(None);
+pub fn finger() -> Option<(u32, u16, u16)> { *FINGER.lock() }
+/// This sample's first finger, from SDL (0..1 from the pad's top left); a finger put down after
+/// none is a new contact.
+pub fn publish_finger(at: Option<(f32, f32)>) {
+    // (High numbers: a scripted stroke's, `input::swipe`, count from 0.)
+    static CONTACTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 31);
+    let mut g = FINGER.lock();
+    *g = at.map(|(x, y)| {
+        let contact = match *g {
+            Some((c, ..)) => c,
+            None => CONTACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        let unit = |v: f32, n: u16| (v.clamp(0.0, 1.0) * (n - 1) as f32).round() as u16;
+        (contact, unit(x, crate::input::TOUCH_SIZE.0), unit(y, crate::input::TOUCH_SIZE.1))
+    });
+}
 pub fn publish(connected: bool, buttons: &HashSet<Button>, axes: &HashMap<Axis, i16>) {
     if !connected {
         *STATE.lock() = None;

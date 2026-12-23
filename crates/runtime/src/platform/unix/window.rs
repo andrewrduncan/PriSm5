@@ -398,6 +398,7 @@ impl State {
             }
             for a in [LeftX, LeftY, RightX, RightY, TriggerLeft, TriggerRight] { self.input.pad_axes.insert(a, pad.axis(a)); }
         }
+        crate::platform::controller::publish_finger(selected.and_then(|id| self.pads.get(&id)).and_then(first_finger));
         self.active_pad = selected;
         publish(&self.input, selected.is_some());
         if let Some([r, g, b]) = crate::platform::frontend::take_lightbar() {
@@ -749,6 +750,15 @@ fn virtual_key(k: sdl3::keyboard::Scancode) -> Option<u8> {
         K::Slash => 0xbf,
         _ => return None,
     })
+}
+
+/// The first finger on the pad's first touch pad (0..1 from its top left), if one is down.
+fn first_finger(pad: &sdl3::gamepad::Gamepad) -> Option<(f32, f32)> {
+    let (mut down, mut x, mut y) = (false, 0.0f32, 0.0f32);
+    // SAFETY: an open gamepad's handle and four live out-pointers (the pressure is not asked for).
+    // Without a touch pad SDL returns false and writes nothing.
+    let ok = unsafe { sdl3::sys::gamepad::SDL_GetGamepadTouchpadFinger(pad.raw(), 0, 0, &mut down, &mut x, &mut y, std::ptr::null_mut()) };
+    (ok && down).then_some((x, y))
 }
 
 fn publish(input: &Input, connected: bool) {

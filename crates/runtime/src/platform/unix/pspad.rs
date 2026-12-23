@@ -5,6 +5,9 @@ pub fn states() -> Vec<State> { Vec::new() }
 pub fn set_motors(_left: u8, _right: u8) {} // Sent by the SDL XInput adapter once.
 pub fn set_lightbar(rgb: Option<[u8; 3]>) { crate::platform::frontend::set_lightbar(rgb); }
 
-/// Whether a PlayStation controller's finger is on the touch pad's right half: no touch
-/// data on Linux yet (SDL's pad, `states` empty), so a click keeps its binding's half.
-pub fn finger_right() -> Option<bool> { None }
+/// The finger on a PlayStation controller's touch pad (contact, x, y in 1920x1080).
+pub fn finger() -> Option<(u32, u16, u16)> { crate::platform::controller::finger() }
+
+/// Whether a PlayStation controller's finger is on the touch pad's right half (None: no finger, a
+/// click keeps its binding's half).
+pub fn finger_right() -> Option<bool> { finger().map(|(_, x, _)| x >= crate::input::TOUCH_SIZE.0 / 2) }
