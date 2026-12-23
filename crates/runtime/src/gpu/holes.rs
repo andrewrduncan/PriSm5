@@ -8,6 +8,9 @@
 //! reads it through the guest page table from then on (`Spec::gpu_res`, from a draw-time snapshot
 //! of its V#), where each page is there or not and holes read 0. The draw that found the hole
 //! keeps the short binding.
+//!
+//! Programs are known by address: code replaced at the same address keeps its bits, which reads
+//! right still (through the page table), only slower.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -17,8 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static FOUND: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 /// Programs in `FOUND` (none: `bits` takes no lock).
 static FOUND_N: AtomicU64 = AtomicU64::new(0);
-/// Programs given the page-table read, and resources (for the status line).
-pub static HOLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Programs given the page-table read, resources, and stage preparations that took them (for
+/// the status line).
+pub static HOLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Resources of program `addr` read through the page table (`Spec::gpu_res`).
 pub fn bits(addr: u64) -> u64 {
@@ -80,6 +84,36 @@ pub fn mapped_behind(run_end: u64, end: u64, mappings: impl IntoIterator<Item = 
     mappings.into_iter().any(|(s, e, usable)| usable && s < end && e > run_end)
 }
 
+/// The bytes of [`base`, `base + size`) up to the end of the last usable mapping in it
+/// (`mappings` as in `mapped_behind`); 0 when none is.
+pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64, u64, bool)>) -> u64 {
+    let end = base.saturating_add(size);
+    mappings.into_iter().filter(|&(s, e, usable)| usable && s < end && e > base).map(|(_, e, _)| e.min(end) - base).max().unwrap_or(0)
+}
+
+thread_local! {
+    /// The last `mapped_extent`: (base, size, mapping generation) -> its result.
+    static EXTENT: std::cell::Cell<((u64, u64, (u64, u64)), u64)> = const { std::cell::Cell::new(((0, 0, (u64::MAX, 0)), 0)) };
+}
+
+/// `mapped_len` from the guest's mapping table, for the CP-write wait of a GPU-resolved buffer's
+/// draw-time snapshot; kept per thread while the mappings (`generation`) stand.
+pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
+    let key = (base, size, generation);
+    let (k, v) = EXTENT.with(|c| c.get());
+    if k == key {
+        return v;
+    }
+    use crate::mem::VmaKind;
+    let st = crate::mem::mapping_read();
+    let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
+    let first = st.find(base).map(usable);
+    let n = mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)));
+    drop(st);
+    EXTENT.with(|c| c.set((key, n)));
+    n
+}
+
 /// `mapped_behind` from the guest's mapping table.
 pub fn guest_mapped_behind(run_end: u64, end: u64) -> bool {
     use crate::mem::VmaKind;
@@ -89,11 +123,11 @@ pub fn guest_mapped_behind(run_end: u64, end: u64) -> bool {
 
 /// Status line part ("" while none).
 pub fn line() -> String {
-    let (p, r) = (HOLES[0].load(Ordering::Relaxed), HOLES[1].load(Ordering::Relaxed));
+    let [p, r, n] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
     if r == 0 {
         return String::new();
     }
-    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs\n")
+    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs, {n} stage preparations (front end 2's mirror off for them)\n")
 }
 
 #[cfg(test)]
@@ -132,6 +166,17 @@ mod tests {
         let hole = base + 0xa0_0000;
         let later = [(base, hole, true), (hole, hole + 0x1_0000, false), (hole + 0x1_0000, end, true)];
         assert!(mapped_behind(hole, end, later.iter().copied().filter(|p| p.0 >= hole)));
+    }
+
+    /// The CP-write wait of a table's snapshot covers its mapped memory, not its declared range.
+    #[test]
+    fn the_wait_covers_the_mapped_part() {
+        let base = 0x87f_0000_0000u64;
+        let hole = base + 0x60_0000;
+        let pieces = [(base, hole, true), (hole, hole + 0x1_0000, false), (hole + 0x1_0000, base + 0x10a_0000, true), (base + 0x10a_0000, base + 0x200_0000, false)];
+        assert_eq!(mapped_len(base, 0x40000000u64 * 32, pieces), 0x10a_0000);
+        assert_eq!(mapped_len(base, 0x1000, pieces), 0x1000, "inside the first piece");
+        assert_eq!(mapped_len(base, 1 << 30, pieces[1..2].iter().copied()), 0, "a reservation alone");
     }
 
     #[test]
