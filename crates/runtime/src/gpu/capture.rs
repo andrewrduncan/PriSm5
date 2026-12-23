@@ -412,6 +412,15 @@ fn ps_listed(cp: &Cp) -> bool {
     DRAW_PS.lock().as_ref().is_some_and(|l| l.contains(&super::shaders::ps_addr(cp)))
 }
 
+/// `capture light`: only the draws of the listed programs (`ps=`, `vs=`) say what their stages
+/// read. Asking that of every draw translates each vertex program once more, without its mesh
+/// stage: a frame of 2,600 draws with large programs took over ten minutes.
+static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_light(on: bool) {
+    LIGHT.store(on, Ordering::Relaxed);
+}
+
 /// Vertex programs whose draws get target reports and, with `DS_VS_DUMP`,
 /// register dumps in every captured frame (`capture vs=<hex>[,<hex>...]`),
 /// wherever they fall in the frame (event numbers move from run to run).
@@ -1046,9 +1055,12 @@ pub fn draw(cp: &Cp, what: &str) {
         f(0x28B88),
         f(0x28B8C)
     );
-    // (A mesh stage only where the draw takes one: point and line lists, `exec::draw::mesh_vpp`.)
-    let es = if super::exec::draw::mesh_vpp(cp.reg(Space::Uc, 0x242), super::shaders::draws_fused(cp)).is_some() { super::shaders::prepare_ngg(cp) } else { super::shaders::without_mesh(|| super::shaders::prepare_ngg(cp)) };
-    for (name, r) in [("es", es), ("ps", super::shaders::prepare_ps(cp))] {
+    let stages = (!LIGHT.load(Ordering::Relaxed) || ps_listed(cp) || vs_listed(cp)).then(|| {
+        // (A mesh stage only where the draw takes one: point and line lists, `exec::draw::mesh_vpp`.)
+        let es = if super::exec::draw::mesh_vpp(cp.reg(Space::Uc, 0x242), super::shaders::draws_fused(cp)).is_some() { super::shaders::prepare_ngg(cp) } else { super::shaders::without_mesh(|| super::shaders::prepare_ngg(cp)) };
+        [("es", es), ("ps", super::shaders::prepare_ps(cp))]
+    });
+    for (name, r) in stages.into_iter().flatten() {
         match r {
             Ok(p) => {
                 for l in super::shaders::describe_resources(&p) {
