@@ -1304,8 +1304,8 @@ fn gfx_handshakes() -> bool {
 /// A packet a graphics run holds with `gfx_handshakes`: an acquire, a partial flush or a cache
 /// action (`w0`: its first word, `n` its length). Each orders GPU work, which barriers do
 /// here, and a later CP write after it (`Cp::fence_pending`, taken over at the chunk's
-/// collection). Not the occlusion counters' dumps: the CPU writes those, each greater than
-/// the one before, in the order the packets are met.
+/// collection). Not the occlusion counters' dumps: those are writes in the stream's order
+/// (`Cp::zpass_dump`), each greater than the one before, made where the packets are met.
 fn gfx_run_event(op: u32, n: u64, w0: u32) -> bool {
     match op {
         op::ACQUIRE_MEM => gfx_handshakes(),
@@ -6477,6 +6477,39 @@ impl Cp {
         true
     }
 
+    /// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`: each of 16 render
+    /// backends' 64-bit counter at 16-byte steps (`zpass_value`), written in its place in the
+    /// stream like any CP write. A title clears a query's counters with a WRITE_DATA before it
+    /// begins; that write may be the GPU's (`gpu_cp_write`), and a dump that did not wait its turn
+    /// was wiped by it: the title read counters that were never valid (Silent Hill, 220 queries a
+    /// frame, 2026-12-23).
+    fn zpass_dump(&mut self, a: u64) {
+        use super::exec::{ZPASS_BACKENDS, ZPASS_BYTES};
+        if !valid(a, ZPASS_BYTES) {
+            return;
+        }
+        let v = zpass_value();
+        let held = self.held.is_some();
+        // (Behind whatever is recorded, the clear included; the event itself is a fence, which
+        // the CP writes after it still find pending.)
+        self.fence_pending = true;
+        let by_gpu = self.exec.as_mut().is_some_and(|e| (held || e.busy()) && e.gpu_cp_counters(a, v));
+        if by_gpu {
+            ZPASS_DUMPS[0].fetch_add(1, Ordering::Relaxed);
+            if !held {
+                super::replay::note_cp_write(a, ZPASS_BYTES);
+            }
+        } else {
+            ZPASS_DUMPS[1].fetch_add(1, Ordering::Relaxed);
+            self.effect(false, Some((a, ZPASS_BYTES)), Box::new(move || {
+                for rb in 0..ZPASS_BACKENDS {
+                    unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
+                }
+            }));
+        }
+        self.fence_pending = true;
+    }
+
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
         if self.held.is_some() {
             // Held batches: nothing they do may happen before the work they
@@ -7478,9 +7511,12 @@ impl Cp {
     fn pred_value(&self) -> Option<(bool, String)> {
         let pr = self.pred?;
         let (visible, what) = match pr.op {
-            1 | 2 => {
+            // (Occlusion counters: ours always count as visible, `zpass_value`, and may not have
+            // reached memory yet.)
+            1 => (true, "zpass".into()),
+            2 => {
                 if !guest_readable(pr.addr, 16 * 16) {
-                    return Some((true, format!("zpass {:#x} unreadable", pr.addr)));
+                    return Some((true, format!("primcount {:#x} unreadable", pr.addr)));
                 }
                 let (mut sum, mut valid) = (0u64, 0);
                 for rb in 0..16u64 {
@@ -7490,7 +7526,7 @@ impl Cp {
                         sum += (e & !(1 << 63)).wrapping_sub(b & !(1 << 63));
                     }
                 }
-                (sum > 0, format!("zpass {sum} ({valid} valid pairs)"))
+                (sum > 0, format!("primcount {sum} ({valid} valid pairs)"))
             }
             3 => {
                 let v = if guest_readable(pr.addr, 8) { unsafe { rd64(pr.addr) } } else { 0 };
@@ -8242,7 +8278,7 @@ impl Cp {
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
                         if let Some(a) = counters {
-                            zpass_dump(a);
+                            self.zpass_dump(a);
                         }
                         (event & 0x3F) as u8
                     }
@@ -8263,7 +8299,7 @@ impl Cp {
             }
             Op::Draw(_) | Op::Dispatch(_) if node.predicated() && matches!(self.pred_value(), Some((false, _))) => {
                 // Predicated and the predicate says skip (SET_PREDICATION; occlusion results
-                // from `zpass_dump` always read visible, so only memory predicates skip).
+                // from `zpass_dump` always count as visible, so only memory predicates skip).
                 PRED_SKIPS.fetch_add(1, Ordering::Relaxed);
                 self.note("a predicated draw or dispatch skipped");
             }
@@ -10215,23 +10251,18 @@ fn trace_set_base() -> bool {
     *ON.get_or_init(|| std::env::var("DS_TRACE_SET_BASE").ok().as_deref() == Some("1"))
 }
 
+/// Occlusion-counter dumps written by the GPU in order with its work, and by the CPU.
+pub static ZPASS_DUMPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`: each of 16 render backends' 64-bit counter
-/// (bit 63 valid) at 16-byte steps. The samples drawn are not counted; the counter only grows
-/// (by a large step per dump), so every begin/end pair reads "visible": queries never hide
-/// geometry, and predication on them always draws.
-fn zpass_dump(a: u64) {
+/// The next occlusion-counter value: the samples drawn are not counted; the counter only grows
+/// (by a large step per dump, bit 63: valid), so every begin/end pair reads "visible": queries
+/// never hide geometry, and predication on them always draws.
+fn zpass_value() -> u64 {
     static COUNT: AtomicU64 = AtomicU64::new(1 << 20);
-    if !valid(a, 16 * 16) {
-        return;
-    }
-    let v = COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63;
-    for rb in 0..16u64 {
-        unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
-    }
-    super::replay::note_cp_write(a, 16 * 16);
+    COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63
 }
 
 enum Flow {
@@ -10243,6 +10274,30 @@ enum Flow {
 
 #[cfg(test)]
 mod tests {
+    /// A query's two dumps read as visible for every render backend, leave each other's half of the
+    /// pairs alone, and leave a fence for the CP writes after them; predication on a query never
+    /// looks at memory the dumps may not have reached yet.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_occlusion_query_reads_visible() {
+        use std::sync::atomic::Ordering;
+        let at = crate::mem::GUEST_BASE.next_multiple_of(1 << 30) + (37 << 30) + 0x5000;
+        let page = unsafe { libc::mmap((at & !4095) as *mut _, 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE, -1, 0) };
+        assert_eq!(page as u64, at);
+        let mut cp = super::Cp::new("test-gfx", false);
+        cp.pred = Some(super::Pred { op: 1, cond: 1, addr: at, count: 0 });
+        assert!(matches!(cp.pred_value(), Some((true, _))), "counters still clear");
+        let before = super::ZPASS_DUMPS[1].load(Ordering::Relaxed);
+        cp.zpass_dump(at);
+        assert!(cp.fence_pending);
+        let words = || (0..32u64).map(|k| unsafe { super::rd64(at + 8 * k) }).collect::<Vec<_>>();
+        assert!(words().chunks(2).all(|p| p[0] >> 63 == 1 && p[1] == 0));
+        cp.zpass_dump(at + 8);
+        assert!(words().chunks(2).all(|p| p[1] >> 63 == 1 && p[1] > p[0]));
+        assert!(super::ZPASS_DUMPS[1].load(Ordering::Relaxed) >= before + 2);
+        unsafe { libc::munmap(page, 4096) };
+    }
+
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]
