@@ -316,7 +316,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     let mut past = false;
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         past = ctx().past_budget(ty, req.size);
-        if past && super::images::past_budget_to_system() {
+        if past && (super::images::past_budget_to_system() || !ctx().little_past_budget(req.size)) {
             let m = system(req);
             // (No room there either: the last of video memory rather than an image not made. Not
             // through `Ctx::refuse_alloc`: the request past the budget has just opened its window,

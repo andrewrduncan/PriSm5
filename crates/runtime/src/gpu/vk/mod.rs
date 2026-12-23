@@ -1941,6 +1941,12 @@ impl Ctx {
         past
     }
 
+    /// Whether `size` more bytes take this process past its budget by no more than `PAST_BY`,
+    /// the heaps read anew: what an image that may go past it is given (`slab::own`).
+    pub fn little_past_budget(&self, size: u64) -> bool {
+        self.device_budget().is_some_and(|(used, budget)| little_past(used, budget, size))
+    }
+
     /// Whether a block of the mirror, `size` bytes of memory type `ty`, is refused, and why. A
     /// placement without its mirror page reads zeros, where an image past the budget goes to
     /// system memory: so the mirror may use video memory's floor (`floor_holds`), and another
@@ -2580,6 +2586,15 @@ fn gate_clock_ms() -> u64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// How far past this process's budget images may go together. Past it the driver or the system
+/// pages out memory of its own choosing (Windows grants no more than the budget), perhaps what
+/// every frame reads.
+const PAST_BY: u64 = 256 << 20;
+
+fn little_past(used: u64, budget: u64, size: u64) -> bool {
+    used.saturating_add(size) <= budget.saturating_add(PAST_BY)
+}
+
 /// Whether the refusal window refuses a video-memory request of `size` bytes now (counted).
 pub fn gate_refuses(size: u64) -> bool {
     gate_refuses_after(size, false)
@@ -2604,7 +2619,16 @@ fn window_refuses([at, failed]: [u64; 2], least: u64, now: u64, size: u64, failu
 
 #[cfg(test)]
 mod window_tests {
-    use super::{window_refuses, GATE_MS};
+    use super::{little_past, window_refuses, GATE_MS, PAST_BY};
+
+    #[test]
+    fn images_go_past_the_budget_by_a_fixed_amount_together() {
+        let (budget, size) = (13_997 << 20, 64 << 20);
+        assert!(little_past(budget, budget, size));
+        assert!(little_past(budget + PAST_BY - size, budget, size));
+        assert!(!little_past(budget + PAST_BY - size + 1, budget, size));
+        assert!(!little_past(budget, budget, PAST_BY + 1));
+    }
 
     /// A request past the budget opens the window with its own size: one that may go past the
     /// budget is not refused by it, one that may not is; a failure refuses both.
