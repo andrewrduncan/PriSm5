@@ -4317,6 +4317,8 @@ pub fn profile_report() -> String {
     s.push_str(&resident::backing_line());
     s.push_str(&fe2census::report());
     s.push_str(&crate::hle::kernel::timeouts_line());
+    s.push_str(&retire::eop_line());
+    s.push_str(&crate::hle::libs::agcdriver::eq_events_line());
     s.push_str(&cp::long_waits_line());
     s.push_str(&cp::past_wait_status());
     s.push_str(&par::status());

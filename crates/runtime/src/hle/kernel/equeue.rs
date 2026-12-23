@@ -41,9 +41,21 @@ pub struct Equeue {
     pub name: String,
     events: Mutex<Vec<Entry>>,
     cv: Condvar,
+    /// [triggers, triggers of an event already pending (merged into it: a kqueue returns an event
+    /// once however often it fired), polls with timeout 0, of them empty] (`census_line`).
+    pub census: [std::sync::atomic::AtomicU64; 4],
+}
+
+/// `census` as text: "triggers T (M merged), polls with timeout 0 P (E empty)".
+pub fn census_line(q: &Equeue) -> String {
+    let n = q.census.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    format!("triggers {} ({} merged into a pending one), polls with timeout 0 {} ({} empty)", n[0], n[1], n[2], n[3])
 }
 
 impl Equeue {
+    pub fn new(name: String) -> Self {
+        Self { magic: EQ_MAGIC, name, events: Mutex::new(Vec::new()), cv: Condvar::new(), census: Default::default() }
+    }
     pub fn add(&self, ident: u64, filter: i16, flags: u16, udata: u64) {
         let mut e = self.events.lock();
         e.retain(|x| !(x.ev.ident == ident && x.ev.filter == filter));
@@ -60,6 +72,10 @@ impl Equeue {
         let mut e = self.events.lock();
         let mut any = false;
         for x in e.iter_mut().filter(|x| x.ev.ident == ident && x.ev.filter == filter) {
+            self.census[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if x.triggered {
+                self.census[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             x.triggered = true;
             if let Some(d) = data {
                 x.ev.data = d;
@@ -143,7 +159,7 @@ pub unsafe fn from_handle<'a>(h: u64) -> Option<&'a Equeue> {
 sysv! {
     fn sceKernelCreateEqueue(out: *mut u64, name: *const u8) -> i32 {
         if out.is_null() { return sce(EINVAL); }
-        let q: &'static Equeue = Box::leak(Box::new(Equeue { magic: EQ_MAGIC, name: cstr(name).to_string(), events: Mutex::new(Vec::new()), cv: Condvar::new() }));
+        let q: &'static Equeue = Box::leak(Box::new(Equeue::new(cstr(name).to_string())));
         *out = q as *const _ as u64;
         crate::debug!("equeue '{}' created {:#x}", q.name, *out);
         0
@@ -156,6 +172,10 @@ sysv! {
         let deadline = if timeout.is_null() { None } else { Some(Instant::now() + Duration::from_micros(*timeout as u64)) };
         let buf = std::slice::from_raw_parts_mut(ev, num as usize);
         let n = q.wait(buf, deadline);
+        if !timeout.is_null() && *timeout == 0 {
+            q.census[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            q.census[3].fetch_add((n == 0) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if !out.is_null() { *out = n as i32; }
         if n == 0 {
             super::note_timeout("equeue", h, &q.name, if timeout.is_null() { 0 } else { *timeout as u64 });
@@ -232,4 +252,26 @@ pub fn register(r: &mut Registry) {
         sceKernelGetEventError, sceKernelAddAmprEvent, sceKernelAddAmprSystemEvent, sceKernelDeleteAmprEvent,
         sceKernelAddHRTimerEvent, sceKernelDeleteHRTimerEvent,
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two triggers of one event before a poll give one event (a kqueue's rule: a knote is queued
+    /// once), the later data, and the census counts the merge; the next poll finds nothing.
+    #[test]
+    fn two_triggers_before_one_poll_give_one_event_and_count_a_merge() {
+        let q = Equeue::new("eop".into());
+        q.add(0, EVFILT_GRAPHICS, EV_CLEAR, 7);
+        assert!(q.trigger(0, EVFILT_GRAPHICS, Some(1), None));
+        assert!(q.trigger(0, EVFILT_GRAPHICS, Some(2), None));
+        let mut out = [Kevent::default(); 4];
+        assert_eq!(q.wait(&mut out, Some(Instant::now())), 1);
+        assert_eq!((out[0].ident, out[0].data, out[0].udata), (0, 2, 7));
+        assert_eq!(q.wait(&mut out, Some(Instant::now())), 0);
+        let n = q.census.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(&n[..2], &[2, 1]);
+        assert!(census_line(&q).contains("triggers 2 (1 merged"));
+    }
 }

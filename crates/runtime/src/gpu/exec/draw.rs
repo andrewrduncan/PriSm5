@@ -565,6 +565,70 @@ fn delta_mismatch(kind: usize, vs: u64, ps: u64) {
 }
 
 /// Status part: `DELTA`, `DELTA_VERIFY`.
+/// Draws that change nothing, which `draw_inner` skips once their targets are looked up: [(unused:
+/// every draw is `cp::DRAWS`; counting each here contended across the recording threads), skipped, of those with a depth test (read-only depth draws:
+/// another emulator skips these in Astro Bot, its 0137), of those whose stages bind GDS (whose
+/// operations change memory outside the stages' resources)]. Census of the skip.
+static INERT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a stage's translation binds GDS.
+fn uses_gds(bindings: &[rdna::translate::Binding]) -> bool {
+    bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Gds))
+}
+
+#[test]
+fn a_draw_binds_gds_only_with_a_gds_binding() {
+    use rdna::translate::{Binding, BindingKind};
+    assert!(!uses_gds(&[Binding { binding: 0, kind: BindingKind::SgprData }]));
+    assert!(uses_gds(&[Binding { binding: 0, kind: BindingKind::SgprData }, Binding { binding: 1, kind: BindingKind::Gds }]));
+}
+/// The vertex programs of skipped draws, most frequent first in `inert_line`.
+static INERT_BY_VS: parking_lot::Mutex<Option<std::collections::HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
+
+/// Whether a draw changes nothing: no colour target (slots masked off are left out), no depth or
+/// stencil written or cleared ([depth written, stencil written, depth cleared, stencil cleared]),
+/// no memory stored.
+fn inert_by(color: bool, ds: [bool; 4], writes: bool) -> bool {
+    !color && !ds.iter().any(|&b| b) && !writes
+}
+
+#[test]
+fn a_draw_changes_nothing_only_with_no_target_depth_stencil_or_memory_written() {
+    assert!(inert_by(false, [false; 4], false));
+    assert!(!inert_by(true, [false; 4], false));
+    for i in 0..4 {
+        let mut ds = [false; 4];
+        ds[i] = true;
+        assert!(!inert_by(false, ds, false));
+    }
+    assert!(!inert_by(false, [false; 4], true));
+}
+
+/// Counts a skipped draw (`INERT`).
+#[cold]
+fn note_inert(z_test: bool, gds: bool, vs: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    INERT[1].fetch_add(1, Relaxed);
+    INERT[2].fetch_add(z_test as u64, Relaxed);
+    INERT[3].fetch_add(gds as u64, Relaxed);
+    *INERT_BY_VS.lock().get_or_insert_with(Default::default).entry(vs).or_insert(0) += 1;
+}
+
+/// The status line's part for `INERT`.
+pub(super) fn inert_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut n = INERT.each_ref().map(|c| c.load(Relaxed));
+    n[0] = super::super::cp::DRAWS.load(Relaxed);
+    if n[0] == 0 {
+        return String::new();
+    }
+    let g = INERT_BY_VS.lock();
+    let mut v: Vec<_> = g.iter().flatten().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(*e.1));
+    let top: Vec<String> = v.iter().take(6).map(|(a, c)| format!("{a:#x} {c}")).collect();
+    format!("    draws that change nothing (no colour target, depth or stencil written, no memory stored), skipped once their targets are looked up: {} of {} draws, {} of them with a depth test, {} binding GDS; by vertex program [{}]\n", n[1], n[0], n[2], n[3], top.join(", "))
+}
+
 pub(super) fn delta_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let d: Vec<u64> = DELTA.iter().map(|c| c.load(Relaxed)).collect();
@@ -4273,7 +4337,11 @@ impl Exec {
                     NEVER_STENCIL_SKIPS.fetch_add(1, Ordering::Relaxed);
                     return Ok(false);
                 }
-                if colors.iter().all(Option::is_none) && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
+                // A draw that changes nothing is not recorded (A6 in overhaul/ORDER.md; counted in
+                // `inert_line`).
+                let skip = inert_by(colors.iter().any(Option::is_some), [z_write, s_write, clear_z, clear_s], mem_writes);
+                if skip {
+                    note_inert(z_test, uses_gds(&vs.tr.out.bindings) || ps.as_ref().is_some_and(|p| uses_gds(&p.tr.out.bindings)), vs.addr);
                     #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: no writable attachments", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                     return Ok(false);
@@ -4515,6 +4583,13 @@ impl Exec {
                 (f, t_pipe)
             }
         };
+        // (Small colour targets drawn into, for the census of GPU results the CPU may read:
+        // `images::note_small_written`; a few compares a draw.)
+        for c in fixed.colors.iter().flatten() {
+            if c.width as u64 * c.height as u64 <= images::SMALL_WRITTEN_TEXELS {
+                images::note_small_written(c.key.base, c.width, c.height, Some(c.format), 1);
+            }
+        }
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
         // Resources.
         match &ps {

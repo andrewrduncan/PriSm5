@@ -1939,6 +1939,56 @@ fn is_block(fmt: u16) -> bool {
     (169..=182).contains(&fmt)
 }
 
+/// Small GPU-written images that are not written back to guest memory (another emulator writes
+/// back tiled ones up to 64x64 texels: a game's water physics reads a 1x1 target on the CPU), by
+/// (base, width, height, how: 0 stored by a dispatch to a tiled image, 1 drawn into as a colour
+/// target) -> (format, times). Census only (`small_written_line`; Ratchet's missing collision).
+static SMALL_WRITTEN: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u32, u32, u8), (Option<hal::Format>, u64)>>> = parking_lot::Mutex::new(None);
+
+/// The texel count up to which `SMALL_WRITTEN` counts an image.
+pub const SMALL_WRITTEN_TEXELS: u64 = 64 * 64;
+
+/// Counts a write to a small image (`SMALL_WRITTEN`), naming it the first time.
+pub fn note_small_written(base: u64, width: u32, height: u32, format: Option<hal::Format>, how: u8) {
+    if width as u64 * height as u64 > SMALL_WRITTEN_TEXELS {
+        return;
+    }
+    let mut g = SMALL_WRITTEN.lock();
+    let e = g.get_or_insert_with(Default::default).entry((base, width, height, how)).or_insert((format, 0));
+    e.1 += 1;
+    if e.1 == 1 {
+        drop(g);
+        crate::info!("images: small image {base:#x} {width}x{height} {format:?} {} by GPU work, not written back to guest memory; {}", if how == 0 { "stored to (tiled)" } else { "drawn into" }, crate::mem::memory_note(base));
+    }
+}
+
+/// The status line's part for `SMALL_WRITTEN`: how many, and the most written.
+pub fn small_written_line() -> String {
+    let g = SMALL_WRITTEN.lock();
+    let Some(m) = g.as_ref().filter(|m| !m.is_empty()) else { return String::new() };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_unstable_by_key(|e| std::cmp::Reverse(e.1 .1));
+    let part = |how: u8| v.iter().filter(|e| e.0 .3 == how).count();
+    let top: Vec<String> = v.iter().take(10).map(|((b, w, h, how), (f, n))| format!("{b:#x} {w}x{h} {f:?} {} {n}", if *how == 0 { "stored" } else { "drawn" })).collect();
+    format!("    small GPU-written images (at most {SMALL_WRITTEN_TEXELS} texels, not written back): {} tiled stored to, {} drawn into [{}]\n", part(0), part(1), top.join(", "))
+}
+
+#[cfg(test)]
+mod small_written_tests {
+    use super::*;
+    #[test]
+    fn small_images_are_counted_by_how_and_large_ones_not() {
+        note_small_written(0x7c10_0000, 1, 1, Some(hal::Format::R32G32_SFLOAT), 1);
+        note_small_written(0x7c10_0000, 1, 1, Some(hal::Format::R32G32_SFLOAT), 1);
+        note_small_written(0x7c20_0000, 64, 64, None, 0);
+        note_small_written(0x7c30_0000, 65, 64, None, 0);
+        let line = small_written_line();
+        assert!(line.contains("0x7c100000 1x1 Some(R32G32_SFLOAT) drawn 2"), "{line}");
+        assert!(line.contains("0x7c200000 64x64 None stored 1"), "{line}");
+        assert!(!line.contains("0x7c300000"), "{line}");
+    }
+}
+
 /// A store to a linear (SW_LINEAR) 2D image: where its level lies in guest memory.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearStore {

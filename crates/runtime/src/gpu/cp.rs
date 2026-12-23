@@ -9242,7 +9242,7 @@ impl Cp {
             if self.list_mode {
                 worklists::Completion::List(self.list_completion.take().expect("release interrupt missing its work-list completion item"))
             } else {
-                worklists::Completion::Immediate(super::retire::sink().item(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }))
+                worklists::Completion::Immediate(super::retire::sink().item_at(gpu_backend::QueueId(source), super::retire::Effect::Interrupt { context: ctx }, self.cur_packet))
             }
         });
         let seq = self.effect(
