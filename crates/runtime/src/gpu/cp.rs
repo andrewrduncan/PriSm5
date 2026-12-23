@@ -6259,7 +6259,7 @@ impl Cp {
                 Op::State(State::Load { bank: Bank::Uconfig, .. }) if !want_gfx => {}
                 // (Of these the scan keeps one register: the words of the others are not read.)
                 Op::State(State::Set { bank: Bank::Uconfig, first, values }) if !(first..first.saturating_add(values.count)).contains(&REG_PRIMITIVE_TYPE) => {}
-                Op::State(state @ (State::Set { .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::DispatchIndirectBase(_) | State::DrawIndirectBase(_))) => {
+                Op::State(state @ (State::Set { .. } | State::IndexType(_) | State::IndexBase(_) | State::IndexCount(_) | State::Instances(_) | State::ContextControl | State::ClearContext | State::DispatchIndirectBase(_) | State::DrawIndirectBase(_))) => {
                     guest_gpu::state::apply(&mut st, &mut stack, context_defaults(), &state, &p);
                 }
                 Op::State(State::Load { bank, address: a, pairs }) => {
@@ -10669,6 +10669,17 @@ mod scan_path_tests {
         let f = Fetched { base: at(7), words: Vec::new(), live: false };
         let (cmds, _, _) = gfx.scan_commands(&f, at(7), end(7, g), Some(&|_, _| false), true);
         assert_eq!(cmds.iter().map(|c| c.gfx.as_ref().unwrap().points()).collect::<Vec<_>>(), [false, true]);
+
+        // CLEAR_STATE (at the head of most of Wolverine's submissions) sets known values: the draw
+        // after it is found, with the context's defaults.
+        // (A register a vertex stage's snapshot keeps.)
+        let at_reg = super::super::shaders::reg_lists(super::super::shaders::StageKind::Vertex).1[0];
+        let reg = (at_reg - 0x28000) / 4;
+        let default = context_defaults().iter().filter(|r| r.0 == reg).last().map_or(0, |r| r.1);
+        let (g, _) = put(7, &[packet(op::SET_CONTEXT_REG, &[reg, 0x55]), draw(), packet(op::CLEAR_STATE, &[0]), draw()]);
+        let (cmds, _, _) = gfx.scan_commands(&f, at(7), end(7, g), Some(&|_, _| false), true);
+        let seen: Vec<_> = cmds.iter().map(|c| super::super::shaders::RegRead::ctx(c.stages[0].as_ref().unwrap().regs(), at_reg)).collect();
+        assert_eq!(seen, [0x55, default]);
     }
 }
 
