@@ -2138,11 +2138,6 @@ fn ahead_gfx_diff(key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Option<
 /// A stage of a graphics pipeline: its translation and program address.
 type StageTr<'a> = (&'a super::super::shaders::Translated, u64);
 
-/// Graphics pipelines made with `gs::bary_tess`'s stages (`Ctx::bary_tess`): drawn as
-/// three-point patches (`PATCH_LIST`, set at each draw over the dynamic topology).
-pub static TESS_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
-/// Graphics pipelines made with a mesh stage (`Spec::ngg_mesh`): a mesh draw checks it has one.
-pub static MESH_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Draws of tessellation pipelines whose primitives are not a triangle list (strips, fans,
 /// restart): drawn as patches anyway, their triangles regrouped wrong.
 pub static TESS_NON_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2836,13 +2831,10 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     if c.validation && missing != 0 {
         crate::info!("vertex link: supplied mask {missing:#x} vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1));
     }
-    if tess {
-        TESS_PIPELINES.lock().insert(hal::AsRaw::as_raw(b.pipeline));
-    }
-    if mesh {
-        MESH_PIPELINES.lock().insert(hal::AsRaw::as_raw(b.pipeline));
-    }
-    Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
+    // (Tessellation pipelines' draws are patches (`PATCH_LIST`, set at each draw over the dynamic
+    // topology); a mesh draw checks its pipeline has the mesh stage.)
+    let shape = if tess { super::SHAPE_TESS } else { 0 } | if mesh { super::SHAPE_MESH } else { 0 };
+    Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push, shape })
 }
 
 /// Pixel shaders whose draws are limited to one pixel (control `tiny`), and
@@ -4323,7 +4315,7 @@ impl Exec {
                 };
                 let cached = gfx_pipe_use(hkey);
                 let frame = crate::gpu::FRAMES.load(Ordering::Relaxed);
-                let Pipe { pipeline, layout, set_layout, push } = match cached {
+                let Pipe { pipeline, layout, set_layout, push, shape } = match cached {
                     Some(x) => x,
                     None => {
                         // A first use. A draw that changes nothing lasting is
@@ -4508,14 +4500,14 @@ impl Exec {
                 }
                 self.keys_scratch = used;
                 lap.mark(8);
-                let f = Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, writes: mem_writes, hazard: pending, lookup_gen };
+                let f = Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push, shape }, writes: mem_writes, hazard: pending, lookup_gen };
                 if expect.is_some_and(|e| !f.same_as(&e)) {
                     delta_mismatch(1, vs.addr, ps_addr);
                 }
                 (f, t_pipe)
             }
         };
-        let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
+        let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push, shape }, .. } = fixed;
         // Resources.
         match &ps {
             Some(p) => self.reserve(&[&vs, p], push),
@@ -4891,8 +4883,8 @@ impl Exec {
                 let no_cull = *NO_CULL.get_or_init(|| std::env::var("DS_NO_CULL").ok().as_deref() == Some("1"));
                 let cull = hal::CullMode::new(mode & 1 != 0 && !rect && !no_cull, mode & 2 != 0 && !rect && !no_cull);
                 let front = if mode & 4 != 0 { hal::FrontFace::Clockwise } else { hal::FrontFace::CounterClockwise };
-                // (A tessellation pipeline's draws are patches, `TESS_PIPELINES`.)
-                let tess = c.bary_tess && TESS_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline));
+                // (A tessellation pipeline's draws are patches, `Pipe::shape`.)
+                let tess = c.bary_tess && shape & super::SHAPE_TESS != 0;
                 let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
                 if tess && (topology != hal::Topology::TriangleList || restart) {
                     let n = TESS_NON_LIST.fetch_add(1, Ordering::Relaxed);
@@ -5105,7 +5097,7 @@ impl Exec {
                 let ps_ring = if sgpr_rings[1] == hal::Buffer::default() { sgpr_rings[0] } else { sgpr_rings[1] };
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else {
-            if vs.tr.spec.ngg_mesh && !MESH_PIPELINES.lock().contains(&hal::AsRaw::as_raw(pipeline)) {
+            if vs.tr.spec.ngg_mesh && shape & super::SHAPE_MESH == 0 {
                 // (Checked: a mesh draw on a pipeline without the mesh stage crashed the driver.)
                 static SEEN: AtomicU64 = AtomicU64::new(0);
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {

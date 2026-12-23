@@ -292,7 +292,7 @@ mod tests {
     fn pipe(id: u64) -> Pipe {
         // (Handles of whichever backend is built: `AsRaw`.)
         use crate::gpu::hal::AsRaw;
-        Pipe { pipeline: AsRaw::from_raw(id), layout: AsRaw::from_raw(0), set_layout: AsRaw::from_raw(0), push: false }
+        Pipe { pipeline: AsRaw::from_raw(id), layout: AsRaw::from_raw(0), set_layout: AsRaw::from_raw(0), push: false, shape: 0 }
     }
 
     #[test]

@@ -1307,7 +1307,14 @@ struct Pipe {
     /// push their descriptors instead of allocating, writing and binding a
     /// set.
     push: bool,
+    /// A graphics pipeline made with `gs::bary_tess`'s stages ([`SHAPE_TESS`]: drawn as three-point
+    /// patches) or with a mesh stage ([`SHAPE_MESH`]); 0 otherwise. Kept with the pipeline, so a
+    /// draw asks no shared set.
+    shape: u8,
 }
+
+const SHAPE_TESS: u8 = 1;
+const SHAPE_MESH: u8 = 2;
 
 
 /// Whether a pipeline of these stages gets a push descriptor layout: the
@@ -6113,7 +6120,7 @@ fn build_compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mod
     let with_bases = bases_range(hal::ShaderStages::COMPUTE);
     let push_constants: &[hal::PushRange] = if let Some(r) = &with_bases { r } else if out.sgpr_pc.is_some() { &pc } else { &[] };
     let b = hal::build_compute(&hal::ComputeBuild { spirv, bindings: &bindings, push_mode, push_constants, cache_key, program_hash, temporary })?;
-    Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push })
+    Ok(Pipe { pipeline: b.pipeline, layout: b.layout, set_layout: b.set_layout, push: b.push, shape: 0 })
 }
 
 /// `--pipeline-test <capture.txt>`: translates every compute shader of a
@@ -29357,7 +29364,7 @@ impl Exec {
         }
         lap.mark(3);
         let _recording = fastpipe::enabled().then(fastpipe::recording);
-        let Pipe { pipeline, layout, set_layout, push } = match cached_compute_pipe(&p) {
+        let Pipe { pipeline, layout, set_layout, push, .. } = match cached_compute_pipe(&p) {
             Some(x) => {
                 if compile_trace() {
                     let key = push_key(p.tr.key, push_fits(&[&p]));
