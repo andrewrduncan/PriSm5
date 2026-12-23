@@ -7040,8 +7040,10 @@ impl Cp {
                 }
             }
             let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
+            let mut hull_refused = false;
             if tess_passes() & 1 != 0 {
                 super::shaders::with_tess_pass(hs.pack(), hs_params, || self.dispatch([tgs, 1, 1], initiator));
+                hull_refused = self.exec.as_ref().is_some_and(|e| e.dispatch_refused);
             }
             for (r, v) in cs_regs.iter().zip(&saved_cs) {
                 self.set_reg(Space::Sh, *r, *v);
@@ -7053,7 +7055,11 @@ impl Cp {
             }
             self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
             let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
-            if tess_passes() & 2 != 0 {
+            // (Not over a ring its hull pass did not fill: it holds another draw's patches, drawn
+            // as surfaces of their own in front of the camera, GT7 2026-12-23.)
+            if hull_refused {
+                TESS_HULL_REFUSED.fetch_add(1, Ordering::Relaxed);
+            } else if tess_passes() & 2 != 0 {
                 super::shaders::with_tess_pass(ds.pack(), ds_params, || self.draw_plain(dargs));
             }
             for (k, &v) in saved_ds.iter().enumerate() {
@@ -10889,6 +10895,8 @@ pub static TESS_APPENDED: AtomicU64 = AtomicU64::new(0);
 /// Tessellated draws whose workgroups hold fewer patches than the title's threadgroups, so the
 /// hull program's outputs stay within their off-chip slot (`tess_fit`).
 pub static TESS_FEWER: AtomicU64 = AtomicU64::new(0);
+/// Tessellated draws' passes whose domain pass was not drawn: their hull pass was refused.
+pub static TESS_HULL_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Tessellated draws whose hull program's slot addresses are not followed (the title's count).
 pub static TESS_LAYOUT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 

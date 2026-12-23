@@ -267,6 +267,26 @@ pub fn link(main: &[Inst], parts: &[(i64, &[u32])]) -> Result<Vec<Inst>, DecodeE
     link_decoded(main, &refs)
 }
 
+/// A block of code as far as it goes: up to its first instruction `leaves` says ends it (a jump
+/// or return through a register) when no branch before that leads past it. What follows in memory
+/// is no code of the block's. Used for fused front halves (`front_half`) and called functions.
+pub fn ends_at_jump(code: &[Inst], leaves: impl Fn(&Inst) -> bool) -> &[Inst] {
+    let Some(j) = code.iter().position(leaves) else { return code };
+    let end = code[j].pc;
+    if code[..j].iter().any(|i| i.branch_target().is_some_and(|t| t > end)) {
+        return code;
+    }
+    &code[..=j]
+}
+
+/// A fused front half's own code: up to its jump to the back half (`s_setpc_b64 s[6:7]`,
+/// [`ends_at_jump`]). (GT7's tessellated draws' vertex halves are followed by data, read on to
+/// the next `s_endpgm`; a word of it decoded as a buffer access with no resource behind it, and
+/// every such hull pass was refused.)
+pub fn front_half(code: &[Inst]) -> &[Inst] {
+    ends_at_jump(code, |i| i.enc == Enc::Sop1 && i.name() == Some("s_setpc_b64") && i.ssrc0() == 6)
+}
+
 /// [`link`] with the parts already decoded (pcs from 0): a fused pair's back half, decoded as a
 /// program of its own, linked after the front half at its offset.
 pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>, DecodeError> {
@@ -332,6 +352,25 @@ pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A front half ends at its jump to the back half; one that branches past the jump keeps
+    /// what follows it.
+    #[test]
+    fn a_front_half_ends_at_its_jump_to_the_back_half() {
+        // s_mov_b32 s0, 0; s_setpc_b64 s[6:7]; then data that decodes as buffer_store_byte
+        let w = [0xbe80_0380, 0xbe80_2006, 0xe060_0000, 0x8000_0060, 0xbf81_0000];
+        let code = crate::decode_program(&w).unwrap();
+        assert_eq!(code[1].name(), Some("s_setpc_b64"));
+        assert_eq!(front_half(&code).len(), 2);
+        // s_cbranch_scc0 over the jump: kept whole.
+        let w = [0xbf84_0001, 0xbe80_2006, 0xbe80_0380, 0xbf81_0000];
+        let code = crate::decode_program(&w).unwrap();
+        assert_eq!(front_half(&code).len(), code.len());
+        // No jump: unchanged.
+        let w = [0xbe80_0380, 0xbf81_0000];
+        assert_eq!(front_half(&crate::decode_program(&w).unwrap()).len(), 2);
+    }
+
 
     #[test]
     fn a_callee_ends_where_its_flow_does() {
