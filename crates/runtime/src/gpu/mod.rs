@@ -4181,6 +4181,9 @@ pub fn start_profiler() {
                     // runs none of our work: a worker idle in an unnamed
                     // system wait, ~92% of the workers' samples counted as
                     // busy before.)
+                    // (Linux: a wait is a futex, a sleep or a poll in the C library or our own
+                    // futex calls.)
+                    let waiting = waiting || fns.first().is_some_and(|f| ["futex", "nanosleep", "pthread_cond", "epoll_wait", "libc.so.6:poll", "libc.so.6:syscall", "sem_wait"].iter().any(|w| f.contains(w)));
                     let waiting = waiting || ours == "prism5::thread::spawn_host::proc_";
                     if !waiting {
                         if let Some(m) = PROFILE_BUSY.lock().as_mut() {
