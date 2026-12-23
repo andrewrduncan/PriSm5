@@ -67,7 +67,6 @@ pub struct Config {
     pub headless: bool,
 }
 
-static RUN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static PATHS: std::sync::OnceLock<dsconfig::paths::Paths> = std::sync::OnceLock::new();
 
 /// Where the port keeps its files (set at start).
@@ -75,10 +74,7 @@ pub fn paths() -> &'static dsconfig::paths::Paths {
     PATHS.get_or_init(dsconfig::paths::Paths::current)
 }
 
-/// This run's output directory (logs, captures).
-pub fn run_dir() -> Option<&'static Path> {
-    RUN_DIR.get().map(|p| p.as_path())
-}
+pub use prism_util::run::run_dir;
 
 /// The host heap (`heap`: mimalloc or the Windows heap) reporting implausibly
 /// large requests (almost always a guest value misread as a size) with the
@@ -331,7 +327,7 @@ fn parse_args() -> Config {
 /// Keeps this run's directory from pruning (`runs::prune`): a line naming
 /// why, appended to its KEEP marker.
 pub fn keep_run(reason: &str) {
-    if let Some(dir) = RUN_DIR.get() {
+    if let Some(dir) = run_dir() {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("KEEP")) {
             let _ = writeln!(f, "{reason}");
@@ -343,7 +339,7 @@ pub fn keep_run(reason: &str) {
 
 pub fn fatal_report(text: &str) {
     crate::log::write(crate::log::Level::Error, format_args!("{text}"));
-    if let Some(dir) = RUN_DIR.get() {
+    if let Some(dir) = run_dir() {
         let _ = std::fs::write(dir.join("crash.txt"), crate::log::redact(text).as_bytes());
     }
     keep_run("crashed (crash.txt)");
@@ -464,7 +460,7 @@ pub fn player_error(text: &str) {
 
 /// What the player is told when the game has to end (`fatal_exit`), with its log folder.
 fn fatal_text(code: u32, reason: &str) -> String {
-    let log = RUN_DIR.get().map(|d| format!("\n\nThe log is in:\n{}", d.display())).unwrap_or_default();
+    let log = run_dir().map(|d| format!("\n\nThe log is in:\n{}", d.display())).unwrap_or_default();
     match code {
         EXIT_DEVICE_LOST => format!("The graphics card stopped responding, so the game has to close.\n\nUpdating the graphics driver may help. If it happens again, please report it and attach the log.{log}"),
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
@@ -875,7 +871,7 @@ This happens when other software takes that range. Restart the PC and try again.
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
     }
-    RUN_DIR.set(cfg.run_dir.clone()).ok();
+    prism_util::run::set_run_dir(cfg.run_dir.clone());
     log::set_thread_name("host");
     if !diagnostics.is_empty() {
         crate::warn!("diagnostics.txt in the settings folder: {}", diagnostics.join(", "));
@@ -894,7 +890,7 @@ This happens when other software takes that range. Restart the PC and try again.
     hle::LENIENT_IMPORTS.store(cfg.lenient, std::sync::atomic::Ordering::Relaxed);
     info!("PriSm5 {} (build {}) | run dir {} | TLS slot {} | host heap: {} | guest write watch: {}", env!("PRISM5_VERSION"), build_id(), cfg.run_dir.display(), slot, heap::name(), mem::write_watch_state());
     for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
-    info!("start: {}", system_line());
+    info!("start: {}; {}", system_line(), crate::BUILT_FROM);
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
     mem::note_address_space();

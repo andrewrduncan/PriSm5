@@ -212,6 +212,7 @@ const POLICY_ENV: &[&str] = &[
     "DS_MARKS_PART", "DS_IMG_DIM_INST", "DS_FMT_SEED", "DS_FMT_RT_ONLY",
     "DS_PIPELINE_BINARIES", "DS_PB_NO_INTERNAL", "DS_PIPELINE_STATS", "DS_PUSH_DESC",
     "DS_SUBGROUP32", "DS_BARY_GS", "DS_GPU_COMPAT", "DS_OUTPUT_SIZE", "DS_RENDER_SIZE",
+    "DS_PIXEL_INTERLOCK",
 ];
 fn policy_switch(key: &str) -> bool {
     POLICY_ENV.contains(&key) || crate::gpu::trcache::TRANSLATOR_ENV.contains(&key) || key.starts_with("RDNA_")
@@ -510,7 +511,7 @@ mod tests {
     #[test]
     fn preparation_identity_tracks_player_translation_and_settings() {
         let base = policy_identity(vec![], "", b"").unwrap();
-        for k in ["DS_PLAIN_MODES", "DS_MAX_RECONV", "DS_NAN_PRESERVE", "DS_PER_LANE", "RDNA_LANE_GUARDS", "DS_PIPELINE_BINARIES", "DS_PUSH_DESC", "DS_PIPELINE_STATS"] {
+        for k in ["DS_PLAIN_MODES", "DS_MAX_RECONV", "DS_NAN_PRESERVE", "DS_PER_LANE", "RDNA_LANE_GUARDS", "DS_PIPELINE_BINARIES", "DS_PUSH_DESC", "DS_PIPELINE_STATS", "DS_SUBGROUP32", "DS_PIXEL_INTERLOCK"] {
             assert!(policy_switch(k));
             assert_ne!(base, policy_identity(vec![(k.into(), "0".into())], "", b"").unwrap());
         }

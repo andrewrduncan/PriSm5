@@ -1056,8 +1056,8 @@ pub fn draw(cp: &Cp, what: &str) {
         f(0x28B8C)
     );
     let stages = (!LIGHT.load(Ordering::Relaxed) || ps_listed(cp) || vs_listed(cp)).then(|| {
-        // (A mesh stage only where the draw takes one: point lists.)
-        let es = if cp.reg(Space::Uc, 0x242) & 0x3F == 1 { super::shaders::prepare_ngg(cp) } else { super::shaders::without_mesh(|| super::shaders::prepare_ngg(cp)) };
+        // (A mesh stage only where the draw takes one: point and line lists, `exec::draw::mesh_vpp`.)
+        let es = if super::exec::draw::mesh_vpp(cp.reg(Space::Uc, 0x242), super::shaders::draws_fused(cp)).is_some() { super::shaders::prepare_ngg(cp) } else { super::shaders::without_mesh(|| super::shaders::prepare_ngg(cp)) };
         [("es", es), ("ps", super::shaders::prepare_ps(cp))]
     });
     for (name, r) in stages.into_iter().flatten() {

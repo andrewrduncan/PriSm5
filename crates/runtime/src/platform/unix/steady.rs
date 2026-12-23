@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 fn counters() -> BTreeMap<&'static str, u64> {
     let [upload, writeback, runs] = crate::gpu::fe2::traffic_counters();
     let ww = super::write_watch::counters();
-    let fault = crate::gpu::resident::linux_fault_samples();
+    let fault = crate::pagetrack::linux_fault_samples();
     BTreeMap::from([
         ("flips", crate::gpu::FRAMES.load(Relaxed)),
         ("draws", crate::gpu::cp::DRAWS.load(Relaxed)),

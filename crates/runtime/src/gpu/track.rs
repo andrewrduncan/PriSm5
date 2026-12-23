@@ -616,22 +616,6 @@ pub fn settled_gen(id: u32) -> Option<u32> {
     (!r.dirty && !r.gpu).then(|| r.generation.load(Ordering::Acquire))
 }
 
-/// A settled tracked version with every page actually write-protected. Used once
-/// before a complete native-sample upload, because a failed mprotect must not
-/// admit CPU writes that cannot be observed by the generation counter.
-#[cfg(target_os = "linux")]
-pub(super) fn armed_gen(id: u32) -> Option<u32> {
-    if !protected() { return None; }
-    let g = TRACK.lock();
-    let t = g.as_ref()?;
-    let r = t.regions.get(id as usize)?.as_ref()?;
-    if r.dirty || r.gpu { return None; }
-    let start = r.base & !(PAGE - 1);
-    let end = r.base.checked_add(r.size)?.next_multiple_of(PAGE);
-    if !(start..end).step_by(PAGE as usize).all(|p| t.pages.get(&p).is_some_and(|entry| entry.2)) { return None; }
-    Some(r.generation.load(Ordering::Acquire))
-}
-
 /// Region `id`'s generation (it moves whenever the region turns dirty or GPU-written).
 pub fn gen_of(id: u32) -> Option<&'static std::sync::atomic::AtomicU32> {
     TRACK.lock().as_ref().and_then(|t| t.regions.get(id as usize)).and_then(|r| r.as_ref()).map(|r| r.generation)
@@ -725,6 +709,13 @@ impl Drop for HostWrite {
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::host_write(self.1, self.2, false);
         super::backend::on_backend!(b => gpu_backend::Backend::host_wrote(b, gpu_backend::GuestRange { start: self.1, size: self.2 }));
+        // Vulkan ends the write for the write tracking itself, between its own copies' marks. Native
+        // knows nothing of the tracking `host_write` told: unended, the range is reported written
+        // for the rest of the run.
+        #[cfg(target_os = "linux")]
+        if super::backend::native() {
+            crate::pagetrack::host_write_end(self.1, self.2);
+        }
         // (A texture first uploaded during the read is marked too: it was not there at its start.)
         let mark = self.2 != 0 && !protected() && super::tune::read_mark_end() && may_have_region(self.1, self.2);
         if self.0.is_some() || mark {
@@ -788,6 +779,65 @@ pub fn host_write(base: u64, len: u64) -> HostWrite {
     let id = t.next_busy;
     t.busy.push((id, base, len));
     HostWrite(Some(id), base, len)
+}
+
+/// Under the native backend a finished file read is reported written once, not for ever.
+/// (A process of its own a mode: the backend and the tracking are chosen once.)
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_finished_host_write_is_reported_once_under_native() {
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+    use gpu_backend::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    struct Idle(Caps);
+    impl Backend for Idle {
+        fn caps(&self) -> &Caps { &self.0 }
+        fn describe(&self, _: &mut String) {}
+        fn set_sink(&self, _: Arc<dyn CompletionSink>) {}
+        fn prepare(&self, _: &ProgramRef, _: Prepare) -> ProgramStatus { ProgramStatus::Pending }
+        fn mapped(&self, _: &MapEvent<'_>) {}
+        fn unmapping(&self, _: &UnmapEvent<'_>) {}
+        fn host_wrote(&self, _: GuestRange) {}
+        fn begin_submission(&self, _: QueueId, _: u64, _: Instant) {}
+        fn submit(&self, _: QueueId, _: WorkList) -> Ticket { unreachable!() }
+        fn satisfied(&self, _: QueueId, _: &WaitCond) -> bool { true }
+        fn pending_writer(&self, _: GuestRange) -> Option<TicketSet> { None }
+        fn make_current(&self, _: QueueId, _: GuestRange, _: bool) {}
+        fn done(&self, _: Ticket) -> bool { true }
+        fn wait(&self, _: Ticket, _: Duration) -> WaitResult { WaitResult::Complete }
+        fn present(&self, _: &FlipItem, _: Ticket) -> PresentResult { PresentResult::Deferred }
+        fn budget(&self) -> MemBudget { MemBudget::default() }
+        fn device_lost(&self) -> Option<LostInfo> { None }
+        fn status(&self, _: &mut String) {}
+    }
+    let Ok(_) = std::env::var("PRISM5_HOST_WRITE_TEST") else {
+        for mode in ["uffd", "mprotect"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::track::a_finished_host_write_is_reported_once_under_native", "--nocapture"])
+                .env("PRISM5_HOST_WRITE_TEST", mode).env("DS_LINUX_WRITE_WATCH", mode).env("DS_LINUX_VOLATILE_BACKOFF", "0")
+                .env("DS_SECTIONS", "1").env("DS_RESIDENT", "0")
+                .output().unwrap();
+            assert!(out.status.success(), "{mode}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    };
+    crate::mem::reserve_guest_range().unwrap();
+    crate::platform::signals::ensure_installed().unwrap();
+    let _stack = crate::platform::signals::SignalStack::new().unwrap();
+    crate::pagetrack::init_linux_faults();
+    let caps = Caps { backend: BackendKind::Native, device: String::new(), gfx_level: None, profile: String::new(), available: true, work_lists: true };
+    super::backend::install(Box::leak(Box::new(Idle(caps))));
+    let a = unsafe { VirtualAlloc((super::resident::MIRROR_END - (24 << 20)) as _, PAGE as usize, MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(a, 0);
+    let take = || { let mut out = Vec::new(); crate::pagetrack::take_written(a, PAGE, &mut out).unwrap(); super::precache::end_scope(0); out };
+    take();
+    assert_eq!(take(), vec![0u64; 0], "a clean page");
+    let w = host_write(a, 64);
+    assert_eq!(take(), vec![a], "during the write");
+    drop(w);
+    assert_eq!(take(), vec![a], "the write's end");
+    assert_eq!(take(), vec![0u64; 0], "nothing wrote it since");
 }
 
 /// `tune read_mark_end`: a texture over a file read's bytes is written when they are there, also one

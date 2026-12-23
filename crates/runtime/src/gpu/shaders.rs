@@ -101,6 +101,8 @@ thread_local! {
     /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
     /// for point-list draws).
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stages prepared for a pass of a tessellated draw (`with_tess_pass`): `Spec::tess`.
+    static TESS_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -378,7 +380,7 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
-    /// `DS_SPIRV_PACKED`: `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
+    /// `out.spirv` deflated (`out.spirv` is then empty); read through `spirv`.
     packed: Option<Arc<[u8]>>,
     /// The SPIR-V's length in words (`out.spirv`'s, or the packed module's).
     spirv_words: usize,
@@ -410,21 +412,17 @@ impl Translated {
     }
 }
 
-/// On by default (`DS_SPIRV_PACKED=0` to opt out): translations keep their SPIR-V deflated,
-/// inflated for each pipeline build (the modules held all session were ~650 MB of the heap in
-/// play, 2026-12-11; packed, ~200 MB, with no fps or pipeline-build cost). Lossless.
-pub(crate) fn spirv_packed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_SPIRV_PACKED").map_or(true, |v| v.trim() != "0"))
-}
+// Translations keep their SPIR-V deflated, inflated for each pipeline build (the modules held
+// all session were ~650 MB of the heap in play, 2026-12-11; packed, ~200 MB, with no fps or
+// pipeline-build cost). Lossless.
 
 /// Packed SPIR-V: [modules packed, words before, bytes after, inflations].
 pub(crate) static SPIRV_PACK_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 pub(crate) static SPIRV_INFLATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied, when `spirv_packed`.
+/// `out`'s SPIR-V deflated (fast level) and `out.spirv` emptied.
 fn pack_spirv(out: &mut Output) -> Option<Arc<[u8]>> {
-    if !spirv_packed() || out.spirv.is_empty() {
+    if out.spirv.is_empty() {
         return None;
     }
     let bytes: Vec<u8> = out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -472,7 +470,7 @@ pub(crate) fn note_data_wait(p: &Prepared, c: (u64, u64)) {
     let hit = |a: u64, n: u64| a < c.0 + c.1 && c.0 < a + n;
     let plan = &p.tr.plan;
     let mut rd = Reader::new(p.addr);
-    let free = if gpu_lengths() { &plan.load_lengths } else { &plan.load_data };
+    let free = &plan.load_lengths;
     let data = plan.loads.iter().zip(free).filter(|&(l, &free)| free && rd.ptr(&l.ptr, &p.user).is_some_and(|b| hit(b + l.offset as u64, 4 * l.dwords as u64))).count();
     // (The loads, data or not, that read it.)
     let loads = read_sources(p).iter().filter(|(_, a, n)| hit(*a, *n)).count();
@@ -504,17 +502,14 @@ pub(crate) fn plan_mode(code: u64) -> u64 {
     if gpu_data_loads(code) { loads_salt() } else { 0 }
 }
 
-/// (Another with `gpu_lengths`: other plans.)
+/// (The salt of plans made with `GPU_LENGTHS`; 0x9e37_79b9_7f4a_7c15 was the one without.)
 fn loads_salt() -> u64 {
-    if gpu_lengths() { 0xd6e8_feb8_6659_fd93 } else { 0x9e37_79b9_7f4a_7c15 }
+    0xd6e8_feb8_6659_fd93
 }
 
-/// Whether programs that read their data on the GPU also leave it the lengths of buffers earlier
-/// GPU work counted (`rdna::analysis::analyze_opts`). `DS_GPU_LENGTHS=0`: not.
-pub(crate) fn gpu_lengths() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_GPU_LENGTHS").ok().as_deref() != Some("0"))
-}
+/// Programs that read their data on the GPU also leave it the lengths of buffers earlier GPU work
+/// counted (`rdna::analysis::analyze_opts`' last argument, always true now).
+pub(crate) const GPU_LENGTHS: bool = true;
 
 /// Whether `plan_key` was made with `plan_mode`'s salt: the plan made for it goes by its key (a
 /// program can be found waiting between the two).
@@ -2200,7 +2195,7 @@ pub enum StageKind {
 fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
-        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
+        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2, USER_DATA_ADDR_GS, USER_DATA_ADDR_GS + 1].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
@@ -2648,6 +2643,11 @@ const CS_PGM_LO: u32 = 0x20C;
 const CS_RSRC2: u32 = 0x213;
 const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
+/// The hull stage's program (a merged LS-HS pair's back half).
+const HS_PGM_LO: u32 = 0x108;
+/// The user-data addresses merged stages start with in s[0:1] (`rdna::analysis::USER_ADDR`).
+const USER_DATA_ADDR_HS: u32 = 0x102;
+const USER_DATA_ADDR_GS: u32 = 0x82;
 
 /// Resolves and translates the compute shader bound on `cp`. `wave64` comes
 /// from the dispatch initiator (CS_W32_EN clear).
@@ -2661,7 +2661,13 @@ static BATCHABLE: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomi
 /// compiled at its next dispatch: 1-2's Gatehouse froze 684 ms on 2026-11-01
 /// night (cs 0x138a5ab900, 661 ms on queue 0x28, the graphics CP waiting on
 /// its label).
-static PENDING_BATCHED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+///
+/// Refused jobs retain their slots to prevent retries. Galactic Racer had
+/// 75 addresses but only 57 active programs. Give refusals room without
+/// enlarging the active table scanned on every dispatch.
+const PENDING_BATCH_CAPACITY: usize = 96;
+static PENDING_BATCHED: [std::sync::atomic::AtomicU64; PENDING_BATCH_CAPACITY] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PENDING_BATCH_CAPACITY];
 
 thread_local! {
     /// The program a compile worker prepares batched (`compile::submit_batched`).
@@ -2712,7 +2718,22 @@ pub fn with_batched<T>(addr: u64, f: impl FnOnce() -> T) -> T {
 /// Whether program `addr` was marked batchable (batched, or waiting for its
 /// batched pipeline).
 pub fn batch_marked(addr: u64) -> bool {
-    batchable(addr) || PENDING_BATCHED.iter().any(|a| a.load(std::sync::atomic::Ordering::Relaxed) == addr)
+    batchable(addr) || pending_contains(&PENDING_BATCHED, addr)
+}
+
+fn pending_contains(slots: &[std::sync::atomic::AtomicU64], addr: u64) -> bool {
+    // claim_batch fills in order and never clears a slot. A concurrent
+    // claim missed here is checked again by compare_exchange.
+    for slot in slots {
+        let value = slot.load(std::sync::atomic::Ordering::Relaxed);
+        if value == addr {
+            return true;
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    false
 }
 
 // tessellation-morph-interior/cs_main_70fc2a2e.csdr. Its batches dominate the
@@ -2790,8 +2811,52 @@ fn batch_hash_lists() -> &'static (Vec<u64>, Option<Vec<u64>>) {
     })
 }
 
-pub fn mark_batchable(addr: u64) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum BatchAction {
+    AlreadyPending,
+    Queue,
+    MarkNow,
+}
+
+fn claim_batch(slots: &[std::sync::atomic::AtomicU64], addr: u64, prefer_stored: impl FnOnce(usize) -> bool) -> BatchAction {
     use std::sync::atomic::Ordering;
+    for (index, slot) in slots.iter().enumerate() {
+        match slot.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+            // Only the winner inspects the store. A failed worker keeps
+            // its slot so another streak cannot override its refusal.
+            Ok(_) => return if prefer_stored(index + 1) { BatchAction::MarkNow } else { BatchAction::Queue },
+            Err(existing) if existing == addr => return BatchAction::AlreadyPending,
+            Err(_) => {}
+        }
+    }
+    // When the pending table fills, preserve immediate batching.
+    BatchAction::MarkNow
+}
+
+#[test]
+fn refused_jobs_leave_room_for_late_batch_requests() {
+    use std::sync::atomic::AtomicU64;
+    let slots = [const { AtomicU64::new(0) }; PENDING_BATCH_CAPACITY];
+    // The first 18 requests remain pending after worker refusal. The
+    // next 57 should still reach workers even with no stored batch.
+    for addr in 1..=75 {
+        assert!(!pending_contains(&slots, addr));
+        assert_eq!(claim_batch(&slots, addr, |_| false), BatchAction::Queue);
+        assert!(pending_contains(&slots, addr));
+    }
+    assert_eq!(claim_batch(&slots, 1, |_| panic!("refused")), BatchAction::AlreadyPending);
+}
+
+#[test]
+fn pending_or_refused_batch_does_not_probe_the_store_again() {
+    let slots = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+    assert_eq!(claim_batch(&slots, 1, |used| { assert_eq!(used, 1); false }), BatchAction::Queue);
+    assert_eq!(claim_batch(&slots, 1, |_| panic!("duplicate probe")), BatchAction::AlreadyPending);
+    assert_eq!(claim_batch(&slots, 2, |used| { assert_eq!(used, slots.len()); true }), BatchAction::MarkNow);
+    assert_eq!(claim_batch(&slots, 3, |_| panic!("full table")), BatchAction::MarkNow);
+}
+
+pub fn mark_batchable(addr: u64) -> bool {
     if batch_marked(addr) {
         return false;
     }
@@ -2816,13 +2881,22 @@ pub fn mark_batchable(addr: u64) -> bool {
     // culling ~0.2 s in a first 1-1 walk); unbatched until its batched pipeline is made, a
     // dispatch takes the stored form.)
     if super::compile::enabled() {
-        for a in &PENDING_BATCHED {
-            if a.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        match claim_batch(&PENDING_BATCHED, addr, |used| {
+            // Slots never clear. Only the final successful claim reports saturation.
+            if used == PENDING_BATCHED.len() {
+                crate::info!("gpu: pending batch table full ({used} slots), later programs batch immediately");
+            }
+            let stored = hash.is_some_and(|h| super::precompile::prefer_stored_batch(addr, h));
+            if stored {
+                crate::info!("gpu: stored batch preferred at slot {used} for cs {addr:#x} (hash {:#x})", hash.unwrap_or(0));
+            }
+            stored
+        }) {
+            BatchAction::AlreadyPending => return false,
+            BatchAction::MarkNow => {}
+            BatchAction::Queue => {
                 crate::info!("gpu: cs {addr:#x} (hash {:#x}) batched once its batched pipeline is made (runs of consecutive dispatches)", hash.unwrap_or(0));
                 return true;
-            }
-            if a.load(Ordering::Acquire) == addr {
-                return false;
             }
         }
     }
@@ -3666,7 +3740,7 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
-    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
+    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
     prep_warm(|| prepare_compute(cp, wave64));
@@ -3674,12 +3748,29 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     let sh = |i: u32| cp.sh(i);
     let addr = ((sh(CS_PGM_LO) as u64) | ((sh(CS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(CS_RSRC2);
-    let user: [u32; 16] = std::array::from_fn(|i| sh(CS_USER_DATA + i as u32));
+    // (A tessellated draw's hull pass, a merged stage: USER_DATA_ADDR_HS after the 32 user
+    // words, `rdna::analysis::USER_ADDR`.)
+    let hs_pass = rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS);
+    let user: [u32; 34] = std::array::from_fn(|i| match i {
+        0..16 => sh(CS_USER_DATA + i as u32),
+        32 | 33 if hs_pass => sh(USER_DATA_ADDR_HS + i as u32 - 32),
+        _ => 0,
+    });
     let local = [sh(CS_NUM_THREAD) & 0xFFFF, sh(CS_NUM_THREAD + 1) & 0xFFFF, sh(CS_NUM_THREAD + 2) & 0xFFFF];
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    // A tessellated draw's hull pass: the merged LS-HS program, the HS back half (HS_PGM_LO/HI)
+    // linked after the LS front half.
+    let (insts, code_hash, back) = if rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS) {
+        let hs = ((sh(HS_PGM_LO) as u64) | ((sh(HS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+        link_fused(Some(hs).filter(|&b| b != 0 && b != addr), addr, insts, code_hash)
+    } else {
+        (insts, code_hash, 0)
+    };
     prep_lap(1);
     let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash);
+    spec.fused_back = back;
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -3995,12 +4086,15 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -4185,6 +4279,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // reads alone, review C34; `rdna::translate::translate`.)
     spec.wave_sg64 = (spec.stage == rdna::translate::Stage::Compute || spec.ngg_mesh) && crate::gpu::hal::translation().wave64_compute;
     spec.pair_waves = pair_waves_wanted(spec, crate::gpu::hal::translation().compute_subgroups32, rdna::translate::pair_waves_on());
+    spec.pops_interlock = spec.stage == rdna::translate::Stage::Fragment && crate::gpu::hal::translation().pixel_interlock;
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
@@ -4456,11 +4551,9 @@ fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
 
 /// What the title promises of the depth a pixel program exports (`Spec::depth_side`:
 /// DB_SHADER_CONTROL bit 0 Z_EXPORT_ENABLE, bits 13-14 CONSERVATIVE_Z_EXPORT).
-/// `DS_DEPTH_SIDE=0`: nothing, as before it was passed on.
 fn depth_side(ctx: &dyn Fn(u32) -> u32) -> translate::DepthSide {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let dsc = ctx(DB_SHADER_CONTROL);
-    if dsc & 1 == 0 || !*ON.get_or_init(|| std::env::var("DS_DEPTH_SIDE").ok().as_deref() != Some("0")) {
+    if dsc & 1 == 0 {
         return translate::DepthSide::Any;
     }
     translate::DepthSide::of(dsc >> 13 & 3)
@@ -4500,7 +4593,9 @@ fn tr_set_in_force() -> u32 {
     let asked = super::tune::tr_set();
     let mut set = asked;
     if set & bit::GIVEN == 0 {
-        return 0;
+        // (Ray walks' paths stand alone: `tr_set 4096` against 0 compares them, everything else
+        // as the environment says, `rdna::translate::walk_paths_on`.)
+        return set & bit::WALK_PATHS;
     }
     if !rdna::translate::has_fixed_addresses() {
         set &= !(bit::FIXED_ADDRS | bit::SCALAR_READS);
@@ -4929,7 +5024,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: ctx(SPI_PS_INPUT_ADDR),
+        ps_input_addr: with_layer(ctx(SPI_PS_INPUT_ADDR)),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -4981,12 +5076,15 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -5157,13 +5255,43 @@ pub const PS_BINDING_BASE: u32 = 128;
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
 const ES_PGM_LO: u32 = 0xC8;
+/// The geometry stage's program address: a fused pair's back half (`fused_back`).
+const GS_PGM_LO: u32 = 0x88;
 const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
+/// The pass of a tessellated draw being prepared (`Spec::tess`, 0: none).
+pub fn tess_pass() -> u64 {
+    TESS_PASS.with(|c| c.get())
+}
+
+/// Runs `f` with the stages it prepares made for pass `tess` of a tessellated draw
+/// (`rdna::translate::tess`).
+pub fn with_tess_pass<T>(tess: u64, f: impl FnOnce() -> T) -> T {
+    let old = TESS_PASS.with(|c| c.replace(tess));
+    let r = f();
+    TESS_PASS.with(|c| c.set(old));
+    r
+}
+
+/// A spec made for the pass of a tessellated draw being prepared (`with_tess_pass`): its
+/// parameter SGPRs follow the program's user SGPRs, at s8 on (the merged stages' user data);
+/// never batched, never a mesh stage.
+fn tess_spec(spec: &mut Spec) {
+    let v = tess_pass();
+    let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
+    spec.tess = v;
+    spec.user_base = 8;
+    spec.user_sgprs = (t.param_sgpr - 8 + t.params()) as u16;
+    spec.batched = false;
+    spec.ngg_mesh = false;
+}
+
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    // (A fused pair takes the full path: its program is two halves.)
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -5175,16 +5303,137 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let stages = cp.ctx(VGT_SHADER_STAGES_EN);
     let addr = ((sh(ES_PGM_LO) as u64) | ((sh(ES_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(GS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
+    // (USER_DATA_ADDR_GS after the 32 user words: `rdna::analysis::USER_ADDR`.)
+    let user: [u32; 34] = std::array::from_fn(|i| if i < 32 { sh(GS_USER_DATA + i as u32) } else { sh(USER_DATA_ADDR_GS + i as u32 - 32) });
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    let (insts, code_hash, back) = link_fused(fused_back_addr(cp), addr, insts, code_hash);
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
+    spec.fused_back = back;
+    if back != 0 && spec.ngg_mesh {
+        spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+    }
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
     r
+}
+
+/// A fused pair's back half (sceAgcFuseShaderHalves, `hle::libs::agc`): with the geometry stage
+/// on (VGT_SHADER_STAGES_EN.GS_EN), the program at GS_PGM_LO/HI when it is another than the
+/// front half's at ES_PGM_LO/HI and within 2 GiB of it.
+fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    if NO_MESH.with(|c| c.get()) || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) {
+        return None;
+    }
+    fused_pair(cp)
+}
+
+/// Whether draws with VGT_SHADER_STAGES_EN `stages` run a geometry stage that is joined with its
+/// front half (`link_fused`): GS_EN set, and `DS_GS_MESH=1` (off by default, 2026-12-22, until
+/// the titles that have such draws are compared).
+pub fn geometry_stage(stages: u32) -> bool {
+    stages & 1 << 5 != 0 && gs_mesh_on()
+}
+
+pub fn gs_mesh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GS_MESH").ok().as_deref() == Some("1") && crate::gpu::hal::caps().mesh_shader)
+}
+
+/// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
+/// (`translate::PS_LAYER`), where geometry stages choose one ([`gs_mesh_on`]).
+fn with_layer(ps_input_addr: u32) -> u32 {
+    if ps_input_addr & 1 << 13 != 0 && gs_mesh_on() { ps_input_addr | translate::PS_LAYER } else { ps_input_addr }
+}
+
+/// Whether the draw's program is a fused pair that is joined ([`geometry_stage`]) and that a
+/// mesh stage can run: instanced geometry stages (VGT_GS_INSTANCE_CNT) are not supported.
+pub fn draws_fused<R: RegRead + ?Sized>(cp: &R) -> bool {
+    geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) && cp.ctx(0x28B90) & 1 == 0 && fused_pair(cp).is_some()
+}
+
+fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    let front = ngg_addr_of(cp);
+    let back = ((cp.sh(GS_PGM_LO) as u64) | ((cp.sh(GS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+    let off = back.wrapping_sub(front) as i64;
+    (back != 0 && off != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&off)).then_some(back)
+}
+
+/// The front half `insts` (at `addr`) with a fused pair's back half linked in at its offset
+/// (`rdna::pcflow::link`), when the front half jumps to it (`s_setpc_b64 s[6:7]`): the
+/// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
+/// unchanged, offset 0. (Until 2026-12-19 the front half was translated alone: Gran Turismo 7's
+/// text, a fused export and geometry pair, drew nothing.)
+fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
+    use std::cell::RefCell;
+    thread_local! {
+        static LINKED: RefCell<HashMap<(u64, u64, u64), Arc<Vec<rdna::Inst>>>> = RefCell::new(HashMap::new());
+    }
+    static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    let Some(back) = back else { return (insts, code_hash, 0) };
+    if !insts.iter().any(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
+        return (insts, code_hash, 0);
+    }
+    let (back_insts, back_hash) = match program_local(back) {
+        Ok(p) => p,
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not read: {e}");
+            }
+            return (insts, code_hash, 0);
+        }
+    };
+    let off = fused_offset(&insts, &back_insts, back.wrapping_sub(addr));
+    let key = (code_hash, back_hash, off);
+    // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
+    // `USER_ADDR`; translations stored before stay unused.)
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0003;
+    if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
+        return (Arc::new(Local(v)), hash, off as u32);
+    }
+    match rdna::pcflow::link_decoded(&insts, &[(off as i64, &back_insts[..])]) {
+        Ok(mut v) => {
+            // (The jump as a branch: a structured program, which real waves need.)
+            rdna::pcflow::branch_to_back_half(&mut v, off as u32);
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::info!("fused shader {addr:#x}: back half {back:#x} ({} instructions) linked at +{off:#x}", back_insts.len());
+                let _ = super::capture::save_program(addr);
+                let _ = super::capture::save_program(back);
+            }
+            let v = Arc::new(v);
+            LINKED.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 4096 {
+                    m.clear();
+                }
+                m.insert(key, v.clone());
+            });
+            (Arc::new(Local(v)), hash, off as u32)
+        }
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not linked: {}", e.0);
+            }
+            (insts, code_hash, 0)
+        }
+    }
+}
+
+/// Where the back half is linked, from the front half's start: its own offset `real` when the
+/// front's jump reaches it as an `s_branch` (±128 KiB, `pcflow::branch_to_back_half`), else the first 256-byte
+/// boundary past the front half (GT7's race hull programs: back halves 5 MiB away), unless the
+/// back half reads its own address (`s_getpc_b64`), which only its real place keeps.
+fn fused_offset(front: &[rdna::Inst], back: &[rdna::Inst], real: u64) -> u64 {
+    let end = front.last().map_or(0, |i| i.pc as u64 + i.len as u64 * 4);
+    let reach = (real as i64 - end as i64).abs() < (1 << 17) - 64;
+    if reach || back.iter().any(|i| i.name() == Some("s_getpc_b64") || rdna::pcflow::is_pc_op(i) && i.name() != Some("s_setpc_b64")) {
+        return real;
+    }
+    (end + 255) & !255
 }
 
 /// R2: a vertex (NGG) stage's program and specialization template
@@ -5316,7 +5565,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
-/// primitive shader of that many instructions dumps the registers of that workgroup's
+/// primitive shader of that many instructions (0: any) dumps the registers of that workgroup's
 /// invocations after the instruction at pc (`exec::mesh_dump_report`).
 pub fn mesh_dump() -> Option<(u32, u32, usize)> {
     static V: std::sync::OnceLock<Option<(u32, u32, usize)>> = std::sync::OnceLock::new();
@@ -5433,24 +5682,33 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.
+        // A program that counts its output with ballots runs in real waves then, `rdna::translate`
+        // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
+        // (A joined pair alone: other programs keep what their RSRC2 asks for.)
+        if rdna::pcflow::joined(insts) {
+            spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
+        }
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -7072,7 +7330,7 @@ fn a_translations_kept_key_follows_from_its_own() {
     let spec = Spec { user_sgprs: 13, user_base: 8, ..Spec::compute([8, 8, 1]) };
     let code = [0xBF81_0000u32]; // s_endpgm
     let insts = rdna::decode_program(&code).expect("decodes");
-    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), gpu_lengths()));
+    let plan = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, Default::default(), GPU_LENGTHS));
     let out = translate::translate(&insts, &plan, &spec).expect("translates");
     let (plan_key, spec_hash) = (0x1234_5678_9ABC_DEF0, 0x8FED_CBA9_8765_4321);
     let t = translated(&insts, out, &plan, plan_key, spec_hash, spec);
@@ -7094,7 +7352,7 @@ fn translate_stored_code(code: &[u32], code_hash: u64, plan_key: u64, key_spec: 
         return Err("stored code does not match its hash".into());
     }
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths());
+    let plan = rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), GPU_LENGTHS);
     if let Some(why) = refused(&plan) {
         return Err(why);
     }
@@ -7167,7 +7425,7 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
         Some(p) => p,
         None => {
             let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-            let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), gpu_lengths()));
+            let p = plan_once(plan_key, || rdna::analysis::analyze_opts(&i, key_spec.user_sgprs, key_spec.user_base, salted(plan_key, code_hash, key_spec.user_sgprs, key_spec.user_base), GPU_LENGTHS));
             insts = Some(i);
             p
         }
@@ -7217,7 +7475,7 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
     let plan = match cached {
         Some(p) => p,
-        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths())),
+        None => plan_once(plan_key, || rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), GPU_LENGTHS)),
     };
     if let Some(why) = refused(&plan) {
         return Err(why);
@@ -7640,12 +7898,15 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     })
 }
 
@@ -7713,12 +7974,15 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     }
 }
 
@@ -7805,12 +8069,15 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -7934,6 +8201,126 @@ impl Drop for PlanRecGuard {
     }
 }
 
+/// A call whose address is two words of a record the program reads from a table at an offset
+/// only the running program knows (`Prov::Table`): Spider-Man 2's ray programs call the material
+/// function of each hit this way, from 16-byte records of a buffer indexed by the material,
+/// in a loop over the wave's hits. Unlinked, the call was skipped without a word and every hit
+/// shaded nothing (no bounced light, 2026-12-22). The table's V#, the byte its reads start at,
+/// how far apart its records are (0: one record), and the words of a record holding the address.
+#[derive(Clone)]
+struct CallTable {
+    vsharp: Vec<Prov>,
+    at: u32,
+    step: u32,
+    words: (u8, u8),
+}
+
+impl CallTable {
+    fn of(plan: &rdna::analysis::Plan, lo: &Prov, hi: &Prov) -> Option<CallTable> {
+        let (Prov::Table(a, klo), Prov::Table(b, khi)) = (lo, hi) else { return None };
+        if a != b {
+            return None;
+        }
+        let v = plan.table_loads.get(a).filter(|v| v.len() == 4)?.clone();
+        let &(imm, fixed, multiple) = plan.table_offsets.get(a)?;
+        Some(CallTable { vsharp: v, at: imm.wrapping_add(fixed.unwrap_or(0)), step: if fixed.is_some() { 0 } else { multiple }, words: (*klo, *khi) })
+    }
+}
+
+/// Adds to `seen` the addresses of `found` it lacks, in their order, while it holds fewer than
+/// `cap`; whether it grew.
+fn merge_seen(seen: &mut Vec<u64>, found: &[u64], cap: usize) -> bool {
+    let n = seen.len();
+    for &t in found {
+        if seen.len() >= cap {
+            break;
+        }
+        if !seen.contains(&t) {
+            seen.push(t);
+        }
+    }
+    seen.len() > n
+}
+
+/// The code addresses in a table of call targets: records `step` bytes apart (0: one record;
+/// at least 4) from byte `at` of the buffer V# `vsharp` describes, the address in words `lo`
+/// and `hi` of each; each once, in table order, zeros left out, at most 64 of them from at most
+/// 4096 records. `read`: a guest dword (None: unreadable, that record left out).
+fn table_targets(vsharp: [u32; 4], at: u32, step: u32, (lo, hi): (u8, u8), mut read: impl FnMut(u64) -> Option<u32>) -> Vec<u64> {
+    let base = vsharp[0] as u64 | ((vsharp[1] & 0xffff) as u64) << 32;
+    let stride = ((vsharp[1] >> 16) & 0x3fff) as u64;
+    let bytes = if stride == 0 { vsharp[2] as u64 } else { vsharp[2] as u64 * stride };
+    let need = 4 * (lo.max(hi) as u64 + 1);
+    let mut out: Vec<u64> = Vec::new();
+    let mut off = at as u64;
+    for _ in 0..4096 {
+        if off + need > bytes || out.len() >= 64 {
+            break;
+        }
+        if let (Some(l), Some(h)) = (read(base + off + 4 * lo as u64), read(base + off + 4 * hi as u64)) {
+            let t = l as u64 | (h as u64) << 32;
+            if t != 0 && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        if step == 0 {
+            break;
+        }
+        off += step.max(4) as u64;
+    }
+    out
+}
+
+#[cfg(test)]
+mod call_table_tests {
+    use super::*;
+
+    /// A table of three 16-byte records (one address twice, one zero) and a read past its end.
+    #[test]
+    fn a_call_table_s_addresses_are_read_from_each_record() {
+        let base = 0x10_0000u64;
+        let mut mem = std::collections::HashMap::new();
+        for (i, t) in [0x8_0000_1000u64, 0, 0x8_0000_1000, 0x8_0000_2000].iter().enumerate() {
+            let at = base + 0x10 * i as u64;
+            mem.insert(at, *t as u32);
+            mem.insert(at + 4, (*t >> 32) as u32);
+        }
+        let read = |a: u64| mem.get(&a).copied().or(Some(0));
+        // Raw buffer (stride 0), 64 bytes: four records.
+        let v = [base as u32, (base >> 32) as u32, 64, 0];
+        assert_eq!(table_targets(v, 0, 16, (0, 1), read), vec![0x8_0000_1000, 0x8_0000_2000]);
+        // One record at a fixed offset; a table of 2 records only.
+        assert_eq!(table_targets(v, 0x30, 0, (0, 1), read), vec![0x8_0000_2000]);
+        assert_eq!(table_targets([base as u32, (base >> 32) as u32, 32, 0], 0, 16, (0, 1), read), vec![0x8_0000_1000]);
+    }
+
+    /// The callees met grow as one list in the order first met; a set already met changes nothing.
+    #[test]
+    fn callees_met_only_grow() {
+        let mut seen = Vec::new();
+        assert!(merge_seen(&mut seen, &[3, 1], 4));
+        assert!(!merge_seen(&mut seen, &[1], 4));
+        assert!(!merge_seen(&mut seen, &[1, 3], 4));
+        assert!(merge_seen(&mut seen, &[2, 3, 5, 6], 4));
+        assert_eq!(seen, vec![3, 1, 2, 5]);
+    }
+
+    /// Spider-Man 2's shape: a V# loaded from user data, a record read at a run-time offset (the
+    /// material << 4), its first two words the called address. The call's address is the table's
+    /// words 0 and 1, read 16 bytes apart.
+    #[test]
+    fn a_call_through_a_table_record_knows_its_table() {
+        let words = [0xf4080400, 0xfa0000a0, 0x8f6a8402, 0xbf8cc07f, 0xf4280208, 0xd4000000, 0xbf8cc07f, 0xbe8e0308, 0xbe8f0309, 0xbe8e210e, 0xbf810000];
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze(&insts, 4, 0);
+        assert_eq!(plan.calls.len(), 1);
+        let (_, lo, hi) = &plan.calls[0];
+        let t = CallTable::of(&plan, lo, hi).expect("the call's table");
+        assert_eq!((t.at, t.step, t.words), (0, 16, (0, 1)));
+        assert_eq!(t.vsharp.len(), 4);
+    }
+}
+
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
 /// which the plan's latest translation is checked against (`PlanRec`).
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
@@ -7943,12 +8330,18 @@ impl Drop for PlanRecGuard {
 /// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
 fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
     use std::cell::RefCell;
-    type Calls = std::rc::Rc<Vec<(u32, Prov, Prov)>>;
+    type Calls = std::rc::Rc<Vec<(u32, Prov, Prov, Option<CallTable>)>>;
     thread_local! {
         static CALLS: RefCell<HashMap<(u64, u16, u16), Calls>> = RefCell::new(HashMap::new());
     }
     static LINKED: Mutex<Option<HashMap<u64, Arc<Vec<rdna::Inst>>>>> = Mutex::new(None);
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    // Every callee a table call has met, by program, code and call: linked as one set that only
+    // grows (`merge_seen`), so a program is linked again only for a callee new to it. (Linked from
+    // each dispatch's own table, Spider-Man 2's two ray programs met a different set of 5 to 48
+    // callees nearly every frame, each set a new 6,000 to 13,000-instruction program to translate
+    // and compile: 8 s frames, the game 100 s behind; rig run 145550, 2026-12-22.)
+    static SEEN: Mutex<Option<HashMap<(u64, u64, u32), Vec<u64>>>> = Mutex::new(None);
     let ckey = (code_hash, spec.user_sgprs, spec.user_base);
     let calls = CALLS.with(|c| {
         c.borrow_mut()
@@ -7957,7 +8350,9 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 if !insts.iter().any(|i| i.name() == Some("s_swappc_b64")) {
                     return Calls::default();
                 }
-                std::rc::Rc::new(rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls)
+                let plan = rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base);
+                let calls = plan.calls.iter().map(|(pc, lo, hi)| (*pc, lo.clone(), hi.clone(), CallTable::of(&plan, lo, hi))).collect();
+                std::rc::Rc::new(calls)
             })
             .clone()
     });
@@ -7971,11 +8366,28 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     };
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
     let mut key = code_hash;
-    for (pc, lo, hi) in calls.iter() {
-        let target = match (eval(lo), eval(hi)) {
-            (Some(l), Some(h)) => l as u64 | (h as u64) << 32,
+    let mut rd = Reader::new(addr);
+    for (pc, lo, hi, table) in calls.iter() {
+        // (The address in the user data or a constant; else every one in the table the program
+        // reads it from at a run-time offset: a material function per hit, `CallTable`.)
+        let targets = match (eval(lo), eval(hi), table) {
+            (Some(l), Some(h), _) => vec![l as u64 | (h as u64) << 32],
+            (_, _, Some(t)) => {
+                let v: Option<Vec<u32>> = t.vsharp.iter().map(|p| rd.eval(p, user)).collect();
+                let found = match v {
+                    Some(v) if v.len() == 4 => table_targets([v[0], v[1], v[2], v[3]], t.at, t.step, t.words, |a| rd.u32(a)),
+                    _ => Vec::new(),
+                };
+                let found: Vec<u64> = found.into_iter().filter(|&t| code_slice(t).is_some()).collect();
+                let mut g = SEEN.lock();
+                let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
+                merge_seen(seen, &found, 64);
+                seen.clone()
+            }
             _ => continue,
         };
+        for target in targets {
+        let from = if table.is_some() && eval(lo).is_none() { ", from a table" } else { "" };
         let off = target.wrapping_sub(addr) as i64;
         if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
             continue;
@@ -7984,7 +8396,8 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
-            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words): linked", spec.stage, words.len());
+            crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked", spec.stage, words.len());
+        }
         }
     }
     if parts.is_empty() {
@@ -8051,7 +8464,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => {
             let p = plan_once(plan_key, || {
                 let t0 = std::time::Instant::now();
-                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
+                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), GPU_LENGTHS);
                 let ms = t0.elapsed().as_millis();
                 if ms >= 100 {
                     crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());

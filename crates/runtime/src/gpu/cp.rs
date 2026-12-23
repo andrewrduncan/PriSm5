@@ -1568,16 +1568,8 @@ fn addr64(lo: u32, hi: u32) -> u64 {
 }
 
 /// Guest addresses the command processor may touch.
-pub(crate) fn valid(a: u64, len: u64) -> bool {
-    a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
-}
-
-/// Whether guest memory [a, a+len) is mapped and readable.
-/// (`#[track_caller]`: the memory table's lock waits it causes are counted by its caller, `memlock`.)
-#[track_caller]
-pub fn guest_readable(a: u64, len: u64) -> bool {
-    valid(a, len) && crate::mem::readable(a, len)
-}
+pub(crate) use crate::mem::in_guest_space as valid;
+pub use crate::mem::guest_readable;
 
 /// Compute shaders whose dispatches `DS_TRACE_CS` traces.
 fn trace_cs_list() -> &'static [u64] {
@@ -1601,13 +1593,6 @@ fn cpu_timestamp(a: u64) -> Option<u64> {
 
 /// The title's timestamps written (`cpu_timestamp`, COPY_DATA from a clock).
 pub static TS_CPU: AtomicU64 = AtomicU64::new(0);
-
-/// COPY_DATA from the GPU clock or a performance counter written when the command processor
-/// meets it (default; `DS_TS_COPY_NOW=0`: a CPU effect after the work before it).
-fn ts_copy_now() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_TS_COPY_NOW").ok().as_deref() != Some("0"))
-}
 
 /// The device's clock (the console's 100 MHz ticks) at a moment of the host's, so that the
 /// title's timestamps and its shaders' `s_memrealtime` are one clock (None: shaders read no
@@ -3314,6 +3299,39 @@ fn dma_census(queue: &str, src: u64, dst: u64, bytes: u64, stepped: bool, behind
             crate::info!("dma census {n}: {q} {bytes:#x} bytes{} {}: {count} (last {src:#x} -> {dst:#x})", if *stepped { " stepped" } else { "" }, if *behind { "behind GPU work" } else { "at once" });
         }
         kinds.clear();
+    }
+}
+
+/// What a read of the command processor does about the labels held back (`Cp::sync_reads`).
+#[derive(Debug, PartialEq)]
+enum LateRead {
+    /// None lies in it.
+    No,
+    /// They are written and the work so far completed.
+    Write,
+    /// A held stretch stops before the packet.
+    Stop,
+}
+
+fn late_read(overlaps: bool, held: bool) -> LateRead {
+    match (overlaps, held) {
+        (false, _) => LateRead::No,
+        (true, false) => LateRead::Write,
+        (true, true) => LateRead::Stop,
+    }
+}
+
+#[cfg(test)]
+mod late_read_tests {
+    use super::{late_read, LateRead};
+
+    /// A held stretch that reads a label held back in it stops; it never completes work.
+    #[test]
+    fn a_held_stretch_stops_at_its_own_label() {
+        assert_eq!(late_read(true, true), LateRead::Stop);
+        assert_eq!(late_read(true, false), LateRead::Write);
+        assert_eq!(late_read(false, true), LateRead::No);
+        assert_eq!(late_read(false, false), LateRead::No);
     }
 }
 
@@ -6563,23 +6581,27 @@ impl Cp {
             e.note_held_reads(reads, 4);
         }
         // A label held back (`late_label`) that this read covers: written, and the work before it
-        // completed. (Madden 27 zeroes a GDS counter's save slot with one at a frame's end and
+        // completed. (Madden NFL 27 zeroes a GDS counter's save slot with one at a frame's end and
         // loads the counter from it, DMA_DATA to GDS, before the batch closed: it read the stale
         // count of an earlier pass, 236,903,763 tile quads, and the device was lost.)
-        // (A held stretch does not wait: it stops before this packet. The label may be written by
-        // the CPU after the batch, which no check of the GPU's writes sees.)
-        if self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)) {
-            super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
-            if self.held.is_some() {
+        // A held stretch cannot complete work: it stops before the packet, which runs again once
+        // what the stretch recorded, the label with it, is submitted.
+        match late_read(self.exec.as_ref().is_some_and(|e| e.late_labels_overlap(reads)), self.held.is_some()) {
+            LateRead::No => {}
+            LateRead::Stop => {
+                super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
                 let at = self.cur_packet;
-                self.held_stop("a read of a label held back", at);
+                self.held_stop("a read of a label held back in it", at);
                 return false;
             }
-            if let Some(e) = self.exec.as_mut() {
-                e.write_late_labels();
+            LateRead::Write => {
+                super::exec::LATE_LABELS[3].fetch_add(1, Ordering::Relaxed);
+                if let Some(e) = self.exec.as_mut() {
+                    e.write_late_labels();
+                }
+                self.sync();
+                return true;
             }
-            self.sync();
-            return true;
         }
         let mut waited = false;
         if let Some(e) = self.exec.as_mut() {
@@ -6855,6 +6877,157 @@ impl Cp {
             if let Some(address) = args.gpu { digest.u64(address); }
             self.guest_work_record("draw", state, digest);
         }
+        // A patch list with the hull stage on: a tessellated draw (`draw_tess`).
+        if self.reg(Space::Uc, 0x242) & 0x3F == 9 && self.reg(Space::Ctx, 0x2D5) & 4 != 0 && tess_on() {
+            return self.draw_tess(args);
+        }
+        self.draw_plain(args)
+    }
+
+    /// A tessellated draw (`rdna::translate::tess`), in passes of up to `tess_tgs()`
+    /// threadgroups: the merged LS-HS program as a dispatch (one workgroup per threadgroup of
+    /// VGT_LS_HS_CONFIG.NUM_PATCHES patches), then the domain program over the pass's patches
+    /// as a triangle list at tessellation factor 1. The registers both read are set for the
+    /// pass and put back after it.
+    fn draw_tess(&mut self, args: super::exec::DrawArgs) {
+        use rdna::translate::tess::{self, Tess};
+        let ls_hs = self.reg(Space::Ctx, 0x2D6);
+        let tf = self.reg(Space::Ctx, 0x2DB);
+        let stages = self.reg(Space::Ctx, 0x2D5);
+        let (ppt, in_cp, out_cp) = (ls_hs & 0xFF, (ls_hs >> 8) & 0x3F, (ls_hs >> 14) & 0x3F);
+        let domain = tf & 3;
+        let topology = (tf >> 5) & 7;
+        let user_n = |rsrc2: u32| ((rsrc2 >> 1) & 0x1F) | ((rsrc2 >> 27) & 1) << 5;
+        let hs_rsrc2 = self.reg(Space::Sh, 0x10B);
+        let hs_user = user_n(hs_rsrc2);
+        let ds_user = user_n(self.reg(Space::Sh, 0x8B));
+        let why = if ppt == 0 || in_cp == 0 || out_cp == 0 {
+            Some(format!("VGT_LS_HS_CONFIG {ls_hs:#x}"))
+        } else if args.gpu.is_some() {
+            Some("indirect arguments".into())
+        } else if domain == tess::DOMAIN_ISOLINE {
+            Some("isoline domain".into())
+        } else if hs_user + tess::HS_PARAMS > 16 || ds_user + tess::DS_PARAMS > 32 {
+            Some(format!("user SGPRs: HS {hs_user}, DS {ds_user}"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            TESS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("gpu[{}]: tessellated draw skipped ({why}; LS_HS_CONFIG {ls_hs:#x}, TF_PARAM {tf:#x})", self.name);
+            }
+            return;
+        }
+        let patches = args.count / in_cp;
+        if patches == 0 {
+            return;
+        }
+        if args.instances > 1 {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn", self.name, args.instances);
+            }
+        }
+        let tf_bytes = if domain == tess::DOMAIN_TRI { 16 } else { 24 };
+        let slot_log2 = tess_slot_log2();
+        let base = Tess { mode: 0, ppt, in_cp, out_cp, domain, index_size: args.index.map_or(0, |(_, s)| s), param_sgpr: 0, slot_log2, tf_bytes, ccw: topology == 3, cull: false };
+        let hs = Tess { mode: tess::MODE_HS, param_sgpr: 8 + hs_user, ..base };
+        // (The ring the hull stage writes its factors to, as the title gave it: with it the patches
+        // it discards are left out. `DS_TESS_CULL=0`: drawn all the same.)
+        let ring = crate::hle::libs::agcdriver::TESSELLATION.lock().tf_ring.0;
+        let cull = ring != 0 && ds_user + tess::DS_PARAMS + tess::DS_CULL_PARAMS <= 32 && tess_cull();
+        let ds = Tess { mode: tess::MODE_DS, param_sgpr: 8 + ds_user, cull, ..base };
+        {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::info!("gpu[{}]: tessellated draw: {patches} patches of {in_cp} control points (out {out_cp}), {ppt} a threadgroup, domain {domain}, topology {topology}, TF_PARAM {tf:#x}, HS user SGPRs {hs_user}, DS {ds_user}, off-chip slots of {} bytes; drawn at tessellation factor 1 (the patch corners only: pictures and timings with DS_TESS=1 are of that; without it the draws are skipped); USER_DATA_ADDR HS {:#x}:{:#x} GS {:#x}:{:#x}", self.name, 1u32 << slot_log2, self.reg(Space::Sh, 0x103), self.reg(Space::Sh, 0x102), self.reg(Space::Sh, 0x83), self.reg(Space::Sh, 0x82));
+            }
+        }
+        TESS_DRAWS.fetch_add(1, Ordering::Relaxed);
+        // (`DS_TESS_TRACE=1`, diagnosis: the hull stage's user data in its registers and at
+        // USER_DATA_ADDR_HS, which a fused back half reloads its user SGPRs from.)
+        if std::env::var_os("DS_TESS_TRACE").is_some() {
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 6 {
+                let a = (self.reg(Space::Sh, 0x102) as u64) | (self.reg(Space::Sh, 0x103) as u64) << 32;
+                let regs: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x10C + i))).collect();
+                let ls: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x14C + i))).collect();
+                let mem: Vec<String> = if a >= 1 << 32 && crate::mem::mapped(a, 48) {
+                    (0..12).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile((a + 4 * i) as *const u32) })).collect()
+                } else {
+                    Vec::new()
+                };
+                crate::info!("gpu[{}]: tessellated draw: HS user regs {} | LS user regs {} | at USER_DATA_ADDR_HS {a:#x}: {}", self.name, regs.join(" "), ls.join(" "), mem.join(" "));
+                // (The ring table its words 2-3 name: 0x1200130000 in GT7, below the TF ring.)
+                if crate::mem::mapped(a, 16) {
+                    let t = unsafe { std::ptr::read_volatile((a + 8) as *const u64) };
+                    if t >= 1 << 32 && crate::mem::mapped(t, 256) {
+                        let w: Vec<String> = (0..64).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile((t + 4 * i) as *const u32) })).collect();
+                        crate::info!("gpu[{}]: tessellated draw: table {t:#x}: {}", self.name, w.join(" "));
+                    }
+                }
+            }
+        }
+        // The HS as a compute stage: its program (the merged one starts at the LS front half),
+        // resources, user data and parameters in the compute registers.
+        let wave = if (stages >> 21) & 1 != 0 { 32 } else { 64 };
+        let threads = hs.threads(wave);
+        let cs_regs: Vec<u32> = (0x204..0x250).collect();
+        let saved_cs: Vec<u32> = cs_regs.iter().map(|&r| self.reg(Space::Sh, r)).collect();
+        let ds_param_reg = 0x8C + ds_user;
+        let saved_ds: Vec<u32> = (0..ds.params()).map(|k| self.reg(Space::Sh, ds_param_reg + k)).collect();
+        let saved_prim = self.reg(Space::Uc, 0x242);
+        let (index_lo, index_hi) = args.index.map_or((0, 0), |(a, _)| (a as u32, (a >> 32) as u32));
+        let base_vertex = args.base_vertex.unwrap_or_else(|| (self.reg(Space::Uc, 0x24A).wrapping_add(self.reg(Space::Ctx, 0x102))) as i32);
+        let tgs_all = patches.div_ceil(ppt);
+        let per_pass = tess_tgs();
+        let mut tg = 0;
+        while tg < tgs_all {
+            let tgs = per_pass.min(tgs_all - tg);
+            let first = tg * ppt;
+            let n = (tgs * ppt).min(patches - first);
+            self.set_reg(Space::Sh, 0x20C, self.reg(Space::Sh, 0x148));
+            self.set_reg(Space::Sh, 0x20D, self.reg(Space::Sh, 0x149));
+            self.set_reg(Space::Sh, 0x212, self.reg(Space::Sh, 0x10A));
+            // RSRC2: scratch as the HS's, no user SGPRs or workgroup ids of the compute layout
+            // (the spec places them), LDS of 48 KiB (the translator's most).
+            self.set_reg(Space::Sh, 0x213, (hs_rsrc2 & 1) | 96 << 15);
+            self.set_reg(Space::Sh, 0x207, threads);
+            self.set_reg(Space::Sh, 0x208, 1);
+            self.set_reg(Space::Sh, 0x209, 1);
+            for i in 0..hs_user {
+                self.set_reg(Space::Sh, 0x240 + i, self.reg(Space::Sh, 0x10C + i));
+            }
+            for (k, v) in [first, n, index_lo, index_hi, base_vertex as u32].into_iter().enumerate() {
+                self.set_reg(Space::Sh, 0x240 + hs_user + k as u32, v);
+            }
+            let initiator = 1 | if wave == 32 { 1 << 15 } else { 0 };
+            if tess_passes() & 1 != 0 {
+                super::shaders::with_tess_pass(hs.pack(), || self.dispatch([tgs, 1, 1], initiator));
+            }
+            for (r, v) in cs_regs.iter().zip(&saved_cs) {
+                self.set_reg(Space::Sh, *r, *v);
+            }
+            // The DS over the pass's patches.
+            for (k, v) in [first, ring as u32, (ring >> 32) as u32].into_iter().take(saved_ds.len()).enumerate() {
+                self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
+            }
+            self.set_reg(Space::Uc, 0x242, (saved_prim & !0x3F) | 4);
+            let dargs = super::exec::DrawArgs { count: n * ds.verts_per_patch(), instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: None };
+            if tess_passes() & 2 != 0 {
+                super::shaders::with_tess_pass(ds.pack(), || self.draw_plain(dargs));
+            }
+            for (k, &v) in saved_ds.iter().enumerate() {
+                self.set_reg(Space::Sh, ds_param_reg + k as u32, v);
+            }
+            self.set_reg(Space::Uc, 0x242, saved_prim);
+            tg += tgs;
+        }
+    }
+
+    fn draw_plain(&mut self, args: super::exec::DrawArgs) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         let _detail = super::timeline::detail("record: draw wrapper");
         if super::frameprobe::on() && self.name == "gpu-gfx" {
@@ -8217,70 +8390,9 @@ impl Cp {
                 }
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
-                // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
-                // natively instead (not predicated draws): the translated queue is flushed first.
-                #[cfg(target_os = "linux")]
-                let (replaced, verify_gfx12) = {
-                    let native = if super::native_gfx::on() && h & 1 == 0 { super::native_gfx::draw(self, args.as_ref()) } else { None };
-                    if let Some(mut d) = native {
-                        if crate::native_vm::gfx_shadow::gfx12_active() {
-                            let surface = match d.targets.as_slice() {
-                                &[(i, ..)] => super::exec::draw::color_surface(self, i).ok().flatten(),
-                                _ => None,
-                            };
-                            if let (Some(e), Some(s)) = (self.exec.as_mut(), surface) {
-                                if e.native_gfx12_ok() && s.meta == 0 {
-                                    e.flush();
-                                    if !e.native_gfx12_ok() {
-                                        (false, false)
-                                    } else if crate::native_vm::gfx_shadow::gfx12_program_cert_candidate(&d) || super::images::target(&s).map(|t| e.claim_meta(t.key, s.meta, s.clear)).is_ok() {
-                                        if let Err(why) = crate::native_vm::gfx_shadow::gfx12_prepare_colour_target(&mut d, &s) {
-                                            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                            let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                            if n <= 4 || n.is_power_of_two() {
-                                                crate::info!("native gfx12 exact colour target refused ({n}x): {why}");
-                                            }
-                                            (false, false)
-                                        } else {
-                                            let replaced = crate::native_vm::gfx_shadow::replace(d);
-                                            (replaced, crate::native_vm::gfx_shadow::verify_pending())
-                                        }
-                                    } else {
-                                        (false, false)
-                                    }
-                                } else {
-                                    (false, false)
-                                }
-                            } else {
-                                (false, false)
-                            }
-                        } else {
-                            if let Some(e) = self.exec.as_mut() {
-                                e.flush();
-                            }
-                            (crate::native_vm::gfx_shadow::replace(d), false)
-                        }
-                    } else {
-                        (false, false)
-                    }
-                };
-                #[cfg(not(target_os = "linux"))]
-                let replaced = false;
                 match args {
-                    Some(_) if replaced => {}
                     Some(a) => {
                         self.draw(a);
-                        #[cfg(target_os = "linux")]
-                        if verify_gfx12 {
-                            if let Some(e) = self.exec.as_mut() {
-                                e.flush();
-                            }
-                            if crate::native_vm::gfx_shadow::verify_after() {
-                                // The sentinel comparison restored the original colour image.
-                                // Complete the guest's real translated draw before continuing.
-                                self.draw(a);
-                            }
-                        }
                         if super::capture::draw_dumps() || super::capture::watching() || super::capture::listed_draw(self) {
                             // Per-draw target dumps: complete the draw first.
                             if let Some(e) = self.exec.as_mut() {
@@ -9026,8 +9138,8 @@ impl Cp {
                 // its batch, and the next found that batch's effects pending and became one
                 // too: STAR WARS Galactic Racer's per-pass timestamps (draw, label, wait on
                 // the label, clock copy) made one batch per pass, ~370 a frame, 75 ms frames
-                // at the logos where the GPU was busy 27 ms. `DS_TS_COPY_NOW=0` reverts.
-                if matches!(src, 4 | 9) && ts_copy_now() {
+                // at the logos where the GPU was busy 27 ms.
+                if matches!(src, 4 | 9) {
                     let n = if wide { 8 } else { 4 };
                     super::fe2::c4_cp_target(dst_a, n);
                     let value = read();
@@ -10727,4 +10839,43 @@ mod memory_atomic_tests {
             assert!(!semaphore_take(a), "is one, however often stored");
         }
     }
+}
+
+/// Tessellated draws drawn (`Cp::draw_tess`) and refused.
+pub static TESS_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub static TESS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_TESS=1`: tessellated draws are drawn (`Cp::draw_tess`); otherwise skipped. Opt-in while
+/// the domain pass's positions are wrong (GT7's race, 2026-12-20: patches come out as huge quads
+/// over the camera, the cockpit seen without them).
+fn tess_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TESS").ok().as_deref() == Some("1"))
+}
+
+/// Patches the hull stage discards are left out (`DS_TESS_CULL=0`: drawn all the same).
+fn tess_cull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TESS_CULL").ok().as_deref() != Some("0"))
+}
+
+/// log2 of the hull stage's off-chip slot (`DS_TESS_SLOT_LOG2`, default 15: 32 KiB, where
+/// GT7's hull program writes its patch constants from the slot's end).
+fn tess_slot_log2() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_SLOT_LOG2").ok().and_then(|v| v.parse().ok()).filter(|v| (8..=20).contains(v)).unwrap_or(15))
+}
+
+/// Threadgroups per pass of a tessellated draw (`DS_TESS_TGS`, default 128: 4 MiB of off-chip
+/// slots at 32 KiB, within the rings titles allocate).
+fn tess_tgs() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_TGS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(128))
+}
+
+/// `DS_TESS_PASSES` (diagnosis): the passes of a tessellated draw run, 1 the hull pass, 2 the
+/// domain pass (default 3, both).
+fn tess_passes() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_TESS_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }

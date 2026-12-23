@@ -82,6 +82,12 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
                     nearly_full(buf);
                     return p;
                 }
+                // (Another thread's packet took the place between the two reads.)
+                static MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let met = MET.fetch_add(1, Ordering::Relaxed) + 1;
+                if met.is_power_of_two() {
+                    crate::info!("agc: threads met while appending to one command buffer ({buf:#x}): {met} times so far");
+                }
                 continue;
             }
             if asked == 4 {
@@ -138,7 +144,7 @@ fn out_of_space_census(buf: u64, n: u32, why: &str) {
     let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     let mut a = bottom;
     let mut bad = 0u64;
-    while a + 4 <= up && crate::gpu::cp::guest_readable(a, 4) {
+    while a + 4 <= up && crate::mem::guest_readable(a, 4) {
         let h = unsafe { rd32(a) };
         let size = if h >> 30 == 3 { ((h >> 16) & 0x3FFF) as u64 + 2 } else { 1 };
         let key = if h >> 30 != 3 {
@@ -181,28 +187,18 @@ pub const fn pm4_hdr(opcode: u32, count: u32, compute: bool) -> u32 {
 // ---------------------------------------------------------------------------
 // Register defaults
 
-/// ShaderRegister offset convention: dword index within the register's
-/// space (context 0x28000, SH 0xB000, uconfig 0x30000).
-pub fn reg_index(addr: u32) -> u32 {
-    match addr {
-        0x28000..=0x2FFFF => (addr - 0x28000) / 4,
-        0xB000..=0xBFFF => (addr - 0xB000) / 4,
-        0x30000..=0x3FFFF => (addr - 0x30000) / 4,
-        _ => addr / 4,
-    }
-}
-
 /// Builds a RegisterDefaults structure in guest memory mirroring the system
 /// library's shape: {tbl0..tbl3: ShaderRegister**, u32 counts[4],
 /// types: {u32 id, u32 loc, u32 0}*, u32 count}, loc = (pointer index << 2) | table
 /// plus run-shape bits (served verbatim).
 /// Pointer slots without a known entry are NULL (the title treats them as absent).
-fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
+fn build_defaults(defs: &[super::agc_defaults::Def], version: u32, what: &str) -> u64 {
+    let defs: Vec<&super::agc_defaults::Def> = defs.iter().map(|d| d.for_version(version)).collect();
     let s = crate::mem::arena_alloc(0x40, 8);
     unsafe {
         std::ptr::write_bytes(s as *mut u8, 0, 0x40);
         for table in 0..4u32 {
-            let ds: Vec<&super::agc_defaults::Def> = defs.iter().filter(|d| d.table() == table).collect();
+            let ds: Vec<&super::agc_defaults::Def> = defs.iter().copied().filter(|d| d.table() == table).collect();
             let slots = ds.iter().map(|d| d.index() + 1).max().unwrap_or(0);
             if slots == 0 {
                 continue;
@@ -540,12 +536,12 @@ sysv! {
     }
     fn sceAgcGetRegisterDefaults2(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, &format!("public (v{version})")); }
+        if g.0 == 0 { g.0 = build_defaults(super::agc_defaults::PUBLIC, version, &format!("public (v{version})")); }
         g.0
     }
     fn sceAgcGetRegisterDefaults2Internal(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
-        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, &format!("internal (v{version})")); }
+        if g.1 == 0 { g.1 = build_defaults(super::agc_defaults::INTERNAL, version, &format!("internal (v{version})")); }
         g.1
     }
     /// Base PS5 (see sceKernelIsTrinityMode).
@@ -612,13 +608,8 @@ sysv! {
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr) as usize;
-                    let extent = guest_gpu::shader_metadata::registered_shader_code_extent(size);
                     let instance_slot = instance_offset_slot_of(h, stage);
-                    if !crate::gpu::backend::register_shader_code(addr, extent, || {
-                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
-                    }) {
-                        return ERR_INVALID_SHADER_PROGRAM;
-                    }
+                    guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }

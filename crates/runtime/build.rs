@@ -1,7 +1,44 @@
 // The program icon (`link_icon`), shared with the launcher's build script.
 include!("../icon_res.rs");
 
+// Bake the inventory into the test binary. Tests also run outside the
+// build container, where CARGO_MANIFEST_DIR no longer names the source.
+fn translator_settings(dir: &std::path::Path, keys: &mut std::collections::BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            if !path.ends_with("bin") && !path.ends_with("conformance") {
+                translator_settings(&path, keys);
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("capture.rs") {
+            // Include switch literals passed to helpers, too. capture.rs
+            // constructs standalone replay specs, outside runtime translation.
+            let src = std::fs::read_to_string(&path).unwrap();
+            // A computed name would escape the literal inventory. Let the
+            // test flag it for review without breaking non-test builds.
+            for call in ["env::var(", "env::var_os("] {
+                for rest in src.split(call).skip(1) {
+                    if !rest.trim_start().starts_with('"') {
+                        keys.insert(format!("nonliteral:{}", path.display()));
+                    }
+                }
+            }
+            for key in src.split('"') {
+                if (key.starts_with("DS_") || key.starts_with("RDNA_")) && key != "DS_" && key != "RDNA_"
+                    && key.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                {
+                    keys.insert(key.to_owned());
+                }
+            }
+        }
+    }
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=../rdna/src");
+    let mut keys = std::collections::BTreeSet::new();
+    translator_settings(std::path::Path::new("../rdna/src"), &mut keys);
+    println!("cargo:rustc-env=PRISM5_TRANSLATOR_SETTINGS={}", keys.into_iter().collect::<Vec<_>>().join(","));
     use std::hash::{Hash, Hasher};
 
     let mut graphics_contract = std::collections::hash_map::DefaultHasher::new();
@@ -46,6 +83,12 @@ fn main() {
         .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("version = \"").and_then(|v| v.strip_suffix('"'))))
         .expect("[workspace.package] version");
     println!("cargo:rustc-env=PRISM5_VERSION={version}");
+    // The commit this was built from, as the build script names it (`PRISM5_COMMIT`; "-dirty" with
+    // uncommitted changes): another commit compiles this crate anew, whatever the files' times say.
+    println!("cargo:rerun-if-env-changed=PRISM5_COMMIT");
+    let commit = std::env::var("PRISM5_COMMIT").unwrap_or_default();
+    assert!(commit.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'), "PRISM5_COMMIT={commit}");
+    println!("cargo:rustc-env=PRISM5_COMMIT={}", if commit.is_empty() { "unknown" } else { &commit });
     // Keep bottom-up allocations (heaps, stacks) in the low 4 GiB so the guest
     // address range (16 GiB .. 8 TiB) can be reserved at startup. Image ASLR stays on.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

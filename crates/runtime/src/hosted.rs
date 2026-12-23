@@ -1675,7 +1675,7 @@ fn held_test() -> Result<String, String> {
 }
 
 /// Section-backed memory's write tracking through the host
-/// (`gpu::resident::take_written`): a take reports new pages and arms them
+/// (`crate::pagetrack::take_written`): a take reports new pages and arms them
 /// through the host; writes (one from code that keeps values below its
 /// stack pointer) are answered by the host, the values intact, nothing
 /// passed on to prism5, and each written page is reported by the next take
@@ -1691,7 +1691,7 @@ fn tracking_test() -> Result<String, String> {
     let mut out = Vec::new();
     let mut take = |what: &str, want: &[u64]| -> Result<(), String> {
         out.clear();
-        crate::gpu::resident::take_written(a, PAGES * PAGE, &mut out).ok_or("a take failed")?;
+        crate::pagetrack::take_written(a, PAGES * PAGE, &mut out).ok_or("a take failed")?;
         let want: Vec<u64> = want.iter().map(|k| a + k * PAGE).collect();
         if out != want {
             return Err(format!("{what}: a take reported {:?} (pages), not {:?}", out.iter().map(|p| (p - a) / PAGE).collect::<Vec<_>>(), want.iter().map(|p| (p - a) / PAGE).collect::<Vec<_>>()));

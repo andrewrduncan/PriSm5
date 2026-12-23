@@ -93,17 +93,6 @@ static ARRAY_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
 /// out (100 ms).
 static READ_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-// The generated fast path can compare only Vulkan's global completion word.
-// Once native raw writes are possible, always take the full ticket-set path.
-pub fn native_raw_submitted() {
-    // MAX is outside guest memory, so the generated address comparison
-    // always goes to read_wait even if a concurrent first read resets
-    // ARRAY_SEQ. ARRAY itself is initialized only from zero.
-    if ARRAY.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
-        ARRAY_SEQ.store(u64::MAX, Ordering::Release);
-    }
-}
-
 fn pending(base: u64, size: u64) -> Option<gpu_backend::TicketSet> {
     crate::gpu::backend::on_backend!(b => gpu_backend::Backend::pending_writer(b, gpu_backend::GuestRange { start: base, size }))
 }
@@ -217,18 +206,18 @@ const READ_PASS_SLOT: [Option<u64>; 7] = [None, Some(1), Some(0), Some(2), Some(
 static MASK_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn rd32(a: u64) -> Option<u32> {
-    crate::gpu::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    crate::mem::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
 }
 
 fn rd64(a: u64) -> Option<u64> {
-    crate::gpu::cp::guest_readable(a, 8).then(|| unsafe { std::ptr::read_volatile(a as *const u64) })
+    crate::mem::guest_readable(a, 8).then(|| unsafe { std::ptr::read_volatile(a as *const u64) })
 }
 
 /// The view masks of `set` in `ctx`'s table at `slots`: (address, bytes) each, and the set's
 /// object count.
 fn masks_of(set: u64, ctx: u64, slots: &[Option<u64>]) -> (Vec<(u64, u64)>, u64) {
     let (Some(objs), Some(idx), Some(tab)) = (rd64(set + 0x38), rd32(set + 0x198), rd64(ctx + 0x58)) else { return (Vec::new(), 0) };
-    if objs == 0 || tab == 0 || !crate::gpu::cp::guest_readable(objs + 100, 2) {
+    if objs == 0 || tab == 0 || !crate::mem::guest_readable(objs + 100, 2) {
         return (Vec::new(), 0);
     }
     let count = unsafe { std::ptr::read_volatile((objs + 100) as *const u16) } as u64;
@@ -444,7 +433,7 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
 
 /// Whether the `n` bytes at `m` (at most 8 KiB) are all zero, read in place.
 fn bytes_blank(m: u64, n: u64) -> bool {
-    if n == 0 || n > 8192 || !crate::gpu::cp::guest_readable(m, n) {
+    if n == 0 || n > 8192 || !crate::mem::guest_readable(m, n) {
         return false;
     }
     let b = unsafe { std::slice::from_raw_parts(m as *const u8, n as usize) };
@@ -457,7 +446,7 @@ fn mask_blank(m: u64, count: u64) -> bool {
         return false;
     }
     let words = count.div_ceil(64) as usize;
-    if !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
+    if !crate::mem::guest_readable(m, 8 * words as u64) {
         return false;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
@@ -476,7 +465,7 @@ static MASK_CMP_DRAW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn mask_words(m: u64, count: u64) -> Option<Vec<u64>> {
     let words = count.div_ceil(64) as usize;
-    if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
+    if words == 0 || !crate::mem::guest_readable(m, 8 * words as u64) {
         return None;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
@@ -485,7 +474,7 @@ fn mask_words(m: u64, count: u64) -> Option<Vec<u64>> {
 
 fn mask_bits(m: u64, count: u64) -> u64 {
     let words = count.div_ceil(64) as usize;
-    if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
+    if words == 0 || !crate::mem::guest_readable(m, 8 * words as u64) {
         return 0;
     }
     let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };

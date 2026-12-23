@@ -150,7 +150,7 @@ fn bind_draw(c: Cmd, p: &Built<Pipeline, PipelineLayout, BindLayout>, verts: &Ow
 fn color_pass(c: Cmd, t: &Target, clear: [f32; 4], depth: Option<(&Target, f32, u32)>) {
     let colors = [Some(ColorAttachment { view: t.view, load: LoadOp::Clear, clear: ClearColor::Float(clear) })];
     let depth = depth.map(|(d, z, s)| DepthAttachment { view: d.view, load: LoadOp::Clear, clear_depth: z, clear_stencil: s, depth: d.format != Format::S8_UINT, stencil: d.format.has_stencil() });
-    M::begin_rendering(c, &RenderingDesc { colors: &colors, depth, area: Rect { x: 0, y: 0, width: t.w, height: t.h } });
+    M::begin_rendering(c, &RenderingDesc { colors: &colors, depth, area: Rect { x: 0, y: 0, width: t.w, height: t.h }, layers: 1 });
 }
 
 fn px(b: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
@@ -447,7 +447,7 @@ fn clears_inside_a_pass() {
         db = Some(depth.read_back(c, Aspects::DEPTH, 4));
         // A clear of a render area smaller than the target.
         let colors = [Some(ColorAttachment { view: color.view, load: LoadOp::Clear, clear: ClearColor::Float(GREEN) })];
-        M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 16, y: 16, width: 16, height: 16 } });
+        M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 16, y: 16, width: 16, height: 16 }, layers: 1 });
         M::end_rendering(c);
         area = Some(color.read_back(c, Aspects::COLOR, 4));
     });
@@ -629,7 +629,7 @@ fn per_vertex_mesh_route() {
         one_shot(|c| {
             let clear = ClearColor::Float([-7.0; 4]);
             let colors = [Some(ColorAttachment { view: t[0].view, load: LoadOp::Clear, clear }), Some(ColorAttachment { view: t[1].view, load: LoadOp::Clear, clear })];
-            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h }, layers: 1 });
             M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
             M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
             M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
@@ -691,7 +691,7 @@ fn clip_distances_in_both_routes() {
         one_shot(|c| {
             let clear = ClearColor::Float([-7.0; 4]);
             let colors = [Some(ColorAttachment { view: t[0].view, load: LoadOp::Clear, clear }), Some(ColorAttachment { view: t[1].view, load: LoadOp::Clear, clear })];
-            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h }, layers: 1 });
             M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
             M::push_bindings(c, BindPoint::Graphics, p.layout, &[(0, DescKind::StorageBuffer, M::buffer_range(v.buffer, 0, v.size))], &[]);
             M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
@@ -898,7 +898,7 @@ fn ngg_triangle(distance: bool) {
             let bound: Vec<_> = bindings.iter().map(|b| (b.binding, DescKind::StorageBuffer, M::buffer_range(zeros.buffer, 0, zeros.size))).collect();
             M::push_bindings(c, BindPoint::Graphics, p.layout, &bound, &[]);
             // (First vertex 0, 3 input points, first instance 0, 3 points a subgroup.)
-            let words: Vec<u8> = [0u32, 3, 0, 3].iter().flat_map(|x| x.to_le_bytes()).collect();
+            let words: Vec<u8> = [0u32, 3, 0, 3, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
             M::push_constants(c, p.layout, ShaderStages::MESH, NGG_PUSH_OFFSET, &words);
             M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
             M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });

@@ -5,8 +5,13 @@ use ::platform::guestmem::{ChangeKind, MapEvent, MemoryLogLevel, UnmapEvent, VmO
 #[cfg(test)]
 use ::platform::guestmem::{EventStamp, Vma};
 
+use crate::gpu::backend::on_memory;
+use gpu_backend::{Backend, Backing, GuestRange, RemapKind};
+
 pub struct RuntimeVmObserver;
 pub(crate) static VM_OBSERVER: RuntimeVmObserver = RuntimeVmObserver;
+
+fn range(start: u64, size: u64) -> GuestRange { GuestRange { start, size } }
 
 /// Translate a synchronous platform event into the backend's guest-only vocabulary. Keep the
 /// old backing and generation on pre-unmap notifications, even if that VA is later reused.
@@ -86,33 +91,33 @@ fn record_mapping_event(event: impl FnOnce() -> RecordedEvent) {
 
 impl VmObserver for RuntimeVmObserver {
     #[cfg(unix)]
-    type ChangeGuard = crate::gpu::resident::RemapGuard;
+    type ChangeGuard = crate::remapgate::RemapGuard;
     #[cfg(windows)]
     type ChangeGuard = parking_lot::RwLockWriteGuard<'static, ()>;
 
     fn track_remapped(&self, base: u64, len: u64, kind: ChangeKind) {
         let kind = match kind {
-            ChangeKind::Commit => crate::gpu::track::REMAP_COMMIT,
-            ChangeKind::Decommit => crate::gpu::track::REMAP_DECOMMIT,
-            ChangeKind::Protect => crate::gpu::track::REMAP_PROTECT,
+            ChangeKind::Commit => RemapKind::Commit,
+            ChangeKind::Decommit => RemapKind::Decommit,
+            ChangeKind::Protect => RemapKind::Protect,
         };
-        crate::gpu::track::remapped(base, len, kind);
+        on_memory!(b => b.remapped(range(base, len), kind));
     }
 
     #[track_caller]
     fn changing(&self, base: u64, len: u64) -> Self::ChangeGuard {
-        let guard = crate::gpu::resident::remap_guard_for(base, len);
+        let guard = crate::remapgate::remap_guard_for(base, len);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::before_remap(base, len);
         guard
     }
 
     fn settled(&self, base: u64, len: u64) {
-        crate::gpu::resident::settled(base, len);
+        crate::pagetrack::settled(base, len);
     }
 
     fn import_in_use(&self, base: u64, len: u64) -> bool {
-        crate::gpu::imports_may_cover(base, len)
+        on_memory!(b => b.imports(range(base, len)))
     }
 
     fn import_in_use_in(&self, base: u64, len: u64, slot: u8) -> bool {
@@ -120,19 +125,20 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn before_map_reuse(&self, base: u64, len: u64, direct: bool, off: u64) {
-        crate::gpu::dmempool::mapped_over_gpu_writes(base, len, direct, off);
+        let backing = if direct { Backing::Direct } else { Backing::Anonymous };
+        on_memory!(b => b.reusing(range(base, len), backing, off));
     }
 
     fn before_host_access(&self, base: u64, len: u64) {
-        crate::gpu::resident::release_range(base, len);
+        on_memory!(b => b.before_host_access(range(base, len)));
     }
 
     fn release_held(&self, base: u64, len: u64) {
-        crate::gpu::fe2::c4_release_sync(base, len, false);
+        on_memory!(b => b.release_held(range(base, len)));
     }
 
     fn drop_held(&self, base: u64, len: u64) {
-        crate::gpu::fe2::c4_drop_sync(base, len);
+        on_memory!(b => b.drop_held(range(base, len)));
     }
 
     fn disarm_hosted(&self, base: u64, len: u64) {
@@ -145,7 +151,7 @@ impl VmObserver for RuntimeVmObserver {
 
     fn recover_kernel_io(&self, base: u64, len: u64, into_guest: bool) {
         if into_guest {
-            crate::gpu::resident::disarm_for_host(base, len);
+            on_memory!(b => b.unprotect_for_host(range(base, len)));
         }
         crate::hostcensus::release(base, len);
         self.release_held(base, len);
@@ -153,11 +159,11 @@ impl VmObserver for RuntimeVmObserver {
     }
 
     fn take_written(&self, base: u64, len: u64, out: &mut Vec<u64>) -> Option<()> {
-        crate::gpu::resident::take_written(base, len, out)
+        crate::pagetrack::take_written(base, len, out)
     }
 
     fn host_wrote_pages(&self, pages: &[u64]) {
-        crate::gpu::zk::cpu_written(pages);
+        on_memory!(b => b.host_wrote_pages(pages));
     }
 
     fn force_hash_tracking(&self) -> bool {
@@ -262,14 +268,12 @@ impl VmObserver for RuntimeVmObserver {
         }
     }
 
-    fn view_census(&self) -> String { crate::gpu::resident::view_census() }
-    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::gpu::resident::describe(base, len) }
+    fn view_census(&self) -> String { crate::pagetrack::view_census() }
+    fn describe_tracking(&self, base: u64, len: u64) -> String { crate::pagetrack::describe(base, len) }
 
     fn mapped(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Mapped(event.into()));
-        #[cfg(target_os = "linux")]
-        crate::native_vm::mapped(&event);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::mapped(event.mapping.start, event.mapping.size, event.backing);
         crate::gpu::backend::on_backend!(b => gpu_backend::Backend::mapped(b, &backend_mapping(event)));
@@ -278,8 +282,6 @@ impl VmObserver for RuntimeVmObserver {
     fn unmapping(&self, event: MapEvent<'_>) {
         #[cfg(test)]
         record_mapping_event(|| RecordedEvent::Unmapping(event.into()));
-        #[cfg(target_os = "linux")]
-        crate::native_vm::unmapping(&event);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::unmapping(event.mapping.start, event.mapping.size);
         crate::gpu::backend::on_backend!(b => gpu_backend::Backend::unmapping(b, &gpu_backend::UnmapEvent { mapping: backend_mapping(event) }));
@@ -290,7 +292,7 @@ impl VmObserver for RuntimeVmObserver {
         record_mapping_event(|| RecordedEvent::Unmapped(event));
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::unmapped();
-        crate::gpu::dmempool::unmapped(event.start, event.end);
+        on_memory!(b => b.unmapped(range(event.start, event.end - event.start)));
     }
 
     fn protected(&self, event: MapEvent<'_>, old_prot: u32) {

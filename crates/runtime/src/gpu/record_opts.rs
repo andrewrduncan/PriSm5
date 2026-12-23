@@ -29,14 +29,6 @@ macro_rules! rec_switch {
     };
 }
 
-/// On by default (`DS_REC_PAGE_WORDS=0` turns it off): the GPU-written page map (`GpuPages`)
-/// marked and tested a 64-page word at a time instead of page by page. Same bits, same answers.
-#[inline]
-pub fn page_words() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_REC_PAGE_WORDS").ok().as_deref() != Some("0"))
-}
-
 rec_switch!(
     /// `DS_REC_COPY_RING=1`: the copy kernel's diagnostic ring of recent copies (`forward`)
     /// skipped when another recorder holds it, and the queue name not allocated per copy.

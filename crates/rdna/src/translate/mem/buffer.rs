@@ -173,6 +173,10 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
             check_rt_base(tr, v)?;
         }
         tr.rt_vsharp = Some(v);
+        if let Some(var) = tr.rt_missed {
+            let z = tr.u64c(0);
+            ok(tr.b.store(var, z, None, []))?;
+        }
     }
     let addr = buffer_addr(tr, ins, r)?;
     if let Some(v) = tr.rt_vsharp.filter(|_| !tr.page_runs.contains_key(&ins.pc) && tr.plan.resources[r].runtime) {
@@ -196,10 +200,21 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         tr.rt_word3 = Some(tr.sreg(ins.buf_srsrc() as u32 + 3)?);
     }
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
+    // (A run's lookup reports what it misses itself.)
+    let rt = tr.rt_vsharp.is_some() && !tr.page_runs.contains_key(&ins.pc);
     tr.rt_vsharp = None;
     tr.rt_span = None;
     tr.rt_word3 = None;
-    res
+    res?;
+    // Reads through pages the table does not map, past the V#'s first (`T::rt_missed`).
+    if let (true, Some(var)) = (rt, tr.rt_missed) {
+        let (u64t, b) = (tr.t.u64, tr.t.bool_);
+        let a = e(tr.b.load(u64t, None, var, None, []))?;
+        let z = tr.u64c(0);
+        let miss = e(tr.b.i_not_equal(b, None, a, z))?;
+        report_miss(tr, miss, a)?;
+    }
+    Ok(())
 }
 
 /// Whether a formatted buffer access's register values are integers (UINT, SINT; others are

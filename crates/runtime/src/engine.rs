@@ -389,7 +389,7 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
     if size == 0 || base == 0 {
         return;
     }
-    crate::gpu::images::stream_chunk_done(base + off, size as u64);
+    crate::gpu::backend::streamed(base + off, size as u64);
 }
 }
 

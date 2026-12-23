@@ -466,7 +466,7 @@ impl GpuBackend for Vulkan {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: a.clear_depth, stencil: a.clear_stencil } })
         });
-        let mut ri = vk::RenderingInfo::default().render_area(rect(d.area)).layer_count(1).color_attachments(&colors);
+        let mut ri = vk::RenderingInfo::default().render_area(rect(d.area)).layer_count(d.layers.max(1)).color_attachments(&colors);
         if let (Some(da), Some(a)) = (depth.as_ref(), d.depth) {
             if a.depth {
                 ri = ri.depth_attachment(da);

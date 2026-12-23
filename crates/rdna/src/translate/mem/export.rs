@@ -20,7 +20,18 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(nact, kill, merge, []))?;
         e(tr.b.begin_block(Some(kill)))?;
-        ok(tr.b.kill())?;
+        if crate::translate::pops_ordered(tr) {
+            // In an ordered critical section (`pops_ordered`) the fragment must reach the section's
+            // end at the return: it is demoted (its outputs and stores dropped) and runs on, not
+            // killed. (rspirv's demote ends its block; the instruction does not, so it goes in raw.)
+            tr.b.extension("SPV_EXT_demote_to_helper_invocation");
+            tr.b.capability(spirv::Capability::DemoteToHelperInvocation);
+            let demote = rspirv::dr::Instruction::new(spirv::Op::DemoteToHelperInvocation, None, None, vec![]);
+            ok(tr.b.insert_into_block(rspirv::dr::InsertPoint::End, demote))?;
+            ok(tr.b.branch(merge))?;
+        } else {
+            ok(tr.b.kill())?;
+        }
         e(tr.b.begin_block(Some(merge)))?;
     }
     match tgt {
@@ -283,6 +294,25 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         }
         13..=15 => {
             let x = tr.spec.pos_xform;
+            if tgt == 13 && x & crate::translate::POS_LAYER != 0 {
+                // The miscellaneous vector: the layer in the third word's bits [10:0].
+                if en >> 2 & 1 != 0 {
+                    let var = match tr.out_layer {
+                        Some(v) => v,
+                        None => {
+                            let v = tr.output(tr.t.u32, Some(BuiltIn::Layer), None);
+                            tr.out_layer = Some(v);
+                            v
+                        }
+                    };
+                    let mask = tr.u(0x7FF);
+                    let z = tr.u(0);
+                    let l = e(tr.b.bitwise_and(tr.t.u32, None, vals[2], mask))?;
+                    let l = e(tr.b.select(tr.t.u32, None, act, l, z))?;
+                    ok(tr.b.store(var, l, None, []))?;
+                }
+                return Ok(());
+            }
             let Some(first) = crate::translate::clip_export(x, tgt - 12) else {
                 tr.warn(format!("export to pos{} ignored", tgt - 12));
                 return Ok(());

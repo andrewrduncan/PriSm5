@@ -455,6 +455,13 @@ pub mod mark {
     pub const RUN: u64 = 7;
     /// Where a command buffer begins (value 0) and ends (1).
     pub const EDGE: u64 = 8;
+    /// Work of the runtime's own beside the guest's commands: which (`OWN_WORK`).
+    pub const OWN: u64 = 9;
+    pub const OWN_WRITE_BACK: u64 = 0;
+    pub const OWN_ZERO_STORE: u64 = 1;
+    pub const OWN_PAGE_TABLE: u64 = 2;
+    /// `OWN`'s names, by value.
+    pub const OWN_WORK: [&str; 3] = ["the mirror's write-back", "a zero store", "a page table update"];
 }
 
 // ---- memory ----
