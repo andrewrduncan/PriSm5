@@ -3237,7 +3237,8 @@ static FMT_FAILED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex:
 /// variant, specialized keys queued, made, ns making them, failed, first
 /// uses made in place (no run-time variant ready), run-time variants still
 /// compiling ahead, run-time variants made from the store, run-time variants made where the
-/// dispatch stands (`one_run_time_form`), specialized keys no longer asked for].
+/// dispatch stands (`one_run_time_form`), specialized keys no longer asked for, run-time variants translated there
+/// and found too large].
 struct FmtJob {
     addr: u64,
     code: u64,
@@ -3251,7 +3252,7 @@ struct FmtJob {
 static FMT_JOBS: Mutex<std::collections::VecDeque<FmtJob>> = Mutex::new(std::collections::VecDeque::new());
 static FMT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static FMT_WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FMT_STATS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static FMT_STATS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// Whether a specialized key is being made in the background.
 fn fmt_pending(plan_key: u64, spec_hash: u64) -> bool {
@@ -3404,6 +3405,7 @@ fn one_run_time_form(key_spec: &Spec, code: u64, plan_key: u64, spec_hash: u64, 
     spec.code_base = code_base;
     let t = translate_kept(addr, insts, plan, plan_key, h, &spec, rt).ok()?;
     if !about_as_large(t.spirv_words, other) {
+        FMT_STATS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     FMT_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3490,7 +3492,7 @@ pub fn fmt_line() -> String {
         return String::new();
     }
     format!(
-        "    compute keys specialized to one format, first uses: {} made in the background ({} made, {:.1} s; {} failed; {} pending now), {} preparations ran the run-time variant meanwhile ({} of them with its pipeline still compiling ahead; {} first uses made it from the store; {} waited for it as a large program's one run-time form; {} specialized ones left out, a second format met); {} made in place (no run-time variant)\n",
+        "    compute keys specialized to one format, first uses: {} made in the background ({} made, {:.1} s; {} failed; {} pending now), {} preparations ran the run-time variant meanwhile ({} of them with its pipeline still compiling ahead; {} first uses made it from the store; {} waited for it as a large program's one run-time form, {} found it too large; {} specialized ones left out, a second format met); {} made in place (no run-time variant)\n",
         v[1],
         v[2],
         v[3] as f64 / 1e9,
@@ -3500,6 +3502,7 @@ pub fn fmt_line() -> String {
         v[6],
         v[7],
         v[8],
+        v[10],
         v[9],
         v[5]
     )
