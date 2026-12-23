@@ -313,8 +313,10 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
         return Ok(m);
     }
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
+    let mut past = false;
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-        if ctx().past_budget(ty, req.size) && super::images::past_budget_to_system() {
+        past = ctx().past_budget(ty, req.size);
+        if past && super::images::past_budget_to_system() {
             let m = system(req);
             // (No room there either: the last of video memory rather than an image not made. Not
             // through `Ctx::refuse_alloc`: the request past the budget has just opened its window,
@@ -332,8 +334,17 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
             return r;
         }
     }
-    let memory = match ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-        Ok(m) => m,
+    // (Another's request past the budget may have opened the window too: a target it does not
+    // send to system memory is not refused by it either.)
+    let keeps = past || !super::images::past_budget_to_system();
+    let memory = match if keeps { ctx().alloc_past_budget(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) } else { ctx().alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) } {
+        Ok(m) => {
+            if past {
+                KEPT_PAST[0].fetch_add(1, Relaxed);
+                KEPT_PAST[1].fetch_add(req.size, Relaxed);
+            }
+            m
+        }
         Err(e) => return system(req).ok_or(e),
     };
     STATS[9].fetch_add(1, Relaxed);
@@ -343,6 +354,9 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
     Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
 }
+
+/// [images that kept video memory past the budget (`Ctx::alloc_past_budget`), their bytes].
+static KEPT_PAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [images made out of video memory's floor, their bytes, refused there].
 static IN_FLOOR: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -653,7 +667,7 @@ pub fn status() -> String {
     let used: u64 = slabs.iter().map(|s| s.used).sum();
     let hole = slabs.iter().flat_map(|s| s.free.iter().map(|f| f.1)).max().unwrap_or(0);
     format!(
-        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}; out of video memory's floor: [images, bytes, refused] {:?}",
+        "image memory: {} images in {} slabs of {} MiB ({} MiB, {} MiB of it used, largest hole {} MiB; {} spare), {} with their own ({} MiB; {} MiB kept of freed ones, {} images took such memory ({} MiB), {} given back); slabs made {} ({} on the thread that needed one, {} ms; the helper's {} ms), freed {}; allocations of their own {} ({} ms); the driver required one of their own for {} images, preferred it for {}; out of video memory's floor: [images, bytes, refused] {:?}; kept video memory past the budget: [images, bytes] {:?}",
         st[0],
         slabs.len(),
         slab_size() >> 20,
@@ -676,7 +690,8 @@ pub fn status() -> String {
         st[10] / 1_000_000,
         DEDICATED[0].load(Relaxed),
         DEDICATED[1].load(Relaxed),
-        IN_FLOOR.each_ref().map(|c| c.load(Relaxed))
+        IN_FLOOR.each_ref().map(|c| c.load(Relaxed)),
+        KEPT_PAST.each_ref().map(|c| c.load(Relaxed))
     )
 }
 

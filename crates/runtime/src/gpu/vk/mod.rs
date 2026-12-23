@@ -1952,8 +1952,7 @@ impl Ctx {
         if !self.in_main_heap(ty) {
             return None;
         }
-        let failed = GATE_FAILED_MS.load(Relaxed);
-        if failed != 0 && gate_clock_ms() < failed + GATE_MS && gate_refuses(size) {
+        if gate_refuses_after(size, true) {
             return Some("refused: video memory ran out moments ago, or DS_SIM_VRAM_MIB");
         }
         if self.sim_alloc_fails(ty, size) {
@@ -2583,13 +2582,45 @@ fn gate_clock_ms() -> u64 {
 
 /// Whether the refusal window refuses a video-memory request of `size` bytes now (counted).
 pub fn gate_refuses(size: u64) -> bool {
+    gate_refuses_after(size, false)
+}
+
+/// `gate_refuses`; with `failures_only` for one that may go past this process's budget: only within
+/// the window of a failure (the driver's or `DS_SIM_VRAM_MIB`'s), not of a request past the budget.
+fn gate_refuses_after(size: u64, failures_only: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let at = GATE_AT_MS.load(Relaxed);
-    if at == 0 || size < GATE_SIZE.load(Relaxed) || gate_clock_ms() >= at + GATE_MS {
-        return false;
+    let refused = window_refuses([GATE_AT_MS.load(Relaxed), GATE_FAILED_MS.load(Relaxed)], GATE_SIZE.load(Relaxed), gate_clock_ms(), size, failures_only);
+    if refused {
+        GATE_STATS[0].fetch_add(1, Relaxed);
     }
-    GATE_STATS[0].fetch_add(1, Relaxed);
-    true
+    refused
+}
+
+/// The window's rule: `[opened, last failure]` in ms (0: never), the least size it was opened with.
+fn window_refuses([at, failed]: [u64; 2], least: u64, now: u64, size: u64, failures_only: bool) -> bool {
+    let within = |t: u64| t != 0 && now < t + GATE_MS;
+    within(at) && size >= least && (!failures_only || within(failed))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{window_refuses, GATE_MS};
+
+    /// A request past the budget opens the window with its own size: one that may go past the
+    /// budget is not refused by it, one that may not is; a failure refuses both.
+    #[test]
+    fn an_image_that_keeps_video_memory_is_not_refused_for_the_budget() {
+        let (size, now) = (32 << 20, 1000);
+        let budget = [now, 0];
+        assert!(window_refuses(budget, size, now, size, false));
+        assert!(!window_refuses(budget, size, now, size, true));
+        let failure = [now, now];
+        assert!(window_refuses(failure, size, now, size, true));
+        assert!(!window_refuses(failure, size, now, size - 1, true), "a smaller one is asked for");
+        assert!(!window_refuses(failure, size, now + GATE_MS, size, true), "over");
+        assert!(!window_refuses([now + GATE_MS, now], size, now + GATE_MS, size, true), "opened again by the budget only");
+        assert!(!window_refuses([0, 0], u64::MAX, 1, size, false), "never opened");
+    }
 }
 
 /// The status line of failed and refused video-memory requests ("" with none).
@@ -3130,7 +3161,27 @@ impl Ctx {
     #[track_caller]
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
-        if self.refuse_alloc(ty, req.size) {
+        self.alloc_unless(req, ty, self.refuse_alloc(ty, req.size))
+    }
+
+    /// Video memory for an image that keeps it past this process's budget
+    /// (`images::past_budget_to_system` says no): only the driver's own failure moments ago (or
+    /// `DS_SIM_VRAM_MIB`'s) refuses it. `past_budget`, asked just before, has opened the refusal
+    /// window with this very size, which refused every such image: it went to system memory.
+    #[track_caller]
+    pub fn alloc_past_budget(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
+        let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
+        let mut refused = self.in_main_heap(ty) && gate_refuses_after(req.size, true);
+        if !refused && self.sim_alloc_fails(ty, req.size) {
+            self.note_alloc_fail(ty, req.size);
+            refused = true;
+        }
+        self.alloc_unless(req, ty, refused)
+    }
+
+    #[track_caller]
+    fn alloc_unless(&self, req: vk::MemoryRequirements, ty: u32, refused: bool) -> Result<vk::DeviceMemory, String> {
+        if refused {
             return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
         }
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
