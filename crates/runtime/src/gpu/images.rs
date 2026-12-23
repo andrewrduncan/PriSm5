@@ -3598,6 +3598,69 @@ fn write_back_refused(newer: bool, kind: bool, bytes: u64, same: bool) -> Option
     }
 }
 
+/// A GPU-written image as `superseded_among` weighs it: its memory [base, end), the frame draws
+/// last wrote it, the frame it was last used, whether GPU work wrote blocks of it through views.
+#[derive(Clone, Copy)]
+struct SupersedeSpan {
+    base: u64,
+    end: u64,
+    drawn: u64,
+    used: u64,
+    parts: bool,
+}
+
+/// The GPU-written images (indices into `v`) unused for `age` flips that another image written
+/// after their last use covers: whole (`whole`), their content gone from their memory, so that
+/// dropping them loses nothing; over a part only, the rest is still theirs and only the card holds
+/// it, and those stay. Without `whole` any overlap is enough (`Images::retire`'s large targets,
+/// whose memory the title has taken for targets of another shape). (Until 2026-12-23 eviction
+/// took any overlap too, spans being upper bounds even none: a title's colour tables, written
+/// once, went beside images written each frame, and came back as zeros.)
+fn superseded_among(v: &[SupersedeSpan], frame: u64, age: u64, whole: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..v.len()).collect();
+    order.sort_unstable_by_key(|&i| (v[i].base, std::cmp::Reverse(v[i].end)));
+    let mut out = Vec::new();
+    for (n, &a) in order.iter().enumerate() {
+        let x = v[a];
+        if x.parts || frame.saturating_sub(x.used) < age {
+            continue;
+        }
+        // (Those covering it begin at or before it: earlier in the order, or at its base.)
+        let covered = order[..n].iter().chain(order[n + 1..].iter().take_while(|&&b| v[b].base == x.base)).any(|&b| {
+            let y = v[b];
+            y.base <= x.base && x.end <= y.end && y.drawn > x.used
+        }) || (!whole && v.iter().enumerate().any(|(b, y)| b != a && y.base < x.end && x.base < y.end && y.drawn > x.used));
+        if covered {
+            out.push(a);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn only_images_written_over_whole_are_superseded() {
+    let s = |base: u64, end: u64, drawn: u64, used: u64| SupersedeSpan { base, end, drawn, used, parts: false };
+    // A one-row table written once at frame 10, beside a grid written each frame up to 100.
+    let v = [s(0x1000, 0x1600, 10, 10), s(0x1400, 0x9000, 100, 100)];
+    assert!(superseded_among(&v, 120, 4, true).is_empty(), "the grid's span over the table's tail: the table stays");
+    // An older target that a newer one covers whole.
+    let v = [s(0x1000, 0x2000, 10, 10), s(0x0800, 0x3000, 100, 100)];
+    assert_eq!(superseded_among(&v, 120, 4, true), vec![0]);
+    // Covered by one beginning at the same base and larger.
+    let v = [s(0x1000, 0x2000, 10, 10), s(0x1000, 0x4000, 100, 100)];
+    assert_eq!(superseded_among(&v, 120, 4, true), vec![0]);
+    // Not when the covering one was written before its last use, nor used within `age`.
+    assert!(superseded_among(&[s(0x1000, 0x2000, 10, 50), s(0x800, 0x3000, 40, 40)], 120, 4, true).is_empty());
+    assert!(superseded_among(&[s(0x1000, 0x2000, 10, 118), s(0x800, 0x3000, 119, 119)], 120, 4, true).is_empty());
+    // Nor one holding blocks written through views.
+    assert!(superseded_among(&[SupersedeSpan { parts: true, ..s(0x1000, 0x2000, 10, 10) }, s(0x800, 0x3000, 100, 100)], 120, 4, true).is_empty());
+    // Two parts written over by two others, neither whole: stays (only the card holds the joint).
+    assert!(superseded_among(&[s(0x1000, 0x3000, 10, 10), s(0x800, 0x2000, 100, 100), s(0x2000, 0x4000, 100, 100)], 120, 4, true).is_empty());
+    // Retiring large targets: any overlap, as before.
+    assert_eq!(superseded_among(&[s(0x1000, 0x1600, 10, 10), s(0x1400, 0x9000, 100, 100)], 120, 4, false), vec![0]);
+}
+
 /// Whether the guest bytes at `base` (its write-back range `len`) still hash as `base_line` (their
 /// length and `whole_hash` when the image became the GPU's): no baseline, or a range past it, is
 /// not unchanged.
@@ -14675,14 +14738,14 @@ impl Images {
     /// alone (a level load's data drawn much later, `EVICT_AGE`), not one with GPU-written
     /// blocks (`gpu_parts`), not one whose overlapping images only read it.
     fn superseded(&self, frame: u64) -> Vec<(u64, ImageKey)> {
-        self.superseded_for(frame, if under_pressure() { SUPERSEDED_AGE_PRESSURE } else { EVICT_AGE })
+        self.superseded_for(frame, if under_pressure() { SUPERSEDED_AGE_PRESSURE } else { EVICT_AGE }, true)
     }
 
     /// Drops the large images `superseded_for` `RETIRE_AGE` flips: their memory goes to the
     /// targets the title makes next (`slab::keeping`). At most `RETIRE_MAX` bytes.
     fn retire(&mut self, frame: u64) -> Vec<Evicted> {
         let (mut out, mut bytes) = (Vec::new(), 0u64);
-        let waiting = self.superseded_for(frame, MOVED_AGE);
+        let waiting = self.superseded_for(frame, MOVED_AGE, false);
         let held: u64 = waiting.iter().filter_map(|(_, k)| self.map.get(k)).map(|i| i.bytes).filter(|&b| b >= RETIRE_FROM).sum();
         let age = retire_age(held);
         for (_, k) in waiting.into_iter().filter(|&(used, _)| frame.saturating_sub(used) >= age) {
@@ -14704,7 +14767,7 @@ impl Images {
     /// full, the log).
     fn large_line(&self, frame: u64) -> String {
         const AGES: [u64; 5] = [2, 10, 30, 120, u64::MAX];
-        let over: std::collections::HashSet<ImageKey> = self.superseded_for(frame, 0).into_iter().map(|(_, k)| k).collect();
+        let over: std::collections::HashSet<ImageKey> = self.superseded_for(frame, 0, false).into_iter().map(|(_, k)| k).collect();
         // [images, MiB, of them written over since, MiB] per age.
         let mut t = [[0u64; 4]; AGES.len()];
         let mut rest = [0u64; 2];
@@ -14743,8 +14806,9 @@ impl Images {
         format!("large GPU-written images by last use within {}{most}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
     }
 
-    /// `superseded` by images written since, and unused for `age` flips.
-    fn superseded_for(&self, frame: u64, age: u64) -> Vec<(u64, ImageKey)> {
+    /// `superseded` by images written since (over all of their memory with `whole`), and unused
+    /// for `age` flips (`superseded_among`).
+    fn superseded_for(&self, frame: u64, age: u64, whole: bool) -> Vec<(u64, ImageKey)> {
         let mut v: Vec<(u64, u64, &ImageKey, &Image)> = self
             .map
             .iter()
@@ -14754,26 +14818,11 @@ impl Images {
         if v.len() < 2 {
             return Vec::new();
         }
-        v.sort_unstable_by_key(|x| (x.0, x.1));
-        // The latest write by another image over each one's memory.
-        let mut later = vec![0u64; v.len()];
-        for a in 0..v.len() {
-            let mut b = a + 1;
-            while b < v.len() && v[b].0 < v[a].1 {
-                let (da, db) = (v[a].3.used.last_drawn().unwrap_or(0), v[b].3.used.last_drawn().unwrap_or(0));
-                later[a] = later[a].max(db);
-                later[b] = later[b].max(da);
-                b += 1;
-            }
-        }
-        v.iter()
-            .zip(later)
-            .filter(|((_, _, _, i), w)| {
-                let used = i.used.get();
-                i.gpu_parts.is_empty() && *w > used && frame.saturating_sub(used) >= age
-            })
-            .map(|((_, _, k, i), _)| (i.used.get(), **k))
-            .collect()
+        let spans: Vec<SupersedeSpan> = v
+            .iter()
+            .map(|(b, e, _, i)| SupersedeSpan { base: *b, end: *e, drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty() })
+            .collect();
+        superseded_among(&spans, frame, age, whole).into_iter().map(|a| (v[a].3.used.get(), *v[a].2)).collect()
     }
 
     /// Drops textures unused for `age` flips or more, the longest first, until `want` bytes of them
