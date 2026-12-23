@@ -485,7 +485,6 @@ fn run() -> Result<(), String> {
     pcsettings::init(paths.settings_file(), false);
     crate::gpu::window::placement::set_file(paths.settings_file().with_file_name("window.txt"));
     if let Some((mode, workers)) = prebuild {
-        gpu::fixedva::set_dir(shaders.clone());
         gpu::precompile::set_store(shaders.join("shader-specs.txt"));
         let status = if mode == "--prebuild-translations" {
             gpu::precompile::prebuild_translations(shaders.join("translations"), workers)
@@ -502,7 +501,6 @@ fn run() -> Result<(), String> {
     if pb_check.as_deref() == Some("probe") { gpu::pcache::set_read_only(); }
     gpu::pcache::set_dir(shaders.join("pipelines"));
     gpu::trcache::set_dir(shaders.join("translations"));
-    gpu::fixedva::set_dir(shaders.clone());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     crate::native::set_cache_dir(shaders.join("code").join(&game.id));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

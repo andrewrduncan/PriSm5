@@ -2317,8 +2317,8 @@ pub(super) fn zero_page_address() -> u64 {
 /// The base addresses translated programs are handed with every dispatch and draw where the session
 /// pushes them (`rdna::translate::set_base_push`): the zero page's, the page table's and the
 /// mirror's, as bytes at `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push, which
-/// makes the zero page and the page table there if nothing has yet (an order of creation of its
-/// own, as `DS_FIXED_ADDRS=found`'s; the mirror, when there is one, is made before `fixedva::init`).
+/// makes the zero page and the page table there if nothing has yet (the mirror, when there is one,
+/// is made before `fixedva::init`).
 pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
     rdna::translate::base_push()?;
     static BYTES: std::sync::OnceLock<[u8; 24]> = std::sync::OnceLock::new();
@@ -2420,7 +2420,7 @@ fn fixed() -> &'static Fixed {
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
-        let (zero, _, _) = hal::device_buffer_fixed(super::fixedva::Slot::Zero, ZERO_PAGE_BYTES, usage).expect("zero page");
+        let (zero, _, _) = hal::device_buffer_addressed(ZERO_PAGE_BYTES, usage).expect("zero page");
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };

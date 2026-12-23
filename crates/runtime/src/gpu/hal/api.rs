@@ -340,18 +340,6 @@ pub fn device_buffer_addressed(size: u64, usage: BufUsage) -> Result<(Buffer, Me
     Ok((b.buffer, b.memory, b.address))
 }
 
-/// `device_buffer_addressed`, at the address it had in earlier sessions where `DS_FIXED_ADDRS` asks
-/// for that and the device can ([`crate::gpu::fixedva`]).
-#[track_caller]
-pub fn device_buffer_fixed(slot: crate::gpu::fixedva::Slot, size: u64, usage: BufUsage) -> Result<(Buffer, Memory, u64), String> {
-    #[cfg(gpu_vulkan)]
-    if crate::gpu::fixedva::replay() {
-        return crate::gpu::vk::ctx().device_buffer_fixed(slot, size, super::vulkan::buffer_usage(usage));
-    }
-    let _ = slot;
-    device_buffer_addressed(size, usage)
-}
-
 /// A host buffer, persistently mapped.
 #[track_caller]
 pub fn host_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, *mut u8), String> {
