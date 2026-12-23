@@ -1892,7 +1892,14 @@ mod tests {
             path.clone(), super::Data::Host(path.into()), avc, v.width, pitch, h,
         );
         for k in 0..100 {
-            let frame = stream.frame(k, std::time::Duration::from_secs(5)).unwrap();
+            let since = std::time::Instant::now();
+            let frame = loop {
+                match stream.frame(k) {
+                    super::decode::Got::Picture(f) => break f,
+                    super::decode::Got::Later if since.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    _ => panic!("frame {k} was not decoded"),
+                }
+            };
             assert_eq!(frame.len(), 3840 * 2160 * 3 / 2);
             eprintln!("NV12 {k} {:016x}", hash(&frame));
             if k == 60 {
