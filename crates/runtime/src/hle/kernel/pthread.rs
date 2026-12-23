@@ -277,8 +277,12 @@ sysv! {
                 {
                     a.stack_addr = lo;
                     a.stack_size = size;
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| crate::info!("scePthreadAttrGet: the calling thread's own stack {lo:#x}+{size:#x} (a collector's roots)"));
+                    // (Once a thread: the log then shows every thread a collector registers got a
+                    // real range.)
+                    thread_local!(static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+                    if !SAID.with(|s| s.replace(true)) {
+                        crate::info!("scePthreadAttrGet: thread {} asks its own stack: {lo:#x}+{size:#x} (a collector's roots)", t.id);
+                    }
                 }
                 a.priority = t.priority.load(Ordering::Relaxed);
                 a.affinity = t.affinity.load(Ordering::Relaxed);
