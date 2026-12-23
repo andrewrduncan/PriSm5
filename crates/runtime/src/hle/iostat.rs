@@ -176,6 +176,8 @@ fn window_status() -> String {
             s.push_str(&format!("    file i/o apr{n}: {}; {}; p99 upper bound queued {:.2} ms, run {:.2} ms\n", step("queued", queued), step("run", run), worker_hist[n][0].p99(queued), worker_hist[n][1].p99(run)));
         }
     }
+    let merged = crate::hle::kernel::equeue::AMPR_MERGED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    s.push_str(&format!("    file i/o APR events raised again before they were taken (since boot): {} with the same data, {} with other data\n", merged[0], merged[1]));
     s.push_str(&thread_lines(secs, threads));
     if dsconfig::zar::apr_pipeline_enabled() {
         let (bytes, peak, readers) = super::libs::ampr::pipeline_status();
