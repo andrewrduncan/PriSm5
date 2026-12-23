@@ -218,7 +218,10 @@ fn cgroup_memory() -> Option<(u64, u64)> {
     let dir = format!("/sys/fs/cgroup{path}");
     let max = std::fs::read_to_string(format!("{dir}/memory.max")).ok()?.trim().parse::<u64>().ok()?;
     let cur = std::fs::read_to_string(format!("{dir}/memory.current")).ok()?.trim().parse::<u64>().ok()?;
-    Some((max, cur))
+    // (Its use counts the file cache, which the kernel drops when memory is wanted.)
+    let stat = std::fs::read_to_string(format!("{dir}/memory.stat")).unwrap_or_default();
+    let cache = stat.lines().find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok()).unwrap_or(0);
+    Some((max, cur.saturating_sub(cache)))
 }
 
 /// Bytes of sections given back (`give_back`): direct memory, anonymous.
