@@ -366,6 +366,169 @@ fn build_merge_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// Workgroup size of `upload_unmarked`.
+pub const UPLOAD_LOCAL_SIZE: u32 = 64;
+/// Dwords per entry of `upload_unmarked`'s table.
+pub const UPLOAD_ENTRY_DWORDS: u32 = 8;
+/// Push constant dwords of `upload_unmarked`.
+pub const UPLOAD_PUSH_DWORDS: u32 = 10;
+
+/// An upload of guest memory into the mirror that never replaces a dword the card wrote and has
+/// not stored back yet: dword i of the mirror takes the source's only where neither written-bit
+/// map (`Spec::write_marks`, bit i of word i / 32) has it set; a dword it keeps adds one to its
+/// entry's count. All by device address, push constants (u32): the table (lo, hi), the mirror
+/// (lo, hi), the two maps (lo, hi each; the same twice with one map), the entries' first dword in
+/// the table, the first workgroup of this dispatch. The table: from dword 0 one word per
+/// workgroup, the index of its entry; from the entries' first dword UPLOAD_ENTRY_DWORDS per
+/// entry: [its first workgroup, dwords, source address (lo, hi), first mirror dword (lo, hi: an
+/// index from the mirror's start), dwords kept (the kernel's count), 0]. Workgroup g takes its
+/// entry's dwords (g - first) * UPLOAD_LOCAL_SIZE + local x below the entry's count.
+pub fn upload_unmarked() -> Vec<u32> {
+    build_upload_unmarked().expect("unmarked upload kernel")
+}
+
+fn build_upload_unmarked() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let members: Vec<Word> = (0..UPLOAD_PUSH_DWORDS).map(|_| u32t).collect();
+    let pc = b.type_struct(members);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..UPLOAD_PUSH_DWORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let lid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+    let wid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (c0, c1, c4, c31) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 4), c(&mut b, 31));
+    let c_scope = c(&mut b, spirv::Scope::Device as u32);
+    let c_sem = c(&mut b, 0);
+    let c32_64 = b.constant_bit64(u64t, 32);
+    let c5_64 = b.constant_bit64(u64t, 5);
+    let c2_64 = b.constant_bit64(u64t, 2);
+    let ced = c(&mut b, UPLOAD_ENTRY_DWORDS);
+    let cls = c(&mut b, UPLOAD_LOCAL_SIZE);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let l = b.load(v3, None, lid_v, None, [])?;
+    let lx = b.composite_extract(u32t, None, l, [0])?;
+    let w = b.load(v3, None, wid_v, None, [])?;
+    let g0 = b.composite_extract(u32t, None, w, [0])?;
+    let mut pcw = Vec::new();
+    for k in 0..UPLOAD_PUSH_DWORDS {
+        let ck = c(&mut b, k);
+        let p = b.access_chain(p_pcu, None, pcv, [ck])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let addr = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let lo = b.u_convert(u64t, None, lo)?;
+        let hi = b.u_convert(u64t, None, hi)?;
+        let hi = b.shift_left_logical(u64t, None, hi, c32_64)?;
+        b.bitwise_or(u64t, None, lo, hi)
+    };
+    let table = addr(&mut b, pcw[0], pcw[1])?;
+    let mirror = addr(&mut b, pcw[2], pcw[3])?;
+    let m0 = addr(&mut b, pcw[4], pcw[5])?;
+    let m1 = addr(&mut b, pcw[6], pcw[7])?;
+    let (ent_at, wg_base) = (pcw[8], pcw[9]);
+    let g = b.i_add(u32t, None, g0, wg_base)?;
+    // A pointer to dword `i` (u32) of the table.
+    let tptr = |b: &mut Builder, i: Word| -> Result<Word, rspirv::dr::Error> {
+        let i4 = b.u_convert(u64t, None, i)?;
+        let i4 = b.shift_left_logical(u64t, None, i4, c2_64)?;
+        let a = b.i_add(u64t, None, table, i4)?;
+        b.convert_u_to_ptr(p_dev, None, a)
+    };
+    let load = |b: &mut Builder, p: Word| b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)]);
+    let pe = tptr(&mut b, g)?;
+    let e = load(&mut b, pe)?;
+    let eb = b.i_mul(u32t, None, e, ced)?;
+    let eb = b.i_add(u32t, None, eb, ent_at)?;
+    let word = |b: &mut Builder, k: u32| -> Result<Word, rspirv::dr::Error> {
+        let ck = b.constant_bit32(u32t, k);
+        let i = b.i_add(u32t, None, eb, ck)?;
+        let p = tptr(b, i)?;
+        load(b, p)
+    };
+    let first = word(&mut b, 0)?;
+    let n = word(&mut b, 1)?;
+    let slo = word(&mut b, 2)?;
+    let shi = word(&mut b, 3)?;
+    let dlo = word(&mut b, 4)?;
+    let dhi = word(&mut b, 5)?;
+    let rel = b.i_sub(u32t, None, g, first)?;
+    let rel = b.i_mul(u32t, None, rel, cls)?;
+    let d = b.i_add(u32t, None, rel, lx)?;
+    let inside = b.u_less_than(bool_, None, d, n)?;
+    let (l_body, l_copy, l_keep, l_join, l_end) = (b.id(), b.id(), b.id(), b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let first_dw = addr(&mut b, dlo, dhi)?;
+    let d64 = b.u_convert(u64t, None, d)?;
+    let idx = b.i_add(u64t, None, first_dw, d64)?;
+    let mw = b.shift_right_logical(u64t, None, idx, c5_64)?;
+    let mw4 = b.shift_left_logical(u64t, None, mw, c2_64)?;
+    let a0 = b.i_add(u64t, None, m0, mw4)?;
+    let p0 = b.convert_u_to_ptr(p_dev, None, a0)?;
+    let w0 = load(&mut b, p0)?;
+    let a1 = b.i_add(u64t, None, m1, mw4)?;
+    let p1 = b.convert_u_to_ptr(p_dev, None, a1)?;
+    let w1 = load(&mut b, p1)?;
+    let mm = b.bitwise_or(u32t, None, w0, w1)?;
+    let idx32 = b.u_convert(u32t, None, idx)?;
+    let bit = b.bitwise_and(u32t, None, idx32, c31)?;
+    let sh = b.shift_right_logical(u32t, None, mm, bit)?;
+    let set = b.bitwise_and(u32t, None, sh, c1)?;
+    let clear = b.i_equal(bool_, None, set, c0)?;
+    b.selection_merge(l_join, SelectionControl::NONE)?;
+    b.branch_conditional(clear, l_copy, l_keep, [])?;
+    b.begin_block(Some(l_copy))?;
+    let src = addr(&mut b, slo, shi)?;
+    let d4 = b.i_mul(u32t, None, d, c4)?;
+    let d4 = b.u_convert(u64t, None, d4)?;
+    let sa = b.i_add(u64t, None, src, d4)?;
+    let sp = b.convert_u_to_ptr(p_dev, None, sa)?;
+    let v = load(&mut b, sp)?;
+    let i4 = b.shift_left_logical(u64t, None, idx, c2_64)?;
+    let da = b.i_add(u64t, None, mirror, i4)?;
+    let dp = b.convert_u_to_ptr(p_dev, None, da)?;
+    b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(l_join)?;
+    b.begin_block(Some(l_keep))?;
+    let c6 = c(&mut b, 6);
+    let ki = b.i_add(u32t, None, eb, c6)?;
+    let kp = tptr(&mut b, ki)?;
+    b.atomic_i_add(u32t, None, kp, c_scope, c_sem, c1)?;
+    b.branch(l_join)?;
+    b.begin_block(Some(l_join))?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [UPLOAD_LOCAL_SIZE, 1, 1]);
+    Ok(b.module().assemble())
+}
+
 /// The written-bit map's layout (`Spec::write_marks`), in u32 words of its
 /// buffer: one bit per dword of the mirror's span (MARK_SPAN_BYTES), then
 /// one bit per 4 KiB page of it (pages with marks in the batch running),
@@ -2487,6 +2650,11 @@ mod gate_tests {
         crate::translate::tests::spirv_val(&super::draw_args()).unwrap();
         // The mesh words are past the indirect command, inside the record.
         assert!(super::ARGS_MESH_AT >= 3 && super::ARGS_MESH_AT + 3 <= super::ARGS_RECORD);
+    }
+
+    #[test]
+    fn upload_unmarked_assembles() {
+        crate::translate::tests::spirv_val(&super::upload_unmarked()).unwrap();
     }
 
     #[test]
