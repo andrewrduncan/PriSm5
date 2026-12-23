@@ -3236,9 +3236,11 @@ static FMT_FAILED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex:
 /// The background jobs, their workers, and [preparations given the run-time
 /// variant, specialized keys queued, made, ns making them, failed, first
 /// uses made in place (no run-time variant ready), run-time variants still
-/// compiling ahead, run-time variants made from the store].
+/// compiling ahead, run-time variants made from the store, run-time variants made where the
+/// dispatch stands (`one_run_time_form`), specialized keys no longer asked for].
 struct FmtJob {
     addr: u64,
+    code: u64,
     insts: Arc<Vec<rdna::Inst>>,
     plan: Arc<Plan>,
     plan_key: u64,
@@ -3249,7 +3251,7 @@ struct FmtJob {
 static FMT_JOBS: Mutex<std::collections::VecDeque<FmtJob>> = Mutex::new(std::collections::VecDeque::new());
 static FMT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static FMT_WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FMT_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static FMT_STATS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// Whether a specialized key is being made in the background.
 fn fmt_pending(plan_key: u64, spec_hash: u64) -> bool {
@@ -3353,6 +3355,61 @@ fn fmt_run_time(key_spec: &Spec, specialized: u64, plan_key: u64, addr: u64, ins
     Some(t)
 }
 
+/// Whether resource `res` of the program with code `code` has met two formats.
+fn met_two_formats(code: u64, res: usize) -> bool {
+    FMT_SEEN.read().as_ref().and_then(|m| m.get(&(code, res)).copied()) == Some(FMT_MULTI)
+}
+
+/// Whether a program specialized to `resources` is asked for no longer: a buffer of its one
+/// format has met a second.
+fn superseded(code: u64, resources: &[ResSpec]) -> bool {
+    resources.iter().enumerate().any(|(i, r)| matches!(r, ResSpec::Buffer { format, .. } if *format != translate::FORMAT_RT && translate::rt_format_entry(*format as u16) != 0) && met_two_formats(code, i))
+}
+
+/// Programs from this many instructions on have one run-time form (`one_run_time_form`).
+const ONE_FORM_INSTRUCTIONS: usize = 4096;
+
+/// Whether the run-time form of `words` SPIR-V words takes about as long to make as the form of
+/// `other` words. (Yotei's tracing programs: 1.09 to 1.11 times the words. One that stores
+/// through four formatted buffers: 5 times, 4.1 s against 0.3 s.)
+fn about_as_large(words: usize, other: usize) -> bool {
+    words <= other + other / 4
+}
+
+/// The run-time variant of a large program that has met a second format in some buffer, for a
+/// dispatch whose specialized key is missing with no variant made (`fmt_run_time`): made where
+/// the dispatch stands in the specialized key's place, which follows in the background. Each
+/// further buffer that met a second format asked for another specialized form, and each was
+/// waited for: Yotei's cs 0x8000147600 (629,000 SPIR-V words) was made with 0, 1 and 2 of its
+/// buffers read at run time, 20 to 28 s each, in one first start (2026-12-23). The run-time
+/// variant serves them all. None: as before (`DS_ONE_RT_FORM=0`: always).
+#[allow(clippy::too_many_arguments)]
+fn one_run_time_form(key_spec: &Spec, code: u64, plan_key: u64, spec_hash: u64, addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, code_base: u64) -> Option<Arc<Translated>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if insts.len() < ONE_FORM_INSTRUCTIONS || !*ON.get_or_init(|| std::env::var("DS_ONE_RT_FORM").ok().as_deref() != Some("0")) {
+        return None;
+    }
+    if !(0..key_spec.resources.len()).any(|i| met_two_formats(code, i)) || super::exec::compute_key_stored(plan_key ^ spec_hash.rotate_left(1)) {
+        return None;
+    }
+    let rt = run_time_spec(key_spec)?;
+    // (Its size beside the largest form there is; none yet: nothing was made twice.)
+    let other = TRANSLATIONS.lock().as_ref()?.iter().filter(|(k, t)| k.0 == plan_key && t.spec != rt).map(|(_, t)| t.spirv_words).max()?;
+    let h = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        rt.hash(&mut h);
+        h.finish()
+    };
+    let mut spec = rt.clone();
+    spec.code_base = code_base;
+    let t = translate_kept(addr, insts, plan, plan_key, h, &spec, rt).ok()?;
+    if !about_as_large(t.spirv_words, other) {
+        return None;
+    }
+    FMT_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(t)
+}
+
 /// Queues a specialized key's translation and pipeline (false when it is
 /// already queued); its preparations take the run-time variant until both
 /// are made.
@@ -3397,6 +3454,14 @@ fn fmt_worker(name: String) {
                 FMT_CV.wait(&mut g);
             }
         };
+        // (A second format met meanwhile: no dispatch asks for this one again.)
+        if superseded(j.code, &j.key_spec.resources) {
+            FMT_STATS[9].fetch_add(1, Ordering::Relaxed);
+            if FMT_PENDING.lock().as_mut().is_some_and(|s| s.remove(&(j.plan_key, j.spec_hash))) {
+                FMT_PENDING_N.fetch_sub(1, Ordering::AcqRel);
+            }
+            continue;
+        }
         let t = std::time::Instant::now();
         let r = translate_kept(j.addr, &j.insts, &j.plan, j.plan_key, j.spec_hash, &j.spec, j.key_spec).and_then(|tr| super::exec::precompile_translation(&tr, j.addr).ok_or_else(|| "pipeline creation failed".to_string()));
         match r {
@@ -3425,7 +3490,7 @@ pub fn fmt_line() -> String {
         return String::new();
     }
     format!(
-        "    compute keys specialized to one format, first uses: {} made in the background ({} made, {:.1} s; {} failed; {} pending now), {} preparations ran the run-time variant meanwhile ({} of them with its pipeline still compiling ahead; {} first uses made it from the store); {} made in place (no run-time variant)\n",
+        "    compute keys specialized to one format, first uses: {} made in the background ({} made, {:.1} s; {} failed; {} pending now), {} preparations ran the run-time variant meanwhile ({} of them with its pipeline still compiling ahead; {} first uses made it from the store; {} waited for it as a large program's one run-time form; {} specialized ones left out, a second format met); {} made in place (no run-time variant)\n",
         v[1],
         v[2],
         v[3] as f64 / 1e9,
@@ -3434,6 +3499,8 @@ pub fn fmt_line() -> String {
         v[0],
         v[6],
         v[7],
+        v[8],
+        v[9],
         v[5]
     )
 }
@@ -7023,6 +7090,29 @@ pub(crate) fn run_time_spec(spec: &Spec) -> Option<Spec> {
     (rt != *spec).then_some(rt)
 }
 
+/// A second format in one buffer: the forms specialized to its first are asked for no longer, and
+/// further buffers' second formats lead to the same run-time form.
+#[test]
+fn a_programs_run_time_forms_are_one() {
+    let code = 0x5EED_0F0F_1234_0001;
+    let buffer = |format, dst_sel| ResSpec::Buffer { format, dst_sel };
+    let of = |resources: Vec<ResSpec>| Spec { resources, ..Spec::compute([8, 8, 1]) };
+    let rt = buffer(translate::FORMAT_RT, 0);
+    assert!(single_format(code, 0, 20, 516) && single_format(code, 1, 5, 516) && single_format(code, 2, 74, 940));
+    let first = of(vec![buffer(20, 516), buffer(5, 516), buffer(74, 940)]);
+    assert!(!superseded(code, &first.resources) && !(0..3).any(|i| met_two_formats(code, i)));
+    assert!(!single_format(code, 1, 13, 516));
+    let second = of(vec![buffer(20, 516), rt.clone(), buffer(74, 940)]);
+    assert!(met_two_formats(code, 1) && superseded(code, &first.resources) && !superseded(code, &second.resources));
+    assert!(!single_format(code, 0, 5, 516));
+    let third = of(vec![rt.clone(), rt.clone(), buffer(74, 940)]);
+    assert!(superseded(code, &second.resources) && !superseded(code, &third.resources));
+    let all = Some(of(vec![rt.clone(), rt.clone(), rt]));
+    assert!(run_time_spec(&first) == all && run_time_spec(&second) == all && run_time_spec(&third) == all);
+    // Sizes met: Yotei's tracing program, and the one that stores through four formats.
+    assert!(about_as_large(685_941, 632_147) && !about_as_large(1_157_081, 232_310));
+}
+
 #[test]
 fn run_time_variants_follow_the_spec_alone() {
     let image = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
@@ -8380,13 +8470,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         // processor stopping for them: 370-570 ms per particle program,
         // FINDINGS.md 2026-11-06 morning).
         let run_time = match (&cached, &key_spec) {
-            (None, Some(ks)) if specialized != 0 && spec.stage == Stage::Compute && !fmt_failed(plan_key, spec_hash) => fmt_run_time(ks, specialized, plan_key, addr, &insts, &plan, spec.code_base),
+            (None, Some(ks)) if specialized != 0 && spec.stage == Stage::Compute && !fmt_failed(plan_key, spec_hash) => fmt_run_time(ks, specialized, plan_key, addr, &insts, &plan, spec.code_base).or_else(|| one_run_time_form(ks, code_hash, plan_key, spec_hash, addr, &insts, &plan, spec.code_base)),
             _ => None,
         };
         if let (Some(_), Some(ks)) = (&run_time, &key_spec) {
             FMT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !pending {
-                let queued = fmt_later(FmtJob { addr, insts: insts.0.clone(), plan: (*plan).clone(), plan_key, spec_hash, spec: spec.clone(), key_spec: ks.clone() });
+                let queued = fmt_later(FmtJob { addr, code: code_hash, insts: insts.0.clone(), plan: (*plan).clone(), plan_key, spec_hash, spec: spec.clone(), key_spec: ks.clone() });
                 if queued && super::precompile::learning() {
                     super::precompile::first_translation(addr, &insts, &plan, code_hash, ks);
                 }
