@@ -21,7 +21,7 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 </tr>
 </table>
 
-All your games in one place, like a console's home screen. Point PriSm5 at your games folder and play with a controller or the keyboard.
+All your games in one place, like a console's home screen. Point PriSm5 at your games folder, pick a game and play. **You need a controller to play**; the app itself also works with the keyboard and mouse.
 
 - **Play straight from a .zar.** Pack a game into one compressed file and play it as it is, with nothing to unpack first. Demon's Souls takes 54 GB instead of 82 GB, at the same frame rate and with loads as fast or faster ([measured](docs/install.md#save-disk-space-with-a-zar-archive)). The app converts a game for you and checks the copy byte for byte.
 - **Change settings while you play.** Press the PS / Guide button or F2 to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, and sharpening. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
@@ -156,11 +156,11 @@ What PriSm5 has so far. Most of it was made and tested with Demon's Souls; how m
 - A frame rate limit of 30, 60, uncapped or automatic (60 where your machine holds it, else 30). The game is meant to keep its normal speed at any frame rate.
 - On Windows, a performance overlay with the frame rate, its 1% and 0.1% lows, and the CPU, GPU and memory use (Linux and macOS: to come).
 - Frame pacing meant to stay even at any refresh rate, with G-SYNC and FreeSync.
-- Keyboard controls, set in `controls.txt`. The game reads no mouse, as on the PS5; the mouse works in the port's own settings panel.
+- Made for a controller. Basic keyboard controls exist, laid out for Demon's Souls, but some buttons have no key by default (R2 is one: attack in Demon's Souls, the throttle in Galactic Racer) and no other game's layout has been made. Keys can be set in `controls.txt` ([controls](docs/controls.md)). Games read no mouse.
 - Xbox and PlayStation controllers. The game shows its own PlayStation button prompts. On Windows a DualSense works directly over USB or Bluetooth, without Steam Input.
 - 5.1 and 7.1 sound, and headphone output of the game's 3D sound (on Windows also through Windows Sonic or Dolby Atmos for Headphones).
 - Trophies recorded as achievements.
-- [The PriSm5 app](docs/prism5-os.md) on Windows, Linux and macOS: your games as tiles, played with a controller or the keyboard. It checks each game's files, installs a game as an app of your computer, adds it to Steam with its art, sets the display before the game starts, prepares the shaders ahead, and backs up, restores and imports saves.
+- [The PriSm5 app](docs/prism5-os.md) on Windows, Linux and macOS: your games as tiles, chosen with a controller, the keyboard or the mouse. It checks each game's files, installs a game as an app of your computer, adds it to Steam with its art, sets the display before the game starts, prepares the shaders ahead, and backs up, restores and imports saves.
 - The game can also be one .zar archive, about two thirds of the folder's size and read in place. PriSm5 makes one from your game folder ([what you trade](docs/install.md#save-disk-space-with-a-zar-archive)).
 - A debug (fake) PS5 package (.pkg) of a game is read in place too, and PriSm5 converts one into a .zar. Retail packages and patch images are not supported.
 
