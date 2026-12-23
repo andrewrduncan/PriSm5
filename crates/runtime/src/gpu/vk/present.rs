@@ -33,6 +33,8 @@ struct Presenter {
     cmds: Vec<vk::CommandBuffer>,
     fences: Vec<vk::Fence>,
     acquire: Vec<vk::Semaphore>,
+    /// Signalled with `acquire`'s semaphore (`free_image_awaited`).
+    acquired: Vec<vk::Fence>,
     done: Vec<vk::Semaphore>,
     frame: usize,
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
@@ -177,7 +179,7 @@ fn latency_part() -> String {
 pub fn stats_line() -> String {
     let s = PW_STATS.lock();
     if s.1 == 0 {
-        return String::new();
+        return free_image_line();
     }
     let pct = |n: u64| 100.0 * n as f64 / s.1 as f64;
     let refresh = crate::displayclock::snapshot().map_or(1000.0 / 60.0, |x| x.period.as_secs_f64() * 1e3);
@@ -194,7 +196,39 @@ pub fn stats_line() -> String {
         refresh,
         s.2,
         latency_part()
-    )
+    ) + &free_image_line()
+}
+
+/// Whether the presenting thread waits until the image it acquired is free before it submits
+/// work for it (`DS_ACQUIRE_WAIT`; the default in Windows). An acquire may return while the image
+/// is still on the screen; the frame's copy then waits for it on the main queue, and with it all
+/// of the title's work submitted after: AMD's driver for Windows left the GPU idle for 6 to 28 ms
+/// after up to every seventh present. (On Linux the acquire itself blocks until an image is free.)
+fn free_image_awaited() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ACQUIRE_WAIT").map_or(cfg!(windows), |v| v != "0"))
+}
+
+/// The waits for a free image (`free_image_awaited`): all, those over 1 ms, those over 5 ms, their
+/// time and the longest, in microseconds.
+static FREE_IMAGE: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+
+fn note_free_image(t: std::time::Duration) {
+    let us = t.as_micros() as u64;
+    let mut s = FREE_IMAGE.lock();
+    s[0] += 1;
+    s[1] += (us > 1000) as u64;
+    s[2] += (us > 5000) as u64;
+    s[3] += us;
+    s[4] = s[4].max(us);
+}
+
+fn free_image_line() -> String {
+    let s = *FREE_IMAGE.lock();
+    if s[0] == 0 {
+        return String::new();
+    }
+    format!("    acquired images waited for until free: {} ({} over 1 ms, {} over 5 ms; {:.0} ms in all, longest {:.1} ms)\n", s[0], s[1], s[2], s[3] as f64 / 1000.0, s[4] as f64 / 1000.0)
 }
 
 /// An overlay's image (BGRA8 UNORM), its staging buffers (one per presenter slot) and the
@@ -1064,6 +1098,7 @@ pub fn init(title: &str) -> Result<(), String> {
             cmds,
             fences: (0..FRAMES).map(|_| c.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).unwrap()).collect(),
             acquire: (0..FRAMES).map(|_| c.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap()).collect(),
+            acquired: (0..FRAMES).map(|_| c.device.create_fence(&vk::FenceCreateInfo::default(), None).unwrap()).collect(),
             done: Vec::new(),
             frame: 0,
             staging: None,
@@ -1193,6 +1228,20 @@ pub fn present(src: Source) -> bool {
                     vk::Result::SUBOPTIMAL_KHR => Ok((i, true)),
                     e => Err(e),
                 }
+            }
+            None if free_image_awaited() => {
+                // (Its last use is done: the batch that waited for the semaphore signalled with it
+                // has completed, `p.fences[f]` above.)
+                let fence = p.acquired[f];
+                c.device.reset_fences(&[fence]).ok();
+                let r = c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], fence);
+                if r.is_ok() {
+                    let t = std::time::Instant::now();
+                    // (Not free after a second: the queue waits for it, as without this.)
+                    c.device.wait_for_fences(&[fence], true, 1_000_000_000).ok();
+                    note_free_image(t.elapsed());
+                }
+                r
             }
             None => c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null()),
         };
