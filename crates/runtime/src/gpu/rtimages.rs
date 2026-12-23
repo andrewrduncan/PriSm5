@@ -13,7 +13,8 @@
 //! T#s (`learn`): the image cache's own view of each (the same lookup a bound T# takes, so a
 //! target or GPU-written image is that image), a heap slot, and its directory entry, the key
 //! written last. A learned image is kept with every later command of such programs
-//! (`Bound::images`: prepared and ordered as a bound one is).
+//! (`Bound::images`: ordered after its GPU writers as a bound one is), and resolved again at
+//! the first such command of each frame, as bound ones are each frame (O(learned) a frame).
 //!
 //! `DS_RUNTIME_IMAGES=1` turns it on (off by default until its first cases are checked); the
 //! device needs descriptor indexing's partially bound, update-after-bind sampled images.
@@ -83,8 +84,12 @@ struct Heap {
     next: [u32; CLASSES as usize],
     /// Whether entry 0 of every class holds its zero view.
     zeros: bool,
-    /// The learned images, kept with every command of such programs.
+    /// The learned T#s: words, class, slot and the view in the slot.
+    learned: Vec<([u32; 8], u32, u32, hal::ImageView)>,
+    /// Their images as of `frame`, kept with every command of such programs.
     images: Vec<hal::Image>,
+    /// The frame whose first such command resolved the learned T#s again.
+    frame: u64,
 }
 
 // (The mapping is the device's, used under the lock only.)
@@ -103,6 +108,8 @@ pub static READ: AtomicU64 = AtomicU64::new(0);
 pub static LEARNED: AtomicU64 = AtomicU64::new(0);
 pub static FAILED: AtomicU64 = AtomicU64::new(0);
 pub static TORN: AtomicU64 = AtomicU64::new(0);
+/// Learned views found changed by a frame's resolving (the image made again) and rewritten.
+pub static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// The heap's set layout, made with the heap at first use; None when off or it failed.
 pub fn layout() -> Option<vk::DescriptorSetLayout> {
@@ -150,7 +157,7 @@ fn make() -> Result<Heap, String> {
         let info = [vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: bytes }];
         c.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&info)], &[]);
         crate::info!("run-time images: heap of {CLASSES} classes x {RUNTIME_HEAP_LEN} views, directory of {RUNTIME_DIR_ENTRIES} entries ({} KiB)", bytes / 1024);
-        Ok(Heap { layout, set, dir: ptr as *mut u32, slots: HashMap::new(), next: [1; CLASSES as usize], zeros: false, images: Vec::new() })
+        Ok(Heap { layout, set, dir: ptr as *mut u32, slots: HashMap::new(), next: [1; CLASSES as usize], zeros: false, learned: Vec::new(), images: Vec::new(), frame: u64::MAX })
     }
 }
 
@@ -241,6 +248,37 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
         }
         h.zeros = true;
     }
+    // Once a frame, every learned T# resolved again as a bound one is each frame: CPU writes
+    // uploaded, the image kept from eviction, and a slot whose image was made again rewritten.
+    if h.frame != frame {
+        h.frame = frame;
+        h.images.clear();
+        for k in 0..h.learned.len() {
+            let (t, class, slot, old) = h.learned[k];
+            let (dim, _) = class_shape(class);
+            match im.view_as(&super::desc::Tsharp::decode(&t), false, frame, Some(view_dim(dim))) {
+                Ok((view, image)) => {
+                    if view != old {
+                        let info = [hal::image_binding(view)];
+                        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+                        h.learned[k].3 = view;
+                        REWRITTEN.fetch_add(1, Ordering::Relaxed);
+                    }
+                    h.images.push(image);
+                }
+                // (No image for it now: its slot reads zeros.)
+                Err(e) => {
+                    let zero = im.dummy_view(class_shape(class))?;
+                    if zero != old {
+                        let info = [hal::image_binding(zero)];
+                        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+                        h.learned[k].3 = zero;
+                        note_failure(&t, class, &e);
+                    }
+                }
+            }
+        }
+    }
     for (t, class) in pending {
         let key = runtime_image_key(&t);
         if h.slots.contains_key(&(key.0, key.1, class)) {
@@ -272,6 +310,7 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
         write_entry(h.dir, e, key, slot, class);
         h.next[class as usize] = slot + 1;
         h.slots.insert((key.0, key.1, class), slot);
+        h.learned.push((t, class, slot, view));
         h.images.push(image);
         LEARNED.fetch_add(1, Ordering::Relaxed);
     }
@@ -308,11 +347,12 @@ pub fn line() -> String {
     }
     let used: u32 = HEAP.lock().as_ref().map_or(0, |h| h.next.iter().map(|n| n - 1).sum());
     format!(
-        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned, {} records torn; {used} views in the heap\n",
+        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned, {} records torn, {} views made again; {used} views in the heap\n",
         READ.load(Ordering::Relaxed),
         LEARNED.load(Ordering::Relaxed),
         FAILED.load(Ordering::Relaxed),
-        TORN.load(Ordering::Relaxed)
+        TORN.load(Ordering::Relaxed),
+        REWRITTEN.load(Ordering::Relaxed)
     )
 }
 
