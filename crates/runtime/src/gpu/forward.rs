@@ -463,12 +463,14 @@ pub struct Memo {
     generation: u64,
     lo: u64,
     hi: u64,
+    /// Reads that took the full path (`overlay`, `word_or`): counted for `DS_LEAN_TWICE`.
+    pub full: u32,
 }
 
 impl Memo {
     /// Taken at the first read (`GEN` starts at 1).
     pub const fn new() -> Memo {
-        Memo { generation: 0, lo: 0, hi: 0 }
+        Memo { generation: 0, lo: 0, hi: 0, full: 0 }
     }
 
     /// Whether [addr, end) lies outside every entry as of the memo, and the memo holds.
@@ -492,7 +494,7 @@ impl Memo {
     fn take(&mut self) {
         let generation = GEN.load(Ordering::Acquire);
         let (lo, hi) = if active() { with_local_span(|_, span| span) } else { (u64::MAX, 0) };
-        *self = Memo { generation, lo, hi };
+        *self = Memo { generation, lo, hi, full: self.full };
     }
 }
 
@@ -510,6 +512,7 @@ pub fn overlay_memo(m: &mut Memo, addr: u64, out: &mut [u32]) {
         return;
     }
     overlay(addr, out);
+    m.full += 1;
     m.take();
 }
 
@@ -523,6 +526,7 @@ pub fn word_or_memo(m: &mut Memo, addr: u64, mem: u32) -> u32 {
         return mem;
     }
     let w = word_or(addr, mem);
+    m.full += 1;
     m.take();
     w
 }

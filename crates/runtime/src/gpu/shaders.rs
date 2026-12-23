@@ -688,6 +688,9 @@ pub struct Reader<'a> {
     /// What the records of this preparation's tables were read from so far (`PickGroup`; None: not
     /// asked for, or a table's answer is not to be kept).
     walked: Option<(Vec<(u64, u64)>, Vec<u32>)>,
+    /// [readability checks, of them looked up past the kept spans (`readable_full`)]: counted
+    /// for `DS_LEAN_TWICE`.
+    pub(super) checks: [u32; 2],
 }
 
 thread_local! {
@@ -730,6 +733,7 @@ impl<'a> Reader<'a> {
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
+            checks: [0; 2],
         }
     }
 
@@ -748,6 +752,7 @@ impl<'a> Reader<'a> {
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
+            checks: [0; 2],
         }
     }
 
@@ -797,6 +802,7 @@ impl<'a> Reader<'a> {
     /// as `readable_full`, which looks in the spans first).
     #[inline(always)]
     fn readable(&mut self, addr: u64, n: u64) -> bool {
+        self.checks[0] += 1;
         if super::tune::fast_read() != 0 && super::tune::span_cache() {
             let end = addr.saturating_add(n);
             if self.spans.iter().any(|&(s, e)| addr >= s && end <= e) {
@@ -808,6 +814,7 @@ impl<'a> Reader<'a> {
 
     #[inline(never)]
     fn readable_full(&mut self, addr: u64, n: u64) -> bool {
+        self.checks[1] += 1;
         let end = addr.saturating_add(n);
         if !super::tune::span_cache() {
             // The earlier behavior: the last read's mapping, two lookups.

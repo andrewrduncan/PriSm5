@@ -123,6 +123,8 @@ pub(super) struct LeanPlan {
     /// Per buffer resource: the format and swizzle `single_format` last answered for, with
     /// the thread's format-memo generation and the answer.
     single: RefCell<Vec<Option<(u32, u64, bool)>>>,
+    /// Per resource, with `DS_LEAN_RES_MEMO`: what its last words made (`ResMemo`).
+    res_memo: RefCell<Vec<Option<ResMemo>>>,
     /// The analysis plan, for the words resolved by the full path's rules (`Res::delegate`).
     plan: Arc<Plan>,
 }
@@ -310,6 +312,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         next: Cell::new(0),
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
+        res_memo: RefCell::new(vec![None; n]),
         plan,
     });
     PLANS.with(|t| {
@@ -407,13 +410,81 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
 
 /// With `DS_LEAN_TWICE`: cycles of a lean preparation's phases [plan and reader, resources,
 /// depth views and translation, scalar loads and SGPR data, result], preparations timed, and the
-/// resources phase's parts [their words found and read, buffers made, images and samplers made].
-static PHASES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// resources phase's parts [their words found and read, buffers made, images and samplers made],
+/// and the whole preparation's [readability checks, of them looked up past the kept spans,
+/// words laid over by a recorded copy's full path] (the words read are `RES_TIMED`'s neighbour,
+/// `WORDS_TIMED`).
+static PHASES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// A buffer or image a resource's words made (`DS_LEAN_RES_MEMO`): the words, the thread's
+/// format-memo generation then (a compute buffer's format specialization follows it), the
+/// specialization and the descriptor, and whether its format was specialized. What else the
+/// making reads is fixed by the plan (its resource's kind, dimensions, written or not). Not kept:
+/// buffers whose record count is in doubt (`count_in_doubt`: the count then follows the memory
+/// map) and images bound as none (their shape follows learned tables).
+#[derive(Clone)]
+struct ResMemo {
+    w: [u32; 8],
+    fgen: u64,
+    spec: ResSpec,
+    res: Resolved,
+    special: bool,
+}
+
+impl ResMemo {
+    /// Whether this memo answers for a resource's words `w` (its first ones, as many as the
+    /// resource has) with the thread's format-memo generation `fgen`.
+    fn answers(&self, w: &[u32], fgen: u64) -> bool {
+        self.w[..w.len()] == *w && self.fgen == fgen
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_kept_resource_answers_only_for_its_words_and_format_generation() {
+    let m = ResMemo { w: [1, 2, 3, 4, 9, 9, 9, 9], fgen: 7, spec: ResSpec::Global, res: Resolved::Global(0x1000, None), special: false };
+    assert!(m.answers(&[1, 2, 3, 4], 7), "a resource of four words: the rest are not its own");
+    assert!(!m.answers(&[1, 2, 3, 5], 7), "another word");
+    assert!(!m.answers(&[1, 2, 3, 4], 8), "a format learned since");
+    assert!(!m.answers(&[1, 2, 3, 4, 0, 0, 0, 0], 7), "eight words of which the last four differ");
+}
+
+/// `DS_LEAN_RES_MEMO`: 0 off (the default), 1 a resource whose words repeat its last ones on
+/// this thread takes what they made, 2 makes it again and compares (`RES_MEMO`).
+fn res_memo() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_LEAN_RES_MEMO").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(2))
+}
+
+/// `DS_LEAN_RES_MEMO`: [resources answered by the memo, kept in it, checked (mode 2), differing].
+pub static RES_MEMO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+thread_local! {
+    static RES_MEMO_LOCAL: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+}
+
+/// Counts `RES_MEMO[k]` on this thread, adding to the shared counts now and then (the memo's
+/// answers are as frequent as resources: 9 threads on one shared line would cost more).
+fn res_memo_count(k: usize) {
+    RES_MEMO_LOCAL.with(|c| {
+        let mut v = c.get();
+        v[k] += 1;
+        if v[k] >= 1024 {
+            RES_MEMO[k].fetch_add(v[k], Ordering::Relaxed);
+            v[k] = 0;
+        }
+        c.set(v);
+    });
+}
+
+/// Differences warned of in mode 2.
+static RES_MEMO_SAID: AtomicU64 = AtomicU64::new(0);
+
 /// With `DS_LEAN_TWICE`: the resources of the preparations timed.
 static RES_TIMED: AtomicU64 = AtomicU64::new(0);
+/// With `DS_LEAN_TWICE`: the words the preparations timed read.
+static WORDS_TIMED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static PHASE_LOCAL: Cell<[u64; 9]> = const { Cell::new([0; 9]) };
+    static PHASE_LOCAL: Cell<[u64; 12]> = const { Cell::new([0; 12]) };
     /// The preparation in progress is the first of the two (`DS_LEAN_TWICE`): its phases are timed.
     static PHASE_FIRST: Cell<bool> = const { Cell::new(true) };
 }
@@ -465,7 +536,7 @@ pub fn reset_cycles() {
             c.store(0, Ordering::Relaxed);
         }
     }
-    for c in PHASES.iter().chain(REPEATS.iter()).chain([&RES_TIMED]) {
+    for c in PHASES.iter().chain(REPEATS.iter()).chain([&RES_TIMED, &WORDS_TIMED]) {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -520,6 +591,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         pool::put_addrs(res_addrs);
         STATS[3].fetch_add(1, Ordering::Relaxed);
     };
+    let memo = res_memo();
+    let fgen = if memo != 0 { super::FMT_GEN.with(|g| g.get()) } else { 0 };
     // (The resources phase's parts, `PHASES[6..9]`.)
     let mut part = [0u64; 3];
     let mut tr0 = if phases { crate::hostarch::cycles() } else { 0 };
@@ -565,10 +638,29 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
         lap(0);
+        let kept = if memo != 0 && matches!(r.kind, ResKind::Buffer | ResKind::Image) {
+            lp.res_memo.borrow()[i].as_ref().filter(|m| m.answers(&w[..n], fgen)).cloned()
+        } else {
+            None
+        };
+        if let Some(m) = kept.as_ref().filter(|_| memo == 1) {
+            specs.push(m.spec);
+            resources.push(m.res.clone());
+            if m.special && i < 64 {
+                specialized |= 1 << i;
+            }
+            res_memo_count(0);
+            lap(1);
+            continue;
+        }
+        // (Whether what this resource makes may be kept.)
+        let mut keep = false;
         match r.kind {
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
-                if super::count_in_doubt(&v) {
+                let doubt = super::count_in_doubt(&v);
+                keep = !doubt;
+                if doubt {
                     v.num_records = super::believed_count(addr, &lp.plan, i, user, &v);
                 }
                 let (format, dst_sel) = if let Some(formatted) = r.runtime {
@@ -651,6 +743,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let order = if r.written { super::super::images::shader_order(t.format, t.dst_sel) } else { 0 };
                 specs.push(ResSpec::Image { dim, class: super::num_class(t.format), depth: true, order });
                 resources.push(Resolved::Image(t));
+                keep = true;
                 lap(2);
             }
             ResKind::Sampler => {
@@ -663,6 +756,21 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 fail(resources, res_addrs);
                 return None;
             }
+        }
+        if memo != 0 && keep {
+            let (spec, res) = (*specs.last().expect("pushed"), resources.last().expect("pushed").clone());
+            let special = i < 64 && specialized & (1 << i) != 0;
+            if let Some(m) = &kept {
+                res_memo_count(2);
+                if (m.spec, &m.res, m.special) != (spec, &res, special) {
+                    RES_MEMO[3].fetch_add(1, Ordering::Relaxed);
+                    if RES_MEMO_SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::warn!("lean resource memo check: program {addr:#x} resource {i}: kept {:?} {:?}, made {spec:?} {res:?}", m.spec, m.res);
+                    }
+                }
+            }
+            res_memo_count(1);
+            lp.res_memo.borrow_mut()[i] = Some(ResMemo { w, fgen, spec, res, special });
         }
     }
     if phases {
@@ -779,6 +887,16 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         last.1.extend_from_slice(&rd.words);
         last.2 = Arc::as_ptr(&tr) as u64;
     }
+    if phases {
+        PHASE_LOCAL.with(|c| {
+            let mut v = c.get();
+            v[9] += rd.checks[0] as u64;
+            v[10] += rd.checks[1] as u64;
+            v[11] += rd.fwd.full as u64;
+            c.set(v);
+        });
+        WORDS_TIMED.fetch_add(rd.words.len() as u64, Ordering::Relaxed);
+    }
     let used = [rd.reads.len() as u32, rd.words.len() as u32, 0];
     lp.hints.set(used);
     rd.save_spans();
@@ -796,7 +914,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 for (a, b) in PHASES.iter().zip(v.iter()) {
                     a.fetch_add(*b, Ordering::Relaxed);
                 }
-                v = [0; 9];
+                v = [0; 12];
             }
             c.set(v);
         });
@@ -1204,7 +1322,13 @@ pub fn status() -> String {
             "    lean preparation by phase (`DS_LEAN_TWICE`, {} timed): plan and reader {:.0} ns, resources {:.0} (their words found and read {:.0}, buffers {:.0}, images and samplers {:.0}; {:.1} resources each), depth views and translation {:.0}, scalar loads and SGPR data {:.0}, result {:.0}
 ",
             ph[5], ns(ph[0]), ns(ph[1]), ns(ph[6]), ns(ph[7]), ns(ph[8]), RES_TIMED.load(Ordering::Relaxed) as f64 / ph[5] as f64, ns(ph[2]), ns(ph[3]), ns(ph[4])
-        )
+        ) + &{
+            let words = WORDS_TIMED.load(Ordering::Relaxed).max(1) as f64;
+            format!(
+                "    lean preparation's reads (`DS_LEAN_TWICE`): {:.1} words each; per word {:.2} readability checks, {:.3} looked up past the kept spans, {:.3} laid over by a recorded copy's full path\n",
+                words / ph[5] as f64, ph[9] as f64 / words, ph[10] as f64 / words, ph[11] as f64 / words
+            )
+        }
     };
     let r: Vec<u64> = REPEATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let phase_line = if r[0] == 0 {
@@ -1216,6 +1340,12 @@ pub fn status() -> String {
 ",
                 r[0], r[1], r[2], r[3], r[4]
             )
+    };
+    let m: Vec<u64> = RES_MEMO.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let phase_line = if res_memo() == 0 {
+        phase_line
+    } else {
+        phase_line + &format!("    lean resource memo (`DS_LEAN_RES_MEMO={}`, counted by 1024 a thread): answered {}, kept {}, checked {}, differing {}\n", res_memo(), m[0], m[1], m[2], m[3])
     };
     let timing = phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
