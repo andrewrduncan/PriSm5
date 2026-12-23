@@ -1535,9 +1535,10 @@ pub(crate) fn color_surface(cp: &Cp, n: u32) -> Result<Option<Surface>, String> 
 }
 
 /// Targets first bound with their clear metadata by a metadata pass, and the fast clears such
-/// passes carried out (`Exec::eliminate_fast_clears`).
+/// passes carried out, all and those whose fill's value wasn't known (`Exec::eliminate_fast_clears`).
 pub(super) static ELIMINATES_BOUND: AtomicU64 = AtomicU64::new(0);
 pub(super) static ELIMINATES_CLEARED: AtomicU64 = AtomicU64::new(0);
+pub(super) static ELIMINATES_UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
 /// A draw's pass for the pass census (`exec::pass_note`): its depth target's base (0: none)
 /// and, packed, the depth target's size (bits 0-27), the first bound colour slot's size (bits
@@ -3514,8 +3515,12 @@ impl Exec {
                     }
                 }
             };
-            if self.held_hit(&[key]) || self.held || images::with(|im| im.clears_pending(&[key])) {
+            let (pending, known) = images::with(|im| (im.clears_pending(&[key]), im.clears_known(&[key])));
+            if self.held_hit(&[key]) || self.held_clears.contains_key(&key) || pending {
                 ELIMINATES_CLEARED.fetch_add(1, Ordering::Relaxed);
+                if !known {
+                    ELIMINATES_UNKNOWN.fetch_add(1, Ordering::Relaxed); // (Its metadata may be read back: a wait.)
+                }
                 super::RESOLVE_SITE.with(|s| s.set("eliminate"));
                 self.resolve_fast_clears(&[key]);
             }
