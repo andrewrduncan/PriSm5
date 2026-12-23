@@ -62,6 +62,11 @@ fn plan_once(key: u64, make: impl FnOnce() -> Plan) -> Arc<Plan> {
     drop(g);
     let _making = Making(key);
     let p = Arc::new(make());
+    if !p.flats.is_empty() {
+        // (Before the plan itself: who finds that one finds this one.)
+        FLAT_PLANS.lock().get_or_insert_with(HashMap::new).insert(key, p.clone());
+        FLAT_PLANS_N.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     PLANS.lock().get_or_insert_with(HashMap::new).insert(key, p.clone());
     p
 }
@@ -654,6 +659,11 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
         Ptr::Base(inner, off) => ptr_hash(inner).rotate_left(23) ^ (*off as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
+        Ptr::Words(w) => {
+            let mut h = super::fx::FxHasher::default();
+            w.hash(&mut h);
+            h.finish()
+        }
     }
 }
 
@@ -941,6 +951,19 @@ impl<'a> Reader<'a> {
             }
             Ptr::Pair(lo, hi, clear) => Some((*user.get(*lo as usize)? & !clear) as u64 | (*user.get(*hi as usize)? as u64 & 0xFFFF) << 32),
             Ptr::Pc(o) => Some(self.code_base + *o),
+            Ptr::Words(w) => {
+                // (Kept like a loaded pointer: a material's address is asked for once per texture.)
+                if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| std::ptr::eq(e.0, p)) {
+                    return Some(v);
+                }
+                let h = ptr_hash(p);
+                if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| e.1 == h && e.0 == p) {
+                    return Some(v);
+                }
+                let v = self.eval(&w[0], user)? as u64 | (self.eval(&w[1], user)? as u64) << 32;
+                self.ptrs.push((p, h, v));
+                Some(v)
+            }
         }
     }
 
@@ -2374,6 +2397,8 @@ impl DrawPayload {
                 Ptr::Pair(lo, hi, _) => bit(*lo) | bit(*hi),
                 Ptr::Mem(p, _) | Ptr::Base(p, _) => ptr(p),
                 Ptr::Pc(_) => 0,
+                // (Any of them.)
+                Ptr::Words(_) => u32::MAX,
             }
         }
 
@@ -3476,6 +3501,10 @@ pub fn prep_memo(key: u64, f: impl FnOnce() -> Result<Prepared, String>) -> Resu
         return Ok(p);
     }
     let p = f()?;
+    // (The key has a pixel stage's own registers only.)
+    if !p.tr.plan.flats.is_empty() {
+        return Ok(p);
+    }
     shard.lock().get_or_insert_with(Default::default).insert(key, p.clone());
     PREP_MEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
     Ok(p)
@@ -4410,18 +4439,101 @@ fn mrtz_census() -> bool {
     *MRTZ_CENSUS.get_or_init(|| std::env::var("DS_MRTZ_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// What a pixel stage's preparation gives up with when its plan takes values from the vertex
+/// program (`Plan::flats`) that `vertex_words` did not know of yet.
+const VERTEX_WORDS_MISSING: &str = "needs values of the vertex program that were not at hand";
+
+/// The plans with `Plan::flats` by plan key, and how many there are (none in most titles: then
+/// nothing is looked up).
+static FLAT_PLANS: Mutex<Option<HashMap<u64, Arc<Plan>>>> = Mutex::new(None);
+static FLAT_PLANS_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A vertex program (its code's hash, its number of user-data words) under a pixel program's plan.
+type VertexUse = (u64, u16, u64);
+
+/// Where the bits of a plan's `flats` lie in the vertex program's user data, for one way the pixel
+/// inputs were mapped to its parameters.
+struct FlatPlaces {
+    params: Vec<Option<u8>>,
+    places: Vec<Option<rdna::flat::UserField>>,
+}
+
+thread_local! {
+    /// The plan whose vertex values are in the user data of the preparation under way (0: none).
+    static VERTEX_WORDS_OF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread's copy of `FLAT_PLANS`, None for a program without; as of that many of them.
+    static LOCAL_FLAT_PLANS: std::cell::RefCell<(u32, HashMap<u64, Option<Arc<Plan>>>)> = std::cell::RefCell::new((0, HashMap::new()));
+    static FLAT_PLACES: std::cell::RefCell<HashMap<VertexUse, FlatPlaces>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Puts the values that pixel program `code_hash` takes from the vertex program of this draw
+/// (`Plan::flats`) behind its own `user_sgprs` words in `user`, and returns how many words of `user`
+/// hold: up to the first value the vertex program does not say. What needs that one is then not
+/// known, and a draw that comes to need it is left out.
+///
+/// They are user data to everything after this, so whatever compares a stage's user data to use
+/// a preparation again compares them too.
+fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, user: &mut [u32; 32]) -> usize {
+    let made = FLAT_PLANS_N.load(std::sync::atomic::Ordering::Acquire);
+    if made == 0 {
+        return user.len();
+    }
+    let key = code_hash ^ (user_sgprs as u64) << 48 ^ plan_mode(code_hash);
+    let plan = LOCAL_FLAT_PLANS.with(|m| {
+        let (seen, plans) = &mut *m.borrow_mut();
+        // (Another such plan since: a program that had none may have one now.)
+        if *seen != made {
+            *seen = made;
+            plans.clear();
+        }
+        plans.entry(key).or_insert_with(|| FLAT_PLANS.lock().as_ref().and_then(|g| g.get(&key).cloned())).clone()
+    });
+    let Some(plan) = plan else { return user.len() };
+    VERTEX_WORDS_OF.with(|c| c.set(key));
+    let first = user_sgprs as usize;
+    let addr = ngg_addr_of(cp);
+    let Ok((insts, vs_hash)) = program_local(addr) else { return first };
+    let vs_users = user_count(cp.sh(GS_RSRC2));
+    // (SPI_PS_INPUT_CNTL: the parameter in bits 4:0, or bit 5: a constant instead.)
+    let param = |attr: u8| Some(cp.ctx(SPI_PS_INPUT_CNTL_0 + 4 * attr as u32)).filter(|c| c & 0x20 == 0).map(|c| (c & 0x1F) as u8);
+    let params: Vec<Option<u8>> = plan.flats.iter().map(|f| param(f.attr)).collect();
+    FLAT_PLACES.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry((vs_hash, vs_users, key)).or_insert_with(|| FlatPlaces { params: Vec::new(), places: Vec::new() });
+        if e.params != params {
+            // (The user data of an NGG program starts at SGPR 8, `ngg_spec`.)
+            e.places = plan.flats.iter().zip(&params).map(|(f, p)| rdna::flat::exported(&insts, vs_users, 8, (*p)?, *f)).collect();
+            e.params = params;
+        }
+        for (i, (f, place)) in plan.flats.iter().zip(&e.places).enumerate() {
+            let (Some(at), Some(w)) = (place, user.get_mut(first + i)) else { return first + i };
+            *w = (cp.sh(GS_USER_DATA + at.word as u32) >> at.shift) & (u32::MAX >> (32 - f.width as u32));
+        }
+        first + plan.flats.len()
+    })
+}
+
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    VERTEX_WORDS_OF.with(|c| c.set(0));
+    match prepare_ps_once(cp) {
+        // (Its plan was made just now: `vertex_words` knows it from here on.)
+        Err(e) if e == VERTEX_WORDS_MISSING => prepare_ps_once(cp),
+        r => r,
+    }
+}
+
+fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         return prepare_ps_r2(cp);
     }
-    prep_warm(|| prepare_ps(cp));
+    prep_warm(|| prepare_ps_once(cp));
     prep_lap_begin(1);
     let sh = |i: u32| cp.sh(i);
     let ctx = |a: u32| cp.ctx(a);
     let addr = ((sh(PS_PGM_LO) as u64) | ((sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(PS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
+    let mut user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
@@ -4462,7 +4574,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         super::exec::note_ps_tests(addr, class);
     }
     prep_lap(2);
-    let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
+    let n = vertex_words(cp, code_hash, spec.user_sgprs, &mut user);
+    let r = prepare(addr, insts, code_hash, &user[..n], &mut spec, 0);
     spec_vecs_back(spec);
     r
 }
@@ -4533,12 +4646,12 @@ thread_local! {
 }
 
 fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    prep_warm(|| prepare_ps(cp));
+    prep_warm(|| prepare_ps_once(cp));
     prep_lap_begin(1);
     let sh = |i: u32| cp.sh(i);
     let addr = ((sh(PS_PGM_LO) as u64) | ((sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(PS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
+    let mut user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
     prep_lap(0);
     let mut key = [0u32; PS_KEY_MAX];
     let n = ps_key(cp, &mut key);
@@ -4563,7 +4676,8 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             })
         });
         if let Some((Some(insts), code_hash, tkey, us, ub)) = t {
-            if let Some(r) = lean::prepare(addr, &insts, code_hash, &user, Stage::Fragment, us, ub, tkey) {
+            let n = vertex_words(cp, code_hash, us, &mut user);
+            if let Some(r) = lean::prepare(addr, &insts, code_hash, &user[..n], Stage::Fragment, us, ub, tkey) {
                 prep_lap_end();
                 return r;
             }
@@ -4620,7 +4734,8 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         }
     };
     prep_lap(2);
-    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    let n = vertex_words(cp, code_hash, spec.user_sgprs, &mut user);
+    let r = prepare_stage(addr, insts, code_hash, &user[..n], &mut spec, id, tkey);
     spec_vecs_back(spec);
     r
 }
@@ -5601,6 +5716,10 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
             Ptr::Pair(lo, hi, _) => *m |= 1 << (*lo).min(31) | 1 << (*hi).min(31),
             Ptr::Mem(inner, _) | Ptr::Base(inner, _) => walk_ptr(inner, m),
             Ptr::Pc(_) => {}
+            Ptr::Words(w) => {
+                walk(&w[0], m);
+                walk(&w[1], m);
+            }
         }
     }
     fn walk(p: &Prov, m: &mut u32) {
@@ -7827,6 +7946,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
         return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
+    }
+    if !plan.flats.is_empty() && VERTEX_WORDS_OF.with(|c| c.get()) != plan_key {
+        return Err(VERTEX_WORDS_MISSING.into());
     }
     prep_lap(3);
     prep_lap(4);
