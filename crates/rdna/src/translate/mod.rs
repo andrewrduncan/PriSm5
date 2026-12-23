@@ -810,18 +810,19 @@ pub fn null_reads_traced() -> bool {
     NULL_TRACE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_TRACE_PT_NULL").ok().as_deref() == Some("1")))
 }
 
-/// A program's tag in `PT_NULL_READ`: its instructions' words hashed (`analysis::StableHasher`),
-/// low 32 bits. The runtime takes the same of the program it names in its log.
+/// A program's tag in `PT_NULL_READ`: its instructions' words hashed (64-bit FNV-1a, the same in
+/// every process and build), low 32 bits. The runtime takes the same of the program it names in its
+/// log.
 pub fn code_tag(code: &[crate::Inst]) -> u32 {
-    use std::hash::Hasher;
-    let mut h = crate::analysis::StableHasher(0);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for i in code {
-        h.write_u32(i.pc);
-        h.write_u32(i.w0);
-        h.write_u32(i.w1);
-        h.write_u32(i.lit.unwrap_or(0));
+        for w in [i.pc, i.w0, i.w1, i.lit.unwrap_or(0)] {
+            for b in w.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
     }
-    h.finish() as u32
+    h as u32
 }
 /// What a slot is picked by: the address's 64 KiB block.
 pub const PT_MISS_SHIFT: u32 = 16;
