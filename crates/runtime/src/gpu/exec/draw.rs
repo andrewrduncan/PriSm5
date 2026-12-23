@@ -1601,7 +1601,7 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
 
 /// Intersection of the enabled scissors (screen, window, generic, viewport 0),
 /// clipped to the render area. Empty (unprogrammed) scissors are ignored.
-fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
+pub(super) fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
     scissor_of(&|r| ctx_reg(cp, r), area)
 }
 

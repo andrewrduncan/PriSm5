@@ -48,6 +48,9 @@ static REAL: AtomicU64 = AtomicU64::new(0);
 static STRAY: AtomicU64 = AtomicU64::new(0);
 static KEPT: [AtomicU64; DOUBTS] = [const { AtomicU64::new(0) }; DOUBTS];
 
+/// The widest target there is.
+const MAX_SIDE: u32 = 16384;
+
 /// The queries of one batch are taken in blocks of this many from the pool's `BLOCKS`.
 const BLOCK: u32 = 256;
 const BLOCKS: u32 = 64;
@@ -104,8 +107,8 @@ const CLEAR_NAMES: [&str; 6] = ["whole, in order", "in a chunk or held", "some l
 static UNTESTED: AtomicU64 = AtomicU64::new(0);
 
 /// `Doubt::Depth` by what it was.
-static DEPTH_WHY: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-const DEPTH_NAMES: [&str; 10] = ["tested by the title, none bound here", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible", "the title does not count it", "a sample mask", "alpha to mask"];
+static DEPTH_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const DEPTH_NAMES: [&str; 12] = ["tested by the title, none bound here", "no surface", "another size", "multisampled", "resolve pending", "clear or overwrite pending", "feed possible", "the title does not count it", "a sample mask", "alpha to mask", "conservative rasterization", "a scissor past the area"];
 
 /// A clear of the depth target at `base` was recorded.
 pub(super) fn clear_seen(kind: ClearSeen, base: u64) {
@@ -590,8 +593,18 @@ impl Exec {
         if draw::ctx_reg(cp, 0x28B70) & 1 != 0 {
             return depth(9);
         }
+        // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: OVER_RAST_ENABLE, not applied here.
+        if draw::ctx_reg(cp, 0x28C4C) & 1 != 0 {
+            return depth(10);
+        }
         // DB_DEPTH_CONTROL, DB_RENDER_CONTROL, DB_Z_INFO, DB_STENCIL_INFO.
         if tests_nothing(draw::ctx_reg(cp, 0x28800), draw::ctx_reg(cp, 0x28000), draw::ctx_reg(cp, 0x28040), draw::ctx_reg(cp, 0x28044)) {
+            // (With no target of the title's to go by, only its scissors say how far it draws.)
+            let area = self.rendering.as_ref().map_or((0, 0), |r| r.area);
+            let (x0, y0, x1, y1) = draw::scissor(cp, (MAX_SIDE, MAX_SIDE));
+            if x1 > x0 && y1 > y0 && (x1 > area.0 as i32 || y1 > area.1 as i32) {
+                return depth(11);
+            }
             UNTESTED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -661,12 +674,14 @@ fn first_sample_on(masks: [u32; 2]) -> bool {
 }
 
 /// Whether no sample of a draw can fail a depth, depth bounds or stencil test: each is off in
-/// DB_DEPTH_CONTROL or has no surface (DB_Z_INFO, DB_STENCIL_INFO with format 0). Every sample its
+/// DB_DEPTH_CONTROL or has no surface (DB_Z_INFO, DB_STENCIL_INFO with format 0; the bounds test
+/// needs either, as ours is on over a stencil surface alone, whose image has a depth plane too). Every sample its
 /// program keeps then passes, on the console as here, whatever target is bound and whatever it holds.
 /// Not a draw that clears its target (DB_RENDER_CONTROL).
 fn tests_nothing(depth_control: u32, render_control: u32, z_info: u32, stencil_info: u32) -> bool {
-    let (stencil, depth) = (depth_control & 1 != 0, depth_control & 0xA != 0);
-    render_control & 3 == 0 && !(depth && z_info & 3 != 0) && !(stencil && stencil_info & 1 != 0)
+    let (z, s) = (z_info & 3 != 0, stencil_info & 1 != 0);
+    let (stencil, depth, bounds) = (depth_control & 1 != 0, depth_control & 2 != 0, depth_control & 8 != 0);
+    render_control & 3 == 0 && !(depth && z) && !(stencil && s) && !(bounds && (z || s))
 }
 
 /// Whether a draw's stencil test can write: DB_DEPTH_CONTROL has it on, DB_STENCILREFMASK of
@@ -732,6 +747,8 @@ mod tests {
         assert!(tests_nothing(2, 0, 0, 1), "depth on, only stencil bound");
         assert!(!tests_nothing(2, 0, 3, 0), "a depth test");
         assert!(!tests_nothing(8, 0, 3, 0), "a depth bounds test alone");
+        assert!(!tests_nothing(8, 0, 0, 1), "a depth bounds test over a stencil surface alone");
+        assert!(tests_nothing(8, 0, 0, 0), "a depth bounds test over nothing");
         assert!(!tests_nothing(1, 0, 0, 1), "a stencil test");
         assert!(!tests_nothing(2, 0, 2, 0), "a depth format we do not draw to is a surface still");
         assert!(!tests_nothing(0, 1, 0, 0) && !tests_nothing(0, 2, 0, 0), "a clear");
