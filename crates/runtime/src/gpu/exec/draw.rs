@@ -4489,6 +4489,9 @@ impl Exec {
                 // After its fast clears: a CMASK target's metadata marks every quad drawn (the
                 // image holds the clear colour itself, `record_fast_clears`).
                 self.expand_cmasks(&color_cmasks);
+                if super::super::images::htile_waits() && let Some(d) = &depth {
+                    self.expand_htile(d.key);
+                }
                 if let (Some(t0), Some(t1), Some(t2)) = (hz_t, hz_t1, hz_t2) {
                     let h = &super::HAZARD_STEPS[kind];
                     h[0].fetch_add(1, Ordering::Relaxed);
