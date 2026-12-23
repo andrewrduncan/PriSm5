@@ -88,10 +88,15 @@ struct Cycle {
     peak_ms: u64,
     /// Most dwords taken from the top so far in this cycle.
     cur_top: u64,
+    /// When this thread last wrote its summary line, and the peaks since then.
+    report: Option<std::time::Instant>,
+    win_cycles: u64,
+    win_top: u64,
+    win_ms: u64,
 }
 
 thread_local! {
-    static CYCLE: std::cell::Cell<Cycle> = const { std::cell::Cell::new(Cycle { buf: 0, start: None, last_up: 0, cycles: 0, peak_top: 0, peak_up: 0, peak_ms: 0, cur_top: 0 }) };
+    static CYCLE: std::cell::Cell<Cycle> = const { std::cell::Cell::new(Cycle { buf: 0, start: None, last_up: 0, cycles: 0, peak_top: 0, peak_up: 0, peak_ms: 0, cur_top: 0, report: None, win_cycles: 0, win_top: 0, win_ms: 0 }) };
 }
 
 /// Buffers this large get the cycle census (Astro's Draw Shadow buffer is 4 MiB).
@@ -119,6 +124,24 @@ fn cycle_census(buf: u64, up_before: u64) {
             c.peak_ms = c.peak_ms.max(now.duration_since(st).as_millis() as u64);
             c.peak_up = c.peak_up.max(c.last_up.wrapping_sub(bottom) / 4);
             c.peak_top = c.peak_top.max(c.cur_top);
+            let ms = now.duration_since(st).as_millis() as u64;
+            c.win_cycles += 1;
+            c.win_top = c.win_top.max(c.cur_top);
+            c.win_ms = c.win_ms.max(ms);
+            // Every 10 s: how full the fullest cycle got, so runs without a crash show the margin.
+            let rep = *c.report.get_or_insert(now);
+            if now.duration_since(rep).as_secs() >= 10 {
+                crate::info!(
+                    "agc: cycles of command buffer {buf:#x}: {} in {} s, longest {} ms, most taken from the top {} of {} dw",
+                    c.win_cycles,
+                    now.duration_since(rep).as_secs(),
+                    c.win_ms,
+                    c.win_top,
+                    size / 4
+                );
+                c.report = Some(now);
+                (c.win_cycles, c.win_top, c.win_ms) = (0, 0, 0);
+            }
         }
         c.cur_top = 0;
         c.start = Some(now);
