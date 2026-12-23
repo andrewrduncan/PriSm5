@@ -23,7 +23,10 @@
 //! fills its threadgroups: patch g is patch g % n of instance g / n, n being the patches an instance
 //! has ([`Tess::instanced`]): one more HS parameter, and in the DS's first one, beside the first
 //! patch's number within its instance ([`ds_first`]; a domain program with 30 user SGPRs of its own,
-//! Ghost of Yotei's fire, leaves room for two). The tessellator discards a patch with an outer factor that is not above zero (how
+//! Ghost of Yotei's fire, leaves room for two). A stage whose user SGPRs leave
+//! no room for them (a hull stage of more than 16 - 5 words, the compute registers' 16; a domain
+//! stage of 32) takes them as words appended to its data instead ([`Tess::appended`]), read at
+//! the program's start like the SGPRs would be. The tessellator discards a patch with an outer factor that is not above zero (how
 //! hull programs cull; such a patch's outputs may never have been written): the domain pass reads
 //! its patch's outer factors and gives a discarded one three times the same corner.
 
@@ -88,6 +91,9 @@ pub struct Tess {
     /// Domain pass of quads: the most cells a side of a patch is split into; 0 or 1: one cell,
     /// whatever the factors say. Above 1 needs the ring's address (`cull`).
     pub level: u32,
+    /// The parameters are words appended to the stage's data (`translate::tess_params_at`), not
+    /// SGPRs after its user SGPRs (`param_sgpr` unused): its user SGPRs leave no room for them.
+    pub appended: bool,
 }
 
 impl Tess {
@@ -105,6 +111,7 @@ impl Tess {
             | (self.cull as u64) << 44
             | (self.instanced as u64) << 45
             | (self.level as u64 & 0x3F) << 46
+            | (self.appended as u64) << 52
     }
 
     pub fn unpack(v: u64) -> Option<Tess> {
@@ -122,6 +129,7 @@ impl Tess {
             cull: (v >> 44) & 1 != 0,
             instanced: (v >> 45) & 1 != 0,
             level: ((v >> 46) & 0x3F) as u32,
+            appended: (v >> 52) & 1 != 0,
         };
         (matches!(t.mode, MODE_HS | MODE_DS) && t.ppt > 0 && t.in_cp > 0 && t.out_cp > 0).then_some(t)
     }
@@ -134,9 +142,9 @@ impl Tess {
         }
     }
 
-    /// The HS pass's SGPR with the patches an instance has (`instanced`).
-    pub fn per_instance_sgpr(&self) -> Option<u32> {
-        (self.instanced && self.mode == MODE_HS).then(|| self.param_sgpr + self.params() - 1)
+    /// The HS pass's parameter with the patches an instance has (`instanced`): its index among the pass's.
+    pub fn per_instance_param(&self) -> Option<u32> {
+        (self.instanced && self.mode == MODE_HS).then(|| self.params() - 1)
     }
 
     /// Outer factors of a patch, the first ones of its record in the factor ring.
@@ -183,7 +191,7 @@ mod tests {
 
     #[test]
     fn pack_round_trip() {
-        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false, instanced: false, level: 0 };
+        let t = Tess { mode: MODE_HS, ppt: 46, in_cp: 22, out_cp: 1, domain: DOMAIN_QUAD, index_size: 2, param_sgpr: 17, slot_log2: 15, tf_bytes: 24, ccw: true, cull: false, instanced: false, level: 0, appended: false };
         assert_eq!(Tess::unpack(t.pack()), Some(t));
         let d = Tess { mode: MODE_DS, ccw: false, param_sgpr: 14, cull: true, ..t };
         assert_eq!(Tess::unpack(d.pack()), Some(d));
@@ -193,9 +201,12 @@ mod tests {
         assert_eq!((Tess::unpack(ti.pack()), Tess::unpack(di.pack())), (Some(ti), Some(di)));
         assert_eq!(ti.pack() ^ t.pack(), 1 << 45);
         assert_eq!((ti.params(), di.params()), (6, 2));
-        assert_eq!((t.per_instance_sgpr(), ti.per_instance_sgpr(), di.per_instance_sgpr()), (None, Some(22), None));
+        assert_eq!((t.per_instance_param(), ti.per_instance_param(), di.per_instance_param()), (None, Some(5), None));
         let l = Tess { level: 9, ..di };
         assert_eq!((Tess::unpack(l.pack()), l.pack() ^ di.pack()), (Some(l), 9 << 46));
+        // Parameters appended to the data: one bit, nothing else moves.
+        let ta = Tess { appended: true, ..ti };
+        assert_eq!((Tess::unpack(ta.pack()), ta.pack() ^ ti.pack()), (Some(ta), 1 << 52));
         assert_eq!(Tess::unpack(0), None);
     }
 

@@ -355,13 +355,23 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     Ok(())
 }
 
+/// Parameter `k` of a tessellation pass: the SGPR after the stage's user SGPRs, or the word
+/// appended to its data (`Tess::appended`).
+fn tess_param(tr: &mut T, t: crate::translate::tess::Tess, k: u32) -> R<Word> {
+    if t.appended {
+        let at = crate::translate::tess_params_at(tr.plan, tr.spec.learn);
+        return tr.sgpr_data(at + k);
+    }
+    tr.sreg(t.param_sgpr + k)
+}
+
 /// Patch `g` of a tessellated draw's hull pass as (the patch within its instance, the instance): itself and 0
 /// without instances (`Tess::instanced`).
 fn tess_patch_of(tr: &mut T, t: crate::translate::tess::Tess, g: Word) -> R<(Word, Word)> {
     let u = tr.t.u32;
     let z = tr.u(0);
-    let Some(s) = t.per_instance_sgpr() else { return Ok((g, z)) };
-    let n = tr.sreg(s)?;
+    let Some(k) = t.per_instance_param() else { return Ok((g, z)) };
+    let n = tess_param(tr, t, k)?;
     let patch = e(tr.b.u_mod(u, None, g, n))?;
     let instance = e(tr.b.u_div(u, None, g, n))?;
     Ok((patch, instance))
@@ -377,12 +387,11 @@ fn tess_patch_of(tr: &mut T, t: crate::translate::tess::Tess, g: Word) -> R<(Wor
 /// vertex), v3 = t (relative auto id), v4 = 0, v5 = the instance.
 pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translate::tess::Tess) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
-    let p = t.param_sgpr;
-    let first = tr.sreg(p)?;
-    let total = tr.sreg(p + 1)?;
-    let ia_lo = tr.sreg(p + 2)?;
-    let ia_hi = tr.sreg(p + 3)?;
-    let base_vertex = tr.sreg(p + 4)?;
+    let first = tess_param(tr, t, 0)?;
+    let total = tess_param(tr, t, 1)?;
+    let ia_lo = tess_param(tr, t, 2)?;
+    let ia_hi = tess_param(tr, t, 3)?;
+    let base_vertex = tess_param(tr, t, 4)?;
     let tgx = e(tr.b.composite_extract(u, None, wg, [0]))?;
     let kppt = tr.u(t.ppt);
     let tg_first_rel = e(tr.b.i_mul(u, None, tgx, kppt))?;
@@ -484,7 +493,7 @@ pub(super) fn tess_hs_inputs(tr: &mut T, idx: Word, wg: Word, t: crate::translat
 /// its threadgroup, v8 = patch id, s4 = the threadgroup's off-chip slot.
 pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::Tess) -> R<()> {
     let (u, b, f) = (tr.t.u32, tr.t.bool_, tr.t.f32);
-    let first = tr.sreg(t.param_sgpr)?;
+    let first = tess_param(tr, t, 0)?;
     let kv = tr.u(t.verts_per_patch());
     let pi = e(tr.b.u_div(u, None, vid, kv))?;
     let c = e(tr.b.u_mod(u, None, vid, kv))?;
@@ -502,7 +511,7 @@ pub(super) fn tess_ds_inputs(tr: &mut T, vid: Word, t: crate::translate::tess::T
     // corner, triangles without area.)
     let c = if t.cull {
         // (The ring's address / 256.)
-        let ring = tr.sreg(t.param_sgpr + 1)?;
+        let ring = tess_param(tr, t, 1)?;
         let u64t = tr.t.u64;
         let ring = e(tr.b.u_convert(u64t, None, ring))?;
         let k8 = tr.u(8);
