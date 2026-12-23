@@ -201,6 +201,7 @@ sysv! {
 
     // ---- UserService
     fn sceUserServiceInitialize(params: *const u8) -> i32 { 0 }
+    fn sceUserServiceInitialize2(threadprio: i32, affinity: u64) -> i32 { 0 }
     fn sceUserServiceTerminate() -> i32 { 0 }
     fn sceUserServiceGetInitialUser(user: *mut i32) -> i32 {
         if user.is_null() { return 0x8096_0003u32 as i32; }
@@ -450,7 +451,7 @@ pub fn register(r: &mut Registry) {
         sceAppContentDownloadDataGetAvailableSpaceKb,
     ]);
     reg!(r, "libSceUserService", [
-        sceUserServiceInitialize, sceUserServiceTerminate, sceUserServiceGetInitialUser,
+        sceUserServiceInitialize, sceUserServiceInitialize2, sceUserServiceTerminate, sceUserServiceGetInitialUser,
         sceUserServiceGetLoginUserIdList, sceUserServiceGetUserName, sceUserServiceGetEvent, sceUserServiceGetGamePresets,
         sceUserServiceGetAccessibilityVibration, sceUserServiceGetAccessibilityTriggerEffect, sceUserServiceGetAgeLevel,
         sceUserServiceGetAccessibilityZoomEnabled, sceUserServiceGetAccessibilityZoomFollowFocus,

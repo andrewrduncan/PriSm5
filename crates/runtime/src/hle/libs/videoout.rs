@@ -909,6 +909,19 @@ pub(crate) fn display_size(set: i32) -> Option<(u32, u32)> {
     PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).map(|a| (a.width, a.height))
 }
 
+/// Whether the display buffer of `set` holds red in its high bits (ARGB: the console shows
+/// memory's last colour component as red) or its low ones (ABGR). The format's byte 3 says which:
+/// 0x22 ABGR, 0 ARGB (Madden 27's 0x8100000000000000; the 0x8100000022000000 others use).
+/// None: a format this doesn't know.
+pub(crate) fn display_red_high(set: i32) -> Option<bool> {
+    let f = PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten())?.pixel_format;
+    match (f >> 56, (f >> 24) & 0xFF) {
+        (0x81, 0x22) => Some(false),
+        (0x81, 0x00) => Some(true),
+        _ => None,
+    }
+}
+
 pub(crate) fn display_hdr(set: i32) -> bool {
     PORT.lock().as_ref().and_then(|p| p.sets.get(set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format))
 }
@@ -1144,7 +1157,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
-        let readback = crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b))?;
+        let readback = crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b), display_red_high(b.set))?;
         let dir = crate::run_dir().ok_or("no run directory")?;
         let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
         let name = match &requested {

@@ -784,6 +784,9 @@ pub fn enabled() -> bool {
 struct Span {
     start: u64,
     end: u64,
+    /// The distance of the alias views it was imported through from the guest range
+    /// (`sections::alias_of(0, slot)`; 0: imported at the guest addresses).
+    alias: u64,
     buffer: hal::Buffer,
     mem: hal::Memory,
     /// Still backed by the pages it was imported with (cleared when guest
@@ -1003,6 +1006,33 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     drop(g);
     let Some(gy) = GRAVEYARD.try_lock() else { return true };
     if gy.iter().any(|d| d.span.start < end && base < d.span.end) {
+        return true;
+    }
+    drop(gy);
+    let Some(f) = FREEING.try_lock() else { return true };
+    f.iter().any(|&(s, e)| s < end && base < e)
+}
+
+/// `imports_may_cover` for the imports made through alias slot `slot` alone (a mapping made
+/// again over the range takes another slot, and its import holds that one: Madden 27's
+/// transient heap, mapped again at each scene change, held every slot so).
+pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
+    let end = base.saturating_add(len);
+    let alias = crate::sections::alias_of(0, slot);
+    // (Imports in progress and those being freed: their slot is not kept, any counts.)
+    {
+        let Some(m) = IMPORTING.try_lock() else { return true };
+        if m.iter().any(|x| x.start < end && base < x.end) {
+            return true;
+        }
+    }
+    let Some(g) = SPANS.try_read() else { return true };
+    if g.iter().any(|s| s.alias == alias && s.start < end && base < s.end) {
+        return true;
+    }
+    drop(g);
+    let Some(gy) = GRAVEYARD.try_lock() else { return true };
+    if gy.iter().any(|d| d.span.alias == alias && d.span.start < end && base < d.span.end) {
         return true;
     }
     drop(gy);
@@ -1799,6 +1829,52 @@ const IMM_MISS_WHY: [&str; 10] = [
     "other",
 ];
 static IMM_MISS_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_SNAP_CENSUS=1` (measurement, Metal): per call site, the snapshots taken and their bytes,
+/// and those whose bytes equal the last snapshot of the same range: data the title left as it was,
+/// which a copy kept from before could serve.
+#[cfg(gpu_metal)]
+static SNAP_CENSUS: parking_lot::Mutex<Option<(HashMap<(u64, u64), u64>, HashMap<&'static std::panic::Location<'static>, [u64; 4]>)>> = parking_lot::Mutex::new(None);
+
+#[cfg(gpu_metal)]
+fn snap_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SNAP_CENSUS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(gpu_metal)]
+#[track_caller]
+fn snap_census(base: u64, size: u64, al: u64, n: u64) {
+    if !snap_census_on() {
+        return;
+    }
+    let at = std::panic::Location::caller();
+    // FNV-1a over the copied words (only measured).
+    let words = unsafe { std::slice::from_raw_parts(al as *const u32, (n / 4) as usize) };
+    let h = words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01b3));
+    let mut g = SNAP_CENSUS.lock();
+    let (last, by) = g.get_or_insert_with(Default::default);
+    let same = last.insert((base, size), h) == Some(h);
+    let e = by.entry(at).or_default();
+    e[0] += 1;
+    e[1] += n;
+    e[2] += same as u64;
+    e[3] += if same { n } else { 0 };
+}
+
+/// The census since the last report (`snap_census`), by call site.
+fn snap_census_line() -> String {
+    #[cfg(gpu_metal)]
+    {
+        let Some((_, by)) = SNAP_CENSUS.lock().as_mut().map(|(_, by)| ((), std::mem::take(by))) else { return String::new() };
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+        let parts: Vec<String> = v.iter().map(|(at, e)| format!("{}:{} {} ({} MiB), {} same as last ({} MiB)", at.file().rsplit('/').next().unwrap_or(""), at.line(), e[0], e[1] >> 20, e[2], e[3] >> 20)).collect();
+        return format!("    snapshot census (`DS_SNAP_CENSUS`): {}\n", parts.join("; "));
+    }
+    #[allow(unreachable_code)]
+    String::new()
+}
 
 fn imm_line() -> String {
     let hit = SNAP_PROG_BINDS[1].load(Ordering::Relaxed);
@@ -4800,6 +4876,7 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(hal::Buffer,
             g.push(Span {
                 start,
                 end,
+                alias,
                 buffer,
                 mem,
                 valid: true,
@@ -6438,6 +6515,29 @@ fn finish_main(cmd: hal::CmdBuffer, bq: hal::QueryPool, has_pre: bool) {
 fn cpu_wait_hold() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_CPU_WAIT_HOLD").ok().as_deref() == Some("1"))
+}
+
+/// Whether a batch with `actions` CPU actions, `raises` of them interrupts that write nothing,
+/// changes guest memory from the CPU at its completion: later CP writes by the GPU follow those
+/// changes (`Exec::order_after_cpu`). `fallback`: the CPU stores its write-back.
+fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
+    fallback || actions > raises
+}
+
+#[cfg(test)]
+mod raise_order_tests {
+    use super::writes_from_cpu;
+
+    #[test]
+    fn only_interrupts_leave_later_gpu_writes_free() {
+        // An interrupt alone changes no memory: the card must not wait for the CPU to raise it.
+        assert!(!writes_from_cpu(1, 1, false));
+        assert!(!writes_from_cpu(0, 0, false));
+        // A CP write by the CPU in the same batch, or a write-back it stores, still orders them.
+        assert!(writes_from_cpu(2, 1, false));
+        assert!(writes_from_cpu(1, 0, false));
+        assert!(writes_from_cpu(1, 1, true));
+    }
 }
 
 std::thread_local! {
@@ -9559,9 +9659,16 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// ahead of the GPU. Slots are created when first used.
 pub const MAX_SLOTS: usize = 12;
 
-/// Graphics can opt into the same depth its held recording already supports.
+/// Allow an explicit DS_GPU_SLOTS_GFX setting above 12 on Metal. Cap the
+/// number of command pools and per-slot buffers the immediate executor can retain.
 fn rotation_limit(name: &str) -> usize {
-    if name == "gpu-gfx" { HELD_SLOTS } else { MAX_SLOTS }
+    if name == "gpu-gfx" {
+        #[cfg(gpu_metal)]
+        return 24;
+        #[cfg(not(gpu_metal))]
+        return HELD_SLOTS;
+    }
+    MAX_SLOTS
 }
 
 #[cfg(test)]
@@ -9580,8 +9687,9 @@ fn small_buffers_are_snapshotted_when_recorded() {
 
 #[cfg(test)]
 #[test]
-fn every_command_processor_can_rotate_through_twelve_slots() {
-    for name in ["gpu-gfx", "gpu-gfx-par0", "gpu-acb0x20", "gpu-acb0x50"] {
+fn slot_rotation_limits_by_command_processor() {
+    assert_eq!(rotation_limit("gpu-gfx"), if cfg!(gpu_metal) { 24 } else { 12 });
+    for name in ["gpu-gfx-par0", "gpu-acb0x20", "gpu-acb0x50"] {
         assert_eq!(rotation_limit(name), 12, "{name}");
     }
 }
@@ -11499,6 +11607,31 @@ pub fn spans_guard() -> SpansGuard {
     SpansGuard(gy, spans_read())
 }
 
+/// Samples the writer's progress at entry to a Metal input wait. The batch
+/// can already be off the queue while the completion thread retires it.
+#[cfg(gpu_metal)]
+fn profile_input_wait(seq: u64, why: usize) -> Option<String> {
+    if !super::cpu_profile::active() {
+        return None;
+    }
+    let writer = BATCHES.try_lock().and_then(|q| {
+        q.iter().find(|b| b.seq == seq).map(|b| (b.name.clone(), b.on_c, b.fence != hal::Fence::default()))
+    });
+    let phase = if done_seq() >= seq {
+        "retired"
+    } else if SUBMITTED.try_lock().is_some_and(|s| *s < seq) {
+        "awaiting submission"
+    } else if let Some((_, compute, has_gpu_work)) = writer.as_ref() {
+        let completed = if *compute { batch_value_c() } else { batch_value() };
+        if !has_gpu_work || completed >= seq { "awaiting retirement" } else { "awaiting GPU" }
+    } else {
+        "progress unavailable"
+    };
+    let reader = SYNC_NAMES.get(why).unwrap_or(&"read");
+    let writer = writer.as_ref().map_or("unlisted writer", |(name, _, _)| name.as_str());
+    Some(format!("wait: batch writing inputs for {reader} from {writer} [{phase}] #{seq}"))
+}
+
 /// Blocks until batch `seq` and all earlier ones completed (with their actions).
 /// (A wait of more than 3 s is logged once, with its caller.)
 #[track_caller]
@@ -12176,6 +12309,8 @@ struct Slot {
     homes: Vec<std::sync::Arc<super::homes::HomeBuf>>,
     /// Shared copy chunks the slot's batch binds (kept until it completes).
     keep: Vec<std::sync::Arc<super::precache::Chunk>>,
+    /// Kept snapshots the slot's batch binds (`snapkeep`; kept until it completes).
+    kept: Vec<std::sync::Arc<super::snapkeep::Kept>>,
     /// Staging for the batch's uploads into the residency mirror
     /// (STAGE_SEG of host memory, made on first use).
     stage: Option<(hal::Buffer, *mut u8)>,
@@ -12621,6 +12756,7 @@ impl Slot {
                 xpre,
                 homes: Vec::new(),
                 keep: Vec::new(),
+                kept: Vec::new(),
                 cpool: pool,
                 xcpool: xpool,
                 ccpool: cpool,
@@ -15607,6 +15743,9 @@ pub struct Exec {
     /// this queue's own, and another queue's whose promised label a wait
     /// passed on. CP writes the GPU performs are submitted after those ran.
     cpu_action_seq: u64,
+    /// Of the recording batch's `actions`, those that only raise an interrupt
+    /// (`raise_after_gpu`).
+    raises: usize,
     cpu_dep_seq: u64,
     /// The recording batch's GPU-performed CP writes follow the deferred
     /// effects of this batch: it waits for them on the GPU (`order_after_cpu`).
@@ -15889,6 +16028,8 @@ pub struct Exec {
     /// The last pixel stage prepared that reads no memory, with its `ps_epoch` and the
     /// tunables' generation (`draw::EMPTY_PS`).
     empty_ps: Option<(u64, u64, Prepared)>,
+    #[cfg(gpu_metal)]
+    draw_stage_cache: [draw::DrawStageCache; 2],
     last_draw_end: (u64, u64),
     /// The last draw's GPU-read arguments and index base (`DS_DRAW_STATS`).
     last_draw_where: (Option<u64>, Option<u64>),
@@ -17604,6 +17745,7 @@ impl Exec {
                 gpu_writes_open: false,
                 last_gpu_write_seq: 0,
                 cpu_action_seq: 0,
+                raises: 0,
                 cpu_dep_seq: 0,
                 cpu_wait: 0,
                 barrier_wanted: false,
@@ -17719,6 +17861,8 @@ impl Exec {
                 draw_same_ctx: false,
                 ps_epoch: 0,
                 empty_ps: None,
+                #[cfg(gpu_metal)]
+                draw_stage_cache: Default::default(),
                 last_draw_end: (u64::MAX, 0),
                 last_draw_where: (None, None),
                 draw_run: None,
@@ -18111,6 +18255,7 @@ impl Exec {
             self.slots[self.cur].seq = 0;
             self.slots[self.cur].homes.clear();
             self.slots[self.cur].keep.clear();
+            self.slots[self.cur].kept.clear();
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
                 hal::free_buffer(b, m);
             }
@@ -18466,6 +18611,7 @@ impl Exec {
         st.mark(4);
         let actions = std::mem::take(&mut self.actions);
         let has_actions = !actions.is_empty();
+        let raises = std::mem::take(&mut self.raises);
         let name = self.name.clone();
         if profiling() {
             // The GPU ran out of work before this batch: how long, and how
@@ -18562,6 +18708,7 @@ impl Exec {
             actions.insert(0, Box::new(move || super::fe2::store_fallback(f)));
             id
         });
+        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize, raises, fb_id.is_some());
         let has_actions = has_actions || fb_id.is_some();
         if pre_on_c && !self.fe2_up.is_empty() {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
@@ -18682,6 +18829,8 @@ impl Exec {
         self.last_seq = seq;
         if has_actions {
             self.last_action_seq = seq;
+        }
+        if from_cpu {
             self.cpu_action_seq = seq;
         }
         self.recording = false;
@@ -18713,6 +18862,7 @@ impl Exec {
         self.end_rendering();
         hal::end(self.cmd()).ok();
         self.actions.clear();
+        self.raises = 0;
         self.late_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
@@ -20949,8 +21099,29 @@ impl Exec {
                 continue;
             }
             let len = (w.next_multiple_of(512) as u64 / 8) * (h.next_multiple_of(512) as u64 / 8) / 2;
-            if let Err(e) = self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
-                self.report(format!("images: CMASK {meta:#x} not marked drawn: {e}"));
+            // (Metal orders nothing by itself: the fill waits for the title's own writes of the
+            // CMASK (Madden 27 zeroes it with a compute pass each frame), and the next GPU work
+            // waits for the fill, which the title's reader does not know of.)
+            if cfg!(gpu_metal) {
+                self.barrier_wanted = true;
+            }
+            match self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
+                // (A GPU write of this batch like the title's: a read-only binding of the CMASK
+                // recorded after is not copied from guest memory now (`snapshot_as`), when the fill
+                // has not run. Madden 27's tile pass bound its 24 KiB CMASK as such a snapshot,
+                // taken after the title's zeroing ran and before the fill: no quad drawn.)
+                Ok(true) if cfg!(gpu_metal) => {
+                    self.note_write(meta, len.next_multiple_of(4));
+                    self.barrier_wanted = true;
+                }
+                Ok(true) => {}
+                Ok(false) => {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::warn!("images: CMASK {meta:#x} not marked drawn: no fill in place (home {}, span {}, recording {})", super::homes::overlaps(meta, len), span(meta, len).is_some(), self.recording);
+                    }
+                }
+                Err(e) => self.report(format!("images: CMASK {meta:#x} not marked drawn: {e}")),
             }
         }
     }
@@ -22271,6 +22442,14 @@ impl Exec {
         !self.actions.is_empty() || self.last_action_seq > done_seq() || self.gpu_writes_open || self.last_gpu_write_seq > done_seq()
     }
 
+    /// `after_gpu` for an end-of-pipe interrupt that writes nothing. The batch it ends completes
+    /// before `f` raises it, but no later write waits for that: Astro Bot raises some 350 a frame,
+    /// each followed by a label the GPU writes, and the card stood idle at each (~58 us, 8 ms a
+    /// frame) until the completion thread had raised the one before.
+    pub fn raise_after_gpu(&mut self, f: Action) -> Option<u64> {
+        self.act_after_gpu(f, None, false, true)
+    }
+
     /// Performs `f` after this queue's GPU work recorded so far and its
     /// earlier deferred effects, or now when nothing is outstanding. `write`
     /// is the guest range it writes; `ordered`: later GPU work binding that
@@ -22278,6 +22457,11 @@ impl Exec {
     /// read; `CP_WRITES`). Returns the batch
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
+        self.act_after_gpu(f, write, ordered, false)
+    }
+
+    /// `after_gpu`; `raise`: `f` only raises an interrupt (`raise_after_gpu`).
+    fn act_after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool, raise: bool) -> Option<u64> {
         self.write_late_labels();
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
@@ -22302,6 +22486,7 @@ impl Exec {
         }
         if self.recording {
             self.actions.push(f);
+            self.raises += raise as usize;
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             self.submit_for("effect");
             if let Some(w) = write {
@@ -22322,7 +22507,9 @@ impl Exec {
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
-            self.cpu_action_seq = seq;
+            if writes_from_cpu(1, raise as usize, false) {
+                self.cpu_action_seq = seq;
+            }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
                 INFLIGHT.note(seq, w);
@@ -23079,10 +23266,18 @@ impl Exec {
             if s > done_seq() {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(gpu_metal)]
+                let profile = profile_input_wait(s, self.sync_why);
                 let tw = super::timeline::wait_start();
                 let t = std::time::Instant::now();
                 wait_done(s);
-                tw.end(&self.name, || format!("wait: batch #{s} writing inputs"));
+                tw.end(&self.name, || {
+                    #[cfg(gpu_metal)]
+                    if let Some(label) = profile {
+                        return label;
+                    }
+                    format!("wait: batch #{s} writing inputs")
+                });
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("another queue's batch {s} writing inputs"));
             }
         }
@@ -23389,6 +23584,11 @@ impl Exec {
             }));
             self.pending_promises.push((a, v, bytes));
         }
+    }
+
+    /// Whether a label held back (`late_label`) lies in one of `reads`.
+    pub fn late_labels_overlap(&self, reads: &[(u64, u64)]) -> bool {
+        self.late_labels.iter().any(|&(a, _, b)| reads.iter().any(|&(r, n)| a < r + n && r < a + b as u64))
     }
 
     /// Whether a label at `a` is held back (`late_label`).
@@ -23987,12 +24187,14 @@ impl Exec {
     /// `base` in it), as memory holds it now. None: the range is larger than
     /// `limit` (0: off), GPU work not yet complete (or a deferred CP write)
     /// writes it, or no space.
+    #[track_caller]
     pub(super) fn snapshot(&mut self, base: u64, size: u64, limit: u64) -> Option<(hal::Buffer, u64, u64)> {
         self.snapshot_as(base, size, limit, true, false)
     }
 
     /// A snapshot of [base, base + size) as memory holds it now, never one
     /// taken earlier in the batch (CP writes may have changed it since).
+    #[track_caller]
     pub(super) fn snapshot_exact(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         DATA_SNAPS.fetch_add(1, Ordering::Relaxed);
         self.snapshot_as(base, size, 65536, false, false)
@@ -24034,6 +24236,7 @@ impl Exec {
         9
     }
 
+    #[track_caller]
     fn snapshot_as(&mut self, base: u64, size: u64, limit: u64, reuse: bool, cpu_data: bool) -> Option<(hal::Buffer, u64, u64)> {
         // Held batches copy at their start instead: on the GPU, after the
         // work they follow (whose writes a copy taken now would miss). Data
@@ -24053,6 +24256,25 @@ impl Exec {
         if let (true, Some(&(buf, at))) = (reuse, self.snaps.get(&(base, size))) {
             SNAPS_REUSED.fetch_add(1, Ordering::Relaxed);
             return Some((buf, at, bias));
+        }
+        // A copy kept from an earlier batch while memory still holds its bytes (`snapkeep`).
+        if super::snapkeep::on() {
+            let n = (bias + size).next_multiple_of(4);
+            if super::cp::guest_readable(al, n) {
+                if let Some(k) = super::snapkeep::take(al, n) {
+                    let (buf, at) = (k.buf, k.off);
+                    self.slots[self.cur].kept.push(k);
+                    snap_count(n, !reuse);
+                    if self.held {
+                        self.held_reads.push((base, size));
+                        self.note_kinds(6, 1);
+                    }
+                    if reuse {
+                        self.snaps.insert((base, size), (buf, at));
+                    }
+                    return Some((buf, at, bias));
+                }
+            }
         }
         // (This batch's first snapshot: the slot's earlier batches are complete, the further
         // segments of the last go back.)
@@ -24095,6 +24317,8 @@ impl Exec {
         let at = off;
         unsafe { std::ptr::copy_nonoverlapping(al as *const u8, ptr.add(at as usize), n as usize) };
         snap_count(n, !reuse);
+        #[cfg(gpu_metal)]
+        snap_census(base, size, al, n);
         if self.held {
             // (Taken before the stretch settles: checked then, as a shared copy is.)
             self.held_reads.push((base, size));
@@ -24820,6 +25044,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.kept.clear();
             s.seq = 0;
         }
         self.deferred = false;
@@ -25346,6 +25571,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.kept.clear();
             s.seq = 0;
         }
     }
@@ -25374,6 +25600,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.kept.clear();
             s.seq = 0;
         }
         self.held_promises.clear();
@@ -25385,6 +25612,13 @@ impl Exec {
     /// Buffer, image and sampler bindings of a stage; fills the resource
     /// info blocks of its SGPR data.
     fn bind_stage(&mut self, p: &mut Prepared, allow_shadow: bool) -> Result<Bound, String> {
+        self.bind_stage_cached(p, allow_shadow, #[cfg(gpu_metal)] None)
+    }
+
+    fn bind_stage_cached(
+        &mut self, p: &mut Prepared, allow_shadow: bool,
+        #[cfg(gpu_metal)] mut draw_images: Option<&mut draw::DrawImageCache>,
+    ) -> Result<Bound, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BindStage);
         if replay_census_on() {
             replay_census(p, self.deferred);
@@ -25479,6 +25713,20 @@ impl Exec {
                     // 2: in the mirror at guest offsets, its device address in
                     // the resource's address entry, `Spec::pt_linear`).
                     BindingKind::Address(i) if i < 64 && gpu_res & (1u64 << i) != 0 => {
+                        #[cfg(gpu_metal)]
+                        if !spec.addresses {
+                            let Resolved::Buffer(v) = &found.resources[i] else {
+                                return Err("GPU V# binding/resource mismatch".into());
+                            };
+                            let size = v.extent();
+                            let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
+                            p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
+                            let range = (v.base, size);
+                            bound.reads.push(range);
+                            if let Some(s) = CP_WRITES.latest(&[range]) {
+                                self.submit_behind(s);
+                            }
+                        }
                         if found.tr.spec.pt_linear {
                             let m = super::resident::mirror_address();
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
@@ -26098,6 +26346,15 @@ impl Exec {
             return Ok(bound);
         }
         let gens = bind_gens();
+        #[cfg(gpu_metal)]
+        let cache_gens = draw_images.as_ref().filter(|_| !super::images::floors_on()).map(|_| draw::DrawImageCache::generations(gens));
+        #[cfg(gpu_metal)]
+        if let Some((cache, cache_gens)) = draw_images.as_ref().zip(cache_gens) {
+            if cache.reuse(cache_gens, p, &mut bound) {
+                self.bind_note = Some((gens, true));
+                return Ok(bound);
+            }
+        }
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
@@ -26197,6 +26454,10 @@ impl Exec {
         }
         self.bind_note = Some((gens, memo));
         if memo {
+            #[cfg(gpu_metal)]
+            if let Some((cache, cache_gens)) = draw_images.take().zip(cache_gens).filter(|_| bound.img_arrays.is_empty() && !bound.imgs.is_empty()) {
+                cache.remember(cache_gens, p, &bound);
+            }
             return Ok(bound);
         }
         // Held batches: a storage image's binding marks it written in the
@@ -29116,6 +29377,8 @@ pub fn status() -> String {
         + &journal_line()
         + &sync_why_status()
         + &imm_line()
+        + &snap_census_line()
+        + &super::snapkeep::status()
         + &match HW_BOUNDS_NARROWED.load(Ordering::Relaxed) {
             0 => String::new(),
             n => format!("    unchecked scalar loads' bindings narrowed to end where their checks did: {n} (bases off a dword boundary; `tune hw_bounds`)\n"),

@@ -74,7 +74,10 @@ pub mod tune {
         Tunable { name: "par", env: "DS_PAR", default: 1000, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_share", env: "DS_PRE_SHARE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "pending_set", env: "DS_PENDING_SET", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "tex_scrub", env: "DS_TEX_SCRUB", default: 2, value: AtomicU64::new(UNSET) },
+        // (macOS: 0. Mode 2 reads the OS's write-watch marks, which macOS does not keep: it found
+        // no CPU write and, being on, turned off the per-use page hashes that do (Madden 27's
+        // menu movies stuck on stale frames, 32 of 59 textures stale).)
+        Tunable { name: "tex_scrub", env: "DS_TEX_SCRUB", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_share_min", env: "DS_PRE_SHARE_MIN", default: 16384, value: AtomicU64::new(UNSET) },
         Tunable { name: "pre_share_mib", env: "DS_PRE_SHARE_MIB", default: 4096, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_thread", env: "DS_SUBMIT_THREAD", default: 1, value: AtomicU64::new(UNSET) },
@@ -1866,6 +1869,7 @@ pub mod tune {
     /// work recorded behind those labels; Outpost Passage 20.6-20.8 -> 21.8-22.2 fps. 12 on
     /// Linux too since 2026-12-13: Astro Bot's intro cinematic 49.7-51.7 -> 53.9-54.4 fps
     /// (the graphics CP waited ~7 ms a frame for a slot), Demon's Souls uncapped 86.8 -> 88.5.
+    /// Metal accepts up to 24 through DS_GPU_SLOTS_GFX for measuring queue depth.
     #[inline]
     pub fn slots_gfx() -> u64 {
         get(SLOTS_GFX)
@@ -3109,6 +3113,7 @@ pub mod par;
 mod parstale;
 pub mod prio;
 pub mod precache;
+pub mod snapkeep;
 pub mod fe2;
 pub mod zk;
 pub mod kco;
@@ -3122,6 +3127,11 @@ pub mod exec;
 /// Whether a GPU import may cover guest [base, base+len) (`exec`).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
+}
+
+/// `imports_may_cover` for imports made through alias slot `slot` (`exec`).
+pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
+    exec::imports_may_cover_in(base, len, slot)
 }
 #[cfg_attr(gpu_metal, path = "off/pcache.rs")]
 pub mod pcache;
@@ -4224,6 +4234,8 @@ pub fn start_profiler() {
 
 /// Clears the samples and dispatch timings (`profile reset` control command).
 pub fn reset_profile() {
+    #[cfg(gpu_metal)]
+    exec::draw::reset_draw_cache_stats();
     crate::displayclock::reset_cadence();
     present::reset_stats();
     slotcensus::reset();
@@ -4284,6 +4296,8 @@ pub fn reset_profile() {
 /// The profile so far (`profile report` control command).
 pub fn profile_report() -> String {
     let mut s = profile_summary();
+    #[cfg(gpu_metal)]
+    s.push_str(&exec::draw::draw_cache_line());
     s.push_str(&exec::shader_profile());
     s.push_str(&drawcensus::lines(exec::profile_flips()));
     s.push_str(&exec::laps_report());

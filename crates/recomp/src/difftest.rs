@@ -175,6 +175,10 @@ fn testable(i: &Instruction) -> Result<(), &'static str> {
             return Err("32-bit addressing");
         }
     }
+    if matches!(i.mnemonic(), Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc) && i.op_kind(0) == OpKind::Memory && i.op_kind(1) == OpKind::Register {
+        // (A register bit index addresses up to 256 MiB either side: past the test window.)
+        return Err("bit index past the window");
+    }
     if matches!(i.mnemonic(), Mnemonic::Insertq | Mnemonic::Extrq) {
         return Err("SSE4a (not in Rosetta)");
     }

@@ -916,6 +916,14 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 info!("frame times at flip {flip}: {}", gpu::pacing::report_and_reset());
                 Ok(())
             }
+            "traceclears" => {
+                // `traceclears on|off`: the fast-clear trace (`DS_TRACE_CLEARS`) from now on, or
+                // no longer (diagnosis of one scene without tracing the way there).
+                let on = parts.next() != Some("off");
+                gpu::images::CLEAR_PROBE.store(on, std::sync::atomic::Ordering::Relaxed);
+                info!("trace clears {} at flip {flip}", if on { "on" } else { "off" });
+                Ok(())
+            }
             "capture" => {
                 // `capture [<from>-<to>] [dispatches] [images=<base>[,..]]
                 // [buffers=<shader>[,..]] [inputs=<shader>[,..]] [pixel=<x>,<y>]`:

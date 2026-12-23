@@ -369,20 +369,38 @@ fn memory_slot_file(user: i32, slot: u32) -> PathBuf {
 /// Sizes save data memory slot `slot` to at least `size` bytes; returns the size it had (0: new).
 fn memory_setup(user: i32, slot: u32, size: u64) -> Result<u64, i32> {
     let f = memory_slot_file(user, slot);
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let cur = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-    if cur < size {
-        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&f).map_err(|_| ERR_INTERNAL)?;
-        file.set_len(size).map_err(|_| ERR_INTERNAL)?;
-    }
+    let cur = memory_file_setup(&f, size).map_err(|e| {
+        crate::warn!("save data memory: user {user} slot {slot}: {} not set up at {size:#x} bytes: {e}", f.display());
+        ERR_INTERNAL
+    })?;
     crate::info!("save data memory: user {user} slot {slot} size {size:#x} (had {cur:#x})");
+    Ok(cur)
+}
+
+/// The file of a save data memory slot made at least `size` bytes, keeping its contents; the
+/// size it had (0: new).
+fn memory_file_setup(f: &Path, size: u64) -> std::io::Result<u64> {
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let cur = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+    if cur < size {
+        std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(f)?.set_len(size)?;
+    }
     Ok(cur)
 }
 
 /// Reads `size` bytes at `offset` of save data memory slot `slot` into guest `buf`.
 unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64) -> i32 {
     use crate::platform::files::FileExt;
-    let f = match std::fs::File::open(memory_slot_file(user, slot)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
+    let path = memory_slot_file(user, slot);
+    let f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::warn!("save data memory read (user {user} slot {slot}, {size:#x} at {offset:#x}): {} not opened: {e} -> not found", path.display());
+            return ERR_NOT_FOUND;
+        }
+    };
     let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
     let _w = crate::platform::file_hooks::host_write(buf as u64, size);
     out.fill(0);
@@ -394,15 +412,131 @@ unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64
     0
 }
 
-/// Writes `size` bytes of guest `buf` at `offset` of save data memory slot `slot`.
-unsafe fn memory_write(user: i32, slot: u32, buf: *const u8, size: u64, offset: i64) -> i32 {
+/// Writes all of `bytes` at `offset` through `write` (a positioned write that may take fewer
+/// bytes than it is given), going on from where each write stopped; a write that takes nothing
+/// is an error, naming how much was written (a short write taken as a full one lost the rest of
+/// a save without a word: review of 2026-12-22).
+fn write_fully(bytes: &[u8], offset: u64, mut write: impl FnMut(&[u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < bytes.len() {
+        match write(&bytes[done..], offset + done as u64) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, format!("{done:#x} of {:#x} bytes written, then none", bytes.len()))),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(std::io::Error::new(e.kind(), format!("{done:#x} of {:#x} bytes written: {e}", bytes.len()))),
+        }
+    }
+    Ok(done)
+}
+
+/// Why a Set2 descriptor is refused: no buffer, or a range not within the slot's `slot_size`
+/// bytes (a negative offset, or an end past the slot: that would grow the file past what Setup2
+/// made it).
+fn descriptor_error(has_buf: bool, size: u64, offset: i64, slot_size: u64) -> Option<String> {
+    if !has_buf {
+        return Some("no buffer".into());
+    }
+    match u64::try_from(offset).ok().and_then(|o| o.checked_add(size)) {
+        Some(end) if end <= slot_size => None,
+        _ => Some(format!("{size:#x} bytes at {offset:#x} not within the slot's {slot_size:#x}")),
+    }
+}
+
+/// Writes save data memory descriptors (`(buffer, size, offset)` as the title gave them) into
+/// the slot file `path`, all or none: every descriptor's raw values are checked against the
+/// file's size before the first write, so a bad one leaves the save as it was (R3, 2026-12-23: a
+/// bad second descriptor failed the call after the first was written, a half-updated save), and
+/// no buffer is taken as a slice before its size is known to be within the slot. `io` does each
+/// positioned write (`kernel_io` for guest buffers).
+///
+/// Safety: a descriptor's buffer within the slot's size must be readable for its size.
+unsafe fn memory_write_all(path: &Path, descs: &[(*const u8, u64, i64)], mut io: impl FnMut(&[u8], &mut dyn FnMut() -> std::io::Result<usize>) -> std::io::Result<usize>) -> Result<(), MemoryWriteError> {
     use crate::platform::files::FileExt;
+    let f = std::fs::OpenOptions::new().write(true).open(path).map_err(MemoryWriteError::NotOpened)?;
+    let slot_size = f.metadata().map_err(MemoryWriteError::NotOpened)?.len();
+    for (i, &(buf, size, offset)) in descs.iter().enumerate() {
+        if let Some(why) = descriptor_error(!buf.is_null(), size, offset, slot_size) {
+            return Err(MemoryWriteError::Refused(i, why));
+        }
+    }
+    for (i, &(buf, size, offset)) in descs.iter().enumerate() {
+        // (Within the slot's size: checked above.)
+        let bytes = unsafe { std::slice::from_raw_parts(buf, size as usize) };
+        io(bytes, &mut || write_fully(bytes, offset as u64, |b, at| f.seek_write(b, at))).map_err(|e| MemoryWriteError::Failed(i, e))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum MemoryWriteError {
+    /// The slot's file (not set up).
+    NotOpened(std::io::Error),
+    /// A descriptor refused before anything was written.
+    Refused(usize, String),
+    /// A descriptor's write failed (those before it were written).
+    Failed(usize, std::io::Error),
+}
+
+/// Writes Set2's descriptors (`(buffer, size, offset)` in guest memory) to save data memory slot
+/// `slot`, all or none (`memory_write_all`).
+unsafe fn memory_write(user: i32, slot: u32, descs: &[(*const u8, u64, i64)]) -> i32 {
     let path = memory_slot_file(user, slot);
     if let Some(d) = path.parent() { backup_once(d); }
-    let f = match std::fs::OpenOptions::new().write(true).open(&path) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
-    let what = || format!("save data memory write [{offset:#x}+{size:#x}] from {:#x}", buf as u64);
-    if crate::mem::kernel_io(&what, buf as u64, size, false, || f.seek_write(unsafe { std::slice::from_raw_parts(buf, size as usize) }, offset as u64)).is_err() { return ERR_INTERNAL; }
-    0
+    let io = |b: &[u8], w: &mut dyn FnMut() -> std::io::Result<usize>| {
+        let what = || format!("save data memory write [{:#x} bytes] from {:#x}", b.len(), b.as_ptr() as u64);
+        crate::mem::kernel_io(&what, b.as_ptr() as u64, b.len() as u64, false, w)
+    };
+    match unsafe { memory_write_all(&path, descs, io) } {
+        Ok(()) => {
+            for &(_, size, offset) in descs {
+                note_memory_write(user, slot, size, offset);
+            }
+            0
+        }
+        Err(MemoryWriteError::NotOpened(e)) => {
+            crate::warn!("save data memory write (user {user} slot {slot}): {} not opened: {e} -> not found", path.display());
+            ERR_NOT_FOUND
+        }
+        Err(MemoryWriteError::Refused(i, why)) => {
+            crate::warn!("save data memory write (user {user} slot {slot}): descriptor {i} of {}: {why}: parameter error, nothing written", descs.len());
+            ERR_PARAMETER
+        }
+        Err(MemoryWriteError::Failed(i, e)) => {
+            crate::warn!("save data memory write (user {user} slot {slot}) to {}: descriptor {i} of {} failed: {e}", path.display(), descs.len());
+            ERR_INTERNAL
+        }
+    }
+}
+
+/// How many memory descriptors a Set2 request writes: `data_num` of them, or one when it gives a
+/// descriptor with a count of 0 (Astro Bot saves so: the console takes the descriptor; read as
+/// zero descriptors nothing was ever written, and the call answered success). A count without
+/// descriptors, or over 5, is a parameter error.
+fn set2_count(has_data: bool, data_num: u32) -> Result<u32, &'static str> {
+    match (has_data, data_num) {
+        (false, 0) => Ok(0),
+        (false, _) => Err("a count without descriptors"),
+        (true, 0) => Ok(1),
+        (true, n) if n <= 5 => Ok(n),
+        (true, _) => Err("more than 5 descriptors"),
+    }
+}
+
+/// Save data memory writes so far: (user, slot) -> (writes, bytes). The first of each slot and
+/// every 64th are logged, so a save that never reaches the file shows (`note_memory_write`).
+static MEMORY_WRITES: Mutex<Option<std::collections::HashMap<(i32, u32), (u64, u64)>>> = Mutex::new(None);
+
+fn note_memory_write(user: i32, slot: u32, size: u64, offset: i64) {
+    let (n, b) = {
+        let mut g = MEMORY_WRITES.lock();
+        let e = g.get_or_insert_with(Default::default).entry((user, slot)).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += size;
+        *e
+    };
+    if n == 1 || n % 64 == 0 {
+        crate::info!("save data memory: user {user} slot {slot} written {size:#x} at {offset:#x} ({n} writes, {b:#x} bytes this session)");
+    }
 }
 
 sysv! {
@@ -592,7 +726,10 @@ sysv! {
                 if !result.is_null() { *(result as *mut u64) = had; }
                 0
             }
-            Err(e) => e,
+            Err(e) => {
+                crate::warn!("sceSaveDataSetupSaveDataMemory2 user {user} slot {slot} size {size:#x} -> {e:#x}");
+                e
+            }
         }
     }
     fn sceSaveDataGetSaveDataMemory2(get: *const u8) -> i32 {
@@ -602,23 +739,40 @@ sysv! {
         let slot = *(get.add(32) as *const u32);
         if data.is_null() { return 0; }
         let (buf, size, offset) = (*(data as *const u64) as *mut u8, *(data.add(8) as *const u64), *(data.add(16) as *const i64));
-        if buf.is_null() { return ERR_PARAMETER; }
-        memory_read(user, slot, buf, size, offset)
+        if buf.is_null() {
+            crate::warn!("sceSaveDataGetSaveDataMemory2 (user {user} slot {slot}): a descriptor without a buffer: parameter error");
+            return ERR_PARAMETER;
+        }
+        let r = memory_read(user, slot, buf, size, offset);
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if r != 0 || LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::info!("sceSaveDataGetSaveDataMemory2 user {user} slot {slot}: {size:#x} at {offset:#x} -> {r:#x}");
+        }
+        r
     }
     fn sceSaveDataSetSaveDataMemory2(set: *const u8) -> i32 {
         if set.is_null() { return ERR_PARAMETER; }
         let user = *(set as *const i32);
         let data = *(set.add(8) as *const u64) as *const u8;
-        let count = *(set.add(32) as *const u32);
+        let data_num = *(set.add(32) as *const u32);
         let slot = *(set.add(36) as *const u32);
-        for i in 0..count as usize {
-            let d = data.add(i * 64);
-            let (buf, size, offset) = (*(d as *const u64) as *const u8, *(d.add(8) as *const u64), *(d.add(16) as *const i64));
-            if buf.is_null() { return ERR_PARAMETER; }
-            let r = memory_write(user, slot, buf, size, offset);
-            if r != 0 { return r; }
+        let count = match set2_count(!data.is_null(), data_num) {
+            Ok(n) => n,
+            Err(why) => {
+                crate::warn!("sceSaveDataSetSaveDataMemory2 (user {user} slot {slot}, data_num {data_num}): {why}: parameter error");
+                return ERR_PARAMETER;
+            }
+        };
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::info!("sceSaveDataSetSaveDataMemory2 user {user} slot {slot}: data_num {data_num} -> {count} descriptor(s)");
         }
-        0
+        // (All read first: none is written unless all are good, `memory_write_all`.)
+        let descs: Vec<(*const u8, u64, i64)> = (0..count as usize).map(|i| {
+            let d = data.add(i * 64);
+            (*(d as *const u64) as *const u8, *(d.add(8) as *const u64), *(d.add(16) as *const i64))
+        }).collect();
+        memory_write(user, slot, &descs)
     }
     // ---- Conversion of a save from an older format (PS5; names hash-verified 2026-12-14). Saves
     // made here are in the current format from the start: there is never one to convert, which
@@ -804,7 +958,7 @@ sysv! {
     }
 
     fn sceSaveDataSetSaveDataMemory(user: i32, buf: *const u8, size: u64, offset: i64) -> i32 {
-        memory_write(user, 0, buf, size, offset)
+        memory_write(user, 0, &[(buf, size, offset)])
     }
 }
 
@@ -1343,6 +1497,99 @@ mod tests {
         }
         v.sort();
         v
+    }
+
+    /// A write that takes part of what it is given is continued where it stopped; one that
+    /// takes nothing fails with the count written.
+    #[test]
+    fn save_data_memory_short_writes_continue() {
+        let mut file = vec![0u8; 16];
+        let data: Vec<u8> = (1..=10).collect();
+        // (At most 3 bytes a write.)
+        let n = write_fully(&data, 4, |b, at| {
+            let k = b.len().min(3);
+            file[at as usize..at as usize + k].copy_from_slice(&b[..k]);
+            Ok(k)
+        })
+        .unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(&file[4..14], &data[..]);
+        let mut calls = 0;
+        let e = write_fully(&data, 0, |b, _| {
+            calls += 1;
+            Ok(if calls == 1 { b.len().min(4) } else { 0 })
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::WriteZero);
+        assert!(e.to_string().contains("0x4 of 0xa"), "{e}");
+    }
+
+    /// Set2's descriptors: a descriptor with a count of 0 is one (Astro Bot), a count without
+    /// descriptors or over 5 a parameter error, neither nothing at all.
+    #[test]
+    fn save_data_memory_set2_counts() {
+        assert_eq!(set2_count(true, 0), Ok(1));
+        assert_eq!(set2_count(true, 3), Ok(3));
+        assert_eq!(set2_count(true, 5), Ok(5));
+        assert!(set2_count(true, 6).is_err());
+        assert_eq!(set2_count(false, 0), Ok(0));
+        assert!(set2_count(false, 2).is_err());
+    }
+
+    /// Setup creates the slot's file at its size and keeps what is there; a larger setup grows it.
+    #[test]
+    fn save_data_memory_setup_keeps_contents() {
+        let base = std::env::temp_dir().join(format!("dsport-sdmemory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let f = base.join("1").join("sdmemory").join("memory2.dat");
+        assert_eq!(memory_file_setup(&f, 0x100).unwrap(), 0);
+        assert_eq!(std::fs::metadata(&f).unwrap().len(), 0x100);
+        let mut bytes = std::fs::read(&f).unwrap();
+        bytes[0x10] = 0x5a;
+        std::fs::write(&f, &bytes).unwrap();
+        assert_eq!(memory_file_setup(&f, 0x80).unwrap(), 0x100);
+        assert_eq!(memory_file_setup(&f, 0x200).unwrap(), 0x100);
+        let after = std::fs::read(&f).unwrap();
+        assert_eq!((after.len(), after[0x10]), (0x200, 0x5a));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A range is refused unless it is within the slot; so is a descriptor without a buffer.
+    #[test]
+    fn save_data_memory_descriptor_ranges() {
+        assert_eq!(descriptor_error(true, 0x10, 0xf0, 0x100), None);
+        assert_eq!(descriptor_error(true, 0, 0x100, 0x100), None);
+        assert!(descriptor_error(true, 0x11, 0xf0, 0x100).is_some(), "past the end");
+        assert!(descriptor_error(true, 1, -1, 0x100).is_some(), "negative offset");
+        assert!(descriptor_error(true, u64::MAX, 2, 0x100).is_some(), "overflow");
+        assert!(descriptor_error(false, 0, 0, 0x100).is_some(), "no buffer");
+    }
+
+    /// Two descriptors, the second bad: nothing is written, the file keeps its size; two good
+    /// ones are both written.
+    #[test]
+    fn save_data_memory_bad_second_descriptor_leaves_the_file_unchanged() {
+        let base = std::env::temp_dir().join(format!("dsport-sdmemory-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let f = base.join("memory.dat");
+        memory_file_setup(&f, 0x100).unwrap();
+        let direct = |_: &[u8], w: &mut dyn FnMut() -> std::io::Result<usize>| w();
+        let (a, b) = ([0xaau8; 0x10], [0xbbu8; 0x20]);
+        let (a, b) = ((a.as_ptr(), 0x10u64), (b.as_ptr(), 0x20u64));
+        // (Past the end, a negative offset, no buffer, and a size no buffer could have: refused
+        // from the raw values, never taken as a slice.)
+        for bad in [(b.0, b.1, 0xf0), (b.0, b.1, -4), (std::ptr::null(), 0, 0x40), (b.0, 1u64 << 63, 0)] {
+            match unsafe { memory_write_all(&f, &[(a.0, a.1, 0), bad], direct) } {
+                Err(MemoryWriteError::Refused(1, _)) => {}
+                r => panic!("{bad:?}: {r:?}"),
+            }
+            assert_eq!(std::fs::read(&f).unwrap(), vec![0u8; 0x100], "{bad:?}: unchanged");
+        }
+        unsafe { memory_write_all(&f, &[(a.0, a.1, 0), (b.0, b.1, 0xe0)], direct) }.unwrap();
+        let after = std::fs::read(&f).unwrap();
+        assert_eq!((after.len(), after[0], after[0x10], after[0xe0], after[0xff]), (0x100, 0xaa, 0, 0xbb, 0xbb));
+        assert!(matches!(unsafe { memory_write_all(&base.join("none.dat"), &[(a.0, a.1, 0)], direct) }, Err(MemoryWriteError::NotOpened(_))));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

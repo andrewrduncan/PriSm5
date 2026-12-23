@@ -84,7 +84,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(split_generation(), generation + 2);
         unmap_view(base).unwrap();
-        alias_unref(base, 2 * k, slot, |_, _| false);
+        alias_unref(base, 2 * k, slot, |_, _, _| false);
     }
 
     /// A mixed guest range (FINDINGS.md 2026-10-29): placeholders replaced

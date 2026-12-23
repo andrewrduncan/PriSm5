@@ -449,10 +449,9 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
 /// A GPU-resolved resource's V# from the four SGPRs at `sr` (`Spec::gpu_res`).
 pub(super) fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<crate::translate::RtVsharp> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
-    let w0 = tr.sreg(sr)?;
-    let w1 = tr.sreg(sr + 1)?;
-    let w2 = tr.sreg(sr + 2)?;
-    let w3 = tr.sreg(sr + 3)?;
+    let snapshot = !tr.spec.addresses && tr.spec.gpu_res.checked_shr(r as u32).unwrap_or(0) & 1 != 0;
+    let mut word = |k| if snapshot { tr.addr_info(r, k) } else { tr.sreg(sr + k) };
+    let (w0, w1, w2, w3) = (word(0)?, word(1)?, word(2)?, word(3)?);
     let m16 = tr.u(0xFFFF);
     let hi = e(tr.b.bitwise_and(u, None, w1, m16))?;
     // Aligned down to 16 bytes (vector accesses check their alignment
@@ -639,7 +638,7 @@ pub(super) fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
 pub fn preload_addresses(tr: &mut T) -> R<()> {
     let mut rs: Vec<usize> = tr.buffer_res.values().copied().collect();
     rs.sort_unstable();
-    for r in rs.into_iter().filter(|&r| !tr.plan.resources[r].runtime).collect::<Vec<_>>() {
+    for r in rs.into_iter().filter(|&r| tr.spec.addresses && !tr.plan.resources[r].runtime).collect::<Vec<_>>() {
         let lo = tr.addr_info(r, 0)?;
         let hi = tr.addr_info(r, 1)?;
         let range = tr.addr_info(r, 2)?;

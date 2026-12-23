@@ -29,7 +29,19 @@ use crate::vm;
 /// mappings needs a slot of its own, and one without cannot be imported, so GPU writes to it are
 /// lost. (At most 8: `Vma::slots` is a byte of them. Fewer where the host's layout of so much
 /// address space was not tried.)
-pub const ALIAS_SLOTS: usize = if cfg!(target_os = "linux") { 8 } else { 3 };
+pub const ALIAS_SLOTS_MAX: usize = 8;
+
+/// The alias slots in use: 8 on Linux, 3 elsewhere (`ALIAS_SLOTS_MAX` at most); `DS_ALIAS_SLOTS`
+/// (1-8) sets another count, for trying more where they were not tried (macOS: Madden 27 maps
+/// its transient heap at the same addresses more often than 3 slots hold, and an 8 MiB mapping
+/// left without one cannot be imported: its GPU work stalls).
+pub fn alias_slots() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let default = if cfg!(target_os = "linux") { 8 } else { 3 };
+        std::env::var("DS_ALIAS_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=ALIAS_SLOTS_MAX).contains(n)).unwrap_or(default)
+    })
+}
 const ALIAS_BASE_DELTA: u64 = 0x800_0000_0000;
 
 /// The address an alias of guest address `va` has in `slot`.
@@ -380,7 +392,7 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
     {
         let dmem = vm::create_section(dmem_size)?;
         let anon = vm::create_section(anon_size)?;
-        for slot in (if guest { 0 } else { 1 })..=ALIAS_SLOTS as u64 {
+        for slot in (if guest { 0 } else { 1 })..=alias_slots() as u64 {
             let at = if slot == 0 { base } else { alias_of(base, (slot - 1) as u8) };
             let p = vm::reserve_placeholder(at, size);
             // (The guest range itself may cross spans the host refuses, macOS's 63-448 GiB on
@@ -1071,7 +1083,7 @@ pub fn map_alias(va: u64, n: u64, sec: Sec, off: u64, hooks: SectionHooks) -> Re
             s.aliases.range(..(slot, va)).next_back().is_some_and(|(&(sl, st), a)| sl == slot && st + a.size == va) || s.aliases.contains_key(&(slot, va + n))
         })
     };
-    let (mut order, rest): (Vec<u8>, Vec<u8>) = (0..ALIAS_SLOTS as u8).partition(|&sl| adjoins(sl));
+    let (mut order, rest): (Vec<u8>, Vec<u8>) = (0..alias_slots() as u8).partition(|&sl| adjoins(sl));
     order.extend(rest);
     for slot in order {
         if map_alias_in(va, n, sec, off, slot, hooks).is_ok() {
@@ -1138,7 +1150,7 @@ pub fn alias_maps(a: u64, n: u64, slot: u8, sec: Sec, off: u64) -> bool {
 /// The guest bytes [va, va+n) no longer map through their alias in `slot`:
 /// once an alias view has none left it is unmapped, unless `imported(alias
 /// guest range)` says a GPU import may still use it (`retry_deferred` later).
-pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u64, u64) -> bool) {
+pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u64, u64, u8) -> bool) {
     let done = {
         let mut g = STATE.lock();
         let Some(s) = g.as_mut() else { return };
@@ -1147,7 +1159,7 @@ pub fn alias_unref(va: u64, n: u64, slot: u8, imported: impl Fn(u64, u64) -> boo
         (a.refs == 0).then_some((key, a.size))
     };
     if let Some(((sl, st), size)) = done {
-        if imported(st, size) {
+        if imported(st, size, sl) {
             DEFERRED.lock().push((sl, st));
         } else {
             drop_alias(sl, st);
@@ -1163,12 +1175,12 @@ fn drop_alias(slot: u8, va: u64) {
 }
 
 /// Unmaps deferred alias views no import covers any more.
-pub fn retry_deferred(imported: impl Fn(u64, u64) -> bool) {
+pub fn retry_deferred(imported: impl Fn(u64, u64, u8) -> bool) {
     let list = std::mem::take(&mut *DEFERRED.lock());
     let mut keep = Vec::new();
     for (slot, va) in list {
         let size = STATE.lock().as_ref().and_then(|s| s.aliases.get(&(slot, va)).map(|a| a.size)).unwrap_or(0);
-        if size > 0 && imported(va, size) {
+        if size > 0 && imported(va, size, slot) {
             keep.push((slot, va));
         } else {
             drop_alias(slot, va);
@@ -1182,7 +1194,7 @@ pub fn retry_deferred(imported: impl Fn(u64, u64) -> bool) {
 pub fn alias_slot_for(a: u64, n: u64) -> Option<u8> {
     let g = STATE.lock();
     let s = g.as_ref()?;
-    (0..ALIAS_SLOTS as u8).find(|&slot| covers(s, slot, a, n))
+    (0..alias_slots() as u8).find(|&slot| covers(s, slot, a, n))
 }
 
 #[cfg(test)]

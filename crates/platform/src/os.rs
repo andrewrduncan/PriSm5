@@ -212,7 +212,7 @@ pub unsafe fn VirtualAlloc(
             libc::MAP_PRIVATE
                 | libc::MAP_ANONYMOUS
                 | libc::MAP_NORESERVE
-                | if a != 0 { crate::sys::MAP_FIXED_NOREPLACE } else { 0 },
+                | if a != 0 { crate::sys::fixed_noreplace(a, e) } else { 0 },
             -1,
             0,
         )
@@ -541,7 +541,7 @@ pub unsafe fn MapViewOfFile3(
     } else if flags & MEM_REPLACE_PLACEHOLDER != 0 && maps.owns(a, e) {
         libc::MAP_FIXED
     } else {
-        crate::sys::MAP_FIXED_NOREPLACE
+        crate::sys::fixed_noreplace(a, e)
     };
     let p = unsafe {
         libc::mmap(

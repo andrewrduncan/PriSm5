@@ -285,7 +285,7 @@ impl Backend for VulkanBackend {
     fn present(&self, flip: &FlipItem, after: Ticket) -> PresentResult {
         if !self.done(after) || !present::ready() { return PresentResult::Deferred; }
         use crate::hle::libs::videoout;
-        present::guest_buffer(flip.address, || videoout::display_size(flip.attribute_set), || videoout::display_hdr(flip.attribute_set));
+        present::guest_buffer(flip.address, || videoout::display_size(flip.attribute_set), || videoout::display_hdr(flip.attribute_set), || videoout::display_red_high(flip.attribute_set));
         PresentResult::Presented
     }
 

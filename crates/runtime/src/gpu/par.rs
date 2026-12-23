@@ -162,6 +162,34 @@ pub struct Done {
     pub worker: usize,
 }
 
+struct Posted {
+    done: Done,
+    /// Taken under the result lock just before storing the result, during a CPU profile.
+    #[cfg(gpu_metal)]
+    at: Option<std::time::Instant>,
+}
+
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Default)]
+struct CollectProfile {
+    ready: u64,
+    unposted: u64,
+    before_post_ns: u64,
+    after_post_ns: u64,
+    take_ns: u64,
+    missing_stamp: u64,
+}
+
+#[cfg(gpu_metal)]
+static COLLECT_PROFILE: Mutex<[CollectProfile; 2]> = Mutex::new([CollectProfile {
+    ready: 0,
+    unposted: 0,
+    before_post_ns: 0,
+    after_post_ns: 0,
+    take_ns: 0,
+    missing_stamp: 0,
+}; 2]);
+
 /// The chunks of a parallel run that the workers record (all but the main
 /// command processor's), in program order.
 pub struct Run {
@@ -174,7 +202,7 @@ pub struct Run {
     turn: AtomicUsize,
     /// Chunks posted (in order: chunk i's once this exceeds i).
     posted: AtomicUsize,
-    results: Mutex<Vec<Option<Done>>>,
+    results: Mutex<Vec<Option<Posted>>>,
     cancelled: AtomicBool,
     /// Workers started on the run that have not left it.
     active: AtomicUsize,
@@ -326,6 +354,20 @@ impl Run {
     /// wait took (ns).
     pub fn collect_held(&self, i: usize) -> (Done, u64) {
         let ready = || self.recorded[i].load(Ordering::Acquire);
+        self.collect_result(i, ready, || {
+            crate::warn!(
+                "gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}",
+                self.chunks.len(),
+                self.next.load(Ordering::Acquire),
+                self.active.load(Ordering::Acquire),
+                self.cancelled.load(Ordering::Acquire)
+            );
+        })
+    }
+
+    fn collect_result(&self, i: usize, ready: impl Fn() -> bool, stuck: impl Fn()) -> (Done, u64) {
+        #[cfg(gpu_metal)]
+        let sampled = super::cpu_profile::active().then(std::time::Instant::now);
         let ns = if ready() {
             0
         } else {
@@ -336,7 +378,6 @@ impl Run {
                 std::hint::spin_loop();
                 spins += 1;
             }
-            let stuck = || crate::warn!("gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}", self.chunks.len(), self.next.load(Ordering::Acquire), self.active.load(Ordering::Acquire), self.cancelled.load(Ordering::Acquire));
             if self.direct {
                 self.main_sleep(ready, stuck);
             } else {
@@ -351,9 +392,40 @@ impl Run {
             }
             t.elapsed().as_nanos() as u64
         };
+        #[cfg(gpu_metal)]
+        let observed = sampled.map(|_| std::time::Instant::now());
         WAIT_NS.fetch_add(ns, Ordering::Relaxed);
-        let d = self.results.lock()[i].take().expect("held chunk collected twice");
-        (d, ns)
+        let result = self.results.lock()[i].take().expect("parallel chunk collected twice");
+        #[cfg(gpu_metal)]
+        if let Some((start, observed)) = sampled.zip(observed).filter(|_| super::cpu_profile::active()) {
+            let take_ns = observed.elapsed().as_nanos() as u64;
+            let mut profile = COLLECT_PROFILE.lock();
+            let sample = &mut profile[usize::from(self.held)];
+            sample.take_ns += take_ns;
+            if ns == 0 {
+                sample.ready += 1;
+            } else {
+                sample.unposted += 1;
+                if let Some(at) = result.at {
+                    // The worker may have stored the result before collection began.
+                    let at = at.clamp(start, observed);
+                    sample.before_post_ns += (at - start).as_nanos() as u64;
+                    sample.after_post_ns += (observed - at).as_nanos() as u64;
+                } else {
+                    sample.missing_stamp += 1;
+                }
+            }
+        }
+        (result.done, ns)
+    }
+
+    fn post_result(&self, i: usize, done: Done) {
+        let mut results = self.results.lock();
+        results[i] = Some(Posted {
+            done,
+            #[cfg(gpu_metal)]
+            at: super::cpu_profile::pending().then(std::time::Instant::now),
+        });
     }
 
     fn notify(&self) {
@@ -416,52 +488,24 @@ impl Run {
     /// go on.)
     pub fn collect(&self, i: usize, track: &str, name: impl FnOnce() -> String) -> (Done, u64) {
         let ready = || self.posted.load(Ordering::Acquire) > i;
-        // A chunk already posted and available counts as no wait. Keep the
-        // span when tracing or profiling; if the results lock is busy, time
-        // that wait too.
+        // Take an available result directly when tracing and profiling are off.
         if ready() && !super::timeline::on() && !super::cpu_profile::active() {
             if let Some(mut results) = self.results.try_lock() {
-                return (results[i].take().expect("parallel chunk posted twice"), 0);
+                return (results[i].take().expect("parallel chunk posted twice").done, 0);
             }
         }
         let tw = super::timeline::wait_start();
-        let ns = if ready() {
-            0
-        } else {
-            let t = std::time::Instant::now();
-            let mut spins = 0;
-            let limit = super::tune::par_spins();
-            while spins < limit && !ready() {
-                std::hint::spin_loop();
-                spins += 1;
-            }
-            let stuck = || {
-                crate::warn!(
-                    "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
-                    self.chunks.len(),
-                    self.posted.load(Ordering::Acquire),
-                    self.turn.load(Ordering::Acquire),
-                    self.next.load(Ordering::Acquire),
-                    self.active.load(Ordering::Acquire),
-                    self.cancelled.load(Ordering::Acquire)
-                )
-            };
-            if self.direct {
-                self.main_sleep(ready, stuck);
-            } else {
-                let mut g = self.lock.lock();
-                let mut logged = false;
-                while !ready() {
-                    if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
-                        logged = true;
-                        stuck();
-                    }
-                }
-            }
-            t.elapsed().as_nanos() as u64
-        };
-        WAIT_NS.fetch_add(ns, Ordering::Relaxed);
-        let d = self.results.lock()[i].take().expect("parallel chunk posted twice");
+        let (d, ns) = self.collect_result(i, ready, || {
+            crate::warn!(
+                "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
+                self.chunks.len(),
+                self.posted.load(Ordering::Acquire),
+                self.turn.load(Ordering::Acquire),
+                self.next.load(Ordering::Acquire),
+                self.active.load(Ordering::Acquire),
+                self.cancelled.load(Ordering::Acquire)
+            );
+        });
         tw.end(track, name);
         (d, ns)
     }
@@ -856,7 +900,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     };
     drop(cp);
     let ended = done.stopped.is_none();
-    run.results.lock()[i] = Some(done);
+    run.post_result(i, done);
     run.posted.store(i + 1, Ordering::Release);
     if ended {
         // The next chunk follows this one's end directly.
@@ -902,7 +946,7 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
         Done { stopped, state, last: None, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker }
     };
     drop(cp);
-    run.results.lock()[i] = Some(done);
+    run.post_result(i, done);
     run.recorded[i].store(true, Ordering::Release);
     if run.direct {
         wake_on(&run.main_gate);
@@ -935,6 +979,10 @@ impl Worker {
 /// Clears the statistics (`profile reset`: the status line and the profile
 /// report then cover the window).
 pub fn reset_stats() {
+    #[cfg(gpu_metal)]
+    {
+        *COLLECT_PROFILE.lock() = Default::default();
+    }
     for c in [&RUNS, &CHUNKS, &STOPS, &COMMANDS, &WAIT_NS, &TURN_NS, &CANCELLED, &STARTS, &super::cp::PAR_COSTED, &CUTS[0], &CUTS[1]] {
         c.store(0, Ordering::Relaxed);
     }
@@ -989,7 +1037,30 @@ fn idle_line() -> String {
     )
 }
 
-/// One status line ("" before any parallel run).
+#[cfg(gpu_metal)]
+fn collect_profile_line() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let profile = *COLLECT_PROFILE.lock();
+    for (kind, sample) in ["normal", "held"].into_iter().zip(profile) {
+        if sample.ready + sample.unposted != 0 {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let _ = writeln!(
+                out,
+                "    graphics {kind} chunk collection: {} ready, {} unposted ({} without a post time); {:.3} ms before post, {:.3} ms from post to observation, {:.3} ms taking results",
+                sample.ready,
+                sample.unposted,
+                sample.missing_stamp,
+                ms(sample.before_post_ns),
+                ms(sample.after_post_ns),
+                ms(sample.take_ns)
+            );
+        }
+    }
+    out
+}
+
+/// Status lines (empty before any parallel run).
 pub fn status() -> String {
     let runs = RUNS.load(Ordering::Relaxed);
     if runs == 0 && ENDS.lock().is_empty() && ENDS_C.lock().is_empty() {
@@ -1073,6 +1144,12 @@ pub fn status() -> String {
     ) + &super::parstale::line()
         + &super::hscensus::line()
         + &idle_line()
+        + &{
+            #[cfg(gpu_metal)]
+            { collect_profile_line() }
+            #[cfg(not(gpu_metal))]
+            { String::new() }
+        }
         + &{
             let (lo, hi) = (MIN_LOW.load(Ordering::Relaxed), MIN_HIGH.load(Ordering::Relaxed));
             if lo + hi == 0 {

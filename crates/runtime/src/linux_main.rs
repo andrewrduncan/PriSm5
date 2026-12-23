@@ -9,6 +9,9 @@ fn utc_stamp() -> String { dsconfig::utc_stamp() }
 const EXIT_CPU: u32 = 8;
 fn player_error(message: &str) { eprintln!("{message}"); }
 fn shutdown(code: i32) -> ! {
+    // (The player's quit, or the game's own end: no compile under way counts as interrupted, also
+    // if something below does not return.)
+    platform::signals::end_compiles(0);
     crate::bench::save_on_exit();
     control::rpc::stop();
     gpu::framegen::stop_presenter();
@@ -56,6 +59,13 @@ fn pgo_write() {
 }
 
 fn fatal_exit(code: u32, why: &str) -> ! {
+    // (Our own decision to end: the compiles under way did nothing wrong.)
+    platform::signals::end_compiles(0);
+    fatal_end(code, why)
+}
+
+/// `fatal_exit` with the compiles under way left as interrupted.
+fn fatal_end(code: u32, why: &str) -> ! {
     error!("{why}; exit {code:#x}");
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     gpu::backend::metal::log_status("fatal exit");
@@ -347,7 +357,17 @@ fn run() -> Result<(), String> {
     platform::files::protect_game(&game.app).map_err(|e| e.to_string())?;
     game::set(game.source.clone());
     info!("game: {} {} {}", game.id, game.version, game.name.as_deref().unwrap_or("(no name in param.json)"));
+    // The title pack's settings (`env.defaults`), where the environment doesn't give them: before
+    // anything reads them (guest memory's placement reads `DS_SHARED_TAIL` at its first map).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    for (k, v) in recomp::patches::env_defaults(&game.id) {
+        if std::env::var_os(&k).is_none() {
+            info!("{}: {k}={v} (title pack)", game.id);
+            unsafe { std::env::set_var(&k, &v) };
+        }
+    }
     game::set_profile(game.profile);
+    crate::startprogress::start();
     // Threads that decompress one large read (2 MiB or more) of a `.zar` game. With one, Galactic
     // Racer loaded ~6 s slower from its archive than from its folder (2026-12-17); four read an
     // archive five times as fast. `DS_ZAR_THREADS=1`: as before. A `.pkg` game's Kraken blocks
@@ -423,6 +443,7 @@ fn run() -> Result<(), String> {
     info!("Linux shared renderer: offscreen={offscreen} headless={headless} load_only={load_only}");
     std::panic::set_hook(Box::new(|p| {
         eprintln!("FATAL Linux runtime panic: {p}\n{}", std::backtrace::Backtrace::force_capture());
+        platform::signals::end_compiles(0);
         // A panic in the fault service must not strand a faulting guest forever.
         unsafe { libc::_exit(101) };
     }));
@@ -708,6 +729,8 @@ fn run() -> Result<(), String> {
     let mut cpu_window: Option<(std::time::Instant, u64, u32)> = None;
     let mut cpu_draining: Option<(u64, u32)> = None;
     let mut cpu_windows = 0u32;
+    // (From here a SIGTERM is the player's quit: `quit::REQUESTED`, looked at below.)
+    platform::signals::main_loop_runs();
     while !finished.load(std::sync::atomic::Ordering::Acquire) {
         session_step(0);
         if let Some(dir) = crate::run_dir() {
@@ -959,7 +982,8 @@ pub fn hung(why:&str,code:i32)->!{
         if let Err(e) = platform::hang::dump(dir, why) { eprintln!("hang evidence: {e}"); }
     }
     gpu::pcache::clear_crash_suspects_keep_inflight();
-    fatal_exit(code as u32,why)
+    // (A compile that does not return is one way to hang: those under way count.)
+    fatal_end(code as u32,why)
 }
 
 #[cfg(test)]

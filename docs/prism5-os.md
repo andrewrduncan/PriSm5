@@ -100,7 +100,7 @@ A failure at any step leaves the current PriSm5 as it was: nothing is replaced u
 
 | | Controller | Keyboard |
 |---|---|---|
-| Choose a game, move in a list | D-pad or left stick | Arrow keys |
+| Choose a game, move in a list | D-pad or left stick; L1 and R1 also step through the games | Arrow keys |
 | Play, choose | Cross (A) | Enter |
 | Change a choice | Left and right | Left and right |
 | The game's options | Triangle (Y) | Tab |

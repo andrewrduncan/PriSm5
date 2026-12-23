@@ -358,6 +358,7 @@ impl Stubs {
             let a = self.code_base + self.code_used;
             self.code_used += 32;
             assert!(self.code_used <= self.code_cap);
+            crate::hle::UNRESOLVED_STUBS.write().push(self.code_base + self.code_used - 32);
             let code = crate::hle::unresolved_stub_code(index);
             unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), a as *mut u8, code.len()) };
             self.labels.push((a, 32, label));

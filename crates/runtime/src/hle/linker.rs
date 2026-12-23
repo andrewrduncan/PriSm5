@@ -43,7 +43,7 @@ impl Registry {
     fn canonical(lib: &str) -> &str {
         match lib {
             "libScePosix" | "libkernel_unity" | "libkernel_cpumode_platform" | "libkernel_pre250mmap"
-            | "libkernel_ps2emu" | "libkernel_exception" | "libSceCoredump" | "libkernel_sysc_se" => "libkernel",
+            | "libkernel_ps2emu" | "libkernel_exception" | "libSceCoredump" | "libkernel_sysc_se" | "libkernel_module_info" => "libkernel",
             "libSceSaveData_native" => "libSceSaveData",
             "libSceSaveDataDialog.native" => "libSceSaveDataDialog",
             "libSceMsgDialog.native" => "libSceMsgDialog",
@@ -116,6 +116,23 @@ pub struct Unresolved {
 
 pub static UNRESOLVED: RwLock<Vec<Unresolved>> = RwLock::new(Vec::new());
 pub static LENIENT_IMPORTS: AtomicBool = AtomicBool::new(false);
+/// Each unresolved function import's stub address (native ARM: bound to `lenient_native` when
+/// lenient, as the x86 stub's handler returns 0).
+pub static UNRESOLVED_STUBS: RwLock<Vec<u64>> = RwLock::new(Vec::new());
+
+/// Calls of unresolved imports made lenient on native ARM.
+static LENIENT_NATIVE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+guest! {
+/// An unresolved import's call on native ARM with `DS_LENIENT_IMPORTS=1`: returns 0 (which one
+/// is not known here: the list is the run's `unresolved.txt`).
+pub extern "sysv64" fn lenient_native(a: u64, b: u64, c: u64) -> u64 {
+    let n = LENIENT_NATIVE_CALLS.fetch_add(1, Ordering::Relaxed);
+    if n < 4 || n.is_power_of_two() {
+        crate::warn!("UNIMPLEMENTED import called (call {}), args {a:#x} {b:#x} {c:#x} -> returning 0 (lenient)", n + 1);
+    }
+    0
+}
+}
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
