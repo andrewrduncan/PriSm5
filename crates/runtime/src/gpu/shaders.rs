@@ -7985,6 +7985,128 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     }
 }
 
+/// `DS_LOAD_REUSE=0`: every scalar load reads guest memory again (`ReadIndex`; default on: the
+/// words are the ones read moments before by the same preparation, on Vulkan; Metal's draw
+/// payload expects the loads' words after the others, so it reads them again).
+fn load_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(gpu_metal) && *ON.get_or_init(|| std::env::var("DS_LOAD_REUSE").ok().as_deref() != Some("0"))
+}
+
+/// Scalar loads served from the preparation's own reads, and read anew (`ReadIndex`).
+static LOAD_REUSE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The ranges a preparation read, by address, with the position of their first word in
+/// `Reader::words` (`Reader::reads` is in reading order, adjacent reads merged).
+struct ReadIndex(Vec<(u64, u64, usize)>, bool);
+
+impl ReadIndex {
+    fn new(rd: &Reader, on: bool) -> ReadIndex {
+        if !on {
+            return ReadIndex(Vec::new(), false);
+        }
+        let mut v = Vec::with_capacity(rd.reads.len());
+        let mut w = 0usize;
+        for &(a, n) in &rd.reads {
+            v.push((a, n, w));
+            w += (n / 4) as usize;
+        }
+        // (A range read twice keeps its first words: either has the same.)
+        v.sort_by_key(|e| e.0);
+        ReadIndex(v, true)
+    }
+
+    /// The position in `Reader::words` of `dwords` words at `addr`, all within one range read.
+    fn find(&self, addr: u64, dwords: u32) -> Option<usize> {
+        let end = addr.checked_add(4 * dwords as u64)?;
+        let k = self.0.partition_point(|e| e.0 <= addr).checked_sub(1)?;
+        // (Ranges may overlap when read twice: look back over those starting below `addr`.)
+        self.0[..=k].iter().rev().take(4).find(|e| e.0 + e.1 >= end).map(|e| e.2 + ((addr - e.0) / 4) as usize)
+    }
+
+    /// A load just read: `dwords` words at `addr`, from position `word`.
+    fn add(&mut self, addr: u64, dwords: u32, word: usize) {
+        if !self.1 {
+            return;
+        }
+        let k = self.0.partition_point(|e| e.0 <= addr);
+        self.0.insert(k, (addr, 4 * dwords as u64, word));
+    }
+}
+
+#[test]
+fn a_load_finds_the_words_its_preparation_already_read() {
+    let mut rd = Reader::new(0);
+    // Read in this order: 4 words at 0x2000, 2 at 0x1000, 3 at 0x3000 (positions 0, 4, 6).
+    rd.reads.extend_from_slice(&[(0x2000, 16), (0x1000, 8), (0x3000, 12)]);
+    let mut ix = ReadIndex::new(&rd, true);
+    assert_eq!(ix.find(0x2004, 2), Some(1), "inside the first range");
+    assert_eq!(ix.find(0x1000, 2), Some(4), "the whole second");
+    assert_eq!(ix.find(0x1004, 2), None, "past its end");
+    assert_eq!(ix.find(0x3008, 1), Some(8), "the last word read");
+    assert_eq!(ix.find(0x0ffc, 1), None, "before any");
+    ix.add(0x5000, 4, 9);
+    assert_eq!(ix.find(0x5008, 2), Some(11), "a load read since");
+    assert_eq!(ReadIndex::new(&rd, false).find(0x2000, 1), None, "off");
+}
+
+/// Full preparations whose program, user data and pointers loaded equal one in the frame before
+/// (and whose words equal it too), and all counted: what keeping a material's read across frames
+/// could save (MAIN 2026-12-23). A table of the last frame each was seen in, by hash.
+static FRAME_REPEATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const FRAME_SLOTS: usize = 1 << 16;
+static FRAME_TABLE: [[std::sync::atomic::AtomicU64; 3]; FRAME_SLOTS] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; FRAME_SLOTS];
+
+fn note_frame_repeat(addr: u64, user: &[u32], rd: &Reader) {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering::Relaxed;
+    if !super::exec::profiling_on() && !prep_laps_on() {
+        return;
+    }
+    let frame = crate::hle::libs::videoout::QUEUED_FLIP.load(Relaxed);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    addr.hash(&mut h);
+    user.hash(&mut h);
+    for p in &rd.ptrs {
+        p.2.hash(&mut h);
+    }
+    let key = h.finish() | 1;
+    let mut hw = std::collections::hash_map::DefaultHasher::new();
+    rd.words.hash(&mut hw);
+    let words = hw.finish();
+    let e = &FRAME_TABLE[(key as usize) & (FRAME_SLOTS - 1)];
+    let (k0, f0, w0) = (e[0].load(Relaxed), e[1].load(Relaxed), e[2].load(Relaxed));
+    FRAME_REPEATS[0].fetch_add(1, Relaxed);
+    if k0 == key && f0 + 1 == frame {
+        FRAME_REPEATS[1].fetch_add(1, Relaxed);
+        if w0 == words {
+            FRAME_REPEATS[2].fetch_add(1, Relaxed);
+        }
+    } else if k0 == key && f0 == frame {
+        FRAME_REPEATS[3].fetch_add(1, Relaxed);
+    }
+    if f0 != frame || k0 != key {
+        e[0].store(key, Relaxed);
+        e[1].store(frame, Relaxed);
+        e[2].store(words, Relaxed);
+    }
+}
+
+/// Status line of `LOAD_REUSE` and `FRAME_REPEATS` ("" before any).
+pub fn material_read_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (a, b) = (LOAD_REUSE[0].load(Relaxed), LOAD_REUSE[1].load(Relaxed));
+    let r: Vec<u64> = FRAME_REPEATS.iter().map(|c| c.load(Relaxed)).collect();
+    if a + b == 0 && r[0] == 0 {
+        return String::new();
+    }
+    let mut s = format!("    scalar loads at preparation: {a} served from the preparation's own reads, {b} read again (`DS_LOAD_REUSE`)");
+    if r[0] > 0 {
+        s += &format!("; full preparations (profiled): {}, {} with the program, user data and pointers of one in the frame before ({} also its words), {} repeating one earlier in the same frame", r[0], r[1], r[2], r[3]);
+    }
+    s + "\n"
+}
+
 fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     let (insts, code_hash) = link_calls(addr, insts, code_hash, user, spec);
     // (Only the programs that trace: every other key stays as it was.)
@@ -8662,11 +8784,25 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     sgpr_data.extend_from_slice(user);
     sgpr_data.resize(translate::SGPR_DATA_USER as usize, 0);
     let mut data_loads = pool::loads(tr.plan.load_data.iter().filter(|&&d| d).count());
+    // The words this preparation read so far, by address (`ReadIndex`): a scalar load of a range
+    // its descriptors already read takes those words (read at the same moment) instead of reading
+    // and noting them a second time (NBA's materials, 2026-12-23: 4,286 pixel preparations a frame
+    // read their 146 ranges twice, 39.5 + 42.7 us each).
+    let mut index = ReadIndex::new(&rd, !tr.plan.loads.is_empty() && load_reuse());
     for (j, l) in tr.plan.loads.iter().enumerate() {
         let base = rd.chain(tr.plan.chain_ids.get(j).copied().unwrap_or(u32::MAX), &l.ptr, user);
         let start = sgpr_data.len();
         sgpr_data.resize(start + l.dwords as usize, 0);
         let Some(b) = base else { continue };
+        if let Some(w) = index.find(b + l.offset as u64, l.dwords) {
+            sgpr_data[start..].copy_from_slice(&rd.words[w..w + l.dwords as usize]);
+            if tr.plan.load_data.get(j).copied().unwrap_or(false) {
+                data_loads.push(DataLoad { sgpr: start as u32, addr: b + l.offset as u64, dwords: l.dwords, word: w as u32 });
+            }
+            LOAD_REUSE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        LOAD_REUSE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let word = rd.words.len();
         if !rd.read_into(b + l.offset as u64, &mut sgpr_data[start..]) {
             for k in 0..l.dwords as usize {
@@ -8675,6 +8811,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         }
         if tr.plan.load_data.get(j).copied().unwrap_or(false) && rd.words.len() == word + l.dwords as usize {
             data_loads.push(DataLoad { sgpr: start as u32, addr: b + l.offset as u64, dwords: l.dwords, word: word as u32 });
+        }
+        if rd.words.len() == word + l.dwords as usize {
+            index.add(b + l.offset as u64, l.dwords, word);
         }
     }
     sgpr_data.resize(translate::sgpr_data_dwords(&tr.plan) as usize, 0);
@@ -8725,6 +8864,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());
+    note_frame_repeat(addr, user, &rd);
     if super::slotcensus::on() {
         super::slotcensus::note_reads(&rd.reads);
     }
