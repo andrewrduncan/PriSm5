@@ -1012,6 +1012,27 @@ fn never_stencil_kept() -> bool {
     *K.get_or_init(|| std::env::var("DS_NEVER_STENCIL").is_ok_and(|v| v == "keep"))
 }
 
+/// The Vulkan stencil reference of one face: DB_STENCILREFMASK's test value (bits 0-7), or its op
+/// value (bits 24-31) where that is the only one used: an op writes with REPLACE_OP (4), none with
+/// REPLACE_TEST (3), and the face's function (`func`, DB_DEPTH_CONTROL's 3 bits) compares nothing
+/// (NEVER 0, ALWAYS 7). Vulkan's REPLACE writes the reference; the console's REPLACE_OP the op
+/// value. (G-buffer draws stamping each material's class into the stencil with REPLACE_OP and a
+/// test value of 0 left it all 0, and a lighting pass per class that reads it lit only one.)
+/// Where both values are used, the test value stays (`STENCIL_GAPS`).
+fn stencil_reference(ops: u32, func: u32, refs: u32) -> u32 {
+    let has = |o: u32| (0..3).any(|k| (ops >> (4 * k)) & 0xF == o);
+    if has(4) && !has(3) && (func & 7 == 0 || func & 7 == 7) {
+        (refs >> 24) & 0xFF
+    } else {
+        refs & 0xFF
+    }
+}
+
+/// Whether a face writes with REPLACE_OP an op value its reference can't be (`stencil_reference`).
+fn replace_op_gap(ops: u32, func: u32, refs: u32) -> bool {
+    (0..3).any(|k| (ops >> (4 * k)) & 0xF == 4) && stencil_reference(ops & 0xFFF, func, refs) != (refs >> 24) & 0xFF
+}
+
 /// DB_STENCIL_CONTROL operation (ONES/logic ops approximated).
 fn stencil_op(op: u32) -> hal::StencilOp {
     match op & 0xF {
@@ -1044,7 +1065,8 @@ fn note_stencil_gaps(ps: u64, dctl: u32, sctl: u32, refm: u32, refm_bf: u32, dbs
     let kinds = [
         dbsc & 2 != 0 && (uses_ref || ops.contains(&3)),
         dbsc & 4 != 0 && ops.contains(&4),
-        ops.contains(&4) && ((refm >> 24) & 0xFF != refm & 0xFF || (back && (refm_bf >> 24) & 0xFF != refm_bf & 0xFF)),
+        // (Only where the test value is used as well: else the op value is the reference.)
+        replace_op_gap(sctl, funcs[0], refm) || back && replace_op_gap(bs, funcs[1], refm_bf),
         ops.iter().any(|&o| o == 2 || o >= 10),
     ];
     if !kinds.iter().any(|&k| k) {
@@ -5061,16 +5083,17 @@ impl Exec {
                 };
                 let eq_bias = eq_bias.filter(|b| b.is_finite());
                 let back = dctl & (1 << 7) != 0;
-                let ffunc = compare_op(dctl >> 8);
-                let bfunc = if back { compare_op(dctl >> 20) } else { ffunc };
+                // (DB_DEPTH_CONTROL's STENCILFUNC / STENCILFUNC_BF, compared and given to the face.)
+                let ffunc = (dctl >> 8) & 7;
+                let bfunc = if back { (dctl >> 20) & 7 } else { ffunc };
                 let bs = if back { sctl >> 12 } else { sctl };
                 let rb = if back { refm_bf } else { refm };
-                let face = |w: u32, f: hal::CompareOp, refs: u32| hal::StencilFaceState {
+                let face = |w: u32, func: u32, refs: u32| hal::StencilFaceState {
                     fail: stencil_op(w),
                     pass: stencil_op(w >> 4),
                     depth_fail: stencil_op(w >> 8),
-                    compare: f,
-                    reference: refs & 0xFF,
+                    compare: compare_op(func),
+                    reference: stencil_reference(w & 0xFFF, func, refs),
                     compare_mask: (refs >> 8) & 0xFF,
                     write_mask: (refs >> 16) & 0xFF,
                 };
@@ -6679,5 +6702,34 @@ mod geometry_stage_tests {
     fn layers_of_a_view() {
         // (Silent Hill's colour table: slices 0 to 32 of 32, cut to the image's at the view.)
         assert_eq!((view_layers(0x40000), view_layers(0), view_layers(5 | 9 << 13)), (33, 1, 5));
+    }
+}
+
+#[cfg(test)]
+mod stencil_tests {
+    use super::*;
+
+    /// REPLACE_OP writes the op value (DB_STENCILREFMASK bits 24-31): with a function that compares
+    /// nothing, it is the Vulkan reference (a G-buffer draw stamping a material's class: stencil_ctl
+    /// 0x40, ref 0x80ffff00, ALWAYS); where the test value is compared, or REPLACE_TEST writes it too,
+    /// the test value stays and the draw counts as a gap.
+    #[test]
+    fn replace_op_writes_the_op_value_where_nothing_else_needs_the_reference() {
+        const ALWAYS: u32 = 7;
+        const NEVER: u32 = 0;
+        const EQUAL: u32 = 2;
+        assert_eq!(stencil_reference(0x040, ALWAYS, 0x80ff_ff00), 0x80);
+        assert_eq!(stencil_reference(0x040, NEVER, 0x11ff_ff00), 0x11);
+        assert!(!replace_op_gap(0x040, ALWAYS, 0x80ff_ff00));
+        // Compared against the test value: it stays, a gap.
+        assert_eq!(stencil_reference(0x040, EQUAL, 0x80ff_ff05), 0x05);
+        assert!(replace_op_gap(0x040, EQUAL, 0x80ff_ff05));
+        // REPLACE_TEST on another op: both values are written, the test value stays.
+        assert_eq!(stencil_reference(0x043, ALWAYS, 0x80ff_ff05), 0x05);
+        // No REPLACE_OP: the test value, as before, and no gap.
+        assert_eq!(stencil_reference(0x030, ALWAYS, 0x80ff_ff05), 0x05);
+        assert!(!replace_op_gap(0x030, EQUAL, 0x80ff_ff05));
+        // Op and test values alike: no gap either way.
+        assert!(!replace_op_gap(0x040, EQUAL, 0x0505_ff05));
     }
 }
