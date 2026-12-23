@@ -459,6 +459,70 @@ pub fn meta_layer_bytes(k: &ImageKey) -> Option<u64> {
     (s > 0 && s % (64 << 10) == 0).then_some(s)
 }
 
+/// An HTILE word that clears nothing: ZMASK all ones (the depth itself holds the tile's values,
+/// `htile_clears`), any depth possible in it. What titles write to expand a surface themselves.
+pub const HTILE_EXPANDED: u32 = 0xFFFC_000F;
+
+/// The HTILE bytes of one layer of a `width` x `height` depth surface: 4 bytes an 8x8 tile, over
+/// the surface padded to the 512x512 pixels of a metadata block. (Madden 27's own fills: 192 KiB
+/// for 1920x1080, 64 KiB for 960x540, 256 KiB for 2048x2048.)
+fn htile_bytes(width: u32, height: u32) -> u64 {
+    (width.next_multiple_of(512) as u64 / 8) * (height.next_multiple_of(512) as u64 / 8) * 4
+}
+
+/// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
+/// that were neither drawn over nor written since: they still hold the title's clear code.
+#[derive(Default)]
+struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>);
+
+/// Whether any block waits to be marked (`ClearedHtile`): a draw asks this without the lock.
+static HTILE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn htile_waits() -> bool {
+    HTILE_WAITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl ClearedHtile {
+    fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
+        let blocks = self.0.entry(key).or_default();
+        blocks.retain(|b| b.0 != base);
+        blocks.push((base, len));
+    }
+
+    /// Other data in [base, base + len): a block that begins there holds what the title put there.
+    fn written_over(&mut self, base: u64, len: u64) {
+        let end = base.saturating_add(len);
+        self.0.retain(|_, blocks| {
+            blocks.retain(|b| !(b.0 >= base && b.0 < end));
+            !blocks.is_empty()
+        });
+    }
+
+    fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
+        self.0.remove(key).unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_cleared_htile_is_marked_once_after_its_clear() {
+    let key = |base| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+    assert_eq!([htile_bytes(1920, 1080), htile_bytes(960, 540), htile_bytes(2048, 2048)], [0x30000, 0x10000, 0x40000]);
+    assert_eq!(htile_clears(HTILE_EXPANDED, false), (false, false));
+    assert_eq!(htile_clears(HTILE_EXPANDED, true), (false, false));
+    let mut c = ClearedHtile::default();
+    // Applied twice (a frame each): one mark at the next draw, none at the one after.
+    c.applied(key(1), 0x1000, 0x100);
+    c.applied(key(1), 0x1000, 0x100);
+    c.applied(key(2), 0x3000, 0x100);
+    assert_eq!(c.take(&key(1)), [(0x1000, 0x100)]);
+    assert!(c.take(&key(1)).is_empty());
+    // The title's own write comes first: nothing of ours over it.
+    c.written_over(0x2000, 0x1000);
+    assert_eq!(c.0.len(), 1);
+    c.written_over(0x2000, 0x1001);
+    assert!(c.0.is_empty());
+}
+
 /// The layers of a layered surface (metadata at `meta`, `per` bytes a layer, `layers`) whose
 /// metadata starts inside [b, e) (`fill`: with its first dword inside), a bit a layer; 0: none.
 fn layers_reached(meta: u64, per: u64, layers: u32, b: u64, e: u64, fill: bool) -> u128 {
@@ -4812,6 +4876,9 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
     if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
 }
 
+/// CMASKs the title wrote over after they were marked drawn: each is a fill more at its next draw.
+pub static CMASK_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `Images::cmask_written_over` on: macOS by default, `DS_CMASK_REARM=1|0` chooses.
 fn cmask_rearm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5341,6 +5408,8 @@ pub struct Images {
     /// their last fast clear (`Exec::expand_cmasks`).
     cmask_meta: super::fx::Set<u64>,
     cmask_expanded: super::fx::Set<u64>,
+    /// The HTILE that still holds a clear applied to its depth image (`Exec::expand_htile`).
+    htile_cleared: ClearedHtile,
     /// The colour each metadata block's last fast clear of code 0 was applied with, until its
     /// CMASK target is drawn to (`clear_owed`).
     zero_clears: super::fx::Map<u64, ZeroClear>,
@@ -10363,7 +10432,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -13463,6 +13532,24 @@ impl Images {
         self.cmask_expanded.remove(&meta);
     }
 
+    /// The clear in the HTILE at `meta` was applied to `key`, or to a run of its layers that
+    /// begins there (`layers`: how many; None: the whole image).
+    pub fn htile_applied(&mut self, key: ImageKey, meta: u64, layers: Option<u32>) {
+        let len = match (layers, meta_layer_bytes(&key)) {
+            (Some(n), Some(per)) => n as u64 * per,
+            _ => htile_bytes(key.width, key.height) * key.layers.max(1) as u64,
+        };
+        self.htile_cleared.applied(key, meta, len);
+        HTILE_WAITS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).
+    pub fn htile_to_expand(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
+        let blocks = self.htile_cleared.take(key);
+        HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        blocks
+    }
+
     /// GPU work wrote over [base, base+len) (a fill or a shader's stores): a CMASK there holds
     /// what the title put there again, not our "every quad drawn", so the next draw to its target
     /// marks it again (`cmask_to_expand`). Madden 27 zeroes its interface layer's CMASK with a
@@ -13471,6 +13558,9 @@ impl Images {
     /// EA intro movie, drawn there, never shown). (macOS by default; `DS_CMASK_REARM=1` elsewhere,
     /// `=0` off.)
     fn cmask_written_over(&mut self, base: u64, len: u64) {
+        if !self.htile_cleared.0.is_empty() {
+            self.htile_cleared.written_over(base, len);
+        }
         if self.cmask_expanded.is_empty() || !cmask_rearm() {
             return;
         }
@@ -13478,6 +13568,7 @@ impl Images {
         let before = self.cmask_expanded.len();
         self.cmask_expanded.retain(|&m| !(m >= base && m < end));
         if self.cmask_expanded.len() != before {
+            CMASK_AGAIN.fetch_add((before - self.cmask_expanded.len()) as u64, std::sync::atomic::Ordering::Relaxed);
             static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap();
             if seen.len() < 32 && !seen.contains(&base) {
