@@ -3610,6 +3610,8 @@ mod tests {
         assert_eq!(spans(&[load]), None);
         // An SGPR added to the offset: anywhere.
         assert_eq!(spans(&[[pair[0], 0x0400_0b00]]), None);
+        // A lane's own offset (offen, a hull program's computed slot addresses): anywhere.
+        assert_eq!(spans(&[[one[0] | 1 << 12, one[1]]]), None);
     }
 
     /// Evaluation is total: shift counts, bitfield offsets and widths out of range are
