@@ -124,6 +124,11 @@ pub static FAILED: AtomicU64 = AtomicU64::new(0);
 pub static TORN: AtomicU64 = AtomicU64::new(0);
 /// Learned views found changed by a frame's resolving (the image made again) and rewritten.
 pub static REWRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Directory entries made dead (never reused yet: when these and full classes grow, reclaiming
+/// them once the completed generation passes theirs is due).
+pub static DEAD_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// T#s not learned because their class's slots were all used, or no directory place was free.
+pub static FULL: AtomicU64 = AtomicU64::new(0);
 
 /// The heap's set layout, made with the heap at first use; None when off or it failed.
 pub fn layout() -> Option<vk::DescriptorSetLayout> {
@@ -367,10 +372,14 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
 fn place(h: &mut Heap, t: &[u32; 8], class: u32) -> Option<(u32, u32)> {
     let slot = h.next[class as usize];
     if slot >= RUNTIME_HEAP_LEN {
+        FULL.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let start = runtime_image_start(runtime_image_key(t));
-    let e = (0..RUNTIME_DIR_PROBES).map(|p| (start + p) & (RUNTIME_DIR_ENTRIES - 1)).find(|&e| free_entry(h.dir, e))?;
+    let Some(e) = (0..RUNTIME_DIR_PROBES).map(|p| (start + p) & (RUNTIME_DIR_ENTRIES - 1)).find(|&e| free_entry(h.dir, e)) else {
+        FULL.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     h.next[class as usize] = slot + 1;
     Some((slot, e))
 }
@@ -398,6 +407,7 @@ fn put_entry(dir: *mut u32, e: u32, key: (u32, u32), slot: u32, class: u32, gene
 /// Makes entry `e` one no probe takes (its slot keeps its view: a batch recorded before may
 /// still read it, and the image it holds keeps it alive).
 fn kill_entry(dir: *mut u32, e: u32) {
+    DEAD_ENTRIES.fetch_add(1, Ordering::Relaxed);
     unsafe { std::ptr::write_volatile(dir.add(4 * e as usize + 3), DEAD) };
 }
 
@@ -416,13 +426,16 @@ pub fn line() -> String {
         return String::new();
     }
     let used: u32 = HEAP.lock().as_ref().map_or(0, |h| h.next.iter().map(|n| n - 1).sum());
+    let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
     format!(
-        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned, {} records torn or noted over by another T#, {} views made again; {used} views in the heap\n",
-        READ.load(Ordering::Relaxed),
-        LEARNED.load(Ordering::Relaxed),
-        FAILED.load(Ordering::Relaxed),
-        TORN.load(Ordering::Relaxed),
-        REWRITTEN.load(Ordering::Relaxed)
+        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned ({} for a full class or directory), {} records torn or noted over by another T#, {} views made again, {} dead entries; {used} views in the heap\n",
+        n(&READ),
+        n(&LEARNED),
+        n(&FAILED),
+        n(&FULL),
+        n(&TORN),
+        n(&REWRITTEN),
+        n(&DEAD_ENTRIES)
     )
 }
 
