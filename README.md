@@ -106,7 +106,7 @@ Linux leads, and Windows shares its Vulkan engine. The Mac has an engine of its 
 
 ### Graphics cards
 
-PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. A user has also [reported](https://github.com/andrewrduncan/PriSm5/pull/1) on an RX 6700 XT with 12 GB (RDNA 2, Fedora 45): Demon's Souls ran at 33 to 35 fps without frame generation, then stopped after about 19 minutes, out of graphics memory (2026-12-18). In a simulation of an 8 GB card in a PC with 16 GB of memory its picture was badly broken (2026-12-19). Version 0.3.0 has this fault; `main` has a fix since then, which has not been confirmed on a real card with 12 GB or less. The figures on this page come from our two cards unless they say otherwise.
+PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. A user has also [reported](https://github.com/andrewrduncan/PriSm5/pull/1) on an RX 6700 XT with 12 GB (RDNA 2, Fedora 45): Demon's Souls ran at 33 to 35 fps without frame generation, then stopped after about 19 minutes, out of graphics memory (2026-12-18). In a simulation of an 8 GB card in a PC with 16 GB of memory its picture was badly broken (2026-12-19). The 0.1.0 release includes a fix for the simulated memory limit. It still needs testing on a real card with 12 GB or less. The figures on this page come from our two cards unless they say otherwise.
 
 **NVIDIA and Intel cards have not been tested with PriSm5's current work.** Earlier builds ran Demon's Souls on NVIDIA cards, but much has changed since. Other cards should run through Vulkan, but expect bugs and lower speed. Two things cost more there: the PS5's groups of 64 shader lanes are emulated where a card works in groups of 32, and ray tracing is done in shader arithmetic (the patched driver for the card's own ray tests, still in development, is for AMD only).
 
@@ -149,7 +149,7 @@ Demon's Souls plays, and Astro Bot and Madden NFL 27 reach gameplay on an M4 Mac
 - Madden NFL 27 loses the graphics device after some minutes of play.
 - The PS5's GPU is an AMD design whose commands map closely onto Vulkan. Metal works differently, most of all in how separate GPU queues wait for each other, so more of the work has to be done anew there.
 
-The native build is in the Developer channel; version 0.3.0 still uses Rosetta.
+The 0.1.0 release already runs natively on Apple silicon. The Astro Bot and Madden NFL 27 results above come from a later build.
 
 ## Features
 

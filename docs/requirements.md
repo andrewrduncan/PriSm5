@@ -16,7 +16,7 @@ Measured on that PC: the game reserves about 35 to 40 GB of memory and page file
 
 The card needs Vulkan 1.3. On Windows, only an RTX 4090 was tested. Smaller cards were simulated on it by giving the game less video memory. That shows how much memory the game needs, but not how fast a smaller card is.
 
-**Linux, December 2026:** cards with 12 GB or less have trouble with version 0.3.0. On a 12 GB RX 6700 XT, Demon's Souls ran out of graphics memory after about 19 minutes. With an 8 GB card in a PC with 16 GB of memory, simulated on a larger AMD card, its picture was badly broken (one run, 2026-12-19). `main` has a fix since then, not yet confirmed on a real card of that size. The figures below are from the earlier Windows tests.
+**Linux, December 2026:** earlier builds had trouble on cards with 12 GB or less. On a 12 GB RX 6700 XT, Demon's Souls ran out of graphics memory after about 19 minutes. With an 8 GB card in a PC with 16 GB of memory, simulated on a larger AMD card, its picture was badly broken (one run, 2026-12-19). The 0.1.0 release includes a memory fix that still needs testing on a real card of that size. The figures below are from the earlier Windows tests.
 
 - **12 GB or more:** the game fits.
 - **8 to 12 GB:** in busy places the game keeps some textures in system memory. The picture stays right. The frame rate there can drop.

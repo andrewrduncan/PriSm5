@@ -79,12 +79,14 @@ The app's own settings are kept in `os.txt` in PriSm5's user folder (`~/.local/s
 
 ## Updates
 
-PriSm5 updates itself from the project's GitHub releases. **Settings > Updates** shows the build that is running ("PriSm5 0.3.0-dev.812 (developer, a1b2c3d4)"), the channel, **Check automatically** (on by default) and **Check now**.
+The 0.1.0 release includes the updater. To follow published releases, select **Stable** in **Settings > Updates** and choose **Check now**. The version at the bottom of Settings is the base version. Open **Settings > Updates** for the full build and channel.
 
-- **Developer** (recommended for now): a build of every change to PriSm5. Its manifest is `https://github.com/andrewrduncan/PriSm5/releases/download/dev/dev.json`.
+PriSm5 updates itself from the project's GitHub releases. **Settings > Updates** shows the build that is running, the channel, **Check automatically** (on by default) and **Check now**.
+
+- **Developer** (default): tested builds from the main branch. Its manifest is `https://github.com/andrewrduncan/PriSm5/releases/download/dev/dev.json`.
 - **Stable**: the releases, `https://github.com/andrewrduncan/PriSm5/releases/latest/download/stable.json`.
 
-A packaged build checks a few seconds after the window opens and every six hours while it is open, in the background. A manifest that is not there (404: no stable release carries one yet, or a build is being published) means nothing new right now. A build is offered when the channel's package for this system has another commit and a higher build number, or comes from the other channel than the one this build was made for (a switch of channel can go back to an older build: the page says so). A build from source (no build number) never checks by itself; **Check now** shows what is available, but it cannot install it.
+A packaged build checks a few seconds after the window opens and every six hours while it is open, in the background. A manifest that is not there (HTTP 404) means nothing new right now. A build is offered when the channel's package for this system has another commit and a higher build number, or comes from the other channel than the one this build was made for (a switch of channel can go back to an older build: the page says so). A build from source (no build number) never checks by itself; **Check now** shows what is available, but it cannot install it.
 
 An offered build shows at the bottom of the home screen. Down (or a click) opens it: **Install and restart**, **What's new** (the build's notes) and **Later**, which hides that build until a newer one is found. Nothing is installed unless you choose Install. The notice is hidden while a game runs.
 
