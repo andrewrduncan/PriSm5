@@ -129,6 +129,11 @@ pub static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 pub static DEAD_ENTRIES: AtomicU64 = AtomicU64::new(0);
 /// T#s not learned because their class's slots were all used, or no directory place was free.
 pub static FULL: AtomicU64 = AtomicU64::new(0);
+/// Commands of such programs, the learned images added to them in all, and the time `learn`
+/// took (R2's (C): what keeping every learned image with every command costs).
+pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
+pub static ADDED: AtomicU64 = AtomicU64::new(0);
+pub static LEARN_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The heap's set layout, made with the heap at first use; None when off or it failed.
 pub fn layout() -> Option<vk::DescriptorSetLayout> {
@@ -270,6 +275,14 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
     if !on() {
         return Ok(());
     }
+    let t0 = std::time::Instant::now();
+    let r = learn_timed(im, frame, images);
+    LEARN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    COMMANDS.fetch_add(1, Ordering::Relaxed);
+    r
+}
+
+fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::Image>) -> Result<(), String> {
     let pending = std::mem::take(&mut *PENDING.lock());
     let mut g = HEAP.lock();
     let Some(h) = g.as_mut() else { return Ok(()) };
@@ -364,6 +377,7 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
         h.generation = generation;
     }
     images.extend_from_slice(&h.images);
+    ADDED.fetch_add(h.images.len() as u64, Ordering::Relaxed);
     Ok(())
 }
 
@@ -428,14 +442,17 @@ pub fn line() -> String {
     let used: u32 = HEAP.lock().as_ref().map_or(0, |h| h.next.iter().map(|n| n - 1).sum());
     let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
     format!(
-        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned ({} for a full class or directory), {} records torn or noted over by another T#, {} views made again, {} dead entries; {used} views in the heap\n",
+        "    run-time images: {m} misses noted, {} read, {} learned, {} not learned ({} for a full class or directory), {} records torn or noted over by another T#, {} views made again, {} dead entries; {used} views in the heap; {} commands, {:.1} learned images and {:.1} us of learning a command\n",
         n(&READ),
         n(&LEARNED),
         n(&FAILED),
         n(&FULL),
         n(&TORN),
         n(&REWRITTEN),
-        n(&DEAD_ENTRIES)
+        n(&DEAD_ENTRIES),
+        n(&COMMANDS),
+        n(&ADDED) as f64 / n(&COMMANDS).max(1) as f64,
+        n(&LEARN_NS) as f64 / 1000.0 / n(&COMMANDS).max(1) as f64
     )
 }
 
