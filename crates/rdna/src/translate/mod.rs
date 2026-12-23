@@ -10804,6 +10804,15 @@ pub(crate) mod tests {
         spec.gpu_res = 1;
         let paged = translate(&code, &plan, &spec).unwrap();
         assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))), "{:?}", paged.bindings.iter().map(|b| b.kind).collect::<Vec<_>>());
+        // A stage that reads nothing else through the page table (no guest access of its own):
+        // the page table's and the zero page's addresses come from the SGPR data's header.
+        assert!(!guest_access(&code, &plan) && !bound.guest_reads);
+        assert!(paged.bindings.iter().any(|b| matches!(b.kind, BindingKind::SgprData)));
+        assert_eq!(crate::translate::wellformed::check(&paged.spirv), Ok(()));
+        if let Ok(dir) = std::env::var("RDNA_GS_DUMP") {
+            let bytes: Vec<u8> = paged.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/gpu_res_alone.spv"), bytes).unwrap();
+        }
         spec.pt_linear = true;
         assert!(translate(&code, &plan, &spec).is_err(), "front end 2's mirror needs addresses");
     }
