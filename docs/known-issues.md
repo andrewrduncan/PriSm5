@@ -17,6 +17,6 @@ These are known issues of Demon's Souls, the first title, and of the platforms. 
 - PCs with 16 GB of memory have not been tested on a real PC. A simulation of one played the tested levels. 32 GB is recommended.
 - Online features (messages, bloodstains, co-op and invasions) are not available. The game plays offline.
 - Linux runs natively ([guide](linux.md)), built from source. Proton and the Steam Deck have not been tested.
-- On macOS, games other than Demon's Souls that map memory at 12 GiB (as the PS5's own C library does for its heap) cannot run yet: under Rosetta, macOS puts the program's main stack there, and no linker option moves it. Demon's Souls does not map there and is unaffected.
+- On macOS, version 0.3.0 runs only Demon's Souls: other games map memory at 12 GiB, which Rosetta keeps for itself. The native build in the Developer channel, which needs no Rosetta, does not have this limit for the games tried (Astro Bot, Madden NFL 27).
 
 Found a bug that is not here? See [how to report a bug](report-a-bug.md).

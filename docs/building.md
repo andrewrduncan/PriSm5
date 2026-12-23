@@ -15,7 +15,7 @@ For the experimental Linux native bootstrap, see [Linux build and limitations](l
 | System | Package | Contents |
 | --- | --- | --- |
 | Windows | `PriSm5-<version>.zip` (`scripts/package.ps1`; on a release `PriSm5-<version>-windows-x86_64.zip`) | `prism5-os.exe`, `prism5.exe`, `README.txt`, `upscalers\` |
-| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`; on a release `-macos-arm64.dmg`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (x86_64, Metal backend, runs under Rosetta 2), `Contents/Resources/` README, LICENSE, notices |
+| macOS | `PriSm5-<version>-macos.dmg` (`scripts/package-unix.sh macos`; on a release `-macos-arm64.dmg`) | `PriSm5.app`: `Contents/MacOS/prism5-os` (arm64), `Contents/MacOS/prism5` (arm64, Metal backend; games' code is recompiled, no Rosetta), `Contents/Resources/` README, LICENSE, notices |
 | Linux | `PriSm5-<version>-linux-x86_64.tar.gz` (`scripts/package-unix.sh linux`) | `prism5-os`, `prism5`, `lib/libSDL3.so.0` (found by their `$ORIGIN/lib` rpath), README, LICENSE, notices |
 
 - The scripts take only an allowlist of files and refuse a program that names the build machine's folders (Rust paths remapped, C paths mapped with `-ffile-prefix-map`, debug information moved out and kept in `dist/symbols/`, never packaged).

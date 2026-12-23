@@ -4,9 +4,13 @@
 
 <p align="center"><b>Boot up and grab your controller.</b></p>
 
-PriSm5 is a passion project. We would like to see PS5 games playable on PC, Linux first, and one day on a Mac too, from one codebase instead of a separate port for each game. It is early. Some games are playable, more of them reach gameplay, and many don't run yet. The [compatibility list](docs/compatibility.md) says how far each one gets.
+PriSm5 is a passion project. We'd like to see PS5 games playable on any computer: Windows, Mac or Linux. We start with the most popular PS5 games and exclusives. It is early: some games are playable, more of them reach gameplay, and many don't run yet. The [compatibility list](docs/compatibility.md) says how far each one gets.
 
-It sits somewhere between emulation and translation. The PS5 has an x86-64 processor like a PC's, so a game's own code runs directly, with no CPU emulation (on Apple silicon, Rosetta 2 translates it). The rest has to be translated or rewritten: the game's graphics commands and shaders become Vulkan, or Metal on a Mac, and the PS5's system libraries are written anew. That work is shared by all games, with a small profile for the fixes a single game needs. Nothing is added to the games themselves ([content policy](docs/content-policy.md)).
+- **Linux leads the way.** New games and fixes are made and tested here first.
+- **Windows follows closely.** It shares the same Vulkan graphics engine, so the two should stay mostly in step. The newest builds still need testing on Windows PCs.
+- **Mac is experimental and gaining ground.** Games are recompiled to run natively on Apple silicon, with no Rosetta needed, and drawn by a Metal engine written for PriSm5.
+
+It sits somewhere between emulation and translation. The PS5 has an x86-64 processor like a PC's, so on Windows and Linux a game's own code runs directly, with no CPU emulation. On Apple silicon, PriSm5 recompiles it to run natively. The rest has to be translated or rewritten: the game's graphics commands and shaders become Vulkan, or Metal on a Mac, and the PS5's system libraries are written anew. That work is shared by all games, with a small profile for the fixes a single game needs. Nothing is added to the games themselves ([content policy](docs/content-policy.md)).
 
 We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)), so there is a lot we never see. If you try a game, please [tell us how it went](CONTRIBUTING.md), good or bad.
 
@@ -92,13 +96,13 @@ PriSm5 is not affiliated with, endorsed or sponsored by Sony Interactive Enterta
 
 ## Platform status
 
-PriSm5 is early. Linux is where the work is focused: the aim is for every game to run there first. The platforms, from furthest along (with Demon's Souls):
+Linux leads, and Windows shares its Vulkan engine. The Mac has an engine of its own. From furthest along:
 
 | Platform | Graphics | Status |
 |---|---|---|
 | Linux (x86-64) | Vulkan | Furthest along: the main platform of PriSm5's own work |
-| Windows (x86-64) | Vulkan | Inherited from Regaliant and built by CI; PriSm5's changes are not yet tested on Windows hardware |
-| macOS (Apple silicon) | Metal | Experimental: Demon's Souls plays at low frame rates; other games are blocked (below) |
+| Windows (x86-64) | Vulkan | The same engine as Linux, built from every change to `main`; PriSm5's own changes are not yet tested on Windows hardware |
+| macOS (Apple silicon) | Metal | Experimental, and making steady progress: Demon's Souls plays at low frame rates; Astro Bot and Madden NFL 27 reach gameplay |
 
 ### Graphics cards
 
@@ -130,24 +134,28 @@ In progress:
 
 ### Windows (Vulkan)
 
-The Windows build comes from Regaliant's mature Windows port: NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and the new app in place of the Windows launcher) have not been tested on a Windows PC yet.
+Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. The build started from Regaliant's mature Windows port: NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and the new app in place of the Windows launcher) have not been tested on a Windows PC yet.
 
 ### macOS (Metal): experimental
 
-A native Metal backend: the game's x86-64 code runs under Rosetta 2, and its graphics go straight to Metal, with no MoltenVK. With Demon's Souls it renders correctly, with MetalFX upscaling and frame generation, and PriSm5 installs it as a Mac app, but at about 25 fps at 2560x1440 on an Apple M4 Max. Mac support is experimental and comes second to Linux for now.
+The Mac version is built around two pieces of its own:
 
-The Mac is harder than a PC in ways that do not go away with tuning:
+- **Native recompilation, no Rosetta.** A PS5 game is x86-64 code. PriSm5 translates it into ARM code on your Mac, from your own copy, and keeps the result for the next start. PriSm5 itself is a native Apple silicon app.
+- **A custom Metal engine.** Graphics go straight to Metal, with no MoltenVK in between, and with MetalFX upscaling and frame generation.
 
-- **Rosetta translates the game's code.** A PS5 game is x86-64 code built for an AMD processor. On a PC it runs directly; on Apple silicon Rosetta translates it, which costs processor time, and the game's code and PriSm5's own share that budget.
-- **Instructions Rosetta does not have.** PS5 games may use AMD-only instructions (SSE4A's `extrq` and `insertq`). Rosetta does not translate them, so PriSm5 has to rewrite each one before the game reaches it. Astro Bot uses them; Demon's Souls does not.
-- **Fixed memory addresses.** Some games place their memory at fixed addresses. Under Rosetta, macOS keeps the program's main stack at one of them (12 GiB, where the PS5's own C library puts its heap), so those games cannot start yet.
-- **A different GPU model.** The PS5's GPU is an AMD design and its command streams map closely onto Vulkan. Metal works differently, especially in how work on separate GPU queues waits for each other, and those waits, not raw GPU power, set the Mac's frame rate today.
+Demon's Souls plays, and Astro Bot and Madden NFL 27 reach gameplay on an M4 Mac (2026-12-22). It is still experimental:
+
+- Frame rates are low. Demon's Souls ran at about 25 fps at 2560x1440 on an M4 Max, measured on 2026-12-13 with the older Rosetta build. The native build has not been measured for this page yet.
+- Madden NFL 27 loses the graphics device after some minutes of play.
+- The PS5's GPU is an AMD design whose commands map closely onto Vulkan. Metal works differently, most of all in how separate GPU queues wait for each other, so more of the work has to be done anew there.
+
+The native build is in the Developer channel; version 0.3.0 still uses Rosetta.
 
 ## Features
 
 What PriSm5 has so far. Most of it was made and tested with Demon's Souls; how much of it another game can use varies.
 
-- No CPU emulation: the game's own x86-64 code runs directly on your processor (on a Mac, through Rosetta 2).
+- No CPU emulation on Windows and Linux: the game's own x86-64 code runs directly on your processor. On a Mac it is recompiled to run natively.
 - The port's settings (window, resolution, upscaler and the rest) live outside the game: in [the PriSm5 app](docs/prism5-os.md), and in the Advanced Settings panel of the game's window (the controller's PS / Guide button), which changes them while you play ([settings](docs/settings.md)). The game's own menus are left as they are ([content policy](docs/content-policy.md)).
 - Windowed, borderless or exclusive fullscreen with a choice of monitor, resolution and refresh rate.
 - 16:9 and 16:10 without stretching. A wider screen shows 16:9 with bars at the sides.
@@ -187,8 +195,7 @@ On Windows (from Regaliant's testing):
 On macOS:
 
 - macOS support is experimental (see [macOS (Metal)](#macos-metal-experimental)).
-- Games other than Demon's Souls that map memory at 12 GiB (as the PS5's own C library does for its heap) cannot run yet: under Rosetta, macOS puts the program's main stack there. Demon's Souls does not map there and is unaffected.
-- Games that use AMD's SSE4A instructions (`extrq`, `insertq`) stop when they reach them: Rosetta does not translate them, and PriSm5 does not rewrite them yet. Astro Bot is one.
+- Madden NFL 27 loses the graphics device after some minutes of play.
 
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report a bug](docs/report-a-bug.md).
 
@@ -199,7 +206,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
 - Linux first: every game running, a steady frame rate in the busiest places, no graphical glitches, and testing on more graphics cards.
-- macOS (experimental, after Linux): games that use fixed memory addresses and AMD-only instructions running, then playable frame rates on Apple silicon.
+- macOS (experimental): more games in play with the native build, then playable frame rates on Apple silicon.
 - Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
 - The Advanced Settings panel tried on Windows and Linux as it was on macOS, and drawn there as it is on macOS.
 - More games: each new dump played, its problems fixed in the shared layer where possible, and given a profile.
