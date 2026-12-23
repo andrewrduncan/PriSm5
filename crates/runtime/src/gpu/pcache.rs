@@ -32,6 +32,8 @@
 #[cfg(unix)]
 #[path = "compile_journal.rs"]
 mod compile_journal;
+#[path = "one_maker.rs"]
+mod one_maker;
 
 use super::vk::ctx;
 use ash::vk;
@@ -1452,6 +1454,22 @@ pub(super) fn create_with_source_time(
 }
 
 fn create_pipeline(
+    kind: char,
+    key: u64,
+    fp: u64,
+    mode: CreateMode,
+    source_time: Option<&std::cell::Cell<std::time::Duration>>,
+    create: impl Fn(Via) -> Result<vk::Pipeline, String>,
+) -> Result<vk::Pipeline, String> {
+    // (A probe compiles nothing and must not wait for a compile.)
+    if mode == CreateMode::Probe {
+        return create_pipeline_now(kind, key, fp, mode, source_time, create);
+    }
+    one_maker::in_turn(kind, key, fp, || create_pipeline_now(kind, key, fp, mode, source_time, create))
+}
+
+/// `create_pipeline` for the one thread making this pipeline (`one_maker`).
+fn create_pipeline_now(
     kind: char,
     key: u64,
     fp: u64,
