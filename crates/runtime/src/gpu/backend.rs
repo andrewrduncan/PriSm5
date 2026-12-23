@@ -229,9 +229,12 @@ impl Backend for VulkanBackend {
 
     fn before_host_access(&self, range: GuestRange) {
         super::resident::release_range(range.start, range.size);
-        // (Held pages (C4) put back before the kernel reads or writes them: a syscall over a
-        // no-access page fails, or stops short, rather than faulting.)
-        super::fe2::c4_release_sync(range.start, range.size, false);
+        // (Linux: held pages (C4) put back before the kernel reads or writes them: a syscall over
+        // a no-access page fails, or stops short, rather than faulting. Windows releases them in
+        // `recover_kernel_io`, after the call fails.)
+        if cfg!(target_os = "linux") {
+            super::fe2::c4_release_sync(range.start, range.size, false);
+        }
     }
 
     fn release_held(&self, range: GuestRange) { super::fe2::c4_release_sync(range.start, range.size, false); }

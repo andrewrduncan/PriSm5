@@ -335,6 +335,40 @@ fn vma_revalidate() -> bool {
 
 /// The guest mapping holding `a`: start, size, name (diagnostics: takes the
 /// mapping table's lock).
+/// Whether the title can reach guest [a, e) at only these addresses: no part of it is direct
+/// memory another title mapping also maps (C4 holds pages through one address; another mapping
+/// of the same memory would read it without a fault). Unmapped parts answer false.
+pub fn single_mapped(a: u64, e: u64) -> bool {
+    let g = MEM.lock();
+    let mut at = a;
+    while at < e {
+        let Some(v) = g.find(at).filter(|v| v.kind != VmaKind::Reserved) else { return false };
+        let stop = v.end().min(e);
+        if v.kind == VmaKind::Direct {
+            let (lo, hi) = (v.phys + (at - v.start), v.phys + (stop - v.start));
+            if g.vmas.values().any(|o| o.kind == VmaKind::Direct && o.start != v.start && o.phys < hi && lo < o.phys + o.size) {
+                return false;
+            }
+        }
+        at = stop;
+    }
+    true
+}
+
+/// The title's mappings of direct memory [phys, phys+len) now: guest ranges.
+pub fn direct_mappings_of(phys: u64, len: u64) -> Vec<(u64, u64)> {
+    let g = MEM.lock();
+    g.vmas
+        .values()
+        .filter(|o| o.kind == VmaKind::Direct && o.phys < phys + len && phys < o.phys + o.size)
+        .map(|o| {
+            let lo = phys.max(o.phys);
+            let hi = (phys + len).min(o.phys + o.size);
+            (o.start + (lo - o.phys), hi - lo)
+        })
+        .collect()
+}
+
 pub fn vma_label(a: u64) -> Option<(u64, u64, String)> {
     MEM.lock().find(a).map(|v| (v.start, v.size, v.name.clone()))
 }
@@ -3165,6 +3199,34 @@ mod tests {
     }
 
     /// A mixed granule answers page by page from the map (`rg_page_readable`), and a change in
+    /// Direct memory mapped at two addresses is not 'single mapped' at either (C4 holds no page
+    /// of it); other direct memory is, and both mappings of shared memory are listed.
+    #[test]
+    fn direct_memory_mapped_twice_is_not_single_mapped() {
+        let (a, b, c) = (0x7F4_0000_0000u64, 0x7F4_1000_0000u64, 0x7F4_2000_0000u64);
+        let phys = 0xF00_0000_0000u64;
+        let vma = |start: u64, phys: u64| Vma { start, size: 0x4000, kind: VmaKind::Direct, prot: 0x32, phys, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
+        {
+            let mut st = MEM.lock();
+            st.vmas.insert(a, vma(a, phys));
+            // (The second mapping shares the first's last two pages.)
+            st.vmas.insert(b, vma(b, phys + 0x2000));
+            st.vmas.insert(c, vma(c, phys + 0x10_0000));
+        }
+        assert!(single_mapped(a, a + 0x2000), "pages only the first mapping reaches");
+        assert!(!single_mapped(a + 0x2000, a + 0x4000));
+        assert!(!single_mapped(b, b + 0x1000));
+        assert!(single_mapped(c, c + 0x4000));
+        assert!(!single_mapped(c + 0x4000, c + 0x5000), "unmapped");
+        let mut both = direct_mappings_of(phys + 0x2000, 0x1000);
+        both.sort();
+        assert_eq!(both, vec![(a + 0x2000, 0x1000), (b, 0x1000)]);
+        let mut st = MEM.lock();
+        for x in [a, b, c] {
+            st.vmas.remove(&x);
+        }
+    }
+
     /// progress sends it to the table.
     #[test]
     fn a_mixed_granule_answers_by_its_pages() {

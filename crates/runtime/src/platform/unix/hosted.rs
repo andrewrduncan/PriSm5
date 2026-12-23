@@ -98,12 +98,17 @@ const HQ: usize = 4096;
 static HQ_PAGES: [AtomicU64; HQ] = [const { AtomicU64::new(0) }; HQ];
 static HQ_RIPS: [AtomicU64; HQ] = [const { AtomicU64::new(0) }; HQ];
 static HQ_STAMPS: [AtomicU64; HQ] = [const { AtomicU64::new(0) }; HQ];
+static HQ_TIDS: [AtomicU32; HQ] = [const { AtomicU32::new(0) }; HQ];
+/// The last held-page fault whose handler gave up after 20 s: thread id, page.
+static STUCK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static HQ_HEAD: AtomicU64 = AtomicU64::new(0);
 static HQ_TAIL: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 /// [held-page faults served, their wait in ns, the longest, releases, pages released, holds
 /// refused (a page's armed bit gone), pages held, faults served by the service thread instead
 /// of in their own handler].
 pub static HELD_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Pages C4 left unheld for another title mapping of their memory (`mem::single_mapped`).
+pub static ALIAS_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Held pages a disarm or mapping change ended without their words put back.
 pub static HELD_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -624,6 +629,10 @@ fn wait_in_handler(addr: u64, write: bool, rip: u64) -> bool {
         return false;
     }
     let ok = wait_released(page, t0);
+    if !ok {
+        STUCK[0].store(crate::platform::sys::gettid() as u64, Ordering::Relaxed);
+        STUCK[1].store(page, Ordering::Relaxed);
+    }
     if ok {
         let ns = now_ns() - t0;
         HELD_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -649,6 +658,7 @@ fn post_held(page: u64, write: bool, rip: u64, t0: u64) -> bool {
     }
     HQ_RIPS[i].store(rip, Ordering::Relaxed);
     HQ_STAMPS[i].store(t0, Ordering::Relaxed);
+    HQ_TIDS[i].store(crate::platform::sys::gettid() as u32, Ordering::Relaxed);
     HQ_PAGES[i].store(page | write as u64 | 2, Ordering::Release);
     POST_SEQ.fetch_add(1, Ordering::AcqRel);
     unsafe { crate::platform::sys::futex_wake(POST_SEQ.as_ptr().cast(), true) };
@@ -682,7 +692,7 @@ pub fn serve_held(addr: u64, write: bool, rip: u64) -> bool {
     POST_SEQ.fetch_add(1, Ordering::AcqRel);
     unsafe { crate::platform::sys::futex_wake(POST_SEQ.as_ptr().cast(), true) };
     if !wait_released(page, t0) {
-        crate::error!("hosted: held page {page:#x} not released in 20 s (rip {rip:#x})");
+        crate::error!("hosted: held page {page:#x} not released in 20 s (rip {rip:#x}; {})", stuck_note());
         return false;
     }
     let ns = now_ns() - t0;
@@ -691,6 +701,16 @@ pub fn serve_held(addr: u64, write: bool, rip: u64) -> bool {
     HELD_STATS[2].fetch_max(ns, Ordering::Relaxed);
     HELD_STATS[7].fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// The thread whose handler last gave up on a held page, by id and name ("none" if none did).
+fn stuck_note() -> String {
+    let (tid, page) = (STUCK[0].load(Ordering::Relaxed), STUCK[1].load(Ordering::Relaxed));
+    if tid == 0 {
+        return "no handler gave up".into();
+    }
+    let name = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
+    format!("thread {tid} '{}' gave up waiting for page {page:#x} in its handler", name.trim())
 }
 
 fn note_release() {
@@ -714,7 +734,7 @@ pub fn take_held(out: &mut Vec<HeldRequest>) {
             write: v & 1 != 0,
             suspended: false,
             rip: HQ_RIPS[i].load(Ordering::Relaxed),
-            tid: 0,
+            tid: HQ_TIDS[i].load(Ordering::Relaxed),
             stamp: HQ_STAMPS[i].load(Ordering::Relaxed) as i64,
         });
         HQ_PAGES[i].store(0, Ordering::Release);
@@ -817,8 +837,8 @@ pub fn held_line() -> String {
         return String::new();
     }
     format!(
-        "Linux held pages: {} now, {} held in all ({} runs refused); {} faults served ({:.1} us each, longest {:.1} ms; {} by the service thread); {} releases, {} pages; {} dropped by disarms or mapping changes",
-        held_pages(), v[6], v[5], v[0], v[1] as f64 / 1e3 / v[0].max(1) as f64, v[2] as f64 / 1e6, v[7], v[3], v[4], HELD_DROPPED.load(Ordering::Relaxed)
+        "Linux held pages: {} now, {} held in all ({} runs refused); {} faults served ({:.1} us each, longest {:.1} ms; {} by the service thread); {} releases, {} pages; {} dropped by disarms or mapping changes; {} pages left unheld for a second mapping",
+        held_pages(), v[6], v[5], v[0], v[1] as f64 / 1e3 / v[0].max(1) as f64, v[2] as f64 / 1e6, v[7], v[3], v[4], HELD_DROPPED.load(Ordering::Relaxed), ALIAS_REFUSED.load(Ordering::Relaxed)
     )
 }
 

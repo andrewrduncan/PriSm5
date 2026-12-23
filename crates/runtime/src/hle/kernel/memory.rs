@@ -115,6 +115,14 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     }
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
+    // (Direct memory mapped a second time: pages held through its other mappings (front end 4's
+    // C4) put back first, and never held again, before this address can read it. Before any
+    // mapping lock: the release thread takes guest readers.)
+    if kind == VmaKind::Direct && cfg!(target_os = "linux") {
+        for (a, n) in mem::direct_mappings_of(phys, len) {
+            crate::gpu::fe2::c4_release_sync(a, n, true);
+        }
+    }
     let (mut st, chosen) = mem::lock_image_mapping_plan(
         |st| {
             let moved = if kind == VmaKind::Reserved { mirrored_place(st, hint, len, align) } else { None };

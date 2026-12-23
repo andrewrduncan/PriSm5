@@ -6926,8 +6926,8 @@ fn hosted_c4() -> bool {
     if cfg!(windows) {
         return crate::hosted::on();
     }
-    // (Linux, in-process: held pages served by the fault service thread (`hosted::serve_held`),
-    // with `DS_C4=1` while it is measured; 2026-12-23.)
+    // (Linux, in-process: a held page's fault waits in its own handler for the release thread
+    // (`hosted::wait_in_handler`); with `DS_C4=1` while it is measured, 2026-12-23.)
     static LINUX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(target_os = "linux") && crate::hosted::on() && *LINUX.get_or_init(|| std::env::var("DS_C4").ok().as_deref() == Some("1"))
 }
@@ -7571,10 +7571,11 @@ fn c4_quiet() -> u64 {
 /// and released them ~0.3 times a flip (the swamp -10% in boots,
 /// TRIED.md 2026-11-11).
 fn c4_targets() -> [bool; 256] {
-    // (No engine map, which is every game but Demon's Souls: every page is a target. Pages the
-    // CPU writes are kept out by `c4_quiet`, and one released by a fault is never held again
-    // (`NO_HOLD_FAULT`), which is what the allocator names did for frame allocations.)
-    if crate::engine::tracking().is_none() {
+    // (Linux, no engine map, which is every game but Demon's Souls: every page is a target.
+    // Pages the CPU writes are kept out by `c4_quiet`, and one released by a fault is never held
+    // again (`NO_HOLD_FAULT`), which is what the allocator names did for frame allocations.
+    // Windows keeps its allocator names until this is measured there.)
+    if cfg!(target_os = "linux") && crate::engine::tracking().is_none() {
         return [true; 256];
     }
     let mut t = [false; 256];
@@ -7718,6 +7719,20 @@ fn c4_round() {
         }
     }
     C4X[X_CANDIDATES].fetch_add(cands, Ordering::Relaxed);
+    // (Linux: only memory the title reaches through one mapping; another mapping of the same
+    // direct memory would read the stale words without a fault. Never held again: a mapping made
+    // later releases them first, `map_common`.)
+    #[cfg(target_os = "linux")]
+    {
+        runs.retain(|&(a, e)| {
+            let one = crate::mem::single_mapped(a, e);
+            if !one {
+                crate::hosted::ALIAS_REFUSED.fetch_add((e - a) / PAGE, Ordering::Relaxed);
+                c4_no_hold(a, e - a, NO_HOLD_TARGET);
+            }
+            one
+        });
+    }
     c4_hold_runs(&runs);
     // C4's own arming, after the holds: a page armed now is held a round
     // later at the earliest (a CPU write meanwhile ends its arming as any
