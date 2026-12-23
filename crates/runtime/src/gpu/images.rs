@@ -1712,6 +1712,17 @@ impl HostLayout {
             w.copy_from_slice(&v.to_le_bytes());
         }
     }
+
+    /// Host texels as the guest holds them: [`HostLayout::to_host`] undone.
+    pub fn to_guest(&self, texels: &mut [u8]) {
+        if self.rotate == 0 {
+            return;
+        }
+        for w in texels.chunks_exact_mut(4) {
+            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]).rotate_left(self.rotate as u32);
+            w.copy_from_slice(&v.to_le_bytes());
+        }
+    }
 }
 
 /// The host layout of a gfx10 image FORMAT.
@@ -3529,6 +3540,108 @@ const RETIRE_FROM: u64 = 8 << 20;
 const RETIRE_MAX: u64 = 4 << 30;
 /// [images retired, their bytes].
 pub static RETIRED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Images the GPU wrote, at their drop (`Images::write_back_card_content`): [written back into
+/// guest memory, their bytes, not written back because something newer covers them, because of
+/// their kind (no T# known, several layers, depth, block-compressed, not mapped), because of their
+/// size (`WRITE_BACK_MAX`), because the read-back failed].
+pub static CARD_WRITE_BACKS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// The largest image written back at its drop (a read-back waits for the GPU); larger ones are
+/// counted (`CARD_WRITE_BACKS[4]`).
+const WRITE_BACK_MAX: u64 = 16 << 20;
+
+/// The status line of `CARD_WRITE_BACKS`.
+pub fn card_write_back_line() -> String {
+    let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!(
+        "    GPU-written images at their drop: {} written back into guest memory ({} KiB); not written back: {} with something newer over them, {} of a kind not written back (no T#, layers, depth, blocks, unmapped), {} larger than {} MiB, {} read-backs failed\n",
+        v[0], v[1] >> 10, v[2], v[3], v[4], WRITE_BACK_MAX >> 20, v[5]
+    )
+}
+
+/// Why an image the GPU wrote is not written back at its drop, if it isn't (index into
+/// `CARD_WRITE_BACKS`): `newer`, another GPU-written image over all of its memory was written
+/// after it (its bytes are that one's now); `kind`, no T# describes its layout or it is of a kind not
+/// handled (several layers, depth, block-compressed); `bytes`, its size.
+fn write_back_refused(newer: bool, kind: bool, bytes: u64) -> Option<usize> {
+    if newer {
+        Some(2)
+    } else if !kind {
+        Some(3)
+    } else if bytes > WRITE_BACK_MAX {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// Level 0 of one layer, read back as tightly packed host texels (`host`), placed into `dst` (the
+/// image's guest bytes from its base) at the offsets of its tiled layout, each texel as the guest
+/// holds it (`HostLayout::to_guest`): what `detile` and `to_host` read back.
+fn tile_back(lay: &tiling::Layout, host: &[u8], width: u32, height: u32, elem: usize, hl: Option<HostLayout>, dst: &mut [u8]) {
+    let mut texel = vec![0u8; elem];
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y as usize * width as usize + x as usize) * elem;
+            let Some(src) = host.get(i..i + elem) else { return };
+            texel.copy_from_slice(src);
+            if let Some(l) = hl {
+                l.to_guest(&mut texel);
+            }
+            let o = lay.offset(0, 0, x, y) as usize;
+            if let Some(d) = dst.get_mut(o..o + elem) {
+                d.copy_from_slice(&texel);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod card_write_back_tests {
+    use super::*;
+
+    /// What is written back is what the next upload reads: detiled and held as the host holds it,
+    /// the same texels, also for the rotated 11_11_10 layout and a swizzled mode.
+    #[test]
+    fn written_back_texels_upload_as_they_were() {
+        for (fmt, sw) in [(43u16, 27u32), (56, 1), (36, 5), (44, 27)] {
+            let (w, h) = (37u32, 19u32);
+            let el = elem_log2(fmt).unwrap();
+            let elem = 1usize << el;
+            let lay = tiling::layout(sw, el, w, h, 1, false).unwrap();
+            let host: Vec<u8> = (0..w as usize * h as usize * elem).map(|i| (i * 131 + 7) as u8).collect();
+            let mut guest = vec![0u8; lay.size(1) as usize];
+            tile_back(&lay, &host, w, h, elem, img_layout(fmt), &mut guest);
+            let mut back = Vec::new();
+            lay.detile(&guest, 0, 0, &mut back);
+            to_host_bits(fmt, &mut back);
+            assert_eq!(back, host, "format {fmt}, swizzle mode {sw}");
+        }
+    }
+
+    /// The rotated layouts: a guest word turned to the host's and back is itself.
+    #[test]
+    fn to_guest_undoes_to_host() {
+        for fmt in [43u16, 44, 48] {
+            let l = img_layout(fmt).unwrap();
+            let mut b = 0x8123_4567u32.to_le_bytes().to_vec();
+            l.to_host(&mut b);
+            assert_ne!(b, 0x8123_4567u32.to_le_bytes(), "format {fmt} is rotated");
+            l.to_guest(&mut b);
+            assert_eq!(b, 0x8123_4567u32.to_le_bytes(), "format {fmt}");
+        }
+    }
+
+    /// Written back unless something newer covers it, it is of a kind not handled, or too large.
+    #[test]
+    fn a_card_only_image_is_written_back_unless_newer_or_unhandled() {
+        assert_eq!(write_back_refused(false, true, 1448), None, "a one-row table written once");
+        assert_eq!(write_back_refused(true, true, 1448), Some(2));
+        assert_eq!(write_back_refused(false, false, 1448), Some(3));
+        assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX + 1), Some(4));
+        assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX), None);
+    }
+}
 
 /// Render sizes the title left (`note_left_size`, from `dispmode`'s mode pulses): (width, height,
 /// the frame the change began). The title makes its render targets anew at the new size, and the
@@ -14714,11 +14827,69 @@ impl Images {
 
     /// Removes an image from the cache and every index naming it: (the
     /// image to destroy, its bytes, whether GPU-written).
+    /// An image the GPU wrote, being dropped (out of the map already, its memory not yet freed):
+    /// what only the card holds goes into guest memory first, so that whatever is made from those
+    /// bytes later (a texture, the image again) reads what the GPU wrote and not what the CPU last
+    /// left there. A table computed once and read for good otherwise came back as zeros after an
+    /// eviction under memory pressure, and a title's whole picture with it. Not written back where
+    /// another GPU-written image over its memory was written after it (the bytes are that one's)
+    /// or where its layout isn't known; counted in `CARD_WRITE_BACKS`.
+    fn write_back_card_content(&mut self, img: &Image) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let k = img.key;
+        let end = k.base + img.span.max(img.bytes).max(1);
+        let mine = img.used.last_drawn().unwrap_or(0);
+        // (Newer only where it covers all of this one's memory: spans are upper bounds, and over a
+        // part the rest is still this image's.)
+        let newer = self.map.values().any(|o| {
+            o.gpu_written && o.key.base <= k.base && end <= o.key.base + o.span.max(o.bytes).max(1) && o.used.last_drawn().unwrap_or(0) > mine
+        });
+        let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
+        let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && guest_mapped(&k, &t));
+        let bytes = k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64;
+        if let Some(why) = write_back_refused(newer, kind, bytes) {
+            CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
+            return;
+        }
+        let t = t.unwrap();
+        let Some(el) = elem_log2(t.format) else {
+            CARD_WRITE_BACKS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let (Some(lay), Some(span)) = (tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, false), guest_size(&t)) else {
+            CARD_WRITE_BACKS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let host = match self.read_back(img.image, k.format, k.width, k.height) {
+            Ok(h) => h,
+            Err(e) => {
+                CARD_WRITE_BACKS[5].fetch_add(1, Relaxed);
+                if CARD_WRITE_BACKS[5].load(Relaxed) <= 8 {
+                    crate::warn!("images: {:#x} {}x{} {:?}, written by the GPU, dropped without its content in guest memory: read-back failed: {e}", k.base, k.width, k.height, k.format);
+                }
+                return;
+            }
+        };
+        let span = span.min(lay.size(1));
+        let _w = super::track::host_write(k.base, span);
+        // (The guest bytes of the image's level 0, mapped: `guest_mapped`.)
+        let dst = unsafe { std::slice::from_raw_parts_mut(k.base as *mut u8, span as usize) };
+        tile_back(&lay, &host, k.width, k.height, 1 << el, img_layout(t.format), dst);
+        CARD_WRITE_BACKS[0].fetch_add(1, Relaxed);
+        CARD_WRITE_BACKS[1].fetch_add(span, Relaxed);
+        if CARD_WRITE_BACKS[0].load(Relaxed) <= 16 {
+            crate::info!("images: {:#x} {}x{} {:?}, written by the GPU, written back into guest memory at its drop ({} KiB)", k.base, k.width, k.height, k.format, span >> 10);
+        }
+    }
+
     fn drop_image(&mut self, k: &ImageKey) -> Option<(Evicted, u64, bool)> {
         if traced_image(k.base) && self.map.contains_key(k) {
             trace_image_event(k, format_args!("dropped"));
         }
         let img = self.map_remove(k)?;
+        if img.gpu_written {
+            self.write_back_card_content(&img);
+        }
         self.owned.remove(k.base, k);
         self.overwritten_keys.remove(k);
         if img.overwritten {
