@@ -1337,6 +1337,60 @@ pub const PRIVATE_BASE: u32 = 0x7000_0000;
 /// more for that would change every translation.
 pub const IMAGE_TABLE_LEN: u32 = 64;
 
+/// Run-time images (`ResKind::RuntimeImage`): the descriptor set of the heap of image views,
+/// shared by every program that has one (binding 0 the directory, `RUNTIME_DIR_*`; binding
+/// `1 + runtime_heap_class` each class's array of `RUNTIME_HEAP_LEN` sampled views). Entry 0 of
+/// every array is a view that reads zeros: what a T# not in the directory reads.
+pub const RUNTIME_SET: u32 = 1;
+/// Views in each class's array of the image heap.
+pub const RUNTIME_HEAP_LEN: u32 = 16384;
+/// Directory entries (a power of two): four dwords each, (key low, key high, heap slot, class),
+/// open-addressed from `runtime_image_start`; a T# is looked for in `RUNTIME_DIR_PROBES` of them.
+pub const RUNTIME_DIR_ENTRIES: u32 = 16384;
+pub const RUNTIME_DIR_PROBES: u32 = 8;
+/// After the entries: dword 0 the miss ring's count, 1 the misses noted (both rising, cleared by the
+/// runtime when it reads the ring), then `RUNTIME_NOTED` pairs (keys noted missed, against repeats),
+/// then the ring: `RUNTIME_RING` records of 12 dwords (the T#'s 8 words, its class, 3 unused).
+pub const RUNTIME_NOTED: u32 = 1024;
+pub const RUNTIME_RING: u32 = 256;
+pub const RUNTIME_DIR_HEADER: u32 = 4 * RUNTIME_DIR_ENTRIES;
+pub const RUNTIME_DIR_NOTED: u32 = RUNTIME_DIR_HEADER + 4;
+pub const RUNTIME_DIR_RING: u32 = RUNTIME_DIR_NOTED + 2 * RUNTIME_NOTED;
+pub const RUNTIME_DIR_DWORDS: u32 = RUNTIME_DIR_RING + 12 * RUNTIME_RING;
+
+/// A run-time image's directory key: its T#'s first word (the base address's bits 8-39) and a mix
+/// of the other seven. The translation computes the same in the program (`mem::image::runtime_slot`):
+/// change both together.
+pub fn runtime_image_key(t: &[u32; 8]) -> (u32, u32) {
+    let mut h = t[1];
+    for &w in &t[2..] {
+        h = (h ^ w).wrapping_mul(0x0100_0193);
+    }
+    (t[0], h)
+}
+
+/// The first directory entry a key is looked for at (then the next ones, wrapping).
+pub fn runtime_image_start(key: (u32, u32)) -> u32 {
+    (key.0.wrapping_mul(0x9E37_79B1) ^ key.1) >> (32 - RUNTIME_DIR_ENTRIES.trailing_zeros())
+}
+
+/// The heap class of an image view: which array of the image heap holds it (dimension x number
+/// class); its binding in `RUNTIME_SET` is one more.
+pub fn runtime_heap_class(dim: ImageDim, class: NumClass) -> u32 {
+    let d = match dim {
+        ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => 0,
+        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => 1,
+        ImageDim::D3 | ImageDim::D3OrD2 => 2,
+        ImageDim::Cube => 3,
+        ImageDim::CubeArray => 4,
+    };
+    d * 3 + match class {
+        NumClass::Float => 0,
+        NumClass::Uint => 1,
+        NumClass::Sint => 2,
+    }
+}
+
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
 pub const MIP_VIEWS: u32 = 16;
@@ -1778,6 +1832,9 @@ impl Binding {
 pub struct Output {
     pub spirv: Vec<u32>,
     pub bindings: Vec<Binding>,
+    /// Run-time images (`RUNTIME_SET`): bit 0 the directory, bit `1 + runtime_heap_class` each
+    /// class's heap array the program reads; 0 for a program without one.
+    pub runtime_heaps: u32,
     /// Number of vertex parameters exported (vertex) / highest attribute read (fragment).
     pub params: u32,
     /// Bit mask of MRTs written (fragment).
@@ -2113,6 +2170,12 @@ pub(crate) struct T<'a> {
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
     pub table_offsets: HashMap<u32, Word>,
+    /// Run-time images (`ResKind::RuntimeImage`): resource -> its heap class; the directory
+    /// variable; the heap bindings used (`Output::runtime_heaps`); each class's heap variable.
+    pub runtime_images: HashMap<usize, u32>,
+    pub runtime_dir: Option<Word>,
+    pub runtime_heaps: u32,
+    pub heap_vars: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
     /// plain and for depth-compare instructions.
     pub sampler_res: BTreeSet<usize>,
@@ -5166,6 +5229,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         sg_size_var: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
+        runtime_images: HashMap::default(),
+        runtime_dir: None,
+        runtime_heaps: 0,
+        heap_vars: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks || exact_waves { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
@@ -5343,6 +5410,62 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
         match (r.kind, spec.resources.get(i)) {
+            (ResKind::RuntimeImage, sp) => {
+                // The heap array of its class, in `RUNTIME_SET` (one variable a class for every
+                // such resource), and the directory. Dimension: the instructions' own (a T# the
+                // CPU never saw); number class: the spec's, else float.
+                let first = code.iter().find(|x| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i));
+                let dim = match sp {
+                    Some(ResSpec::Image { dim, .. }) => *dim,
+                    _ => first.map_or(ImageDim::D2, |x| mem::image::inst_dim(x.mimg_dim())),
+                };
+                let class = match sp {
+                    Some(ResSpec::Image { class, .. }) => *class,
+                    _ => NumClass::Float,
+                };
+                let hc = runtime_heap_class(dim, class);
+                let (sampled_ty, (sd, arrayed)) = (
+                    match class {
+                        NumClass::Float => tr.t.f32,
+                        NumClass::Sint => tr.t.i32,
+                        NumClass::Uint => tr.t.u32,
+                    },
+                    match dim {
+                        ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
+                        ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
+                        ImageDim::Cube => (spirv::Dim::DimCube, 0),
+                        ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
+                        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
+                    },
+                );
+                tr.b.extension("SPV_EXT_descriptor_indexing");
+                tr.b.capability(Capability::ShaderNonUniform);
+                tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+                let v = match tr.heap_vars.get(&hc) {
+                    Some(&v) => v,
+                    None => {
+                        let n = tr.u(RUNTIME_HEAP_LEN);
+                        let arr = tr.b.type_array(img_ty, n);
+                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
+                        let v = tr.global_var(pt, StorageClass::UniformConstant);
+                        tr.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+                        tr.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(1 + hc)]);
+                        tr.heap_vars.insert(hc, v);
+                        tr.runtime_heaps |= 1 << (1 + hc);
+                        v
+                    }
+                };
+                if tr.runtime_dir.is_none() {
+                    let d = tr.sb_var();
+                    tr.b.decorate(d, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+                    tr.b.decorate(d, Decoration::Binding, [Operand::LiteralBit32(0)]);
+                    tr.runtime_dir = Some(d);
+                    tr.runtime_heaps |= 1;
+                }
+                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
+                tr.runtime_images.insert(i, hc);
+            }
             (ResKind::Buffer, _) if r.runtime => {
                 // (No binding: each access takes the V# from its SGPRs.)
                 let v = tr.b.id();
@@ -5954,7 +6077,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free, runtime_heaps: tr.runtime_heaps })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -5990,6 +6113,32 @@ pub fn wants_wave_subgroups(code: &[Inst], spec: &Spec) -> bool {
 /// Whether a translated module asks for subgroups of 64 lanes ([`wants_wave_subgroups`]): its
 /// `OpModuleProcessed` [`WAVE_SUBGROUPS_MARK`], among the debug instructions before the first
 /// annotation.
+/// Whether a translation declares a variable in `RUNTIME_SET` (its pipeline layout then has
+/// the run-time image heap's set there).
+pub fn uses_runtime_set(spirv: &[u32]) -> bool {
+    const OP_DECORATE: u32 = 71;
+    const DESCRIPTOR_SET: u32 = 34;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return false;
+        }
+        if op == OP_DECORATE && wc >= 4 && spirv[i + 2] == DESCRIPTOR_SET && spirv[i + 3] == RUNTIME_SET {
+            return true;
+        }
+        // (Decorations come before the types and functions.)
+        if op == 54 {
+            return false;
+        }
+        i += wc;
+    }
+    false
+}
+
 pub fn asks_wave_subgroups(spirv: &[u32]) -> bool {
     const OP_MODULE_PROCESSED: u32 = 330;
     const OP_DECORATE: u32 = 71;
@@ -12825,6 +12974,78 @@ pub(crate) mod tests {
 /// store's `<codehash>.bin` files): `CENSUS_DIR=... cargo test --release -p rdna
 /// unsupported_census -- --ignored --nocapture`. The stage is guessed from the program
 /// (v_interp: pixel, exp: vertex, else compute) and every resource is a 2D float image.
+/// Run-time images over a folder of programs (`RUNTIME_CENSUS_DIR`; offline, the games' own code
+/// stays out of the repository): how many the analysis refused for an image, how many of those
+/// translate with run-time images on, and their SPIR-V in `RUNTIME_CENSUS_OUT` for spirv-val.
+#[cfg(test)]
+mod runtime_census {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn runtime_image_census() {
+        let dir = std::env::var("RUNTIME_CENSUS_DIR").unwrap();
+        let out = std::env::var("RUNTIME_CENSUS_OUT").ok();
+        let (mut refused, mut now, mut failed) = (0, 0, 0);
+        for ent in std::fs::read_dir(dir).unwrap() {
+            let p = ent.unwrap().path();
+            let bytes = std::fs::read(&p).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let Ok(code) = crate::decode_program(&words) else { continue };
+            crate::analysis::set_runtime_images(false);
+            // (16 user SGPRs: their words are what the draw sets, known to a run's analysis.)
+            let before = crate::analysis::analyze(&code, 16, 0);
+            if !before.errors.iter().any(|e| e.contains("(Image) has unresolvable") || e.contains("(ImageTable) has unresolvable")) {
+                continue;
+            }
+            refused += 1;
+            crate::analysis::set_runtime_images(true);
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            if !plan.errors.is_empty() {
+                println!("STILL {}: {:?}", p.display(), plan.errors.iter().map(|e| e.chars().take(120).collect::<String>()).collect::<Vec<_>>());
+                failed += 1;
+                continue;
+            }
+            let has_exp = code.iter().any(|i| i.enc == Enc::Exp);
+            let has_interp = code.iter().any(|i| i.enc == Enc::Vintrp);
+            let mut spec = super::tests::cs_spec([64, 1, 1]);
+            spec.stage = if has_interp { Stage::Fragment } else if has_exp { Stage::Vertex } else { Stage::Compute };
+            if spec.stage == Stage::Fragment {
+                spec.ps_input_addr = 0x7f;
+                spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None, custom: false }).collect();
+            }
+            spec.user_sgprs = 16;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Buffer | ResKind::Global => ResSpec::Buffer { format: if r.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 },
+                    _ => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                })
+                .collect();
+            match std::panic::catch_unwind(|| translate(&code, &plan, &spec)) {
+                Ok(Ok(o)) => {
+                    now += 1;
+                    if let Some(d) = &out {
+                        let name = p.file_name().unwrap().to_string_lossy().replace(".bin", ".spv");
+                        let b: Vec<u8> = o.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        std::fs::write(std::path::Path::new(d).join(name), b).unwrap();
+                    }
+                }
+                Ok(Err(e)) => {
+                    println!("ERR {}: {e}", p.display());
+                    failed += 1;
+                }
+                Err(_) => {
+                    println!("PANIC {}", p.display());
+                    failed += 1;
+                }
+            }
+        }
+        crate::analysis::set_runtime_images(false);
+        println!("RUNTIME CENSUS refused for an image {refused}, translate now {now}, still not {failed}");
+    }
+}
+
 #[cfg(test)]
 mod census {
     use super::*;

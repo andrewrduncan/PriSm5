@@ -3,7 +3,7 @@
 use super::*;
 
 /// Coordinate count of an instruction DIM (MIMG dim field).
-pub(super) fn inst_dim(d: u32) -> ImageDim {
+pub(crate) fn inst_dim(d: u32) -> ImageDim {
     match d {
         0 => ImageDim::D1,
         1 => ImageDim::D2,
@@ -263,6 +263,11 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         let ir = &tr.images[&ri];
         (ir.var, ir.img_ty, ir.dim, ir.class, ir.storage, ir.depth, ir.mips)
     };
+    if matches!(name, "image_load" | "image_load_mip") && matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) && tr.runtime_images.contains_key(&ri) {
+        // (The heap holds no 2D-array aliases of cubes.)
+        tr.warn(format!("{:#x}: unsupported {name} of a cube through a run-time image (reads nothing)", ins.pc));
+        return Ok(());
+    }
     if matches!(name, "image_load" | "image_load_mip") && matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) {
         // OpImageFetch cannot take Dim Cube, even for float results. Keep the cube variable
         // for sampling, and read exactly the same texels through a 2D-array alias. No filtering,
@@ -324,7 +329,18 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let table = tr.image_tables.get(&ri).copied();
     // Whether a written table binds the entry the instruction names.
     let mut listed = None;
+    let runtime = tr.runtime_images.get(&ri).copied();
     let image = match table {
+        // A T# only known when the program runs: the heap view its words name (`runtime_slot`).
+        _ if runtime.is_some() => {
+            let idx = runtime_slot(tr, ins, runtime.unwrap_or(0))?;
+            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+            let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
+            tr.b.decorate(p, Decoration::NonUniform, []);
+            let img = e(tr.b.load(img_ty, None, p, None, []))?;
+            tr.b.decorate(img, Decoration::NonUniform, []);
+            img
+        }
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
@@ -715,6 +731,117 @@ pub(super) fn mip_in_range(tr: &mut T, ins: &Inst, lod: Word) -> R<Word> {
     let l = tr.glsl2(u, GLOp::UMin, lod, k16)?;
     let level = e(tr.b.i_add(u, None, base, l))?;
     e(tr.b.u_less_than_equal(tr.t.bool_, None, level, last))
+}
+
+/// The heap slot of the view the instruction's T# names (`translate::RUNTIME_SET`), for heap
+/// class `hc`: its key (`translate::runtime_image_key`, computed here the same way) looked for in
+/// `RUNTIME_DIR_PROBES` directory entries from `runtime_image_start`. Not there: slot 0 (a view
+/// that reads zeros), and an active lane notes the T# in the miss ring once
+/// (`RUNTIME_DIR_NOTED`), for the runtime to make its view.
+fn runtime_slot(tr: &mut T, ins: &Inst, hc: u32) -> R<Word> {
+    use crate::translate::{RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING};
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let dir = tr.runtime_dir.ok_or("run-time image without its directory")?;
+    let base = ins.mimg_srsrc() as u32;
+    let mut w = Vec::new();
+    for k in 0..8 {
+        w.push(tr.sreg(base + k)?);
+    }
+    // (`runtime_image_key`.)
+    let fnv = tr.u(0x0100_0193);
+    let mut h = w[1];
+    for &x in &w[2..] {
+        let y = e(tr.b.bitwise_xor(u, None, h, x))?;
+        h = e(tr.b.i_mul(u, None, y, fnv))?;
+    }
+    let lo = w[0];
+    // (`runtime_image_start`.)
+    let golden = tr.u(0x9E37_79B1);
+    let m = e(tr.b.i_mul(u, None, lo, golden))?;
+    let m = e(tr.b.bitwise_xor(u, None, m, h))?;
+    let sh = tr.u(32 - RUNTIME_DIR_ENTRIES.trailing_zeros());
+    let start = e(tr.b.shift_right_logical(u, None, m, sh))?;
+    let (zero, one, two, three, four) = (tr.u(0), tr.u(1), tr.u(2), tr.u(3), tr.u(4));
+    let mask = tr.u(RUNTIME_DIR_ENTRIES - 1);
+    let class = tr.u(hc);
+    let mut slot = zero;
+    let mut found = tr.bool_c(false);
+    let word = |tr: &mut T, at: Word| -> R<Word> {
+        let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at]))?;
+        e(tr.b.load(u, None, p, None, []))
+    };
+    for k in 0..RUNTIME_DIR_PROBES {
+        let kk = tr.u(k);
+        let at = e(tr.b.i_add(u, None, start, kk))?;
+        let at = e(tr.b.bitwise_and(u, None, at, mask))?;
+        let at = e(tr.b.i_mul(u, None, at, four))?;
+        // The key last (the runtime writes it last): a key seen here has its slot and class.
+        let k0 = word(tr, at)?;
+        let a1 = e(tr.b.i_add(u, None, at, one))?;
+        let k1 = word(tr, a1)?;
+        let a2 = e(tr.b.i_add(u, None, at, two))?;
+        let s = word(tr, a2)?;
+        let a3 = e(tr.b.i_add(u, None, at, three))?;
+        let c = word(tr, a3)?;
+        let m0 = e(tr.b.i_equal(bt, None, k0, lo))?;
+        let m1 = e(tr.b.i_equal(bt, None, k1, h))?;
+        let mc = e(tr.b.i_equal(bt, None, c, class))?;
+        let hit = e(tr.b.logical_and(bt, None, m0, m1))?;
+        let hit = e(tr.b.logical_and(bt, None, hit, mc))?;
+        let not_yet = e(tr.b.logical_not(bt, None, found))?;
+        let take = e(tr.b.logical_and(bt, None, hit, not_yet))?;
+        slot = e(tr.b.select(u, None, take, s, slot))?;
+        found = e(tr.b.logical_or(bt, None, found, hit))?;
+    }
+    let max = tr.u(RUNTIME_HEAP_LEN - 1);
+    let slot = tr.glsl2(u, GLOp::UMin, slot, max)?;
+    tr.b.decorate(slot, Decoration::NonUniform, []);
+    // A miss: noted once (a key pair in the noted table, hashed), then its T# and class in the ring.
+    let act = tr.active()?;
+    let lost = e(tr.b.logical_not(bt, None, found))?;
+    let cond = e(tr.b.logical_and(bt, None, lost, act))?;
+    tr.guarded(cond, &mut |tr| {
+        let nsh = tr.u(32 - RUNTIME_NOTED.trailing_zeros());
+        let n = e(tr.b.shift_right_logical(u, None, m, nsh))?;
+        let n2 = e(tr.b.i_mul(u, None, n, two))?;
+        let nb = tr.u(RUNTIME_DIR_NOTED);
+        let at0 = e(tr.b.i_add(u, None, nb, n2))?;
+        let at1 = e(tr.b.i_add(u, None, at0, one))?;
+        let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at0]))?;
+        let p1 = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, at1]))?;
+        let v0 = e(tr.b.load(u, None, p0, None, []))?;
+        let v1 = e(tr.b.load(u, None, p1, None, []))?;
+        let n0 = e(tr.b.i_not_equal(bt, None, v0, lo))?;
+        let n1 = e(tr.b.i_not_equal(bt, None, v1, h))?;
+        let new = e(tr.b.logical_or(bt, None, n0, n1))?;
+        tr.guarded(new, &mut |tr| {
+            tr.b.store(p0, lo, None, []).map_err(|x| x.to_string())?;
+            tr.b.store(p1, h, None, []).map_err(|x| x.to_string())?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let hb = tr.u(RUNTIME_DIR_HEADER);
+            let hb1 = tr.u(RUNTIME_DIR_HEADER + 1);
+            let pc = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, hb]))?;
+            let pn = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, hb1]))?;
+            e(tr.b.atomic_i_add(u, None, pn, scope, zero, one))?;
+            let i = e(tr.b.atomic_i_add(u, None, pc, scope, zero, one))?;
+            let cap = tr.u(RUNTIME_RING);
+            let room = e(tr.b.u_less_than(bt, None, i, cap))?;
+            tr.guarded(room, &mut |tr| {
+                let twelve = tr.u(12);
+                let rb = tr.u(RUNTIME_DIR_RING);
+                let off = e(tr.b.i_mul(u, None, i, twelve))?;
+                let off = e(tr.b.i_add(u, None, rb, off))?;
+                for (k, &x) in w.iter().chain(std::iter::once(&class)).enumerate() {
+                    let kk = tr.u(k as u32);
+                    let a = e(tr.b.i_add(u, None, off, kk))?;
+                    let p = e(tr.b.access_chain(tr.t.sb_u32, None, dir, [zero, a]))?;
+                    tr.b.store(p, x, None, []).map_err(|x| x.to_string())?;
+                }
+                Ok(())
+            })
+        })
+    })?;
+    Ok(slot)
 }
 
 /// Index of the image table entry the T# of table load `pc` selects (per

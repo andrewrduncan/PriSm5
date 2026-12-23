@@ -610,6 +610,10 @@ pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
 /// Keeps `out` as the translation of (`plan_key`, `spec_hash`): deflated and
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
+    // (Run-time image heaps are not in the store's format: such a translation is made again.)
+    if out.runtime_heaps != 0 {
+        return;
+    }
     let Some(p) = path(plan_key, spec_hash) else { return };
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -654,6 +658,9 @@ fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// On return the result is in the same store the live translator reads.
 #[cfg(unix)]
 pub(super) fn store_prebuilt(plan: u64, spec: u64, out: &Output) -> Result<(), String> {
+    if out.runtime_heaps != 0 {
+        return Err("run-time image heaps are not kept in the store".into());
+    }
     let p = path(plan, spec).ok_or("translation store is disabled")?;
     write_entry(&p, &encode(out, plan, spec)).map_err(|e| format!("{}: {e}", p.display()))
 }
@@ -922,6 +929,7 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         masked_skips,
         lockstep,
         wave_masks,
+        runtime_heaps: 0,
         sg_waves,
         sg_appends,
         known_active,
@@ -955,6 +963,7 @@ mod tests {
             masked_skips: 3,
             lockstep: true,
             wave_masks: false,
+            runtime_heaps: 0,
             sg_waves: true,
             sg_appends: 2,
             known_active: 99,

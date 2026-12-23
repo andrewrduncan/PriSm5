@@ -475,6 +475,25 @@ pub enum ResKind {
     /// `dwords` is the table's V#, `Resource::table` the pc of the
     /// s_buffer_load_dwordx8 that reads the T#.
     ImageTable,
+    /// A T# only the running program knows (built from records a draw's data picks, partly
+    /// overwritten, or lost to the analysis), read and not written: the translation looks its
+    /// image up at run time in the heap of image views (`translate::RUNTIME_SET`) by the T#'s own
+    /// words (`set_runtime_images`; `dwords` as the analysis found them, for the log only).
+    RuntimeImage,
+}
+
+/// Images whose T# the analysis cannot resolve become run-time images (`ResKind::RuntimeImage`)
+/// instead of an error that drops the program (`DS_RUNTIME_IMAGES`; off: the error, as before).
+static RUNTIME_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns run-time images on or off (`ResKind::RuntimeImage`) for the analyses that follow.
+pub fn set_runtime_images(on: bool) {
+    RUNTIME_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether run-time images are on (`set_runtime_images`).
+pub fn runtime_images() -> bool {
+    RUNTIME_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1791,6 +1810,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 // base do; the resource stays as a run-time buffer nothing is bound for.
                 (r.kind, r.dwords, r.runtime) = (ResKind::Buffer, vec![Prov::Const(0); 4], true);
                 plan.inst_res.retain(|_, x| x.0 != i);
+                continue;
+            }
+            if matches!(r.kind, ResKind::Image | ResKind::ImageTable) && !r.written && runtime_images() {
+                // (Read through the heap of image views by its own words when the program
+                // runs: drawn, where the error below drops the program.)
+                // (An image table whose own V# is unknown: each instruction's T# is in its SGPRs
+                // all the same, as the table load left it.)
+                plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, looked up in the image heap ({:?})", r.kind, r.dwords));
+                (r.kind, r.table) = (ResKind::RuntimeImage, None);
                 continue;
             }
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
