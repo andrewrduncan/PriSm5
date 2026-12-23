@@ -21674,7 +21674,11 @@ impl Exec {
                     return;
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
-                super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
+                // (A clear read from memory, or one a later write was noted over, tells nothing of
+                // how much of the block is still the title's fill: not marked.)
+                if c.known.is_some() {
+                    super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
+                }
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
                 // CMASK (`Surface::cmask`): code 0 is the clear colour (CB_COLOR_CLEAR_WORD),
