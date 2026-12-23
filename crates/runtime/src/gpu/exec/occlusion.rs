@@ -33,9 +33,14 @@ pub(super) enum Doubt {
     Depth,
     /// No query was free, or the card cannot reset them from the CPU.
     NoRoom,
+    /// A draw left out before should have written the depth target, not wholly cleared since
+    /// (`LeftOutDepths`).
+    DepthLeftOut,
+    /// The batch ended before a second dump came.
+    Alone,
 }
-const DOUBTS: usize = 7;
-const NAMES: [&str; DOUBTS] = ["the pass ended between", "dumps apart", "overlapped", "a draw left out", "no draw", "depth target (none, not whole, multisampled, work waiting)", "no query free"];
+const DOUBTS: usize = 9;
+const NAMES: [&str; DOUBTS] = ["the pass ended between", "dumps apart", "overlapped", "a draw left out", "no draw", "depth target (none, not whole, multisampled, work waiting)", "no query free", "a depth write left out before", "no second dump"];
 
 /// Pairs given their count, and those left visible by reason.
 static REAL: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +58,49 @@ struct Pool {
     free: Vec<(u32, u64)>,
 }
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// Depth targets a draw of the title that writes them was left out of (its pipeline still
+/// compiling, refused): what a query is tested against may be another picture's, nearer or farther.
+/// Which way it is wrong cannot be told (a full-screen draw may have been the reset), so queries
+/// against such a target stay visible until it is cleared whole.
+#[derive(Default)]
+struct LeftOutDepths(HashMap<u64, LeftOutDepth>);
+
+#[derive(Default)]
+struct LeftOutDepth {
+    size: (u32, u32),
+    /// The aspects in doubt (`DEPTH`, `STENCIL`), and those cleared once since.
+    aspects: u8,
+    cleared: u8,
+}
+pub(super) const DEPTH: u8 = 1;
+pub(super) const STENCIL: u8 = 2;
+static LEFT_OUT: Mutex<Option<LeftOutDepths>> = Mutex::new(None);
+
+impl LeftOutDepths {
+    /// A draw that writes `aspects` of the target at `base` was left out.
+    fn note(&mut self, base: u64, size: (u32, u32), aspects: u8) {
+        let e = self.0.entry(base).or_default();
+        e.size = (e.size.0.max(size.0), e.size.1.max(size.1));
+        e.aspects |= aspects;
+        e.cleared = 0;
+    }
+
+    /// `aspects` of the whole target were cleared. The second such clear lifts the doubt: the first
+    /// recorded may be one the title asked for before the draw (a fast clear waits for its
+    /// target's next use; a target has one waiting at most).
+    fn cleared(&mut self, base: u64, size: (u32, u32), aspects: u8) {
+        let Some(e) = self.0.get_mut(&base) else { return };
+        if size.0 < e.size.0 || size.1 < e.size.1 {
+            return;
+        }
+        e.aspects &= !(aspects & e.cleared);
+        e.cleared |= aspects;
+        if e.aspects == 0 {
+            self.0.remove(&base);
+        }
+    }
+}
 
 /// A query being recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +150,10 @@ pub(super) struct Queries {
     used: u32,
     /// Held pairs with a count of their own: (first dump's address, query).
     counted: Vec<(u64, u32)>,
+    /// The first dump of a query the batch's end closed: its second begins none.
+    cut: Option<u64>,
+    /// The draw being recorded draws nothing on the console either (`draws_nothing`).
+    nothing: bool,
 }
 
 impl Queries {
@@ -112,13 +164,35 @@ impl Queries {
 
     /// The title draws.
     pub(super) fn asked(&mut self) {
+        self.nothing = false;
         if let Some(o) = self.open.as_mut() {
             o.asked += 1;
         }
     }
 
-    /// How that draw ended (`recorded`).
-    pub(super) fn drawn(&mut self, recorded: bool) {
+    /// That draw covers nothing by the title's own state (no vertices, an empty scissor,
+    /// rasterization off): not recorded, and nothing is missing.
+    pub(super) fn draws_nothing(&mut self) {
+        self.nothing = true;
+    }
+
+    /// That draw is not recorded now but asked for again at once, another way.
+    pub(super) fn comes_again(&mut self) {
+        if let Some(o) = self.open.as_mut() {
+            o.asked -= 1;
+        }
+    }
+
+    /// That draw was done as a clear, whose samples no query counts.
+    pub(super) fn uncounted(&mut self) {
+        if let Some(o) = self.open.as_mut() {
+            o.doubt(Doubt::LeftOut);
+        }
+    }
+
+    /// How that draw ended (`recorded`). True: it is missing from the picture.
+    pub(super) fn drawn(&mut self, recorded: bool) -> bool {
+        let recorded = recorded || self.nothing;
         if let Some(o) = self.open.as_mut() {
             if recorded {
                 o.drawn += 1;
@@ -126,6 +200,7 @@ impl Queries {
                 o.doubt(Doubt::LeftOut);
             }
         }
+        !recorded
     }
 
     /// The count of the held pair at `a`, taken: its query.
@@ -229,8 +304,16 @@ impl Exec {
                     }
                 }
             }
-            // (The end of a query that another one's begin closed.)
-            _ if first_held(self, a.wrapping_sub(8)) => {}
+            // (The end of a query that another one's begin closed; or an end dumped again, after
+            // more draws than were counted: that pair stays visible.)
+            _ if first_held(self, a.wrapping_sub(8)) => {
+                if self.occ.take(a.wrapping_sub(8)).is_some() {
+                    REAL.fetch_sub(1, Ordering::Relaxed);
+                    KEPT[Doubt::Split as usize].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // (The end of a query that the batch's end closed.)
+            None if self.occ.cut.take() == Some(a.wrapping_sub(8)) => {}
             before => {
                 self.occ.take(a);
                 let mut o = Open { a, ..Default::default() };
@@ -276,21 +359,65 @@ impl Exec {
 
     /// The rendering instance is about to end.
     pub(super) fn occlusion_pass_ends(&mut self) {
-        let Some(mut o) = self.occ.open else { return };
-        if o.query.is_some() {
-            self.occlusion_stop(&o);
-            o.query = None;
-            o.doubt(Doubt::PassEnded);
-            self.occ.open = Some(o);
+        if self.occ.open.is_some_and(|o| o.query.is_some()) {
+            self.occlusion_doubt(Doubt::PassEnded);
         }
     }
 
-    /// A draw of the title is about to be recorded in the current rendering instance (`trusted`:
-    /// its depth test counts what the title's would): the open query begins with the first.
-    pub(super) fn occlusion_draw(&mut self, trusted: bool) {
+    /// The open query stays visible: its query ends here, where it is active, and none begins for it
+    /// any more.
+    pub(super) fn occlusion_doubt(&mut self, why: Doubt) {
         let Some(mut o) = self.occ.open else { return };
-        if !trusted {
-            o.doubt(Doubt::Depth);
+        self.occlusion_stop(&o);
+        o.query = None;
+        o.doubt(why);
+        self.occ.open = Some(o);
+    }
+
+    /// A draw of the title that never comes to `draw`: the command processor refused it.
+    pub fn draw_refused(&mut self, cp: &crate::gpu::cp::Cp) {
+        if on() {
+            self.occ.asked();
+            self.occ.drawn(false);
+            self.occlusion_left_out(cp);
+        }
+    }
+
+    /// A draw of the title that writes depth or stencil by its registers was left out.
+    pub(super) fn occlusion_left_out(&self, cp: &crate::gpu::cp::Cp) {
+        // (Stopped: the command processor draws it again after the chunks before.)
+        if !on() || self.stopped {
+            return;
+        }
+        // DB_DEPTH_CONTROL: stencil on, depth test on, depth write; DB_RENDER_CONTROL: clears.
+        let (dctl, render) = (draw::ctx_reg(cp, 0x28800), draw::ctx_reg(cp, 0x28000));
+        let depth = dctl & 6 == 6 || render & 1 != 0;
+        let stencil = dctl & 1 != 0 || render & 2 != 0;
+        let aspects = if depth { DEPTH } else { 0 } | if stencil { STENCIL } else { 0 };
+        if let Some(s) = draw::depth_surface(cp).filter(|_| aspects != 0) {
+            let aspects = if s.format == hal::Format::D32_SFLOAT_S8_UINT { aspects } else { aspects & DEPTH };
+            if aspects != 0 {
+                LEFT_OUT.lock().get_or_insert_with(Default::default).note(s.base, (s.width, s.height), aspects);
+            }
+        }
+    }
+
+    /// `aspects` of the whole depth target at `base` are cleared here. (Not told by what may be
+    /// dropped and recorded again, or by a chunk recorded before the ones it follows.)
+    pub(super) fn occlusion_cleared(&self, base: u64, size: (u32, u32), aspects: u8) {
+        if on() && !self.occlusion_unsure() {
+            if let Some(l) = LEFT_OUT.lock().as_mut() {
+                l.cleared(base, size, aspects);
+            }
+        }
+    }
+
+    /// A draw of the title is about to be recorded in the current rendering instance (`depth`:
+    /// why its depth test may not count what the title's would): the open query begins with the first.
+    pub(super) fn occlusion_draw(&mut self, depth: Option<Doubt>) {
+        let Some(mut o) = self.occ.open else { return };
+        if let Some(why) = depth {
+            o.doubt(why);
         }
         if self.occlusion_unsure() || (o.query.is_some() && o.cmd != self.cmd()) {
             self.occlusion_stop(&o);
@@ -312,21 +439,29 @@ impl Exec {
         self.occ.open = Some(o);
     }
 
-    /// Whether the depth test of a draw in the current rendering instance passes the samples the
-    /// title's would: the whole of its depth target, with its sample count, and nothing (a clear,
-    /// a reload, a copy from a view) still to be done to it.
-    pub(super) fn occlusion_depth_trusted(&self, cp: &crate::gpu::cp::Cp) -> bool {
-        let Some(t) = self.rendering.as_ref().and_then(|r| r.depth.as_ref()) else { return false };
-        let same = draw::depth_surface(cp).is_some_and(|s| (s.width, s.height) == (t.width, t.height));
+    /// Why the depth test of a draw in the current rendering instance may not pass the samples the
+    /// title's would. None: it is the whole of its depth target, with its sample count, nothing (a
+    /// clear, a reload, a copy from a view) is still to be done to it, and no draw is missing in it.
+    pub(super) fn occlusion_depth_doubt(&self, cp: &crate::gpu::cp::Cp) -> Option<Doubt> {
+        let Some(t) = self.rendering.as_ref().and_then(|r| r.depth.as_ref()) else { return Some(Doubt::Depth) };
+        let surface = draw::depth_surface(cp);
+        if surface.as_ref().is_some_and(|s| LEFT_OUT.lock().as_ref().is_some_and(|l| l.0.contains_key(&s.base))) {
+            return Some(Doubt::DepthLeftOut);
+        }
+        let same = surface.is_some_and(|s| (s.width, s.height) == (t.width, t.height));
         // (PA_SC_AA_CONFIG: more than one sample is rendered as one.)
-        same && draw::ctx_reg(cp, 0x28BE0) & 7 == 0 && !pending_for(&[t.key]) && !crate::gpu::images::with(|im| im.clears_pending(&[t.key]) || im.overwrites_pending(&[t.key]) || im.depth_feed_possible(&[t.key]))
+        let whole = same && draw::ctx_reg(cp, 0x28BE0) & 7 == 0 && !pending_for(&[t.key]) && !crate::gpu::images::with(|im| im.clears_pending(&[t.key]) || im.overwrites_pending(&[t.key]) || im.depth_feed_possible(&[t.key]));
+        (!whole).then_some(Doubt::Depth)
     }
 
-    /// The batch is closed: a query open across its end stays visible.
+    /// The batch is closed, its rendering instance ended before: a query open across its end stays
+    /// visible and is closed (one whose second dump never comes would have every later draw
+    /// recorded the long way).
     pub(super) fn occlusion_batch_ends(&mut self) {
-        if let Some(o) = self.occ.open.as_mut() {
-            o.query = None;
-            o.doubt(Doubt::Split);
+        if let Some(o) = self.occ.open.take() {
+            debug_assert!(o.query.is_none(), "a visibility query active at its batch's end");
+            KEPT[Doubt::Alone as usize].fetch_add(1, Ordering::Relaxed);
+            self.occ.cut = Some(o.a);
         }
     }
 }
@@ -378,5 +513,52 @@ mod tests {
         assert_eq!(q.open.unwrap().answer(true), Err(Doubt::LeftOut));
         q.counted.push((0x1000, 1));
         assert_eq!((q.take(0x1000), q.take(0x1000)), (Some(1), None));
+        // One that covers nothing on the console either is not missing.
+        q.asked();
+        q.draws_nothing();
+        assert!(!q.drawn(false));
+        q.asked();
+        assert!(q.drawn(false));
+        // One asked for again another way is one draw.
+        q.open = Some(Open { a: 0x1000, query: Some(1), ..Default::default() });
+        q.asked();
+        q.comes_again();
+        q.asked();
+        assert!(!q.drawn(true));
+        assert_eq!(q.open.unwrap().answer(true), Ok(1));
+    }
+
+    #[test]
+    fn a_first_dump_written_early_begins_no_query() {
+        let mut o = Open { a: 0x1000, ..Default::default() };
+        o.doubt(Doubt::Split);
+        // (`occlusion_draw` begins one only without a doubt.)
+        assert!(o.query.is_none() && o.doubt.is_some());
+        (o.asked, o.drawn) = (1, 1);
+        assert_eq!(o.answer(false), Err(Doubt::Split));
+    }
+
+    #[test]
+    fn a_left_out_depth_write_is_doubtful_until_cleared_whole() {
+        let mut l = LeftOutDepths::default();
+        let size = (1920, 1080);
+        l.note(0x1000, size, DEPTH | STENCIL);
+        // The first clear recorded may have been asked for before the draw.
+        l.cleared(0x1000, size, DEPTH);
+        assert!(l.0.contains_key(&0x1000));
+        // One of a part, or of another target, says nothing.
+        l.cleared(0x1000, (960, 540), DEPTH | STENCIL);
+        l.cleared(0x2000, size, DEPTH | STENCIL);
+        l.cleared(0x1000, size, DEPTH);
+        assert!(l.0.contains_key(&0x1000), "the stencil is still in doubt");
+        l.cleared(0x1000, size, STENCIL);
+        l.cleared(0x1000, size, STENCIL);
+        assert!(l.0.is_empty());
+        // Left out again in between: it starts over.
+        l.note(0x1000, size, DEPTH);
+        l.cleared(0x1000, size, DEPTH);
+        l.note(0x1000, size, DEPTH);
+        l.cleared(0x1000, size, DEPTH);
+        assert!(l.0.contains_key(&0x1000));
     }
 }

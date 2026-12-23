@@ -6899,6 +6899,15 @@ impl Cp {
         }
     }
 
+    /// A draw of the title that is not handed to the executor (its form refused, its arguments not
+    /// usable): the visibility queries are told that it is missing.
+    fn draw_refused(&mut self) {
+        if let Some(mut e) = self.exec.take() {
+            e.draw_refused(self);
+            self.exec = Some(e);
+        }
+    }
+
     fn draw(&mut self, args: super::exec::DrawArgs) {
         if let Some(c) = &self.ir_check {
             c.draw(&args);
@@ -7275,12 +7284,14 @@ impl Cp {
         let size = if indexed { self.index_size() } else { Some(0) };
         let Some(sz) = size else {
             self.note("draws with 8-bit indices are not rendered yet");
+            self.draw_refused();
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
         for i in 0..count.min(1 << 16) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !valid(a, rec) {
+                self.draw_refused();
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
@@ -7290,7 +7301,10 @@ impl Cp {
             let w = if indexed {
                 match self.checked_index_args(a, w) {
                     Some(w) => w,
-                    None => continue,
+                    None => {
+                        self.draw_refused();
+                        continue;
+                    }
                 }
             } else {
                 w
@@ -8281,6 +8295,9 @@ impl Cp {
                         super::drawring::note(super::shaders::ngg_addr(self), super::shaders::ps_addr(self), opcode as u64, [a.count, a.instances, 0, 0, 0], a.index.map_or(0, |i| i.0), self.index_count);
                     }
                 }
+                if args.is_none() && multi.is_none() {
+                    self.draw_refused();
+                }
                 self.last_draw = multi.take().map_or(std::borrow::Cow::Borrowed("not executed"), std::borrow::Cow::Owned);
                 let args_checked = self.args_checked.take();
                 // DS_NATIVE_GFX: census/shadow draws; replace mode hands back a draw to run
@@ -8333,7 +8350,8 @@ impl Cp {
                 #[cfg(not(target_os = "linux"))]
                 let replaced = false;
                 match args {
-                    Some(_) if replaced => {}
+                    // (Drawn outside the executor: no query of ours counts it.)
+                    Some(_) if replaced => self.draw_refused(),
                     Some(a) => {
                         self.draw(a);
                         #[cfg(target_os = "linux")]

@@ -2858,6 +2858,7 @@ impl Exec {
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (device lost)".into();
         }
+        self.occ.asked();
         if super::super::tune::skip_cmds() & 1 != 0 {
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`tune skip_cmds`)".into();
@@ -2917,9 +2918,12 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
-        self.occ.asked();
         let r = self.draw_inner(cp, &args, false);
-        self.occ.drawn(matches!(r, Ok(true)));
+        if matches!(&r, Err(e) if e == NEEDS_CPU_ARGS || e == super::STOPPED) {
+            self.occ.comes_again();
+        } else if self.occ.drawn(matches!(r, Ok(true))) {
+            self.occlusion_left_out(cp);
+        }
         set_snap_verts(None);
         self.ui_sub = None;
         self.ui_job = None;
@@ -3541,6 +3545,10 @@ impl Exec {
         let mut read_from = super::done_seq();
         let delta_at = self.delta.at.take();
         if a.count == 0 || a.instances == 0 {
+            // (Counts the GPU gives may be other ones.)
+            if a.gpu.is_none() {
+                self.occ.draws_nothing();
+            }
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: zero draw count", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false);
@@ -3590,6 +3598,7 @@ impl Exec {
         }
         let clip = reg(0x28810);
         if clip & (1 << 22) != 0 {
+            self.occ.draws_nothing();
             #[cfg(unix)]
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: rasterization disabled", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false); // DX_RASTERIZATION_KILL
@@ -4287,6 +4296,7 @@ impl Exec {
                 }
                 let (x0, y0, x1, y1) = scissor(cp, area);
                 if x1 <= x0 || y1 <= y0 {
+                    self.occ.draws_nothing();
                     #[cfg(unix)]
                     if fg_hudless { crate::gpu::framegen::note("HUDless skip: empty scissor", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
                     return Ok(false);
@@ -5022,6 +5032,7 @@ impl Exec {
                     depth_bounds: (reg(0x28800) & 8 != 0).then(|| [f32r(reg(0x28020)).clamp(0.0, 1.0), f32r(reg(0x28024)).clamp(0.0, 1.0)]),
                 };
                 if emit_state(cmd, dc, &st, clear, colors.iter().all(Option::is_none)) {
+                    self.occ.uncounted();
                     return Ok(true);
                 }
             }
@@ -5043,8 +5054,8 @@ impl Exec {
             let timed = qp != hal::QueryPool::default() && ti < super::max_timed() && super::stamp_worth(Some(work), 16384);
             untimed = !timed;
             if self.occ.open() {
-                let trusted = self.occlusion_depth_trusted(cp);
-                self.occlusion_draw(trusted);
+                let doubt = self.occlusion_depth_doubt(cp);
+                self.occlusion_draw(doubt);
             }
             if timed {
                 for k in 0..2 {
