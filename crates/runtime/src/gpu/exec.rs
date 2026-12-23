@@ -623,7 +623,7 @@ fn watch_card() {
         let n = ((hi - lo) / WATCH_REC * WATCH_REC).min(MOST);
         let Some((mbuf, _)) = super::resident::mirror_buffer() else { continue };
         let mut pages = ((lo & !4095)..lo + n).step_by(4096);
-        if n == 0 || !pages.all(super::fe2::page_valid) {
+        if n == 0 || !pages.all(|p| super::fe2::page_valid(p) && super::resident::backed_now(p, 4096)) {
             continue;
         }
         let r = [hal::BufferCopy { src_offset: lo - super::resident::MIRROR_BASE, dst_offset: 0, size: n }];
