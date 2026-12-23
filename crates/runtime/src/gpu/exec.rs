@@ -9407,7 +9407,7 @@ pub(crate) struct ClampSeen {
 
 /// The prologue runs before everything recorded in the batch so far, so a clamp goes there
 /// only if none of that can write its arguments: no listed write over them, and no write the
-/// lists cannot see (computed addresses, image stores, draws: Linux review of PR #6). Among
+/// lists cannot see (computed addresses, shadows, linear images: `unseen_by`). Among
 /// the commands it needs a barrier of its own only when work since the last full barrier may
 /// write them, listed or unseen: that barrier orders everything before it. (Asked of the whole
 /// batch, 835,059 of 845,000 clamps of a race had two barriers, and the card took 24 ms a frame
@@ -9428,8 +9428,8 @@ pub(crate) fn clamp_place(s: ClampSeen) -> ClampPlace {
 }
 
 /// Work recorded that may write memory the write lists do not hold: a program that computes
-/// addresses or writes through shadows, a dispatch storing to images, a draw (its targets may lie
-/// over other data), commands appended without their writes. Two questions, for a clamp's place:
+/// addresses or writes through shadows, commands appended without their writes (`unseen_by`; a
+/// draw or a store to an image as such is none of it). Two questions, for a clamp's place:
 /// whether any came since the batch began, and whether any came since the last full barrier.
 /// (`Exec::since_unknown` is not the second: it is kept only for `skip_free` and profiling, and
 /// knows neither draws nor image stores.)
@@ -9443,7 +9443,9 @@ pub(crate) struct Unseen {
 
 /// The kinds of unseen work (`Unseen::why`).
 pub(crate) mod unseen {
+    /// A draw one of whose programs is of the kinds below (on Metal: any draw).
     pub const DRAW: u8 = 2;
+    /// A store to an image (on Metal only).
     pub const IMAGE_STORE: u8 = 4;
     /// A program that computes the addresses it writes or reads.
     pub const COMPUTED: u8 = 8;
@@ -9457,6 +9459,40 @@ pub(crate) mod unseen {
     pub const APPENDED: u8 = 128;
     /// By bit, from bit 1.
     pub const NAMES: [&str; 7] = ["draw", "image store", "computed address", "resolved on the card", "shadow copy", "linear image", "appended commands"];
+}
+
+/// Whether an image may lie in guest memory or the mirror itself, so that a draw into it or a
+/// store to it writes what a clamp reads. Not on Vulkan: every image has memory of its own there
+/// (`hal::vulkan`'s images; no buffer lies over it), and what goes back to guest memory goes by
+/// copies: a linear image's after the batch's dispatches (`linear_write_back`, those dispatches
+/// count as `unseen::LINEAR`). A new copy out of an image into guest memory or the mirror has to
+/// put its range on the write lists (`Exec::note_write`) or mark itself here.
+const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
+
+/// The kinds of unseen work a program is as bound (`unseen` bits; 0: all it writes is on the lists).
+fn unseen_by(tr: &shaders::Translated, bound: &Bound) -> u8 {
+    unseen_kinds(reaches_computed(&tr.out), tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
+}
+
+fn unseen_kinds(computed: bool, resolved: bool, shadows: bool, linear: bool, stores_images: bool) -> u8 {
+    [
+        (stores_images && IMAGES_IN_GUEST_MEMORY, unseen::IMAGE_STORE),
+        (computed, unseen::COMPUTED),
+        (resolved, unseen::GPU_RESOLVED),
+        (shadows, unseen::SHADOW),
+        (linear, unseen::LINEAR),
+    ]
+    .iter()
+    .filter(|k| k.0)
+    .fold(0, |a, k| a | k.1)
+}
+
+/// A draw's, of its programs' kinds: its targets and image stores write no guest memory, the
+/// buffers it writes are on the lists (`Exec::note_write` for each bound one), and what else its
+/// programs reach is asked as of a dispatch.
+fn unseen_draw(stages: impl IntoIterator<Item = u8>) -> u8 {
+    let any = stages.into_iter().fold(0, |a, k| a | k) != 0;
+    if any || IMAGES_IN_GUEST_MEMORY { unseen::DRAW } else { 0 }
 }
 
 /// Clamps kept out of the prologue by unseen work alone, by the kinds the batch had until then.
@@ -9503,12 +9539,19 @@ impl Unseen {
 
     /// Such work is about to be recorded; barriers may still come before it.
     fn coming(&mut self, why: u8) {
+        if why == 0 {
+            return;
+        }
         self.why |= why;
         self.in_batch = true;
     }
 
     /// Such work was recorded: after every barrier that comes before it.
+    /// (0: it was none, nothing changes.)
     fn recorded(&mut self, why: u8) {
+        if why == 0 {
+            return;
+        }
         *self = Unseen { in_batch: true, since_barrier: true, why: self.why | why };
     }
 
@@ -9648,6 +9691,59 @@ mod unseen_tests {
         assert_eq!(u.why, unseen::DRAW | unseen::COMPUTED);
         u.batch_begins();
         assert_eq!(u.why, 0);
+    }
+
+    /// A draw into images of their own and a dispatch storing to such leave the prologue open and
+    /// need no barrier before a clamp; a linear image's store, a computed address, a resource the
+    /// card resolves and a shadow bar it, in a dispatch and in either of a draw's programs.
+    #[test]
+    #[cfg(not(gpu_metal))]
+    fn images_of_their_own_are_not_unseen() {
+        let stores = unseen_kinds(false, false, false, false, true);
+        for why in [stores, unseen_draw([0, 0]), unseen_draw([0, stores]), unseen_draw([])] {
+            let mut u = begun();
+            u.coming(why);
+            u.recorded(why);
+            assert_eq!(place(u), ClampPlace::Prologue);
+            assert_eq!(place_among(u), ClampPlace::InPlace);
+        }
+        for k in 0..4 {
+            let why = unseen_kinds(k == 0, k == 1, k == 2, k == 3, true);
+            for why in [why, unseen_draw([why, 0]), unseen_draw([0, why])] {
+                let mut u = begun();
+                u.recorded(why);
+                assert_eq!(place(u), ClampPlace::AfterBarrier, "kind {k}");
+                u.barrier();
+                assert_eq!(place(u), ClampPlace::InPlace, "kind {k}");
+            }
+        }
+    }
+
+    /// Nothing recorded does not clear the marks of what was.
+    #[test]
+    fn listed_work_leaves_the_marks() {
+        let mut u = begun();
+        u.recorded(unseen::COMPUTED);
+        u.recorded(0);
+        assert_eq!(place(u), ClampPlace::AfterBarrier);
+        assert_eq!(u.why, unseen::COMPUTED);
+    }
+
+    /// A draw's own buffer store over the arguments: its range is on the batch's write list, which
+    /// bars the prologue though the draw is not unseen.
+    #[test]
+    fn a_draws_buffer_store_bars_the_prologue_through_the_list() {
+        let mut u = begun();
+        u.recorded(unseen_draw([0, 0]));
+        let mut pending = super::super::ranges::Ranges::default();
+        pending.insert(0x1000, 0x100);
+        let at = |a: u64| {
+            let listed = pending.overlaps_any(&[(a, 12)]);
+            clamp_place(ClampSeen { early: true, prologue_ok: true, blind: u.in_batch, blind_since_barrier: u.since_barrier, listed, since_barrier: listed })
+        };
+        assert_eq!(at(0x10F8), ClampPlace::AfterBarrier);
+        #[cfg(not(gpu_metal))]
+        assert_eq!(at(0x1100), ClampPlace::Prologue);
     }
 
     /// A clamp is freed only when every kind its batch had is.
@@ -28891,18 +28987,8 @@ impl Exec {
         // images written back.)
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
         // (Marked again once it is recorded: its own barriers come before it.)
-        let unseen = unknown || !bound.stored.is_empty();
-        let why = [
-            (!bound.stored.is_empty(), unseen::IMAGE_STORE),
-            (reaches_computed(&p.tr.out), unseen::COMPUTED),
-            (p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0, unseen::GPU_RESOLVED),
-            (!bound.shadows.is_empty(), unseen::SHADOW),
-            (!bound.linear_stores.is_empty(), unseen::LINEAR),
-        ];
-        let why = why.iter().filter(|w| w.0).fold(0, |a, w| a | w.1);
-        if unseen {
-            self.unseen.coming(why);
-        }
+        let why = unseen_by(&p.tr, &bound);
+        self.unseen.coming(why);
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
@@ -29397,9 +29483,7 @@ impl Exec {
             #[cfg(unix)]
             self.capture_framegen_inputs(&p);
         }
-        if unseen {
-            self.unseen.recorded(why);
-        }
+        self.unseen.recorded(why);
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
         self.tap_recs(&p, &bound);

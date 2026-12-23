@@ -3315,7 +3315,8 @@ impl Exec {
 
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
-        self.unseen.recorded(super::unseen::DRAW);
+        // (Its draws are asked one by one; the instance itself writes its targets alone.)
+        self.unseen.recorded(super::unseen_draw([]));
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
         let color_atts: Vec<Option<hal::ColorAttachment<hal::ImageView>>> = colors[..n].iter().map(|t| t.as_ref().map(|t| hal::ColorAttachment { view: t.view, load: hal::LoadOp::Load, clear: hal::ClearColor::Float([0.0; 4]) })).collect();
         let depth_att = depth.as_ref().map(|t| hal::DepthAttachment { view: t.view, load: hal::LoadOp::Load, clear_depth: 0.0, clear_stencil: 0, depth: t.format.aspects().contains(hal::Aspects::DEPTH), stencil: images::has_stencil(t.format) });
@@ -5187,12 +5188,16 @@ impl Exec {
                     hal::Cmd::raw(cmd).write_timestamp(qp, super::STAMPS * ti + k);
                 }
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
-                self.unseen.recorded(super::unseen::DRAW);
             } else {
                 // The batch's commands (its GPU time by kind: `note_batch_by`,
                 // the hitch reports; slow and lost batches name them).
                 self.batch_shaders.push(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr });
-                self.unseen.recorded(super::unseen::DRAW);
+            }
+            let why = super::unseen_draw([Some(&vs), ps.as_ref()].into_iter().flatten().zip(bounds.iter()).map(|(p, b)| super::unseen_by(&p.tr, b)));
+            self.unseen.recorded(why);
+            // (The draws appended to its run use its programs and bindings.)
+            if let Some(r) = self.draw_run.as_mut().filter(|r| r.fresh) {
+                r.unseen = why;
             }
         }
         #[cfg(unix)]
@@ -5392,6 +5397,8 @@ pub(crate) struct DrawRun {
     gpu: Option<Box<GpuDrawRun>>,
     /// Its number in the run log (`DS_GPU_CHECKPOINTS=1`, `RUN_LOG`); 0: none.
     seq: u64,
+    /// What its draws are to a clamp after them (`unseen_draw`, of its first draw).
+    unseen: u8,
 }
 
 /// `DS_GPU_CHECKPOINTS=1`: a GPU-resolved run as recorded (`RUN_LOG`): its draws' sizes and
@@ -5670,6 +5677,7 @@ impl Exec {
                 appendable,
                 gpu,
                 seq,
+                unseen: super::unseen::DRAW,
             });
         }
         BATCH_DRAWS[0].fetch_add(1, Ordering::Relaxed);
@@ -5876,7 +5884,7 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        self.unseen.recorded(super::unseen::DRAW);
+        self.unseen.recorded(r.unseen);
         stats[0].fetch_add(1, Ordering::Relaxed);
         DRAWN.fetch_add(1, Ordering::Relaxed);
         mark(4);
