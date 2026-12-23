@@ -1291,7 +1291,9 @@ impl Spec {
         if self.bvh_miss {
             0x4256_484Du32.hash(state);
         }
-        if fresh_header_insts() != FRESH_HEADER_INSTS {
+        // (Against the line before 2026-12-23, so keys made with 3,000 are never taken for the
+        // programs between it and today's line.)
+        if fresh_header_insts() != FRESH_HEADER_INSTS_BEFORE {
             (0x4652_4553u32, fresh_header_insts()).hash(state);
         }
         if scalar_reads() {
@@ -2085,7 +2087,16 @@ pub fn thread_limit_offset(plan: &Plan) -> u32 {
 /// driver's compiler spills registers of programs this long by the hundred, and RADV (Mesa 26.2.4)
 /// then uses the table's address from a register that holds something else by then: seen in the
 /// programs of 5600 instructions with which Marvel's Wolverine shades what its rays hit.
-const FRESH_HEADER_INSTS: usize = 3000;
+///
+/// 7,100 since 2026-12-23 (3,000 before): compiled offline with ACO (Mesa 26.2.4), Galactic Racer's
+/// long programs and all but two of Wolverine's longest learned ones spill nothing in either form,
+/// and read their header at a cost (GR: twice the vector loads, a wave per SIMD less). The programs
+/// that do spill lie above it: GTA VI's shading programs (~16,000) and Wolverine's ray programs
+/// (7,446 and 7,502 linked). Whether those lose the device with start values is for the card
+/// (`DS_LONG_HEADER=0`).
+const FRESH_HEADER_INSTS: usize = 7100;
+/// The line before (part of no key: a key carries the line when it is another).
+const FRESH_HEADER_INSTS_BEFORE: usize = 3000;
 
 /// The words about its resources a program loads at its start with [`info_once`]: each is a
 /// scalar register held to its last use, and a program has about a hundred of them.
