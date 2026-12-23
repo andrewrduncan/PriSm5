@@ -384,6 +384,28 @@ fn a_held_stretch_keeps_its_last_fill_of_each_block() {
     assert_eq!(v, [f(0x20000, 0), f(0x10000, 0x8080_8080)], "filled again: its word, no doubt");
 }
 
+/// The base of a recent fill ((base, len, recent)) that holds [`meta`, `meta + need`) inside it,
+/// not starting at it (`Images::unclaimed_fill`); none for `need` 0.
+fn fill_around(fills: impl IntoIterator<Item = (u64, u64, bool)>, meta: u64, need: u64) -> Option<u64> {
+    let end = meta.checked_add(need).filter(|_| need != 0)?;
+    fills.into_iter().find(|&(b, len, recent)| recent && b < meta && b.saturating_add(len) >= end).map(|f| f.0)
+}
+
+#[test]
+fn a_fill_over_three_targets_metadata_clears_each() {
+    // One fill of 3 x 192 KiB (three 1920x1080 depth targets' HTILE, one after another).
+    let per = htile_bytes(1920, 1080);
+    assert_eq!(per, 192 << 10);
+    let base = 0x1180_d30000u64;
+    let fills = [(base, 3 * per, true)];
+    assert_eq!(fill_around(fills, base + per, per), Some(base), "the second target's");
+    assert_eq!(fill_around(fills, base + 2 * per, per), Some(base), "the third's, to the fill's end");
+    assert_eq!(fill_around(fills, base + 2 * per + 4096, per), None, "reaching past it");
+    assert_eq!(fill_around([(base, 3 * per, false)], base + per, per), None, "an old fill");
+    assert_eq!(fill_around(fills, base + per, 0), None, "metadata size unknown");
+    assert_eq!(fill_around(fills, base, per), None, "at its base: taken as before, not here");
+}
+
 impl LooseFill {
     /// Whether the fill may be of the frame recorded at `now`: `FRAMES` moves when a frame is
     /// shown, so also between a fill and the bind it is for.
@@ -13579,9 +13601,18 @@ impl Images {
     /// heap moves, every target of the frame is one never seen, and their clears were
     /// lost (the new images start as zeros, which is another colour than the clear's for STAR
     /// WARS Galactic Racer's decal buffers: the whole picture black for a frame, 2026-12-16).
-    fn unclaimed_fill(&mut self, meta: u64) -> Option<LooseFill> {
-        let f = self.loose_fills.remove(&meta)?;
-        f.recent(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)).then_some(f)
+    /// A fill over several targets' metadata (one fill of a transient heap's metadata at a camera
+    /// cut) gives each target whose metadata, `need` bytes from `meta`, lies inside it its word: a
+    /// fill starting at `meta` is taken (removed), one around it stays for the targets after it.
+    /// (Only the first target took it before; a title's depth targets behind it kept their old
+    /// lives' contents, left-over figures the players ran over.)
+    fn unclaimed_fill(&mut self, meta: u64, need: u64) -> Option<LooseFill> {
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(f) = self.loose_fills.remove(&meta) {
+            return f.recent(now).then_some(f);
+        }
+        let base = fill_around(self.loose_fills.iter().map(|(&b, f)| (b, f.len, f.recent(now))), meta, need)?;
+        self.loose_fills.get(&base).copied()
     }
 
     /// Whether `meta` is a colour target's CMASK (`Surface::cmask`).
@@ -15610,7 +15641,9 @@ impl Images {
         }
         if s.meta != 0
             && !self.loose_fills.is_empty()
-            && let Some(f) = self.unclaimed_fill(s.meta)
+            // (A depth target's HTILE inside a larger fill takes it too; colour targets' only at
+            // the fill's base, as before.)
+            && let Some(f) = self.unclaimed_fill(s.meta, if is_depth(k.format) { htile_bytes(k.width, k.height) * k.layers.max(1) as u64 } else { 0 })
             && meta_layer_bytes(&k).is_none()
         {
             merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
