@@ -9339,10 +9339,11 @@ fn trace_large() -> bool {
 }
 
 fn note_large_binding(queue: &str, p: &Prepared, i: usize, base: u64, size: u64, sized_by: bool) {
-    static SEEN: Mutex<Option<HashSet<(u64, usize)>>> = Mutex::new(None);
+    // (Each program's resource once per range: a copy kernel's dispatches move several.)
+    static SEEN: Mutex<Option<HashSet<(u64, usize, u64, u64)>>> = Mutex::new(None);
     let mut g = SEEN.lock();
     let seen = g.get_or_insert_with(HashSet::new);
-    if seen.len() >= 400 || !seen.insert((p.addr, i)) {
+    if seen.len() >= 400 || !seen.insert((p.addr, i, base, size)) {
         return;
     }
     drop(g);
