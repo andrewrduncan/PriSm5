@@ -273,10 +273,12 @@ sysv! {
                 // The thread's own stack, as the console reports it (ChakraCore bounds its stack
                 // probes with it); known for the calling thread, whose host stack it runs on.
                 if thread::current().is_some_and(|c| std::ptr::eq(c, t))
-                    && let Some((lo, size)) = thread::current_stack()
+                    && let Some((lo, size)) = thread::title_stack()
                 {
                     a.stack_addr = lo;
                     a.stack_size = size;
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::info!("scePthreadAttrGet: the calling thread's own stack {lo:#x}+{size:#x} (a collector's roots)"));
                 }
                 a.priority = t.priority.load(Ordering::Relaxed);
                 a.affinity = t.affinity.load(Ordering::Relaxed);
