@@ -782,12 +782,28 @@ pub const PT_MISSES: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
 /// Byte offset into the feedback words of the record of a read below [`PT_NULL_BELOW`] (a load
-/// through a pointer that read 0): u32 claimed (0: free; the first such read sets 1 and writes
-/// the rest), u32 the program's [`code_tag`], u32 the instruction's pc, u32 unused, u64 the
-/// address. The runtime logs it and frees it once a flip. (Bytes 16 to 40: free before.)
+/// through a pointer that read 0), written only under `DS_TRACE_PT_NULL=1` ([`null_reads_traced`]):
+/// u32 claimed (0: free; the first such read sets 1 and writes the rest), u32 the program's
+/// [`code_tag`], u32 the instruction's pc, u32 ready (1 once the other words are written: a wave
+/// still running may have claimed it), u64 the address. The runtime logs a ready record and frees
+/// it once a flip. (Bytes 16 to 40: free before.)
 pub const PT_NULL_READ: u64 = 16;
 /// Reads below this address count as through a zero pointer (`PT_NULL_READ`).
 pub const PT_NULL_BELOW: u64 = 0x1_0000;
+
+thread_local! {
+    /// Tests: `null_reads_traced` as given, whatever the environment says.
+    static NULL_TRACE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DS_TRACE_PT_NULL=1` (diagnosis): reads through the table below `PT_NULL_BELOW` fill the
+/// `PT_NULL_READ` record. Off by default: it adds a compare to every read the table misses, so
+/// every translation that reads through the table changes. The runtime lists it among the
+/// translator's switches (`trcache::TRANSLATOR_ENV`): the launch that sets it translates anew.
+pub fn null_reads_traced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    NULL_TRACE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_TRACE_PT_NULL").ok().as_deref() == Some("1")))
+}
 
 /// A program's tag in `PT_NULL_READ`: its instructions' words hashed (`analysis::StableHasher`),
 /// low 32 bits. The runtime takes the same of the program it names in its log.
@@ -9723,8 +9739,66 @@ pub(crate) mod tests {
         assert_eq!(a.warnings, b.warnings);
     }
 
-    /// The buffer load of `gpu_resolved_loads_report_misses_past_their_first_page` (`Spec::gpu_res`),
+    /// A GPU-resolved buffer's load (`Spec::gpu_res`) and its store, for the tests below: code and spec.
+    fn gpu_resolved_load_program() -> (Vec<crate::Inst>, crate::analysis::Plan, Spec) {
+        let words = [0xE030_2000, 0x8000_0100, 0xE070_2000, 0x8001_0100, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.addresses = true;
+        let r = plan.resources.iter().position(|r| r.read && !r.written).expect("the loaded buffer");
+        spec.gpu_res = 1 << r;
+        (code, plan, spec)
+    }
+
     /// A read through the table below `PT_NULL_BELOW` (through a pointer that read 0) claims the
+    /// `PT_NULL_READ` record and writes the program's `code_tag` and the pc into it, so a title's
+    /// pass that reads a zero pointer is named (its people missing when a table read as zeros,
+    /// 2026-12-23); a linear table records nothing.
+    #[test]
+    fn a_read_through_a_zero_pointer_names_its_program() {
+        let (code, plan, mut spec) = gpu_resolved_load_program();
+        let count = |w: &[u32], op: u32| {
+            let (mut i, mut n) = (5, 0);
+            while i < w.len() {
+                n += (w[i] & 0xFFFF == op) as usize;
+                i += (w[i] >> 16).max(1) as usize;
+            }
+            n
+        };
+        // (A 32-bit OpConstant of the value.)
+        let has32 = |w: &[u32], v: u32| {
+            let mut i = 5;
+            while i < w.len() {
+                let n = (w[i] >> 16).max(1) as usize;
+                if w[i] & 0xFFFF == 43 && n == 4 && w[i + 3] == v {
+                    return true;
+                }
+                i += n;
+            }
+            false
+        };
+        let tag = code_tag(&code);
+        let traced = |on: bool, spec: &Spec| {
+            NULL_TRACE_TEST.with(|c| c.set(Some(on)));
+            let o = translate(&code, &plan, spec).unwrap();
+            NULL_TRACE_TEST.with(|c| c.set(None));
+            o
+        };
+        let a = traced(true, &spec);
+        spirv_val(&a.spirv).unwrap();
+        assert!(count(&a.spirv, 230) > 0, "OpAtomicCompareExchange claims the record");
+        assert!(has32(&a.spirv, tag), "the program's tag is stored");
+        let off = traced(false, &spec);
+        assert_eq!(count(&off.spirv, 230), 0, "off by default: no record");
+        assert!(!has32(&off.spirv, tag));
+        spec.pt_linear = true;
+        let b = traced(true, &spec);
+        assert_eq!(count(&b.spirv, 230), 0);
+    }
+
     /// `code_tag` follows the code: the same words the same tag, one word changed another.
     #[test]
     fn a_programs_tag_follows_its_code() {

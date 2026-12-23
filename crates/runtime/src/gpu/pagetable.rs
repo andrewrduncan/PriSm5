@@ -950,7 +950,7 @@ pub fn page_in_misses() {
 /// Reads through a zero pointer recorded so far (`PT_NULL_READ`), and lines written for them.
 static NULL_READS: AtomicU64 = AtomicU64::new(0);
 
-/// Once a flip: the record of the first read below `PT_NULL_BELOW` since the last look (a load
+/// Once a flip (`DS_TRACE_PT_NULL=1`): the record of the first read below `PT_NULL_BELOW` since the last look (a load
 /// through a pointer that read 0), logged with the program its tag names (`exec::tagged_program`)
 /// and freed for the next. The first 64 a run.
 fn note_null_read() {
@@ -958,10 +958,14 @@ fn note_null_read() {
     let w = PT_NULL_READ as usize / 4;
     // SAFETY: host-visible, aligned words the shaders write the record into.
     let claimed = unsafe { std::sync::atomic::AtomicU32::from_ptr(t.feedback.add(w)) };
-    if claimed.load(Ordering::Acquire) == 0 {
+    // (Claimed but not ready: the wave that claimed it is still writing; looked at next flip.)
+    // SAFETY: as `claimed`.
+    let ready = unsafe { std::sync::atomic::AtomicU32::from_ptr(t.feedback.add(w + 3)) };
+    if claimed.load(Ordering::Acquire) == 0 || ready.load(Ordering::Acquire) == 0 {
         return;
     }
     let (tag, pc, lo, hi) = unsafe { (std::ptr::read_volatile(t.feedback.add(w + 1)), std::ptr::read_volatile(t.feedback.add(w + 2)), std::ptr::read_volatile(t.feedback.add(w + 4)), std::ptr::read_volatile(t.feedback.add(w + 5))) };
+    ready.store(0, Ordering::Release);
     claimed.store(0, Ordering::Release);
     if NULL_READS.fetch_add(1, Ordering::Relaxed) < 64 {
         let at = (hi as u64) << 32 | lo as u64;

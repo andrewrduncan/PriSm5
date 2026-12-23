@@ -534,8 +534,12 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
         let (ma, ops) = aligned(8);
         ok(tr.b.store(sp, guest, ma, ops))?;
         let (b, u64t) = (tr.t.bool_, tr.t.u64);
-        // A read below `PT_NULL_BELOW` (through a pointer that read 0): the first since the
-        // runtime freed the record writes which program, where, and the address.
+        // A read below `PT_NULL_BELOW` (through a pointer that read 0), `DS_TRACE_PT_NULL=1`: the
+        // first since the runtime freed the record writes which program, where, and the address,
+        // then marks it ready.
+        if !crate::translate::null_reads_traced() {
+            return Ok(());
+        }
         let below = tr.u64c(crate::translate::PT_NULL_BELOW);
         let null = e(tr.b.u_less_than(b, None, guest, below))?;
         tr.guarded(null, &mut |tr| {
@@ -561,7 +565,17 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
                 let a = e(tr.b.i_add(u64t, None, fb, o))?;
                 let p = e(tr.b.convert_u_to_ptr(p64, None, a))?;
                 let (ma, ops) = aligned(8);
-                ok(tr.b.store(p, guest, ma, ops))
+                ok(tr.b.store(p, guest, ma, ops))?;
+                // (The words above before the ready mark, device-wide.)
+                let dev = tr.u(spirv::Scope::Device as u32);
+                let fence = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::UNIFORM_MEMORY).bits());
+                ok(tr.b.memory_barrier(dev, fence))?;
+                let o = tr.u64c(crate::translate::PT_NULL_READ + 12);
+                let a = e(tr.b.i_add(u64t, None, fb, o))?;
+                let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+                let one = tr.u(1);
+                let (ma, ops) = aligned(4);
+                ok(tr.b.store(p, one, ma, ops))
             })
         })
     })

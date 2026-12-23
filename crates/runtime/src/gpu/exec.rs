@@ -2446,7 +2446,7 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
         static MET: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
     }
     if MET.with(|m| m.borrow_mut().insert(addr)) && SEEN.lock().insert(addr) {
-        let tag = program_tag(addr);
+        let tag = if rdna::translate::null_reads_traced() { program_tag(addr) } else { None };
         if let Some(t) = tag {
             TAGGED.lock().insert(t, addr);
         }
