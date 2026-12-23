@@ -10539,6 +10539,8 @@ mod span_lookup_tests {
     /// Two mappings side by side that go on in the direct memory are one piece of one import. A
     /// change of either drops that import, wherever in it the changed one lies: the card must not
     /// reach pages that belong to someone else by then.
+    /// (Linux: only there are section views handed to the card as dma-bufs, `section_pieces`.)
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn an_import_over_two_joined_views_is_dropped_with_either() {
@@ -23639,6 +23641,12 @@ impl Exec {
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done_seq()).is_some() || self.closed_overlap(reads)
     }
 
+    /// Whether work recorded here, or unfinished on any queue, writes into [a, a+n), or its
+    /// written words lie in a home and not in guest memory yet (no wait).
+    pub(super) fn writes_unfinished(&self, a: u64, n: u64) -> bool {
+        self.overlaps_pending_ro(&[(a, n)]) || pending_writes(a, n).is_some_and(|s| s > done_seq()) || super::homes::any_stale(&[(a, n)])
+    }
+
     /// Whether recorded or unfinished work of this executor writes into `reads` (no wait).
     pub(super) fn writes_pending(&mut self, reads: &[(u64, u64)]) -> bool {
         self.overlaps_pending(reads)
@@ -28499,7 +28507,7 @@ impl Exec {
                 // are compiled meanwhile (`gpu::compile`).
                 let t = std::time::Instant::now();
                 if super::compile::at_first_uses() && !compute_pipe_known(&p) && !async_queued(&p) {
-                    cp.prefetch_compiles();
+                    cp.prefetch_compiles(&|a, n| self.writes_unfinished(a, n));
                 }
                 // A first use of a per-frame effect's program (`tune
                 // async_particles`; particle programs too with 1): its

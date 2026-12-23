@@ -188,8 +188,62 @@ pub fn gfx_ahead() -> bool {
 /// translations and pipelines (keyed by their programs' addresses, a first walk's worker waited
 /// ~140 ms each for five pipelines of two program pairs one after another, 2026-11-19). At most
 /// `DRAWS_SEEN_MAX` (then forgotten).
-static DRAWS_SEEN: Mutex<Option<std::collections::HashSet<(u64, u64, u64)>>> = Mutex::new(None);
+static DRAWS_SEEN: Mutex<Option<DrawsSeen>> = Mutex::new(None);
 const DRAWS_SEEN_MAX: usize = 200_000;
+
+/// What tells a scanned draw's pipeline from others, from the surest sign to the weakest.
+#[derive(Clone, Copy)]
+struct DrawKey {
+    /// The programs' addresses.
+    programs: (u64, u64),
+    /// The baked-state registers.
+    state: u64,
+    /// Both stages' registers, descriptors included.
+    regs: (u64, u64),
+}
+
+#[derive(Default)]
+struct DrawsSeen {
+    draws: std::collections::HashSet<(u64, u64, u64)>,
+    programs: std::collections::HashSet<(u64, u64)>,
+    states: std::collections::HashSet<(u64, u64, u64)>,
+}
+
+impl DrawsSeen {
+    /// Which of a scan's draws to hand over, at most `max`, and how many new ones are left for a
+    /// later scan: first those with programs none had yet, then with other baked state, then those
+    /// that differ in their registers alone, whose pipeline is mostly there. (In the scan's order,
+    /// the limit went to the last kind: of 6,449 handed over 359 queued a pipeline, 9,567 were over
+    /// it, and 26 of the 28 pipelines the command processor made itself in the longest frame were
+    /// of programs never handed over; 2026-12-23.)
+    fn pick(&mut self, keys: &[DrawKey], max: usize) -> (Vec<usize>, usize) {
+        if self.draws.len() > DRAWS_SEEN_MAX {
+            *self = Self::default();
+        }
+        let full = |k: &DrawKey| (k.regs.0, k.regs.1, k.state);
+        let state = |k: &DrawKey| (k.programs.0, k.programs.1, k.state);
+        let mut here = DrawsSeen::default();
+        let mut ranked: [Vec<usize>; 3] = Default::default();
+        for (i, k) in keys.iter().enumerate() {
+            if k.programs.0 == 0 || self.draws.contains(&full(k)) || !here.draws.insert(full(k)) {
+                continue;
+            }
+            let new_programs = here.programs.insert(k.programs) && !self.programs.contains(&k.programs);
+            let new_state = here.states.insert(state(k)) && !self.states.contains(&state(k));
+            ranked[if new_programs { 0 } else if new_state { 1 } else { 2 }].push(i);
+        }
+        let mut picked = ranked.concat();
+        let over = picked.len().saturating_sub(max);
+        picked.truncate(max);
+        // (Those over the limit are not marked, so a later scan hands them over.)
+        for k in picked.iter().map(|&i| &keys[i]) {
+            self.draws.insert(full(k));
+            self.programs.insert(k.programs);
+            self.states.insert(state(k));
+        }
+        (picked, over)
+    }
+}
 
 /// A stage snapshot's registers by hash (`DRAWS_SEEN`).
 fn regs_hash(r: &shaders::StageRegs) -> u64 {
@@ -211,27 +265,18 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
     GFX[0].fetch_add(1, Ordering::Relaxed);
     GFX[1].fetch_add(draws.len() as u64, Ordering::Relaxed);
     GFX[9].fetch_add(ns, Ordering::Relaxed);
-    let mut jobs = Vec::new();
-    {
-        let mut g = DRAWS_SEEN.lock();
-        let seen = g.get_or_insert_with(Default::default);
-        if seen.len() > DRAWS_SEEN_MAX {
-            seen.clear();
-        }
-        for (vs, ps, regs) in draws {
-            let key = (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs())), regs.hash64());
-            if shaders::ngg_addr_of(vs.regs()) == 0 || seen.contains(&key) {
-                continue;
-            }
-            // (Over the limit: not marked seen, so a later scan hands it over.)
-            if jobs.len() >= MAX_DRAW_JOBS {
-                GFX[8].fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            seen.insert(key);
-            jobs.push(Job::Draw(Box::new((vs, ps, regs))));
-        }
-    }
+    let keys: Vec<DrawKey> = draws
+        .iter()
+        .map(|(vs, ps, regs)| DrawKey {
+            programs: (shaders::ngg_addr_of(vs.regs()), ps.as_ref().map_or(0, |p| shaders::ps_addr_of(p.regs()))),
+            state: regs.hash64(),
+            regs: (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs()))),
+        })
+        .collect();
+    let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, MAX_DRAW_JOBS);
+    GFX[8].fetch_add(over as u64, Ordering::Relaxed);
+    let mut draws: Vec<_> = draws.into_iter().map(Some).collect();
+    let jobs: Vec<Job> = picked.into_iter().filter_map(|i| draws[i].take()).map(|d| Job::Draw(Box::new(d))).collect();
     if jobs.is_empty() {
         return;
     }
@@ -594,36 +639,70 @@ pub fn optional_count() -> u64 {
     STATS[OPTIONAL].load(Ordering::Relaxed)
 }
 
-/// Scans at first uses by why they ended (`ahead::END_*` or an opcode:
-/// buffer end, the command limit, another packet) and the commands found.
-static SCAN_ENDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Those ended by another packet, by `why` (an opcode, 0x100 + a private
-/// operation, or another `ahead::END_*`).
-static SCAN_STOPS: [AtomicU64; 0x140] = [const { AtomicU64::new(0) }; 0x140];
+/// `DS_SCAN_GOES_ON=0`: a scan at a first use ends with the buffer it starts in, as before
+/// 2026-12-23 (for a comparison).
+pub fn scan_goes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SCAN_GOES_ON").ok().as_deref() != Some("0"))
+}
 
-/// A scan at a first use ended for `why` after finding `n` commands.
-pub fn note_scan_end(why: usize, n: usize) {
+/// Scans at first uses by why they ended.
+struct Ends {
+    /// The last buffer's end, the command limit, another packet; and the commands found.
+    ends: [AtomicU64; 4],
+    /// Those ended by another packet, by `why` (an opcode, 0x100 + a private operation, or
+    /// another `ahead::END_*`).
+    stops: [AtomicU64; 0x140],
+}
+
+/// Of dispatches, of draws.
+static SCAN_ENDS: [Ends; 2] = [const { Ends { ends: [const { AtomicU64::new(0) }; 4], stops: [const { AtomicU64::new(0) }; 0x140] } }; 2];
+/// Buffers those scans went on into.
+static SCAN_BUFFERS: AtomicU64 = AtomicU64::new(0);
+/// Those scans that went on past a CLEAR_STATE.
+pub(super) static SCANS_PAST_CLEAR: AtomicU64 = AtomicU64::new(0);
+
+/// A scan at a first use (`gfx`: a draw's) ended for `why` after finding `n` commands.
+pub fn note_scan_end(gfx: bool, why: usize, n: usize) {
+    let e = &SCAN_ENDS[gfx as usize];
     let k = match why {
         super::ahead::END_BUFFER => 0,
         super::ahead::END_MAX => 1,
         _ => 2,
     };
     if k == 2 {
-        SCAN_STOPS[why.min(0x13F)].fetch_add(1, Ordering::Relaxed);
+        e.stops[why.min(0x13F)].fetch_add(1, Ordering::Relaxed);
     }
-    SCAN_ENDS[k].fetch_add(1, Ordering::Relaxed);
-    SCAN_ENDS[3].fetch_add(n as u64, Ordering::Relaxed);
+    e.ends[k].fetch_add(1, Ordering::Relaxed);
+    e.ends[3].fetch_add(n as u64, Ordering::Relaxed);
+}
+
+pub fn note_scan_buffers(n: u32) {
+    SCAN_BUFFERS.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+fn scan_ends(gfx: bool) -> String {
+    let e = &SCAN_ENDS[gfx as usize];
+    let mut stops: Vec<(usize, u64)> = e.stops.iter().enumerate().map(|(k, c)| (k, c.load(Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
+    stops.sort_by(|a, b| b.1.cmp(&a.1));
+    let stops: Vec<String> = stops.iter().take(6).map(|(k, n)| format!("{k:#x} {n}")).collect();
+    let stops = if stops.is_empty() { String::new() } else { format!(" (by {})", stops.join(", ")) };
+    let [end, max, other, found] = [0, 1, 2, 3].map(|k| e.ends[k].load(Ordering::Relaxed));
+    format!("ended by their last buffer's end {end}, the command limit {max}, another packet {other}{stops}; {found} commands found")
 }
 
 /// One status line ("" before any scan).
 pub fn status() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let g: Vec<u64> = GFX.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let gfx = if g[0] > 0 {
+    let gfx = big_status() + &if g[0] > 0 {
         format!(
-            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
+            "    graphics pipelines queued ahead at draws that waited: {} scans ({} ms; {}; {} buffers gone on into and {} scans past a CLEAR_STATE, dispatches' scans included), {} draws found, {} handed over ({} over the per-scan limit), {} prepared, {} pipelines queued, {} made or queued already, {} recording nothing, {} not prepared\n",
             g[0],
             g[9] / 1_000_000,
+            scan_ends(true),
+            SCAN_BUFFERS.load(Ordering::Relaxed),
+            SCANS_PAST_CLEAR.load(Ordering::Relaxed),
             g[1],
             g[2],
             g[8],
@@ -640,18 +719,11 @@ pub fn status() -> String {
         return gfx;
     }
     let (waits, wait_ns, dups) = super::exec::inflight_stats();
-    let mut stops: Vec<(usize, u64)> = SCAN_STOPS.iter().enumerate().map(|(k, c)| (k, c.load(Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
-    stops.sort_by(|a, b| b.1.cmp(&a.1));
-    let stops: Vec<String> = stops.iter().take(6).map(|(k, n)| format!("{k:#x} {n}")).collect();
-    let stops = if stops.is_empty() { String::new() } else { format!(" (by {})", stops.join(", ")) };
     format!(
-        "    pipelines compiled ahead: {} scans at first uses ({} ms; ended by their buffer's end {}, the command limit {}, another packet {}{stops}; {} commands found), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
+        "    pipelines compiled ahead: {} scans at first uses ({} ms; {}), {} programs handed to {} workers ({} of them with a pipeline already, for other specs; {} over the per-scan limit) and {} stages prepared at label waits, {} prepared, {} pipelines created ({} ms of compiles), {} present already, {} failed or not prepared, {} left out (tables not written yet); command processors waited {} times for a pipeline in flight ({} ms), {} compiles of one pipeline avoided, {} programs batchable from a run's first dispatch, {} batched forms made in the background ({} handed over; {} run-time variants beside them)\n",
         s[SCANS],
         s[SCAN_NS] / 1_000_000,
-        SCAN_ENDS[0].load(Ordering::Relaxed),
-        SCAN_ENDS[1].load(Ordering::Relaxed),
-        SCAN_ENDS[2].load(Ordering::Relaxed),
-        SCAN_ENDS[3].load(Ordering::Relaxed),
+        scan_ends(false),
         s[JOBS],
         WORKERS.load(Ordering::Relaxed),
         s[AGAIN],
@@ -707,29 +779,183 @@ pub fn driver_permit() -> CompilePermit<'static> {
     }
 }
 
-/// Driver compiles of modules this large (SPIR-V words) take a permit of their own. (A
-/// precaution: several of GTA VI's 640k-780k-word compute programs, 4-5 s each, were compiling at
-/// once when the rig ran out of memory, 2026-12-18. Most of that memory was the kept translations,
-/// `shaders::release_unused`; what one compile takes in the driver was not measured.)
+/// Driver compiles of modules this large (SPIR-V words) take a permit of their own, for their
+/// memory: several of GTA VI's 640k-780k-word compute programs were compiling at once when a
+/// machine ran out of it (2026-12-18; most of that was the kept translations, `release_unused`).
 pub const BIG_COMPILE_WORDS: usize = 300_000;
 
-/// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
-/// above it, at most `DS_BIG_COMPILES` (default 2) at a time.
-pub fn big_permit(words: usize) -> CompilePermit<'static> {
-    static GATE: std::sync::OnceLock<CompileGate> = std::sync::OnceLock::new();
-    if words < BIG_COMPILE_WORDS {
-        return CompilePermit(None);
+/// Memory a compile is taken to need, bytes per SPIR-V word. On RADV the process grew by up to
+/// 1,056 MiB from before a burst to its height, ten or eleven programs of ~450k words under way:
+/// ~226 a word, what the finished ones left included (2026-12-23, the kernel's high-water mark
+/// read and reset every second; it stood no higher than the growth that stayed). Eight at once of
+/// another title's, up to 862k words, behind a still picture: 7.0M words under way and 0.8 GiB
+/// more in all, ~300 a word against the mean under way.
+/// Taken as about twice that: a compile is let in once, and nothing looks again.
+const BIG_BYTES_PER_WORD: u64 = 512;
+/// The largest programs that was measured on. A compiler's memory for one very large function need
+/// not grow in step, so larger ones go two at a time, as on other drivers.
+const BIG_MEASURED_WORDS: usize = 862_000;
+/// Memory left alone by them.
+const BIG_SPARE: u64 = 4 << 30;
+/// Whether the driver in use is the one that was measured on. On others two run at a time.
+pub static BIG_MEASURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The large compiles under way: how many, and the memory they are taken to need.
+struct BigGate {
+    active: Mutex<(usize, u64)>,
+    wake: Condvar,
+    /// [most at once, waits, ns waited].
+    stats: [AtomicU64; 3],
+}
+
+/// Whether one more large compile may start beside `count` that need `held` bytes. One always
+/// may. `room`: the memory free now, None when unknown or the driver's need is; `most`: at once.
+fn big_admits(count: usize, held: u64, need: u64, room: Option<u64>, most: usize) -> bool {
+    count == 0
+        || match room {
+            // (What those under way have taken already is counted twice: on the safe side.)
+            Some(room) => count < most && room >= BIG_SPARE + held + need,
+            None => count < most.min(2),
+        }
+}
+
+impl BigGate {
+    const fn new() -> Self {
+        BigGate { active: Mutex::new((0, 0)), wake: Condvar::new(), stats: [const { AtomicU64::new(0) }; 3] }
     }
-    let gate = GATE.get_or_init(|| {
-        let limit = std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(2).min(16);
-        CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit }
-    });
-    gate.enter()
+    fn enter(&self, need: u64, most: usize, room: impl Fn() -> Option<u64>) -> BigPermit<'_> {
+        let mut a = self.active.lock();
+        if !big_admits(a.0, a.1, need, room(), most) {
+            let t = std::time::Instant::now();
+            // (One is under way, and its end wakes this.)
+            while !big_admits(a.0, a.1, need, room(), most) {
+                self.wake.wait(&mut a);
+            }
+            self.stats[1].fetch_add(1, Ordering::Relaxed);
+            self.stats[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        *a = (a.0 + 1, a.1 + need);
+        self.stats[0].fetch_max(a.0 as u64, Ordering::Relaxed);
+        BigPermit(Some((self, need)))
+    }
+}
+
+pub struct BigPermit<'a>(Option<(&'a BigGate, u64)>);
+impl Drop for BigPermit<'_> {
+    fn drop(&mut self) {
+        if let Some((gate, need)) = self.0 {
+            let mut a = gate.active.lock();
+            *a = (a.0 - 1, a.1 - need);
+            // (All: another's need may fit where the first one's doesn't.)
+            gate.wake.notify_all();
+        }
+    }
+}
+
+static BIG_GATE: BigGate = BigGate::new();
+
+/// Whether a compile of `words` words goes by the free memory: its need is known, by its size and
+/// the driver (`measured`). Others go two at a time.
+fn by_memory(words: usize, measured: bool) -> bool {
+    measured && words <= BIG_MEASURED_WORDS
+}
+
+/// The memory free now, for a compile that goes by it (`by_memory`).
+fn big_room(words: usize) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if by_memory(words, BIG_MEASURED.load(Ordering::Relaxed)) {
+        return Some(crate::sections::memory_room().1);
+    }
+    None
+}
+
+/// A permit for a driver compile of `words` SPIR-V words: none below [`BIG_COMPILE_WORDS`];
+/// above it, as many at a time as the free memory allows, and at most half the CPUs.
+/// `DS_BIG_COMPILES=<n>`: n at a time, whatever the memory.
+pub fn big_permit(words: usize) -> BigPermit<'static> {
+    if words < BIG_COMPILE_WORDS {
+        return BigPermit(None);
+    }
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let need = words as u64 * BIG_BYTES_PER_WORD;
+    match big_fixed() {
+        Some(n) => BIG_GATE.enter(need, n, || Some(u64::MAX)),
+        None => BIG_GATE.enter(need, *MOST.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))), || big_room(words)),
+    }
+}
+
+/// `DS_BIG_COMPILES`.
+fn big_fixed() -> Option<usize> {
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| std::env::var("DS_BIG_COMPILES").ok().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n.min(16)))
+}
+
+/// One status line ("" before any large compile).
+fn big_status() -> String {
+    let [most, waits, ns] = [0, 1, 2].map(|k| BIG_GATE.stats[k].load(Ordering::Relaxed));
+    if most == 0 {
+        return String::new();
+    }
+    let rule = match big_fixed() {
+        Some(n) => format!("{n} at a time by DS_BIG_COMPILES"),
+        None if big_room(BIG_COMPILE_WORDS).is_some() => format!("by the free memory, two at a time over {BIG_MEASURED_WORDS} words"),
+        None => "two at a time".into(),
+    };
+    format!("    large driver compiles (over {BIG_COMPILE_WORDS} words; {rule}): at most {most} at once, {waits} waited for their turn ({} ms)\n", ns / 1_000_000)
 }
 
 #[cfg(test)]
 mod compile_limit_tests {
     use super::*;
+    /// The limit of a scan goes to new programs first, then new state, then other descriptors.
+    #[test]
+    fn a_scan_hands_over_new_programs_first() {
+        let d = |program: u64, state: u64, descriptors: u64| DrawKey { programs: (program, 9), state, regs: (program << 32 | descriptors, 0) };
+        // Three draws of one pair, a repeat, another state of it, then two other pairs; no program.
+        let keys = [d(1, 0, 0), d(1, 0, 1), d(1, 0, 2), d(1, 0, 1), d(1, 5, 0), d(2, 0, 0), d(3, 0, 0), d(0, 0, 0)];
+        let mut seen = DrawsSeen::default();
+        assert_eq!(seen.pick(&keys, 4), (vec![0, 5, 6, 4], 2));
+        // The ones left over come with the next scan, and each draw once.
+        assert_eq!(seen.pick(&keys, 4), (vec![1, 2], 0));
+        assert_eq!(seen.pick(&keys, 4), (vec![], 0));
+        // New programs left over are still new to the next scan.
+        let more = [d(4, 0, 0), d(5, 0, 0), d(5, 0, 1)];
+        assert_eq!(seen.pick(&more, 1), (vec![0], 2));
+        assert_eq!(seen.pick(&[d(4, 0, 1), d(5, 0, 1), d(5, 0, 0)], 1), (vec![1], 2));
+    }
+    /// Large compiles run beside each other while the memory lasts, and one always runs.
+    #[test]
+    fn large_compiles_follow_the_free_memory() {
+        let need = 450_000 * BIG_BYTES_PER_WORD;
+        let fit = |room: Option<u64>, most: usize| {
+            let mut n = 0;
+            while n < 64 && big_admits(n, n as u64 * need, need, room, most) {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(fit(Some(BIG_SPARE + 5 * need), 16), 5);
+        assert_eq!(fit(Some(16 << 30), 8), 8);
+        assert_eq!((fit(Some(BIG_SPARE), 16), fit(Some(0), 16)), (1, 1));
+        // No reading, or a driver that wasn't measured.
+        assert_eq!(fit(None, 16), 2);
+        // Nor does a program larger than the measured ones go by the memory.
+        assert_eq!([450_000, 861_835, BIG_MEASURED_WORDS, BIG_MEASURED_WORDS + 1, 1_500_000].map(|w| by_memory(w, true)), [true, true, true, false, false]);
+        assert!(!by_memory(450_000, false));
+
+        let gate = BigGate::new();
+        let room = || Some(BIG_SPARE + 3 * need);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    let _permit = gate.enter(need, 16, room);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+        });
+        assert!((1..=3).contains(&gate.stats[0].load(Ordering::Relaxed)));
+        assert_eq!(*gate.active.lock(), (0, 0));
+    }
     #[test]
     fn aggregate_limit_and_release() {
         let gate = CompileGate { active: Mutex::new(0), wake: Condvar::new(), limit: 2 };

@@ -29,10 +29,12 @@ We test mostly on Linux with AMD Radeon cards ([graphics cards](#graphics-cards)
 </tr>
 </table>
 
+<p align="center"><img src="docs/images/app/in-game-panel.jpg" alt="PriSm5's settings panel open over Astro Bot, with frame rate limit, render scale, window mode, anti-aliasing, sharpening and texture memory" width="820"><br>Change settings without leaving the game</p>
+
 Boot up, grab your controller and pick a game, like on a console. Point PriSm5 at your games folder once and they're all there, each with its own art.
 
 - **Play straight from a .zar.** Pack a game into one compressed file and play it as it is, with nothing to unpack first. Demon's Souls takes 54 GB instead of 82 GB, at the same frame rate and with loads as fast or faster ([measured](docs/install.md#save-disk-space-with-a-zar-archive)). The app converts a game for you and checks the copy byte for byte.
-- **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, and sharpening. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
+- **Change settings while you play.** Press the PS / Guide button to open PriSm5's own panel over the running game: frame rate limit, render scale, window mode, anti-aliasing or upscaler, sharpening and texture memory. Changes take effect at once, with no restart. How much a setting does depends on the game: they were made with Demon's Souls.
 - **Updates itself.** PriSm5 checks for new builds and shows them on the home screen. Nothing is installed until you choose **Install and restart**. Pick the Developer channel for every change, or Stable for releases.
 - **Install a game as its own app**, or add it to Steam with its art.
 - **Prepare shaders ahead**, for less stutter the first time you play.
@@ -106,7 +108,7 @@ Linux leads, and Windows shares its Vulkan engine. The Mac has an engine of its 
 
 ### Graphics cards
 
-PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. A user has also [reported](https://github.com/andrewrduncan/PriSm5/pull/1) on an RX 6700 XT with 12 GB (RDNA 2, Fedora 45): Demon's Souls ran at 33 to 35 fps without frame generation, then stopped after about 19 minutes, out of graphics memory (2026-12-18). In a simulation of an 8 GB card in a PC with 16 GB of memory its picture was badly broken (2026-12-19). Version 0.3.0 has this fault; `main` has a fix since then, which has not been confirmed on a real card with 12 GB or less. The figures on this page come from our two cards unless they say otherwise.
+PriSm5 is developed and tested mainly on AMD Radeon cards: an RX 9070 XT (RDNA 4) and a Radeon 8060S (RDNA 3.5), on Linux with Mesa's RADV driver. A user has also [reported](https://github.com/andrewrduncan/PriSm5/pull/1) on an RX 6700 XT with 12 GB (RDNA 2, Fedora 45): Demon's Souls ran at 33 to 35 fps without frame generation, then stopped after about 19 minutes, out of graphics memory (2026-12-18). In a simulation of an 8 GB card in a PC with 16 GB of memory its picture was badly broken (2026-12-19). The 0.1.0 release includes a fix for the simulated memory limit. It still needs testing on a real card with 12 GB or less. The figures on this page come from our two cards unless they say otherwise.
 
 **NVIDIA and Intel cards have not been tested with PriSm5's current work.** Earlier builds ran Demon's Souls on NVIDIA cards, but much has changed since. Other cards should run through Vulkan, but expect bugs and lower speed. Two things cost more there: the PS5's groups of 64 shader lanes are emulated where a card works in groups of 32, and ray tracing is done in shader arithmetic (the patched driver for the card's own ray tests, still in development, is for AMD only).
 
@@ -149,7 +151,7 @@ Demon's Souls plays, and Astro Bot and Madden NFL 27 reach gameplay on an M4 Mac
 - Madden NFL 27 loses the graphics device after some minutes of play.
 - The PS5's GPU is an AMD design whose commands map closely onto Vulkan. Metal works differently, most of all in how separate GPU queues wait for each other, so more of the work has to be done anew there.
 
-The native build is in the Developer channel; version 0.3.0 still uses Rosetta.
+The 0.1.0 release already runs natively on Apple silicon. The Astro Bot and Madden NFL 27 results above come from a later build.
 
 ## Features
 

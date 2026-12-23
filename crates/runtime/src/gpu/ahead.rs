@@ -95,6 +95,10 @@ pub const END_INVALID: usize = 0x132;
 pub const END_PREDICATED: usize = 0x133;
 pub const END_HEADER: usize = 0x134;
 pub const END_ARGS: usize = 0x135;
+/// A call or chain into a buffer that can't be read, or one too many.
+pub const END_JUMP: usize = 0x136;
+/// A buffer that GPU work still writes: its packets aren't known yet.
+pub const END_WRITTEN: usize = 0x137;
 
 /// The compute stage a finished slot prepared, if it succeeded (a copy;
 /// `gpu::compile` creates its pipeline ahead of use).
