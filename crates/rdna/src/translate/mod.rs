@@ -919,6 +919,11 @@ pub fn vs_first_lane_own() -> bool {
 /// translations loaded from the store not counted).
 pub static VS_OWN_LANE_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Programs and buffers this run translated with a V# over a whole heap read through the guest
+/// page table (`analysis::address_windows`; translations loaded from the store not counted). The
+/// rule acts in every title: a page not yet imported reads 0 until the next flip (R3).
+pub static HEAP_WINDOWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 #[cfg(test)]
 thread_local! {
     /// `BARY_MESH` for one test's thread (tests run in parallel).
@@ -4756,7 +4761,12 @@ impl Spec {
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     with_tr_set(spec.set_in_force(), || {
-        let out = translate_as_set(code, plan, spec)?;
+        let mut out = translate_as_set(code, plan, spec)?;
+        if plan.heap_windows > 0 {
+            HEAP_WINDOWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            HEAP_WINDOWS[1].fetch_add(u64::from(plan.heap_windows), std::sync::atomic::Ordering::Relaxed);
+            out.warnings.push(format!("{} buffer(s) over a whole heap read through the guest page table", plan.heap_windows));
+        }
         // (Review C34: a compute program of waves of 64 whose lane reads would stay within
         // subgroups of 32, lane 63 read as lane 31 of the reader's half, is translated again
         // asking for subgroups of 64 where the device has them, `Spec::wave_sg64`: the reads
@@ -10938,6 +10948,8 @@ pub(crate) mod tests {
             spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
             let out = translate(&code, &plan, &spec).unwrap();
             assert_eq!(out.guest_reads, window);
+            assert_eq!(plan.heap_windows, window as u32, "counted");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("over a whole heap")), window, "named");
             assert_eq!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(_) | BindingKind::Address(_))), !window, "{:?}", out.bindings);
         }
     }

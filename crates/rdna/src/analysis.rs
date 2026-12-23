@@ -577,6 +577,9 @@ pub struct ScalarLoad {
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
     pub resources: Vec<Resource>,
+    /// Buffers `address_windows` turned to reads through the guest page table (a V# over a whole
+    /// heap): counted where the program is translated (`translate::HEAP_WINDOWS`).
+    pub heap_windows: u32,
     /// Instruction pc -> resource indices (descriptor, sampler) it uses.
     pub inst_res: HashMap<u32, (usize, Option<usize>)>,
     pub loads: Vec<ScalarLoad>,
@@ -1529,13 +1532,16 @@ fn address_windows(plan: &mut Plan, code: &[Inst]) {
             computed[r] = true;
         }
     }
+    let mut turned = 0;
     for (r, _) in plan.resources.iter_mut().zip(computed).filter(|x| x.1) {
         let window = r.kind == ResKind::Buffer && !r.written && !r.open && !r.picked && !r.runtime
             && matches!(r.dwords.as_slice(), [base, _, Prov::Const(u32::MAX), _] if !matches!(base, Prov::Const(_)));
         if window {
             (r.dwords, r.runtime) = (vec![Prov::Const(0); 4], true);
+            turned += 1;
         }
     }
+    plan.heap_windows += turned;
 }
 
 /// Image tables read by T#-sized s_loads at run-time offsets (a pointer,
