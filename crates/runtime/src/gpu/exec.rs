@@ -5407,6 +5407,9 @@ static ASYNC_WORKERS: AtomicU64 = AtomicU64::new(0);
 pub static ASYNC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The error of a dispatch left out while its pipeline compiles.
 pub(super) const ASYNC_PENDING: &str = "a program's pipeline compiles in the background (its dispatches are left out until then)";
+/// The error of a dispatch whose program's next version still compiles (`relink`): prepared again,
+/// it takes the version before.
+const VERSION_BEFORE: &str = "a program's next version compiles in the background";
 
 /// Whether the background compile of a prepared stage's pipeline is queued
 /// (its dispatches are left out until it is made; each would scan the
@@ -5414,6 +5417,11 @@ pub(super) const ASYNC_PENDING: &str = "a program's pipeline compiles in the bac
 fn async_queued(p: &Prepared) -> bool {
     let key = push_key(p.tr.key, push_fits(&[p]));
     ASYNC_QUEUED.lock().as_ref().is_some_and(|s| s.contains(&key))
+}
+
+/// Whether the compute pipeline of `key` is made, or its background compile failed.
+pub(super) fn compute_pipe_settled(key: u64) -> bool {
+    PIPES.lock().as_ref().is_some_and(|m| m.contains_key(&key)) || ASYNC_FAILED.lock().as_ref().is_some_and(|s| s.contains(&key))
 }
 
 /// Starts the background compile of a prepared stage's pipeline unless it
@@ -27482,7 +27490,10 @@ impl Exec {
             return;
         }
         let outer = self.open_gen.work_begins();
-        let r = self.dispatch_inner(cp, groups, initiator, None);
+        let mut r = self.dispatch_inner(cp, groups, initiator, None);
+        if r.as_ref().is_err_and(|e| e == VERSION_BEFORE) {
+            r = self.dispatch_inner(cp, groups, initiator, None);
+        }
         self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
@@ -28267,7 +28278,10 @@ impl Exec {
         }
         let t_prog = prog_census().then(std::time::Instant::now);
         let outer = self.open_gen.work_begins();
-        let r = self.dispatch_inner(cp, [1, 1, 1], initiator, Some(args));
+        let mut r = self.dispatch_inner(cp, [1, 1, 1], initiator, Some(args));
+        if r.as_ref().is_err_and(|e| e == VERSION_BEFORE) {
+            r = self.dispatch_inner(cp, [1, 1, 1], initiator, Some(args));
+        }
         self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 1, t.elapsed().as_nanos() as u64);
@@ -28916,12 +28930,17 @@ impl Exec {
                         crate::info!("used ahead: cs {:#x} key {key:#x}", p.addr);
                     }
                 }
+                super::relink::runs(p.code_hash);
                 x
             }
             None => {
                 // A first use: the programs of the commands after this one
                 // are compiled meanwhile (`gpu::compile`).
                 let t = std::time::Instant::now();
+                // (A program linked again for new functions: the version before runs until then.)
+                if super::relink::is_next(p.code_hash) && compile_in_background(&p) && super::relink::wait_for(p.code_hash, push_key(p.tr.key, push_fits(&[&p]))) {
+                    return Err(VERSION_BEFORE.into());
+                }
                 if super::compile::at_first_uses() && !compute_pipe_known(&p) && !async_queued(&p) {
                     cp.prefetch_compiles();
                 }
@@ -29811,7 +29830,7 @@ fn callees_line() -> String {
 }
 
 pub fn status() -> String {
-    super::shaders::refused_line() + &callees_line() + &tess_line() + &runtime_writes_line() + &ptr_bound_line() + &format!(
+    super::shaders::refused_line() + &callees_line() + &super::relink::line() + &tess_line() + &runtime_writes_line() + &ptr_bound_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),

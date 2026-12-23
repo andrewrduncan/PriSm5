@@ -8885,13 +8885,28 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     if parts.is_empty() {
         return (insts, code_hash);
     }
+    // (A compute program's next version is made beside the game, the one before it runs meanwhile.)
+    let id = (addr, code_hash, spec.user_sgprs, spec.user_base);
+    let aside = spec.stage == Stage::Compute;
+    if aside {
+        let analyse = move |v: &Arc<Vec<rdna::Inst>>| drop(plan_of(Stage::Compute, addr, v, key, id.2, id.3));
+        if let Some((p, key)) = super::relink::version(id, key, &insts, &parts, analyse) {
+            return (Arc::new(Local(p)), key);
+        }
+    }
     if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+        if aside {
+            super::relink::made(id, key, &p, &parts);
+        }
         return (Arc::new(Local(p)), key);
     }
     match rdna::pcflow::link(&insts, &parts) {
         Ok(v) => {
             let v = Arc::new(v);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
+            if aside {
+                super::relink::made(id, key, &v, &parts);
+            }
             (Arc::new(Local(v)), key)
         }
         Err(e) => {
@@ -8899,6 +8914,25 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             (insts, code_hash)
         }
     }
+}
+
+/// The key a program's plan goes by.
+fn plan_key_of(code_hash: u64, user_sgprs: u16, user_base: u16) -> u64 {
+    code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ plan_mode(code_hash)
+}
+
+/// The plan of a program, made when it is not there.
+fn plan_of(stage: Stage, addr: u64, insts: &[rdna::Inst], code_hash: u64, user_sgprs: u16, user_base: u16) -> Arc<Plan> {
+    let key = plan_key_of(code_hash, user_sgprs, user_base);
+    plan_once(key, || {
+        let t0 = std::time::Instant::now();
+        let p = rdna::analysis::analyze_opts(insts, user_sgprs, user_base, salted(key, code_hash, user_sgprs, user_base), GPU_LENGTHS);
+        let ms = t0.elapsed().as_millis();
+        if ms >= 100 {
+            crate::info!("{stage:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", insts.len());
+        }
+        p
+    })
 }
 
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
@@ -8935,7 +8969,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     });
     // The plan depends only on the program and the user-data layout (data
     // loads read by the CPU).
-    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let plan_key = plan_key_of(code_hash, spec.user_sgprs, spec.user_base);
     // R2: this plan's per-thread record (`PlanRec`), put back on return.
     let mut rec = PlanRecGuard::take(super::tune::r2(), plan_key);
     let cached = rec.get().and_then(|r| r.plan.clone()).or_else(|| LOCAL_PLANS.with(|c| c.borrow().get(&plan_key).cloned())).or_else(|| {
@@ -8946,15 +8980,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let plan = match cached {
         Some(p) => p,
         None => {
-            let p = plan_once(plan_key, || {
-                let t0 = std::time::Instant::now();
-                let p = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), GPU_LENGTHS);
-                let ms = t0.elapsed().as_millis();
-                if ms >= 100 {
-                    crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
-                }
-                p
-            });
+            let p = plan_of(spec.stage, addr, &insts, code_hash, spec.user_sgprs, spec.user_base);
             let p = std::rc::Rc::new(p);
             LOCAL_PLANS.with(|c| c.borrow_mut().insert(plan_key, p.clone()));
             p
