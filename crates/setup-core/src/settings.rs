@@ -285,10 +285,10 @@ pub fn suggest(pc: &crate::pc::Pc, screen: Option<(u32, u32)>, current: &Setting
     Suggestion { settings: s, why }
 }
 
-/// The files Reset settings sets aside: the PC settings, display choices, key bindings and audio
-/// device.
+/// The files Reset settings sets aside: the PC settings, display choices, key bindings, audio
+/// device and graphics address range.
 pub fn reset_files(paths: &Paths) -> Vec<PathBuf> {
-    vec![paths.settings_file(), paths.display_file(), paths.controls_file(), paths.user.join("audio-device.txt")]
+    vec![paths.settings_file(), paths.display_file(), paths.controls_file(), paths.user.join("audio-device.txt"), paths.address_range_file()]
 }
 
 /// Reset settings: each of `reset_files` there is renamed to `<name>.bak` (an older .bak

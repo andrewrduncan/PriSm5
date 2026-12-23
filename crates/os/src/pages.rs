@@ -8,6 +8,7 @@ use crate::app::{App, Screen};
 use crate::config::saves_in_games;
 use crate::jobs;
 use crate::menu::{Kind, Page, Row};
+use dsconfig::address_range::{self, AddressRange};
 use dsconfig::panel_button::PanelButton;
 use eframe::egui;
 use setup_core::install::{self as inst, Format};
@@ -44,6 +45,25 @@ fn screen_size(ctx: &egui::Context) -> Option<(u32, u32)> {
         let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
         (w > 0 && h > 0).then_some((w, h))
     })
+}
+
+/// Settings' last rows: the switch that shows the Advanced section, and the section when it is on.
+fn advanced_rows(on: bool, range: AddressRange) -> Vec<Row> {
+    let mut rows = vec![Row::toggle("advanced", "Show advanced settings", on)];
+    if on {
+        let labels = AddressRange::ALL.iter().map(|r| r.label().to_string()).collect();
+        let at = AddressRange::ALL.iter().position(|r| *r == range).unwrap_or(0);
+        rows.push(Row::heading("Advanced"));
+        rows.push(Row::choice("address-range", "Graphics address range", labels, at));
+        rows.push(Row::info("Only change this if games crash while starting.", ""));
+    }
+    rows
+}
+
+/// What the player is told after a game's start that did not get its graphics address range
+/// (`now`: that range), unless they were told of it before (`said`).
+pub(crate) fn range_notice(now: Option<AddressRange>, said: Option<AddressRange>) -> Option<&'static str> {
+    (now.is_some() && now != said).then_some("This game ran the slower way: the graphics driver did not give it its address range. You can choose another under Settings, Show advanced settings, Graphics address range.")
 }
 
 /// The values of a row of choices and the one in use; a value not among them (written elsewhere)
@@ -535,6 +555,10 @@ impl App {
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
         rows.extend(self.windows_settings_rows());
+        // (Metal has no such range.)
+        if cfg!(not(target_os = "macos")) {
+            rows.extend(advanced_rows(self.cfg.advanced, address_range::read(&self.paths)));
+        }
         rows.push(Row::action("quit", "Quit PriSm5"));
         Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
     }
@@ -885,6 +909,12 @@ impl App {
                 self.cfg.panel_button = PanelButton::ALL[at.min(PanelButton::ALL.len() - 1)];
                 self.save_cfg();
             }
+            "address-range" => {
+                let r = AddressRange::ALL[at.min(AddressRange::ALL.len() - 1)];
+                if let Err(e) = address_range::write(&self.paths, r) {
+                    self.toast(format!("Could not save the settings: {e}"));
+                }
+            }
             "install-format" => {
                 if let Some(d) = self.draft.as_mut() {
                     d.format = if at == 1 { Format::Folder } else { Format::Compact };
@@ -936,6 +966,10 @@ impl App {
             "addons" => self.set_addons(on),
             "fullscreen" => {
                 self.cfg.fullscreen = on;
+                self.save_cfg();
+            }
+            "advanced" => {
+                self.cfg.advanced = on;
                 self.save_cfg();
             }
             "update-auto" => self.update_toggle_auto(on),
@@ -1010,4 +1044,28 @@ pub struct SavesView {
     pub folder: PathBuf,
     pub saves: Vec<sv::Save>,
     pub backups: Vec<sv::Backup>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Advanced section is there only when switched on, with the range in use chosen.
+    #[test]
+    fn advanced_settings_are_hidden_until_asked_for() {
+        assert_eq!(advanced_rows(false, AddressRange::Small), [Row::toggle("advanced", "Show advanced settings", false)]);
+        for (i, r) in AddressRange::ALL.into_iter().enumerate() {
+            let rows = advanced_rows(true, r);
+            assert_eq!(rows[1], Row::heading("Advanced"));
+            assert!(matches!(&rows[2].kind, Kind::Choice(o, at) if *at == i && o[i] == r.label()));
+        }
+    }
+
+    /// Told once per range not given; told again when another one is not given either.
+    #[test]
+    fn a_range_not_given_is_said_once() {
+        let (large, small) = (Some(AddressRange::Large), Some(AddressRange::Small));
+        assert!(range_notice(large, None).is_some() && range_notice(small, large).is_some());
+        assert!(range_notice(large, large).is_none() && range_notice(None, large).is_none());
+    }
 }

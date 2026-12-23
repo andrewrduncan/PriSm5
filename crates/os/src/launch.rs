@@ -5,6 +5,7 @@
 
 use crate::config::Config;
 use crate::library::Entry;
+use dsconfig::address_range;
 use dsconfig::paths::Paths;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -63,6 +64,12 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
         // (Windows' installed layout: the shader cache folder PriSm5 OS uses, as the launcher
         // handed it over.)
         setup_core::cachemove::hand_over(&mut cmd, paths);
+    }
+    // (The player's graphics address range: a game with folders of its own, or another PriSm5 program, reads its settings elsewhere.)
+    let game = cfg.game_paths(paths, e.stem());
+    let range = address_range::read(paths);
+    if address_range::read(&game) != range {
+        address_range::write(&game, range).map_err(|err| format!("{}: {err}", game.address_range_file().display()))?;
     }
     let progress = progress_file(paths, e);
     let _ = std::fs::remove_file(&progress);

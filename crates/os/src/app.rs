@@ -151,6 +151,8 @@ pub(crate) struct Running {
     log: PathBuf,
     /// The game's start progress file (`launch::progress_file`).
     progress: PathBuf,
+    /// The folders the game uses (`Config::game_paths`).
+    paths: Paths,
     /// When it was started (for the time shown while it starts).
     began: std::time::Instant,
 }
@@ -458,7 +460,7 @@ impl App {
                 });
                 self.pad.pause(true);
                 let file = g.e.file.clone();
-                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), began: std::time::Instant::now() });
+                self.running = Some(Running { exit, title: g.e.title.clone(), log: crate::launch::log_file(&self.paths, &g.e), progress: crate::launch::progress_file(&self.paths, &g.e), paths: self.cfg.game_paths(&self.paths, g.e.stem()), began: std::time::Instant::now() });
                 self.screen = Screen::Playing;
                 self.cfg.played(&file);
                 self.save_cfg();
@@ -501,8 +503,16 @@ impl App {
         let chosen = self.games.get(self.sel).map(|g| g.e.file.clone());
         self.sort(chosen.as_deref());
         self.fade_from = None;
-        if code != 0 {
-            self.toast(format!("{} ended with an error (exit code {code}). Its log: {}", r.title, r.log.display()));
+        let now = dsconfig::address_range::fell_back(&r.paths);
+        let notice = crate::pages::range_notice(now, self.cfg.range_said);
+        if now != self.cfg.range_said {
+            self.cfg.range_said = now;
+            self.save_cfg();
+        }
+        let error = (code != 0).then(|| format!("{} ended with an error (exit code {code}). Its log: {}", r.title, r.log.display()));
+        let said: Vec<String> = error.into_iter().chain(notice.map(String::from)).collect();
+        if !said.is_empty() {
+            self.toast(said.join("\n"));
         }
         come_forward(ctx);
     }
