@@ -846,6 +846,16 @@ pub fn operand_name(o: u16) -> String {
 }
 
 /// Human-readable disassembly of one instruction.
+#[cfg(test)]
+#[test]
+fn readfirstlane_names_its_sgpr() {
+    // v_readfirstlane_b32 vcc_lo, v12 (VOP1, VDST 106); v_mov_b32 v1, v2.
+    let code = decode_program(&[0x7ED4_050C, 0x7E02_0302]).unwrap();
+    let (a, b) = (disasm(&code[0]), disasm(&code[1]));
+    assert!(a.contains("v_readfirstlane_b32 vcc_lo"), "{a}");
+    assert!(b.contains("v_mov_b32 v1"), "{b}");
+}
+
 pub fn disasm(inst: &Inst) -> String {
     let name = inst.name().unwrap_or("<unknown>");
     let mut s = format!("{:06x}: {name}", inst.pc);
@@ -885,7 +895,10 @@ pub fn disasm(inst: &Inst) -> String {
         }
         Enc::Vop1 | Enc::Vop2 | Enc::Vopc => {
             let mut parts = Vec::new();
-            if inst.enc != Enc::Vopc {
+            // (v_readfirstlane_b32 writes the SGPR in the VDST field, as in VOP3.)
+            if inst.base_name() == Some("v_readfirstlane_b32") {
+                parts.push(operand_name(inst.vdst()));
+            } else if inst.enc != Enc::Vopc {
                 parts.push(format!("v{}", inst.vdst()));
             }
             if let Ext::Sdwa(d) = inst.ext {
