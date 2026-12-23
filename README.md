@@ -4,6 +4,8 @@
 
 <p align="center"><b>Boot up and grab your controller.</b></p>
 
+<p align="center"><a href="https://discord.gg/f5nU8nqPpE"><b>Join the PriSm5 Discord</b></a> for news, help and to show us what you're playing.</p>
+
 PriSm5 is a passion project. We'd like to see PS5 games playable on any computer: Windows, Mac or Linux. We start with the most popular PS5 games and exclusives. It is early: some games are playable, more of them reach gameplay, and many don't run yet. The [compatibility list](docs/compatibility.md) says how far each one gets.
 
 - **Linux leads the way.** New games and fixes are made and tested here first.
@@ -239,4 +241,4 @@ PriSm5's reader of PS5 packages (`crates/ps5pkg`) is a Rust port of the package 
 
 To the projects that inspired PriSm5 and helped guide its progress by example: [Regaliant](https://github.com/SulphurS16/Regaliant) by SulphurS16 and its contributors, where PriSm5 started out before it was rebuilt, [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [AnyPS5](https://github.com/boykopovar/AnyPS5).
 
-Please don't share game files, keys, decrypted files or download links in this project's issues or on the Discord.
+Please don't share game files, keys, decrypted files or download links in this project's issues or on the [Discord](https://discord.gg/f5nU8nqPpE).

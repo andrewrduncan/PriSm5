@@ -8,7 +8,7 @@ PriSm5 is developed by its author alone for now. Code contributions (pull reques
 
 **NVIDIA users wanted.** PriSm5 is tested mainly on AMD Radeon cards with Mesa's RADV driver. NVIDIA and Intel cards have not been tested with its current work ([graphics cards](README.md#graphics-cards)), so a report from one, good or bad, is especially welcome. Please give the card, its driver version and the log file.
 
-Look for an open issue about the same thing first, and add your results there. For questions and help, ask on the [Discord](https://discord.gg/rSr5JhxxtZ).
+Look for an open issue about the same thing first, and add your results there. For questions and help, ask on the [Discord](https://discord.gg/f5nU8nqPpE).
 
 Please don't share game files, keys, decrypted files or download links in issues, and look through logs for personal details before you attach them.
 
