@@ -2711,14 +2711,16 @@ fn stages_share_no_binding() {
     assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
 }
 
-/// Whether target 0's blend `blend0` (CB_BLEND0_CONTROL) reads source 1 while the pixel stage
-/// wasn't translated with one (`source1`: its MRT1 spec has `MrtSpec::SOURCE1`, from
-/// `MrtSpec::apply_dual_source`; never while `shaders::dual_source_on` is off). Its MRT1 export
-/// then goes to location 1 and no output is source 1: Metal refuses such a pipeline and Vulkan's
-/// result is undefined (a title's haze pass blended the scene away to white), so the draw is
-/// left out on every backend.
-fn source1_untranslated(blend0: u32, source1: bool) -> bool {
-    !source1 && rdna::translate::MrtSpec::blend_reads_source1(blend0)
+/// Whether a bound target's blend (CB_BLENDn_CONTROL, `blend`; `bound`: the target has a
+/// format) reads source 1 that no output writes. Only target 0 may blend with source 1, and only
+/// when the pixel stage was translated with one (`source1`: its MRT1 spec has
+/// `MrtSpec::SOURCE1`, from `MrtSpec::apply_dual_source`; never while `shaders::dual_source_on`
+/// is off). Otherwise its MRT1 export goes to location 1 and no output is source 1: Metal refuses
+/// such a pipeline and Vulkan's result is undefined (a title's haze pass blended the scene away
+/// to white), so the draw is left out on every backend.
+fn source1_untranslated(blend: &[u32; MAX_RT], bound: &[bool; MAX_RT], source1: bool) -> bool {
+    let reads = |i: usize| bound[i] && rdna::translate::MrtSpec::blend_reads_source1(blend[i]);
+    (reads(0) && !source1) || (1..MAX_RT).any(reads)
 }
 
 /// Logs a pixel program left out by `source1_untranslated`, once per program (up to 16).
@@ -2736,16 +2738,23 @@ fn note_source1_untranslated(program: u64) {
 fn a_source1_blend_is_left_out_while_untranslated() {
     // Blend on, colour SRC: ONE (1), DST: SRC1_ALPHA (17); a title's haze pass is 0x60011101.
     let src1 = 1 << 30 | 17 << 8 | 1;
-    assert!(source1_untranslated(src1, false));
-    assert!(source1_untranslated(0x6001_1101, false));
-    assert!(!source1_untranslated(src1, true), "translated with source 1: the pipeline has it");
-    // SRC_ALPHA (4) / ONE_MINUS_SRC_ALPHA (5), and a source-1 factor with blending off.
-    assert!(!source1_untranslated(1 << 30 | 5 << 8 | 4, false));
-    assert!(!source1_untranslated(17 << 8 | 1, false));
+    let plain = 1 << 30 | 5 << 8 | 4; // SRC_ALPHA / ONE_MINUS_SRC_ALPHA
+    let at = |n: usize, b: u32| { let mut v = [plain; MAX_RT]; v[n] = b; v };
+    let one = { let mut v = [false; MAX_RT]; v[0] = true; v };
+    let two = { let mut v = one; v[1] = true; v };
+    assert!(source1_untranslated(&at(0, src1), &one, false));
+    assert!(source1_untranslated(&at(0, 0x6001_1101), &one, false));
+    assert!(!source1_untranslated(&at(0, src1), &one, true), "translated with source 1: the pipeline has it");
+    assert!(!source1_untranslated(&at(0, plain), &two, false));
+    assert!(!source1_untranslated(&at(0, 17 << 8 | 1), &one, false), "blending off");
+    // Only target 0 may blend with source 1, translated or not; an unbound target's blend is no matter.
+    assert!(source1_untranslated(&at(1, src1), &two, true));
+    assert!(!source1_untranslated(&at(1, src1), &one, false));
 }
 
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
-    if source1_untranslated(key.blend[0], ps.is_some_and(|p| p.0.spec.mrt[1].source1())) {
+    let bound: [bool; MAX_RT] = std::array::from_fn(|i| key.colors[i] != hal::Format::UNDEFINED.as_raw());
+    if source1_untranslated(&key.blend, &bound, ps.is_some_and(|p| p.0.spec.mrt[1].source1())) {
         let program = ps.map_or(0, |p| p.1);
         note_source1_untranslated(program);
         return Err(format!("ps {program:#x} blends with source 1, not translated (DS_DUAL_SOURCE)"));
