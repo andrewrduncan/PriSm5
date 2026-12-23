@@ -5031,9 +5031,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if code.is_empty() {
         return Err("empty program".into());
     }
-    if !spec.addresses && (spec.gpu_loads != 0
-        || spec.gpu_res != 0 && (spec.pt_linear || !cfg!(target_os = "macos")))
-    {
+    // (GPU-resolved buffers without addresses take their V# from a draw-time snapshot in the
+    // address block, `mem::paging::rt_vsharp`; not with front end 2's mirror.)
+    if !spec.addresses && (spec.gpu_loads != 0 || spec.gpu_res != 0 && spec.pt_linear) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
@@ -11015,6 +11015,27 @@ pub(crate) mod tests {
         assert_eq!(hooks(&more).1, Vec::<u64>::new());
         // No such access at all.
         assert_eq!(hooks(&[0xbf81_0000]), (false, Vec::new()));
+    }
+
+    /// A GPU-resolved buffer (`Spec::gpu_res`) of a stage without device addresses: a user-data
+    /// V# read through the page table from its draw-time snapshot, with no descriptor (a table
+    /// whose range goes on past a hole in the guest's mappings).
+    #[test]
+    fn a_gpu_resolved_buffer_needs_no_addresses() {
+        // s_buffer_load_dwordx2 s[8:9], s[4:7], 0x10; s_endpgm (the V# in user SGPRs 4-7).
+        let code = crate::decode_program(&[0xf4240202, 0xfa000010, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.len(), 1, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        let bound = translate(&code, &plan, &spec).unwrap();
+        assert!(bound.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(0))));
+        spec.gpu_res = 1;
+        let paged = translate(&code, &plan, &spec).unwrap();
+        assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))), "{:?}", paged.bindings.iter().map(|b| b.kind).collect::<Vec<_>>());
+        spec.pt_linear = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "front end 2's mirror needs addresses");
     }
 
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no
