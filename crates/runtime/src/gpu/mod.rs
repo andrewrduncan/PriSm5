@@ -4319,6 +4319,7 @@ pub fn profile_report() -> String {
     s.push_str(&exec::write_logs_line());
     s.push_str(&exec::f3_regions_line());
     s.push_str(&exec::race_line());
+    s.push_str(&exec::table_watch_line());
     s.push_str(&exec::unordered_mirror_line());
     s.push_str(&forward::status_line());
     s.push_str(&fe2::callers_line());

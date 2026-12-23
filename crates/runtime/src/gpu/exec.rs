@@ -11356,9 +11356,103 @@ struct RaceCheck {
     /// (`cp::CPW_SEQ`).
     cpw: u64,
     cpw_submit: u64,
+    /// A table slot check's placement (`TABLE_PLACES`).
+    place: u8,
 }
 
 static RACE_CHECKS: Mutex<Vec<RaceCheck>> = Mutex::new(Vec::new());
+
+/// `RaceCheck::why` of a table slot check (`DS_TABLE_WATCH`).
+const TABLE_SLOTS: u8 = 8;
+/// How a watched table was bound when recorded.
+const TABLE_PLACES: [&str; 6] = ["in place", "the VRAM mirror", "a batch-start copy", "a video-memory home", "a snapshot", "the page table"];
+/// Table slots compared, of them changed, lines said.
+static TABLE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_TABLE_WATCH=<hex lo>:<hex hi>` (diagnosis, at most 256 KiB): the 32-byte slots of a
+/// table of descriptors in that window, as guest memory held them when a command binding the
+/// table was recorded, once a batch and program, are compared with guest memory at the end of the
+/// batch; one line for each slot that changed between (`check_races`). Whether a title's CPU
+/// fills or replaces the slots a batch's draws read while the batch is in flight (NBA 2K27's
+/// draws reading zero V#s from slots filled in guest memory, 2026-12-23).
+fn table_watch() -> Option<(u64, u64)> {
+    static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| {
+        let v = std::env::var("DS_TABLE_WATCH").ok()?;
+        let (a, b) = v.split_once(':')?;
+        let p = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let (lo, hi) = (p(a)? & !31, p(b)?.next_multiple_of(32));
+        (lo < hi && hi - lo <= 256 << 10).then(|| {
+            crate::info!("gpu: table watch: slots {lo:#x}..{hi:#x} compared between recording and their batch's end");
+            (lo, hi)
+        })
+    })
+}
+
+/// The changed slots of a table slot check, one line each (the first 400 of the run).
+fn table_slot_lines(c: &RaceCheck) {
+    let slots = c.words.len() / 8;
+    TABLE_STATS[0].fetch_add(slots as u64, Ordering::Relaxed);
+    for k in 0..slots {
+        let at = c.base + 32 * k as u64;
+        let was = &c.words[8 * k..8 * k + 8];
+        let now: Vec<u32> = (0..8).map(|j| unsafe { std::ptr::read_volatile((at + 4 * j) as *const u32) }).collect();
+        if now == was {
+            continue;
+        }
+        TABLE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        if TABLE_STATS[2].fetch_add(1, Ordering::Relaxed) >= 400 {
+            continue;
+        }
+        // (A V#'s base: dword 0 and the low half of dword 1.)
+        let base0 = |w: &[u32]| w[0] as u64 | (w[1] as u64 & 0xFFFF) << 32;
+        let hex = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ");
+        crate::info!(
+            "gpu: table slot {at:#x} (shader {:#x}, {}, bound through {}): when recorded at flip {} [{}]{}, at the end of batch {} at flip {} [{}]",
+            c.shader,
+            c.queue,
+            TABLE_PLACES[(c.place as usize).min(5)],
+            c.flip,
+            hex(was),
+            if base0(was) == 0 { " (base 0)" } else { "" },
+            c.seq,
+            super::FRAMES.load(Ordering::Relaxed),
+            hex(&now)
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_table_slot_that_changed_in_flight_is_said() {
+    #[repr(align(32))]
+    struct Slots([u32; 24]);
+    let mut t = Slots([0; 24]);
+    t.0[8..12].copy_from_slice(&[0x8787_cb60, 0x0008_0803, 0x290, 0x3000_5004]);
+    let ptr = t.0.as_mut_ptr();
+    let base = ptr as u64;
+    let words = (0..24).map(|j| unsafe { ptr.add(j).read_volatile() }).collect();
+    let c = RaceCheck { seq: 7, shader: 0x801c_5890_d00, base, words, len: 96, hash: 0, queue: "gpu-gfx".into(), flip: 1, why: TABLE_SLOTS, cpw: 0, cpw_submit: 0, place: 0 };
+    // The third slot filled after recording (a V# of base 0 before), the others as they were.
+    unsafe {
+        ptr.add(16).write_volatile(0xa9f9_f700);
+        ptr.add(17).write_volatile(0x0004_0804);
+    }
+    let before = TABLE_STATS.each_ref().map(|x| x.load(Ordering::Relaxed));
+    table_slot_lines(&c);
+    assert_eq!(TABLE_STATS[0].load(Ordering::Relaxed) - before[0], 3);
+    assert_eq!(TABLE_STATS[1].load(Ordering::Relaxed) - before[1], 1);
+    drop(t);
+}
+
+/// The table watch's status line ("" when off).
+pub fn table_watch_line() -> String {
+    if table_watch().is_none() {
+        return String::new();
+    }
+    let [n, changed, _] = std::array::from_fn(|k| TABLE_STATS[k].load(Ordering::Relaxed));
+    format!("    table watch (DS_TABLE_WATCH): {n} slots compared between recording and their batch's end, {changed} changed\n")
+}
 /// [ranges checked, ranges changed].
 static RACE_STATS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -11480,11 +11574,15 @@ fn check_races(done: u64) {
         due
     };
     for c in due {
-        RACE_STATS[0].fetch_add(1, Ordering::Relaxed);
         let n = c.len;
         if !super::cp::guest_readable(c.base, n) {
             continue;
         }
+        if c.why & TABLE_SLOTS != 0 {
+            table_slot_lines(&c);
+            continue;
+        }
+        RACE_STATS[0].fetch_add(1, Ordering::Relaxed);
         // Small ranges: the first word that changed; larger ones: by hash.
         let (j, was, now, cpw, gpu) = if c.words.is_empty() {
             if race_hash(c.base, n) == c.hash {
@@ -18537,6 +18635,19 @@ impl Exec {
     /// The next submission waits for batch `seq` and its CPU effects: its work may read what
     /// they write.
     #[track_caller]
+    /// `DS_TABLE_WATCH`: the watched slots of [base, base+size), bound for `shader`'s command
+    /// by `place` (`TABLE_PLACES`), taken as guest memory holds them now, once a batch.
+    fn note_table_slots(&mut self, shader: u64, base: u64, size: u64, place: u8) {
+        let Some((lo, hi)) = table_watch() else { return };
+        let (a, e) = (lo.max(base), hi.min(base.saturating_add(size)));
+        let (a, e) = (a.next_multiple_of(32), e & !31);
+        if a >= e || !super::cp::guest_readable(a, e - a) || self.race_pending.iter().any(|c| c.why & TABLE_SLOTS != 0 && c.shader == shader && c.base == a) {
+            return;
+        }
+        let words = (0..(e - a) / 4).map(|j| unsafe { std::ptr::read_volatile((a + 4 * j) as *const u32) }).collect();
+        self.race_pending.push(RaceCheck { seq: 0, shader, base: a, words, len: e - a, hash: 0, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why: TABLE_SLOTS, cpw: 0, cpw_submit: 0, place });
+    }
+
     pub(super) fn submit_behind(&mut self, seq: u64) {
         if seq > self.submit_after {
             self.submit_after = seq;
@@ -25960,6 +26071,7 @@ impl Exec {
                             p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
                             let range = (v.base, size);
                             bound.reads.push(range);
+                            self.note_table_slots(p.addr, v.base, size, 5);
                             if let Some(s) = CP_WRITES.latest(&[range]) {
                                 self.submit_behind(s);
                             }
@@ -26177,6 +26289,10 @@ impl Exec {
                             placement = Placement::PreCopy;
                         }
                         BindClock::mark(&mut clk, 5);
+                        if read_only {
+                            let place = if home.is_some() { 3 } else if pre.is_some() { 2 } else if mirrored.is_some() { 1 } else if snap.is_some() { 4 } else { 0 };
+                            self.note_table_slots(p.addr, base, size, place);
+                        }
                         // Diagnosis: ranges read when the batch executes.
                         if read_only && super::tune::race_checks() && size <= 1 << 28 {
                             self.note_open_read(p.addr, base, size);
@@ -26191,7 +26307,7 @@ impl Exec {
                                 (Vec::new(), race_hash(base, size))
                             };
                             let cpw = super::cp::CPW_SEQ.load(Ordering::Acquire);
-                            self.race_pending.push(RaceCheck { seq: 0, shader: p.addr, base, words, len: size, hash, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why, cpw, cpw_submit: 0 });
+                            self.race_pending.push(RaceCheck { seq: 0, shader: p.addr, base, words, len: size, hash, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why, cpw, cpw_submit: 0, place: 0 });
                         }
                         let snap = snap.or(pre);
                         let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { span(base, size) } else { None };
