@@ -3598,6 +3598,29 @@ fn write_back_refused(newer: bool, kind: bool, bytes: u64, same: bool) -> Option
     }
 }
 
+/// Whether another image [o_base, o_end) holds what is newer in the memory [base, end) of a
+/// GPU-written image last drawn at `mine`: one the GPU wrote, over all of it and drawn after it;
+/// or a texture from guest memory, over any of it (the CPU's bytes live there now).
+fn something_newer(o_gpu: bool, o_base: u64, o_end: u64, o_drawn: u64, base: u64, end: u64, mine: u64) -> bool {
+    if o_gpu {
+        o_base <= base && end <= o_end && o_drawn > mine
+    } else {
+        o_base < end && base < o_end
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_texture_over_the_memory_keeps_its_bytes() {
+    // R3's case: a CPU-streamed texture back at the pool address of a stale block view.
+    assert!(something_newer(false, 0x1000, 0x11000, 0, 0x1000, 0x2000, 50), "a texture over it: no write-back");
+    assert!(something_newer(false, 0x1800, 0x1900, 0, 0x1000, 0x2000, 50), "over a part");
+    assert!(!something_newer(false, 0x2000, 0x3000, 0, 0x1000, 0x2000, 50), "beside it");
+    assert!(something_newer(true, 0x0, 0x3000, 60, 0x1000, 0x2000, 50), "a GPU image over all of it, drawn after");
+    assert!(!something_newer(true, 0x1800, 0x3000, 60, 0x1000, 0x2000, 50), "a GPU image over a part");
+    assert!(!something_newer(true, 0x0, 0x3000, 40, 0x1000, 0x2000, 50), "drawn before it");
+}
+
 /// Whether the guest bytes at `base` (its write-back range `len`) still hash as `base_line` (their
 /// length and `whole_hash` when the image became the GPU's): no baseline, or a range past it, is
 /// not unchanged.
@@ -14926,10 +14949,13 @@ impl Images {
         let k = img.key;
         let end = k.base + img.span.max(img.bytes).max(1);
         let mine = img.used.last_drawn().unwrap_or(0);
-        // (Newer only where it covers all of this one's memory: spans are upper bounds, and over a
-        // part the rest is still this image's.)
+        // (Newer: a GPU-written image written after it over all of its memory (spans are upper
+        // bounds, and over a part the rest is still this image's); or a texture from guest memory
+        // over any of it, whose bytes are the CPU's now even where they hash as the baseline did
+        // (a title streaming the same texture back into a pool address).)
         let newer = self.map.values().any(|o| {
-            o.gpu_written && o.key.base <= k.base && end <= o.key.base + o.span.max(o.bytes).max(1) && o.used.last_drawn().unwrap_or(0) > mine
+            let o_end = o.key.base + o.span.max(o.bytes).max(1);
+            something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
         });
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
         let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && guest_mapped(&k, &t)) && !self.pending_clears.contains_key(&k);
