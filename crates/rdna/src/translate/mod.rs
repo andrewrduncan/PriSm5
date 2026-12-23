@@ -4150,7 +4150,7 @@ fn own_lane_exec(tr: &mut T, ins: &Inst) -> R<()> {
     Ok(())
 }
 
-fn writes_sgpr(p: &Inst, s: u16) -> bool {
+pub(crate) fn writes_sgpr(p: &Inst, s: u16) -> bool {
     use crate::{OP_EXEC_LO, OP_VCC_LO};
     let name = p.base_name().unwrap_or("");
     let pair = |d: u16| s == d || s == d + 1;

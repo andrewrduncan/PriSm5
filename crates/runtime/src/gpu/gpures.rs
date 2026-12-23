@@ -31,7 +31,7 @@ pub fn root_of_ptr(p: &Ptr) -> Option<Root> {
             Ptr::User(k) => Some((*k, Some(*off))),
             other => root_of_ptr(other),
         },
-        Ptr::Pc(_) | Ptr::Pair(..) => None,
+        Ptr::Pc(_) | Ptr::Pair(..) | Ptr::Words(_) => None,
     }
 }
 
@@ -161,6 +161,10 @@ pub fn observe(addr: u64, plan: &Plan, user: &[u32], continues: bool) {
     let st = m.entry(addr).or_insert_with(|| {
         let mut roots: Vec<Root> = Vec::new();
         let mut res = Vec::new();
+        // (As in `draw_roots`.)
+        if plan.words {
+            return State::Refused;
+        }
         for r in plan.resources.iter() {
             match res_roots(r) {
                 Some(v) => res.extend(v),
@@ -269,6 +273,10 @@ thread_local! {
 /// A draw stage's roots: user pointers and the pointers read from them
 /// (None: a descriptor word whose origin the analysis did not follow).
 fn draw_roots(plan: &Plan) -> Option<Vec<Root>> {
+    // (Its addresses are computed, partly from the other stage's user data: only the CPU does that.)
+    if plan.words {
+        return None;
+    }
     let mut res = Vec::new();
     for r in plan.resources.iter() {
         res.extend(res_roots(r)?);
