@@ -8872,7 +8872,12 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     }
     // Linked, the callees' textures may be ones only known as it runs: the program would be
     // refused for them (`calls_guard`), its pass missing, where unlinked it runs (main's form, its
-    // calls skipped). Then it stays unlinked, named once and counted.
+    // calls skipped). Then it stays unlinked, named once and counted. `DS_CALLS_UNLINKED=0`
+    // (diagnosis): such programs are refused as before, linked.
+    static UNLINK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*UNLINK.get_or_init(|| std::env::var("DS_CALLS_UNLINKED").ok().as_deref() != Some("0")) {
+        return (linked, key);
+    }
     let plan = plan_of(spec.stage, addr, &linked, key, spec.user_sgprs, spec.user_base);
     if let Some(n) = calls_guard(&plan) {
         static NAMED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
