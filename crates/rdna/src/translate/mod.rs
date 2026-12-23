@@ -895,14 +895,18 @@ thread_local! {
     static VS_FIRST_LANE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DS_VS_FIRST_LANE=own`: a vertex stage's v_readfirstlane reads the lane's own value
-/// (`T::wave_read_first`). Off by default (an assumption: that the console's wave packing made the
-/// value uniform, as a title reading a table slot from per-vertex data relies on); among the
-/// translator's switches (`trcache::TRANSLATOR_ENV`).
+/// A vertex stage's v_readfirstlane reads the lane's own value (`T::wave_read_first`): what the
+/// console's wave packing gives where the title relies on it making the value uniform per wave.
+/// `DS_VS_FIRST_LANE=subgroup`: the subgroup's first active lane as before (among the translator's
+/// switches, `trcache::TRANSLATOR_ENV`).
 pub fn vs_first_lane_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    VS_FIRST_LANE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_VS_FIRST_LANE").ok().as_deref() == Some("own")))
+    VS_FIRST_LANE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_VS_FIRST_LANE").ok().as_deref() != Some("subgroup")))
 }
+
+/// Vertex-stage first-lane reads translated as the lane's own value this run (`vs_first_lane_own`;
+/// translations loaded from the store not counted).
+pub static VS_OWN_LANE_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -3411,13 +3415,18 @@ impl<'a> T<'a> {
     /// combines the two 32-lane halves through workgroup memory; elsewhere a
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
-        // A vertex stage run as a Vulkan vertex shader under `DS_VS_FIRST_LANE=own`: the lane's own
-        // value. Its subgroups are the driver's packing, not the console's waves: one may hold
-        // vertices of two instances or parts where the title's packing made the value uniform
-        // per wave (a table slot read from per-vertex data), and the second's lanes took the
-        // first's slot. (A mesh stage's workgroup is the console's wave: exact as it is.)
+        // A vertex stage run as a Vulkan vertex shader: the lane's own value. Its subgroups are the
+        // driver's packing, not the console's waves: one may hold vertices of two instances or
+        // parts where the title's packing made the value uniform per wave (a table slot read from
+        // per-vertex data), and the second's lanes took the first's slot: a title's players lost
+        // body parts or vanished (with it 3 launches of 3 whole, without 0 of 2, 2026-12-23). (A
+        // mesh stage's workgroup is the console's wave: exact as it is.) Counted
+        // (`VS_OWN_LANE_SITES`) and named per site; `DS_VS_FIRST_LANE=subgroup`: as before.
         if self.spec.stage == Stage::Vertex && !self.spec.ngg_mesh && vs_first_lane_own() {
-            self.warn(format!("{:#x}: vertex-stage first-lane read: the lane's own value (DS_VS_FIRST_LANE=own)", ins.pc));
+            VS_OWN_LANE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (Named per site, program and pc in its translation's warnings: a title that reads
+            // a first lane to share a value it computed differently per lane would read its own.)
+            self.warn(format!("{:#x}: vertex-stage first-lane read: the lane's own value", ins.pc));
             return Ok(v);
         }
         let u = self.t.u32;
@@ -9190,8 +9199,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A vertex stage's v_readfirstlane under `DS_VS_FIRST_LANE=own` reads the lane's own value (no
-    /// subgroup ballot); off, the subgroup's first active lane as before.
+    /// A vertex stage's v_readfirstlane reads the lane's own value (no subgroup ballot), counted and
+    /// named; with `DS_VS_FIRST_LANE=subgroup` the subgroup's first active lane as before.
     #[test]
     fn a_vertex_stages_first_lane_read_can_take_the_lanes_own_value() {
         // v_readfirstlane_b32 s1, v0; v_mov_b32 v1, s1; exp pos0 v0-v3 done; s_endpgm
@@ -9219,10 +9228,12 @@ pub(crate) mod tests {
             VS_FIRST_LANE_TEST.with(|c| c.set(None));
             o.unwrap()
         };
+        let sites = VS_OWN_LANE_SITES.load(std::sync::atomic::Ordering::Relaxed);
         let own = with(true, &spec);
         spirv_val(&own.spirv).unwrap();
         assert_eq!(ballots(&own.spirv), 0, "the lane's own value");
-        assert!(own.warnings.iter().any(|w| w.contains("own value")));
+        assert!(VS_OWN_LANE_SITES.load(std::sync::atomic::Ordering::Relaxed) > sites, "counted");
+        assert!(own.warnings.iter().any(|w| w.contains("own value")), "named");
         let off = with(false, &spec);
         assert!(ballots(&off.spirv) > 0, "off: the subgroup's first lane");
     }
