@@ -4879,14 +4879,10 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
 /// CMASKs the title wrote over after they were marked drawn: each is a fill more at its next draw.
 pub static CMASK_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `Images::cmask_written_over` on: macOS by default, `DS_CMASK_REARM=1|0` chooses.
+/// `Images::cmask_written_over` on (`DS_CMASK_REARM=0`: off, each CMASK marked once a clear).
 fn cmask_rearm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("DS_CMASK_REARM").ok().as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => cfg!(target_os = "macos"),
-    })
+    *ON.get_or_init(|| std::env::var("DS_CMASK_REARM").map_or(true, |v| v != "0"))
 }
 
 /// The platform tracks no CPU writes to guest memory (macOS: no userfaultfd, and Rosetta 2
@@ -13555,8 +13551,7 @@ impl Images {
     /// marks it again (`cmask_to_expand`). Madden 27 zeroes its interface layer's CMASK with a
     /// compute fill each frame, then reads it to find the tiles its draws touched: with the
     /// marking done once, every later frame's layer read as empty and was never composited (the
-    /// EA intro movie, drawn there, never shown). (macOS by default; `DS_CMASK_REARM=1` elsewhere,
-    /// `=0` off.)
+    /// EA intro movie, drawn there, never shown). (`DS_CMASK_REARM=0`: off.)
     fn cmask_written_over(&mut self, base: u64, len: u64) {
         if !self.htile_cleared.0.is_empty() {
             self.htile_cleared.written_over(base, len);
