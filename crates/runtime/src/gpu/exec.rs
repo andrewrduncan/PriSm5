@@ -6372,25 +6372,11 @@ fn cpu_wait_hold() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CPU_WAIT_HOLD").ok().as_deref() == Some("1"))
 }
 
-/// End-of-pipe interrupts that write nothing (`Exec::raise_after_gpu`), by `DS_RAISE_ORDER`:
-/// 1: later CP writes by the GPU wait until the CPU has raised them, as they do for the CPU's
-/// own writes; 0 (the default): they do not, no guest memory depends on it; 2: nor do they, and
-/// a batch with an interrupt ends its group of submissions, so that it is raised as soon as the
-/// batch's own work is done.
-fn raise_order() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("DS_RAISE_ORDER").ok().as_deref() {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
-    })
-}
-
 /// Whether a batch with `actions` CPU actions, `raises` of them interrupts that write nothing,
 /// changes guest memory from the CPU at its completion: later CP writes by the GPU follow those
 /// changes (`Exec::order_after_cpu`). `fallback`: the CPU stores its write-back.
-fn writes_from_cpu(actions: usize, raises: usize, fallback: bool, order: u8) -> bool {
-    fallback || actions > if order == 1 { 0 } else { raises }
+fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
+    fallback || actions > raises
 }
 
 #[cfg(test)]
@@ -6400,16 +6386,12 @@ mod raise_order_tests {
     #[test]
     fn only_interrupts_leave_later_gpu_writes_free() {
         // An interrupt alone changes no memory: the card must not wait for the CPU to raise it.
-        assert!(!writes_from_cpu(1, 1, false, 0));
-        assert!(!writes_from_cpu(1, 1, false, 2));
-        assert!(!writes_from_cpu(0, 0, false, 0));
+        assert!(!writes_from_cpu(1, 1, false));
+        assert!(!writes_from_cpu(0, 0, false));
         // A CP write by the CPU in the same batch, or a write-back it stores, still orders them.
-        assert!(writes_from_cpu(2, 1, false, 0));
-        assert!(writes_from_cpu(1, 0, false, 0));
-        assert!(writes_from_cpu(1, 1, true, 0));
-        // `DS_RAISE_ORDER=1`: as every CPU action.
-        assert!(writes_from_cpu(1, 1, false, 1));
-        assert!(!writes_from_cpu(0, 0, false, 1));
+        assert!(writes_from_cpu(2, 1, false));
+        assert!(writes_from_cpu(1, 0, false));
+        assert!(writes_from_cpu(1, 1, true));
     }
 }
 
@@ -18555,8 +18537,7 @@ impl Exec {
             actions.insert(0, Box::new(move || super::fe2::store_fallback(f)));
             id
         });
-        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize, raises, fb_id.is_some(), raise_order());
-        let awaited = awaited || (raises > 0 && raise_order() == 2);
+        let from_cpu = writes_from_cpu(actions.len() - fb_id.is_some() as usize, raises, fb_id.is_some());
         let has_actions = has_actions || fb_id.is_some();
         if pre_on_c && !self.fe2_up.is_empty() {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
@@ -22397,7 +22378,7 @@ impl Exec {
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
-            if writes_from_cpu(1, raise as usize, false, raise_order()) {
+            if writes_from_cpu(1, raise as usize, false) {
                 self.cpu_action_seq = seq;
             }
             if let Some(w) = write {
