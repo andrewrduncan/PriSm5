@@ -8736,6 +8736,23 @@ fn pc_census(addr: u64, stage: impl std::fmt::Debug, insts: &[rdna::Inst]) {
     crate::info!("pc census: {stage:?} shader {addr:#x}: {} instructions, {} sites{saved}\n    {}", insts.len(), lines.len(), lines.join("\n    "));
 }
 
+/// A thread's copy of the programs that read their data on the GPU follows the shared set: a
+/// program put in later is seen at the next ask, by its code hash, whatever its address.
+#[test]
+fn a_new_data_waiter_is_seen_by_threads_that_asked_before() {
+    let code = 0x5eed_da7a_0000_0001;
+    let other = 0x5eed_da7a_0000_0002;
+    assert!(!data_waiter(code) && !data_waiter(other));
+    DATA_WAITERS.write().insert(code, 0x1000);
+    DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(data_waiter(code) && !data_waiter(other));
+    // (Another thread's first ask finds it too.)
+    assert!(std::thread::spawn(move || data_waiter(code)).join().unwrap());
+    DATA_WAITERS.write().remove(&code);
+    DATA_WAITERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(!data_waiter(code));
+}
+
 #[test]
 fn a_plan_goes_by_its_key() {
     let (code, users, base) = (0x1234_5678_9abc_def0u64, 16u16, 8u16);
