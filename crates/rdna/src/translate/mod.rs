@@ -391,7 +391,8 @@ pub struct Spec {
     /// the first one do (8192 / n slots per instance; n 0 counts as 1). With
     /// [`DUMP_POS`] in n, at a position export: only the exported position,
     /// four dwords per slot, 64 vertex slots per instance (n & !DUMP_POS
-    /// instances, up to 16384).
+    /// instances, up to 16384); there a first index of `u32::MAX` takes any vertex, its slot
+    /// the index's low bits.
     pub dump: Option<(u32, [u32; 3])>,
     /// The loop-and-switch dispatcher instead of structured control flow:
     /// for every program, or for programs with loops only (A/B comparisons).
@@ -9014,9 +9015,15 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
     let bt = tr.t.bool_;
     let (Some(buf), Some((vi, ii))) = (tr.dump_buf, tr.vertex_ids) else { return Ok(()) };
     let count = (g[2] & !DUMP_POS).clamp(1, DUMP_DWORDS / 4 / DUMP_POS_VERTICES);
-    let first = tr.u(g[0]);
-    let v = e(tr.b.i_sub(u, None, vi, first))?;
     let pn = tr.u(DUMP_POS_VERTICES);
+    let v = if g[0] == u32::MAX {
+        // (Any vertex, by its index's low bits: meshes that share one buffer start far into it.)
+        let low = tr.u(DUMP_POS_VERTICES - 1);
+        e(tr.b.bitwise_and(u, None, vi, low))?
+    } else {
+        let first = tr.u(g[0]);
+        e(tr.b.i_sub(u, None, vi, first))?
+    };
     let inside = e(tr.b.u_less_than(bt, None, v, pn))?;
     let inst = tr.u(g[1]);
     let k = e(tr.b.i_sub(u, None, ii, inst))?;
@@ -9030,7 +9037,13 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
         let base = e(tr.b.i_mul(u, None, slot, four))?;
         let z = tr.u(0);
         for c in 0..4u32 {
-            let val = tr.vreg(ins.exp_src(c as usize) as u32)?;
+            let mut val = tr.vreg(ins.exp_src(c as usize) as u32)?;
+            if c == 3 {
+                // (A w of 0 as -0: a vertex at all zeros is not an empty slot.)
+                let (z, neg) = (tr.u(0), tr.u(0x8000_0000));
+                let none = e(tr.b.i_equal(bt, None, val, z))?;
+                val = e(tr.b.select(u, None, none, neg, val))?;
+            }
             let kk = tr.u(c);
             let i = e(tr.b.i_add(u, None, base, kk))?;
             let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
