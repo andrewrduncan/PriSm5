@@ -176,6 +176,15 @@ mod tests {
         }
     }
 
+    /// The upper half of a 128-bit T# (MIMG R128) is 0: one layer from the first, no metadata, and
+    /// the levels LAST_LEVEL names (MAX_MIP is 0: `images`' layout then goes by LAST_LEVEL).
+    #[test]
+    fn a_128_bit_tsharp() {
+        let t = Tsharp::decode(&[0xaaca3800, 0xcb100000, 0x001fc01f, 0x90570b6c, 0, 0, 0, 0]);
+        assert_eq!((t.width, t.height, t.depth, t.base_array), (128, 128, 1, 0));
+        assert_eq!((t.last_level, t.max_mip, t.metadata()), (7, 0, None));
+    }
+
     #[test]
     fn tsharp_metadata() {
         // A 3840x2160 RGBA16F target read back compressed, and an image without metadata.
