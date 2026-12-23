@@ -2297,7 +2297,10 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va: hal::buffer_address(zero), lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
+        let zero_va = hal::buffer_address(zero);
+        // (Two starts' logs say whether the driver gave the same address, issue #7.)
+        crate::info!("gpu: zero page made ({} KiB; device address {zero_va:#x})", ZERO_PAGE_BYTES >> 10);
+        Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
     })
 }
 

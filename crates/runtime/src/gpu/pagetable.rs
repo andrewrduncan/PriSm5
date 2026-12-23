@@ -387,7 +387,8 @@ fn table() -> Option<&'static Table> {
                 hal::destroy_fence(fence);
                 hal::destroy_cmd_pool(pool);
             }
-            crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages)", BYTES >> 20, PT_BASE, PT_END, PAGE >> 10);
+            // (The device address too: two starts' logs say whether the driver gave the same, issue #7.)
+            crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages; device address {va:#x})", BYTES >> 20, PT_BASE, PT_END, PAGE >> 10);
             Some(Table { buf, va, feedback: fptr as *mut u32 })
         })
         .as_ref()
