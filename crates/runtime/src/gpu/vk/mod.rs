@@ -3,6 +3,7 @@
 #[cfg(target_os = "linux")]
 pub mod clocks;
 pub mod defer;
+pub mod pushkeep;
 pub mod hostmem;
 #[cfg(target_os = "linux")]
 pub mod image_export;
@@ -1559,6 +1560,8 @@ fn init_inner() -> Result<(), String> {
         crate::gpu::upscale::device_created(&instance, pdev, &device, qf, host_q);
         // Its command functions go through deferred recording's (`defer`).
         let device = defer::install(device);
+        // (Above it, the pushes and begins that unsettle pushed start values: `pushkeep`.)
+        let device = pushkeep::install(device);
         init_stage(4);
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",

@@ -5138,9 +5138,8 @@ impl Exec {
                     None => [base_vertex as u32, a.count, a.first_instance, group | mode],
                 };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                // (With pushed bases the layout's one range has the pixel stage too: a push names it.)
-                let stages = if super::pushed_bases().is_some() { hal::ShaderStages::MESH | hal::ShaderStages::FRAGMENT } else { hal::ShaderStages::MESH };
-                hal::Cmd::raw(cmd).push_constants(layout, stages, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
+                // (With pushed bases the shared range, and the bases kept, `super::push_translated_at`.)
+                super::push_translated_at(cmd, layout, hal::ShaderStages::MESH, rdna::translate::mesh::NGG_PUSH_OFFSET, &bytes);
                 match gpu_args {
                     Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
                     None => hal::Cmd::raw(cmd).draw_mesh_tasks(a.count.div_ceil(group), a.instances.max(1), 1),

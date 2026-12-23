@@ -2325,6 +2325,8 @@ pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
     Some(BYTES.get_or_init(|| {
         let a = [zero_page_address(), super::pagetable::address(), super::resident::mirror_address()];
         crate::info!("gpu: base addresses pushed to programs: zero page {:#x}, page table {:#x}, mirror {:#x}", a[0], a[1], a[2]);
+        #[cfg(gpu_vulkan)]
+        super::vk::pushkeep::activate();
         bases_bytes(a)
     }))
 }
@@ -2338,15 +2340,60 @@ fn bases_bytes(a: [u64; 3]) -> [u8; 24] {
 }
 
 /// A translated pipeline's push constants from byte 0: `head` (its SGPR data offsets or table
-/// offset) and, where the bases are pushed, them too, in one call over the layout's one range
-/// (zeros between): `stages` must then be all the layout's stages. Our own kernels push over the
-/// same bytes with their layouts, so this goes with every translated dispatch and draw.
+/// offset), and where the bases are pushed and `cmd` hasn't them now, the bases too, in one call
+/// (zeros between). Every translated layout has the same one range (`bases_range`), so bases
+/// pushed once stay through every translated bind and draw of the command buffer; they go again
+/// only after another layout's push or a new begin (`vk::pushkeep`). Each push names the range's
+/// stages (`shared_stages`), whatever `stages` the caller's layout runs.
 pub(super) fn push_translated(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, stages: hal::ShaderStages, head: &[u8]) {
     match pushed_bases() {
-        Some(b) => hal::Cmd::raw(cmd).push_constants(layout, stages, 0, &with_bases(head, b)),
+        Some(b) => push_with_bases(cmd, layout, head, b),
         None if !head.is_empty() => hal::Cmd::raw(cmd).push_constants(layout, stages, 0, head),
         None => {}
     }
+}
+
+#[cfg(gpu_vulkan)]
+fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &[u8; 24]) {
+    use super::vk::pushkeep;
+    let stages = shared_stages();
+    pushkeep::ours(|| {
+        if !pushkeep::valid(cmd) {
+            hal::Cmd::raw(cmd).push_constants(layout, stages, 0, &with_bases(head, b));
+            pushkeep::set_valid(cmd);
+            BASE_PUSHES[0].fetch_add(1, Ordering::Relaxed);
+        } else if !head.is_empty() {
+            hal::Cmd::raw(cmd).push_constants(layout, stages, 0, head);
+            BASE_PUSHES[1].fetch_add(1, Ordering::Relaxed);
+        }
+    })
+}
+
+#[cfg(not(gpu_vulkan))]
+fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &[u8; 24]) {
+    hal::Cmd::raw(cmd).push_constants(layout, shared_stages(), 0, &with_bases(head, b));
+}
+
+/// A translated push at `offset` past the head (a mesh stage's draw words): it keeps the bases.
+pub(super) fn push_translated_at(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, stages: hal::ShaderStages, offset: u32, bytes: &[u8]) {
+    if pushed_bases().is_none() {
+        hal::Cmd::raw(cmd).push_constants(layout, stages, offset, bytes);
+        return;
+    }
+    #[cfg(gpu_vulkan)]
+    super::vk::pushkeep::ours(|| hal::Cmd::raw(cmd).push_constants(layout, shared_stages(), offset, bytes));
+    #[cfg(not(gpu_vulkan))]
+    hal::Cmd::raw(cmd).push_constants(layout, shared_stages(), offset, bytes);
+}
+
+/// Pushes with the bases [the bases themselves, heads alone after them] (the status line).
+pub static BASE_PUSHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The stages of every translated layout's one range: compute, vertex, pixel and, where the
+/// device has them, mesh.
+pub(super) fn shared_stages() -> hal::ShaderStages {
+    let s = hal::ShaderStages::COMPUTE | hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT;
+    if hal::caps().mesh_shader { s | hal::ShaderStages::MESH } else { s }
 }
 
 fn with_bases(head: &[u8], b: &[u8; 24]) -> [u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize] {
@@ -2357,11 +2404,13 @@ fn with_bases(head: &[u8], b: &[u8; 24]) -> [u8; rdna::translate::PUSH_BYTES_WIT
     all
 }
 
-/// A translated pipeline layout's push-constant ranges where the bases are pushed: one range of
-/// all its stages over [`rdna::translate::PUSH_BYTES_WITH_BASES`] bytes (a layout names a stage in
-/// one range only). None: the session doesn't push them.
-pub(super) fn bases_range(stages: hal::ShaderStages) -> Option<[hal::PushRange; 1]> {
-    rdna::translate::base_push().map(|_| [hal::PushRange { stages, offset: 0, size: rdna::translate::PUSH_BYTES_WITH_BASES }])
+/// A translated pipeline layout's push-constant ranges where the bases are pushed: the same one
+/// range in every translated layout, compute and graphics alike (`shared_stages`, over
+/// [`rdna::translate::PUSH_BYTES_WITH_BASES`] bytes), so all of them are compatible for push
+/// constants and the bases survive every change of translated pipeline. None: the session doesn't
+/// push them.
+pub(super) fn bases_range(_stages: hal::ShaderStages) -> Option<[hal::PushRange; 1]> {
+    rdna::translate::base_push().map(|_| [hal::PushRange { stages: shared_stages(), offset: 0, size: rdna::translate::PUSH_BYTES_WITH_BASES }])
 }
 
 fn fixed() -> &'static Fixed {
@@ -8499,12 +8548,13 @@ fn push_sgpr_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, stages: hal
         }
     }
     // (The SGPR push constant ranges: compute 4 bytes, the vertex and pixel stages 8; a mesh
-    // layout's pixel stage 8 too, its mesh stage's words elsewhere. With pushed bases one range
-    // of all the layout's stages, pushed whether or not a stage reads its offset.)
+    // layout's pixel stage 8 too, its mesh stage's words elsewhere. With pushed bases the shared
+    // range: the head only when a stage reads its offset, the bases only when the command buffer
+    // hasn't them, `push_translated`.)
     if !any && pushed_bases().is_none() {
         return;
     }
-    let n = if stages == hal::ShaderStages::COMPUTE { 4 } else { 8 };
+    let n = if !any { 0 } else if stages == hal::ShaderStages::COMPUTE { 4 } else { 8 };
     let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) };
     let stages = if pushed_bases().is_some() || stages == hal::ShaderStages::COMPUTE { stages } else { hal::ShaderStages::VERTEX | hal::ShaderStages::FRAGMENT };
     push_translated(cmd, layout, stages, bytes);
