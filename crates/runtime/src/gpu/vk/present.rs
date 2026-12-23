@@ -376,7 +376,9 @@ pub enum Source {
     /// An image in TRANSFER_SRC_OPTIMAL-compatible state; `layout` is its current layout; `hdr`:
     /// its values are HDR10 (PQ-encoded BT.2020, the title's HDR output); `buffer`: the display
     /// buffer it shows (its guest address; frame generation finds the frame by it), 0 none.
-    Image { image: vk::Image, format: vk::Format, layout: vk::ImageLayout, width: u32, height: u32, hdr: bool, buffer: u64 },
+    /// `shown_as`: the format its bits are shown in where the display buffer's channel order is
+    /// another than the image's (`gpu::present::swapped_order`).
+    Image { image: vk::Image, format: vk::Format, shown_as: Option<vk::Format>, layout: vk::ImageLayout, width: u32, height: u32, hdr: bool, buffer: u64 },
     /// Linear BGRA8 pixels.
     Pixels { data: Vec<u8>, width: u32, height: u32 },
 }
@@ -1215,16 +1217,16 @@ pub fn present(src: Source) -> bool {
         c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         let dst = p.images[idx as usize];
         barrier(c, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let (src_img, src_format, src_layout, sw, sh) = match src {
-            Source::Image { image, format, layout, width, height, .. } => {
+        let (src_img, src_format, shown_as, src_layout, sw, sh) = match src {
+            Source::Image { image, format, shown_as, layout, width, height, .. } => {
                 // GENERAL images are blitted in place (after a barrier that
                 // makes earlier GPU writes visible).
                 let to = if layout == vk::ImageLayout::GENERAL { layout } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL };
                 barrier(c, cmd, image, layout, to);
-                (image, format, layout, width, height)
+                (image, format, shown_as, layout, width, height)
             }
             Source::Pixels { data, width, height } => match upload_pixels(p, cmd, &data, width, height) {
-                Ok(img) => (img, vk::Format::B8G8R8A8_SRGB, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
+                Ok(img) => (img, vk::Format::B8G8R8A8_SRGB, None, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
                 Err(e) => {
                     crate::error!("present upload: {e}");
                     c.device.end_command_buffer(cmd).ok();
@@ -1235,8 +1237,9 @@ pub fn present(src: Source) -> bool {
         let mut blit_layout = if src_layout == vk::ImageLayout::GENERAL { src_layout } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL };
         // The display shows the values the buffer stores (the console's scan-out): an sRGB frame
         // is copied bit for bit into its UNORM format first, since a blit from an sRGB image
-        // decodes it and the UNORM swapchain would show the decoded values.
-        let (src_img, src_format) = match stored_values_format(src_format) {
+        // decodes it and the UNORM swapchain would show the decoded values. The same copy gives a
+        // frame the display buffer's channel order (`shown_as`).
+        let (src_img, src_format) = match bits_format(src_format, shown_as) {
             Some(unorm) => match raw_image(p, f, unorm, sw, sh) {
                 Ok(raw) => {
                     barrier(c, cmd, raw, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -1255,7 +1258,7 @@ pub fn present(src: Source) -> bool {
                 }
                 Err(e) => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| crate::warn!("present: no {sw}x{sh} image for an sRGB frame's stored values ({e}): shown decoded"));
+                    ONCE.call_once(|| crate::warn!("present: no {sw}x{sh} image for the frame's stored values ({e}): shown in the image's own format"));
                     (src_img, src_format)
                 }
             },
@@ -1554,7 +1557,16 @@ fn stored_values_format(f: vk::Format) -> Option<vk::Format> {
     })
 }
 
-/// The image an sRGB frame's bits are copied into (`stored_values_format`), made or remade on
+/// The format a frame's bits are copied into before the blit: its stored values, in the display
+/// buffer's channel order (`shown_as`) where that is another; None: no copy needed.
+fn bits_format(f: vk::Format, shown_as: Option<vk::Format>) -> Option<vk::Format> {
+    match shown_as {
+        Some(s) => Some(stored_values_format(s).unwrap_or(s)),
+        None => stored_values_format(f),
+    }
+}
+
+/// The image a frame's bits are copied into (`bits_format`), made or remade on
 /// demand like the halving chain's.
 unsafe fn raw_image(p: &mut Presenter, current: usize, format: vk::Format, w: u32, h: u32) -> Result<vk::Image, String> {
     let c = ctx();
@@ -1691,6 +1703,11 @@ mod tests {
         assert_eq!(super::stored_values_format(F::R8G8B8A8_SRGB), Some(F::R8G8B8A8_UNORM));
         assert_eq!(super::stored_values_format(F::A2B10G10R10_UNORM_PACK32), None);
         assert_eq!(super::stored_values_format(F::B8G8R8A8_UNORM), None);
+        // The display's channel order goes before the image's own, never as an sRGB format.
+        assert_eq!(super::bits_format(F::A2B10G10R10_UNORM_PACK32, Some(F::A2R10G10B10_UNORM_PACK32)), Some(F::A2R10G10B10_UNORM_PACK32));
+        assert_eq!(super::bits_format(F::R8G8B8A8_SRGB, Some(F::B8G8R8A8_SRGB)), Some(F::B8G8R8A8_UNORM));
+        assert_eq!(super::bits_format(F::A2B10G10R10_UNORM_PACK32, None), None);
+        assert_eq!(super::bits_format(F::R8G8B8A8_SRGB, None), Some(F::R8G8B8A8_UNORM));
     }
 
     #[test]
