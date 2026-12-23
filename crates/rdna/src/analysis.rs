@@ -116,10 +116,50 @@ pub struct Words {
 impl Words {
     pub fn new(lo: Prov, hi: Prov) -> Words {
         use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
+        // (A hasher of its own: the number feeds the plans' stored keys, and std's
+        // DefaultHasher is not promised to stay the same across toolchains. R2, 2026-12-23.)
+        let mut h = StableHasher(0);
         lo.hash(&mut h);
         hi.hash(&mut h);
         Words { words: [lo, hi], hash: h.finish() }
+    }
+}
+
+/// FxHash's step written out (the word rotated, mixed in, multiplied), little-endian bytes in
+/// 8-byte words: the same numbers on every toolchain, for hashes that are stored.
+pub struct StableHasher(pub u64);
+
+impl StableHasher {
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for StableHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(b));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.add(v as u64);
+    }
+    fn write_u16(&mut self, v: u16) {
+        self.add(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
     }
 }
 
@@ -4157,6 +4197,12 @@ fn computed_words_hash_once_and_compare_by_their_hash_first() {
     assert_eq!(a, b);
     assert_eq!(hash_of(&a), hash_of(&b));
     assert_ne!(a, c);
+    // (The stored hasher's numbers are pinned: they must not move with the toolchain.)
+    let mut h = StableHasher(0);
+    h.write_u64(1);
+    h.write_u32(2);
+    h.write(b"abc");
+    assert_eq!(h.finish(), 0x3781_81c8_d1c8_2ddc);
     let Ptr::Words(w) = &a else { unreachable!() };
     assert_eq!(w[1], Prov::Const(0x10), "the words read as before");
 }
