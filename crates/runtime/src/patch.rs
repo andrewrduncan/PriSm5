@@ -207,7 +207,7 @@ impl<'a> Patcher<'a> {
     /// The instructions after `ins` that a 5-byte jump in its place covers too, `code` being its
     /// function's at `ip`. Madden 27's stack guards read `fs:[rbx]` in four bytes and store the
     /// value, or compare it and branch. Refused: calls (their return address would lie in the
-    /// trampoline), jumps and returns, another FS access, and a function with a branch to one of
+    /// trampoline), jumps and returns, a syscall (it is made a trap in its place), another FS access, and a function with a branch to one of
     /// the covered instructions.
     fn followers(ins: &Instruction, code: &[u8], ip: u64) -> Result<Vec<Instruction>, String> {
         let mut after: Vec<Instruction> = Vec::new();
@@ -215,7 +215,7 @@ impl<'a> Patcher<'a> {
         let mut dec = Decoder::with_ip(64, &code[(ins.next_ip() - ip) as usize..], ins.next_ip(), DecoderOptions::NONE);
         while end(&after) < ins.ip() + 5 {
             let i = if dec.can_decode() { dec.decode() } else { Instruction::default() };
-            if i.is_invalid() || !matches!(i.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch) || i.segment_prefix() == Register::FS || has_fs_mem(&i) {
+            if i.is_invalid() || !matches!(i.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch) || i.mnemonic() == Mnemonic::Syscall || i.segment_prefix() == Register::FS || has_fs_mem(&i) {
                 return Err(format!("{} bytes: too short for a jump, and the next instruction cannot be moved", ins.len()));
             }
             after.push(i);
@@ -607,7 +607,9 @@ mod linux_tests {
             let mut p = Patcher { image: &mut image, base: 0x10000, tls_slot_disp: teb_tls_slot_offset(0), tramp_base: 0x20000, tramp: &mut tramp, tramp_used: 0 };
             let mut stats = PatchStats::default();
             p.patch_functions(&[(0, code.len() as u64)], &mut stats);
-            assert_eq!(image, code);
+            assert_eq!(stats.fs_tramp, 0);
+            // (A syscall is a trap in its place.)
+            assert!(image == code || stats.syscalls == [4]);
             stats.fs_unknown.len()
         };
         // jne to the store behind mov rax,fs:[rbx]; a return and a call behind it; the end of the function.
@@ -615,6 +617,7 @@ mod linux_tests {
         assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03, 0xc3]), 1);
         assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03, 0xe8, 0, 0, 0, 0, 0xc3]), 1);
         assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03]), 1);
+        assert_eq!(left(&[0x64, 0x48, 0x8b, 0x03, 0x0f, 0x05, 0xc3]), 1); // syscall
     }
 
     #[test]
