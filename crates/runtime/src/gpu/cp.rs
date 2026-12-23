@@ -8107,6 +8107,9 @@ impl Cp {
             // after earlier work: GPU work is already ordered by barriers, so
             // only a following CP memory write has to wait (see `fence`).
             Op::Sync(sync) => {
+                // (An occlusion-counter dump orders no later work: its own write goes after what is
+                // recorded, `Exec::gpu_cp_counters`.)
+                let orders = !matches!(sync, IrSync::Event { counters: Some(_), .. }) || !super::exec::late_labels_on();
                 self.fence_pending = true;
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
@@ -8117,7 +8120,7 @@ impl Cp {
                     }
                     _ => 64,
                 };
-                if let Some(e) = self.exec.as_mut() {
+                if let Some(e) = self.exec.as_mut().filter(|_| orders) {
                     e.note_sync();
                 }
             }
