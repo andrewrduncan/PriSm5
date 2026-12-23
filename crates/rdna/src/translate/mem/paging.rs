@@ -7,6 +7,10 @@ pub(in crate::translate) fn page_table(tr: &mut T) -> R<Word> {
     if let Some(a) = crate::translate::fixed_addresses().filter(|_| !tr.spec.pt_linear) {
         return Ok(tr.u64c(a.table));
     }
+    // (Pushed: the table's, or under `pt_linear` the mirror's, which the header holds there.)
+    if let Some([_, table, mirror]) = tr.bases {
+        return Ok(if tr.spec.pt_linear { mirror } else { table });
+    }
     match tr.pt_addr {
         Some(p) => Ok(p),
         None => {
@@ -22,6 +26,9 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
     if let Some(a) = crate::translate::fixed_addresses() {
         return Ok(tr.u64c(a.mirror));
     }
+    if let Some([_, _, mirror]) = tr.bases {
+        return Ok(mirror);
+    }
     let u64t = tr.t.u64;
     let off = tr.u64c(crate::translate::PT_MIRROR);
     let a = e(tr.b.i_add(u64t, None, pt, off))?;
@@ -35,6 +42,9 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
 pub(in crate::translate) fn zero_page(tr: &mut T) -> R<Word> {
     if let Some(a) = crate::translate::fixed_addresses() {
         return Ok(tr.u64c(a.zero));
+    }
+    if let Some([zero, _, _]) = tr.bases {
+        return Ok(zero);
     }
     match tr.zero_addr {
         Some(z) => Ok(z),

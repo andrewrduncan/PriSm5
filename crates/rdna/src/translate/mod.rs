@@ -1222,6 +1222,11 @@ impl Spec {
         if let Some(a) = fixed_addresses() {
             (0x4649_5841u32, a, address_checks()).hash(state);
         }
+        // (Where they're pushed: the layout, not an address, so one key serves every start; and
+        // the long programs' way, which depends on the driver.)
+        if let Some(b) = base_push() {
+            (0x4250_5348u32, BASE_PUSH_OFFSET, b).hash(state);
+        }
         if self.bvh_hw {
             0x4256_4857u32.hash(state);
             bvh::paths().hash(state);
@@ -1590,6 +1595,50 @@ pub fn set_fixed_addresses(a: FixedAddresses) {
 /// says of them.
 pub fn has_fixed_addresses() -> bool {
     FIXED_ADDRESSES.get().is_some()
+}
+
+/// Bytes of a program's push constants that hold the zero page's, the page table's and the
+/// mirror's device addresses, in that order, where the session pushes them ([`set_base_push`]).
+pub const BASE_PUSH_OFFSET: u32 = 32;
+pub const BASE_PUSH_BYTES: u32 = 24;
+/// The push-constant bytes a translated pipeline's layout covers where bases are pushed (one range
+/// with all its stages: a layout names a stage in one range only).
+pub const PUSH_BYTES_WITH_BASES: u32 = BASE_PUSH_OFFSET + BASE_PUSH_BYTES;
+
+/// How the session hands programs the three base addresses where they aren't fixed: as start values,
+/// pushed with every translated dispatch and draw ([`BASE_PUSH_OFFSET`]). Programs then hold no
+/// address and their keys none, so one translation serves every start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BasePush {
+    /// Long programs ([`FRESH_HEADER_INSTS`]) read them anew from the header at each use instead
+    /// (RADV: a start value lives in a register its compiler may spill and can't make anew).
+    pub long_from_header: bool,
+}
+
+static BASE_PUSH: std::sync::OnceLock<BasePush> = std::sync::OnceLock::new();
+
+/// Has programs take the base addresses from push constants (part of every program's key). Once,
+/// before the first translation; not with fixed addresses, which take precedence.
+pub fn set_base_push(b: BasePush) {
+    let _ = BASE_PUSH.set(b);
+}
+
+/// The session's pushed bases, if any (never with fixed addresses).
+pub fn base_push() -> Option<BasePush> {
+    #[cfg(test)]
+    if let Some(b) = TEST_BASE_PUSH.with(|c| c.get()) {
+        return b;
+    }
+    if FIXED_ADDRESSES.get().is_some() {
+        return None;
+    }
+    BASE_PUSH.get().copied()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's session setting for [`base_push`] on its own thread (Some(None): none).
+    static TEST_BASE_PUSH: std::cell::Cell<Option<Option<BasePush>>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn fixed_addresses() -> Option<FixedAddresses> {
@@ -2365,6 +2414,9 @@ pub(crate) struct T<'a> {
     /// Such a read is being made.
     pub volatile_data: bool,
     pub zero_addr: Option<Word>,
+    /// The zero page's, the page table's and the mirror's device addresses as pushed
+    /// ([`set_base_push`]), loaded in the entry block.
+    pub bases: Option<[Word; 3]>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
     /// [`BVH_SET`]'s import, once an instruction uses it.
@@ -4929,6 +4981,69 @@ fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<
     Ok(out)
 }
 
+/// Whether this program takes the base addresses from its push constants ([`set_base_push`]).
+fn uses_pushed_bases(tr: &T) -> bool {
+    base_push().is_some_and(|b| !(tr.fresh_header && b.long_from_header))
+}
+
+/// Declares the program's one push-constant block (an entry point may use one): a u32 at byte
+/// `word` when given; with pushed bases, a mesh stage's four draw words at
+/// [`mesh::NGG_PUSH_OFFSET`] (members 0-3, read by `mesh::ngg_to_mesh`, which keeps this block)
+/// and the three base addresses at [`BASE_PUSH_OFFSET`], loaded into `tr.bases`. Returns the
+/// u32's value. Call in the entry block.
+fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
+    let bases = uses_pushed_bases(tr);
+    let ngg = bases && tr.spec.ngg_mesh;
+    if ngg && word.is_some() {
+        return Err("a mesh stage's push constants with an SGPR data offset".into());
+    }
+    let (u32t, u64t) = (tr.t.u32, tr.t.u64);
+    // (Members in increasing offset order.)
+    let mut members: Vec<(Word, u32)> = Vec::new();
+    if let Some(w) = word {
+        members.push((u32t, w));
+    }
+    if ngg {
+        members.extend((0..4).map(|k| (u32t, mesh::NGG_PUSH_OFFSET + 4 * k)));
+    }
+    let first_base = members.len() as u32;
+    if bases {
+        members.extend((0..3).map(|k| (u64t, BASE_PUSH_OFFSET + 8 * k)));
+    }
+    if members.is_empty() {
+        return Ok(None);
+    }
+    // (A struct type of its own: rspirv merges identical ones, and the offsets are this stage's.)
+    let st = tr.b.id();
+    tr.b.type_struct_id(Some(st), members.iter().map(|m| m.0));
+    tr.b.decorate(st, Decoration::Block, []);
+    for (k, &(_, off)) in members.iter().enumerate() {
+        tr.b.member_decorate(st, k as u32, Decoration::Offset, [Operand::LiteralBit32(off)]);
+    }
+    let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+    let var = tr.global_var(pt, StorageClass::PushConstant);
+    let value = match word {
+        Some(_) => {
+            let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u32t);
+            let z = tr.u(0);
+            let p = e(tr.b.access_chain(pu, None, var, [z]))?;
+            Some(e(tr.b.load(u32t, None, p, None, []))?)
+        }
+        None => None,
+    };
+    if bases {
+        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
+        let mut v = [0; 3];
+        for (k, slot) in v.iter_mut().enumerate() {
+            let i = tr.u(first_base + k as u32);
+            let p = e(tr.b.access_chain(pu, None, var, [i]))?;
+            *slot = e(tr.b.load(u64t, None, p, None, []))?;
+        }
+        tr.bases = Some(v);
+    }
+    Ok(value)
+}
+
 fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
@@ -5215,6 +5330,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         check_addresses: code.len() >= fresh_header_insts() && (fixed_addresses().is_none() || address_checks()),
         volatile_data: false,
         zero_addr: None,
+        bases: None,
         bvh_fn: None,
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
@@ -5624,16 +5740,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if spec.batched && spec.stage == Stage::Compute {
         // The table's offset (push constant byte 0), this workgroup's entry:
         // its command's SGPR data offset and its x within that command.
-        let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
-        tr.b.decorate(st, Decoration::Block, []);
-        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
-        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
-        let var = tr.global_var(pt, StorageClass::PushConstant);
-        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
+        let pc = push_block(&mut tr, Some(0))?.ok_or("no push constant")?;
         let z = tr.u(0);
-        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
-        let pc = e(tr.b.load(tr.t.u32, None, p, None, []))?;
         let wid = tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None);
         let w = e(tr.b.load(tr.t.v3u, None, wid, None, []))?;
         let gx = e(tr.b.composite_extract(tr.t.u32, None, w, [0]))?;
@@ -5661,16 +5769,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         // draw's entry by its draw index (DrawParameters is core in SPIR-V
         // 1.3): its SGPR data offset, and the pixel stage's for the varying.
         tr.b.capability(Capability::DrawParameters);
-        let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
-        tr.b.decorate(st, Decoration::Block, []);
-        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
-        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
-        let var = tr.global_var(pt, StorageClass::PushConstant);
-        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
-        let z = tr.u(0);
-        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
-        let pc = e(tr.b.load(tr.t.u32, None, p, None, []))?;
+        let pc = push_block(&mut tr, Some(0))?.ok_or("no push constant")?;
         let dv = tr.input(tr.t.u32, Some(BuiltIn::DrawIndex), None);
         let di = e(tr.b.load(tr.t.u32, None, dv, None, []))?;
         let k = tr.u(BATCH_DRAW_ENTRY_DWORDS);
@@ -5693,19 +5792,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
         tr.b.decorate(v, Decoration::Flat, []);
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, v, None, []))?);
+        push_block(&mut tr, None)?;
     } else if let Some(off) = spec.sgpr_pc {
-        // A struct type of its own (rspirv merges identical ones, and
-        // this one's member offset is the stage's).
-        let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32]);
-        tr.b.decorate(st, Decoration::Block, []);
-        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(off)]);
-        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
-        let var = tr.global_var(pt, StorageClass::PushConstant);
-        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
-        let z = tr.u(0);
-        let p = e(tr.b.access_chain(pu, None, var, [z]))?;
-        tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        tr.sgpr_base = Some(push_block(&mut tr, Some(off))?.ok_or("no push constant")?);
+    } else {
+        // (Only the bases, where they're pushed.)
+        push_block(&mut tr, None)?;
     }
     // (`T::info_word`: from here the data's offset is known, and everything after is led to
     // from here.)
@@ -5770,7 +5862,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
-    } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && fixed_addresses().is_none() {
+    } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && fixed_addresses().is_none() && tr.bases.is_none() {
         mem::preload_table(&mut tr)?;
     }
     mem::stage_inputs(&mut tr)?;
@@ -11132,6 +11224,101 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Programs translated on this thread with the bases pushed as `b` (`set_base_push`).
+    fn with_base_push<R>(b: Option<BasePush>, f: impl FnOnce() -> R) -> R {
+        TEST_BASE_PUSH.with(|c| c.set(Some(b)));
+        let r = f();
+        TEST_BASE_PUSH.with(|c| c.set(None));
+        r
+    }
+
+    /// The (u32 member offsets) of each push-constant block's struct, by OpMemberDecorate Offset.
+    fn push_offsets(words: &[u32]) -> Vec<Vec<u32>> {
+        let m = rspirv::dr::load_words(words).unwrap();
+        let structs: Vec<u32> = m
+            .types_global_values
+            .iter()
+            .filter(|v| v.class.opcode == spirv::Op::Variable && v.operands[0] == Operand::StorageClass(StorageClass::PushConstant))
+            .map(|v| {
+                let ptr = v.result_type.unwrap();
+                m.types_global_values.iter().find(|p| p.result_id == Some(ptr)).unwrap().operands[1].unwrap_id_ref()
+            })
+            .collect();
+        structs
+            .iter()
+            .map(|&st| {
+                let mut o: Vec<(u32, u32)> = m
+                    .annotations
+                    .iter()
+                    .filter(|a| a.class.opcode == spirv::Op::MemberDecorate && a.operands[0] == Operand::IdRef(st) && a.operands[2] == Operand::Decoration(Decoration::Offset))
+                    .map(|a| (a.operands[1].unwrap_literal_bit32(), a.operands[3].unwrap_literal_bit32()))
+                    .collect();
+                o.sort();
+                o.into_iter().map(|x| x.1).collect()
+            })
+            .collect()
+    }
+
+    /// Pushed bases (`set_base_push`): a program that goes through the page table takes the three
+    /// addresses from one push block at bytes 32, 40 and 48 and is valid; translated twice it gives
+    /// the same words and key, which differ from the header-reading program's; a long program on
+    /// RADV keeps its header reads and has no such block, a key of its own.
+    #[test]
+    fn pushed_bases_make_one_block_and_their_own_key() {
+        let words = [
+            0xdc308010, 0x027d0000, 0xdc708000, 0x007d0200, 0xdc208000, 0x037d0000, 0xdcc98000, 0x047d0200, 0x7e080500, 0x7e0a0501, 0xf4000182, 0xfa000008, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = cs_spec([64, 1, 1]);
+        let key = |s: &Spec| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let (plain, plain_key) = with_base_push(None, || (translate(&code, &plan, &spec).unwrap(), key(&spec)));
+        let push = Some(BasePush { long_from_header: false });
+        let (a, ka) = with_base_push(push, || (translate(&code, &plan, &spec).unwrap(), key(&spec)));
+        let (b, kb) = with_base_push(push, || (translate(&code, &plan, &spec).unwrap(), key(&spec)));
+        spirv_val(&a.spirv).unwrap();
+        assert_eq!(a.spirv, b.spirv);
+        assert_eq!(ka, kb);
+        assert_ne!(ka, plain_key);
+        assert_ne!(a.spirv, plain.spirv);
+        assert!(push_offsets(&plain.spirv).is_empty());
+        assert_eq!(push_offsets(&a.spirv), [vec![BASE_PUSH_OFFSET, BASE_PUSH_OFFSET + 8, BASE_PUSH_OFFSET + 16]]);
+        assert_eq!(BASE_PUSH_OFFSET + BASE_PUSH_BYTES, PUSH_BYTES_WITH_BASES);
+        // (A program with an SGPR data offset: the offset's word first, in the same block.)
+        let mut sp = spec.clone();
+        sp.sgpr_pc = Some(4);
+        let c = with_base_push(push, || translate(&code, &plan, &sp)).unwrap();
+        spirv_val(&c.spirv).unwrap();
+        assert_eq!(push_offsets(&c.spirv), [vec![4, BASE_PUSH_OFFSET, BASE_PUSH_OFFSET + 8, BASE_PUSH_OFFSET + 16]]);
+        // The long programs' way is in the key.
+        let radv = Some(BasePush { long_from_header: true });
+        assert_ne!(with_base_push(radv, || key(&spec)), ka);
+    }
+
+    /// A mesh stage with pushed bases keeps one push block, the draw's words at 16-31 and the
+    /// bases at 32-55, and stays valid.
+    #[test]
+    fn a_mesh_stage_takes_its_draw_words_and_the_bases_from_one_block() {
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done;
+        // global_load_dword v2, v[0:1], off offset:16; s_endpgm
+        let words = [0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xdc308010, 0x027d0000, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.ngg_mesh = true;
+        let out = with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        let n = mesh::NGG_PUSH_OFFSET;
+        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, BASE_PUSH_OFFSET, BASE_PUSH_OFFSET + 8, BASE_PUSH_OFFSET + 16]]);
     }
 
     /// A primitive shader that makes its own primitive becomes a valid mesh stage, which takes the
