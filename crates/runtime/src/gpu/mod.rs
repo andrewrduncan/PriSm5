@@ -316,6 +316,7 @@ pub mod tune {
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
+        crate::tricks::note_read(t.env);
         let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v

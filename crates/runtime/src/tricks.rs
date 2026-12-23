@@ -9,8 +9,12 @@
 //! The catalogue and the packs are built in and checked by tests; the player's file is not, so a
 //! line in it that names no trick is logged and left out, never a failed start.
 
+// (Only the Unix start-up applies tricks today; elsewhere the loader is unused.)
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -26,6 +30,7 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tested {
     pub game: String,
+    pub version: String,
     pub line: String,
     /// Nothing wrong was seen.
     pub clean: bool,
@@ -45,9 +50,15 @@ pub struct Trick {
 }
 
 impl Trick {
-    /// Tested in `game` with nothing wrong seen there.
+    /// Tested in `game` with nothing wrong seen there (any version).
     pub fn tested_clean_in(&self, game: &str) -> bool {
         self.tested.iter().any(|t| t.game == game && t.clean) && !self.tested.iter().any(|t| t.game == game && !t.clean)
+    }
+
+    /// Tested in this version of `game` with nothing wrong seen, and no problem seen in any
+    /// version of it.
+    pub fn tested_clean_in_version(&self, game: &str, version: &str) -> bool {
+        self.tested_clean_in(game) && self.tested.iter().any(|t| t.game == game && t.version == version && t.clean)
     }
 }
 
@@ -81,8 +92,9 @@ pub fn parse_catalogue(text: &str) -> Result<Vec<Trick>, String> {
                 if parts.len() != 5 || parts[0].split_whitespace().count() != 2 {
                     return Err(format!("[{id}]: tested line '{l}' is not '<ID> <version> | how far | picture | seen | who, date'"));
                 }
-                let game = parts[0].split_whitespace().next().unwrap_or("").to_string();
-                Ok(Tested { game, line: l.clone(), clean: parts[3].eq_ignore_ascii_case("nothing wrong") })
+                let mut id = parts[0].split_whitespace();
+                let (game, version) = (id.next().unwrap_or("").to_string(), id.next().unwrap_or("").to_string());
+                Ok(Tested { game, version, line: l.clone(), clean: parts[3].eq_ignore_ascii_case("nothing wrong") })
             })
             .collect::<Result<Vec<_>, String>>()?;
         if default_on && (tested.is_empty() || tested.iter().any(|t| !t.clean)) {
@@ -174,8 +186,11 @@ pub enum Source {
 }
 
 /// Each trick's state for one game: (trick, on, source), and notes for the log.
+/// A pack's trick is on only in a version of the game it was tested clean in (R3 N3).
 pub fn resolve<'a>(
     catalogue: &'a [Trick],
+    game: &str,
+    version: &str,
     pack: &[String],
     player: &HashMap<String, bool>,
     by_hand: &dyn Fn(&str) -> bool,
@@ -194,7 +209,7 @@ pub fn resolve<'a>(
             } else if let Some(&on) = player.get(&t.id) {
                 (t, on, Source::Player)
             } else if pack.contains(&t.id) {
-                (t, true, Source::Pack)
+                (t, t.tested_clean_in_version(game, version), Source::Pack)
             } else {
                 (t, t.default_on, Source::Default)
             }
@@ -205,7 +220,7 @@ pub fn resolve<'a>(
 
 /// Reads the catalogue, the game's pack and the player's file in `user_dir`, and sets the switch of
 /// each trick that is on (a switch given by hand is left as it is). Logged; never fails the start.
-pub fn apply(game: &str, user_dir: &Path) {
+pub fn apply(game: &str, version: &str, user_dir: &Path) {
     let catalogue = match parse_catalogue(title_packs::TRICKS_CATALOGUE) {
         Ok(c) => c,
         Err(e) => return crate::warn!("tricks: the catalogue doesn't read ({e}); none applied"),
@@ -225,7 +240,7 @@ pub fn apply(game: &str, user_dir: &Path) {
         Ok(t) => parse_player(&t),
         Err(_) => Default::default(),
     };
-    let (states, more) = resolve(&catalogue, &pack, &player, &|k| std::env::var_os(k).is_some());
+    let (states, more) = resolve(&catalogue, game, version, &pack, &player, &|k| std::env::var_os(k).is_some());
     notes.extend(more);
     for n in notes {
         crate::info!("tricks: {n}");
@@ -233,13 +248,41 @@ pub fn apply(game: &str, user_dir: &Path) {
     for (t, on, source) in states {
         match (on, source) {
             (_, Source::ByHand) => crate::info!("tricks: {} ({}): {} given by hand", t.id, t.name, t.switch.0),
+            (true, _) if read_early(&t.switch.0) => {
+                crate::warn!("tricks: {} ({}) would be on, from {source:?}, but {} was read before the loader ran: it stays as it was", t.id, t.name, t.switch.0)
+            }
             (true, _) => {
                 crate::info!("tricks: {} ({}) on, from {source:?}: {}={}", t.id, t.name, t.switch.0, t.switch.1);
                 unsafe { std::env::set_var(&t.switch.0, &t.switch.1) };
             }
+            (false, Source::Pack) => crate::info!("tricks: {} ({}) is in this game's pack but not tested clean in version {version}: left off", t.id, t.name),
             (false, _) => {}
         }
     }
+    LOADED.store(true, Ordering::Release);
+}
+
+/// The loader has run (R3 N1: a switch read before it keeps the value it had then).
+static LOADED: AtomicBool = AtomicBool::new(false);
+/// Catalogue switches read before the loader ran.
+static EARLY: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// Called on a switch's first read (`gpu::tune`'s first_get, cold path): a catalogue switch read
+/// before the loader ran is remembered and warned about, since the trick can no longer change it.
+pub fn note_read(name: &str) {
+    if LOADED.load(Ordering::Acquire) {
+        return;
+    }
+    static SWITCHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let switches = SWITCHES.get_or_init(|| parse_catalogue(title_packs::TRICKS_CATALOGUE).map(|c| c.into_iter().map(|t| t.switch.0).collect()).unwrap_or_default());
+    if switches.iter().any(|s| s == name) {
+        crate::warn!("tricks: {name} read before the trick loader ran");
+        EARLY.lock().push(name.to_string());
+    }
+}
+
+fn read_early(name: &str) -> bool {
+    EARLY.lock().iter().any(|s| s == name)
 }
 
 #[cfg(test)]
@@ -310,15 +353,40 @@ tested = PPSA01342 01.004.000 | tunnel gameplay | yes | a shadow a frame late | 
         let c = parse_catalogue(ONE).unwrap();
         let pack = vec!["hold-signals".to_string()];
         let none = |_: &str| false;
-        let (s, _) = resolve(&c, &[], &HashMap::new(), &none);
+        let (s, _) = resolve(&c, "PPSA21567", "01.019.000", &[], &HashMap::new(), &none);
         assert_eq!((s[0].1, s[0].2), (false, Source::Default));
-        let (s, _) = resolve(&c, &pack, &HashMap::new(), &none);
+        let (s, _) = resolve(&c, "PPSA21567", "01.019.000", &pack, &HashMap::new(), &none);
         assert_eq!((s[0].1, s[0].2), (true, Source::Pack));
         let (player, _) = parse_player("hold-signals = off\n");
-        let (s, _) = resolve(&c, &pack, &player, &none);
+        let (s, _) = resolve(&c, "PPSA21567", "01.019.000", &pack, &player, &none);
         assert_eq!((s[0].1, s[0].2), (false, Source::Player));
-        let (s, _) = resolve(&c, &pack, &player, &|k| k == "DS_RAISE_JOIN");
+        let (s, _) = resolve(&c, "PPSA21567", "01.019.000", &pack, &player, &|k| k == "DS_RAISE_JOIN");
         assert_eq!(s[0].2, Source::ByHand);
+    }
+
+    #[test]
+    fn a_packs_trick_is_on_only_in_a_version_tested_clean() {
+        let c = parse_catalogue(ONE).unwrap();
+        let pack = vec!["hold-signals".to_string()];
+        let (s, _) = resolve(&c, "PPSA21567", "01.019.000", &pack, &HashMap::new(), &|_| false);
+        assert_eq!((s[0].1, s[0].2), (true, Source::Pack));
+        let (s, _) = resolve(&c, "PPSA21567", "01.020.000", &pack, &HashMap::new(), &|_| false);
+        assert_eq!((s[0].1, s[0].2), (false, Source::Pack), "not tested in this version");
+        assert!(c[0].tested_clean_in_version("PPSA21567", "01.019.000"));
+        assert!(!c[0].tested_clean_in_version("PPSA21567", "01.020.000"));
+    }
+
+    #[test]
+    fn no_pack_sets_a_tricks_switch_in_its_settings() {
+        // (R3 N2: a pack's env.defaults is applied first and counts as 'by hand', so a trick's
+        // switch there would beat the player's choice.)
+        let c = parse_catalogue(title_packs::TRICKS_CATALOGUE).unwrap();
+        for f in title_packs::named("env.defaults") {
+            let keys: Vec<String> = f.text.lines().filter_map(|l| l.split('#').next()?.split_once('=').map(|(k, _)| k.trim().to_string())).collect();
+            for t in &c {
+                assert!(!keys.contains(&t.switch.0), "{}: env.defaults sets {}, the switch of trick {}", f.pack, t.switch.0, t.id);
+            }
+        }
     }
 
     #[test]
@@ -326,7 +394,7 @@ tested = PPSA01342 01.004.000 | tunnel gameplay | yes | a shadow a frame late | 
         let c = parse_catalogue(ONE).unwrap();
         let (player, notes) = parse_player("gone-trick = on\nhold-signals = maybe\n");
         assert_eq!(notes.len(), 1, "'maybe' isn't on or off");
-        let (s, notes) = resolve(&c, &[], &player, &|_| false);
+        let (s, notes) = resolve(&c, "PPSA21567", "01.019.000", &[], &player, &|_| false);
         assert_eq!(s.len(), 1);
         assert!(notes[0].contains("gone-trick"));
     }
