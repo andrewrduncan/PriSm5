@@ -773,7 +773,16 @@ pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
 /// the feedback words. (64 pages, what front end 2 checks for CPU writes at a time: every page of a
 /// region read once is checked before each such command from then on.)
 pub const PT_REGION_SHIFT: u32 = 18;
-pub const PT_REGIONS: u64 = 64;
+pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
+/// Byte offset into the feedback words of the last guest address read unmapped in each of
+/// [`PT_MISS_SLOTS`] groups of 64 KiB blocks (u64; 0: none since the runtime took it). With the
+/// last address alone, a program that keeps reading where the title has no memory hid every page
+/// the runtime could have imported.
+pub const PT_MISSES: u64 = 64;
+/// (A power of two.)
+pub const PT_MISS_SLOTS: u64 = 64;
+/// What a slot is picked by: the address's 64 KiB block.
+pub const PT_MISS_SHIFT: u32 = 16;
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
@@ -10904,6 +10913,33 @@ pub(crate) mod tests {
         set_high_addresses(false);
         assert_eq!(short, (0, false));
         assert!(long.0 > 0 && long.1, "{long:?}");
+    }
+
+    /// NBA 2K27's vertex programs read their geometry through a V# they make of a plain address
+    /// with NUM_RECORDS -1: read through the guest page table, no range bound; and what they read
+    /// is reported where the table has no page. Read at a constant offset it stays a range, as
+    /// does a V# with a count of its own.
+    #[test]
+    fn a_window_over_a_heap_is_read_through_the_page_table() {
+        // s_mov_b32 s4, s0; s_and_b32 s5, s1, 0xffff; s_or_b32 s5, s5, 0x10000; s_mov_b32 s6, count;
+        // s_mov_b32 s7, 0x30005004; buffer_load_dword v1, v0, s[4:7], 0 offen
+        let program = |count: u32, load: u32| {
+            let words = [0xbe840300, 0x8705ff01, 0xffff, 0x8805ff05, 0x10000, 0xbe8603ff, count, 0xbe8703ff, 0x30005004, load, 0x80010100, 0xbf810000];
+            crate::decode_program(&words).unwrap()
+        };
+        let (offen, fixed) = (0xe0301000, 0xe0300010);
+        for (count, load, window) in [(u32::MAX, offen, true), (u32::MAX, fixed, false), (0x4000, offen, false)] {
+            let code = program(count, load);
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert_eq!(plan.resources.iter().any(|r| r.runtime), window, "{count:#x} {load:#x}: {:?}", plan.resources);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 2;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert_eq!(out.guest_reads, window);
+            assert_eq!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(_) | BindingKind::Address(_))), !window, "{:?}", out.bindings);
+        }
     }
 
     /// A buffer whose V# comes from an array of structures (a light probe picked by a
