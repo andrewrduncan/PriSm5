@@ -240,17 +240,28 @@ pub fn sample_thread(tid: u32, depth: usize) -> Option<String> {
 /// walks its own stack in a signal handler (`SAMPLE_SIGNAL`); None if it did not answer within
 /// 100 ms. One sample at a time. Linux only. (Until 2026-12-23 always None: `DS_PROFILE_GPU`'s
 /// function profiles were empty on Linux.)
+///
+/// The walk (`_Unwind_Backtrace`) finds unwind tables through the C library's lock-free
+/// `_dl_find_object` (glibc 2.35 on, libgcc 12 on; the evo's libgcc imports no
+/// `dl_iterate_phdr`), so it takes no loader lock the interrupted thread could hold (R2,
+/// 2026-12-23). Should a walk still not end within 100 ms, its slot is retired (the sampler
+/// goes on with the next; after `SAMPLE_SLOTS` such, sampling ends) and that thread is not
+/// sampled again.
 pub fn sample_frames(tid: u32, depth: usize) -> Option<(Vec<u64>, Vec<u64>)> {
     #[cfg(target_os = "linux")]
     {
         use std::sync::atomic::Ordering::*;
-        static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _one = ONE.lock();
+        static ONE: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+        let mut stuck = ONE.lock();
+        if stuck.contains(&tid) {
+            return None;
+        }
         install_sample_handler()?;
         // (Names found outside the handler.)
         let _ = image_symbols();
-        let s = &SAMPLE;
+        let s = SAMPLES.iter().find(|s| s.state.load(Acquire) == S_IDLE)?;
         s.n.store(0, Relaxed);
+        s.tid.store(tid, Relaxed);
         s.state.store(S_ASKED, Release);
         let sig = libc::SIGRTMIN() + SAMPLE_SIGNAL;
         if unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid as libc::c_int, sig) } != 0 {
@@ -259,11 +270,20 @@ pub fn sample_frames(tid: u32, depth: usize) -> Option<(Vec<u64>, Vec<u64>)> {
         }
         let t0 = std::time::Instant::now();
         loop {
+            let late = t0.elapsed() > std::time::Duration::from_millis(100);
             match s.state.load(Acquire) {
                 S_DONE => break,
-                S_ASKED if t0.elapsed() > std::time::Duration::from_millis(100) => {
-                    // (Not begun: withdrawn, a late handler leaves it be. Begun: waited for.)
+                // (Not begun: withdrawn, a late handler leaves it be.)
+                S_ASKED if late => {
                     if s.state.compare_exchange(S_ASKED, S_IDLE, AcqRel, Acquire).is_ok() {
+                        return None;
+                    }
+                }
+                // (Begun and not ended: the slot is the thread's for good.)
+                S_WALKING if late => {
+                    if s.state.compare_exchange(S_WALKING, S_RETIRED, AcqRel, Acquire).is_ok() {
+                        stuck.push(tid);
+                        crate::error!("exception: thread {tid} did not finish walking its stack in 100 ms; not sampled again");
                         return None;
                     }
                 }
@@ -292,6 +312,8 @@ const SAMPLE_SIGNAL: libc::c_int = 3;
 #[cfg(target_os = "linux")]
 const SAMPLE_FRAMES: usize = 24;
 #[cfg(target_os = "linux")]
+const SAMPLE_SLOTS: usize = 4;
+#[cfg(target_os = "linux")]
 const S_IDLE: u32 = 0;
 #[cfg(target_os = "linux")]
 const S_ASKED: u32 = 1;
@@ -299,21 +321,28 @@ const S_ASKED: u32 = 1;
 const S_WALKING: u32 = 2;
 #[cfg(target_os = "linux")]
 const S_DONE: u32 = 3;
+/// A slot whose walk did not end in time: never used again.
+#[cfg(target_os = "linux")]
+const S_RETIRED: u32 = 4;
 
-/// The one sample under way: its state and the frames the sampled thread wrote.
+/// A sample: its state, the thread asked, and the frames it wrote.
 #[cfg(target_os = "linux")]
 struct Sample {
     state: std::sync::atomic::AtomicU32,
+    tid: std::sync::atomic::AtomicU32,
     n: std::sync::atomic::AtomicUsize,
     frames: [std::sync::atomic::AtomicU64; SAMPLE_FRAMES],
 }
 
 #[cfg(target_os = "linux")]
-static SAMPLE: Sample = Sample {
-    state: std::sync::atomic::AtomicU32::new(S_IDLE),
-    n: std::sync::atomic::AtomicUsize::new(0),
-    frames: [const { std::sync::atomic::AtomicU64::new(0) }; SAMPLE_FRAMES],
-};
+static SAMPLES: [Sample; SAMPLE_SLOTS] = [const {
+    Sample {
+        state: std::sync::atomic::AtomicU32::new(S_IDLE),
+        tid: std::sync::atomic::AtomicU32::new(0),
+        n: std::sync::atomic::AtomicUsize::new(0),
+        frames: [const { std::sync::atomic::AtomicU64::new(0) }; SAMPLE_FRAMES],
+    }
+}; SAMPLE_SLOTS];
 
 #[cfg(target_os = "linux")]
 fn install_sample_handler() -> Option<()> {
@@ -337,17 +366,19 @@ unsafe extern "C" {
     fn _Unwind_GetIP(ctx: *mut _Unwind_Context) -> usize;
 }
 
-/// The sampled thread's handler: the interrupted instruction, then the return addresses below
-/// it (`_Unwind_Backtrace` from here passes the handler's own frames and the signal frame,
-/// which are skipped up to the interrupted instruction).
+/// The sampled thread's handler: its slot (asked for this thread), the interrupted
+/// instruction, then the return addresses below it (`_Unwind_Backtrace` from here passes the
+/// handler's own frames and the signal frame, which are skipped up to the interrupted
+/// instruction).
 #[cfg(target_os = "linux")]
 extern "C" fn sample_handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     use std::sync::atomic::Ordering::*;
-    let s = &SAMPLE;
-    if s.state.compare_exchange(S_ASKED, S_WALKING, AcqRel, Acquire).is_err() {
-        return;
-    }
     let errno = unsafe { *libc::__errno_location() };
+    let me = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+    let Some(s) = SAMPLES.iter().find(|s| s.tid.load(Relaxed) == me && s.state.compare_exchange(S_ASKED, S_WALKING, AcqRel, Acquire).is_ok()) else {
+        unsafe { *libc::__errno_location() = errno };
+        return;
+    };
     let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
     let ip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
     s.frames[0].store(ip, Relaxed);
@@ -355,6 +386,7 @@ extern "C" fn sample_handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, ctx
     struct Walk {
         ip: u64,
         seen: bool,
+        s: &'static Sample,
     }
     extern "C" fn each(c: *mut _Unwind_Context, arg: *mut libc::c_void) -> libc::c_int {
         let w = unsafe { &mut *(arg as *mut Walk) };
@@ -364,18 +396,18 @@ extern "C" fn sample_handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, ctx
             w.seen = at == w.ip;
             return 0;
         }
-        let s = &SAMPLE;
-        let n = s.n.load(Relaxed);
+        let n = w.s.n.load(Relaxed);
         if at == 0 || n >= SAMPLE_FRAMES {
             return 5; // _URC_END_OF_STACK
         }
-        s.frames[n].store(at, Relaxed);
-        s.n.store(n + 1, Relaxed);
+        w.s.frames[n].store(at, Relaxed);
+        w.s.n.store(n + 1, Relaxed);
         0
     }
-    let mut w = Walk { ip, seen: false };
+    let mut w = Walk { ip, seen: false, s };
     unsafe { _Unwind_Backtrace(each, &mut w as *mut Walk as *mut libc::c_void) };
-    s.state.store(S_DONE, Release);
+    // (Retired meanwhile: the sampler gave up on it; left so.)
+    let _ = s.state.compare_exchange(S_WALKING, S_DONE, AcqRel, Acquire);
     unsafe { *libc::__errno_location() = errno };
 }
 
