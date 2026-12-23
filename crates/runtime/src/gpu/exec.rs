@@ -2314,31 +2314,31 @@ pub(super) fn zero_page_address() -> u64 {
     fixed().zero_va
 }
 
-/// The base addresses translated programs are handed with every dispatch and draw where the session
-/// pushes them (`rdna::translate::set_base_push`): the zero page's, the page table's and the
-/// mirror's, as bytes at `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push, which
-/// makes the zero page and the page table there if nothing has yet (the mirror, when there is one,
-/// is made before `fixedva::init`).
-pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
+/// The block's address (`block::base`), handed to translated programs with every dispatch and draw
+/// where the session pushes it (`rdna::translate::set_base_push`), as bytes at
+/// `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push, which makes the zero page and the
+/// page table there if nothing has yet (the mirror, when there is one, is made before
+/// `fixedva::init`).
+pub(super) fn pushed_bases() -> Option<&'static BaseBytes> {
     rdna::translate::base_push()?;
-    static BYTES: std::sync::OnceLock<[u8; 24]> = std::sync::OnceLock::new();
+    static BYTES: std::sync::OnceLock<BaseBytes> = std::sync::OnceLock::new();
     Some(BYTES.get_or_init(|| {
-        let a = [zero_page_address(), super::pagetable::address(), super::resident::mirror_address()];
-        crate::info!("gpu: base addresses pushed to programs: zero page {:#x}, page table {:#x}, mirror {:#x}", a[0], a[1], a[2]);
-        let b = bases_bytes(a);
+        // (Both cleared before the first program reads them.)
+        let (zero, table) = (zero_page_address(), super::pagetable::address());
+        #[cfg(gpu_vulkan)]
+        let base = super::block::base();
+        #[cfg(not(gpu_vulkan))]
+        let base = super::resident::mirror_address();
+        crate::info!("gpu: one base address handed to programs: {base:#x} (zero page {zero:#x}, page table {table:#x}, mirror {:#x})", super::resident::mirror_address());
+        let b = base.to_le_bytes();
         #[cfg(gpu_vulkan)]
         super::vk::pushkeep::activate(b, shared_stages(), rdna::translate::BASE_PUSH_OFFSET, rdna::translate::PUSH_BYTES_WITH_BASES);
         b
     }))
 }
 
-fn bases_bytes(a: [u64; 3]) -> [u8; 24] {
-    let mut b = [0u8; 24];
-    for (k, v) in a.into_iter().enumerate() {
-        b[8 * k..8 * k + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    b
-}
+/// The pushed base's bytes.
+pub(super) type BaseBytes = [u8; rdna::translate::BASE_PUSH_BYTES as usize];
 
 /// A translated pipeline's push constants from byte 0: `head` (its SGPR data offsets or table
 /// offset), and where the bases are pushed and `cmd` hasn't them now, the bases too, in one call
@@ -2355,7 +2355,7 @@ pub(super) fn push_translated(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, 
 }
 
 #[cfg(gpu_vulkan)]
-fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &[u8; 24]) {
+fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &BaseBytes) {
     use super::vk::pushkeep;
     let stages = shared_stages();
     pushkeep::ours(|| {
@@ -2371,7 +2371,7 @@ fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8]
 }
 
 #[cfg(not(gpu_vulkan))]
-fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &[u8; 24]) {
+fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &BaseBytes) {
     hal::Cmd::raw(cmd).push_constants(layout, shared_stages(), 0, &with_bases(head, b));
 }
 
@@ -2397,11 +2397,11 @@ pub(super) fn shared_stages() -> hal::ShaderStages {
     if hal::caps().mesh_shader { s | hal::ShaderStages::MESH } else { s }
 }
 
-fn with_bases(head: &[u8], b: &[u8; 24]) -> [u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize] {
+fn with_bases(head: &[u8], b: &BaseBytes) -> [u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize] {
     let mut all = [0u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize];
     all[..head.len()].copy_from_slice(head);
     let at = rdna::translate::BASE_PUSH_OFFSET as usize;
-    all[at..at + 24].copy_from_slice(b);
+    all[at..at + b.len()].copy_from_slice(b);
     all
 }
 

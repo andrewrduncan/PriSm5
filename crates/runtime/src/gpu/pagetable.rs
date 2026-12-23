@@ -347,12 +347,6 @@ static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
 /// Pages mapped and cleared, update submissions and the bytes they copied.
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `DS_TABLE_OWN=1` (measurement): the table in a buffer of its own, not behind the mirror.
-#[cfg(gpu_vulkan)]
-fn own_table() -> bool {
-    std::env::var("DS_TABLE_OWN").is_ok_and(|v| v == "1")
-}
-
 fn table() -> Option<&'static Table> {
     TABLE
         .get_or_init(|| {
@@ -360,10 +354,11 @@ fn table() -> Option<&'static Table> {
                 crate::warn!("gpu: guest page table: no device addresses");
                 return None;
             }
+            #[cfg(not(gpu_vulkan))]
             let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
             // (On Vulkan behind the mirror, reached from the same address: `block`.)
             #[cfg(gpu_vulkan)]
-            let made = if own_table() { hal::device_buffer_addressed(BYTES + PAST, usage).map(|(b, _, va)| (b, 0, va)) } else { super::block::tail().map(|t| (t.buf, t.at + (BLOCK_TABLE - BLOCK_ZERO), super::block::base().wrapping_add(BLOCK_TABLE))) };
+            let made = super::block::tail().map(|t| (t.buf, t.at + (BLOCK_TABLE - BLOCK_ZERO), super::block::base().wrapping_add(BLOCK_TABLE)));
             #[cfg(not(gpu_vulkan))]
             let made = hal::device_buffer_addressed(BYTES + PAST, usage).map(|(b, _, va)| (b, 0, va));
             let (buf, at, va) = match made {

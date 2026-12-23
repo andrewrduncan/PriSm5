@@ -2,14 +2,21 @@
 
 use super::*;
 
+/// The device address `at` bytes into the block whose address the program was handed
+/// ([`crate::translate::BLOCK_ZERO`]).
+fn in_block(tr: &mut T, base: Word, at: u64) -> R<Word> {
+    let k = tr.u64c(at);
+    e(tr.b.i_add(tr.t.u64, None, base, k))
+}
+
 /// The guest page table's device address ([`crate::translate::PT_BASE`]).
 pub(in crate::translate) fn page_table(tr: &mut T) -> R<Word> {
     if let Some(a) = crate::translate::fixed_addresses().filter(|_| !tr.spec.pt_linear) {
         return Ok(tr.u64c(a.table));
     }
-    // (Pushed: the table's, or under `pt_linear` the mirror's, which the header holds there.)
-    if let Some([_, table, mirror]) = tr.bases {
-        return Ok(if tr.spec.pt_linear { mirror } else { table });
+    // (Under `pt_linear` the mirror's, which the header holds there.)
+    if let Some(base) = tr.base {
+        return if tr.spec.pt_linear { Ok(base) } else { in_block(tr, base, crate::translate::BLOCK_TABLE) };
     }
     match tr.pt_addr {
         Some(p) => Ok(p),
@@ -26,8 +33,8 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
     if let Some(a) = crate::translate::fixed_addresses() {
         return Ok(tr.u64c(a.mirror));
     }
-    if let Some([_, _, mirror]) = tr.bases {
-        return Ok(mirror);
+    if let Some(base) = tr.base {
+        return Ok(base);
     }
     let u64t = tr.t.u64;
     let off = tr.u64c(crate::translate::PT_MIRROR);
@@ -43,8 +50,8 @@ pub(in crate::translate) fn zero_page(tr: &mut T) -> R<Word> {
     if let Some(a) = crate::translate::fixed_addresses() {
         return Ok(tr.u64c(a.zero));
     }
-    if let Some([zero, _, _]) = tr.bases {
-        return Ok(zero);
+    if let Some(base) = tr.base {
+        return in_block(tr, base, crate::translate::BLOCK_ZERO);
     }
     match tr.zero_addr {
         Some(z) => Ok(z),

@@ -1,5 +1,5 @@
 //! How translated programs reach the zero page, the guest page table and the mirror. Where Vulkan
-//! runs they are handed the three base addresses as start values with every dispatch and draw
+//! runs they are handed one address, the block's (`block`), as a start value with every dispatch and draw
 //! (push constants, `rdna::translate::set_base_push`): no address stands in a program or its key,
 //! whatever addresses the driver gives the buffers in a session. Long programs read them anew from
 //! their data's header on RADV, whose compiler may spill a start value and can't make it anew (the
