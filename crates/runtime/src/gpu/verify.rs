@@ -204,15 +204,15 @@ fn const_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     if p.user.len() < 4 {
         return None;
     }
-    let v = const_fill_word(&p.insts, &p.user)?;
+    let v = const_fill_word(&p.insts, &p.user, (p.tr.spec.cs_rsrc2 >> 1) & 0x1F)?;
     let d = Vsharp::decode(&p.user[0..4]);
     (dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4).then_some(((d.base, d.num_records as u64 * 4), v))
 }
 
 /// The word `const_fill_value`'s kernel stores, when its code is that kernel: an inline 0 or -1, or
-/// the user SGPR of `user` it moves (past the V# in s[0:3]; one the dispatch does not set is not
-/// known), stored through s[0:3] at the index it computed.
-fn const_fill_word(insts: &[rdna::Inst], user: &[u32]) -> Option<u32> {
+/// the user SGPR of `user` it moves (past the V# in s[0:3], of the `declared` ones: the hardware puts
+/// the workgroup id after them, whatever `user` holds there), stored through s[0:3] at the index it computed.
+fn const_fill_word(insts: &[rdna::Inst], user: &[u32], declared: u32) -> Option<u32> {
     if !matches(insts, CONST_FILL) {
         return None;
     }
@@ -225,7 +225,7 @@ fn const_fill_word(insts: &[rdna::Inst], user: &[u32]) -> Option<u32> {
     match mov.src(0) {
         128 => Some(0),
         193 => Some(u32::MAX),
-        s @ 4..=31 => user.get(s as usize).copied(),
+        s @ 4..=31 if (s as u32) < declared => user.get(s as usize).copied(),
         _ => None,
     }
 }
@@ -710,11 +710,13 @@ mod tests {
 
     #[test]
     fn the_fill_with_its_word_in_a_user_register_is_known() {
-        let word = |code: &[u32], user: &[u32]| const_fill_word(&decode(code), user);
+        let word = |code: &[u32], user: &[u32]| const_fill_word(&decode(code), user, 5);
         let user = [0, 0, 0, 0, 0xfffc_000f];
         assert_eq!(word(&REG_FILL_CODE, &user), Some(0xfffc_000f));
         // A register the dispatch does not set, and one of the V#'s own.
         assert_eq!(word(&REG_FILL_CODE, &user[..4]), None);
+        // Four registers declared, 16 words kept: s4 is the workgroup id.
+        assert_eq!(const_fill_word(&decode(&REG_FILL_CODE), &[7; 16], 4), None);
         let mut code = REG_FILL_CODE;
         code[2] = 0x7e04_0203;
         assert_eq!(word(&code, &user), None);
