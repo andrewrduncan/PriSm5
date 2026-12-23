@@ -9468,6 +9468,52 @@ pub(crate) struct Unseen {
     in_batch: bool,
     /// What it was since the batch began (`unseen` bits, for `CLAMP_WHY`).
     why: u8,
+    /// Counting only (`ClampRide`): whether any came since the last full barrier.
+    since_barrier: bool,
+    /// ... how many clamps were recorded among the commands since then.
+    clamps: u32,
+    /// ... and what the barrier the title asked for before the next clamp could have done for it.
+    ride: ClampRide,
+}
+
+/// Whether a clamp recorded among the commands could have gone before the barrier the title asked
+/// for ahead of its dispatch, which would then order the clamp's result as well: nothing written
+/// since the barrier before that one may reach its arguments. Counted (`CLAMP_RIDES`), not done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClampRide {
+    /// The title asked for no barrier there.
+    #[default]
+    NoBarrier = 0,
+    /// It could.
+    Could = 1,
+    /// The arguments were written since the barrier before.
+    Written = 2,
+    /// Unseen work was recorded since then.
+    Unseen = 3,
+}
+
+fn clamp_ride(written: bool, unseen: bool) -> ClampRide {
+    match (written, unseen) {
+        (true, _) => ClampRide::Written,
+        (_, true) => ClampRide::Unseen,
+        _ => ClampRide::Could,
+    }
+}
+
+/// By `ClampRide`.
+static CLAMP_RIDES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Stretches between two full barriers with 1, 2, 3 to 4, 5 to 8 and more clamps among their
+/// commands, and the clamps in them.
+static CLAMP_STRETCHES: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+fn stretch_bucket(clamps: u32) -> usize {
+    match clamps {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
 }
 
 /// The kinds of unseen work (`Unseen::why`).
@@ -9548,7 +9594,13 @@ fn clamp_why_lines() -> String {
     let mut top: Vec<(u64, usize)> = by.iter().copied().enumerate().map(|(k, n)| (n, k)).filter(|x| x.0 != 0).collect();
     top.sort_unstable_by(|a, b| b.cmp(a));
     let top: Vec<String> = top.iter().take(6).map(|(n, k)| format!("{k:#04x} {n}")).collect();
-    format!(
+    let r = CLAMP_RIDES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let st = CLAMP_STRETCHES.each_ref().map(|c| format!("{} with {}", c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed)));
+    let rides = format!(
+        "    clamps among the commands: before the title's own barrier {} could have gone; arguments written since the barrier before {}, unseen work since then {}, no title barrier there {}; stretches between barriers with 1, 2, 3-4, 5-8, more clamps: {}\n",
+        r[1], r[2], r[3], r[0], st.join(", ")
+    );
+    rides + &format!(
         "    clamps kept out of the prologue: {} by unseen work alone; not allowed there {}, arguments written in the batch {}, since the last barrier {}\n    ... by the unseen work their batch had: {}; none named {}; most met together: {}\n    ... into the prologue if these did not count: draws {}, image stores {}, both {}\n",
         by.iter().sum::<u64>(), e[0], e[1], e[2], has.join(", "), by[0], top.join(", "),
         clamps_freed(&by, DRAW), clamps_freed(&by, IMAGE_STORE), clamps_freed(&by, DRAW | IMAGE_STORE),
@@ -9558,6 +9610,7 @@ fn clamp_why_lines() -> String {
 impl Unseen {
     /// A batch begins, on whichever recorder: it has written nothing.
     fn batch_begins(&mut self) {
+        self.barrier();
         *self = Unseen::default();
     }
 
@@ -9567,7 +9620,24 @@ impl Unseen {
         if why == 0 {
             return;
         }
-        *self = Unseen { in_batch: true, why: self.why | why };
+        *self = Unseen { in_batch: true, why: self.why | why, since_barrier: true, ..*self };
+    }
+
+    /// A clamp went among the commands.
+    fn clamp_among(&mut self) {
+        CLAMP_RIDES[std::mem::take(&mut self.ride) as usize].fetch_add(1, Ordering::Relaxed);
+        self.clamps += 1;
+    }
+
+    /// A full barrier: the stretch before it ends.
+    fn barrier(&mut self) {
+        self.since_barrier = false;
+        let n = std::mem::take(&mut self.clamps);
+        if n != 0 {
+            let b = &CLAMP_STRETCHES[stretch_bucket(n)];
+            b[0].fetch_add(1, Ordering::Relaxed);
+            b[1].fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -9608,6 +9678,22 @@ mod unseen_tests {
             assert_eq!(place(u), own);
             u.recorded(unseen::COMPUTED);
         }
+    }
+
+    /// A clamp could go before the title's barrier only past work that cannot write its
+    /// arguments; a barrier starts that anew, the batch's marks stay.
+    #[test]
+    fn a_clamp_rides_only_past_work_that_leaves_its_arguments() {
+        assert_eq!(clamp_ride(false, false), ClampRide::Could);
+        assert_eq!(clamp_ride(true, false), ClampRide::Written);
+        assert_eq!(clamp_ride(true, true), ClampRide::Written);
+        assert_eq!(clamp_ride(false, true), ClampRide::Unseen);
+        let mut u = Unseen::default();
+        u.recorded(unseen::COMPUTED);
+        assert!(u.since_barrier);
+        u.barrier();
+        assert!(!u.since_barrier && u.in_batch);
+        assert_eq!([1, 2, 3, 4, 5, 8, 9, 100].map(stretch_bucket), [0, 1, 2, 2, 3, 3, 4, 4]);
     }
 
     /// The kinds add up over the batch, the next batch forgets them.
@@ -21142,6 +21228,7 @@ impl Exec {
             let _ = self.open_pre();
             self.pre_clamps.push((set, pc));
         } else {
+            self.unseen.clamp_among();
             let cmd = self.cmd();
             if place == ClampPlace::AfterBarrier {
                 // (The executor's own: the lists since the last barrier start anew. Left as they
@@ -25001,6 +25088,7 @@ impl Exec {
     fn barrier_noted(&mut self) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Barrier);
         self.cpw_open.clear();
+        self.unseen.barrier();
         self.barrier_wanted = false;
         self.dispatched = false;
         self.args_read = false;
@@ -28966,7 +29054,11 @@ impl Exec {
                 self.job_unknown.push(p.addr << 8 | reaches_computed(&p.tr.out) as u64 | ((p.tr.spec.gpu_loads != 0) as u64) << 1 | ((p.tr.spec.gpu_res != 0) as u64) << 2 | (!bound.shadows.is_empty() as u64) << 3 | (!bound.linear_stores.is_empty() as u64) << 4 | (!bound.images.is_empty() as u64) << 5 | (!bound.stored.is_empty() as u64) << 6);
             }
         }
+        self.unseen.ride = ClampRide::NoBarrier;
         if lazy_barriers() && self.barrier_wanted {
+            if let Some(a) = indirect {
+                self.unseen.ride = clamp_ride(self.written_since_barrier(a, 12) || self.cpw_overlaps(a, 12), self.unseen.since_barrier);
+            }
             let mut free = false;
             if profiling() || self.skip_free {
                 let class = if self.deferred { 3 } else if self.name == "gpu-acb0x50" { 2 } else if self.compute_cp { 1 } else { 0 };
