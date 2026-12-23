@@ -22734,6 +22734,40 @@ impl Exec {
         true
     }
 
+    /// GDS [off, off + bytes) from guest memory at `src`, copied by the GPU in order with the
+    /// work recorded so far, from where that work leaves the source (front end 2's mirror, as
+    /// `gpu_cp_copy` reads it). False: not possible here (the CPU reads the source once the
+    /// work writing it completed, as before). Not while a CPU write of this queue is pending:
+    /// the mirror would not hold it yet.
+    ///
+    /// (Astro Bot saves a GDS counter to memory by the GPU and copies it back once a frame; the
+    /// copy back waited for the card to finish the batch before it, ~1.9 ms, and the card ran
+    /// dry after it: VULKAN, 5ae38e83, 2026-12-23.)
+    pub fn gds_from_memory(&mut self, off: u64, src: u64, bytes: u64) -> bool {
+        let gds = rdna::translate::GDS_BYTES as u64;
+        let off = off & (gds - 1) & !3;
+        if !gds_copy_fits(off, src, bytes, gds) || !self.busy() || self.deferred || self.held || self.past_grow || sync_mode() || verify::enabled() || !super::fe2::on() || !super::fe2::in_span(src, bytes) {
+            return false;
+        }
+        self.write_late_labels();
+        // (Interrupts write nothing: `writes_from_cpu`.)
+        if self.actions.len() > self.raises || self.cpu_action_seq.max(self.cpu_dep_seq) > done_seq() {
+            return false;
+        }
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        let Some((b, at, len)) = self.fe2_place(src, bytes, false) else { return false };
+        if len < bytes {
+            return false;
+        }
+        self.end_rendering_then_barrier();
+        hal::Cmd::raw(self.cmd()).copy_buffer(b, fixed().gds, &[hal::BufferCopy { src_offset: at, dst_offset: off, size: bytes }]);
+        self.barrier();
+        true
+    }
+
     /// Whether deferred CP effects are still pending (later CP memory writes
     /// must queue behind them).
     pub fn deferred_pending(&self) -> bool {
@@ -30003,6 +30037,21 @@ mod block_copy_line_tests {
         assert!(l.contains("0x1000 1920x1080 R8G8B8A8_UNORM 10 reloads (10 MiB)"), "{l}");
         *GPU_RELOAD_BY.lock() = None;
     }
+}
+
+/// Whether a copy of `bytes` from guest `src` into GDS at `off` (of `gds` bytes) can be one
+/// GPU copy (`Exec::gds_from_memory`): whole dwords, inside GDS, not too large.
+fn gds_copy_fits(off: u64, src: u64, bytes: u64, gds: u64) -> bool {
+    bytes != 0 && bytes % 4 == 0 && src % 4 == 0 && off % 4 == 0 && bytes <= 65536 && off + bytes <= gds
+}
+
+#[cfg(test)]
+#[test]
+fn a_gds_copy_from_memory_fits_in_whole_dwords() {
+    assert!(gds_copy_fits(4, 0x56f9e6000, 4, 4096), "Astro's counter");
+    assert!(gds_copy_fits(0, 0x1000, 4096, 4096));
+    assert!(!gds_copy_fits(4, 0x1000, 4096, 4096), "past GDS's end");
+    assert!(!gds_copy_fits(0, 0x1002, 4, 4096) && !gds_copy_fits(0, 0x1000, 6, 4096) && !gds_copy_fits(0, 0x1000, 0, 4096));
 }
 
 #[cfg(test)]

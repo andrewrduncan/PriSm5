@@ -47,16 +47,21 @@ pub static COND_NARROW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// dword [recorded for the GPU, refused there: the CPU's after that work], then copies so.
 pub static DMA_ORDERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Status line: `COND_NARROW` and `DMA_ORDERED`.
+/// DMA_DATA from guest memory into GDS (`Exec::gds_from_memory`): [copied by the GPU in order,
+/// read by the CPU after the work writing the source].
+pub static GDS_FROM_MEMORY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Status line: `COND_NARROW`, `DMA_ORDERED` and `GDS_FROM_MEMORY`.
 pub fn cond_narrow_line() -> String {
     let c = COND_NARROW.each_ref().map(|c| c.load(Ordering::Relaxed));
     let d = DMA_ORDERED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    if c[0] + c[1] + d[0] + d[1] + d[2] + d[3] == 0 {
+    let g = GDS_FROM_MEMORY.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if c[0] + c[1] + d[0] + d[1] + d[2] + d[3] + g[0] + g[1] == 0 {
         return String::new();
     }
     format!(
-        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; DMA_DATA ordered after GPU work: fills {} by the GPU, {} refused there (the CPU's, after that work), copies {} and {}\n",
-        c[0], c[1], d[0], d[1], d[2], d[3]
+        "    COND_EXEC with work outstanding (`tune cond_narrow`): {} read their word with no wait, {} waited for the work writing it; DMA_DATA ordered after GPU work: fills {} by the GPU, {} refused there (the CPU's, after that work), copies {} and {}; into GDS from memory: {} copied by the GPU in order, {} read by the CPU\n",
+        c[0], c[1], d[0], d[1], d[2], d[3], g[0], g[1]
     )
 }
 /// CP effects deferred until earlier GPU work completed, by opcode and why:
@@ -9078,6 +9083,15 @@ impl Cp {
                     if !valid(src, if saic { 4 } else { 4 * n }) {
                         crate::error!("gpu[{}]: DMA_DATA from {src:#x}+{bytes:#x} outside guest memory", self.name);
                         return;
+                    }
+                    // A run of words: copied by the GPU in order, from where the work before
+                    // leaves them, without waiting for it (`Exec::gds_from_memory`).
+                    if !saic && !daic && self.held.is_none() {
+                        let gpu = self.exec.as_mut().is_some_and(|e| e.gds_from_memory(dst, src, 4 * n));
+                        GDS_FROM_MEMORY[!gpu as usize].fetch_add(1, Ordering::Relaxed);
+                        if gpu {
+                            return;
+                        }
                     }
                     self.sync_reads(&[(src, if saic { 4 } else { 4 * n })]);
                     (0..n).map(|i| unsafe { rd32(src + if saic { 0 } else { 4 * i }) }).collect()
