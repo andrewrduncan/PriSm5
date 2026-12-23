@@ -8,6 +8,7 @@ use parking_lot::{Condvar, Mutex};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const EQ_MAGIC: u64 = 0x4242_4551_5545_0001;
@@ -21,6 +22,10 @@ pub const EVFILT_HRTIMER: i16 = -15;
 pub const EVFILT_AMPR: i16 = -25;
 
 pub const EV_CLEAR: u16 = 0x20;
+
+/// Completion events (`EVFILT_AMPR`) raised again before the title took the one before: with the
+/// same data, and with other data (the title then sees only the last).
+pub static AMPR_MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -87,6 +92,10 @@ impl Equeue {
         e.count += 1;
         let now = e.count;
         for x in e.list.iter_mut().filter(|x| x.ev.ident == ident && x.ev.filter == filter) {
+            if filter == EVFILT_AMPR && x.triggered.is_some() {
+                let other = data.is_some_and(|d| d != x.ev.data);
+                AMPR_MERGED[other as usize].fetch_add(1, Ordering::Relaxed);
+            }
             x.triggered.get_or_insert(now);
             if let Some(d) = data {
                 x.ev.data = d;
@@ -344,6 +353,8 @@ mod tests {
         for (id, data) in [(4, 40), (2, 20), (3, 30), (4, 41)] {
             assert!(q.trigger(id, EVFILT_AMPR, Some(data), None));
         }
+        // (4 was raised again, with other data, before it was taken.)
+        assert!(AMPR_MERGED[1].load(Ordering::Relaxed) >= 1);
         assert_eq!(taken(&q), [(4, 41), (2, 20)]);
         q.trigger(1, EVFILT_AMPR, Some(10), None);
         q.trigger(4, EVFILT_AMPR, Some(42), None);

@@ -29,6 +29,8 @@ use std::sync::{Arc, OnceLock};
 
 #[path = "ampr/pipeline.rs"]
 mod pipeline;
+#[path = "ampr/trace.rs"]
+mod trace;
 
 // ---------------------------------------------------------------------------
 // Header layout and record sizes
@@ -664,6 +666,7 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
     let r = &s.records;
     let mut pos = 0usize;
     let mut gs = GsState::default();
+    let mut trace = trace::on().then(trace::Trace::default);
     while pos < r.len() {
         let opc = r[pos];
         let at = pos as u32;
@@ -688,6 +691,9 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                         // and failed copies all use the original read path.
                         read_into(request.file, request.dest, request.size, request.offset)?;
                     }
+                    if let (Some(t), Some(f)) = (&mut trace, file(request.file)) {
+                        t.read(&f.path, request.offset, request.dest, request.size);
+                    }
                     Ok(len)
                 }
                 op::RESET_GS => {
@@ -703,6 +709,9 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                     let mtype = b.get(8) as i32;
                     let prot = b.get(10) as u32;
                     let dmem = if direct { b.get(30) << 14 } else { 0 };
+                    if let Some(t) = &mut trace {
+                        t.report(format_args!("map {va:#x}+{size:#x}"));
+                    }
                     let (kind, name) = if direct { (VmaKind::Direct, "apr-map-direct") } else { (VmaKind::Flexible, "apr-map") };
                     let (mut m, ()) = mem::lock_image_mapping_plan(|_| (), |m, _| amm_mapping_tickets(m, &[(va, size)], direct.then_some((dmem, size))));
                     m.map(va, size, kind, prot | mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, dmem, mtype, name).map_err(|e| {
@@ -724,11 +733,17 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                             lo | (hi << 32)
                         }
                     };
+                    if let Some(t) = &mut trace {
+                        t.report(format_args!("word {a:#x}={value:#x}"));
+                    }
                     unsafe { wr64(a, value) };
                     Ok(REC_FIXED)
                 }
                 op::WRITE_COUNTER => {
                     let (idx, _, _, v) = fixed_fields(take(REC_FIXED)?);
+                    if let Some(t) = &mut trace {
+                        t.report(format_args!("counter {idx}={v:#x}"));
+                    }
                     COUNTERS[idx as usize].store(v as u32, Ordering::Release);
                     Ok(REC_FIXED)
                 }
@@ -761,6 +776,9 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                     let id = i32::from_le_bytes(rec[4..8].try_into().unwrap());
                     let eq = u64::from_le_bytes(rec[8..16].try_into().unwrap());
                     let data = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+                    if let Some(t) = &mut trace {
+                        t.report(format_args!("event {eq:#x}/{id} data {data:#x}"));
+                    }
                     match unsafe { crate::hle::kernel::equeue::from_handle(eq) } {
                         Some(q) => {
                             use crate::hle::kernel::equeue::{EVFILT_AMPR, EVFILT_USER};
@@ -774,7 +792,13 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
                     }
                     Ok(REC_KEVENT)
                 }
-                amm_op::MAP..=amm_op::UNMAP_TO_PRT => amm_execute(opc, &r[pos..]),
+                amm_op::MAP..=amm_op::UNMAP_TO_PRT => {
+                    // (The bytes read so far may be gone after it.)
+                    if let Some(t) = &mut trace {
+                        t.report(format_args!("amm {opc:#x}"));
+                    }
+                    amm_execute(opc, &r[pos..])
+                }
                 other => {
                     crate::error!("apr: unknown record opcode {other} at offset {pos:#x} in submission {} (cb {:#x})", s.id, s.cb);
                     Err(EINVAL)
@@ -783,8 +807,16 @@ fn execute(s: &mut Submission, ahead: bool) -> (i32, u32) {
         })();
         match out {
             Ok(n) => pos += n as usize,
-            Err(e) => return (sce(e), at),
+            Err(e) => {
+                if let Some(t) = trace {
+                    t.end(s.id, sce(e));
+                }
+                return (sce(e), at);
+            }
         }
+    }
+    if let Some(t) = trace {
+        t.end(s.id, 0);
     }
     (0, 0)
 }
