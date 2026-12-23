@@ -328,6 +328,20 @@ fixed! {
     sceVoiceSetThreadsParams => 0,
 }
 
+/// SCE_KERNEL_ERROR_ENODEV: no such device.
+const NO_DEVICE: i32 = 0x8002_0013u32 as i32;
+
+sysv! {
+    /// libSceHmd2 (the VR headset library) export c812oYs7Vsc, name not known: called first, with a
+    /// zeroed 16-byte block, right after the title loads the headset's system module (Gran
+    /// Turismo 7). A non-zero result takes the title's no-headset path (flat-screen setup); the
+    /// block is read only on success. No headset is attached: "no such device", logged once.
+    fn hmd2_first_call(param: *mut u8) -> i32 {
+        stub_log("libSceHmd2 c812oYs7Vsc (no VR headset attached: no such device)", NO_DEVICE as i64);
+        NO_DEVICE
+    }
+}
+
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
@@ -385,6 +399,7 @@ pub fn register(r: &mut Registry) {
         sceVoiceChatTerminate, sceVoiceChatProcessEvent,
     ]);
     reg!(r, "libSceVoiceQoS", [sceVoiceQoSInit, sceVoiceQoSEnd]);
+    r.func_nid("libSceHmd2", "c812oYs7Vsc", "Hmd2 c812oYs7Vsc", hmd2_first_call as *const () as usize as u64);
     reg!(r, "libScePsml", [
         scePsmlMfsrInit, scePsmlMfsrGetSharedResourcesInitRequirement, scePsmlMfsrCreateSharedResources, scePsmlMfsrReleaseSharedResources,
         scePsmlMfsrGetContextBufferRequirement800M3_2, scePsmlMfsrCreateContext800M3_2, scePsmlMfsrReleaseContext,
@@ -411,8 +426,17 @@ mod tests {
         for (lib, nid) in [
             ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
+            ("libSceHmd2", "c812oYs7Vsc"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
         }
+    }
+
+    /// The VR headset's first call reports no device, so a title takes its flat-screen path.
+    #[test]
+    fn hmd2_reports_no_headset() {
+        let mut block = [0u8; 16];
+        assert_eq!(unsafe { super::hmd2_first_call(block.as_mut_ptr()) }, super::NO_DEVICE);
+        assert_eq!(block, [0u8; 16], "nothing is written into the title's block");
     }
 }
