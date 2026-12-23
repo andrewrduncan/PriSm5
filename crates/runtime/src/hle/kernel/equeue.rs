@@ -155,6 +155,7 @@ sysv! {
         if ev.is_null() || num < 1 { return sce(EINVAL); }
         let deadline = if timeout.is_null() { None } else { Some(Instant::now() + Duration::from_micros(*timeout as u64)) };
         let buf = std::slice::from_raw_parts_mut(ev, num as usize);
+        let _waits = if timeout.is_null() || *timeout != 0 { crate::hle::libs::agcdriver::EopWait::on(h) } else { None };
         let n = q.wait(buf, deadline);
         if !out.is_null() { *out = n as i32; }
         if n == 0 {

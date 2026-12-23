@@ -63,6 +63,34 @@ pub fn raise_eop(ctx: u32, source: u32) {
     }
 }
 
+/// Threads waiting in an equeue with an end-of-pipe event for one to come (not those that only
+/// look: a timeout of 0).
+static EOP_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a thread waits for an end-of-pipe interrupt now.
+pub fn eop_waited_for() -> bool {
+    EOP_WAITERS.load(Ordering::Relaxed) != 0
+}
+
+/// A thread waiting on an equeue with an end-of-pipe event, while this lives.
+pub struct EopWait;
+
+impl EopWait {
+    /// None: the equeue `eq` has no such event.
+    pub fn on(eq: u64) -> Option<EopWait> {
+        EQ_EVENTS.lock().iter().any(|e| e.0 == eq).then(|| {
+            EOP_WAITERS.fetch_add(1, Ordering::Relaxed);
+            EopWait
+        })
+    }
+}
+
+impl Drop for EopWait {
+    fn drop(&mut self) {
+        EOP_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether `raise_eop(_, source)` triggers an event on the equeue `eq`.
 pub fn eop_goes_to(source: u32, eq: u64) -> bool {
     let list = EQ_EVENTS.lock();
