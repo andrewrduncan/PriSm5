@@ -5788,7 +5788,7 @@ pub(crate) mod wbr {
 
     /// The watch since the last report, then a new one over `dw`'s largest buckets (dwords
     /// written back by bucket); `cp`: pages our command processors read.
-    pub fn report(dw: &[u64], cp: &[AtomicU64], flips: f64) -> String {
+    pub fn report(dw: &[u64], cp: &[AtomicU64], flips: f64, notes: &[String]) -> String {
         if !on() {
             return String::new();
         }
@@ -5835,7 +5835,7 @@ pub(crate) mod wbr {
             let parts: Vec<String> = (0..6).map(|i| format!("{} {:.1}%", NAMES[i], 100.0 * share[i] / watched.max(1.0))).collect();
             out += &format!("    write-back reads (`DS_WB_READS`, over {flips:.0} flips): {} buckets watched, {:.0}% of {:.2} M dwords a flip; of those {}\n", by.len(), 100.0 * watched / total.max(1) as f64, total as f64 / flips / 1e6, parts.join(", "));
             for (a, b, d, c) in spans.iter().take(16) {
-                out += &format!("      {:#x}+{:#x}: {:.3} M dwords a flip; pages {}\n", MIRROR_BASE + a * BUCKET, (b + 1 - a) * BUCKET, *d as f64 / flips / 1e6, (0..6).filter(|&i| c[i] > 0).map(|i| format!("{} {}", NAMES[i], c[i])).collect::<Vec<_>>().join(", "));
+                out += &format!("      {:#x}+{:#x} ({}): {:.3} M dwords a flip; pages {}\n", MIRROR_BASE + a * BUCKET, (b + 1 - a) * BUCKET, notes.get(*a as usize).map_or("?", |n| n.as_str()), *d as f64 / flips / 1e6, (0..6).filter(|&i| c[i] > 0).map(|i| format!("{} {}", NAMES[i], c[i])).collect::<Vec<_>>().join(", "));
             }
             let g: Vec<u64> = GAPS.iter().map(|x| x.swap(0, Ordering::Relaxed)).collect();
             out += &format!("      the watch was put back {} times: {:.1}% of the pages looked at had lost it; {} pages read by a kernel copy\n", g[0], 100.0 * g[2] as f64 / g[1].max(1) as f64, g[3]);
@@ -6061,6 +6061,7 @@ pub fn wb_buckets_line() -> String {
     let mut by_rec: std::collections::HashMap<(u64, u64, u8), [u64; 2]> = std::collections::HashMap::new();
     let mut weighted: Vec<(u64, u8, u64)> = Vec::new();
     let (mut cpu_pages_mixed, mut pages_mixed) = (0u64, 0u64);
+    let mut bucket_class: Vec<(usize, usize)> = Vec::new();
     for k in 0..nb {
         let (dw, pg) = (gpu[k], gpu[nb + k]);
         if dw == 0 && pg == 0 {
@@ -6077,6 +6078,7 @@ pub fn wb_buckets_line() -> String {
         r[0] += dw;
         r[1] += pg;
         weighted.push((MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT + 12)), key.2, dw));
+        bucket_class.push((k, ci));
         cls[ci][0] += 1;
         cls[ci][1] += dw;
         cls[ci][2] += pg;
@@ -6087,7 +6089,10 @@ pub fn wb_buckets_line() -> String {
             pages_mixed += 1 << rdna::kernels::WB_BUCKET_SHIFT;
         }
     }
-    let reads = wbr::report(&gpu[..nb], rd, flips);
+    // (Named here: `report` runs with guest readers held, and the mapping table's lock comes
+    // before theirs.)
+    let notes: Vec<String> = (0..nb).map(|k| if gpu[k] == 0 { String::new() } else { wb_mapping_note(MIRROR_BASE + ((k as u64) << (rdna::kernels::WB_BUCKET_SHIFT + 12))) }).collect();
+    let reads = wbr::report(&gpu[..nb], rd, flips, &notes);
     for b in [cpu, rd] {
         for x in b.iter() {
             x.store(0, Ordering::Relaxed);
@@ -6100,6 +6105,23 @@ pub fn wb_buckets_line() -> String {
         .zip(names)
         .map(|(x, n)| format!("{n}: {} buckets, {:.0}% of dwords ({:.2} M a flip), {:.0}% of pages ({:.0} a flip)", x[0], 100.0 * x[1] as f64 / dw_all.max(1) as f64, x[1] as f64 / flips / 1e6, 100.0 * x[2] as f64 / pg_all.max(1) as f64, x[2] as f64 / flips))
         .collect();
+    // Every class by the mapping, its protection and the direct memory's type (the title's own
+    // word on how the memory is used: is a class's memory told apart by them?).
+    let by_note = {
+        let mut m: std::collections::BTreeMap<(usize, String), u64> = std::collections::BTreeMap::new();
+        for (k, ci) in bucket_class.iter() {
+            *m.entry((*ci, notes[*k].clone())).or_insert(0) += gpu[*k];
+        }
+        let lines: Vec<String> = (0..4)
+            .map(|ci| {
+                let mut v: Vec<(&String, &u64)> = m.iter().filter(|x| x.0 .0 == ci).map(|x| (&x.0 .1, x.1)).collect();
+                v.sort_by(|a, b| b.1.cmp(a.1));
+                let l: Vec<String> = v.iter().take(6).map(|(n, d)| format!("{n} {:.2} M", **d as f64 / flips / 1e6)).collect();
+                format!("{}: {}", ["untouched", "read by our CPs", "CPU-written", "CPU-written and read"][ci], if l.is_empty() { "none".into() } else { l.join(", ") })
+            })
+            .collect();
+        format!("    write-back buckets by mapping, protection and memory type (dwords a flip): {}\n", lines.join("; "))
+    };
     // The untouched buckets by mapping, the largest first.
     let mut by_map: std::collections::HashMap<(u64, u64, String), u64> = std::collections::HashMap::new();
     *WB_UNTOUCHED.lock() = quiet.iter().map(|q| q.1).collect();
@@ -6126,7 +6148,7 @@ pub fn wb_buckets_line() -> String {
     let owners = owners + &if recs.is_empty() { String::new() } else { format!("    write-backs by engine allocation (the record holding each MiB's first page): {}\n", recs.join("; ")) };
     let sites = crate::engine::sites_weighted(&weighted, 24, flips);
     let owners = owners + &if sites.is_empty() { String::new() } else { format!("    write-back dwords a flip by call site (each MiB's first page): {sites}\n") };
-    reads + &owners + &format!(
+    reads + &owners + &by_note + &format!(
         "    write-back buckets (`DS_WB_BUCKETS`, 1 MiB, over {flips:.0} flips): {:.2} M dwords and {:.0} pages a flip; {}; the CPU wrote {:.1}% of the pages of the buckets it wrote; untouched by mapping: {}; `wbb lazy` pages armed no-access {} ({} runs failed), faults on them so far: the title {} reads / {} writes, ours {} / {}, other code {} / {}\n",
         dw_all as f64 / flips / 1e6,
         pg_all as f64 / flips,
@@ -6142,6 +6164,15 @@ pub fn wb_buckets_line() -> String {
         lf[4],
         lf[5]
     )
+}
+
+/// Guest address `a`'s mapping as the census names it: name, the title's protection bits and the
+/// type the title allocated the direct memory behind it with ("-" for none).
+pub(crate) fn wb_mapping_note(a: u64) -> String {
+    let name = crate::mem::vma_label(a).map_or("?".into(), |v| v.2);
+    let prot = crate::mem::prot_at(a).map_or("-".into(), |p| format!("{p:#x}"));
+    let ty = crate::mem::mtype_at(a).map_or("-".into(), |t| t.to_string());
+    format!("{name} prot {prot} type {ty}")
 }
 
 /// The write-back's record of the pages it stored to (`written_watch`): a host-visible counter
