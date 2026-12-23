@@ -84,12 +84,17 @@ struct Origins<'a> {
 }
 
 impl<'a> Origins<'a> {
-    /// None for a program with computed jumps or calls (where they lead is not looked at here) or
-    /// one that writes VGPRs by a number in M0.
+    /// None for a program with computed jumps or calls (where they lead is not looked at here).
     fn of(code: &'a [Inst]) -> Option<Origins<'a>> {
-        if code.iter().any(|i| i.base_name().is_some_and(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64") || n.starts_with("v_movreld") || n.starts_with("v_movrelsd"))) {
+        if code.iter().any(|i| i.base_name().is_some_and(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))) {
             return None;
         }
+        // (A VGPR written by a number in M0 may be any: what one held before is lost behind it, and
+        // no more. NBA 2K27's players look their material up long before such a write.)
+        let writes = |i: &Inst| match i.base_name() {
+            Some(n) if n.starts_with("v_movreld") || n.starts_with("v_movrelsd") => 0..256,
+            _ => crate::analysis::written_vgprs(i),
+        };
         let targets: std::collections::HashSet<u32> = code.iter().filter_map(Inst::branch_target).collect();
         let starts = (0..code.len()).map(|k| targets.contains(&code[k].pc) || k > 0 && code[k - 1].branch_target().is_some()).collect();
         let mut back = vec![u32::MAX; code.len()];
@@ -98,7 +103,7 @@ impl<'a> Origins<'a> {
             low = low.min(i.branch_target().filter(|&t| t <= i.pc).unwrap_or(u32::MAX));
             back[k] = low;
         }
-        Some(Origins { code, writes: code.iter().map(crate::analysis::written_vgprs).collect(), starts, back })
+        Some(Origins { code, writes: code.iter().map(writes).collect(), starts, back })
     }
 
     /// The instruction that VGPR `v` has its value from where instruction `at` reads it: the last
@@ -217,6 +222,11 @@ impl<'a> Origins<'a> {
                 let low = i.src(2).checked_sub(OP_VGPR0)?;
                 (n <= f.shift && self.below(k, low, f.shift)).then(|| of_user(f.shift - n)).flatten()
             }
+            // something below the field, by its mask | what holds the field
+            "v_and_or_b32" => {
+                let low = [i.src(0), i.src(1)].into_iter().filter_map(|o| constant(i, o)).any(|m| (m as u64) < 1 << f.shift);
+                low.then(|| self.operand_field(k, i.src(2), f, users)).flatten()
+            }
             _ => None,
         }
     }
@@ -263,7 +273,7 @@ pub fn exported(code: &[Inst], user_sgprs: u16, user_base: u16, param: u8, f: Fl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asm::{Asm, Mods, Src::*};
+    use crate::asm::{Asm, Mods, Src, Src::*};
 
     /// `v15 = s[8 + 18] << 20 | v8 & mask`, exported as parameter 0, after what `before` adds.
     fn vertex(mask: u32, before: impl Fn(&mut Asm), after: impl Fn(&mut Asm)) -> Vec<Inst> {
@@ -348,6 +358,31 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_number_joined_with_a_masked_index() {
+        const VCC: u16 = crate::OP_VCC_LO;
+        let f = FlatField { attr: 0, chan: 0, shift: 20, width: 12 };
+        // vcc_lo = s26 << 20; v13 = v8 & mask | vcc_lo; exp param0, v13
+        let find = |mask: Src, before: Option<u16>, f: FlatField| {
+            let mut a = Asm::new();
+            if let Some(s) = before {
+                a.sop1("s_mov_b32", s, I(1));
+            }
+            a.sop2("s_lshl_b32", VCC, S(26), I(20));
+            a.vop3("v_and_or_b32", 13, &[V(8), mask, S(VCC)], Mods::default());
+            a.raw(&[0xf800_0201, 0x0000_000d]); // exp param0, v13, off, off, off
+            a.end();
+            exported(&crate::decode_program(&a.words()).unwrap(), 19, 8, 0, f)
+        };
+        assert_eq!(find(L(0xF_FFFF), None, f), Some(UserField { word: 18, shift: 0 }));
+        // A mask that reaches into the field, one that is not a constant, the index itself.
+        assert_eq!(find(L(0x1F_FFFF), None, f), None);
+        assert_eq!(find(S(5), None, f), None);
+        assert_eq!(find(L(0xF_FFFF), None, FlatField { shift: 0, width: 20, ..f }), None);
+        // The draw number overwritten before.
+        assert_eq!(find(L(0xF_FFFF), Some(26), f), None);
+    }
+
+    #[test]
     fn a_pixel_input_read_by_the_first_lane() {
         let read = |interp: u32, between: Option<u16>| {
             let mut a = Asm::new();
@@ -363,5 +398,20 @@ mod tests {
         assert_eq!(read(0xc80e_0902, Some(4)), Some((2, 1))); // ... attr2.y
         assert_eq!(read(0xc80e_0000, None), None); // p10: a difference
         assert_eq!(read(0xc80e_0002, Some(3)), None);
+        // A VGPR written by a number in M0: any, so nothing is known behind it, but all before it.
+        let indexed = |first: bool| {
+            let mut a = Asm::new();
+            a.raw(&[0xc80e_0002]);
+            if first {
+                a.vop1("v_movreld_b32", 9, V(8));
+            }
+            a.vop1("v_readfirstlane_b32", 6, V(3));
+            if !first {
+                a.vop1("v_movreld_b32", 9, V(8));
+            }
+            a.end();
+            flat_reads(&crate::decode_program(&a.words()).unwrap()).into_values().next()
+        };
+        assert_eq!((indexed(false), indexed(true)), (Some((0, 0)), None));
     }
 }
