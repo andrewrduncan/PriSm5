@@ -29797,7 +29797,7 @@ fn tess_line() -> String {
     if draws + refused == 0 {
         return String::new();
     }
-    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data), {refused} skipped\n")
+    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data), {refused} skipped or drawn for one instance alone\n")
 }
 
 /// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.
