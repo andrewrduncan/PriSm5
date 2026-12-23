@@ -611,7 +611,7 @@ fn callee_slice(addr: u64) -> Option<&'static [u32]> {
 /// `code_slice`'s words, copied. The title may unmap a program while another thread decodes it (NBA
 /// 2K27 streams its shader objects, and the precompile workers look at each): the copy then
 /// fails, where reading in place faulted.
-fn code_copy(addr: u64) -> Option<Vec<u32>> {
+pub(crate) fn code_copy(addr: u64) -> Option<Vec<u32>> {
     let code = code_slice(addr)?;
     #[cfg(target_os = "linux")]
     {

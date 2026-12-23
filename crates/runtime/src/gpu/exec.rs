@@ -2693,8 +2693,27 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
         static MET: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
     }
     if MET.with(|m| m.borrow_mut().insert(addr)) && SEEN.lock().insert(addr) {
-        crate::info!("gpu: program {addr:#x} reads guest memory through the page table (addresses it computes: {}, scalar loads {:#x}, resources {:#x})", tr.out.guest_reads, tr.spec.gpu_loads, tr.spec.gpu_res);
+        let tag = program_tag(addr);
+        if let Some(t) = tag {
+            TAGGED.lock().insert(t, addr);
+        }
+        crate::info!("gpu: program {addr:#x} reads guest memory through the page table (addresses it computes: {}, scalar loads {:#x}, resources {:#x}; tag {})", tr.out.guest_reads, tr.spec.gpu_loads, tr.spec.gpu_res, tag.map_or("none".into(), |t| format!("{t:#010x}")));
     }
+}
+
+/// The programs named by `note_table_reader`, by their `rdna::translate::code_tag`.
+static TAGGED: parking_lot::Mutex<std::collections::BTreeMap<u32, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// The program at `addr`'s `code_tag`, as its translation wrote it into `PT_NULL_READ`.
+fn program_tag(addr: u64) -> Option<u32> {
+    let code = super::shaders::code_copy(addr)?;
+    let insts = rdna::decode_program(&code).ok()?;
+    Some(rdna::translate::code_tag(&insts))
+}
+
+/// The program a `PT_NULL_READ` tag names, when `note_table_reader` met it.
+pub(super) fn tagged_program(tag: u32) -> Option<u64> {
+    TAGGED.lock().get(&tag).copied()
 }
 
 /// The valid import window over guest address `a`: (start, end, device

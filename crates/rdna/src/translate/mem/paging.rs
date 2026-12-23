@@ -603,6 +603,36 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
             let one = tr.u(1);
             let (ma, ops) = aligned(4);
             ok(tr.b.store(p, one, ma, ops))
+        })?;
+        // A read below `PT_NULL_BELOW` (through a pointer that read 0): the first since the
+        // runtime freed the record writes which program, where, and the address.
+        let below = tr.u64c(crate::translate::PT_NULL_BELOW);
+        let null = e(tr.b.u_less_than(b, None, guest, below))?;
+        tr.guarded(null, &mut |tr| {
+            let off = tr.u64c(crate::translate::PT_NULL_READ);
+            let ca = e(tr.b.i_add(u64t, None, fb, off))?;
+            let pu = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+            let cp = e(tr.b.convert_u_to_ptr(pu, None, ca))?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let sem = tr.u(0);
+            let (one, zero) = (tr.u(1), tr.u(0));
+            let old = e(tr.b.atomic_compare_exchange(u, None, cp, scope, sem, sem, one, zero))?;
+            let first = e(tr.b.i_equal(b, None, old, zero))?;
+            tr.guarded(first, &mut |tr| {
+                let (tag, pc) = (tr.u(tr.code_tag), tr.u(tr.cur_pc));
+                for (k, w) in [(4u64, tag), (8, pc)] {
+                    let o = tr.u64c(crate::translate::PT_NULL_READ + k);
+                    let a = e(tr.b.i_add(u64t, None, fb, o))?;
+                    let p = e(tr.b.convert_u_to_ptr(pu, None, a))?;
+                    let (ma, ops) = aligned(4);
+                    ok(tr.b.store(p, w, ma, ops))?;
+                }
+                let o = tr.u64c(crate::translate::PT_NULL_READ + 16);
+                let a = e(tr.b.i_add(u64t, None, fb, o))?;
+                let p = e(tr.b.convert_u_to_ptr(p64, None, a))?;
+                let (ma, ops) = aligned(8);
+                ok(tr.b.store(p, guest, ma, ops))
+            })
         })
     })
 }
