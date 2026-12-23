@@ -61,9 +61,11 @@ const AMD_PROPRIETARY: i32 = 1;
 
 /// [`replay_for`] for this session: the system it runs on, `driver` and the environment.
 pub fn replay_wanted(driver: i32) -> bool {
-    let on = replay_for(cfg!(windows), driver, wanted(), asked());
+    let on = replay_for(cfg!(windows), driver, wanted() && !found(), asked());
     let why = if on {
         "asked for (fixed addresses)"
+    } else if found() {
+        "not asked for (DS_FIXED_ADDRS=found: the addresses given stand in the programs)"
     } else if wanted() {
         "not asked for on AMD's Windows driver (issue #7; DS_FIXED_ADDRS=1 asks for it): programs load their addresses"
     } else {
@@ -71,6 +73,20 @@ pub fn replay_wanted(driver: i32) -> bool {
     };
     crate::info!("gpu: capture and replay of device addresses {why}");
     on
+}
+
+/// `DS_FIXED_ADDRS=found` (experiment, off by default until measured): no capture and replay;
+/// the addresses the driver gave this start stand in the programs as constants all the same.
+/// They are part of every program's key, so a start that gets the same three again finds its
+/// saved programs, and one that gets others misses them and makes them anew.
+pub fn found() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_FIXED_ADDRS").is_ok_and(|v| v == "found"))
+}
+
+/// [`found`]'s addresses: the three this start was given, where all three exist.
+fn given_addresses(zero: u64, table: u64, mirror: u64) -> Option<rdna::translate::FixedAddresses> {
+    (zero != 0 && table != 0 && mirror != 0).then_some(rdna::translate::FixedAddresses { zero, table, mirror })
 }
 
 /// Whether the environment asks for them by name (their absence is then worth a warning).
@@ -170,6 +186,18 @@ fn init_inner() {
         return;
     }
     let mirror = super::resident::mirror_address();
+    if found() && !replay() {
+        // (Made here, as on the replay path: a session without a mirror makes neither.)
+        let given = (mirror != 0).then(|| (super::exec::zero_page_address(), super::pagetable::address(), mirror));
+        match given.and_then(|(zero, table, mirror)| given_addresses(zero, table, mirror)) {
+            Some(a) => {
+                crate::info!("gpu: programs hold the addresses this start was given (DS_FIXED_ADDRS=found): zero page {:#x}, page table {:#x}, mirror {:#x}", a.zero, a.table, a.mirror);
+                rdna::translate::set_fixed_addresses(a);
+            }
+            None => crate::warn!("gpu: DS_FIXED_ADDRS=found: off (no mirror or no page table): programs load their addresses"),
+        }
+        return;
+    }
     if !replay() || mirror == 0 {
         let why = if replay() { "no mirror" } else { "the device does not offer addresses asked for" };
         if asked() {
@@ -209,6 +237,24 @@ mod tests {
         assert!(replay_for(true, nvidia, true, false));
         // DS_FIXED_ADDRS=0: off everywhere.
         assert!(!replay_for(false, radv, false, false));
+    }
+
+    #[test]
+    fn found_addresses_stand_only_where_all_three_exist_and_key_programs_by_their_values() {
+        assert_eq!(given_addresses(0x10, 0x20, 0), None);
+        assert_eq!(given_addresses(0, 0x20, 0x30), None);
+        let a = given_addresses(0x10, 0x20, 0x30).unwrap();
+        assert_eq!((a.zero, a.table, a.mirror), (0x10, 0x20, 0x30));
+        // Programs' keys hash the addresses: the same three again find the same programs,
+        // others miss.
+        let h = |a: rdna::translate::FixedAddresses| {
+            use std::hash::{Hash, Hasher};
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            a.hash(&mut s);
+            s.finish()
+        };
+        assert_eq!(h(a), h(given_addresses(0x10, 0x20, 0x30).unwrap()));
+        assert_ne!(h(a), h(given_addresses(0x10, 0x20, 0x40).unwrap()));
     }
 
     #[test]
