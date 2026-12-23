@@ -4,6 +4,9 @@
 //!   and sizes;
 //! - `zartool verify <archive> <folder>`: the archive's integrity hash, and every file of the
 //!   folder byte for byte against the archive's (and nothing more in the archive);
+//! - `zartool same <a> <b>`: two archives hold the same files, byte for byte (both lists equal,
+//!   every file read whole from both on several threads); any read error, short read, or nothing
+//!   compared at all is a failure, never "same";
 //! - `zartool bench <archive> [threads] [rounds]`: every file decompressed, the rate per thread
 //!   count;
 //! - `zartool levels <folder> <scratch dir> <level,...>`: archives of the folder at each level
@@ -23,11 +26,12 @@ fn main() {
     let code = match a.first().map(String::as_str) {
         Some("write") if a.len() >= 3 => write(Path::new(&a[1]), Path::new(&a[2]), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(dsconfig::zar::LEVEL), a.get(4).and_then(|v| v.parse().ok()).unwrap_or(threads())),
         Some("verify") if a.len() >= 3 => verify(Path::new(&a[1]), Path::new(&a[2])),
+        Some("same") if a.len() >= 3 => same_cmd(Path::new(&a[1]), Path::new(&a[2]), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(threads())),
         Some("bench") if a.len() >= 2 => bench(Path::new(&a[1]), a.get(2).and_then(|v| v.parse().ok()), a.get(3).and_then(|v| v.parse().ok()).unwrap_or(1)),
         Some("levels") if a.len() >= 4 => levels(Path::new(&a[1]), Path::new(&a[2]), &a[3]),
         Some("readall") if a.len() >= 2 => readall(&a[1..]),
         _ => {
-            eprintln!("usage: zartool write <folder> <out.zar> [level] [threads] | verify <archive> <folder> | bench <archive> [threads] [rounds] | levels <folder> <scratch> <l1,l2,...> | readall <file or folder>...");
+            eprintln!("usage: zartool write <folder> <out.zar> [level] [threads] | verify <archive> <folder> | same <a> <b> [threads] | bench <archive> [threads] [rounds] | levels <folder> <scratch> <l1,l2,...> | readall <file or folder>...");
             2
         }
     };
@@ -119,6 +123,120 @@ fn verify(archive: &Path, folder: &Path) -> i32 {
         1
     } else {
         0
+    }
+}
+
+/// What `same` found: files and bytes compared in both, and each difference by name.
+#[derive(Debug, Default)]
+struct Same {
+    files: u64,
+    bytes: u64,
+    differ: Vec<String>,
+}
+
+/// Compares two archives' files, both lists and every byte; Err for anything that keeps the
+/// answer from being sure (an archive that doesn't open, a read error or short read, nothing
+/// compared).
+fn same(a: &Path, b: &Path, threads: usize) -> Result<Same, String> {
+    let open = |p: &Path| Archive::open(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (aa, ab) = (open(a)?, open(b)?);
+    let list = |x: &Archive, p: &Path| -> Result<Vec<String>, String> {
+        let root = x.lookup("").ok_or(format!("{}: no root folder", p.display()))?;
+        Ok(x.files_under(root))
+    };
+    let (la, lb) = (list(&aa, a)?, list(&ab, b)?);
+    let mut out = Same::default();
+    let sb: std::collections::BTreeSet<&String> = lb.iter().collect();
+    let sa: std::collections::BTreeSet<&String> = la.iter().collect();
+    out.differ.extend(la.iter().filter(|f| !sb.contains(f)).map(|f| format!("only in the first: {f}")));
+    out.differ.extend(lb.iter().filter(|f| !sa.contains(f)).map(|f| format!("only in the second: {f}")));
+    let both: Vec<&String> = la.iter().filter(|f| sb.contains(f)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new((Vec::<String>::new(), Vec::<String>::new(), 0u64, 0u64));
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| {
+                let (mut ba, mut bb) = (vec![0u8; 8 << 20], vec![0u8; 8 << 20]);
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&f) = both.get(i) else { break };
+                    let r = (|| -> Result<Option<String>, String> {
+                        let na = aa.lookup(f).ok_or(format!("{f}: not found in the first"))?;
+                        let nb = ab.lookup(f).ok_or(format!("{f}: not found in the second"))?;
+                        let (za, zb) = (aa.file_size(na), ab.file_size(nb));
+                        if za != zb {
+                            return Ok(Some(format!("size differs: {f} ({za} and {zb})")));
+                        }
+                        let mut off = 0u64;
+                        while off < za {
+                            let want = ((za - off) as usize).min(ba.len());
+                            let ra = read_full(&aa, na, off, &mut ba[..want]).map_err(|e| format!("{f} at {off:#x} in the first: {e}"))?;
+                            let rb = read_full(&ab, nb, off, &mut bb[..want]).map_err(|e| format!("{f} at {off:#x} in the second: {e}"))?;
+                            if ra != want || rb != want {
+                                return Err(format!("{f}: short read at {off:#x} ({ra} and {rb} of {want})"));
+                            }
+                            if ba[..want] != bb[..want] {
+                                let at = off + ba[..want].iter().zip(&bb[..want]).position(|(x, y)| x != y).unwrap_or(0) as u64;
+                                return Ok(Some(format!("content differs: {f} at {at:#x}")));
+                            }
+                            off += want as u64;
+                        }
+                        Ok(None)
+                    })();
+                    let mut g = found.lock().unwrap();
+                    match r {
+                        Ok(d) => {
+                            g.2 += 1;
+                            g.3 += aa.lookup(f).map_or(0, |n| aa.file_size(n));
+                            g.0.extend(d);
+                        }
+                        Err(e) => g.1.push(e),
+                    }
+                }
+            });
+        }
+    });
+    let (differ, errors, files, bytes) = found.into_inner().unwrap();
+    if !errors.is_empty() {
+        return Err(format!("{} read failures, first: {}", errors.len(), errors[0]));
+    }
+    out.differ.extend(differ);
+    out.differ.sort();
+    (out.files, out.bytes) = (files, bytes);
+    if out.files == 0 || out.bytes == 0 {
+        return Err(format!("nothing compared ({} files, {} bytes)", out.files, out.bytes));
+    }
+    Ok(out)
+}
+
+/// Reads until `buf` is full or the file ends: the bytes read.
+fn read_full(a: &Archive, node: u32, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = a.read_at(node, off + got as u64, &mut buf[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    Ok(got)
+}
+
+fn same_cmd(a: &Path, b: &Path, threads: usize) -> i32 {
+    let t0 = Instant::now();
+    match same(a, b, threads) {
+        Ok(r) => {
+            for d in &r.differ {
+                println!("  {d}");
+            }
+            let verdict = if r.differ.is_empty() { "SAME" } else { "DIFFERENT" };
+            println!("{verdict}: {} files, {} bytes ({:.2} GiB) compared in both, {} differences, {threads} threads, {:.0} s", r.files, r.bytes, gib(r.bytes), r.differ.len(), t0.elapsed().as_secs_f64());
+            if r.differ.is_empty() { 0 } else { 1 }
+        }
+        Err(e) => {
+            println!("FAILED (not compared): {e} ({:.0} s)", t0.elapsed().as_secs_f64());
+            2
+        }
     }
 }
 
@@ -249,4 +367,64 @@ fn levels(folder: &Path, scratch: &Path, list: &str) -> i32 {
         let _ = std::fs::remove_file(&out);
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new folder of this test's own under the temporary folder, with two game folders' worth of
+    /// files written by `files`, archived: (first archive, second archive).
+    fn pair(tag: &str, change: &dyn Fn(&Path)) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("zartool-same-{tag}-{}", std::process::id()));
+        for side in ["a", "b"] {
+            let d = root.join(side).join("game");
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("eboot.bin"), vec![7u8; 300_000]).unwrap();
+            std::fs::write(d.join("sub/data.bin"), (0..200_000u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            if side == "b" {
+                change(&d);
+            }
+            write_folder(&d, &root.join(side).join("g.zar"), 3, 2, &|_, _| true).unwrap();
+        }
+        (root.join("a/g.zar"), root.join("b/g.zar"))
+    }
+
+    #[test]
+    fn equal_archives_are_the_same() {
+        let (a, b) = pair("equal", &|_| {});
+        let r = same(&a, &b, 3).unwrap();
+        assert!(r.differ.is_empty(), "{:?}", r.differ);
+        assert_eq!((r.files, r.bytes), (2, 300_000 + 800_000));
+    }
+
+    #[test]
+    fn a_changed_byte_is_found_by_name_and_place() {
+        let (a, b) = pair("byte", &|d| {
+            let p = d.join("sub/data.bin");
+            let mut v = std::fs::read(&p).unwrap();
+            v[654_321] ^= 1;
+            std::fs::write(p, v).unwrap();
+        });
+        let r = same(&a, &b, 3).unwrap();
+        assert_eq!(r.differ, vec![format!("content differs: sub/data.bin at {:#x}", 654_321)]);
+    }
+
+    #[test]
+    fn a_missing_file_is_a_difference() {
+        let (a, b) = pair("missing", &|d| std::fs::remove_file(d.join("eboot.bin")).unwrap());
+        let r = same(&a, &b, 3).unwrap();
+        assert_eq!(r.differ, vec!["only in the first: eboot.bin".to_string()]);
+    }
+
+    #[test]
+    fn an_unreadable_archive_is_a_failure_never_same() {
+        let (a, b) = pair("unreadable", &|_| {});
+        std::fs::write(&b, b"not an archive").unwrap();
+        assert!(same(&a, &b, 3).is_err());
+        let cut = b.with_extension("cut");
+        let full = std::fs::read(&a).unwrap();
+        std::fs::write(&cut, &full[..full.len() / 2]).unwrap();
+        assert!(same(&a, &cut, 3).is_err());
+    }
 }
