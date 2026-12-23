@@ -9373,6 +9373,18 @@ fn record_clamp(cmd: hal::CmdBuffer, pipe: &MergePipe, set: hal::DescSet, pc: &[
     hal::Cmd::raw(cmd).dispatch(1, 1, 1);
 }
 
+/// The barrier behind a clamp among the commands: its slot, for the dispatch's size and for a
+/// program that reads its size from its data (`Spec::partial`). It orders nothing else, so it does
+/// not count as a full barrier anywhere. (Metal: a full one, as before.)
+fn clamp_written(cmd: hal::CmdBuffer) {
+    if cfg!(gpu_metal) {
+        return global_barrier(cmd);
+    }
+    note_vk(VK_BARRIERS);
+    let mb = hal::MemoryBarrier::new(hal::Access::SHADER_WRITE, hal::Access::MEMORY_READ);
+    hal::Cmd::raw(cmd).barrier(hal::Stages::COMPUTE, hal::Stages::DRAW_INDIRECT | hal::Stages::COMPUTE, &[mb], &[]);
+}
+
 /// Clamps of indirect arguments recorded [in a batch's prologue, among its dispatches with one
 /// barrier, with two].
 static CLAMPED_HOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -21117,7 +21129,7 @@ impl Exec {
             }
             record_clamp(cmd, pipe, set, &pc);
             self.dyncache.cs_pipeline = pipe.pipeline;
-            global_barrier(cmd);
+            clamp_written(cmd);
         }
         CLAMPED[0].fetch_add(1, Ordering::Relaxed);
         Ok((dst, slot as u64 * 16))
