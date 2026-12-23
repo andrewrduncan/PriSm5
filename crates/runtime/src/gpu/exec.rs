@@ -22340,6 +22340,17 @@ impl Exec {
                 }
             };
             let k = c.key;
+            // A word read back from a depth's metadata, not known from a fill, that is neither a
+            // clear's nor an uncompressed block's: the title's other data lies there by now. The
+            // depth stays as it is, and so does a reload that writes over its memory asked for.
+            if super::images::is_depth(k.format)
+                && c.known.is_none()
+                && v & 0xF != 0xF
+                && !super::images::htile_clear_words(c.clear[1] >> 31 != 0, f32::from_bits(c.clear[0]), c.kept).iter().any(|&(m, w)| v & m == w)
+            {
+                self.report(format!("images: HTILE value {v:#x} of {:#x} (metadata {:#x}) is no clear's: other data in the block", k.base, c.meta));
+                continue;
+            }
             // A clear of the whole surface replaces what buffer writes left in its memory: the
             // hardware's cleared tiles read as the clear colour whatever the bytes are, and the
             // eliminate pass stores it over them. The reload such writes asked for
@@ -22353,7 +22364,7 @@ impl Exec {
                 super::images::with(|im| im.clear_supersedes_overwrite(&k));
             }
             if super::images::trace_clears() {
-                crate::info!("trace clears: {:#x} ({:?} {}x{}) applied, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) {}, metadata {:#x} = {v:#x}{} clear words {:08x?} layers {:#x} (for flip {}, [{}] before programs {:#x}/{:#x}; held {}, via {})", k.base, k.format, k.width, k.height, if super::images::is_depth(k.format) && !super::images::htile_clears(v, c.clear[1] >> 31 != 0).0 { "looked at, no clear" } else { "applied" }, c.meta, if c.known.is_some() { " (from the fill)" } else { " (read)" }, c.clear, c.layers, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, self.sync_readers[0], self.sync_readers[1], self.held, CLEAR_VIA.with(|v| v.get()));
             }
             let (first, count) = run.unwrap_or((0, hal::Subresources::REMAINING));
             if run.is_some() {
@@ -22362,13 +22373,7 @@ impl Exec {
             let full = hal::Subresources { aspects: super::images::aspects(k.format), base_level: 0, levels: hal::Subresources::REMAINING, base_layer: first, layers: count };
             let what = if super::images::is_depth(k.format) {
                 // HTILE (`images::htile_clears`; the layout bit rides in the stencil clear word's bit 31).
-                let z_only = c.clear[1] >> 31 != 0;
-                let (mut zc, mut sc) = super::images::htile_clears(v, z_only);
-                // (Read back, not known from a fill: the title's other data may lie there.)
-                if zc && c.known.is_none() && !super::images::htile_clear_words(z_only, f32::from_bits(c.clear[0]), c.kept).iter().any(|&(m, w)| v & m == w) {
-                    self.report(format!("images: HTILE value {v:#x} of {:#x} is no clear's: other data in the block", k.base));
-                    (zc, sc) = (false, false);
-                }
+                let (zc, sc) = super::images::htile_clears(v, c.clear[1] >> 31 != 0);
                 if !zc && !sc {
                     if v & 0xF != 0xF {
                         self.report(format!("images: HTILE value {v:#x} of {:#x} not interpreted (no clear)", k.base));
@@ -22736,7 +22741,8 @@ impl Exec {
     }
 
     /// Brings the color views of depth planes that `p` (a dispatch) has as storage images up to
-    /// their depth images (`Images::depth_copy_back`), clears waiting for those made first.
+    /// their depth images (`Images::depth_copy_back`), clears waiting for those made first; and
+    /// R8 uint views of stencil planes to their stencil (`Images::stencil_copy_back`).
     fn sync_depth_feeds(&mut self, p: &Prepared) {
         if !super::tune::depth_views() {
             return;
@@ -22746,8 +22752,9 @@ impl Exec {
             if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
                 continue;
             }
-            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM)) else { continue };
-            let Some((copy, clear)) = super::images::with(|im| im.depth_copy_back(&feed)) else { continue };
+            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM | hal::Format::R8_UINT)) else { continue };
+            let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(&feed) } else { im.depth_copy_back(&feed) };
+            let Some((copy, clear)) = super::images::with(back) else { continue };
             if self.deferred || self.held {
                 // (In program order, as the copies the other way.)
                 self.stop("depth copy");
@@ -22769,9 +22776,9 @@ impl Exec {
         }
     }
 
-    /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
+    /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`;
+    /// of the stencil aspect for a stencil plane's copies (`DepthCopy::stencil`).
     fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
-        let (from, to) = if back { (hal::Aspects::DEPTH, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, hal::Aspects::DEPTH) };
         self.xq_image_work();
         let Some((buf, va)) = depth_copy_buffer() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -22784,6 +22791,8 @@ impl Exec {
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
         for d in copies {
+            let plane = if d.stencil.is_some() { hal::Aspects::STENCIL } else { hal::Aspects::DEPTH };
+            let (from, to) = if back { (plane, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, plane) };
             // (16-bit depth held as floats: the buffer's first third takes the unorm texels, the
             // rest the floats, and a dispatch converts between them.)
             let pipe = match d.convert.then(depth16_pipe) {
@@ -22846,13 +22855,14 @@ impl Exec {
             }
             DEPTH_COPIES.fetch_add(1, Ordering::Relaxed);
             static SEEN: Mutex<Option<HashSet<(u64, bool)>>> = Mutex::new(None);
-            if SEEN.lock().get_or_insert_with(HashSet::new).insert((d.key.base, back)) {
+            if SEEN.lock().get_or_insert_with(HashSet::new).insert((d.stencil.unwrap_or(d.key.base), back)) {
                 crate::info!(
-                    "images: {:#x} {}x{} {:?}: depth plane copied {} its GPU-written {}-byte color view (logged once; each write of that view)",
+                    "images: {:#x} {}x{} {:?}: {} plane copied {} its GPU-written {}-byte color view (logged once; each write of that view)",
                     d.key.base,
                     d.width,
                     d.height,
                     d.key.format,
+                    if d.stencil.is_some() { "stencil" } else { "depth" },
                     if back { "back to" } else { "in from" },
                     d.texel
                 );

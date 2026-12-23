@@ -680,7 +680,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
-                specs.push(ResSpec::Sampler);
+                specs.push(super::sampler_spec(w[0]));
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             ResKind::ImageTable | ResKind::RuntimeImage => {

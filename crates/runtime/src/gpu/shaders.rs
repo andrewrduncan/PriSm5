@@ -724,10 +724,9 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
         Ptr::Base(inner, off) => ptr_hash(inner).rotate_left(23) ^ (*off as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
+        // (Taken once, when the plan was made: `rdna::analysis::Words`.)
         Ptr::Words(w) => {
-            let mut h = super::fx::FxHasher::default();
-            w.hash(&mut h);
-            h.finish()
+            w.hash
         }
     }
 }
@@ -5677,6 +5676,17 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     r
 }
 
+/// A sampler's part of the key by the first word of its S#: FORCE_UNNORMALIZED (bit 15) makes its
+/// instructions' coordinates texels.
+fn sampler_spec(w0: u32) -> ResSpec {
+    if w0 >> 15 & 1 == 0 {
+        return ResSpec::Sampler;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| crate::info!("gpu: a sampler takes coordinates in texels (S# {w0:08x}, FORCE_UNNORMALIZED): divided by the image's size in its programs"));
+    ResSpec::TexelSampler
+}
+
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
@@ -5871,7 +5881,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         }
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
+        // (`DS_VS_DUMP`'s request stands where this switch asks for none; its first number is the
+        // workgroup then.)
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0])).or(spec.dump);
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -9275,7 +9287,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
-                spec.resources.push(ResSpec::Sampler);
+                spec.resources.push(sampler_spec(w[0]));
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             // A table that is written: the views of the image that its list's first record names, and

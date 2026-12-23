@@ -310,6 +310,9 @@ pub enum ResSpec {
     /// view reorder the components themselves; 0 where the view gives memory's order.
     Image { dim: ImageDim, class: NumClass, depth: bool, order: u16 },
     Sampler,
+    /// A sampler whose S# has FORCE_UNNORMALIZED: its instructions give coordinates in texels, not
+    /// in 0..1 (`mem::sample`).
+    TexelSampler,
     /// Base address of GLOBAL instructions (bound like a raw buffer).
     Global,
 }
@@ -9459,6 +9462,7 @@ impl Spec {
                     ResSpec::Image { dim: d, class: c, depth, order: 0 } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
                     ResSpec::Image { dim: d, class: c, depth, order } => format!("i{}.{}.{}.{order}", dim(*d), class(*c), *depth as u8),
                     ResSpec::Sampler => "s".into(),
+                    ResSpec::TexelSampler => "t".into(),
                     ResSpec::Global => "g".into(),
                 })
                 .collect::<Vec<_>>()
@@ -9607,6 +9611,9 @@ impl Spec {
                 .map(|w| {
                     if w == "s" {
                         return Some(ResSpec::Sampler);
+                    }
+                    if w == "t" {
+                        return Some(ResSpec::TexelSampler);
                     }
                     if w == "g" {
                         return Some(ResSpec::Global);
@@ -10396,7 +10403,7 @@ pub(crate) mod tests {
     /// A read through an unmapped page is reported with its instruction (`PT_MISS_PC`).
     #[test]
     fn a_missed_read_names_its_instruction() {
-        let (mut code, plan, spec) = gpu_resolved_load_program();
+        let (mut code, _, spec) = gpu_resolved_load_program();
         let has = |w: &[u32], v: u32| {
             let mut i = 5;
             while i < w.len() {
@@ -10411,6 +10418,7 @@ pub(crate) mod tests {
         for i in code.iter_mut() {
             i.pc += 0x7730;
         }
+        let plan = crate::analysis::analyze(&code, 8, 0);
         let out = translate(&code, &plan, &spec).unwrap();
         spirv_val(&out.spirv).unwrap();
         assert!(has(&out.spirv, 0x7731));
@@ -11170,6 +11178,47 @@ pub(crate) mod tests {
             assert!(ext(rspirv::spirv::GlslStd450Op::UMin as u32) >= 4, "{name}: result not packed to f16");
             if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
                 std::fs::write(std::path::Path::new(&dir).join(format!("{name}-a16d16.spv")), out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            }
+        }
+    }
+
+    /// Coordinates in texels, asked for by the S# (`ResSpec::TexelSampler`) or the instruction,
+    /// are divided by the image's size; others are not.
+    #[test]
+    fn texel_coordinates_are_divided_by_the_images_size() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let count = |unorm: u32, sampler: ResSpec, dim: ImageDim| {
+            // image_sample_lz v[4:7], v[0:2], s[0:7], s[8:11]; buffer_store_dwordx4 v[4:7], off, s[12:15].
+            let d = if dim == ImageDim::D2Array { 5 } else { 1 };
+            let words = vec![
+                (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | unorm << 12 | (0xF << 8) | (d << 3),
+                4 << 8 | 2 << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim, class: NumClass::Float, depth: false, order: 0 },
+                ResKind::Sampler => sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let n = |o: Op| m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == o).count();
+            (n(Op::ImageQuerySizeLod), n(Op::FDiv))
+        };
+        for dim in [ImageDim::D2, ImageDim::D2Array] {
+            let plain = count(0, ResSpec::Sampler, dim);
+            for (unorm, sampler) in [(0, ResSpec::TexelSampler), (1, ResSpec::Sampler)] {
+                // (x and y; never the layer.)
+                assert_eq!(count(unorm, sampler, dim), (plain.0 + 1, plain.1 + 2), "{dim:?}");
             }
         }
     }
