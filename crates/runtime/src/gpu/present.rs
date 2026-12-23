@@ -120,6 +120,11 @@ pub(crate) struct DisplayReadback {
 }
 
 impl DisplayReadback {
+    /// Its width and height.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub(crate) fn rgba8(self, hdr: bool) -> Result<(Vec<u8>, u32, u32), String> {
         let Self { raw, format, width, height } = self;
         // HDR10 as the display shows it; other buffers opaque, since display alpha is not shown.
