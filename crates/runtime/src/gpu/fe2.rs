@@ -1262,20 +1262,81 @@ fn note_range_fine(lo: u64, hi: u64, gens: [u32; FINE_CHUNKS], host: [u64; FINE_
 static TABLE: [AtomicPtr<Chunk>; CHUNKS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Front end 2 wanted: the default since 2026-10-30 (the user's direction) where the platform
-/// tracks guest writes (Windows' host, Linux's userfaultfd write watch). macOS has no write
-/// tracking (`platform::macos::write_watch`): front end 2 cannot learn which pages stayed clean
-/// and copies them again (Demon's Souls on Metal: ~2.9 TB uploaded in 110 s, median frame 63 ms
-/// against 36 ms without it), so there the old front end is the default. `DS_FE2=0` / `=1`
-/// chooses. Read once: shader specs follow it, so the pipelines precompiled at a session's start
-/// match.
-pub fn wanted() -> bool {
+/// Front end 2 wanted by the platform: the default since 2026-10-30 (the user's direction) where
+/// the platform tracks guest writes (Windows' host, Linux's userfaultfd write watch). macOS has no
+/// write tracking (`platform::macos::write_watch`): front end 2 cannot learn which pages stayed
+/// clean and copies them again (Demon's Souls on Metal: ~2.9 TB uploaded in 110 s, median frame
+/// 63 ms against 36 ms without it), so there the old front end is the default. `DS_FE2=0` / `=1`
+/// chooses. Known before the device (`hosted::wants_host`); the session's choice is [`wanted`].
+pub fn platform_wanted() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| match std::env::var("DS_FE2").ok().as_deref() {
-        Some("0") => false,
-        Some("1") => true,
-        _ => cfg!(not(target_os = "macos")),
+    *W.get_or_init(|| match asked() {
+        Some(a) => a,
+        None => cfg!(not(target_os = "macos")),
     })
+}
+
+fn asked() -> Option<bool> {
+    match std::env::var("DS_FE2").ok().as_deref() {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
+/// The device's driver (`vk::DriverId`, raw; 0 before the device), set as the device is made.
+static DRIVER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn set_driver(id: i32) {
+    DRIVER.store(id, Ordering::Relaxed);
+    // (Its answer is kept from the first read: on Windows, where it depends on the driver, one
+    // before the driver was known would stand. Elsewhere it's read before the device, `hal::init`.)
+    if let Some(&w) = WANTED.get().filter(|_| cfg!(windows)) {
+        crate::error!("fe2: wanted() was read ({w}) before the device's driver was known: the choice for AMD's Windows driver may be wrong");
+    }
+}
+
+static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Front end 2 wanted in this session: as the platform wants it, but off by default on AMD's
+/// Windows driver (issue #7): there its checks and arming cost ~2.8 ms a frame and it split the
+/// fused submissions so the card waited (Demon's Souls on the RX 9070 XT, 2026-12-23: 31 fps
+/// against 42-45 without it); `DS_FE2=1` turns it on. Read once, after the device is made (its
+/// driver): shader specs follow it, so the pipelines precompiled at a session's start match.
+pub fn wanted() -> bool {
+    *WANTED.get_or_init(|| {
+        let driver = DRIVER.load(Ordering::Relaxed);
+        if driver == 0 && cfg!(windows) && asked().is_none() {
+            crate::warn!("fe2: asked whether it is wanted before the device's driver is known");
+        }
+        let on = wanted_for(cfg!(windows), driver, platform_wanted(), asked() == Some(true));
+        if platform_wanted() && !on {
+            crate::info!("fe2: off by default on AMD's Windows driver (DS_FE2=1 turns it on)");
+        }
+        on
+    })
+}
+
+/// `vk::DriverId::AMD_PROPRIETARY`.
+const AMD_PROPRIETARY: i32 = 1;
+
+fn wanted_for(windows: bool, driver: i32, platform: bool, asked: bool) -> bool {
+    platform && (asked || !(windows && driver == AMD_PROPRIETARY))
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+
+    #[test]
+    fn front_end_2_is_off_by_default_on_amds_windows_driver_alone() {
+        assert!(!wanted_for(true, AMD_PROPRIETARY, true, false));
+        assert!(wanted_for(true, AMD_PROPRIETARY, true, true));
+        // (Other drivers, and Linux's AMD drivers, as before; never where the platform says no.)
+        assert!(wanted_for(true, 4, true, false));
+        assert!(wanted_for(false, AMD_PROPRIETARY, true, false));
+        assert!(!wanted_for(false, 3, false, true));
+    }
 }
 
 /// Pages GPU work writes are armed like others (GPU writes reach guest

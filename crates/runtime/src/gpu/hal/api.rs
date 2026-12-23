@@ -389,8 +389,16 @@ pub fn caps() -> Caps {
 pub fn init() -> Result<(), String> {
     // (Pages are flagged as held by the mirror only with front end 2: without it translations
     // leave the mirror out, `rdna::translate::set_mirror_pages`.)
-    rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
-    super::B::init()
+    // (On Windows after the device: front end 2's choice there depends on its driver,
+    // `fe2::wanted`. Elsewhere it doesn't, and the order stays as it was.)
+    if !cfg!(windows) {
+        rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
+    }
+    let r = super::B::init();
+    if cfg!(windows) {
+        rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
+    }
+    r
 }
 
 /// Whether the GPU device is open.

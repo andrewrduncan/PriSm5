@@ -1747,7 +1747,8 @@ pub fn wants_host() -> bool {
     if unsafe { IsDebuggerPresent() } != 0 {
         return false;
     }
-    crate::gpu::fe2::wanted()
+    // (Before the device: as the platform wants it, `fe2::platform_wanted`.)
+    crate::gpu::fe2::platform_wanted()
 }
 
 /// `a` as one argument of a Windows command line, the way the C runtime's
