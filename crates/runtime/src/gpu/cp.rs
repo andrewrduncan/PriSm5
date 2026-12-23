@@ -6991,9 +6991,11 @@ impl Cp {
         }
         // (Numbered through all instances, as the console fills its threadgroups.)
         if args.instances > 1 && !instanced {
+            // (Its other instances are missing: counted with the draws left out.)
+            TESS_REFUSED.fetch_add(1, Ordering::Relaxed);
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first drawn (user SGPRs: HS {hs_user}, DS {ds_user}; {per_instance} patches an instance)", self.name, args.instances);
+                crate::warn!("gpu[{}]: tessellated draw of {} instances: the first alone is drawn ({per_instance} patches an instance, {} at most)", self.name, args.instances, tess::MOST_PER_INSTANCE);
             }
         }
         let patches = if instanced { per_instance.saturating_mul(args.instances) } else { per_instance };
