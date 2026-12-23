@@ -2338,7 +2338,8 @@ pub mod tune {
     /// Graphics pipelines missing at a draw compiled in the background
     /// (`exec::draw` `async_gfx`): 1 (default) a draw that may be left out
     /// meanwhile is (no memory writes, no depth or stencil clear, every target
-    /// it writes drawn into in 3 of the 4 frames before); 0 every draw waits
+    /// it writes drawn into in 3 of the 4 frames before and started afresh each
+    /// frame, the draw not a piece of it: `comes_again`); 0 every draw waits
     /// for its pipeline (as before 2026-11-13). Live.
     #[inline]
     pub fn async_gfx() -> u64 {

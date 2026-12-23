@@ -2265,8 +2265,47 @@ pub static ASYNC_GFX_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// [memory writes, depth or stencil clear, a target not drawn into in 3 of
 /// the 4 frames before, (measuring LOD statistics: left out, its textures
 /// carried), a GPU-resolved pair's draw, a mode that records every draw
-/// (sync, capture, verify, replay)].
-pub static ASYNC_GFX_WAITED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// (sync, capture, verify, replay), targets the title does not start afresh each frame, a part of
+/// the target (`comes_again`)].
+pub static ASYNC_GFX_WAITED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Whether a draw may be taken for one the title makes again each frame, so that leaving it out
+/// shows for a few frames only; else why not (`ASYNC_GFX_WAITED`). A target drawn into every frame
+/// says that something is drawn there, not that this is: an atlas gets another piece each frame,
+/// and a piece left out is missing for as long as the title keeps it. So: the depth target is
+/// cleared each frame (`cleared`), every colour target has its size (no scratch depth beside an
+/// atlas), and the draw's rectangle [x0, y0, x1, y1) is not a piece of it, away from the corner or
+/// a quarter at most (a frame rendered at a lower resolution starts at the corner).
+fn comes_again(depth: Option<((u32, u32), bool)>, colors: &[(u32, u32)], rect: [i32; 4]) -> Option<usize> {
+    let Some((size, true)) = depth else { return Some(6) };
+    if colors.iter().any(|&c| c != size) {
+        return Some(6);
+    }
+    let [x0, y0, x1, y1] = rect.map(i64::from);
+    let covers = (x1 - x0).max(0) * (y1 - y0).max(0);
+    // (A pixel's room: viewports are often half a pixel off.)
+    (x0 > 1 || y0 > 1 || covers * 4 <= size.0 as i64 * size.1 as i64).then_some(7)
+}
+
+#[cfg(test)]
+#[test]
+fn only_draws_that_come_again_are_left_out() {
+    let size = (1920, 1080);
+    let full = [0, 0, 1920, 1080];
+    assert_eq!(comes_again(Some((size, true)), &[size, size], full), None);
+    // A lower resolution inside the same targets; depth alone.
+    assert_eq!(comes_again(Some((size, true)), &[size], [0, 0, 1280, 720]), None);
+    assert_eq!(comes_again(Some((size, true)), &[], full), None);
+    // No depth, one that keeps its contents, a scratch depth beside an atlas.
+    assert_eq!(comes_again(None, &[size], full), Some(6));
+    assert_eq!(comes_again(Some((size, false)), &[size], full), Some(6));
+    assert_eq!(comes_again(Some(((512, 512), true)), &[(4096, 4096)], [0, 0, 512, 512]), Some(6));
+    // An atlas's pieces, the first one too.
+    let atlas = (4096, 4096);
+    assert_eq!(comes_again(Some((atlas, true)), &[], [1024, 0, 2048, 1024]), Some(7));
+    assert_eq!(comes_again(Some((atlas, true)), &[], [0, 0, 1024, 1024]), Some(7));
+    assert_eq!(comes_again(Some((atlas, true)), &[], [0, 0, 2048, 2048]), Some(7));
+}
 
 /// The time first draws spent making stored graphics pipelines themselves this frame
 /// (`tune async_gfx_inline`): (frame, ns spent, ns reserved by creations under way); and
@@ -4521,7 +4560,13 @@ impl Exec {
                             } else if !colors.iter().flatten().all(per_frame) || ((z_write || s_write) && !depth.as_ref().is_some_and(per_frame)) {
                                 Some(2)
                             } else {
-                                None
+                                let size = |t: &Target| (t.width, t.height);
+                                let sizes: Vec<_> = colors.iter().flatten().map(size).collect();
+                                // (The scissor inside the viewport; its height is negative for a flipped Y.)
+                                let (vp, _) = window_transform(&|r| reg(r), area);
+                                let (top, bottom) = (vp.y.min(vp.y + vp.height), vp.y.max(vp.y + vp.height));
+                                let rect = [x0.max(vp.x as i32), y0.max(top as i32), x1.min((vp.x + vp.width).ceil() as i32), y1.min(bottom.ceil() as i32)];
+                                comes_again(depth.as_ref().map(|d| (size(d), d.used.cleared_each_frame(frame))), &sizes, rect)
                             };
                             // A pipeline the store holds is made here within the frame's
                             // budget (milliseconds; an object left out is missing from the
@@ -4607,6 +4652,9 @@ impl Exec {
                 if z_write || s_write || clear_z || clear_s {
                     if let Some(d) = &depth {
                         d.used.stamp_drawn(frame);
+                        if clear_z && x0 <= 0 && y0 <= 0 && x1 as u32 >= d.width && y1 as u32 >= d.height {
+                            d.used.stamp_cleared(frame);
+                        }
                     }
                 }
                 let t_pipe = since(t0);

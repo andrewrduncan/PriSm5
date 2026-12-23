@@ -310,7 +310,7 @@ fn sync_why_status() -> String {
         let s = |i: usize| draw::ASYNC_GFX_STATS[i].load(Ordering::Relaxed);
         let w = |i: usize| draw::ASYNC_GFX_WAITED[i].load(Ordering::Relaxed);
         format!(
-            "    graphics pipelines made in the background (`async_gfx`): {} draws left out meanwhile; {} pipelines queued ({} of them from the store), {} made ({} ms creating; queued to made {} ms on average, at most {} ms), {} failed; first uses that waited: memory writes {}, a depth or stencil clear {}, a target not drawn into in 3 of the 4 frames before {}, GPU-resolved pairs {}, recording modes {}; LOD-measuring draws left out (their textures carried) {}\n",
+            "    graphics pipelines made in the background (`async_gfx`): {} draws left out meanwhile; {} pipelines queued ({} of them from the store), {} made ({} ms creating; queued to made {} ms on average, at most {} ms), {} failed; first uses that waited: memory writes {}, a depth or stencil clear {}, a target not drawn into in 3 of the 4 frames before {}, GPU-resolved pairs {}, recording modes {}, targets not started afresh each frame {}, a part of their target {}; LOD-measuring draws left out (their textures carried) {}\n",
             s(0),
             s(1),
             s(2),
@@ -324,6 +324,8 @@ fn sync_why_status() -> String {
             w(2),
             w(4),
             w(5),
+            w(6),
+            w(7),
             w(3)
         ) + &format!(
             "    stored graphics pipelines made at their first draw (`async_gfx_inline`): {} ({} ms), {} left out once a frame's budget was spent, {} whose creation alone passed what was left of it (made on in the background)\n",
@@ -22428,6 +22430,9 @@ impl Exec {
             self.barrier();
             FAST_CLEARS.fetch_add(1, Ordering::Relaxed);
             self.ops[OP_FAST_CLEARS] += 1;
+            if run.is_none() {
+                super::images::with(|im| im.note_cleared(&k));
+            }
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(k.base) {
                 crate::info!("images: fast clear of {:#x} {}x{} {:?} ({what}; metadata {:#x})", k.base, k.width, k.height, k.format, c.meta);

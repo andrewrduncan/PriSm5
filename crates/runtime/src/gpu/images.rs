@@ -3320,11 +3320,36 @@ pub struct UseStamp(&'static Stamps);
 pub struct Stamps {
     used: std::sync::atomic::AtomicU64,
     drawn: std::sync::atomic::AtomicU64,
+    cleared: std::sync::atomic::AtomicU64,
+}
+
+/// `frame` added to a record of frames (the last one shifted left by 16, a bit per frame before it;
+/// one store per frame, racing threads may lose a frame's bit).
+fn add_frame(record: &std::sync::atomic::AtomicU64, frame: u64) {
+    let v = record.load(std::sync::atomic::Ordering::Relaxed);
+    let last = v >> 16;
+    if last == frame && v & 1 != 0 {
+        return;
+    }
+    let mask = match frame.checked_sub(last) {
+        Some(d) if d < 16 => ((v & 0xFFFF) << d) | 1,
+        _ => 1,
+    };
+    record.store(frame << 16 | (mask & 0xFFFF), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bit j: `frame - j` is in the record (`add_frame`), for `frame` and the 4 before it.
+fn frames_of(record: &std::sync::atomic::AtomicU64, frame: u64) -> u32 {
+    let v = record.load(std::sync::atomic::Ordering::Relaxed);
+    match frame.checked_sub(v >> 16) {
+        Some(d) if d < 5 => (((v & 0xFFFF) << d) & 0b11111) as u32,
+        _ => 0,
+    }
 }
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), cleared: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -3343,16 +3368,18 @@ impl UseStamp {
     /// store per image and frame; racing threads may lose a frame's bit).
     #[inline]
     pub fn stamp_drawn(&self, frame: u64) {
-        let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
-        let last = v >> 16;
-        if last == frame && v & 1 != 0 {
-            return;
-        }
-        let mask = match frame.checked_sub(last) {
-            Some(d) if d < 16 => ((v & 0xFFFF) << d) | 1,
-            _ => 1,
-        };
-        self.0.drawn.store(frame << 16 | (mask & 0xFFFF), std::sync::atomic::Ordering::Relaxed);
+        add_frame(&self.0.drawn, frame);
+    }
+
+    /// Notes a clear of the whole image in `frame`.
+    pub fn stamp_cleared(&self, frame: u64) {
+        add_frame(&self.0.cleared, frame);
+    }
+
+    /// Whether the title starts the image afresh each frame: cleared in 3 of `frame` and the 4
+    /// before it (a clear may be recorded on either side of the flip that counts the frames).
+    pub fn cleared_each_frame(&self, frame: u64) -> bool {
+        frames_of(&self.0.cleared, frame).count_ones() >= 3
     }
 
     /// The last frame GPU work wrote the image (draws to it as an attachment, a binding as a
@@ -3364,15 +3391,7 @@ impl UseStamp {
 
     /// In how many of the 4 frames before `frame` draws wrote the image.
     pub fn drawn_before(&self, frame: u64) -> u32 {
-        let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
-        let last = v >> 16;
-        let Some(d) = frame.checked_sub(last) else { return 0 };
-        if d >= 5 {
-            return 0;
-        }
-        // Bit j of `rel`: drawn in frame `frame - j`.
-        let rel = (v & 0xFFFF) << d;
-        (rel & 0b11110).count_ones()
+        (frames_of(&self.0.drawn, frame) & 0b11110).count_ones()
     }
 }
 
@@ -10503,6 +10522,13 @@ impl Images {
     /// clear codes again.
     pub fn cmask_cleared(&mut self, meta: u64) {
         self.cmask_expanded.remove(&meta);
+    }
+
+    /// Notes a whole-image clear of `key` (`UseStamp::cleared_each_frame`).
+    pub fn note_cleared(&self, key: &ImageKey) {
+        if let Some(i) = self.map.get(key) {
+            i.used.stamp_cleared(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        }
     }
 
     /// The clear in the HTILE at `meta` was applied to `key`, or to a run of its layers that
