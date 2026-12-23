@@ -2213,7 +2213,10 @@ fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         }
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
-        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
+        // (And the targets' masks and views `targets_layered` reads, for a joined geometry stage's
+        // layer.)
+        let mut vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL, CB_TARGET_MASK, CB_SHADER_MASK, DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO];
+        vs_ctx.extend((0..8).map(|n| CB_COLOR0_VIEW + 0x3C * n));
         let cs_sh: Vec<u32> = [CS_PGM_LO, CS_PGM_LO + 1, CS_RSRC2, CS_NUM_THREAD, CS_NUM_THREAD + 1, CS_NUM_THREAD + 2].into_iter().chain(CS_USER_DATA..CS_USER_DATA + 16).collect();
         let mut v = [(vs_sh, vs_ctx), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
         for (sh, ctx) in v.iter_mut() {
@@ -5325,8 +5328,12 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
     spec.fused_back = back;
-    if back != 0 && spec.ngg_mesh {
-        spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+    if back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
+        let layered = targets_layered(&|a| cp.ctx(a));
+        note_layer_choice(addr, layered);
+        if layered {
+            spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+        }
     }
     tess_spec(&mut spec);
     prep_lap(2);
@@ -5616,6 +5623,54 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
 /// The vertices' exports beside the position: point size, layer, distances.
 const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
 
+/// CB_TARGET_MASK and CB_SHADER_MASK: four bits a colour target, the draw writes target n when
+/// both have some of its bits.
+const CB_TARGET_MASK: u32 = 0x28238;
+const CB_SHADER_MASK: u32 = 0x2823C;
+/// CB_COLOR0_VIEW (SLICE_START [12:0], SLICE_MAX [25:13]); target n's is 0x3C bytes on.
+const CB_COLOR0_VIEW: u32 = 0x28C6C;
+
+/// Whether a draw's vertices can choose among layers: one of the colour targets it writes is a
+/// view of more than one slice. Into a single slice every primitive is drawn whatever layer it
+/// names: the console clamps the index to the view (as D3D draws an out-of-range one into slice
+/// 0), where Vulkan drops it. (Gran Turismo 7's text, a joined geometry stage into the picture
+/// itself, names a layer in its miscellaneous vector: since layers were chosen, 2026-12-22, none
+/// of its labels was drawn. Unreal's colour table, a 3D target's slices, keeps choosing.)
+/// The depth target counts too (R2): a layered depth with single-slice colour still wants the layer.
+fn targets_layered(ctx: &dyn Fn(u32) -> u32) -> bool {
+    let written = ctx(CB_TARGET_MASK) & ctx(CB_SHADER_MASK);
+    let colour = (0..8).any(|n| written >> (4 * n) & 0xF != 0 && {
+        let view = ctx(CB_COLOR0_VIEW + 0x3C * n);
+        (view >> 13 & 0x1FFF).saturating_sub(view & 0x1FFF) > 0
+    });
+    // DB_DEPTH_VIEW: SLICE_START [10:0] with [12:11] above it, SLICE_MAX [23:13] with [31:30], as
+    // `exec::draw` reads it; a depth or stencil plane is bound (Z_INFO FORMAT, STENCIL_INFO FORMAT).
+    let depth = (ctx(DB_Z_INFO) & 3 != 0 || ctx(DB_STENCIL_INFO) & 1 != 0) && {
+        let view = ctx(DB_DEPTH_VIEW);
+        let start = (view & 0x7FF) | (view >> 11 & 3) << 11;
+        let max = (view >> 13 & 0x7FF) | (view >> 30 & 3) << 11;
+        max > start
+    };
+    colour || depth
+}
+
+/// DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO.
+const DB_DEPTH_VIEW: u32 = 0x28008;
+const DB_Z_INFO: u32 = 0x28040;
+const DB_STENCIL_INFO: u32 = 0x28044;
+
+/// Each joined geometry stage's layer choice, once per program and choice (R2: a program drawn
+/// both ways is translated twice, and the log counts them).
+fn note_layer_choice(addr: u64, layered: bool) {
+    static SEEN: Mutex<Option<std::collections::HashSet<(u64, bool)>>> = Mutex::new(None);
+    let mut g = SEEN.lock();
+    let set = g.get_or_insert_with(Default::default);
+    if set.len() < 256 && set.insert((addr, layered)) {
+        let both = set.contains(&(addr, !layered));
+        crate::info!("joined geometry stage {addr:#x}: {} ({} choices noted{})", if layered { "its vertices choose the layer (a target of several slices)" } else { "layer 0 (its targets have one slice each)" }, set.len(), if both { "; drawn both ways: two translations" } else { "" });
+    }
+}
+
 /// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
 /// clip or cull (`translate::clip_bits`) where the device takes them (cull distances as clip
 /// distances where it has clip distances alone, `CULL_AS_CLIP`).
@@ -5763,6 +5818,72 @@ pub fn ps_addr_run<R: RegRead + ?Sized>(r: &R) -> u64 {
         return 0;
     }
     ps_addr_of(r)
+}
+
+#[cfg(test)]
+mod layer_choice_tests {
+    use super::*;
+
+    fn regs(list: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |a| list.iter().find(|r| r.0 == a).map_or(0, |r| r.1)
+    }
+
+    /// GT7's text: target 0 written, a view of one slice (0x0): no layer is chosen, so every
+    /// primitive lands in the picture whatever its miscellaneous vector names.
+    #[test]
+    fn a_single_slice_target_takes_no_layer() {
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 0)];
+        assert!(!targets_layered(&regs(&r)));
+        // (A view of slice 5 alone is one slice too.)
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 5 | 5 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// Unreal's colour table: target 0 a view of 32 slices: the vertices choose among them.
+    #[test]
+    fn a_layered_target_keeps_its_layers() {
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 31 << 13)];
+        assert!(targets_layered(&regs(&r)));
+        // Target 2 layered, written through both masks.
+        let r = [(CB_TARGET_MASK, 0xF00), (CB_SHADER_MASK, 0xF0F), (CB_COLOR0_VIEW + 0x3C * 2, 3 << 13)];
+        assert!(targets_layered(&regs(&r)));
+    }
+
+    /// R2: a layered depth target with a single-slice colour target keeps the layer; a depth view
+    /// of one slice, or a layered view with no depth or stencil plane bound, doesn't.
+    #[test]
+    fn a_layered_depth_target_keeps_its_layers() {
+        let one = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 0)];
+        let with = |extra: &[(u32, u32)]| one.iter().chain(extra).copied().collect::<Vec<_>>();
+        let r = with(&[(DB_Z_INFO, 3), (DB_DEPTH_VIEW, 5 << 13)]);
+        assert!(targets_layered(&regs(&r)));
+        // (SLICE_MAX's high bits [31:30]: slices up to 2048 + .)
+        let r = with(&[(DB_STENCIL_INFO, 1), (DB_DEPTH_VIEW, 1 << 30)]);
+        assert!(targets_layered(&regs(&r)));
+        let r = with(&[(DB_Z_INFO, 3), (DB_DEPTH_VIEW, 4 | 4 << 13)]);
+        assert!(!targets_layered(&regs(&r)));
+        let r = with(&[(DB_DEPTH_VIEW, 5 << 13)]);
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// A layered view the draw doesn't write (either mask without its bits) doesn't count.
+    #[test]
+    fn an_unwritten_layered_target_does_not_count() {
+        let r = [(CB_TARGET_MASK, 0x0F), (CB_SHADER_MASK, 0xFF), (CB_COLOR0_VIEW + 0x3C, 7 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+        let r = [(CB_TARGET_MASK, 0xF0), (CB_SHADER_MASK, 0x0F), (CB_COLOR0_VIEW + 0x3C, 7 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// The vertex stage's register snapshot holds what the choice reads, so a stage prepared ahead
+    /// decides as its draw does.
+    #[test]
+    fn the_vertex_snapshot_holds_the_targets() {
+        let (_, ctx) = reg_lists(StageKind::Vertex);
+        for a in [CB_TARGET_MASK, CB_SHADER_MASK, DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO].into_iter().chain((0..8).map(|n| CB_COLOR0_VIEW + 0x3C * n)) {
+            assert!(ctx.binary_search(&a).is_ok(), "{a:#x}");
+        }
+    }
 }
 
 #[cfg(test)]
