@@ -307,6 +307,12 @@ pub fn shared_chunk(mem: vk::DeviceMemory) -> Option<(u64, u64)> {
     Some((raw, c.by_key.get(key)?.len))
 }
 
+/// Whether `mem` is a dma-buf of guest pages, a chunk or one of its own: it keeps the pages,
+/// not the mapping it was made from.
+pub fn holds_pages(mem: vk::DeviceMemory) -> bool {
+    shared_chunk(mem).is_some() || ALONE.lock().contains_key(&vk::Handle::as_raw(mem))
+}
+
 fn udmabuf_list(items: &[(i32, u64, u64)]) -> Result<OwnedFd, String> {
     let dev = device()?;
     let mut words: Vec<u64> = Vec::with_capacity(1 + items.len() * 3);
