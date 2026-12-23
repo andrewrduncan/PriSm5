@@ -1310,10 +1310,9 @@ fn init_inner() -> Result<(), String> {
         // 64-bit buffer atomics (`rdna::translate::buffer_int64_atomics`); DS_BUFFER_INT64=0 keeps
         // them off.
         let buffer64 = f12_supported.shader_buffer_int64_atomics != 0 && std::env::var("DS_BUFFER_INT64").ok().as_deref() != Some("0");
-        // (Asked for only where wanted: the features are part of the driver binaries' key.)
-        let replay = device_addresses && f12_supported.buffer_device_address_capture_replay != 0 && crate::gpu::fixedva::replay_wanted(DRIVER_ID.load(std::sync::atomic::Ordering::Relaxed));
-        crate::gpu::fixedva::set_replay(replay);
-        let mut f12 = f12.shader_buffer_int64_atomics(buffer64).buffer_device_address_capture_replay(replay);
+        // (Capture and replay of device addresses is never asked for: programs take the addresses
+        // as start values, `crate::gpu::fixedva`.)
+        let mut f12 = f12.shader_buffer_int64_atomics(buffer64);
         rdna::translate::set_buffer_int64_atomics(buffer64);
         crate::info!("64-bit buffer atomics: {buffer64}");
         // 16-bit float results convert on the device (`rdna::translate::set_native_f16`).
@@ -3235,63 +3234,6 @@ impl Ctx {
                 Ok(m) => m,
                 Err(e) => {
                     self.note_alloc_fail(ty, req.size);
-                    self.device.destroy_buffer(buf, None);
-                    return Err(format!("vkAllocateMemory({}): {e}", req.size));
-                }
-            };
-            track_mem(mem, None, std::panic::Location::caller(), req.size, self.is_local(ty));
-            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
-                self.device.destroy_buffer(buf, None);
-                self.device.free_tracked(mem, None);
-                return Err(format!("bind buffer: {e}"));
-            }
-            let va = self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            Ok((buf, mem, va))
-        }
-    }
-
-    /// A device-local buffer with a GPU address, at the opaque addresses `slot` had before
-    /// ([`crate::gpu::fixedva`]); where the driver refuses those, at any, kept for the next session.
-    #[track_caller]
-    pub fn device_buffer_fixed(&self, slot: crate::gpu::fixedva::Slot, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
-        use crate::gpu::fixedva;
-        let want = fixedva::want(slot);
-        let r = self.device_buffer_at(size, usage, want).or_else(|e| {
-            if want == (0, 0) {
-                return Err(e);
-            }
-            crate::warn!("gpu: {slot:?} not at its kept address: {e}");
-            self.device_buffer_at(size, usage, (0, 0))
-        });
-        let (buf, mem, va) = r?;
-        let at = unsafe {
-            (
-                self.device.get_device_memory_opaque_capture_address(&vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(mem)),
-                self.device.get_buffer_opaque_capture_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)),
-            )
-        };
-        fixedva::got(slot, at);
-        Ok((buf, mem, va))
-    }
-
-    /// A device-local addressed buffer, its memory and itself at opaque addresses (0: any).
-    #[track_caller]
-    fn device_buffer_at(&self, size: u64, usage: vk::BufferUsageFlags, (mem_at, buf_at): crate::gpu::fixedva::Opaque) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
-        unsafe {
-            let mut at = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(buf_at);
-            let bi = vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS).flags(vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY).push_next(&mut at);
-            let buf = self.device.create_buffer(&self.shared(bi), None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
-            let req = self.device.get_buffer_memory_requirements(buf);
-            let Some(ty) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
-                self.device.destroy_buffer(buf, None);
-                return Err("no suitable memory type".into());
-            };
-            let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY);
-            let mut at = vk::MemoryOpaqueCaptureAddressAllocateInfo::default().opaque_capture_address(mem_at);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl).push_next(&mut at);
-            let mem = match timed_alloc(&self.device, &ai) {
-                Ok(m) => m,
-                Err(e) => {
                     self.device.destroy_buffer(buf, None);
                     return Err(format!("vkAllocateMemory({}): {e}", req.size));
                 }
