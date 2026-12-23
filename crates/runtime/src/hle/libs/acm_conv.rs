@@ -415,6 +415,54 @@ mod tests {
             .collect()
     }
 
+    /// A job as a title submits it writes its output's one block and nothing behind it: titles
+    /// make the buffer exactly that long, and their heap's next header follows.
+    #[test]
+    fn a_job_writes_nothing_behind_its_output() {
+        crate::mem::reserve_guest_range().unwrap();
+        for (n, block) in [256usize, 1024].into_iter().enumerate() {
+            let at = crate::mem::GUEST_BASE + 0x7_3000_0000 + n as u64 * 0x10_0000;
+            crate::mem::MEM.lock().map(at, 0x10_0000, crate::mem::VmaKind::Internal, 3, 0, 0, "reverb output test").unwrap();
+            let bytes = 4 * block as u64;
+            // (The structures, then the buffers, each on a page of its own.)
+            let (conv, irs, out, pair, lists) = (at, at + 0x100, at + 0x200, at + 0x300, at + 0x400);
+            let (spectra, dry, output) = (at + 0x10000, at + 0x20000, at + 0x30000);
+            let w32 = |a: u64, v: u32| unsafe { (a as *mut u32).write_unaligned(v) };
+            let w64 = |a: u64, v: u64| unsafe { (a as *mut u64).write_unaligned(v) };
+            for (s, third) in [(conv, 1), (irs, 1)] {
+                w32(s, block as u32);
+                w32(s + 4, 1);
+                w32(s + 8, third);
+            }
+            w64(conv + 0x18, lists);
+            w64(conv + 0x20, lists + 0x20);
+            w64(lists + 0x20, dry);
+            w64(irs + 0x18, lists + 0x30);
+            w64(lists + 0x30, pair);
+            w64(pair, spectra);
+            w32(out, block as u32);
+            w32(out + 4, 1);
+            w64(out + 0x10, lists + 0x40);
+            w64(lists + 0x40, output);
+            for (i, v) in noise(2 * block, 5).iter().enumerate() {
+                unsafe { (spectra as *mut u16).add(i).write(to_half(*v)) };
+            }
+            for (i, v) in noise(block, 9).iter().enumerate() {
+                unsafe { (dry as *mut f32).add(i).write(*v) };
+            }
+            const GUARD: u32 = 0xDEAD_BEEF;
+            for k in 0..16 {
+                w32(output + bytes + 4 * k, GUARD);
+            }
+            for _ in 0..2 {
+                run(conv, irs, 1.0, out).unwrap();
+            }
+            let o = unsafe { std::slice::from_raw_parts(output as *const u32, block + 16) };
+            assert!(o[..block].iter().any(|&v| v != 0), "the block is written ({block} samples)");
+            assert!(o[block..].iter().all(|&v| v == GUARD), "written behind an output of {block} samples: {:x?}", &o[block..]);
+        }
+    }
+
     /// A state set up again in place gives what a new one gives.
     #[test]
     fn a_cleared_state_is_as_new() {
