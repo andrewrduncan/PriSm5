@@ -626,7 +626,7 @@ mod clear_tests {
         let surface = Surface { base: a.base, format: a.format, width: a.width, height: a.height,
             layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0x8000, meta_extent: None, cmask: false, clear: [0; 2] };
         let target = Target { key: a, image: hal::Image::default(), view: hal::ImageView::default(),
-            used: UseStamp::new(0), format: a.format, width: a.width, height: a.height };
+            used: UseStamp::new(0), format: a.format, width: a.width, height: a.height, layers: 1 };
         let mut metadata = std::collections::BTreeMap::new();
         assert!(bind_clear_metadata(&mut metadata, surface.meta, (a, [0; 2])));
         tls(|m| { m.targets.insert(surface_key(&surface), target); });
@@ -1427,6 +1427,11 @@ pub fn preimport(t: &Tsharp) {
             _ => break,
         }
     }
+}
+
+/// `Images::target_layers` (no memo: a few draws a frame).
+pub fn target_layers(s: &Surface, layers: u32) -> Result<Target, String> {
+    with(|im| im.target_layers(s, layers))
 }
 
 /// `Images::target`, from this thread's memo when it holds.
@@ -2806,6 +2811,8 @@ pub struct Target {
     /// Size of the attached mip level.
     pub width: u32,
     pub height: u32,
+    /// Layers of the view (1 but for draws that choose theirs, `target_layers`).
+    pub layers: u32,
 }
 
 /// Color or depth surface described by CB/DB registers.
@@ -8954,6 +8961,39 @@ fn only_plain_clears_reach_an_image_read() {
     assert!(!clearable(&ImageKey { format: hal::Format::D32_SFLOAT, ..key }, &t), "a depth image");
 }
 
+/// A new depth or stencil plane's first value from its guest memory when one 32-bit word covers it
+/// all (`Images::first_depth`; `DS_DEPTH_FROM_GUEST=0`: never). Planes of at most 256 MiB whose
+/// memory is mapped and readable; the scan stops at the first other word. Zero is the default
+/// already, so None for it. A plane that is not uniform is noted (its first 64, logged): its
+/// contents start as zero here, the guest's on the console.
+fn guest_plane_word(base: u64, t: PlaneTiling, width: u32, height: u32, levels: u32, layers: u32, stencil: bool) -> Option<(f32, u32)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_DEPTH_FROM_GUEST").ok().as_deref() != Some("0")) || base == 0 {
+        return None;
+    }
+    let size = tiling::layout(t.sw, t.elem_log2, width, height, levels, false)?.size(layers);
+    if size < 4 || size % 4 != 0 || size > 256 << 20 || !crate::mem::host_readable(base, size) {
+        return None;
+    }
+    let words = unsafe { std::slice::from_raw_parts(base as *const u32, (size / 4) as usize) };
+    let first = words[0];
+    let same = words.iter().position(|&w| w != first).is_none();
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !same || first != 0 {
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::info!(
+                "images: new {} plane {base:#x} {width}x{height}: guest memory {}",
+                if stencil { "stencil" } else { "depth" },
+                if same { format!("all {first:#010x}: the plane starts with it") } else { format!("not uniform (first word {first:#010x}): the plane starts at zero") }
+            );
+        }
+    }
+    if !same || first == 0 {
+        return None;
+    }
+    super::planes::plane_value(stencil, t.elem_log2, first)
+}
+
 /// Whether the guest memory of T# `t`'s whole image is mapped and readable.
 fn guest_mapped(k: &ImageKey, t: &Tsharp) -> bool {
     guest_size(t).is_some_and(|n| n > 0 && super::cp::valid(k.base, n) && crate::mem::host_readable(k.base, n))
@@ -9857,8 +9897,29 @@ fn record_upload(cmd: hal::CmdBuffer, image: hal::Image, first: bool, buf: hal::
     }
 }
 
+/// Images made for a view that leaves out layers worth `UNSEEN_NOTE` bytes or more, and their MiB.
+static UNSEEN_LAYERS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+const UNSEEN_NOTE: u64 = 16 << 20;
+
+/// The layers of the array image `key` that the T# it is made for does not name: those before
+/// its BASE_ARRAY (its DEPTH is the last layer it names). None: no array, or all named.
+fn unseen_layers(key: &ImageKey, t: &Tsharp) -> Option<u32> {
+    (!key.ty3d && key.layers > 1 && t.base_array > 0).then(|| t.base_array.min(key.layers - 1))
+}
+
+/// Images made for a texture of whose memory not one page's worth of a level is mapped.
+static WHOLLY_UNMAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn wholly_unmapped(key: &ImageKey, skipped: usize) -> bool {
+    skipped as u64 >= key.layers as u64 * key.levels as u64
+}
+
 fn partial_residency_note(key: ImageKey, skipped: usize, first: bool) -> String {
     PARTIAL_NOTES[usize::from(!first)].fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+    if first && wholly_unmapped(&key, skipped) {
+        let n = WHOLLY_UNMAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        return format!("texture with nothing mapped ({n} so far), read as zeros; image {:#x} {}x{} layers {} levels {} {:?}", key.base, key.width, key.height, key.layers, key.levels, key.format);
+    }
     format!("partially resident texture: {skipped} (mip, layer) not mapped, {}; image {:#x} {}x{} layers {} levels {} {:?}",
         if first { "zero-filled" } else { "left as they were" }, key.base, key.width, key.height, key.layers, key.levels, key.format)
 }
@@ -13871,6 +13932,17 @@ impl Images {
         let t_first = std::time::Instant::now();
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
+        if let Some(unseen) = unseen_layers(&key, t).filter(|n| bytes / key.layers as u64 * *n as u64 >= UNSEEN_NOTE) {
+            let mib = bytes / key.layers as u64 * unseen as u64 >> 20;
+            let n = UNSEEN_LAYERS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let all = UNSEEN_LAYERS[1].fetch_add(mib, std::sync::atomic::Ordering::Relaxed) + mib;
+            if n < 40 {
+                crate::info!(
+                    "images: array {:#x} {}x{} layers {} levels {} {:?} (type {}, swizzle {}) made whole for a view from layer {}: {mib} MiB under layers it does not name ({all} MiB in {} such images)",
+                    key.base, key.width, key.height, key.layers, key.levels, key.format, t.ty, t.sw_mode, t.base_array, n + 1
+                );
+            }
+        }
         if storage && self.only_gpu_zeros(&key, t) {
             self.to_general(image, key.format);
             NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14271,7 +14343,12 @@ impl Images {
             let size = tiling::layout(t.sw, t.elem_log2, s.width, s.height, s.levels, false)?.size(s.layers);
             if f.len < size { None } else { super::planes::plane_value(i == 1, t.elem_log2, f.word) }
         };
-        (value(s.base, 0).map_or(0.0, |v| v.0), value(s.stencil_base, 1).map_or(0, |v| v.1))
+        // (No fill seen in the last frame: the guest memory's own word, where one word covers the
+        // whole plane. The console's surface starts with what its memory holds; a title may fill
+        // it once, long before, and never clear it: GT7's 4352^2 shadow maps, drawn with LESS
+        // and never cleared, read back as 0 and the race was black.)
+        let guest = |base: u64, i: usize| value(base, i).or_else(|| guest_plane_word(base, s.planes[i]?, s.width, s.height, s.levels, s.layers, i == 1));
+        (guest(s.base, 0).map_or(0.0, |v| v.0), guest(s.stencil_base, 1).map_or(0, |v| v.1))
     }
 
     /// Evicts uploaded images not used for EVICT_AGE frames, least recently
@@ -15638,7 +15715,7 @@ impl Images {
         }
         let vkey = attachment_view_key(key.format, 0, 0);
         let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
-        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height })
+        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height, layers: 1 })
     }
 
     #[cfg(target_os = "linux")]
@@ -15677,7 +15754,19 @@ impl Images {
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
         let view = self.attachment_view(k, s.format, mip, layer)?;
         let img = &self.map[&k];
-        Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+        Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1), layers: 1 })
+    }
+
+    /// [`Images::target`] with a view of `layers` layers from the surface's slice on (of a 3D
+    /// image its slices), as many as there are.
+    pub fn target_layers(&mut self, s: &Surface, layers: u32) -> Result<Target, String> {
+        let t = self.target(s)?;
+        let mip = s.mip.min(t.key.levels - 1);
+        let all = if t.key.ty3d { (t.key.layers >> mip).max(1) } else { t.key.layers };
+        let first = s.slice.min(all - 1);
+        let layers = layers.clamp(1, all - first);
+        let view = self.attachment_layers(t.key, s.format, mip, first, layers, true)?;
+        Ok(Target { view, layers, ..t })
     }
 
     /// A storage view of image `k`'s first level and layer that stores its texels' bits
@@ -15709,18 +15798,24 @@ impl Images {
 
     /// The attachment view of one mip level and layer of image `k` as `format`.
     fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
+        self.attachment_layers(k, format, mip, layer, 1, k.ty3d)
+    }
+
+    fn attachment_layers(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32, layers: u32, array: bool) -> Result<hal::ImageView, String> {
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
         img.unsequenced_write = true;
-        let vkey = attachment_view_key(format, mip, layer);
+        // (The key as before for the one-layer views of 3D images, whose view is an array's too.)
+        let kind = if array && !(k.ty3d && layers == 1) { hal::ViewDim::D2Array } else { hal::ViewDim::D2 };
+        let vkey = (format, kind, mip, 1, layer, layers, [4u8, 5, 6, 7], 2u32);
         if let Some(&v) = img.views.get(&vkey) {
             return Ok(v);
         }
         let d = hal::ViewDesc {
             format,
-            dim: if img.key.ty3d { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
+            dim: if array { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
             swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
-            range: hal::Subresources { aspects: format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers: 1 },
+            range: hal::Subresources { aspects: format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers },
             usage: if is_depth(format) { hal::ViewUsage::Any } else { hal::ViewUsage::ColorTarget },
             min_lod: 0.0,
         };

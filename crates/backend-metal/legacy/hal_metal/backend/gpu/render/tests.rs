@@ -898,7 +898,7 @@ fn ngg_triangle(distance: bool) {
             let bound: Vec<_> = bindings.iter().map(|b| (b.binding, DescKind::StorageBuffer, M::buffer_range(zeros.buffer, 0, zeros.size))).collect();
             M::push_bindings(c, BindPoint::Graphics, p.layout, &bound, &[]);
             // (First vertex 0, 3 input points, first instance 0, 3 points a subgroup.)
-            let words: Vec<u8> = [0u32, 3, 0, 3].iter().flat_map(|x| x.to_le_bytes()).collect();
+            let words: Vec<u8> = [0u32, 3, 0, 3, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
             M::push_constants(c, p.layout, ShaderStages::MESH, NGG_PUSH_OFFSET, &words);
             M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
             M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });

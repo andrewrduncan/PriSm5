@@ -3101,6 +3101,7 @@ pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;
 pub mod rundispatch;
+mod rundraw;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;

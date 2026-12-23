@@ -294,6 +294,25 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         }
         13..=15 => {
             let x = tr.spec.pos_xform;
+            if tgt == 13 && x & crate::translate::POS_LAYER != 0 {
+                // The miscellaneous vector: the layer in the third word's bits [10:0].
+                if en >> 2 & 1 != 0 {
+                    let var = match tr.out_layer {
+                        Some(v) => v,
+                        None => {
+                            let v = tr.output(tr.t.u32, Some(BuiltIn::Layer), None);
+                            tr.out_layer = Some(v);
+                            v
+                        }
+                    };
+                    let mask = tr.u(0x7FF);
+                    let z = tr.u(0);
+                    let l = e(tr.b.bitwise_and(tr.t.u32, None, vals[2], mask))?;
+                    let l = e(tr.b.select(tr.t.u32, None, act, l, z))?;
+                    ok(tr.b.store(var, l, None, []))?;
+                }
+                return Ok(());
+            }
             let Some(first) = crate::translate::clip_export(x, tgt - 12) else {
                 tr.warn(format!("export to pos{} ignored", tgt - 12));
                 return Ok(());
