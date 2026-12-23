@@ -578,7 +578,8 @@ impl Backend for Metal {
     }
 
     fn translation() -> crate::gpu::hal::Translation {
-        crate::gpu::hal::Translation::default()
+        // (Apple GPUs: SIMD groups of 32 consecutive threads, with ballots and shuffles; no 64.)
+        crate::gpu::hal::Translation { compute_subgroups32: true, ..Default::default() }
     }
 
     fn format_caps(f: Format) -> FormatCaps {

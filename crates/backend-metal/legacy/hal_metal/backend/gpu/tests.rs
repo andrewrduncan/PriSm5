@@ -1288,6 +1288,7 @@ fn subgroup_votes_match_workgroup_votes() {
         pt_linear: false,
         lds_device: false,
         wave_sg64: false,
+        pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,

@@ -923,6 +923,8 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         lockstep,
         wave_masks,
         sg_waves,
+        // (A statistic, not stored: the cached module is what it is either way.)
+        pair_waves: false,
         sg_appends,
         known_active,
         unchecked_res,
@@ -956,6 +958,7 @@ mod tests {
             lockstep: true,
             wave_masks: false,
             sg_waves: true,
+            pair_waves: false,
             sg_appends: 2,
             known_active: 99,
             unchecked_res: 0b101,
