@@ -1320,7 +1320,7 @@ const SHAPE_MESH: u8 = 2;
 /// Whether a pipeline of these stages gets a push descriptor layout: the
 /// switch on and all their descriptors within maxPushDescriptors.
 fn push_fits(stages: &[&Prepared]) -> bool {
-    super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= hal::caps().max_push_bindings
+    super::tune::push_desc() && stages.iter().map(|p| p.tr.binding_facts.push_bindings).sum::<u32>() <= hal::caps().max_push_bindings
 }
 
 /// Pipelines with push descriptor layouts are cached under keys of their
@@ -5637,7 +5637,7 @@ pub(crate) fn precompile_or_warm_release(tr: std::sync::Arc<super::shaders::Tran
 /// Whether a compute pipeline of this translation gets a push descriptor
 /// layout (`push_fits` of its stage).
 fn push_fits_tr(tr: &super::shaders::Translated) -> bool {
-    super::tune::push_desc() && descriptor_bindings(&tr.out).map(|b| binding_count(b.kind)).sum::<u32>() <= hal::caps().max_push_bindings
+    super::tune::push_desc() && tr.binding_facts.push_bindings <= hal::caps().max_push_bindings
 }
 
 /// Creates the compute pipeline of a translation made from a shader object
@@ -6413,7 +6413,7 @@ fn descriptor_type(k: BindingKind) -> hal::DescKind {
 
 /// Descriptors in a binding (image tables and storage images bound per mip
 /// level are arrays).
-fn binding_count(k: BindingKind) -> u32 {
+pub(super) fn binding_count(k: BindingKind) -> u32 {
     match k {
         BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) | BindingKind::CubeFacesArray(_) => rdna::translate::IMAGE_TABLE_LEN,
         BindingKind::StorageImageMips(_) => rdna::translate::MIP_VIEWS,

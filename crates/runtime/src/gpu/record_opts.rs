@@ -88,13 +88,19 @@ fn ticks_elapsed(start: u64, end: u64, ns_per_tick: f64) -> Duration {
 pub struct BindingFacts {
     pub res_info: usize, pub addr_info: usize,
     pub marks: bool, pub address: bool, pub storage_image: bool, pub uniform: bool,
+    /// Descriptors its bindings take in a push descriptor set (`exec::push_fits`: every draw and
+    /// dispatch asked it of the bindings).
+    pub push_bindings: u32,
 }
 impl BindingFacts {
     pub fn new(plan: &rdna::analysis::Plan, bindings: &[rdna::translate::Binding]) -> Self {
         use rdna::translate::{self, BindingKind as B};
         let mut f = Self { res_info: translate::res_info_offset(plan) as usize,
-            addr_info: translate::addr_info_offset(plan) as usize, marks: false, address: false, storage_image: false, uniform: false };
+            addr_info: translate::addr_info_offset(plan) as usize, marks: false, address: false, storage_image: false, uniform: false, push_bindings: 0 };
         for b in bindings {
+            if !matches!(b.kind, B::Address(_)) {
+                f.push_bindings += super::exec::binding_count(b.kind);
+            }
             match b.kind {
                 B::Marks => f.marks = true,
                 B::Address(_) => f.address = true,
@@ -123,6 +129,9 @@ mod tests {
         assert_eq!(f.res_info, 44);
         assert_eq!(f.addr_info, 46);
         assert!(!f.marks && !f.address && !f.storage_image && !f.uniform);
+        // (Push descriptors: as exec::binding_count counts them, address bindings none.)
+        let f = BindingFacts::new(&plan, &[Binding { binding: 0, kind: B::Address(0) }, Binding { binding: 1, kind: B::SgprUniform }, Binding { binding: 2, kind: B::StorageImageMips(1) }]);
+        assert_eq!(f.push_bindings, 1 + rdna::translate::MIP_VIEWS);
         for (i, kind) in [B::Marks, B::Address(2), B::StorageImageMips(3), B::SgprUniform].into_iter().enumerate() {
             let f = BindingFacts::new(&plan, &[Binding { binding: 7, kind }]);
             assert_eq!([f.marks, f.address, f.storage_image, f.uniform], std::array::from_fn(|j| i == j));
