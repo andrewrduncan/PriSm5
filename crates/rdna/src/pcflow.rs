@@ -158,11 +158,47 @@ fn inline_int(op: u16) -> Option<u32> {
     }
 }
 
+/// The instructions a function's flow reaches from its first word: fall-through and branch
+/// targets, ending at returns and jumps (`s_setpc_b64`, `s_branch`) and program ends, in address
+/// order. None when a reached word does not decode or a target lies outside `words`.
+pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
+    let mut seen = std::collections::BTreeMap::new();
+    let mut todo = vec![0usize];
+    while let Some(mut i) = todo.pop() {
+        while i < words.len() && !seen.contains_key(&i) {
+            let inst = crate::decode(words, i).ok()?;
+            let next = i + inst.len as usize;
+            if let Some(t) = inst.branch_target() {
+                // (Backwards too: a loop.)
+                let t = t as usize / 4;
+                if t >= words.len() {
+                    return None;
+                }
+                todo.push(t);
+            }
+            let name = inst.name();
+            let stop = matches!(name, Some("s_setpc_b64" | "s_branch" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
+            seen.insert(i, inst);
+            if stop {
+                break;
+            }
+            i = next;
+        }
+    }
+    Some(seen.into_values().collect())
+}
+
+/// A called function's words decoded: as one run, else only what its flow reaches (its words go on
+/// past its return: its metadata, or other functions' code and data, which may not decode).
+pub fn decode_callee(words: &[u32]) -> Result<Vec<Inst>, DecodeError> {
+    decode_program(words).or_else(|e| decode_reachable(words).ok_or(e))
+}
+
 /// `main` with callee code linked in: each `(offset, words)` decoded with its pcs at `offset`
 /// bytes from the program's start (wrapping below it), the list kept in pc order (code below the
 /// program, at wrapped pcs, comes last). A callee inside code already listed adds nothing.
 pub fn link(main: &[Inst], parts: &[(i64, &[u32])]) -> Result<Vec<Inst>, DecodeError> {
-    let decoded = parts.iter().map(|&(o, w)| Ok((o, decode_program(w)?))).collect::<Result<Vec<_>, DecodeError>>()?;
+    let decoded = parts.iter().map(|&(o, w)| Ok((o, decode_callee(w)?))).collect::<Result<Vec<_>, DecodeError>>()?;
     let refs: Vec<(i64, &[Inst])> = decoded.iter().map(|(o, p)| (*o, &p[..])).collect();
     link_decoded(main, &refs)
 }
@@ -232,6 +268,28 @@ pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callee_with_data_after_its_return_links_by_its_flow() {
+        // 0: s_cbranch_scc0 to 16 ; 4: s_setpc_b64 s[30:31] (return) ; 8: data that is no
+        // instruction (0xe4030010, as after Spider-Man 2's ray callees) ; 12: data ;
+        // 16: s_setpc_b64 s[30:31]. The forward branch past the first return keeps the linear
+        // decode from taking the words at 8 as data.
+        let callee = [0xBF84_0003, 0xBE80_201E, 0xE403_0010, 0x0000_0000, 0xBE80_201E];
+        assert!(decode_program(&callee).is_err());
+        let main = decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &callee)]).unwrap();
+        let got: Vec<(u32, Option<&str>)> = code.iter().map(|i| (i.pc, i.name())).collect();
+        assert_eq!(got, [(0, Some("s_swappc_b64")), (4, Some("s_endpgm")), (0x100, Some("s_cbranch_scc0")), (0x104, Some("s_setpc_b64")), (0x110, Some("s_setpc_b64"))]);
+        // A reached word that is no instruction still fails.
+        assert!(decode_reachable(&[0xE403_0010]).is_none());
+        // 0: s_nop ; 4: s_cbranch_scc0 back to 0 ; 8: s_cbranch_scc0 to 20 ; 12: s_setpc_b64 ;
+        // 16: data ; 20: s_setpc_b64: a loop before the return is followed too.
+        let looped = [0xBF80_0000, 0xBF84_FFFE, 0xBF84_0002, 0xBE80_201E, 0xE403_0010, 0xBE80_201E];
+        assert!(decode_program(&looped).is_err());
+        let pcs: Vec<u32> = decode_callee(&looped).unwrap().iter().map(|i| i.pc).collect();
+        assert_eq!(pcs, [0, 4, 8, 12, 20]);
+    }
 
     #[test]
     fn a_fused_jump_becomes_a_branch() {

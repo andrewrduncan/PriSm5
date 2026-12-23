@@ -8402,7 +8402,7 @@ fn callee_error(hash: u64, words: &[u32]) -> Option<std::rc::Rc<str>> {
     thread_local! {
         static READ: RefCell<HashMap<u64, Option<std::rc::Rc<str>>>> = RefCell::new(HashMap::new());
     }
-    READ.with(|r| r.borrow_mut().entry(hash).or_insert_with(|| rdna::decode_program(words).err().map(|e| e.0.to_string().into())).clone())
+    READ.with(|r| r.borrow_mut().entry(hash).or_insert_with(|| rdna::pcflow::decode_callee(words).err().map(|e| e.0.to_string().into())).clone())
 }
 
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
