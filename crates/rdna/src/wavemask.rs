@@ -692,6 +692,56 @@ pub fn complete_masks(code: &[Inst], wave64: bool) -> HashSet<u32> {
     analyze(code, wave64, false, exec_partial())
 }
 
+/// Pair waves (`translate::T::pair`: each wave64 two subgroups of 32 whose whole-wave operations
+/// meet through workgroup memory): the mask writes that must still be the complete wave's, and the
+/// EXEC / VCC branches each half may decide on its own half.
+///
+/// Both halves must arrive at every meeting (a mask read as a value, a lane read, an LDS access,
+/// s_barrier): a branch that may jump over one, or a loop that holds one, is the wave's decision,
+/// and the masks it tests are complete. Any other branch only skips work its lanes do alone: a half
+/// with no lane left in it may leave while the other goes on, as an empty half of the hardware's
+/// wave does nothing there either. Its masks are then the half's own ballot, with no meeting:
+/// Madden 27's list walks (cs 0x7131e42800) met their other half for every compare of every step,
+/// about ten a step, and close-ups (thousands of tiles) took over ten seconds of GPU.
+pub fn pair_masks(code: &[Inst], wave64: bool) -> (HashSet<u32>, HashSet<u32>) {
+    if code.is_empty() {
+        return Default::default();
+    }
+    // The meetings the code itself holds; complete compares meet too, found with the branches.
+    let held = |i: &Inst| {
+        matches!(i.base_name(), Some("s_barrier" | "v_readlane_b32" | "v_readfirstlane_b32" | "v_writelane_b32"))
+            || (i.enc == Enc::Ds && !i.ds_gds())
+            || (i.enc == Enc::Mubuf && (i.w0 >> 16) & 1 != 0)
+    };
+    let ranges: Vec<(u32, u32, u32)> = code
+        .iter()
+        .filter(|i| matches!(i.base_name(), Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")))
+        .filter_map(|i| {
+            let t = i.branch_target()?;
+            // The instructions it skips (forward), or the loop it closes (backward).
+            Some(if t > i.pc { (i.pc, i.pc + 1, t) } else { (i.pc, t, i.pc + 1) })
+        })
+        .collect();
+    let over = |lo: u32, hi: u32, f: &dyn Fn(&Inst) -> bool| code.iter().any(|j| j.pc >= lo && j.pc < hi && f(j));
+    let mut relaxed: HashSet<u32> = ranges.iter().filter(|r| !over(r.1, r.2, &held)).map(|r| r.0).collect();
+    // (EXEC lane by lane, as the hardware applies it: only a decision or a value read needs it
+    // whole.) A branch over a compare made complete is the wave's after all; until none is left.
+    loop {
+        let mut fx: Vec<Fx> = code.iter().map(|i| effects_opts(i, wave64, true)).collect();
+        for (f, i) in fx.iter_mut().zip(code) {
+            if relaxed.contains(&i.pc) {
+                f.whole.clear();
+            }
+        }
+        let complete = live_defs(code, &fx, false, &|f| f.mask).0;
+        let before = relaxed.len();
+        relaxed.retain(|pc| ranges.iter().find(|r| r.0 == *pc).is_some_and(|r| !over(r.1, r.2, &|j| complete.contains(&j.pc))));
+        if relaxed.len() == before {
+            return (complete, relaxed);
+        }
+    }
+}
+
 /// Whether a VALU mask write may be read as a value: copied into a VGPR or
 /// memory, counted or searched (s_bcnt, s_ff), used in scalar arithmetic.
 /// Outside wave-mask mode such reads come out wrong (a ballot that one lane
@@ -1156,6 +1206,25 @@ pub fn mask_value_reads(code: &[Inst], wave64: bool) -> Vec<(u32, Option<u32>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pair waves: a branch over work its lanes do alone is each half's, and its compare is the
+    /// half's own ballot; the same branch over a meeting of the halves (s_barrier) is the wave's,
+    /// and its compare complete.
+    #[test]
+    fn pair_branches_over_lane_work_are_each_halfs() {
+        // v_cmp_gt_u32 vcc, 2, v0 ; s_and_saveexec_b64 s[0:1], vcc ; s_cbranch_execz +2 ;
+        // v_mov_b32 v1, 1 (or s_barrier) ; s_nop ; s_or_b64 exec, exec, s[0:1] ; s_endpgm
+        let program = |inner: u32| [0x7D88_0082, 0xBE80_246A, 0xBF88_0002, inner, 0xBF80_0000, 0x88FE_007E, 0xBF81_0000];
+        let lanes = crate::decode_program(&program(0x7E02_0281)).unwrap();
+        let names: Vec<_> = lanes.iter().map(|i| i.base_name().unwrap_or("?")).collect();
+        assert_eq!(names, ["v_cmp_gt_u32", "s_and_saveexec_b64", "s_cbranch_execz", "v_mov_b32", "s_nop", "s_or_b64", "s_endpgm"]);
+        let (complete, relaxed) = pair_masks(&lanes, true);
+        assert!(relaxed.contains(&8) && !complete.contains(&0), "{complete:?} {relaxed:?}");
+        let met = crate::decode_program(&program(0xBF8A_0000)).unwrap();
+        assert_eq!(met[3].base_name(), Some("s_barrier"));
+        let (complete, relaxed) = pair_masks(&met, true);
+        assert!(relaxed.is_empty() && complete.contains(&0), "{complete:?} {relaxed:?}");
+    }
 
     /// A compare's mask narrowed by a constant pattern of lanes needs the wave's whole masks;
     /// the same narrowing by a constant that holds every lane, or none, does not.

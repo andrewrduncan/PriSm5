@@ -2305,6 +2305,9 @@ pub(crate) struct T<'a> {
     /// derived from them, are the wave's in both halves, which therefore take the same branches
     /// and reach the same exchanges), lane reads, and the LDS order a wave's lanes keep.
     pub pair: bool,
+    /// Pair waves: the EXEC / VCC branches each half decides on its own half's bits
+    /// ([`crate::wavemask::pair_masks`]).
+    pub pair_relaxed: crate::HashSet<u32>,
     /// Pair waves: the exchange slots in workgroup memory, [`PAIR_SLOT`] words per half of
     /// each wave ([`T::pair_xchg`]).
     pub pair_buf: Option<Word>,
@@ -2623,7 +2626,10 @@ impl<'a> T<'a> {
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
         match self.own_bit {
-            // (Pair waves: every mask whole, so that both halves branch alike: `T::pair`.)
+            // (Pair waves: a mask no meeting of the halves needs whole is the half's own ballot, in
+            // its half of the mask: `crate::wavemask::pair_masks`.)
+            Some(_) if self.pair && !self.complete.contains(&pc) && pair_masks_on() => self.half_ballot(c),
+            // (... the others whole, so that both halves branch alike: `T::pair`.)
             Some(_) if self.complete.contains(&pc) || self.pair || self.sg_waves && native_masks_part(1) => {
                 if self.sg_waves {
                     self.subgroup_ballot(c)
@@ -2648,6 +2654,19 @@ impl<'a> T<'a> {
     /// layout (bit i for lane i of the wave; other subgroups' lanes 0): an
     /// append's ballot done per subgroup ([`Appends`]), or a complete mask
     /// of subgroup waves.
+    pub fn half_ballot(&mut self, c: Word) -> R<(Word, Word)> {
+        let u = self.t.u32;
+        self.b.capability(Capability::GroupNonUniformBallot);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let m = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+        let mine = e(self.b.composite_extract(u, None, m, [0]))?;
+        let upper = self.pair_upper()?;
+        let z = self.u(0);
+        let lo = e(self.b.select(u, None, upper, z, mine))?;
+        let hi = e(self.b.select(u, None, upper, mine, z))?;
+        Ok((lo, hi))
+    }
+
     pub fn subgroup_ballot(&mut self, c: Word) -> R<(Word, Word)> {
         let u = self.t.u32;
         if self.pair {
@@ -2803,6 +2822,13 @@ impl<'a> T<'a> {
     /// any is.
     pub fn pair_first(&mut self, lo: Word, hi: Word) -> R<(Word, Word)> {
         let (u, bt) = (self.t.u32, self.t.bool_);
+        // (Each half's own bits are sure; the other half's in its copy of the mask may not be kept
+        // (`crate::wavemask::pair_masks`): the mask is made whole from both halves' own bits.)
+        let upper = self.pair_upper()?;
+        let own = e(self.b.select(u, None, upper, hi, lo))?;
+        let other = self.pair_xchg(own)?;
+        let lo = e(self.b.select(u, None, upper, other, own))?;
+        let hi = e(self.b.select(u, None, upper, own, other))?;
         let z = self.u(0);
         let lo_any = e(self.b.i_not_equal(bt, None, lo, z))?;
         let hi_any = e(self.b.i_not_equal(bt, None, hi, z))?;
@@ -5291,6 +5317,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     } else {
         (BTreeSet::new(), BTreeSet::new(), pv_locs)
     };
+    let pair_masks = if pair && pair_masks_on() { crate::wavemask::pair_masks(code, spec.wave64) } else { Default::default() };
     let mut tr = T {
         b,
         t,
@@ -5410,7 +5437,14 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         native_group: !one_wave,
         wave_red: HashMap::default(),
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
-        complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
+        complete: if pair && pair_masks_on() {
+            pair_masks.0
+        } else if wave_masks {
+            crate::wavemask::complete_masks(code, spec.wave64)
+        } else {
+            Default::default()
+        },
+        pair_relaxed: pair_masks.1,
         own_bit: None,
         warnings: Vec::new(),
         params: 0,
@@ -6367,6 +6401,13 @@ pub const PAIR_SLOT: u32 = 3;
 
 /// `DS_PAIR_WAVES=0` (diagnosis): no pair waves ([`pair_waves_refusal`]); such programs keep masks
 /// each lane sees only its own bit of, as before.
+/// `DS_PAIR_MASKS=0` (diagnosis): pair waves complete every mask through the pair, as at first,
+/// instead of only those a meeting of the halves needs ([`crate::wavemask::pair_masks`]).
+pub fn pair_masks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAIR_MASKS").ok().as_deref() != Some("0"))
+}
+
 fn pair_waves_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_PAIR_WAVES").ok().as_deref() != Some("0"))
@@ -7436,7 +7477,14 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
             let src = if name.contains("vcc") { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
             let lo = tr.sreg(src)?;
             let hi = if tr.spec.wave64 { tr.sreg(src + 1)? } else { tr.u(0) };
-            let o = e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?;
+            let o = if tr.pair && tr.pair_relaxed.contains(&ins.pc) {
+                // (Pair waves, a branch each half decides alone: its own half's bits; the other
+                // half's in this half's copy of the mask are not kept.)
+                let upper = tr.pair_upper()?;
+                e(tr.b.select(tr.t.u32, None, upper, hi, lo))?
+            } else {
+                e(tr.b.bitwise_or(tr.t.u32, None, lo, hi))?
+            };
             let z = tr.u(0);
             let zero = e(tr.b.i_equal(bt, None, o, z))?;
             // `Spec::lane_votes` (per lane): decided for the 32-lane subgroup
