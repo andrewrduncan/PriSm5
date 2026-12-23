@@ -29802,10 +29802,12 @@ fn tess_line() -> String {
 
 /// Status line of the called programs that do not decode (`shaders::link_calls`), empty without any.
 fn callees_line() -> String {
-    match (super::shaders::CALLEES_EMPTY.load(Ordering::Relaxed), super::shaders::CALLEES_BY_FLOW.load(Ordering::Relaxed), super::shaders::CALLEES_GONE.load(Ordering::Relaxed)) {
-        (0, 0, 0) => String::new(),
-        (n, flow, gone) => format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing), decoded by their flow: {flow}, forgotten as gone from their table: {gone}\n"),
+    use super::shaders::{CALLEES_BY_FLOW, CALLEES_EMPTY, CALLEES_GONE, CALLEES_OVER};
+    let [n, flow, gone, over] = [&CALLEES_EMPTY, &CALLEES_BY_FLOW, &CALLEES_GONE, &CALLEES_OVER].map(|c| c.load(Ordering::Relaxed));
+    if n + flow + gone + over == 0 {
+        return String::new();
     }
+    format!("    callees stubbed: {n} (code that does not decode, returned from at once: what they would draw is wrong or missing), decoded by their flow: {flow}, forgotten as gone from their table: {gone}, left out for lack of room: {over} at most at once (their waves end there)\n")
 }
 
 pub fn status() -> String {

@@ -8292,25 +8292,34 @@ impl CallTable {
     }
 }
 
+/// The most callees a program is linked with, and a table's addresses read. A call to a callee left
+/// out ends the program for its whole wave.
+const MOST_CALLEES: usize = 128;
+/// How long a callee may be missing from its table before it can make room for others.
+const CALLEE_KEPT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Adds to `seen` the addresses of `found` it lacks, in their order, while it holds fewer than
-/// `cap`; whether it grew.
-fn merge_seen(seen: &mut Vec<u64>, found: &[u64], cap: usize) -> bool {
-    let n = seen.len();
-    for &t in found {
-        if seen.len() >= cap {
-            break;
-        }
-        if !seen.contains(&t) {
-            seen.push(t);
-        }
+/// `cap`, each with the time it was last in the table; those not in the table for `CALLEE_KEPT`
+/// leave when one is added, as the program is linked again then anyhow (a change of scene). The
+/// number left out for lack of room.
+fn merge_seen(seen: &mut Vec<(u64, std::time::Instant)>, found: &[u64], now: std::time::Instant, cap: usize) -> usize {
+    for s in seen.iter_mut().filter(|s| found.contains(&s.0)) {
+        s.1 = now;
     }
-    seen.len() > n
+    let new: Vec<u64> = found.iter().copied().filter(|&t| !seen.iter().any(|s| s.0 == t)).collect();
+    if new.is_empty() {
+        return 0;
+    }
+    seen.retain(|s| now.duration_since(s.1) < CALLEE_KEPT);
+    let room = cap.saturating_sub(seen.len()).min(new.len());
+    seen.extend(new[..room].iter().map(|&t| (t, now)));
+    new.len() - room
 }
 
 /// The code addresses in a table of call targets: records `step` bytes apart (0: one record;
 /// at least 4) from byte `at` of the buffer V# `vsharp` describes, the address in words `lo`
-/// and `hi` of each; each once, in table order, zeros left out, at most 64 of them from at most
-/// 4096 records. `read`: a guest dword (None: unreadable, that record left out).
+/// and `hi` of each; each once, in table order, zeros left out, at most `MOST_CALLEES` of them from
+/// at most 4096 records. `read`: a guest dword (None: unreadable, that record left out).
 fn table_targets(vsharp: [u32; 4], at: u32, step: u32, (lo, hi): (u8, u8), mut read: impl FnMut(u64) -> Option<u32>) -> Vec<u64> {
     let base = vsharp[0] as u64 | ((vsharp[1] & 0xffff) as u64) << 32;
     let stride = ((vsharp[1] >> 16) & 0x3fff) as u64;
@@ -8319,7 +8328,7 @@ fn table_targets(vsharp: [u32; 4], at: u32, step: u32, (lo, hi): (u8, u8), mut r
     let mut out: Vec<u64> = Vec::new();
     let mut off = at as u64;
     for _ in 0..4096 {
-        if off + need > bytes || out.len() >= 64 {
+        if off + need > bytes || out.len() >= MOST_CALLEES {
             break;
         }
         if let (Some(l), Some(h)) = (read(base + off + 4 * lo as u64), read(base + off + 4 * hi as u64)) {
@@ -8359,15 +8368,26 @@ mod call_table_tests {
         assert_eq!(table_targets([base as u32, (base >> 32) as u32, 32, 0], 0, 16, (0, 1), read), vec![0x8_0000_1000]);
     }
 
-    /// The callees met grow as one list in the order first met; a set already met changes nothing.
+    /// The callees met grow as one list in the order first met; a set already met changes nothing;
+    /// after a change of scene the old ones make room for the new.
     #[test]
-    fn callees_met_only_grow() {
+    fn callees_met_grow_until_the_scene_changes() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let list = |seen: &Vec<(u64, std::time::Instant)>| seen.iter().map(|s| s.0).collect::<Vec<_>>();
         let mut seen = Vec::new();
-        assert!(merge_seen(&mut seen, &[3, 1], 4));
-        assert!(!merge_seen(&mut seen, &[1], 4));
-        assert!(!merge_seen(&mut seen, &[1, 3], 4));
-        assert!(merge_seen(&mut seen, &[2, 3, 5, 6], 4));
-        assert_eq!(seen, vec![3, 1, 2, 5]);
+        assert_eq!(merge_seen(&mut seen, &[3, 1], at(0), 4), 0);
+        assert_eq!(merge_seen(&mut seen, &[1], at(1), 4), 0);
+        assert_eq!(list(&seen), [3, 1]);
+        // Full: one is left out, and said so.
+        assert_eq!(merge_seen(&mut seen, &[2, 3, 5, 6], at(2), 4), 1);
+        assert_eq!(list(&seen), [3, 1, 2, 5]);
+        // Long not in the table, but nothing new: the program stays as linked.
+        assert_eq!(merge_seen(&mut seen, &[5], at(60), 4), 0);
+        assert_eq!(list(&seen), [3, 1, 2, 5]);
+        // Another scene's: the old ones leave, one still in the table stays.
+        assert_eq!(merge_seen(&mut seen, &[7, 5, 8], at(61), 4), 0);
+        assert_eq!(list(&seen), [5, 7, 8]);
     }
 
     /// A callee that does not decode is told apart once, and the code in its place returns through
@@ -8408,6 +8428,8 @@ mod call_table_tests {
 pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Callees decoded by their flow alone, their words not one run (`pcflow::decode_reachable`).
 pub static CALLEES_BY_FLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The most callees of a table left out at once for lack of room (`MOST_CALLEES`).
+pub static CALLEES_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Callees met in a table once and forgotten: no longer in it, and their words no code.
 pub static CALLEES_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -8462,12 +8484,12 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     static UNREAD: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     static STUBBED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
-    // Every callee a table call has met, by program, code and call: linked as one set that only
-    // grows (`merge_seen`), so a program is linked again only for a callee new to it. (Linked from
+    // Every callee a table call has met lately, by program, code and call: linked as one set that
+    // grows (`merge_seen`): a program is linked again only for a callee new to it. (Linked from
     // each dispatch's own table, Spider-Man 2's two ray programs met a different set of 5 to 48
     // callees nearly every frame, each set a new 6,000 to 13,000-instruction program to translate
     // and compile: 8 s frames, the game 100 s behind; rig run 145550, 2026-12-22.)
-    static SEEN: Mutex<Option<HashMap<(u64, u64, u32), Vec<u64>>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<HashMap<(u64, u64, u32), Vec<(u64, std::time::Instant)>>>> = Mutex::new(None);
     let ckey = (code_hash, spec.user_sgprs, spec.user_base);
     let calls = CALLS.with(|c| {
         c.borrow_mut()
@@ -8508,9 +8530,12 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 let found: Vec<u64> = found.into_iter().filter(|&t| code_slice(t).is_some()).collect();
                 let mut g = SEEN.lock();
                 let seen = g.get_or_insert_with(HashMap::new).entry((addr, code_hash, *pc)).or_default();
-                merge_seen(seen, &found, 64);
+                let over = merge_seen(seen, &found, std::time::Instant::now(), MOST_CALLEES);
+                if over > 0 && CALLEES_OVER.fetch_max(over as u64, std::sync::atomic::Ordering::Relaxed) < over as u64 {
+                    crate::warn!("{:?} shader {addr:#x}: {over} callees of its table left out, {MOST_CALLEES} linked: a wave that calls one ends there", spec.stage);
+                }
                 in_table = found;
-                seen.clone()
+                seen.iter().map(|s| s.0).collect()
             }
             _ => continue,
         };
@@ -8529,7 +8554,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             // since, Spider-Man 2 at a change of scene. No callee any more.)
             Some(_) if !from.is_empty() && !in_table.contains(&target) => {
                 if let Some(seen) = SEEN.lock().as_mut().and_then(|g| g.get_mut(&(addr, code_hash, *pc))) {
-                    seen.retain(|&t| t != target);
+                    seen.retain(|s| s.0 != target);
                 }
                 CALLEES_GONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::info!("{:?} shader {addr:#x}: callee {target:#x} is gone (not in the table, its words are no code now)", spec.stage);
@@ -8553,7 +8578,6 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
             // registers is read from its own code.)
             let saved = super::capture::save_program(target).map(|f| format!("; saved to {}", f.display())).unwrap_or_default();
             crate::info!("{:?} shader {addr:#x}: s_swappc_b64 at {pc:#x} calls {target:#x} ({} words{from}): linked{saved}", spec.stage, words.len());
-        }
         }
     }
     if parts.is_empty() {
