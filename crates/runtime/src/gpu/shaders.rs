@@ -580,7 +580,7 @@ fn unregistered_code_size(addr: u64) -> usize {
 
 /// Program words at `addr`: the Agc shader object's code size when known,
 /// else `unregistered_code_size`'s.
-fn code_slice(addr: u64) -> Option<&'static [u32]> {
+pub(crate) fn code_slice(addr: u64) -> Option<&'static [u32]> {
     let size = match crate::hle::libs::agc::shader_code_size(addr) {
         Some(n) => n,
         None => unregistered_code_size(addr),

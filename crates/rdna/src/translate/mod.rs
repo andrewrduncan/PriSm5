@@ -781,6 +781,27 @@ pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
 pub const PT_MISSES: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
+/// Byte offset into the feedback words of the record of a read below [`PT_NULL_BELOW`] (a load
+/// through a pointer that read 0): u32 claimed (0: free; the first such read sets 1 and writes
+/// the rest), u32 the program's [`code_tag`], u32 the instruction's pc, u32 unused, u64 the
+/// address. The runtime logs it and frees it once a flip. (Bytes 16 to 40: free before.)
+pub const PT_NULL_READ: u64 = 16;
+/// Reads below this address count as through a zero pointer (`PT_NULL_READ`).
+pub const PT_NULL_BELOW: u64 = 0x1_0000;
+
+/// A program's tag in `PT_NULL_READ`: its instructions' words hashed (`analysis::StableHasher`),
+/// low 32 bits. The runtime takes the same of the program it names in its log.
+pub fn code_tag(code: &[crate::Inst]) -> u32 {
+    use std::hash::Hasher;
+    let mut h = crate::analysis::StableHasher(0);
+    for i in code {
+        h.write_u32(i.pc);
+        h.write_u32(i.w0);
+        h.write_u32(i.w1);
+        h.write_u32(i.lit.unwrap_or(0));
+    }
+    h.finish() as u32
+}
 /// What a slot is picked by: the address's 64 KiB block.
 pub const PT_MISS_SHIFT: u32 = 16;
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
@@ -2309,6 +2330,8 @@ pub(crate) struct T<'a> {
     /// (`Spec::known_active`), and the instruction being translated.
     pub known_active: crate::HashSet<u32>,
     pub cur_pc: u32,
+    /// The program's [`code_tag`] (`PT_NULL_READ`).
+    pub code_tag: u32,
     /// Buffers only scalar loads read (`Spec::hw_bounds`), and those whose
     /// loads went unchecked (`Output::unchecked_res`).
     pub scalar_only: u64,
@@ -5230,6 +5253,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,
+        code_tag: code_tag(code),
         in_locs: 0,
         wave_masks,
         sg_waves,
@@ -9697,6 +9721,18 @@ pub(crate) mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
+    }
+
+    /// The buffer load of `gpu_resolved_loads_report_misses_past_their_first_page` (`Spec::gpu_res`),
+    /// A read through the table below `PT_NULL_BELOW` (through a pointer that read 0) claims the
+    /// `code_tag` follows the code: the same words the same tag, one word changed another.
+    #[test]
+    fn a_programs_tag_follows_its_code() {
+        let words = [0xE030_2000, 0x8000_0100, 0xE070_2000, 0x8001_0100, 0xbf81_0000];
+        let other = [0xE030_2000, 0x8000_0200, 0xE070_2000, 0x8001_0100, 0xbf81_0000];
+        let t = |w: &[u32]| code_tag(&crate::decode_program(w).unwrap());
+        assert_eq!(t(&words), t(&words));
+        assert_ne!(t(&words), t(&other));
     }
 
     /// A program of one store each of 1, 2, 3 and 4 dwords, a byte and a short, through s[0:3].

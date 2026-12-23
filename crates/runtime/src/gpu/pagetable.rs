@@ -22,7 +22,7 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_NULL_READ, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -927,6 +927,7 @@ const PAGE_IN_MAX: u64 = 32 << 20;
 /// again (a title loading a match, 2026-12-23; 5f3b35b56 on the breadth line). While one pass runs
 /// the slots stay as they are for a later flip.
 pub fn page_in_misses() {
+    note_null_read();
     if misses().0 == 0 {
         return;
     }
@@ -943,6 +944,29 @@ pub fn page_in_misses() {
     if let Err(e) = std::thread::Builder::new().name("gpu-page-in".into()).spawn(run) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| crate::warn!("gpu: guest page table: no thread to import missed pages on: {e}"));
+    }
+}
+
+/// Reads through a zero pointer recorded so far (`PT_NULL_READ`), and lines written for them.
+static NULL_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Once a flip: the record of the first read below `PT_NULL_BELOW` since the last look (a load
+/// through a pointer that read 0), logged with the program its tag names (`exec::tagged_program`)
+/// and freed for the next. The first 64 a run.
+fn note_null_read() {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    let w = PT_NULL_READ as usize / 4;
+    // SAFETY: host-visible, aligned words the shaders write the record into.
+    let claimed = unsafe { std::sync::atomic::AtomicU32::from_ptr(t.feedback.add(w)) };
+    if claimed.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let (tag, pc, lo, hi) = unsafe { (std::ptr::read_volatile(t.feedback.add(w + 1)), std::ptr::read_volatile(t.feedback.add(w + 2)), std::ptr::read_volatile(t.feedback.add(w + 4)), std::ptr::read_volatile(t.feedback.add(w + 5))) };
+    claimed.store(0, Ordering::Release);
+    if NULL_READS.fetch_add(1, Ordering::Relaxed) < 64 {
+        let at = (hi as u64) << 32 | lo as u64;
+        let program = super::exec::tagged_program(tag).map_or_else(|| "a program not named yet".to_string(), |a| format!("program {a:#x}"));
+        crate::info!("gpu: guest page table: {at:#x} read through a zero pointer by {program} (tag {tag:#010x}) at pc {pc:#x}; batch {} completed", super::exec::completed_seq());
     }
 }
 
