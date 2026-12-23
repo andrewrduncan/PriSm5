@@ -6845,17 +6845,24 @@ fn cpu_wait_hold() -> bool {
 }
 
 /// End-of-pipe interrupts that write nothing (`Exec::raise_after_gpu`), by `DS_RAISE_ORDER`:
-/// 1: later CP writes by the GPU wait until the CPU has raised them, as they do for the CPU's
-/// own writes; 0 (the default): they do not, no guest memory depends on it; 2: nor do they, and
-/// a batch with an interrupt ends its group of submissions, so that it is raised as soon as the
+/// 1 (the default): later CP writes by the GPU wait until the CPU has raised them, as they do for
+/// the CPU's own writes; 0: they do not, no guest memory depends on it; 2: nor do they, and a
+/// batch with an interrupt ends its group of submissions, so that it is raised as soon as the
 /// batch's own work is done.
+/// (A speed trick, so off until its list of tested titles bears it: with 0 a title sees an
+/// interrupt later, by the work submitted together with its batch, and may see a later label
+/// before it.)
 fn raise_order() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("DS_RAISE_ORDER").ok().as_deref() {
-        Some("1") => 1,
+    *MODE.get_or_init(|| raise_order_of(std::env::var("DS_RAISE_ORDER").ok().as_deref()))
+}
+
+fn raise_order_of(v: Option<&str>) -> u8 {
+    match v {
+        Some("0") => 0,
         Some("2") => 2,
-        _ => 0,
-    })
+        _ => 1,
+    }
 }
 
 /// `DS_RAISE_JOIN=1` (off): an end-of-pipe interrupt that writes nothing joins the open batch and
@@ -6898,7 +6905,7 @@ fn writes_from_cpu(actions: usize, raises: usize, fallback: bool, order: u8) -> 
 
 #[cfg(test)]
 mod raise_order_tests {
-    use super::{joins, writes_from_cpu};
+    use super::{joins, raise_order_of, writes_from_cpu};
 
     #[test]
     fn only_interrupts_leave_later_gpu_writes_free() {
@@ -6913,6 +6920,11 @@ mod raise_order_tests {
         // `DS_RAISE_ORDER=1`: as every CPU action.
         assert!(writes_from_cpu(1, 1, false, 1));
         assert!(!writes_from_cpu(0, 0, false, 1));
+    }
+
+    #[test]
+    fn interrupts_keep_their_order_unless_asked() {
+        assert_eq!([None, Some(""), Some("1"), Some("0"), Some("2")].map(raise_order_of), [1, 1, 1, 0, 2]);
     }
 
     #[test]
