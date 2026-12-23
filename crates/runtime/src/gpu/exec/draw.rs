@@ -1134,11 +1134,11 @@ fn note_decal_bufs(p: &Prepared, b: &Bound) {
         let Some(bn) = p.tr.out.bindings.iter().find(|bd| matches!(bd.kind, BindingKind::Buffer(j) if j == i)).map(|bd| bd.binding) else { continue };
         let Some(inf) = b.bufs.iter().find(|(x, _)| *x == bn).map(|(_, inf)| *inf) else { continue };
         // Only the mirror's placements: their offset is the guest address's.
-        if Some(inf.buffer) != mirror || v.base < super::super::resident::MIRROR_BASE || len == 0 || !super::super::cp::guest_readable(v.base, len) {
+        if Some(inf.buffer) != mirror || len == 0 || !super::super::resident::holds_range(v.base, len) || !super::super::cp::guest_readable(v.base, len) {
             continue;
         }
         let bytes: Vec<u8> = (0..len).map(|k| unsafe { std::ptr::read_volatile((v.base + k) as *const u8) }).collect();
-        g.push((flip, p.addr, v.base, bytes, inf.buffer, v.base - super::super::resident::MIRROR_BASE));
+        g.push((flip, p.addr, v.base, bytes, inf.buffer, super::super::resident::mirror_at(v.base)));
     }
 }
 

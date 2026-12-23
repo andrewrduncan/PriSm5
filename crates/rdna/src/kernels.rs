@@ -954,7 +954,17 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     let dest = b.bitwise_and(u64t, None, entry, address)?;
     let mapped = b.i_not_equal(bool_, None, dest, c0_64)?;
     let mapped = b.logical_and(bool_, None, mapped, page_in)?;
-    let moff = b.i_mul(u64t, None, page64, c4096_64)?;
+    // (Its place there: `translate::mirror_offset`. No page of neither area is ever marked.)
+    let place = if crate::translate::block_packed() {
+        let at = b.constant_bit64(u64t, crate::translate::MIRROR_AREAS[1].0 >> crate::translate::PT_PAGE_SHIFT);
+        let moved = b.constant_bit64(u64t, crate::translate::MIRROR_MOVED >> crate::translate::PT_PAGE_SHIFT);
+        let past = b.u_greater_than_equal(bool_, None, page64, at)?;
+        let lower = b.i_sub(u64t, None, page64, moved)?;
+        b.select(u64t, None, past, lower, page64)?
+    } else {
+        page64
+    };
+    let moff = b.i_mul(u64t, None, place, c4096_64)?;
     let msrc = b.i_add(u64t, None, mirror, moff)?;
     // (`count`: a page of a lazy bucket stores nothing; its dwords are
     // counted as stored.)

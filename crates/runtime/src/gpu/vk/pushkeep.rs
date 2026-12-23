@@ -34,7 +34,7 @@ struct Replay {
     layout: vk::PipelineLayout,
     stages: vk::ShaderStageFlags,
     offset: u32,
-    bases: [u8; 24],
+    bases: super::super::exec::BaseBytes,
 }
 static REPLAY: OnceLock<Replay> = OnceLock::new();
 /// Command buffers whose pushed bases are valid now, by a hash of the handle.
@@ -63,7 +63,7 @@ pub fn install(device: ash::Device) -> ash::Device {
 
 /// From the first pushed bases on, pushes and begins are noted; replay gets a layout of the shared
 /// range (`stages`, bytes 0..`size`) to push `bases` at `offset` with.
-pub fn activate(bases: [u8; 24], stages: vk::ShaderStageFlags, offset: u32, size: u32) {
+pub fn activate(bases: super::super::exec::BaseBytes, stages: vk::ShaderStageFlags, offset: u32, size: u32) {
     if let Some(d) = DEVICE.get() {
         REPLAY.get_or_init(|| {
             let range = [vk::PushConstantRange { stage_flags: stages, offset: 0, size }];
@@ -86,7 +86,7 @@ pub fn replay_bases(cb: vk::CommandBuffer) {
     }
     if let Some(r) = REPLAY.get().filter(|r| r.layout != vk::PipelineLayout::null()) {
         REPLAYED.fetch_add(1, Ordering::Relaxed);
-        unsafe { (NEXT_PUSH.get().expect("installed"))(cb, r.layout, r.stages, r.offset, 24, r.bases.as_ptr().cast()) };
+        unsafe { (NEXT_PUSH.get().expect("installed"))(cb, r.layout, r.stages, r.offset, r.bases.len() as u32, r.bases.as_ptr().cast()) };
     }
 }
 
@@ -141,7 +141,7 @@ mod tests {
     fn pushed_bases_stay_valid_until_another_push_or_a_new_begin() {
         let a = vk::CommandBuffer::from_raw(0x5eed_0001);
         let b = vk::CommandBuffer::from_raw(0x5eed_0002);
-        activate([0; 24], vk::ShaderStageFlags::COMPUTE, 32, 56);
+        activate([0; 8], vk::ShaderStageFlags::COMPUTE, 32, 40);
         set_valid(a);
         set_valid(b);
         assert!(valid(a) && valid(b));

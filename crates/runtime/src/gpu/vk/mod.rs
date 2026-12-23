@@ -2933,8 +2933,10 @@ fn describe_address(a: u64) -> String {
     // Front end 2's mirror (a sparse buffer over the guest span; GPU-resolved reads go there at
     // guest offsets): the guest address it stands for.
     let m = crate::gpu::resident::mirror_address();
-    if m != 0 && m <= a && a < m + (rdna::translate::PT_END - rdna::translate::PT_BASE) {
-        hits.push(format!("in front end 2's mirror at guest {:#x}", rdna::translate::PT_BASE + (a - m)));
+    if m != 0 && m <= a && a < m + rdna::translate::block_zero() {
+        hits.push(format!("in front end 2's mirror at guest {:#x}", crate::gpu::resident::guest_at(a - m)));
+    } else if m != 0 && m <= a && a < m + crate::gpu::block::bytes() {
+        hits.push(format!("behind the mirror, in the {}", if a - m < rdna::translate::block_table() { "zero page's place" } else { "guest page table" }));
     }
     if hits.is_empty() {
         // The nearest noted ranges below and above.

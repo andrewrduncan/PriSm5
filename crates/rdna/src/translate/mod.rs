@@ -794,6 +794,83 @@ pub const PT_DIR_SHIFT: u32 = 21;
 /// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
 pub const PT_SPACE: u64 = 1 << 43;
 
+/// The block (`gpu::block`): one reservation that holds the mirror, behind it the zero page
+/// ([`block_zero`]) and 2 MiB on the guest page table ([`block_table`]), so that its address alone
+/// reaches all three. It comes in two sizes, one a session ([`set_block_packed`]): the mirror holds
+/// all of guest [PT_BASE, PT_END) at guest offsets, or, for a driver that makes no buffer so large,
+/// only the two areas titles use, the second right behind the first ([`mirror_offset`]). What lies in
+/// neither goes through the page table alone, as memory past PT_END does.
+///
+/// The areas, as offsets from PT_BASE: the system's area (from PT_BASE on, 22 GiB) and the
+/// application's (from 64 GiB on, 20 GiB; titles map there by addresses of their own).
+#[cfg(not(target_os = "macos"))]
+pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, 22 << 30), (0x10_0000_0000 - PT_BASE, 20 << 30)];
+/// (macOS: the whole span is 32 GiB, one area.)
+#[cfg(target_os = "macos")]
+pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, PT_END - PT_BASE), (PT_END - PT_BASE, 0)];
+/// How far the second area lies below its guest offset in the packed mirror.
+pub const MIRROR_MOVED: u64 = MIRROR_AREAS[1].0 - MIRROR_AREAS[0].1;
+const _: () = assert!(MIRROR_AREAS[0].0 == 0 && MIRROR_AREAS[1].0 >= MIRROR_AREAS[0].1 && MIRROR_AREAS[1].0 + MIRROR_AREAS[1].1 <= PT_END - PT_BASE);
+
+static BLOCK_PACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has the session's block be the small one. Before the first translation and the first use of the
+/// mirror; part of every program's key.
+pub fn set_block_packed(on: bool) {
+    BLOCK_PACKED.store(on, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub fn block_packed() -> bool {
+    #[cfg(test)]
+    if let Some(b) = TEST_BLOCK_PACKED.with(|c| c.get()) {
+        return b;
+    }
+    BLOCK_PACKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's session setting for [`block_packed`] on its own thread.
+    static TEST_BLOCK_PACKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the mirror holds the byte `rel` past PT_BASE, None where it doesn't. The one place that
+/// says so to the runtime; programs and kernels work out the same ([`mem::mirror_place`] and the
+/// write-back's `build_scatter`), and the tests hold the three against each other.
+#[inline]
+pub fn mirror_offset(rel: u64) -> Option<u64> {
+    if !block_packed() {
+        return (rel < PT_END - PT_BASE).then_some(rel);
+    }
+    let [(_, first), (at, second)] = MIRROR_AREAS;
+    if rel < first {
+        Some(rel)
+    } else if rel.wrapping_sub(at) < second {
+        Some(rel - MIRROR_MOVED)
+    } else {
+        None
+    }
+}
+
+/// The byte past PT_BASE that the mirror's byte `off` holds ([`mirror_offset`]'s inverse).
+#[inline]
+pub fn mirror_rel(off: u64) -> u64 {
+    if block_packed() && off >= MIRROR_AREAS[0].1 { off + MIRROR_MOVED } else { off }
+}
+
+/// The mirror's size, and so the zero page's place in the block.
+#[inline]
+pub fn block_zero() -> u64 {
+    if block_packed() { MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1 } else { PT_END - PT_BASE }
+}
+
+/// The page table's place in the block (at the same place within a large page as the zero page).
+#[inline]
+pub fn block_table() -> u64 {
+    block_zero() + (2 << 20)
+}
+
 /// The largest SGPR data a uniform-buffer binding holds (`Spec::sgpr_ubo`;
 /// Vulkan guarantees maxUniformBufferRange >= 16 KiB).
 pub const SGPR_UBO_MAX_DWORDS: u32 = 4096;
@@ -1227,10 +1304,10 @@ impl Spec {
         if mem::buf_runs() != 0 {
             (0x4252_554Eu32, mem::buf_runs()).hash(state);
         }
-        // (Where they're pushed: the layout, not an address, so one key serves every start; and
+        // (Where it's pushed: the layout, not an address, so one key serves every start; and
         // the long programs' way, which depends on the driver.)
         if let Some(b) = base_push() {
-            (0x4250_5348u32, BASE_PUSH_OFFSET, b).hash(state);
+            (0x4250_5348u32, BASE_PUSH_OFFSET, block_zero(), block_table(), b).hash(state);
         }
         if self.bvh_hw {
             0x4256_4857u32.hash(state);
@@ -1583,15 +1660,16 @@ pub fn mirror_pages() -> bool {
     MIRROR_PAGES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Bytes of a program's push constants that hold the zero page's, the page table's and the
-/// mirror's device addresses, in that order, where the session pushes them ([`set_base_push`]).
+/// Bytes of a program's push constants that hold the block's device address where the session
+/// pushes it ([`set_base_push`]): the mirror's first byte, the zero page [`block_zero`] and the page
+/// table [`block_table`] bytes on.
 pub const BASE_PUSH_OFFSET: u32 = 32;
-pub const BASE_PUSH_BYTES: u32 = 24;
+pub const BASE_PUSH_BYTES: u32 = 8;
 /// The push-constant bytes a translated pipeline's layout covers where bases are pushed (one range
 /// with all its stages: a layout names a stage in one range only).
 pub const PUSH_BYTES_WITH_BASES: u32 = BASE_PUSH_OFFSET + BASE_PUSH_BYTES;
 
-/// How the session hands programs the three base addresses: as start values,
+/// How the session hands programs the base address: as start values,
 /// pushed with every translated dispatch and draw ([`BASE_PUSH_OFFSET`]). Programs then hold no
 /// address and their keys none, so one translation serves every start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2414,9 +2492,9 @@ pub(crate) struct T<'a> {
     /// Such a read is being made.
     pub volatile_data: bool,
     pub zero_addr: Option<Word>,
-    /// The zero page's, the page table's and the mirror's device addresses as pushed
-    /// ([`set_base_push`]), loaded in the entry block.
-    pub bases: Option<[Word; 3]>,
+    /// The block's device address as pushed ([`set_base_push`]), loaded in the entry block: the
+    /// mirror, with the zero page and the page table at fixed distances ([`block_zero`]).
+    pub base: Option<Word>,
     /// The ray intersection function, once an instruction calls it (`bvh`).
     pub bvh_fn: Option<bvh::BvhFn>,
     /// [`BVH_SET`]'s import, once an instruction uses it.
@@ -5183,7 +5261,7 @@ fn uses_pushed_bases(tr: &T) -> bool {
 /// Declares the program's one push-constant block (an entry point may use one): a u32 at byte
 /// `word` when given; with pushed bases, a mesh stage's four draw words at
 /// [`mesh::NGG_PUSH_OFFSET`] (members 0-3, read by `mesh::ngg_to_mesh`, which keeps this block)
-/// and the three base addresses at [`BASE_PUSH_OFFSET`], loaded into `tr.bases`. Returns the
+/// and the block's address at [`BASE_PUSH_OFFSET`], loaded into `tr.base`. Returns the
 /// u32's value. Call in the entry block.
 fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
     let bases = uses_pushed_bases(tr);
@@ -5202,7 +5280,7 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
     }
     let first_base = members.len() as u32;
     if bases {
-        members.extend((0..3).map(|k| (u64t, BASE_PUSH_OFFSET + 8 * k)));
+        members.push((u64t, BASE_PUSH_OFFSET));
     }
     if members.is_empty() {
         return Ok(None);
@@ -5227,13 +5305,9 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
     };
     if bases {
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
-        let mut v = [0; 3];
-        for (k, slot) in v.iter_mut().enumerate() {
-            let i = tr.u(first_base + k as u32);
-            let p = e(tr.b.access_chain(pu, None, var, [i]))?;
-            *slot = e(tr.b.load(u64t, None, p, None, []))?;
-        }
-        tr.bases = Some(v);
+        let i = tr.u(first_base);
+        let p = e(tr.b.access_chain(pu, None, var, [i]))?;
+        tr.base = Some(e(tr.b.load(u64t, None, p, None, []))?);
     }
     Ok(value)
 }
@@ -5537,7 +5611,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         check_addresses: code.len() >= fresh_header_insts(),
         volatile_data: false,
         zero_addr: None,
-        bases: None,
+        base: None,
         bvh_fn: None,
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
@@ -6078,7 +6152,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
-    } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && tr.bases.is_none() {
+    } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && tr.base.is_none() {
         mem::preload_table(&mut tr)?;
     }
     mem::stage_inputs(&mut tr)?;
@@ -6276,6 +6350,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if spirv_counts() {
         print_spirv_counts(&tr, code.len());
     }
+    // (Counted: programs with scalar reads, and the long ones left without them, `scalar_reads_line`.)
+    if scalar_reads() {
+        SCALAR_PROGRAMS[usize::from(!tr.scalar_reads_here())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let spirv = tr.b.module().assemble();
     let (sampler_images, lod_free) = sampled_images(code, plan);
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -6283,10 +6361,6 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    // (Counted: programs with scalar reads, and the long ones left without them, `scalar_reads_line`.)
-    if scalar_reads() {
-        SCALAR_PROGRAMS[usize::from(!tr.scalar_reads_here())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
     Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, pair_waves: tr.pair, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free })
 }
 
@@ -11569,8 +11643,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Pushed bases (`set_base_push`): a program that goes through the page table takes the three
-    /// addresses from one push block at bytes 32, 40 and 48 and is valid; translated twice it gives
+    /// Pushed bases (`set_base_push`): a program that goes through the page table takes the
+    /// one address from one push block at byte 32 and is valid; translated twice it gives
     /// the same words and key, which differ from the header-reading program's; a long program on
     /// RADV keeps its header reads and has no such block, a key of its own.
     #[test]
@@ -11597,17 +11671,84 @@ pub(crate) mod tests {
         assert_ne!(ka, plain_key);
         assert_ne!(a.spirv, plain.spirv);
         assert!(push_offsets(&plain.spirv).is_empty());
-        assert_eq!(push_offsets(&a.spirv), [vec![BASE_PUSH_OFFSET, BASE_PUSH_OFFSET + 8, BASE_PUSH_OFFSET + 16]]);
+        assert_eq!(push_offsets(&a.spirv), [vec![BASE_PUSH_OFFSET]]);
         assert_eq!(BASE_PUSH_OFFSET + BASE_PUSH_BYTES, PUSH_BYTES_WITH_BASES);
         // (A program with an SGPR data offset: the offset's word first, in the same block.)
         let mut sp = spec.clone();
         sp.sgpr_pc = Some(4);
         let c = with_base_push(push, || translate(&code, &plan, &sp)).unwrap();
         spirv_val(&c.spirv).unwrap();
-        assert_eq!(push_offsets(&c.spirv), [vec![4, BASE_PUSH_OFFSET, BASE_PUSH_OFFSET + 8, BASE_PUSH_OFFSET + 16]]);
+        assert_eq!(push_offsets(&c.spirv), [vec![4, BASE_PUSH_OFFSET]]);
         // The long programs' way is in the key.
         let radv = Some(BasePush { long_from_header: true });
         assert_ne!(with_base_push(radv, || key(&spec)), ka);
+    }
+
+    /// With the one base handed in, all a program reaches lies at fixed distances from it: the
+    /// distances of the zero page and the table stand in it as constants, and it reads neither the
+    /// mirror's address behind the table's entries nor an address from its data's header.
+    #[test]
+    fn a_program_reaches_the_whole_block_from_its_one_base() {
+        // global_load_dword v2, v[0:1], off offset:16; s_endpgm
+        let code = crate::decode_program(&[0xdc308010, 0x027d0000, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = cs_spec([64, 1, 1]);
+        assert!(mirror_pages());
+        let consts = |out: &Output| -> std::collections::HashSet<u64> {
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Constant).filter_map(|i| if let Operand::LiteralBit64(x) = i.operands[0] { Some(x) } else { None }).collect()
+        };
+        let handed = consts(&with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap());
+        assert!(handed.contains(&block_zero()) && handed.contains(&block_table()) && !handed.contains(&PT_MIRROR));
+        let header = consts(&with_base_push(None, || translate(&code, &plan, &spec)).unwrap());
+        assert!(header.contains(&PT_MIRROR) && !header.contains(&block_table()));
+    }
+
+    /// The small block holds the two areas one behind the other, every byte at a place of its own and
+    /// back again; what lies between them, before the first or past the second is in no place. The
+    /// size is in the key, and a program of the small block works places out as `mirror_offset` does.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_small_block_holds_both_areas_and_nothing_between() {
+        let packed = |on: bool, f: &mut dyn FnMut()| {
+            TEST_BLOCK_PACKED.with(|c| c.set(Some(on)));
+            f();
+            TEST_BLOCK_PACKED.with(|c| c.set(None));
+        };
+        let gib = |g: u64| (g << 30).wrapping_sub(PT_BASE);
+        packed(false, &mut || {
+            assert_eq!(block_zero(), 84 << 30);
+            assert_eq!((mirror_offset(gib(40)), mirror_offset(gib(96)), mirror_offset(gib(11))), (Some(28 << 30), None, None));
+        });
+        packed(true, &mut || {
+            assert_eq!((block_zero(), block_table()), (42 << 30, (42 << 30) + (2 << 20)));
+            assert_eq!((mirror_offset(gib(12)), mirror_offset(gib(34) - 1)), (Some(0), Some((22 << 30) - 1)));
+            assert_eq!((mirror_offset(gib(64)), mirror_offset(gib(84) - 1)), (Some(22 << 30), Some((42 << 30) - 1)));
+            for out in [gib(34), gib(63), gib(64) - 1, gib(84), gib(96), gib(11), gib(0), u64::MAX] {
+                assert_eq!(mirror_offset(out), None, "{out:#x}");
+            }
+            for off in (0..42u64 << 30).step_by((1 << 30) - 4096) {
+                assert_eq!(mirror_offset(mirror_rel(off)), Some(off));
+            }
+        });
+        // global_load_dword v2, v[0:1], off offset:16; s_endpgm
+        let code = crate::decode_program(&[0xdc308010, 0x027d0000, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let spec = cs_spec([64, 1, 1]);
+        let mut seen = Vec::new();
+        for on in [false, true] {
+            packed(on, &mut || {
+                with_base_push(Some(BasePush { long_from_header: false }), || {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    spec.hash(&mut h);
+                    let out = translate(&code, &plan, &spec).unwrap();
+                    spirv_val(&out.spirv).unwrap();
+                    seen.push((h.finish(), out.spirv));
+                })
+            });
+        }
+        assert!(seen[0].0 != seen[1].0 && seen[0].1 != seen[1].1);
     }
 
     /// The ray function is a function of its own: with pushed bases it uses no value the program's
@@ -11642,7 +11783,7 @@ pub(crate) mod tests {
     }
 
     /// A mesh stage with pushed bases keeps one push block, the draw's words at 16-31 and the
-    /// bases at 32-55, and stays valid.
+    /// block's address at 32-39, and stays valid.
     #[test]
     fn a_mesh_stage_takes_its_draw_words_and_the_bases_from_one_block() {
         // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done;
@@ -11657,7 +11798,7 @@ pub(crate) mod tests {
         let out = with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap();
         spirv_val(&out.spirv).unwrap();
         let n = mesh::NGG_PUSH_OFFSET;
-        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, BASE_PUSH_OFFSET, BASE_PUSH_OFFSET + 8, BASE_PUSH_OFFSET + 16]]);
+        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, BASE_PUSH_OFFSET]]);
     }
 
     /// A primitive shader that makes its own primitive becomes a valid mesh stage, which takes the

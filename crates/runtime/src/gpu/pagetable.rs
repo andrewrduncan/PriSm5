@@ -22,6 +22,8 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
+#[cfg(gpu_vulkan)]
+use rdna::translate::{block_table, block_zero};
 use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,7 +39,7 @@ const POOL_LEAVES: u64 = 1024;
 /// Bytes the pools and the table are longer than their entries: programs load an entry together
 /// with the one behind it (`rdna`'s `load_entries`) and drop the second where it belongs to another
 /// leaf, and behind the last one too nothing unmapped may lie.
-const PAST: u64 = 8;
+pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
@@ -81,6 +83,8 @@ pub fn note_regions() {
 
 struct Table {
     buf: hal::Buffer,
+    /// Where the table starts in `buf`.
+    at: u64,
     va: u64,
     /// The feedback words (host visible: `PT_FEEDBACK`).
     feedback: *mut u32,
@@ -350,8 +354,14 @@ fn table() -> Option<&'static Table> {
                 crate::warn!("gpu: guest page table: no device addresses");
                 return None;
             }
+            #[cfg(not(gpu_vulkan))]
             let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST;
-            let (buf, _mem, va) = match hal::device_buffer_addressed(BYTES + PAST, usage) {
+            // (On Vulkan behind the mirror, reached from the same address: `block`.)
+            #[cfg(gpu_vulkan)]
+            let made = super::block::tail().map(|t| (t.buf, t.at + (block_table() - block_zero()), super::block::base().wrapping_add(block_table())));
+            #[cfg(not(gpu_vulkan))]
+            let made = hal::device_buffer_addressed(BYTES + PAST, usage).map(|(b, _, va)| (b, 0, va));
+            let (buf, at, va) = match made {
                 Ok(x) => x,
                 Err(e) => {
                     crate::warn!("gpu: guest page table ({} MiB): {e}", BYTES >> 20);
@@ -373,13 +383,13 @@ fn table() -> Option<&'static Table> {
                 let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
                 let fence = hal::create_fence(false).ok()?;
                 hal::begin(cmd, true).ok();
-                hal::Cmd::raw(cmd).fill_buffer(buf, 0, hal::WHOLE_SIZE, 0);
+                hal::Cmd::raw(cmd).fill_buffer(buf, at, BYTES + PAST, 0);
                 let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::TRANSFER_WRITE);
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
-                hal::Cmd::raw(cmd).update_buffer(buf, PT_FEEDBACK, &fva.to_le_bytes());
+                hal::Cmd::raw(cmd).update_buffer(buf, at + PT_FEEDBACK, &fva.to_le_bytes());
                 let mirror = super::resident::mirror_address();
                 MIRROR_AT.store(mirror, Ordering::Relaxed);
-                hal::Cmd::raw(cmd).update_buffer(buf, PT_MIRROR, &mirror.to_le_bytes());
+                hal::Cmd::raw(cmd).update_buffer(buf, at + PT_MIRROR, &mirror.to_le_bytes());
                 hal::end(cmd).ok();
                 if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                     hal::wait_fence_done(fence, u64::MAX).ok();
@@ -389,7 +399,7 @@ fn table() -> Option<&'static Table> {
             }
             // (The device address too: two starts' logs say whether the driver gave the same, issue #7.)
             crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages; device address {va:#x})", BYTES >> 20, PT_BASE, PT_END, PAGE >> 10);
-            Some(Table { buf, va, feedback: fptr as *mut u32 })
+            Some(Table { buf, at, va, feedback: fptr as *mut u32 })
         })
         .as_ref()
         .inspect(|_| {
@@ -414,10 +424,10 @@ pub fn made() -> bool {
     TABLE.get().is_some_and(|t| t.is_some())
 }
 
-/// The table's buffer, made on first use (front end 2's self-test writes an
-/// entry of its own and clears it again).
-pub(super) fn buffer() -> Option<hal::Buffer> {
-    table().map(|t| t.buf)
+/// The table's buffer and where the table starts in it, made on first use (front end 2's
+/// self-test writes an entry of its own and clears it again).
+pub(super) fn buffer() -> Option<(hal::Buffer, u64)> {
+    table().map(|t| (t.buf, t.at))
 }
 
 /// The pages of guest [guest, guest+len) clipped to the table: (first page,
@@ -795,7 +805,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
         let words = from.ptr as *mut u64;
         for &(a, b) in &merged {
             std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
-            whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: a * 8, size: (b - a) * 8 });
+            whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: t.at + a * 8, size: (b - a) * 8 });
             at += b - a;
         }
         for &Run { buf, first, n, dev } in &others {
@@ -830,8 +840,8 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
                 hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::TRANSFER, &[mb], &[]);
                 done.clear();
             }
-            let to = if *buf == 0 { t.buf } else { pools[*buf as usize - 1] };
-            hal::Cmd::raw(cmd).copy_buffer(staging, to, std::slice::from_ref(r));
+            let (to, at) = if *buf == 0 { (t.buf, t.at) } else { (pools[*buf as usize - 1], 0) };
+            hal::Cmd::raw(cmd).copy_buffer(staging, to, &[hal::BufferCopy { dst_offset: at + r.dst_offset, ..*r }]);
             done.push((*buf, a, b));
         }
         let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
@@ -924,12 +934,12 @@ pub fn page_in_misses() {
 /// (a synchronous copy into host memory).
 pub fn read_entry(guest: u64) -> Option<u64> {
     let t = TABLE.get()?.as_ref()?;
-    let (buf, page) = if (PT_BASE..PT_END).contains(&guest) {
-        (t.buf, (guest - PT_BASE) >> PT_PAGE_SHIFT)
+    let (buf, at, page) = if (PT_BASE..PT_END).contains(&guest) {
+        (t.buf, t.at, (guest - PT_BASE) >> PT_PAGE_SHIFT)
     } else {
         let l = LEAVES.lock();
         let Some(&leaf) = l.of.get(&(guest >> PT_DIR_SHIFT)) else { return (guest < PT_SPACE).then_some(0) };
-        (l.pools[(leaf / POOL_LEAVES) as usize].0, leaf % POOL_LEAVES * LEAF + (guest >> PT_PAGE_SHIFT) % LEAF)
+        (l.pools[(leaf / POOL_LEAVES) as usize].0, 0, leaf % POOL_LEAVES * LEAF + (guest >> PT_PAGE_SHIFT) % LEAF)
     };
     unsafe {
         let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
@@ -939,7 +949,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         hal::begin(cmd, true).ok();
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-        hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: page * 8, dst_offset: 0, size: 8 }]);
+        hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at + page * 8, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
         let ok = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
         let v = std::ptr::read_volatile(hp as *const u64);
@@ -991,7 +1001,7 @@ pub fn audit_outside() -> String {
             Err(e) => return e,
         }
     }
-    let dir = match read(t.buf, PT_DIR, (PT_SPACE >> PT_DIR_SHIFT) * 8) {
+    let dir = match read(t.buf, t.at + PT_DIR, (PT_SPACE >> PT_DIR_SHIFT) * 8) {
         Ok(v) => v,
         Err(e) => return e,
     };

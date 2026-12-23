@@ -2314,31 +2314,31 @@ pub(super) fn zero_page_address() -> u64 {
     fixed().zero_va
 }
 
-/// The base addresses translated programs are handed with every dispatch and draw where the session
-/// pushes them (`rdna::translate::set_base_push`): the zero page's, the page table's and the
-/// mirror's, as bytes at `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push, which
-/// makes the zero page and the page table there if nothing has yet (the mirror, when there is one,
-/// is made before `fixedva::init`).
-pub(super) fn pushed_bases() -> Option<&'static [u8; 24]> {
+/// The block's address (`block::base`), handed to translated programs with every dispatch and draw
+/// where the session pushes it (`rdna::translate::set_base_push`), as bytes at
+/// `rdna::translate::BASE_PUSH_OFFSET`. Made on the first push, which makes the zero page and the
+/// page table there if nothing has yet (the mirror, when there is one, is made before
+/// `fixedva::init`).
+pub(super) fn pushed_bases() -> Option<&'static BaseBytes> {
     rdna::translate::base_push()?;
-    static BYTES: std::sync::OnceLock<[u8; 24]> = std::sync::OnceLock::new();
+    static BYTES: std::sync::OnceLock<BaseBytes> = std::sync::OnceLock::new();
     Some(BYTES.get_or_init(|| {
-        let a = [zero_page_address(), super::pagetable::address(), super::resident::mirror_address()];
-        crate::info!("gpu: base addresses pushed to programs: zero page {:#x}, page table {:#x}, mirror {:#x}", a[0], a[1], a[2]);
-        let b = bases_bytes(a);
+        // (Both cleared before the first program reads them.)
+        let (zero, table) = (zero_page_address(), super::pagetable::address());
+        #[cfg(gpu_vulkan)]
+        let base = super::block::base();
+        #[cfg(not(gpu_vulkan))]
+        let base = super::resident::mirror_address();
+        crate::info!("gpu: one base address handed to programs: {base:#x} (zero page {zero:#x}, page table {table:#x}, mirror {:#x})", super::resident::mirror_address());
+        let b = base.to_le_bytes();
         #[cfg(gpu_vulkan)]
         super::vk::pushkeep::activate(b, shared_stages(), rdna::translate::BASE_PUSH_OFFSET, rdna::translate::PUSH_BYTES_WITH_BASES);
         b
     }))
 }
 
-fn bases_bytes(a: [u64; 3]) -> [u8; 24] {
-    let mut b = [0u8; 24];
-    for (k, v) in a.into_iter().enumerate() {
-        b[8 * k..8 * k + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    b
-}
+/// The pushed base's bytes.
+pub(super) type BaseBytes = [u8; rdna::translate::BASE_PUSH_BYTES as usize];
 
 /// A translated pipeline's push constants from byte 0: `head` (its SGPR data offsets or table
 /// offset), and where the bases are pushed and `cmd` hasn't them now, the bases too, in one call
@@ -2355,7 +2355,7 @@ pub(super) fn push_translated(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, 
 }
 
 #[cfg(gpu_vulkan)]
-fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &[u8; 24]) {
+fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &BaseBytes) {
     use super::vk::pushkeep;
     let stages = shared_stages();
     pushkeep::ours(|| {
@@ -2371,7 +2371,7 @@ fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8]
 }
 
 #[cfg(not(gpu_vulkan))]
-fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &[u8; 24]) {
+fn push_with_bases(cmd: hal::CmdBuffer, layout: hal::PipelineLayout, head: &[u8], b: &BaseBytes) {
     hal::Cmd::raw(cmd).push_constants(layout, shared_stages(), 0, &with_bases(head, b));
 }
 
@@ -2397,11 +2397,11 @@ pub(super) fn shared_stages() -> hal::ShaderStages {
     if hal::caps().mesh_shader { s | hal::ShaderStages::MESH } else { s }
 }
 
-fn with_bases(head: &[u8], b: &[u8; 24]) -> [u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize] {
+fn with_bases(head: &[u8], b: &BaseBytes) -> [u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize] {
     let mut all = [0u8; rdna::translate::PUSH_BYTES_WITH_BASES as usize];
     all[..head.len()].copy_from_slice(head);
     let at = rdna::translate::BASE_PUSH_OFFSET as usize;
-    all[at..at + 24].copy_from_slice(b);
+    all[at..at + b.len()].copy_from_slice(b);
     all
 }
 
@@ -2420,7 +2420,15 @@ fn fixed() -> &'static Fixed {
         let (gds, _, gds_ptr) = hal::host_buffer((rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as u64, usage).expect("GDS buffer");
         unsafe { std::ptr::write_bytes(gds_ptr, 0, (rdna::translate::GDS_BYTES + rdna::translate::GDS_ORDER_BYTES) as usize) };
         let (dummy, _) = hal::device_buffer(DUMMY_BYTES, usage).expect("dummy buffer");
-        let (zero, _, _) = hal::device_buffer_addressed(ZERO_PAGE_BYTES, usage).expect("zero page");
+        // (On Vulkan behind the mirror, reached from the same address: `block`.)
+        #[cfg(gpu_vulkan)]
+        let behind = super::block::tail().ok().map(|t| (t.buf, t.at, super::block::base().wrapping_add(rdna::translate::block_zero())));
+        #[cfg(not(gpu_vulkan))]
+        let behind = None;
+        let (zero, zero_at, zero_va) = behind.unwrap_or_else(|| {
+            let (b, _, va) = hal::device_buffer_addressed(ZERO_PAGE_BYTES, usage).expect("zero page");
+            (b, 0, va)
+        });
         let (debug, _, debug_ptr) = hal::host_buffer(rdna::translate::DUMP_DWORDS as u64 * 4, usage).expect("debug buffer");
         if super::shaders::vs_outlier().is_some() {
             unsafe { std::ptr::write_bytes(debug_ptr, 0, rdna::translate::DUMP_DWORDS as usize * 4) };
@@ -2440,7 +2448,7 @@ fn fixed() -> &'static Fixed {
             let fence = hal::create_fence(false).expect("fence");
             hal::begin(cmd, true).ok();
             hal::Cmd::raw(cmd).fill_buffer(dummy, 0, hal::WHOLE_SIZE, 0);
-            hal::Cmd::raw(cmd).fill_buffer(zero, 0, hal::WHOLE_SIZE, 0);
+            hal::Cmd::raw(cmd).fill_buffer(zero, zero_at, ZERO_PAGE_BYTES, 0);
             // Every bank: no mip sampled (15), count 0.
             hal::Cmd::raw(cmd).fill_buffer(lodstats, 0, super::lodstats::MIN_BYTES, 15);
             hal::Cmd::raw(cmd).fill_buffer(lodstats, super::lodstats::MIN_BYTES, super::lodstats::SLOT_BYTES - super::lodstats::MIN_BYTES, 0);
@@ -2451,7 +2459,6 @@ fn fixed() -> &'static Fixed {
             hal::destroy_fence(fence);
             hal::destroy_cmd_pool(pool);
         }
-        let zero_va = hal::buffer_address(zero);
         // (Two starts' logs say whether the driver gave the same address, issue #7.)
         crate::info!("gpu: zero page made ({} KiB; device address {zero_va:#x})", ZERO_PAGE_BYTES >> 10);
         Fixed { gds, gds_ptr, debug, debug_ptr, watchdog, dummy, zero_va, lodstats, lod_readback, lod_readback_ptr, missed, import_align: hal::caps().import_align }
@@ -3128,10 +3135,9 @@ fn audit_round(buf: hal::Buffer, ptr: *mut u8, next: usize) -> usize {
 fn audit_mirror(buf: hal::Buffer, ptr: *mut u8, round: u64, cpu: &dyn Fn(u64) -> Option<Vec<u8>>) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
-    let base = super::resident::MIRROR_BASE;
     let read = |pages: &[u64]| -> bool {
         super::resident::one_off_now(|cmd| {
-            let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(j, &p)| hal::BufferCopy { src_offset: p - base, dst_offset: (j * 4096) as u64, size: 4096 }).collect();
+            let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(j, &p)| hal::BufferCopy { src_offset: super::resident::mirror_at(p), dst_offset: (j * 4096) as u64, size: 4096 }).collect();
             hal::Cmd::raw(cmd).copy_buffer(mbuf, buf, &regions);
         })
         .is_ok()
@@ -3606,7 +3612,7 @@ pub fn pt_audit() -> String {
 
 /// One scan (`pt_audit`); its mismatches (guest page, kind) go to `bad`.
 fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> String {
-    let Some(tbuf) = super::pagetable::buffer() else { return "no guest page table".into() };
+    let Some((tbuf, table_at)) = super::pagetable::buffer() else { return "no guest page table".into() };
     let entries = (rdna::translate::PT_END - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT;
     let bytes = entries * 8;
     let (hb, hmem, hptr) = match hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST) {
@@ -3627,7 +3633,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             wins.push((va, va + (s.end - s.start), s.start, s.valid));
         }
     }
-    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]));
+    let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(tbuf, hb, &[hal::BufferCopy { src_offset: table_at, dst_offset: 0, size: bytes }]));
     let out = match r {
         Err(e) => format!("readback failed: {e}"),
         Ok(()) => {
@@ -20165,8 +20171,8 @@ impl Exec {
             hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, dst, &[region(dst_off)]);
             super::zk::clear(cmd, a, ls.bytes);
             if let Some((mbuf, _)) = mirror {
-                if a >= res::MIRROR_BASE && a + ls.bytes <= res::MIRROR_END && res::back(a, ls.bytes).is_ok() {
-                    hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(a - res::MIRROR_BASE)]);
+                if res::holds_range(a, ls.bytes) && res::back(a, ls.bytes).is_ok() {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(res::mirror_at(a))]);
                 }
             }
             self.note_copied(a, ls.bytes);
@@ -20269,7 +20275,7 @@ impl Exec {
         use super::resident::{self as res, Page};
         let (mbuf, _) = res::mirror()?;
         let end = base.checked_add(size)?;
-        if base < res::MIRROR_BASE || end > res::MIRROR_END || size > RES_MAX {
+        if !res::holds_range(base, size) || size > RES_MAX {
             res::refused(0);
             return None;
         }
@@ -20312,7 +20318,7 @@ impl Exec {
             return None;
         }
         res::served((hi - lo) / res::PAGE);
-        Some((mbuf, base - res::MIRROR_BASE, hi - base))
+        Some((mbuf, res::mirror_at(base), hi - base))
     }
 
     /// Mirror mode (`DS_RESIDENT=2`; RENDERER.md "Mirror mode"): binds the
@@ -20450,7 +20456,7 @@ impl Exec {
     /// None: the full placement runs.
     #[inline]
     fn fe2_place_quick(&mut self, base: u64, size: u64, want: u32) -> Option<(hal::Buffer, u64, u64)> {
-        use super::resident::{MIRROR_BASE, PAGE};
+        use super::resident::PAGE;
         let end = base.checked_add(size)?;
         if size == 0 || !super::fe2::in_span(base, size) {
             return None;
@@ -20469,7 +20475,7 @@ impl Exec {
             return None;
         }
         self.fe2_min_want = self.fe2_min_want.min(want);
-        Some((mbuf, base - MIRROR_BASE, hi - base))
+        Some((mbuf, super::resident::mirror_at(base), hi - base))
     }
 
     #[inline]
@@ -20568,7 +20574,7 @@ impl Exec {
                 let stamp = self.pm_gen_for(ep, want, map_gen);
                 if let Some(hi) = self.page_memo_hit(base, size, written, stamp) {
                     let (mbuf, _) = super::resident::mirror_buffer()?;
-                    let result = (mbuf, base - super::resident::MIRROR_BASE, hi - base);
+                    let result = (mbuf, super::resident::mirror_at(base), hi - base);
                     if page_memo_check_on() {
                         // (Diagnosis: the full placement as well, compared.)
                         let full = self.fe2_place_timed(base, size, written);
@@ -20708,7 +20714,7 @@ impl Exec {
     }
 
     fn fe2_place_inner(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
-        use super::resident::{MIRROR_BASE, PAGE};
+        use super::resident::PAGE;
         // (Parts timed for `DS_FE2_CALLERS`.)
         let tsc = || if super::fe2::callers_on() { crate::hostarch::cycles() } else { 0 };
         let t0 = tsc();
@@ -20911,7 +20917,7 @@ impl Exec {
         if t0 != 0 {
             super::fe2::note_place_parts(t1.wrapping_sub(t0), t2.wrapping_sub(t1), tb, tsc().wrapping_sub(t3));
         }
-        Some((mbuf, base - MIRROR_BASE, hi - base))
+        Some((mbuf, super::resident::mirror_at(base), hi - base))
     }
 
     /// The epoch front end 2's checks need now (`ep`: the epoch now): this
@@ -21142,7 +21148,7 @@ impl Exec {
             a,
             b - a,
         );
-        use super::resident::{MIRROR_BASE, PAGE};
+        use super::resident::PAGE;
         // (Only into a batch being recorded: `fe2_place` begins one.)
         if !self.recording {
             return false;
@@ -21186,7 +21192,7 @@ impl Exec {
                         super::fe2::trace_event(p, &format!("{}: an upload of {x:#x}..{e:#x} {}", self.name, if here { "copies it in this batch's prologue" } else { "leaves it out (another part's copy or held)" }));
                     }
                     for &(cx, ce) in &runs {
-                        self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
+                        self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: super::resident::mirror_at(cx), size: ce - cx }));
                         super::fe2::stamp_upload(cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
@@ -21377,7 +21383,7 @@ impl Exec {
         use super::resident as res;
         let (mbuf, _) = res::mirror()?;
         let end = base.checked_add(size)?;
-        if size == 0 || base < res::MIRROR_BASE || end > res::MIRROR_END {
+        if size == 0 || !res::holds_range(base, size) {
             return None;
         }
         let (lo, hi) = (base & !(res::PAGE - 1), end.next_multiple_of(res::PAGE));
@@ -21430,7 +21436,7 @@ impl Exec {
         let k = (written as usize) * 8 + (self.mm_unsized as usize) * 4 + bucket;
         MM_PLACE[k][0].fetch_add(1, Ordering::Relaxed);
         MM_PLACE[k][1].fetch_add(pages, Ordering::Relaxed);
-        Some((mbuf, base - res::MIRROR_BASE, hi - base))
+        Some((mbuf, res::mirror_at(base), hi - base))
     }
 
     /// Mirror mode's write-back: at the batch's end the gather kernel
@@ -21758,7 +21764,7 @@ impl Exec {
         for &(d, n) in runs {
             let len = 4 * n as u64;
             unsafe { std::ptr::copy_nonoverlapping((pg + 4 * d as u64) as *const u8, sptr.add(at as usize), len as usize) };
-            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE + 4 * d as u64, size: len }));
+            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: res::mirror_at(pg) + 4 * d as u64, size: len }));
             at += len;
         }
         true
@@ -21773,7 +21779,7 @@ impl Exec {
             let (sbuf, sptr) = self.stage_buffer()?;
             let at = self.stage_used;
             unsafe { std::ptr::copy_nonoverlapping(pg as *const u8, sptr.add(at as usize), res::PAGE as usize) };
-            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
+            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: res::mirror_at(pg), size: res::PAGE }));
             self.stage_used += res::PAGE;
             return Some(unsafe { sptr.add(at as usize) } as *const u8);
         }
@@ -21792,7 +21798,7 @@ impl Exec {
         let (sbuf, _, sptr) = *self.slots[self.cur].stage_extra.last().expect("extra staging");
         let at = self.extra_used;
         unsafe { std::ptr::copy_nonoverlapping(pg as *const u8, sptr.add(at as usize), res::PAGE as usize) };
-        self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
+        self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: res::mirror_at(pg), size: res::PAGE }));
         self.extra_used += res::PAGE;
         Some(unsafe { sptr.add(at as usize) } as *const u8)
     }
@@ -21828,7 +21834,7 @@ impl Exec {
         for &pg in &need[..claimed] {
             let at = self.stage_used;
             unsafe { std::ptr::copy_nonoverlapping(pg as *const u8, sptr.add(at as usize), res::PAGE as usize) };
-            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: pg - res::MIRROR_BASE, size: res::PAGE }));
+            self.pre_copies.push((sbuf, mbuf, hal::BufferCopy { src_offset: at, dst_offset: res::mirror_at(pg), size: res::PAGE }));
             self.stage_used += res::PAGE;
             self.res_pages.push(pg);
             self.res_mine.insert(pg);
@@ -22140,7 +22146,7 @@ impl Exec {
             self.barrier_wanted = false;
             self.dispatched = false;
         }
-        hal::Cmd::raw(cmd).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
+        hal::Cmd::raw(cmd).fill_buffer(m, super::resident::mirror_at(base), len, v);
         super::fe2::gpu_wrote(base & !4095, (base + len).next_multiple_of(4096));
         self.note_copied(base, len);
         if audit_ms() != 0 {
@@ -22268,7 +22274,7 @@ impl Exec {
         // before the fill copies the filled values).
         if super::fe2::on() && super::fe2::in_span(base, len) {
             if let (Some((m, _)), Ok(())) = (super::resident::mirror_buffer(), super::resident::back(base & !4095, (base + len).next_multiple_of(4096) - (base & !4095))) {
-                hal::Cmd::raw(self.cmd()).fill_buffer(m, base - super::resident::MIRROR_BASE, len, v);
+                hal::Cmd::raw(self.cmd()).fill_buffer(m, super::resident::mirror_at(base), len, v);
             }
             if seg_stamps() {
                 self.barrier();
@@ -24689,7 +24695,7 @@ impl Exec {
         }
         let fe2_mirror = if super::fe2::on() && super::fe2::in_span(a, bytes) && super::resident::back(a & !4095, (a + bytes).next_multiple_of(4096) - (a & !4095)).is_ok() {
             super::fe2::note_cp_mirror();
-            super::resident::mirror_buffer().map(|(m, _)| (m, a - super::resident::MIRROR_BASE))
+            super::resident::mirror_buffer().map(|(m, _)| (m, super::resident::mirror_at(a)))
         } else {
             None
         };
@@ -28949,8 +28955,8 @@ impl Exec {
                         if !over.iter().any(|o| o.0 == bound) {
                             // Front end 2's mirror (guest MIRROR_BASE's buffer): read there.
                             match super::resident::mirror_buffer() {
-                                Some((mb, _)) if mb == bound && addr >= super::resident::MIRROR_BASE && addr + len <= super::resident::MIRROR_END => {
-                                    let gpu = super::images::with(|im| im.read_buffer(mb, addr - super::resident::MIRROR_BASE, len)).unwrap_or_default();
+                                Some((mb, _)) if mb == bound && super::resident::holds_range(addr, len) => {
+                                    let gpu = super::images::with(|im| im.read_buffer(mb, super::resident::mirror_at(addr), len)).unwrap_or_default();
                                     let full = |b: &[u8]| b.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect::<Vec<_>>().join(" ");
                                     parts.push(format!("BOUND mirror {:x}: {} [{}]{}", mb.as_raw(), if gpu == cpu { "same" } else { "DIFFERS" }, words(&gpu), if gpu == cpu { String::new() } else { format!(" whole gpu [{}] cpu [{}]", full(&gpu), full(&cpu)) }));
                                 }

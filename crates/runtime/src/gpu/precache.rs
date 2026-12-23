@@ -346,7 +346,7 @@ pub fn enabled() -> bool {
 /// again, 160 MB a frame and 12% of the GPU's time, none of it changed since the copy before
 /// (2026-12-18). With `tune share_outside` those copies are shared.
 pub fn shares(base: u64) -> bool {
-    enabled() || super::tune::share_outside() && base >= super::resident::MIRROR_END && super::fe2::on() && crate::mem::write_watched()
+    enabled() || super::tune::share_outside() && !super::resident::holds(base) && super::fe2::on() && crate::mem::write_watched()
 }
 
 /// Whether a binding of `size` bytes is worth sharing (`tune pre_share_min`;
