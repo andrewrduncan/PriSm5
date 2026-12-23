@@ -535,6 +535,9 @@ pub fn host_budget() -> Option<(u64, u64)> {
 pub fn shared_memory(mem: Memory) -> Option<(u64, u64)> {
     G::shared_memory(mem)
 }
+pub fn holds_pages(mem: Memory) -> bool {
+    G::holds_pages(mem)
+}
 pub fn shared_memories(buffer: Buffer, mem: Memory) -> Vec<(u64, u64)> {
     G::shared_memories(buffer, mem)
 }
