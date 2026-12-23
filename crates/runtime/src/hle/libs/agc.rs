@@ -14,6 +14,7 @@
 use crate::hle::Registry;
 use crate::{reg, sysv};
 use parking_lot::Mutex;
+use std::sync::atomic::Ordering;
 
 /// AGC CommandBuffer (title-owned): {bottom, top, cursor_up, cursor_down,
 /// grow_callback, user_data, reserved_dw}.
@@ -27,30 +28,66 @@ pub mod cb {
     pub const RESERVED_DW: u64 = 0x30;
 }
 
+/// Eight bytes at a dword boundary: one access where the host allows it, valid for a buffer that
+/// is not aligned to 8.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct Qword(u64);
+
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { std::ptr::read_volatile(a as *const u64) }
+    unsafe { std::ptr::read_volatile(a as *const Qword).0 }
 }
 unsafe fn rd32(a: u64) -> u32 {
     unsafe { std::ptr::read_volatile(a as *const u32) }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { std::ptr::write_volatile(a as *mut u64, v) }
+    unsafe { std::ptr::write_volatile(a as *mut Qword, Qword(v)) }
 }
 
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
 /// title's grow callback when needed) and returns their address, or 0.
+/// The cursor moves in one atomic step: threads that append to one buffer at a time get places
+/// of their own (Ghost of Yōtei's main thread and a worker do). No lock, since the callback is
+/// the title's code and may append to the buffer or wait for a thread that does.
 pub fn alloc_dw(buf: u64, n: u32) -> u64 {
     if buf == 0 || n == 0 {
         return 0;
     }
     unsafe {
+        // (An atomic access needs 8-byte alignment on every host. A CommandBuffer holds pointers and
+        // has it; one that does not is moved in two steps, as one thread at a time needs no more.)
+        let at = buf + cb::CURSOR_UP;
+        let cursor = (at % 8 == 0).then(|| std::sync::atomic::AtomicU64::from_ptr(at as *mut u64));
         let avail = |b: u64| -> u64 {
             let up = rd64(b + cb::CURSOR_UP) as i64;
             let down = rd64(b + cb::CURSOR_DOWN) as i64;
             let a = ((down - up) >> 2) as u64;
             a.saturating_sub(rd32(b + cb::RESERVED_DW) as u64)
         };
-        if (n as u64) > avail(buf) {
+        // (Asked again when another thread took the room it made.)
+        let mut asked = 0;
+        loop {
+            // (Read before the room is: a cursor moved since fails the exchange.)
+            let p = cursor.map_or_else(|| rd64(at), |c| c.load(Ordering::Acquire));
+            if (n as u64) <= avail(buf) {
+                let next = p + n as u64 * 4;
+                let moved = match cursor {
+                    Some(c) => c.compare_exchange(p, next, Ordering::AcqRel, Ordering::Relaxed).is_ok(),
+                    None => {
+                        wr64(at, next);
+                        true
+                    }
+                };
+                if moved {
+                    nearly_full(buf);
+                    return p;
+                }
+                continue;
+            }
+            if asked == 4 {
+                crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
+                return 0;
+            }
             let callback = rd64(buf + cb::CALLBACK);
             if callback == 0 {
                 crate::error!("agc: command buffer {buf:#x} full ({} dwords requested) and no grow callback", n);
@@ -59,15 +96,12 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
             out_of_space_census(buf, n, &format!("out of space for {n} dwords"));
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
-            if !ok || (n as u64) > avail(buf) {
+            if !ok {
                 crate::error!("agc: command buffer {buf:#x} grow callback failed for {n} dwords");
                 return 0;
             }
+            asked += 1;
         }
-        let p = rd64(buf + cb::CURSOR_UP);
-        wr64(buf + cb::CURSOR_UP, p + n as u64 * 4);
-        nearly_full(buf);
-        p
     }
 }
 
@@ -289,6 +323,14 @@ unsafe fn relocate(field: u64) {
     }
 }
 
+/// The code address of a shader object created before (a title may create one again from the
+/// same header, WWE 2K26): its pointers are addresses already and its program address holds
+/// that code's. None: a header as the title's file has it, its pointers small distances.
+unsafe fn created_code(h: u64) -> Option<u64> {
+    let (code, regs) = unsafe { (rd64(h + shader::CODE), rd64(h + shader::SH_REGS)) };
+    (code != 0 && (1 << 32..1 << 47).contains(&regs)).then_some(code)
+}
+
 const ERR_INVALID_SHADER_PROGRAM: i32 = 0x8A6C_0005u32 as i32;
 
 /// `DS_SHADER_INFO=1`: logs each created shader object's header, special
@@ -392,6 +434,13 @@ fn ps_input_cntl(ps: u32, gs: Option<u32>) -> u32 {
 
 /// Writes SPI_PS_INPUT_CNTL_0..31 for a GS/VS -> PS pair (identity for unused slots).
 unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
+    unsafe { interpolant_entries(regs, gs, ps, true) }
+}
+
+/// SPI_PS_INPUT_CNTL entries for a GS/VS -> PS pair at `regs`: one per pixel input, then (`tail`)
+/// identity entries up to 32. Without the tail (the Update forms) a pixel program with no inputs
+/// gets none: the title's array holds only as many.
+unsafe fn interpolant_entries(regs: u64, gs: u64, ps: u64, tail: bool) -> i32 {
     use shader::*;
     unsafe {
         let n_in = if ps != 0 { rd32(ps + 0x50) } else { 0 };
@@ -415,7 +464,8 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
                 crate::info!("agc: pixel program {:#x} input semantics [{}]", rd64(ps + CODE), words.join(" "));
             }
         }
-        for i in 0..32u32 {
+        let count = if tail { 32 } else if ins == 0 { 0 } else { n_in.min(32) };
+        for i in 0..count {
             let value = if i < n_in && ins != 0 {
                 let p = rd32(ins + 4 * i as u64);
                 let g = (0..n_out).map(|j| rd32(outs + 4 * j)).find(|&g| g & 0xFF == p & 0xFF);
@@ -430,12 +480,63 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
     0
 }
 
+/// The versions `sceAgcInit` (`ds_agc_init`) was called with: two slots, each with the context
+/// defaults (`sceAgcGetDefaultCxStateFlat`'s `instance`).
+static INIT_VERSIONS: parking_lot::Mutex<[Option<u32>; 2]> = parking_lot::Mutex::new([None, None]);
+
+/// Records `version` in the next free slot (again: nothing); a third version is refused.
+fn init_version(slots: &mut [Option<u32>; 2], version: u32) -> i32 {
+    if slots.contains(&Some(version)) {
+        return 0;
+    }
+    match slots.iter_mut().find(|s| s.is_none()) {
+        Some(s) => {
+            *s = Some(version);
+            0
+        }
+        None => 0x8A6C_0004u32 as i32,
+    }
+}
+
+/// The context registers' defaults by offset (both slots share them): the context table's
+/// entries of the public and internal defaults, the internal ones last.
+fn cx_defaults() -> &'static [Option<u32>; 1024] {
+    static T: std::sync::OnceLock<Box<[Option<u32>; 1024]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = Box::new([None; 1024]);
+        for d in super::agc_defaults::PUBLIC.iter().chain(super::agc_defaults::INTERNAL) {
+            if d.loc & 3 == 0 {
+                for &(r, v) in d.regs {
+                    if (r as usize) < 1024 {
+                        t[r as usize] = Some(v);
+                    }
+                }
+            }
+        }
+        t
+    })
+}
+
+/// `sceAgcGetDefaultCxStateFlat`'s values for context offsets [first, last): each default, 0 where
+/// there is none, and after the highest default one 0 more, then nothing.
+fn cx_state_flat(table: &[Option<u32>; 1024], first: u32, last: u32) -> Vec<u32> {
+    let Some(top) = table.iter().rposition(|v| v.is_some()) else { return Vec::new() };
+    let end = (last as usize).min(top + 2).min(1024);
+    (first as usize..end).map(|r| table[r].unwrap_or(0)).collect()
+}
+
+/// A GS asks for an 8-byte primitive payload when it sets SPI_SHADER_IDX_FORMAT (0x1C2) to two
+/// components, among its context registers ((offset, value) pairs).
+fn gs_prim_payload(cx: &[(u32, u32)]) -> u32 {
+    if cx.iter().any(|&(r, v)| r == 0x1C2 && v & 0xF == 2) { 8 } else { 0 }
+}
+
 sysv! {
     /// NID 23LRUSvYu1M (label "AgcInit" in public research; the plain
     /// `sceAgcInit` name does not hash to it). Called with (state, 13).
     fn ds_agc_init(state: u64, version: u32) -> i32 {
         crate::info!("agc: init(state {state:#x}, version {version})");
-        0
+        init_version(&mut INIT_VERSIONS.lock(), version)
     }
     fn sceAgcGetRegisterDefaults2(version: u32) -> u64 {
         let mut g = DEFAULTS_PTR.lock();
@@ -465,13 +566,16 @@ sysv! {
             crate::error!("agc: shader code {code:#x} is not 256-byte aligned");
             return ERR_INVALID_SHADER_PROGRAM;
         }
-        for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
-            relocate(h + f);
-        }
-        let ud = rd64(h + USER_DATA);
-        if ud != 0 {
-            relocate(ud + UD_DIRECT);
-            for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
+        let before = created_code(h);
+        if before.is_none() {
+            for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
+                relocate(h + f);
+            }
+            let ud = rd64(h + USER_DATA);
+            if ud != 0 {
+                relocate(ud + UD_DIRECT);
+                for i in 0..4 { relocate(ud + UD_SHARP + 8 * i); }
+            }
         }
         wr64(h + CODE, code);
         let stage = *((h + TYPE) as *const u8);
@@ -484,7 +588,8 @@ sysv! {
                 if rd32(e) == lo_reg && i + 1 < n && rd32(e + 8) == lo_reg + 1 {
                     let lo = rd32(e + 4) as u64;
                     let hi = rd32(e + 12);
-                    let addr = code + ((lo << 8) | (((hi & 0xFF) as u64) << 40));
+                    // (The program's place in its code: from the last code's address when created before.)
+                    let addr = code.wrapping_add(((lo << 8) | (((hi & 0xFF) as u64) << 40)).wrapping_sub(before.unwrap_or(0)));
                     *((e + 4) as *mut u32) = (addr >> 8) as u32;
                     *((e + 12) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
                     patched = true;
@@ -537,6 +642,38 @@ sysv! {
     fn sceAgcCreateInterpolantMapping(regs: u64, gs: u64, ps: u64) -> i32 {
         if regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
         interpolant_mapping(regs, gs, ps)
+    }
+    /// Only the pixel program's inputs, none for none (DeS, GR, NBA, Ratchet, SAROS, SM2 the GS
+    /// form; Silent Hill the VS one).
+    fn sceAgcUpdateInterpolantMapping_10000(regs: u64, gs: u64, ps: u64) -> i32 {
+        if regs == 0 || ps == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        interpolant_entries(regs, gs, ps, false)
+    }
+    fn sceAgcUpdateInterpolantMapping_0100(regs: u64, vs: u64, ps: u64) -> i32 {
+        if regs == 0 || ps == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        interpolant_entries(regs, vs, ps, false)
+    }
+    /// (DeS, GR, NBA, Ratchet, SAROS, SM2.)
+    fn sceAgcGetGsPrimPayload(payload: *mut u32, gs: u64) -> i32 {
+        if payload.is_null() || gs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        let n = *((gs + shader::NUM_CX) as *const u8) as usize;
+        let regs = rd64(gs + shader::CX_REGS);
+        if n > 0 && regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
+        let cx: Vec<(u32, u32)> = (0..n as u64).map(|i| (rd32(regs + 8 * i), rd32(regs + 8 * i + 4))).collect();
+        *payload = gs_prim_payload(&cx);
+        0
+    }
+    /// The context registers' defaults for offsets [first, last), as `sceAgcInit` set them up
+    /// (DeS, GR, NBA, Ratchet, SAROS, SM2, Silent Hill, Yotei).
+    fn sceAgcGetDefaultCxStateFlat(out: *mut u32, first: u32, last: u32, instance: u32) -> i32 {
+        if first >= last { return 0; }
+        if instance > 1 { return ERR_INVALID_SHADER_PROGRAM; }
+        if INIT_VERSIONS.lock()[instance as usize].is_none() { return 0; }
+        let v = cx_state_flat(cx_defaults(), first, last);
+        if v.is_empty() { return 0; }
+        if out.is_null() { return 0x8089_0001u32 as i32; }
+        std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len());
+        0
     }
     /// NID dbOlWdppb4o ("CreateInterpolantMapping2" in public research); the title
     /// passes (regs, gs, ps, flag) — the flag's meaning is not known yet.
@@ -743,6 +880,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAgc", [
         sceAgcGetRegisterDefaults2, sceAgcGetRegisterDefaults2Internal, sceAgcGetIsTrinityMode, sceAgcCreateShader,
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,
+        sceAgcUpdateInterpolantMapping_10000, sceAgcUpdateInterpolantMapping_0100, sceAgcGetGsPrimPayload, sceAgcGetDefaultCxStateFlat,
         sceAgcGetGsOversubscription,
     ]);
 }
@@ -778,5 +916,149 @@ mod fuse_tests {
         assert_eq!(mem, [0x0C8, 0x1234_5678, 0x0C9, 0, 0x08A, 0x3F | (9 << 6), 0x08B, 0x8B_0010]);
         // Two back halves are not a pair.
         assert_ne!(unsafe { ds_agc_link_shaders_size(size.as_mut_ptr() as u64, b, b) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn init_keeps_two_versions() {
+        let mut s = [None, None];
+        assert_eq!(init_version(&mut s, 13), 0);
+        assert_eq!(init_version(&mut s, 13), 0);
+        assert_eq!(init_version(&mut s, 10), 0);
+        assert_eq!(s, [Some(13), Some(10)]);
+        assert_eq!(init_version(&mut s, 11), 0x8A6C_0004u32 as i32);
+    }
+
+    #[test]
+    fn the_flat_state_stops_one_past_the_highest_default() {
+        let mut t = [None; 1024];
+        t[3] = Some(7);
+        t[5] = Some(9);
+        assert_eq!(cx_state_flat(&t, 2, 100), vec![0, 7, 0, 9, 0]);
+        assert_eq!(cx_state_flat(&t, 4, 6), vec![0, 9]);
+        assert!(cx_state_flat(&[None; 1024], 0, 10).is_empty());
+        // (The defaults hold context registers, PA_SU_SC_MODE_CNTL among them.)
+        assert_eq!(cx_defaults()[0x205], Some(0x240));
+    }
+
+    #[test]
+    fn a_two_component_index_format_asks_for_a_payload() {
+        assert_eq!(gs_prim_payload(&[(0x1C1, 2), (0x1C2, 0x12)]), 8);
+        assert_eq!(gs_prim_payload(&[(0x1C2, 1)]), 0);
+        assert_eq!(gs_prim_payload(&[]), 0);
+    }
+
+    #[test]
+    fn an_update_writes_only_the_pixel_inputs() {
+        // (Shader records: the pixel one with two inputs, the GS one with one matching output.)
+        let mut ps = vec![0u8; 0x60];
+        let mut gs = vec![0u8; 0x60];
+        let ins = [0x0000_0001u32, 0x0000_0002];
+        let outs = [0x0000_0301u32];
+        ps[shader::INPUT_SEMANTICS as usize..][..8].copy_from_slice(&(ins.as_ptr() as u64).to_le_bytes());
+        ps[0x50..0x54].copy_from_slice(&2u32.to_le_bytes());
+        gs[shader::OUTPUT_SEMANTICS as usize..][..8].copy_from_slice(&(outs.as_ptr() as u64).to_le_bytes());
+        gs[0x56..0x58].copy_from_slice(&1u16.to_le_bytes());
+        let mut regs = [0xEEEE_EEEEu32; 8];
+        let r = regs.as_mut_ptr() as u64;
+        unsafe { interpolant_entries(r, gs.as_ptr() as u64, ps.as_ptr() as u64, false) };
+        assert_eq!(&regs[..4], &[REG_SPI_PS_INPUT_CNTL_0, 3, REG_SPI_PS_INPUT_CNTL_0 + 1, 0x20]);
+        assert_eq!(&regs[4..], &[0xEEEE_EEEE; 4]);
+        // (No inputs: nothing written.)
+        ps[0x50..0x54].copy_from_slice(&0u32.to_le_bytes());
+        let mut none = [0xEEEE_EEEEu32; 2];
+        unsafe { interpolant_entries(none.as_mut_ptr() as u64, gs.as_ptr() as u64, ps.as_ptr() as u64, false) };
+        assert_eq!(none, [0xEEEE_EEEE; 2]);
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::{alloc_dw, cb, rd32, rd64, sceAgcCreateShader, shader};
+
+    /// A shader created again from its header, at the same and at another code address, keeps
+    /// its pointers and has the program address of the code it is given.
+    #[test]
+    fn a_shader_is_created_again_from_its_header() {
+        // Header (0x60 bytes), then at 0x80 two SH registers: the pixel program's address pair,
+        // the program 0x100 into the code.
+        let mut mem = Box::new([0u64; 64]);
+        let h = mem.as_mut_ptr() as u64;
+        unsafe {
+            *(h as *mut u32) = shader::MAGIC;
+            *((h + 4) as *mut u32) = shader::VERSION;
+            *((h + shader::SH_REGS) as *mut u64) = 0x80 - shader::SH_REGS;
+            *((h + shader::TYPE) as *mut u8) = 1;
+            *((h + shader::NUM_SH) as *mut u8) = 2;
+            for (i, v) in [8u32, 1, 9, 0].into_iter().enumerate() {
+                *((h + 0x80 + 4 * i as u64) as *mut u32) = v;
+            }
+        }
+        let code = Box::new([0u64; 512]);
+        let first = (code.as_ptr() as u64).next_multiple_of(256);
+        for at in [first, first, first + 0x400, first] {
+            let mut out = 0u64;
+            assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, at) }, 0);
+            let (lo, hi) = unsafe { (rd32(h + 0x84), rd32(h + 0x8C)) };
+            assert_eq!((lo as u64) << 8 | (hi as u64 & 0xFF) << 40, at + 0x100);
+            assert_eq!(unsafe { (out, rd64(h + shader::SH_REGS), rd64(h + shader::CODE)) }, (h, h + 0x80, at));
+        }
+    }
+
+    /// Threads that append to one command buffer get places of their own, one after another.
+    #[test]
+    fn a_misaligned_command_buffer_still_takes_packets() {
+        let mut room = [0u32; 16];
+        let base = room.as_mut_ptr() as u64;
+        let mut bytes = [0u64; 9];
+        let b = bytes.as_mut_ptr() as u64 + 4;
+        let put = |at: u64, v: u64| unsafe { ((b + at) as *mut u64).write_unaligned(v) };
+        put(cb::BOTTOM, base);
+        put(cb::TOP, base + 64);
+        put(cb::CURSOR_UP, base);
+        put(cb::CURSOR_DOWN, base + 64);
+        assert_eq!((alloc_dw(b, 3), alloc_dw(b, 5)), (base, base + 12));
+        assert_eq!(alloc_dw(b, 9), 0);
+    }
+
+    #[test]
+    fn threads_appending_to_one_buffer_share_no_place() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 4000;
+        let mut room = vec![0u32; (THREADS * EACH * 3) as usize];
+        let base = room.as_mut_ptr() as u64;
+        let mut buf = [0u64; 8];
+        buf[cb::BOTTOM as usize / 8] = base;
+        buf[cb::TOP as usize / 8] = base + 4 * room.len() as u64;
+        buf[cb::CURSOR_UP as usize / 8] = base;
+        buf[cb::CURSOR_DOWN as usize / 8] = base + 4 * room.len() as u64;
+        let b = buf.as_mut_ptr() as u64;
+        let start = std::sync::Barrier::new(THREADS as usize);
+        let mut places: Vec<(u64, u64)> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        (0..EACH).map(|i| 1 + (t + i) % 3).map(|n| (alloc_dw(b, n as u32), n)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        places.sort_unstable();
+        let mut at = base;
+        for (p, n) in places {
+            assert_eq!(p, at);
+            at += 4 * n;
+        }
+        assert_eq!(unsafe { rd64(b + cb::CURSOR_UP) }, at);
+        // Full, with no callback to grow it: refused, the cursor stays.
+        assert_eq!(alloc_dw(b, room.len() as u32), 0);
+        assert_eq!(unsafe { rd64(b + cb::CURSOR_UP) }, at);
     }
 }

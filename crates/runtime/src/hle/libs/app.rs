@@ -191,6 +191,19 @@ sysv! {
         write_cstr(mount_point, 16, "/temp0");
         0
     }
+    /// Empties the temporary data area.
+    fn sceAppContentTemporaryDataFormat(mount_point: *const u8) -> i32 { format_area("/temp0") }
+    fn sceAppContentTemporaryDataGetAvailableSpaceKb(mount_point: *const u8, kb: *mut u64) -> i32 {
+        if kb.is_null() { return 0x80D9_0002u32 as i32; }
+        *kb = area_dir("/temp0").and_then(|p| free_kib(&p)).unwrap_or(1 << 20);
+        0
+    }
+    /// Formatting the downloadable data area: nothing is deleted. All titles share one /download0
+    /// here, and what another title keeps in it must stay.
+    fn sceAppContentDownloadDataFormat(mount_point: *const u8) -> i32 {
+        crate::info!("app: the title formats /download0: left as it is");
+        0
+    }
     /// Free space for downloadable data, KiB: the free space of the host volume holding the
     /// runtime's directories.
     fn sceAppContentDownloadDataGetAvailableSpaceKb(mount_point: *const u8, kb: *mut u64) -> i32 {
@@ -455,7 +468,8 @@ fixed! {
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAppContent", [
         sceAppContentInitialize, sceAppContentAppParamGetInt, sceAppContentGetAddcontInfoList, sceAppContentTemporaryDataMount2,
-        sceAppContentDownloadDataGetAvailableSpaceKb,
+        sceAppContentDownloadDataGetAvailableSpaceKb, sceAppContentTemporaryDataFormat,
+        sceAppContentTemporaryDataGetAvailableSpaceKb, sceAppContentDownloadDataFormat,
     ]);
     reg!(r, "libSceUserService", [
         sceUserServiceInitialize, sceUserServiceInitialize2, sceUserServiceTerminate, sceUserServiceGetInitialUser,
@@ -520,6 +534,53 @@ mod tone_map_tests {
     }
 }
 
+/// The host directory of the title's own scratch area `/temp0` or `/download0`.
+fn area_dir(area: &str) -> Option<std::path::PathBuf> {
+    let r = crate::hle::kernel::fs::resolve(area)?;
+    r.candidates.into_iter().next().filter(|_| r.writable)
+}
+
+/// Empties a scratch area (`empty_area`).
+fn format_area(area: &str) -> i32 {
+    let done = area_dir(area).is_some_and(|d| empty_area(&d, &area[1..]).is_ok());
+    crate::info!("app: the title formats {area}: {}", if done { "emptied" } else { "failed" });
+    if done { 0 } else { 0x80D9_0004u32 as i32 }
+}
+
+/// Deletes what is in `dir`, which must be the directory `name` itself (never a directory a
+/// changed mount might lead to). Links are removed, not followed.
+fn empty_area(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    let link = std::fs::symlink_metadata(dir)?.file_type().is_symlink();
+    if link || dir.file_name().is_none_or(|n| n != name) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod area_tests {
+    #[test]
+    fn formatting_empties_the_area_only() {
+        let top = std::env::temp_dir().join(format!("prism5-area-{}", std::process::id()));
+        let (area, other) = (top.join("temp0"), top.join("saves"));
+        std::fs::create_dir_all(area.join("a/b")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for f in [area.join("x"), area.join("a/b/y"), other.join("keep")] {
+            std::fs::write(f, b"1").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, area.join("link")).unwrap();
+        super::empty_area(&area, "temp0").unwrap();
+        assert!(area.is_dir() && std::fs::read_dir(&area).unwrap().next().is_none());
+        assert!(super::empty_area(&other, "temp0").is_err() && other.join("keep").exists());
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+}
+
 /// Free space of the volume holding `path`, KiB (None where it cannot be read).
 fn free_kib(path: &std::path::Path) -> Option<u64> {
     #[cfg(unix)]
@@ -530,7 +591,8 @@ fn free_kib(path: &std::path::Path) -> Option<u64> {
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
             return None;
         }
-        Some(st.f_bavail as u64 * st.f_frsize as u64 / 1024)
+        // (At most 2 TiB: a title may keep the number in 32 signed bits.)
+        Some((st.f_bavail as u64 * st.f_frsize as u64 / 1024).min(i32::MAX as u64))
     }
     #[cfg(not(unix))]
     {

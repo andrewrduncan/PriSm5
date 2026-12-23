@@ -22,7 +22,7 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -30,6 +30,8 @@ const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
 /// The table's size (8 bytes per page), then the feedback words' address, then the directory.
 pub const BYTES: u64 = PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8;
 const _: () = assert!(PT_DIR == PAGES * 8 + 256);
+// (Memory a title can have and the directory does not cover reads 0 in every program.)
+const _: () = assert!(PT_SPACE == crate::mem::GUEST_END && PT_SPACE % (1 << PT_DIR_SHIFT) == 0);
 /// Entries of a leaf (4 KiB).
 const LEAF: u64 = 1 << (PT_DIR_SHIFT - PT_PAGE_SHIFT);
 /// Leaves made at a time (4 MiB, mapping 2 GiB of guest memory).
@@ -901,23 +903,47 @@ fn words_are_peeked_without_a_fault() {
     assert_eq!(peek_words(0x10), None);
 }
 
-/// Once a flip: the last guest address shaders read through the table without a mapping, when
-/// it changed, imported (`exec::import_missed`): programs that compute guest addresses
-/// (`Output::guest_reads`) find memory no buffer binding imported from then on. A read before
-/// that gave 0.
+/// The guest addresses read unmapped since the last call, at most one a slot (`PT_MISSES`).
+fn take_misses() -> Vec<u64> {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return Vec::new() };
+    (0..PT_MISS_SLOTS as usize)
+        .filter_map(|k| {
+            // SAFETY: host-visible, 8-byte aligned words the shaders store addresses into.
+            let w = unsafe { AtomicU64::from_ptr(t.feedback.add(PT_MISSES as usize / 4 + 2 * k) as *mut u64) };
+            Some(w.load(Ordering::Relaxed)).filter(|&a| a != 0).inspect(|_| w.store(0, Ordering::Relaxed))
+        })
+        .collect()
+}
+
+/// Guest memory imported at most a flip for reads that missed (each import pins its pages).
+const PAGE_IN_MAX: u64 = 32 << 20;
+
+/// Once a flip: the guest memory shaders read through the table without a mapping, imported
+/// (`exec::import_missed`): programs that compute guest addresses (`Output::guest_reads`) find
+/// memory no buffer binding imported from then on. A read before that gave 0.
 pub fn page_in_misses() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let (n, last) = misses();
-    if n == 0 || LAST.swap(last, Ordering::Relaxed) == last {
+    if misses().0 == 0 {
         return;
     }
-    let what = super::exec::import_missed(last);
-    static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-    if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
-        let entry = if what == super::exec::Missed::Window { read_entry(last) } else { None };
-        crate::info!("gpu: guest page table: {last:#x} read unmapped by a shader ({n} such reads so far): {what:?}{}; {}{}; batch {} completed", entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(last), lost_tree_line(last), super::exec::completed_seq());
+    let mut room = PAGE_IN_MAX;
+    for at in take_misses() {
+        // (What is left is read again, and reported again.)
+        if room == 0 {
+            break;
+        }
+        let (what, bytes) = super::exec::import_missed(at);
+        room = room.saturating_sub(bytes);
+        PAGED_IN.fetch_add(bytes, Ordering::Relaxed);
+        static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
+            let entry = if what == super::exec::Missed::Window { read_entry(at) } else { None };
+            crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
+        }
     }
 }
+
+/// Bytes imported for reads that missed (status).
+static PAGED_IN: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
 /// (a synchronous copy into host memory).
@@ -1052,6 +1078,7 @@ pub fn status() -> String {
         return String::new();
     }
     let (n, last) = misses();
+    let paged = PAGED_IN.load(Ordering::Relaxed) >> 20;
     let why = if n > 0 {
         let e = read_entry(last).map_or("unread".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));
@@ -1060,7 +1087,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}); programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -1130,6 +1157,8 @@ mod tests {
         // Part of a page is that page; nothing for block 0 or past the directory.
         assert_eq!(blocks(PT_END + 12, 8).iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_END)]);
         assert!(blocks(0, block).is_empty() && blocks(PT_SPACE, PAGE).is_empty());
+        // (The last page of guest memory, in the Memory Manager's fixed area.)
+        assert_eq!(blocks(PT_SPACE - PAGE, 2 * PAGE), vec![((PT_SPACE >> PT_DIR_SHIFT) - 1, LEAF - 1, 1, PT_SPACE - PAGE)]);
         // (Where GTA VI maps its streamed memory.)
         assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
     }

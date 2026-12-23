@@ -32,6 +32,8 @@ pub mod fiber;
 pub mod libc_internal;
 #[path = "libs/missing.rs"]
 pub mod missing;
+#[path = "libs/ngs2.rs"]
+pub mod ngs2;
 #[path = "libs/online.rs"]
 pub mod online;
 #[path = "libs/ps5svc.rs"]
@@ -54,12 +56,15 @@ pub fn register(r: &mut super::Registry) {
     agcdriver::register(r);
     videoout::register(r);
     videodec2::register(r);
+    usbd::register(r);
+    jpegdec::register(r);
     missing::register(r);
     ime_dialog::register(r);
     font::register(r);
     json2::register(r);
     fiber::register(r);
     audio2::register(r);
+    ngs2::register(r);
     ps5svc::register(r);
     app::register(r);
     online::register(r);
@@ -80,6 +85,10 @@ pub mod agcdriver;
 pub mod videoout;
 #[path = "libs/videodec2.rs"]
 pub mod videodec2;
+#[path = "libs/usbd.rs"]
+pub mod usbd;
+#[path = "libs/jpegdec.rs"]
+pub mod jpegdec;
 
 #[path = "libs/ime_dialog.rs"]
 pub mod ime_dialog;

@@ -3554,6 +3554,9 @@ impl Cp {
             Op::Frame(Frame::Flip { .. }) => Some("next flip"),
             Op::Frame(Frame::WaitSafe { handle, buffer }) => crate::hle::libs::videoout::buffer_busy(handle, buffer).then_some("display buffer wait"),
             Op::Memory(Memory::LodStats { .. }) => Some("LOD statistics"),
+            // (Atomics on memory and semaphores act at the point the queue reaches, after its work.)
+            Op::Unmodelled if node.opcode() == op::ATOMIC_MEM => Some("ATOMIC_MEM"),
+            Op::Unmodelled if node.opcode() == op::MEM_SEMAPHORE => Some("MEM_SEMAPHORE"),
             // (Also COND_INDIRECT_BUFFER, sceAgcCbBranch's form.)
             Op::Control(Control::Branch { .. }) => Some("branch"),
             Op::Memory(Memory::Dma(_)) => Some("DMA_DATA"),
@@ -8028,7 +8031,14 @@ impl Cp {
         match node.op {
             Op::Nop => {}
             Op::State(state) => self.state_node(&state, h, at, p),
-            Op::Unmodelled => self.note(if opcode == op::SET_CONFIG_REG { "SET_CONFIG_REG ignored" } else { "SET_SH_REG_OFFSET ignored" }),
+            Op::Unmodelled if opcode == op::ATOMIC_MEM => self.atomic_mem(p),
+            Op::Unmodelled if opcode == op::MEM_SEMAPHORE => return self.mem_semaphore(p, at),
+            Op::Unmodelled => self.note(match opcode {
+                op::SET_CONFIG_REG => "SET_CONFIG_REG ignored",
+                op::PRIME_UTCL2 => "PRIME_UTCL2 ignored (a translation prefetch)",
+                op::ATOMIC_GDS => "ATOMIC_GDS ignored (no global data share)",
+                _ => "SET_SH_REG_OFFSET ignored",
+            }),
             Op::Sync(IrSync::PfpSyncMe) => {}
             // Partial flushes, cache actions and acquires order later work
             // after earlier work: GPU work is already ordered by barriers, so
@@ -8804,6 +8814,85 @@ impl Cp {
                         }
                     });
                 }
+            }
+        }
+    }
+
+    /// ATOMIC_MEM: an atomic on guest memory, after the work before it as a CP write is
+    /// (`effect`). Payload words: control (operation 6:0, command 11:8), address, source and compare data
+    /// (64 bits each). A loop until the compare is satisfied repeats it, up to 3 s. What it
+    /// returns stays in the command processor, as on the console.
+    fn atomic_mem(&mut self, p: &dyn Fn(u64) -> u32) {
+        let control = p(0);
+        let a = p(1) as u64 | (p(2) as u64) << 32;
+        let src = p(3) as u64 | (p(4) as u64) << 32;
+        let cmp = p(5) as u64 | (p(6) as u64) << 32;
+        let (operation, command) = (control & 0x7F, (control >> 8) & 0xF);
+        let Some(wide) = atomic_width(operation) else {
+            self.note("ATOMIC_MEM of an unknown operation ignored");
+            return;
+        };
+        let bytes = if wide { 8 } else { 4 };
+        if a % bytes != 0 || !valid(a, bytes) {
+            crate::error!("gpu[{}]: ATOMIC_MEM at {a:#x}: not an aligned address in guest memory", self.name);
+            return;
+        }
+        ATOMIC_MEMS.fetch_add(1, Ordering::Relaxed);
+        let name = self.name.clone();
+        self.effect(
+            false,
+            Some((a, bytes)),
+            Box::new(move || {
+                let start = Instant::now();
+                loop {
+                    let old = unsafe { atomic_mem_apply(a, operation, src, cmp) };
+                    if command != 1 || old == Some(cmp) || old.is_none() {
+                        break;
+                    }
+                    if start.elapsed() > Duration::from_secs(3) {
+                        crate::warn!("gpu[{name}]: ATOMIC_MEM at {a:#x} looped 3 s without its compare ({cmp:#x}) satisfied; went on");
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }),
+        );
+    }
+
+    /// MEM_SEMAPHORE: a 64-bit semaphore at the 8-byte aligned address (payload words 0 and 1;
+    /// word 2 the control). A signal (operation 6)
+    /// adds one, or stores one when its signal type (bit 20) says so, after the work before it;
+    /// a wait (operation 7) holds the queue until the word is not zero and takes one off.
+    fn mem_semaphore(&mut self, p: &dyn Fn(u64) -> u32, at: u64) -> Flow {
+        let a = (p(0) as u64 | (p(1) as u64) << 32) & !7;
+        let control = p(2);
+        if !valid(a, 8) {
+            crate::error!("gpu[{}]: MEM_SEMAPHORE at {a:#x} outside guest memory", self.name);
+            return Flow::Next;
+        }
+        if control & (1 << 16) != 0 {
+            self.note("MEM_SEMAPHORE's mailbox wait not modelled (the semaphore alone is)");
+        }
+        match control >> 29 {
+            6 => {
+                MEM_SEMAPHORES[0].fetch_add(1, Ordering::Relaxed);
+                let store = control & (1 << 20) != 0;
+                self.effect(false, Some((a, 8)), Box::new(move || unsafe { semaphore_signal(a, store) }));
+                Flow::Next
+            }
+            7 => {
+                MEM_SEMAPHORES[1].fetch_add(1, Ordering::Relaxed);
+                if self.held.is_none() {
+                    self.submit_gpu("semaphore wait");
+                }
+                self.waiting_on = a;
+                let flow = self.poll_until(at, "memory semaphore", || unsafe { semaphore_take(a) });
+                self.waiting_on = 0;
+                flow
+            }
+            _ => {
+                self.note("MEM_SEMAPHORE of another operation ignored");
+                Flow::Next
             }
         }
     }
@@ -10504,5 +10593,138 @@ mod ir_check_tests {
         let read = |i: u64| words[i as usize];
         cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read), &read);
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
+    }
+}
+
+/// ATOMIC_MEM packets carried out (status line).
+pub static ATOMIC_MEMS: AtomicU64 = AtomicU64::new(0);
+/// MEM_SEMAPHORE [signals, waits] carried out (status line).
+pub static MEM_SEMAPHORES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The status line of ATOMIC_MEM and MEM_SEMAPHORE ("" while no title used them).
+pub fn memory_atomics_line() -> String {
+    let (n, s, w) = (ATOMIC_MEMS.load(Ordering::Relaxed), MEM_SEMAPHORES[0].load(Ordering::Relaxed), MEM_SEMAPHORES[1].load(Ordering::Relaxed));
+    if n + s + w == 0 {
+        return String::new();
+    }
+    format!("    command processor atomics: ATOMIC_MEM {n}; MEM_SEMAPHORE signals {s}, waits {w}\n")
+}
+
+/// Whether ATOMIC_MEM's operation is a 64-bit one (Some(true)), a 32-bit one (Some(false)), or
+/// one not modelled (None). The numbers are the L2 cache's atomic operations, as AMD's published
+/// packet tables give them for gfx11 and gfx12 (the same numbering assumed for the console's
+/// gfx10): 7.. returning, 71.. not; 32 more for 64 bits. Their return goes nowhere here.
+fn atomic_width(operation: u32) -> Option<bool> {
+    let base = operation & !0x60;
+    // (The clamped subtracts only in their returning 32-bit form: 91 and 123 are a no-op and an
+    // acknowledgement.)
+    let known = matches!(base, 7 | 8 | 15..=25) || (operation < 0x20 && matches!(base, 26 | 27));
+    (known && operation & !0x7F == 0).then_some(operation & 0x20 != 0)
+}
+
+/// An L2 atomic operation's new value from the old one (`atomic_width`'s numbering; `src` and
+/// `cmp` cut to the width). None: not modelled.
+fn atomic_mem_new(operation: u32, old: u64, src: u64, cmp: u64) -> Option<u64> {
+    let wide = atomic_width(operation)?;
+    let m = if wide { u64::MAX } else { 0xFFFF_FFFF };
+    let (old, src, cmp) = (old & m, src & m, cmp & m);
+    let signed = |v: u64| if wide { v as i64 } else { v as u32 as i32 as i64 };
+    Some(
+        match operation & !0x60 {
+            7 => src,
+            8 => if old == cmp { src } else { old },
+            15 => old.wrapping_add(src),
+            16 => old.wrapping_sub(src),
+            17 => if signed(src) < signed(old) { src } else { old },
+            18 => old.min(src),
+            19 => if signed(src) > signed(old) { src } else { old },
+            20 => old.max(src),
+            21 => old & src,
+            22 => old | src,
+            23 => old ^ src,
+            // (Increment wrapping to 0 past the source, decrement wrapping to it below 1.)
+            24 => if old >= src { 0 } else { old + 1 },
+            25 => if old == 0 || old > src { src } else { old - 1 },
+            // (Subtract, clamped at 0; subtract only when it does not go below 0.)
+            26 => old.saturating_sub(src),
+            27 => if old >= src { old - src } else { old },
+            _ => return None,
+        } & m,
+    )
+}
+
+/// Performs ATOMIC_MEM's operation at `a` (aligned to its width); the old value, None if the
+/// operation is not modelled.
+unsafe fn atomic_mem_apply(a: u64, operation: u32, src: u64, cmp: u64) -> Option<u64> {
+    use std::sync::atomic::AtomicU32;
+    let wide = atomic_width(operation)?;
+    if wide {
+        let w = unsafe { &*(a as *const AtomicU64) };
+        w.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| atomic_mem_new(operation, old, src, cmp)).ok()
+    } else {
+        let w = unsafe { &*(a as *const AtomicU32) };
+        w.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| atomic_mem_new(operation, old as u64, src, cmp).map(|v| v as u32)).ok().map(u64::from)
+    }
+}
+
+/// MEM_SEMAPHORE's signal at `a`: one stored, or one added.
+unsafe fn semaphore_signal(a: u64, store: bool) {
+    let w = unsafe { &*(a as *const AtomicU64) };
+    if store {
+        w.store(1, Ordering::Release);
+    } else {
+        w.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// MEM_SEMAPHORE's wait at `a`: whether the word was not zero, and one was taken off it.
+unsafe fn semaphore_take(a: u64) -> bool {
+    let w = unsafe { &*(a as *const AtomicU64) };
+    w.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).is_ok()
+}
+
+#[cfg(test)]
+mod memory_atomic_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_operations_follow_the_l2_numbering() {
+        assert_eq!(atomic_width(8), Some(false), "compare and swap, 32 bits, returning");
+        assert_eq!(atomic_width(104), Some(true), "compare and swap, 64 bits, not returning");
+        assert_eq!(atomic_width(58), None, "clamped subtracts are 32-bit only");
+        assert_eq!(atomic_width(91), None, "a no-op");
+        assert_eq!(atomic_width(123), None, "an acknowledgement");
+        assert_eq!(atomic_mem_new(72, 0, 1, 0), Some(1), "a lock taken");
+        assert_eq!(atomic_mem_new(72, 1, 1, 0), Some(1), "a lock held stays");
+        assert_eq!(atomic_mem_new(79, 0xFFFF_FFFF, 2, 0), Some(1), "32 bits wrap");
+        assert_eq!(atomic_mem_new(111, 0xFFFF_FFFF, 2, 0), Some(0x1_0000_0001), "64 bits carry");
+        assert_eq!(atomic_mem_new(81, 5, 0xFFFF_FFFF, 0), Some(0xFFFF_FFFF), "signed minimum: -1");
+        assert_eq!(atomic_mem_new(82, 5, 0xFFFF_FFFF, 0), Some(5), "unsigned minimum");
+        assert_eq!(atomic_mem_new(88, 3, 3, 0), Some(0), "increment wraps past the source");
+        assert_eq!(atomic_mem_new(89, 0, 7, 0), Some(7), "decrement wraps below 1 to the source");
+        assert_eq!(atomic_mem_new(26, 2, 5, 0), Some(0), "clamped subtract");
+        assert_eq!(atomic_mem_new(27, 2, 5, 0), Some(2), "conditional subtract leaves it");
+        let mut word = 0x10u64;
+        let a = &mut word as *mut u64 as u64;
+        assert_eq!(unsafe { atomic_mem_apply(a, 111, 5, 0) }, Some(0x10));
+        assert_eq!(word, 0x15);
+    }
+
+    #[test]
+    fn a_semaphore_counts_signals_and_takes_one_per_wait() {
+        let mut word = 0u64;
+        let a = &mut word as *mut u64 as u64;
+        unsafe {
+            assert!(!semaphore_take(a), "nothing to take");
+            semaphore_signal(a, false);
+            semaphore_signal(a, false);
+            assert!(semaphore_take(a));
+            assert!(semaphore_take(a));
+            assert!(!semaphore_take(a));
+            semaphore_signal(a, true);
+            semaphore_signal(a, true);
+            assert!(semaphore_take(a), "a stored signal");
+            assert!(!semaphore_take(a), "is one, however often stored");
+        }
     }
 }

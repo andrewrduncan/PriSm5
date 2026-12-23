@@ -481,7 +481,10 @@ pub(super) fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<crate::translate::Rt
     let limit = e(tr.b.select(u, None, idx_checked, w2, all))?;
     let bytes = e(tr.b.i_mul(u, None, w2, stride))?;
     let extent = e(tr.b.select(u, None, structured, bytes, w2))?;
-    let extent = e(tr.b.i_add(u, None, extent, bias))?;
+    // (Not past 4 GiB: a V# over all of it, `address_windows`, keeps its range.)
+    let sum = e(tr.b.i_add(u, None, extent, bias))?;
+    let wrapped = e(tr.b.u_less_than(b, None, sum, extent))?;
+    let extent = e(tr.b.select(u, None, wrapped, all, sum))?;
     let range = e(tr.b.select(u, None, unchecked, all, extent))?;
     Ok(crate::translate::RtVsharp { r, base, bias, stride, limit, range })
 }
@@ -516,8 +519,42 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
         let la = e(tr.b.i_add(u64t, None, fb, eight))?;
         let lp = e(tr.b.convert_u_to_ptr(p64, None, la))?;
         let (ma, ops) = aligned(8);
-        ok(tr.b.store(lp, guest, ma, ops))
+        ok(tr.b.store(lp, guest, ma, ops))?;
+        // Also in its block's slot (`PT_MISSES`).
+        let sh = tr.u64c(crate::translate::PT_MISS_SHIFT as u64);
+        let k = e(tr.b.shift_right_logical(u64t, None, guest, sh))?;
+        let m = tr.u64c(crate::translate::PT_MISS_SLOTS - 1);
+        let k = e(tr.b.bitwise_and(u64t, None, k, m))?;
+        let three = tr.u64c(3);
+        let k = e(tr.b.shift_left_logical(u64t, None, k, three))?;
+        let first = tr.u64c(crate::translate::PT_MISSES);
+        let k = e(tr.b.i_add(u64t, None, k, first))?;
+        let sa = e(tr.b.i_add(u64t, None, fb, k))?;
+        let sp = e(tr.b.convert_u_to_ptr(p64, None, sa))?;
+        let (ma, ops) = aligned(8);
+        ok(tr.b.store(sp, guest, ma, ops))
     })
+}
+
+/// An access through a V# in the program's registers (`Resource::runtime`): counts and reports the
+/// guest address it reads, `off` from the V#'s base, where the page table does not map it. The base
+/// alone, as `check_rt_base` looks at, says nothing of a V# over a whole heap. `act`: whether the
+/// lane runs.
+pub(super) fn check_rt_at(tr: &mut T, v: crate::translate::RtVsharp, off: Word, act: Option<Word>) -> R<()> {
+    if tr.spec.pt_linear {
+        return Ok(());
+    }
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let o = e(tr.b.u_convert(u64t, None, off))?;
+    let a = e(tr.b.i_add(u64t, None, v.base, o))?;
+    let (_, mapped) = pt_translate(tr, a, None)?;
+    let inside = e(tr.b.u_less_than(b, None, off, v.range))?;
+    let not_mapped = e(tr.b.logical_not(b, None, mapped))?;
+    let mut miss = e(tr.b.logical_and(b, None, inside, not_mapped))?;
+    if let Some(act) = act {
+        miss = e(tr.b.logical_and(b, None, miss, act))?;
+    }
+    report_miss(tr, miss, a)
 }
 
 /// A GPU-resolved resource's first byte through the page table: a read of

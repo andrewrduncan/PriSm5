@@ -1190,6 +1190,9 @@ sysv! {
         if !error.is_null() { std::ptr::write_bytes(error, 0, 32); }
         0
     }
+    /// Batches are done when sceAjmBatchStart returns: none is left to cancel.
+    fn sceAjmBatchCancel(ctx: u32, batch: u32) -> i32 { if ctx == 1 { 0 } else { ERR_INVALID_CONTEXT } }
+    fn sceAjmStrError(error: i32) -> *const u8 { (if error == 0 { c"SCE_OK" } else { c"SCE_AJM_ERROR" }).as_ptr() as *const u8 }
     fn sceAjmBatchErrorDump(info: *const u64, error: *mut u8) -> i32 { 0 }
     /// SceAjmDecAt9ConfigDataInfo: {channels, sample_rate, frame_samples_per_channel,
     /// superframe_samples_per_channel, superframe_size}.
@@ -1235,7 +1238,7 @@ pub fn register(r: &mut Registry) {
         sceAjmModuleUnregister, sceAjmInstanceCreate, sceAjmInstanceDestroy, sceAjmBatchInitialize,
         sceAjmBatchJobInitialize, sceAjmBatchJobClearContext, sceAjmBatchJobSetGaplessDecode,
         sceAjmBatchJobGetStatistics, sceAjmBatchJobSetResampleParameters, sceAjmBatchJobSetResampleParametersEx, sceAjmBatchJobGetResampleInfo, sceAjmBatchJobRunSplit, sceAjmBatchJobControl, sceAjmBatchJobRun, sceAjmBatchJobDecode, sceAjmBatchJobDecodeSingle, sceAjmBatchJobDecodeSplit, sceAjmBatchStart, sceAjmBatchWait,
-        sceAjmBatchErrorDump, sceAjmDecAt9ParseConfigData,
+        sceAjmBatchErrorDump, sceAjmBatchCancel, sceAjmStrError, sceAjmDecAt9ParseConfigData,
     ]);
 }
 

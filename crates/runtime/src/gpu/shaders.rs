@@ -62,6 +62,11 @@ fn plan_once(key: u64, make: impl FnOnce() -> Plan) -> Arc<Plan> {
     drop(g);
     let _making = Making(key);
     let p = Arc::new(make());
+    if !p.flats.is_empty() {
+        // (Before the plan itself: who finds that one finds this one.)
+        FLAT_PLANS.lock().get_or_insert_with(HashMap::new).insert(key, p.clone());
+        FLAT_PLANS_N.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     PLANS.lock().get_or_insert_with(HashMap::new).insert(key, p.clone());
     p
 }
@@ -586,6 +591,54 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
 }
 
+/// `code_slice`'s words, copied. The title may unmap a program while another thread decodes it (NBA
+/// 2K27 streams its shader objects, and the precompile workers look at each): the copy then
+/// fails, where reading in place faulted.
+fn code_copy(addr: u64) -> Option<Vec<u32>> {
+    let code = code_slice(addr)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = vec![0u32; code.len()];
+        if copy_mapped(addr, &mut out) {
+            return Some(out);
+        }
+        // (Unmapped since; or mapped with pages that a first touch brings in, or the call is
+        // refused by a strict ptrace policy: read in place.)
+        return code_slice(addr).map(<[u32]>::to_vec);
+    }
+    #[cfg(not(target_os = "linux"))]
+    Some(code.to_vec())
+}
+
+/// Copies this process's memory at `addr` into `out`; false when not all of it can be read.
+#[cfg(target_os = "linux")]
+fn copy_mapped(addr: u64, out: &mut [u32]) -> bool {
+    let len = std::mem::size_of_val(out);
+    let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: len };
+    let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: len };
+    unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == len as isize }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_copy_of_unmapped_code_fails_without_a_fault() {
+    unsafe {
+        let page = 4096usize;
+        let p = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        assert!(p != libc::MAP_FAILED);
+        let words = p as *mut u32;
+        for i in 0..4 {
+            *words.add(page / 4 - 4 + i) = i as u32 + 1;
+        }
+        let at = words.add(page / 4 - 4) as u64;
+        assert_eq!(libc::mprotect(p.add(page), page, libc::PROT_NONE), 0);
+        let mut out = [0u32; 4];
+        assert!(copy_mapped(at, &mut out) && out == [1, 2, 3, 4]);
+        assert!(!copy_mapped(at, &mut [0u32; 8]), "runs into the closed page");
+        assert_eq!(libc::munmap(p, 2 * page), 0);
+    }
+}
+
 /// Whether the program at `addr` uses ds_ordered_count (diagnostics: `DS_EMU_CHECK=ordered`).
 pub(crate) fn uses_ordered_count(addr: u64) -> bool {
     program(addr).is_ok_and(|(p, _)| p.iter().any(|i| i.name() == Some("ds_ordered_count")))
@@ -627,7 +680,7 @@ fn program_local(addr: u64) -> Result<(Arc<Local<Vec<rdna::Inst>>>, u64), String
 
 /// The program at `addr`, decoded (cached and checked by hashing its code).
 fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let code = &code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?[..];
     let mut g = PROGRAMS.lock();
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(p) = map.get(&addr) {
@@ -654,6 +707,11 @@ fn ptr_hash(p: &Ptr) -> u64 {
         Ptr::Mem(inner, off) => ptr_hash(inner).rotate_left(17) ^ (*off as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9),
         Ptr::Base(inner, off) => ptr_hash(inner).rotate_left(23) ^ (*off as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         Ptr::Pc(o) => (*o ^ 0x94D0_49BB_1331_11EB).wrapping_mul(0x2545_F491_4F6C_DD1D),
+        Ptr::Words(w) => {
+            let mut h = super::fx::FxHasher::default();
+            w.hash(&mut h);
+            h.finish()
+        }
     }
 }
 
@@ -941,6 +999,19 @@ impl<'a> Reader<'a> {
             }
             Ptr::Pair(lo, hi, clear) => Some((*user.get(*lo as usize)? & !clear) as u64 | (*user.get(*hi as usize)? as u64 & 0xFFFF) << 32),
             Ptr::Pc(o) => Some(self.code_base + *o),
+            Ptr::Words(w) => {
+                // (Kept like a loaded pointer: a material's address is asked for once per texture.)
+                if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| std::ptr::eq(e.0, p)) {
+                    return Some(v);
+                }
+                let h = ptr_hash(p);
+                if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| e.1 == h && e.0 == p) {
+                    return Some(v);
+                }
+                let v = self.eval(&w[0], user)? as u64 | (self.eval(&w[1], user)? as u64) << 32;
+                self.ptrs.push((p, h, v));
+                Some(v)
+            }
         }
     }
 
@@ -2374,6 +2445,8 @@ impl DrawPayload {
                 Ptr::Pair(lo, hi, _) => bit(*lo) | bit(*hi),
                 Ptr::Mem(p, _) | Ptr::Base(p, _) => ptr(p),
                 Ptr::Pc(_) => 0,
+                // (Any of them.)
+                Ptr::Words(_) => u32::MAX,
             }
         }
 
@@ -3476,6 +3549,10 @@ pub fn prep_memo(key: u64, f: impl FnOnce() -> Result<Prepared, String>) -> Resu
         return Ok(p);
     }
     let p = f()?;
+    // (The key has a pixel stage's own registers only.)
+    if !p.tr.plan.flats.is_empty() {
+        return Ok(p);
+    }
     shard.lock().get_or_insert_with(Default::default).insert(key, p.clone());
     PREP_MEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
     Ok(p)
@@ -4446,18 +4523,101 @@ fn mrtz_census() -> bool {
     *MRTZ_CENSUS.get_or_init(|| std::env::var("DS_MRTZ_CENSUS").ok().as_deref() == Some("1"))
 }
 
+/// What a pixel stage's preparation gives up with when its plan takes values from the vertex
+/// program (`Plan::flats`) that `vertex_words` did not know of yet.
+const VERTEX_WORDS_MISSING: &str = "needs values of the vertex program that were not at hand";
+
+/// The plans with `Plan::flats` by plan key, and how many there are (none in most titles: then
+/// nothing is looked up).
+static FLAT_PLANS: Mutex<Option<HashMap<u64, Arc<Plan>>>> = Mutex::new(None);
+static FLAT_PLANS_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A vertex program (its code's hash, its number of user-data words) under a pixel program's plan.
+type VertexUse = (u64, u16, u64);
+
+/// Where the bits of a plan's `flats` lie in the vertex program's user data, for one way the pixel
+/// inputs were mapped to its parameters.
+struct FlatPlaces {
+    params: Vec<Option<u8>>,
+    places: Vec<Option<rdna::flat::UserField>>,
+}
+
+thread_local! {
+    /// The plan whose vertex values are in the user data of the preparation under way (0: none).
+    static VERTEX_WORDS_OF: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread's copy of `FLAT_PLANS`, None for a program without; as of that many of them.
+    static LOCAL_FLAT_PLANS: std::cell::RefCell<(u32, HashMap<u64, Option<Arc<Plan>>>)> = std::cell::RefCell::new((0, HashMap::new()));
+    static FLAT_PLACES: std::cell::RefCell<HashMap<VertexUse, FlatPlaces>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Puts the values that pixel program `code_hash` takes from the vertex program of this draw
+/// (`Plan::flats`) behind its own `user_sgprs` words in `user`, and returns how many words of `user`
+/// hold: up to the first value the vertex program does not say. What needs that one is then not
+/// known, and a draw that comes to need it is left out.
+///
+/// They are user data to everything after this, so whatever compares a stage's user data to use
+/// a preparation again compares them too.
+fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, user: &mut [u32; 32]) -> usize {
+    let made = FLAT_PLANS_N.load(std::sync::atomic::Ordering::Acquire);
+    if made == 0 {
+        return user.len();
+    }
+    let key = code_hash ^ (user_sgprs as u64) << 48 ^ plan_mode(code_hash);
+    let plan = LOCAL_FLAT_PLANS.with(|m| {
+        let (seen, plans) = &mut *m.borrow_mut();
+        // (Another such plan since: a program that had none may have one now.)
+        if *seen != made {
+            *seen = made;
+            plans.clear();
+        }
+        plans.entry(key).or_insert_with(|| FLAT_PLANS.lock().as_ref().and_then(|g| g.get(&key).cloned())).clone()
+    });
+    let Some(plan) = plan else { return user.len() };
+    VERTEX_WORDS_OF.with(|c| c.set(key));
+    let first = user_sgprs as usize;
+    let addr = ngg_addr_of(cp);
+    let Ok((insts, vs_hash)) = program_local(addr) else { return first };
+    let vs_users = user_count(cp.sh(GS_RSRC2));
+    // (SPI_PS_INPUT_CNTL: the parameter in bits 4:0, or bit 5: a constant instead.)
+    let param = |attr: u8| Some(cp.ctx(SPI_PS_INPUT_CNTL_0 + 4 * attr as u32)).filter(|c| c & 0x20 == 0).map(|c| (c & 0x1F) as u8);
+    let params: Vec<Option<u8>> = plan.flats.iter().map(|f| param(f.attr)).collect();
+    FLAT_PLACES.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry((vs_hash, vs_users, key)).or_insert_with(|| FlatPlaces { params: Vec::new(), places: Vec::new() });
+        if e.params != params {
+            // (The user data of an NGG program starts at SGPR 8, `ngg_spec`.)
+            e.places = plan.flats.iter().zip(&params).map(|(f, p)| rdna::flat::exported(&insts, vs_users, 8, (*p)?, *f)).collect();
+            e.params = params;
+        }
+        for (i, (f, place)) in plan.flats.iter().zip(&e.places).enumerate() {
+            let (Some(at), Some(w)) = (place, user.get_mut(first + i)) else { return first + i };
+            *w = (cp.sh(GS_USER_DATA + at.word as u32) >> at.shift) & (u32::MAX >> (32 - f.width as u32));
+        }
+        first + plan.flats.len()
+    })
+}
+
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    VERTEX_WORDS_OF.with(|c| c.set(0));
+    match prepare_ps_once(cp) {
+        // (Its plan was made just now: `vertex_words` knows it from here on.)
+        Err(e) if e == VERTEX_WORDS_MISSING => prepare_ps_once(cp),
+        r => r,
+    }
+}
+
+fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         return prepare_ps_r2(cp);
     }
-    prep_warm(|| prepare_ps(cp));
+    prep_warm(|| prepare_ps_once(cp));
     prep_lap_begin(1);
     let sh = |i: u32| cp.sh(i);
     let ctx = |a: u32| cp.ctx(a);
     let addr = ((sh(PS_PGM_LO) as u64) | ((sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(PS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
+    let mut user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
@@ -4498,7 +4658,8 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         super::exec::note_ps_tests(addr, class);
     }
     prep_lap(2);
-    let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
+    let n = vertex_words(cp, code_hash, spec.user_sgprs, &mut user);
+    let r = prepare(addr, insts, code_hash, &user[..n], &mut spec, 0);
     spec_vecs_back(spec);
     r
 }
@@ -4569,12 +4730,12 @@ thread_local! {
 }
 
 fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    prep_warm(|| prepare_ps(cp));
+    prep_warm(|| prepare_ps_once(cp));
     prep_lap_begin(1);
     let sh = |i: u32| cp.sh(i);
     let addr = ((sh(PS_PGM_LO) as u64) | ((sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(PS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
+    let mut user: [u32; 32] = std::array::from_fn(|i| sh(PS_USER_DATA + i as u32));
     prep_lap(0);
     let mut key = [0u32; PS_KEY_MAX];
     let n = ps_key(cp, &mut key);
@@ -4599,7 +4760,8 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             })
         });
         if let Some((Some(insts), code_hash, tkey, us, ub)) = t {
-            if let Some(r) = lean::prepare(addr, &insts, code_hash, &user, Stage::Fragment, us, ub, tkey) {
+            let n = vertex_words(cp, code_hash, us, &mut user);
+            if let Some(r) = lean::prepare(addr, &insts, code_hash, &user[..n], Stage::Fragment, us, ub, tkey) {
                 prep_lap_end();
                 return r;
             }
@@ -4656,7 +4818,8 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         }
     };
     prep_lap(2);
-    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    let n = vertex_words(cp, code_hash, spec.user_sgprs, &mut user);
+    let r = prepare_stage(addr, insts, code_hash, &user[..n], &mut spec, id, tkey);
     spec_vecs_back(spec);
     r
 }
@@ -5639,6 +5802,10 @@ fn user_deps(plan: &rdna::analysis::Plan) -> u32 {
             Ptr::Pair(lo, hi, _) => *m |= 1 << (*lo).min(31) | 1 << (*hi).min(31),
             Ptr::Mem(inner, _) | Ptr::Base(inner, _) => walk_ptr(inner, m),
             Ptr::Pc(_) => {}
+            Ptr::Words(w) => {
+                walk(&w[0], m);
+                walk(&w[1], m);
+            }
         }
     }
     fn walk(p: &Prov, m: &mut u32) {
@@ -6925,7 +7092,7 @@ pub(crate) fn program_hash(addr: u64) -> Result<u64, String> {
 /// The words of the program at `addr` its code hash covers (up to its last
 /// instruction), and that hash (`gpu::precompile` keeps them).
 pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let code = &code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?[..];
     let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = ((last.pc / 4 + last.len as u32) as usize).min(code.len());
@@ -6989,13 +7156,13 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
 /// and makes pipelines for few).
 pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
     if let Some(p) = PROGRAMS.lock().as_ref().and_then(|m| m.get(&addr).map(|p| (p.words, p.hash))) {
-        if let Some(code) = code_slice(addr) {
+        if let Some(code) = code_copy(addr) {
             if p.0 <= code.len() && hash_words(&code[..p.0]) == p.1 {
                 return Ok(p.1);
             }
         }
     }
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
+    let code = &code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?[..];
     let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
@@ -7869,6 +8036,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
         return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
     }
+    if !plan.flats.is_empty() && VERTEX_WORDS_OF.with(|c| c.get()) != plan_key {
+        return Err(VERTEX_WORDS_MISSING.into());
+    }
     prep_lap(3);
     prep_lap(4);
     let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
@@ -8003,13 +8173,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
-                // A null T# (no address, or a type that is no image's: an unused slot the title
+                // A null T# (no address or one past guest memory, or a type that is no image's: an unused slot the title
                 // left zero) reads 0, as on the hardware; it is bound with its instructions'
                 // dimension. So is any entry picked from a table that the program does not reach
                 // (a material without this texture), whatever its words. Written images still
                 // need a real one.
-                let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
-                if !res.written && (null || picked && super::images::vk_format(t.format).is_none()) {
+                let null = !t.has_address() || t.dim().is_none();
+                // A multisampled target's sample map also reads 0 (`Tsharp::is_fmask`).
+                if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
                     let inst = image_facts(rec.get_mut(), plan_key, &insts, &plan, i).dim;
                     let (dim, class) = null_shape(plan_key, i, inst);
@@ -8031,7 +8202,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     resources.push(Resolved::Image(t));
                     continue;
                 }
-                let dim = ImageDim::from_type(t.ty, t.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
+                let dim = t.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
                 // (Every image, where `d2_resources` knows the first 64.)
                 let mut by_inst = None;
                 if !res.written && odd_null() {
@@ -8110,8 +8281,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let mut d = [0u32; 8];
                     rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
                 };
-                let t0 = load(lead).filter(|t| t.base != 0 && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
-                let dim = ImageDim::from_type(t0.ty, t0.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
+                let t0 = load(lead).filter(|t| t.has_address() && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
+                let dim = t0.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
                 let named = at.len();
                 let mut entries = Vec::with_capacity(at.len());
                 at.retain(|&p| match load(p) {
@@ -8250,7 +8421,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     if ok {
                         super::lodstats::note(&t.raw);
                     }
-                    let dim = ImageDim::from_type(t.ty, t.depth);
+                    let dim = t.dim();
                     let fits = match keyed {
                         Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
                         None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
@@ -8260,7 +8431,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         (None, Some((_, f))) => num_class(t.format) == num_class(f),
                         (None, None) => true,
                     };
-                    let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
+                    let image = ok && t.has_address() && super::images::vk_format(t.format).is_some() && dim.is_some();
                     let usable = image && fits && class_fits;
                     if !usable && stop && !(mixed && image) {
                         break;

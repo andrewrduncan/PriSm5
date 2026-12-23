@@ -19,6 +19,10 @@
 //! public sources, see docs/PROVENANCE.md); every writer here emits exactly that
 //! many bytes, and returns the address of its first packet (0 on failure).
 
+// (By path: the Linux build includes this file from `linux_libs.rs`.)
+#[path = "agc_cmd/more.rs"]
+mod more;
+
 use super::agc::{alloc_dw, pm4_hdr};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
@@ -804,6 +808,21 @@ sysv! {
     fn sceAgcAcbRewind(cb: u64, state: u32) -> u64 { emit(cb, &[hdr(op::REWIND, 1, ACB), (state & 1) << 31]) }
     fn sceAgcAcbRewindGetSize() -> u64 { 8 }
     fn sceAgcRewindPatchSetRewindState(cmd: u64, state: u32) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = (state & 1) << 31; OK }
+    /// libSceAgc eWaWyFegzgQ (unnamed): GT7 calls it with the address of each compute ring's
+    /// REWIND packet and 1 once the rings are set up, and its compute queues sit at those REWINDs
+    /// waiting for the valid bit: read as setting the rewind state (the valid bit), as
+    /// sceAgcRewindPatchSetRewindState. A packet that is not a REWIND is left alone (logged).
+    fn ds_agc_rewind_state_unnamed(cmd: u64, state: u32) -> i32 {
+        if cmd == 0 { return ERR_INVALID; }
+        let op = (*dw(cmd, 0) >> 8) & 0xff;
+        if op != op::REWIND as u32 {
+            crate::warn!("agc: eWaWyFegzgQ({cmd:#x}, {state}): the packet there is opcode {op:#x}, not a REWIND: left alone");
+            return OK;
+        }
+        crate::debug!("agc: eWaWyFegzgQ({cmd:#x}, {state}): rewind state set");
+        *dw(cmd, 1) = (state & 1) << 31;
+        OK
+    }
     #[allow(clippy::too_many_arguments)]
     fn sceAgcCbBranch(cb: u64, mode: u32, func: u32, cmp: u64, mask: u64, reference: u64, cp1: u32, b1: u64, s1: u32, cp2: u32, b2: u64, s2: u32) -> u64 {
         // COND_INDIRECT_BUFFER (INDIRECT_BUFFER's opcode, 13 payload dwords): the layout the
@@ -872,6 +891,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
+    more::register(r);
     reg!(r, "libSceAgc", [
         sceAgcDcbResetQueue, sceAgcAcbResetQueue, sceAgcDcbStallCommandBufferParser, sceAgcDcbStallCommandBufferParserGetSize,
         sceAgcDcbContextStateOpGetSize,
@@ -913,6 +933,7 @@ pub fn register(r: &mut Registry) {
     ]);
     // (Names from their NIDs, AnyPS5's sceAgcBranchPatchSet{Then,Else}Target_0300; the
     // (packet, cache policy, target, size) form STAR WARS Galactic Racer calls.)
+    r.func_nid("libSceAgc", "eWaWyFegzgQ", "eWaWyFegzgQ (unnamed; rewind state)", ds_agc_rewind_state_unnamed as *const () as u64);
     r.func_nid("libSceAgc", "7Wa3aeJgeVU", "sceAgcBranchPatchSetThenTarget_0300 (7Wa3aeJgeVU)", ds_agc_branch_patch_then_0300 as *const () as u64);
     r.func_nid("libSceAgc", "rP5xLdOf26k", "sceAgcBranchPatchSetElseTarget_0300 (rP5xLdOf26k)", ds_agc_branch_patch_else_0300 as *const () as u64);
     r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);

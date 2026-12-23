@@ -4330,6 +4330,7 @@ pub fn profile_report() -> String {
     s.push_str(&crate::hle::kernel::timeouts_line());
     s.push_str(&cp::long_waits_line());
     s.push_str(&cp::past_wait_status());
+    s.push_str(&cp::memory_atomics_line());
     s.push_str(&par::status());
     s.push_str(&images::memo_stats_line());
     s.push_str(&exec::locked_binds_line());

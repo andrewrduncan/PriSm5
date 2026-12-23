@@ -375,6 +375,34 @@ unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A buffer the coprocessor reads or writes not on a 128-byte boundary.
+const ERR_ALIGNMENT: i32 = 0x8194_000Au32 as i32;
+
+/// `sceAcm_Panner`'s arguments: counts and modes in range, every list and pointer in them
+/// present and 128-byte aligned (`ERR_ALIGNMENT`), else `ERR_INVALID_PARAMETER`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn panner_check(batch: *mut u64, count: u32, sources: *const u64, source_mode: u32, output_mode: u32, channels: u32, params: *const u64, matrices: *const u64, inputs: *const u64, outputs: *const u64) -> i32 {
+    if batch.is_null() || count == 0 || count > 65535 || source_mode > 2 || output_mode > 1 || channels == 0 || channels > 36 || sources.is_null() || params.is_null() || matrices.is_null() || outputs.is_null() {
+        return ERR_INVALID_PARAMETER;
+    }
+    let mut any = sources as u64 | params as u64 | matrices as u64 | inputs as u64 | outputs as u64;
+    for k in 0..count as usize {
+        let (s, p, m) = unsafe { (*sources.add(k), *params.add(k), *matrices.add(k)) };
+        if s == 0 || p == 0 || m == 0 {
+            return ERR_INVALID_PARAMETER;
+        }
+        any |= s | p | m;
+    }
+    for k in 0..channels as usize {
+        let o = unsafe { *outputs.add(k) };
+        if o == 0 {
+            return ERR_INVALID_PARAMETER;
+        }
+        any |= o | if inputs.is_null() { 0 } else { unsafe { *inputs.add(k) } };
+    }
+    if any & 127 != 0 { ERR_ALIGNMENT } else { 0 }
+}
+
 sysv! {
     fn sceAcmContextCreate(out: *mut u32) -> i32 {
         if out.is_null() { return ERR_INVALID_PARAMETER; }
@@ -466,6 +494,19 @@ sysv! {
         note_pending(batch as u64, rec as u64, used);
         0
     }
+    /// sceAcm_Panner (export LA4RCNKnFjg; SAROS, Spider-Man 2 and Wolverine import it, none
+    /// called it in the logs of 2026-12-13..23): (batch descriptor, source count, sources, source
+    /// mode 0..2, output mode 0..1, channel count 1..36, each source's parameters and matrix,
+    /// input channels or NULL, output channels). Its arguments are checked as a builder's are,
+    /// buffers 128-byte aligned; the job itself, whose parameter layout is not known here, is
+    /// reported and left undone, its outputs as the title left them.
+    fn ds_acm_batch_panner(batch: *mut u64, count: u32, sources: *const u64, source_mode: u32, output_mode: u32, channels: u32, params: *const u64, matrices: *const u64, inputs: *const u64, outputs: *const u64) -> i32 {
+        let r = panner_check(batch, count, sources, source_mode, output_mode, channels, params, matrices, inputs, outputs);
+        if r == 0 {
+            crate::hle::stub_log("acm: a panner job left undone (its parameters are not known)", count as i64);
+        }
+        r
+    }
     /// sceAcm_ConvReverb_SharedInput (export u70oWo92SYQ): appends one convolution job.
     /// (batch descriptor, convolver count, convolvers, input count, input
     /// pointers, input gains, output pointers) -- argument roles inferred from
@@ -510,6 +551,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
     r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
     r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64);
+    r.func_nid("libSceAcm", "LA4RCNKnFjg", "sceAcm_Panner (job builder, left undone)", ds_acm_batch_panner as *const () as u64);
 }
 
 #[cfg(test)]
@@ -572,5 +614,27 @@ mod tests {
         // Bin 0 holds DC and Nyquist, every other bin 0.5 + 0i.
         assert_eq!((half(out[0]), half(out[1])), (0.5, 0.5));
         assert!(out[2..].chunks(2).all(|c| half(c[0]) == 0.5 && half(c[1]).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_panner_job_checks_its_lists_and_their_alignment() {
+        #[repr(align(128))]
+        struct A([u64; 16]);
+        let (src, par, mat, out) = (A([0; 16]), A([0; 16]), A([0; 16]), A([0; 16]));
+        let at = |a: &A| a.0.as_ptr() as u64;
+        let mut batch = [0u64; 3];
+        let sources = A([at(&src); 16]);
+        let params = A([at(&par); 16]);
+        let matrices = A([at(&mat); 16]);
+        let outputs = A([at(&out); 16]);
+        let batch = batch.as_mut_ptr();
+        let check = |count, channels, outputs: *const u64| unsafe { panner_check(batch, count, sources.0.as_ptr(), 0, 0, channels, params.0.as_ptr(), matrices.0.as_ptr(), std::ptr::null(), outputs) };
+        assert_eq!(check(2, 2, outputs.0.as_ptr()), 0);
+        assert_eq!(check(0, 2, outputs.0.as_ptr()), ERR_INVALID_PARAMETER);
+        assert_eq!(check(2, 37, outputs.0.as_ptr()), ERR_INVALID_PARAMETER);
+        let odd = A([at(&out) + 8; 16]);
+        assert_eq!(check(2, 2, odd.0.as_ptr()), ERR_ALIGNMENT);
+        let none = A([0; 16]);
+        assert_eq!(check(2, 2, none.0.as_ptr()), ERR_INVALID_PARAMETER);
     }
 }

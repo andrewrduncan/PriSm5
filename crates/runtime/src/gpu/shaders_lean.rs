@@ -200,7 +200,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
         Ptr::Pc(o) => Some(Root::Pc(*o)),
         // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
         Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
-        Ptr::Pair(..) => None,
+        Ptr::Pair(..) | Ptr::Words(_) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
                 return Some(Root::Node(i as u16));
@@ -640,15 +640,15 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let t = Tsharp::decode(&w);
                 // (A picked T# naming no usable texture is a null image with its instructions'
                 // dimension on the full path: left to it.)
-                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none()) {
                     FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
                     return None;
                 }
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
-                let dim = ImageDim::from_type(t.ty, t.depth).filter(|_| t.base != 0);
-                let none = dim.is_none() || !r.written && super::odd_null() && super::super::images::vk_format(t.format).is_none();
+                let dim = t.dim().filter(|_| t.has_address());
+                let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
                     let known = if !r.written || super::super::hal::caps().robust_null { super::table_dim_known(lp.key, i) } else { None };
                     let Some(dim) = known else {

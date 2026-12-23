@@ -766,14 +766,15 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
             });
         }
     };
-    if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
+    // (Every colour target: a deferred renderer's materials and normals are in the later ones.)
+    for (k, s) in (0..8).filter_map(|k| Some((k, super::exec::color_surface(cp, k).ok().flatten()?))) {
         let (x, y) = scaled(x, y, s.width, s.height);
         if x < s.width && y < s.height {
             if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
                 Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, x, y)?, t.key.format))
             }) {
-                note((s.base, false), raw, format!("cb0 {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height));
+                note((s.base, false), raw, format!("cb{k} {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height));
             }
         }
     }
