@@ -1462,6 +1462,11 @@ pub const RUNTIME_NOTED: u32 = 1024;
 /// 0-7 and the generation it was learned in above; a probe takes only entries not newer than
 /// its batch, so a batch never uses a slot written after it was recorded.
 pub const RUNTIME_GEN_BINDING: u32 = 16;
+/// Run-time samplers (`Plan::runtime_samplers`): their array in `RUNTIME_SET` (`RUNTIME_HEAP_LEN`
+/// samplers, entry 0 the default S#'s), and the heap class their directory entries and ring
+/// records carry (the S#'s four words, then four zeros, keyed as a T#).
+pub const RUNTIME_SAMPLER_BINDING: u32 = 17;
+pub const RUNTIME_SAMPLER_CLASS: u32 = 15;
 pub const RUNTIME_RING: u32 = 256;
 pub const RUNTIME_DIR_HEADER: u32 = 4 * RUNTIME_DIR_ENTRIES;
 pub const RUNTIME_DIR_NOTED: u32 = RUNTIME_DIR_HEADER + 4;
@@ -3331,6 +3336,43 @@ impl<'a> T<'a> {
         let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr_ty), Some(id), vec![Operand::StorageClass(sc)]);
         self.b.module_mut().types_global_values.push(inst);
         id
+    }
+
+    /// The run-time heap's directory and generation variables (`RUNTIME_SET` bindings 0 and
+    /// `RUNTIME_GEN_BINDING`), declared at the first run-time image or sampler.
+    pub fn runtime_directory(&mut self) {
+        if self.runtime_dir.is_some() {
+            return;
+        }
+        let d = self.sb_var();
+        self.b.decorate(d, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+        self.b.decorate(d, Decoration::Binding, [Operand::LiteralBit32(0)]);
+        self.runtime_dir = Some(d);
+        self.runtime_heaps |= 1;
+        let g = self.sb_var();
+        self.b.decorate(g, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+        self.b.decorate(g, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_GEN_BINDING)]);
+        self.runtime_gen = Some(g);
+    }
+
+    /// The run-time heap's array of samplers (`RUNTIME_SAMPLER_BINDING`), declared at first use.
+    pub fn runtime_sampler_heap(&mut self) -> Word {
+        if let Some(&v) = self.heap_vars.get(&RUNTIME_SAMPLER_CLASS) {
+            return v;
+        }
+        self.runtime_directory();
+        self.b.extension("SPV_EXT_descriptor_indexing");
+        self.b.capability(Capability::ShaderNonUniform);
+        self.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+        let n = self.u(RUNTIME_HEAP_LEN);
+        let arr = self.b.type_array(self.sampler_ty, n);
+        let pt = self.b.type_pointer(None, StorageClass::UniformConstant, arr);
+        let v = self.global_var(pt, StorageClass::UniformConstant);
+        self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+        self.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_SAMPLER_BINDING)]);
+        self.heap_vars.insert(RUNTIME_SAMPLER_CLASS, v);
+        self.runtime_heaps |= 1 << RUNTIME_SAMPLER_BINDING;
+        v
     }
 
     /// The variable of sampler resource `i` for instructions with (`compare`)
@@ -5919,17 +5961,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                         v
                     }
                 };
-                if tr.runtime_dir.is_none() {
-                    let d = tr.sb_var();
-                    tr.b.decorate(d, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
-                    tr.b.decorate(d, Decoration::Binding, [Operand::LiteralBit32(0)]);
-                    tr.runtime_dir = Some(d);
-                    tr.runtime_heaps |= 1;
-                    let g = tr.sb_var();
-                    tr.b.decorate(g, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
-                    tr.b.decorate(g, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_GEN_BINDING)]);
-                    tr.runtime_gen = Some(g);
-                }
+                tr.runtime_directory();
                 tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
                 tr.runtime_images.insert(i, hc);
             }
@@ -11337,21 +11369,26 @@ pub(crate) mod tests {
     fn a_run_time_image_is_looked_up_in_the_heap() {
         use crate::tables::*;
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
-        for r128 in [false, true] {
+        // (The S# too, from the same memory: s_load_dwordx4 s[24:27], s[2:3], 0x20, sampling
+        // with s[24:27]: looked up in the heap's samplers.)
+        for (r128, rs) in [(false, false), (true, false), (false, true)] {
             // v_readfirstlane_b32 s2, v0 ; s_load_dwordx8 s[16:23], s[2:3], 0 ; s_waitcnt ;
             // image_sample_lz v[4:7], v[0:1], s[16:23], s[8:11] dmask 0xf dim 2D (R128: s[16:19]) ;
             // buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen ; s_endpgm
-            let words = [
+            let mut words = vec![
                 0x7E04_0500,
                 0xF40C_0401,
                 0xFA00_0000,
                 0xBF8C_C07F,
                 (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | (0xF << 8) | (1 << 3) | ((r128 as u32) << 15),
-                4 << 8 | 4 << 16 | 2 << 21,
+                4 << 8 | 4 << 16 | if rs { 6 } else { 2 } << 21,
                 (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
                 4 << 8 | 3 << 16 | 0x80 << 24,
                 0xBF81_0000,
             ];
+            if rs {
+                words.splice(3..3, [0xF408_0601, 0xFA00_0020]);
+            }
             let code = crate::decode_program(&words).unwrap();
             assert_eq!(code[0].name(), Some("v_readfirstlane_b32"));
             // (Off: refused, or read as an empty stand-in where nothing else is unresolved.)
@@ -11373,9 +11410,11 @@ pub(crate) mod tests {
                     _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
                 })
                 .collect();
+            assert_eq!(plan.runtime_samplers.len(), rs as usize, "{:?}", plan.notes);
             let o = translate(&code, &plan, &spec).unwrap();
-            // The directory and the 2D float class's array.
-            assert_eq!(o.runtime_heaps, 1 | 1 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float)), "resource {r}");
+            // The directory and the 2D float class's array (and the samplers').
+            let samplers = if rs { 1 << RUNTIME_SAMPLER_BINDING } else { 0 };
+            assert_eq!(o.runtime_heaps, 1 | 1 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float)) | samplers, "resource {r}");
             assert!(uses_runtime_set(&o.spirv));
             spirv_val(&o.spirv).unwrap();
         }
@@ -14258,7 +14297,8 @@ mod runtime_census {
             crate::analysis::set_runtime_images(false);
             // (16 user SGPRs: their words are what the draw sets, known to a run's analysis.)
             let before = crate::analysis::analyze(&code, 16, 0);
-            if !before.errors.iter().any(|e| e.contains("(Image) has unresolvable") || e.contains("(ImageTable) has unresolvable")) {
+            // (Refused for an image, or run with images read as empty stand-ins.)
+            if !before.errors.iter().any(|e| e.contains("(Image) has unresolvable") || e.contains("(ImageTable) has unresolvable")) && before.absent == 0 {
                 continue;
             }
             refused += 1;
