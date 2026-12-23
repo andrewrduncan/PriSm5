@@ -6691,7 +6691,7 @@ pub(super) fn cpw_lazy_line() -> String {
     if l.iter().all(|&x| x == 0) {
         return String::new();
     }
-    format!("    GPU-performed CP writes' barriers (`tune cpw_lazy` {}): {} before left out, {} after left open, {} recorded later for work touching an open one\n", super::tune::cpw_lazy() as u8, l[0], l[1], l[2])
+    format!("    GPU-performed CP writes' barriers (`tune cpw_lazy` {}): {} before left out, {} after left open, {} recorded later for work touching an open one\n", super::tune::cpw_lazy() as u8, l[0], l[1], l[2]) + &raises_joined_part()
 }
 
 /// Records a command's descriptors: pushed into the command buffer (push
@@ -6916,6 +6916,37 @@ fn raise_order() -> u8 {
     })
 }
 
+/// `DS_RAISE_JOIN=1` (off): an end-of-pipe interrupt that writes nothing joins the open batch and
+/// is raised when that batch completes, where today it ends the batch (`Exec::raise_after_gpu`).
+fn raise_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RAISE_JOIN").ok().as_deref() == Some("1"))
+}
+/// Interrupts that joined an open batch, and those that ended it although joining is on: a title
+/// thread was waiting for one, or a CPU write came before it.
+static RAISES_JOINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The status line's part for `RAISES_JOINED` (empty with joining off).
+fn raises_joined_part() -> String {
+    if !raise_join() {
+        return String::new();
+    }
+    let n = RAISES_JOINED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("    interrupts that joined the open batch (`DS_RAISE_JOIN`): {}; ended it for a waiting thread {}, behind a CPU write {}\n", n[0], n[1], n[2])
+}
+
+/// Whether an interrupt may wait for the open batch's end; if not, why (`RAISES_JOINED`):
+/// 1 a thread waits for one, 2 the batch has CPU writes it must follow in order.
+fn joins(waited: bool, cpu_writes: usize) -> Result<(), usize> {
+    if waited {
+        Err(1)
+    } else if cpu_writes != 0 {
+        Err(2)
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether a batch with `actions` CPU actions, `raises` of them interrupts that write nothing,
 /// changes guest memory from the CPU at its completion: later CP writes by the GPU follow those
 /// changes (`Exec::order_after_cpu`). `fallback`: the CPU stores its write-back.
@@ -6925,7 +6956,7 @@ fn writes_from_cpu(actions: usize, raises: usize, fallback: bool, order: u8) -> 
 
 #[cfg(test)]
 mod raise_order_tests {
-    use super::writes_from_cpu;
+    use super::{joins, writes_from_cpu};
 
     #[test]
     fn only_interrupts_leave_later_gpu_writes_free() {
@@ -6940,6 +6971,13 @@ mod raise_order_tests {
         // `DS_RAISE_ORDER=1`: as every CPU action.
         assert!(writes_from_cpu(1, 1, false, 1));
         assert!(!writes_from_cpu(0, 0, false, 1));
+    }
+
+    #[test]
+    fn interrupts_join_a_batch_only_when_nothing_waits_for_them() {
+        assert_eq!(joins(false, 0), Ok(()));
+        assert_eq!(joins(true, 0), Err(1));
+        assert_eq!(joins(false, 1), Err(2));
     }
 }
 
@@ -16076,6 +16114,9 @@ pub struct Exec {
     /// Of the recording batch's `actions`, those that only raise an interrupt
     /// (`raise_after_gpu`).
     raises: usize,
+    /// Interrupts that joined the recording batch (`raise_join`), raised in order at its
+    /// completion, before the action that ends it.
+    joined: Vec<Action>,
     cpu_dep_seq: u64,
     /// The recording batch's GPU-performed CP writes follow the deferred
     /// effects of this batch: it waits for them on the GPU (`order_after_cpu`).
@@ -18076,6 +18117,7 @@ impl Exec {
                 last_gpu_write_seq: 0,
                 cpu_action_seq: 0,
                 raises: 0,
+                joined: Vec::new(),
                 cpu_dep_seq: 0,
                 cpu_wait: 0,
                 barrier_wanted: false,
@@ -18784,6 +18826,7 @@ impl Exec {
             return;
         }
         self.write_late_labels();
+        self.queue_joined();
         let t_submit = profiling().then(std::time::Instant::now);
         // (Chunk batches of parallel workers close here without a submission.)
         let mut st = StepTimer(t_submit.filter(|_| !self.deferred), why == "parallel run");
@@ -19193,6 +19236,8 @@ impl Exec {
         self.end_rendering();
         hal::end(self.cmd()).ok();
         self.actions.clear();
+        self.raises = 0;
+        self.joined.clear();
         self.late_labels.clear();
         self.gpu_writes_open = false;
         self.checks.clear();
@@ -22808,11 +22853,27 @@ impl Exec {
     /// each followed by a label the GPU writes, and the card stood idle at each (~58 us, 8 ms a
     /// frame) until the completion thread had raised the one before.
     pub fn raise_after_gpu(&mut self, f: Action) -> Option<u64> {
-        self.write_late_labels();
-        self.raises = 1;
-        let seq = self.after_gpu(f, None, false);
-        self.raises = 0;
-        seq
+        if raise_join() && self.recording && !self.held && !self.deferred {
+            self.write_late_labels();
+            match joins(crate::hle::libs::agcdriver::eop_waited_for(), self.actions.len()) {
+                Ok(()) => {
+                    RAISES_JOINED[0].fetch_add(1, Ordering::Relaxed);
+                    self.joined.push(f);
+                    return None;
+                }
+                Err(why) => {
+                    RAISES_JOINED[why].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.act_after_gpu(f, None, false, true)
+    }
+
+    /// The interrupts that joined the recording batch become its actions, after its CPU label
+    /// writes so far.
+    fn queue_joined(&mut self) {
+        self.raises += self.joined.len();
+        self.actions.append(&mut self.joined);
     }
 
     /// Performs `f` after this queue's GPU work recorded so far and its
@@ -22822,6 +22883,11 @@ impl Exec {
     /// read; `CP_WRITES`). Returns the batch
     /// sequence it runs after (None: performed now).
     pub fn after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool) -> Option<u64> {
+        self.act_after_gpu(f, write, ordered, false)
+    }
+
+    /// `after_gpu`; `raise`: `f` only raises an interrupt (`raise_after_gpu`).
+    fn act_after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool, raise: bool) -> Option<u64> {
         self.write_late_labels();
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
@@ -22845,7 +22911,9 @@ impl Exec {
             return None;
         }
         if self.recording {
+            self.queue_joined();
             self.actions.push(f);
+            self.raises += raise as usize;
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             self.submit_for("effect");
             if let Some(w) = write {
@@ -22866,7 +22934,7 @@ impl Exec {
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
-            if writes_from_cpu(1, std::mem::take(&mut self.raises), false, raise_order()) {
+            if writes_from_cpu(1, raise as usize, false, raise_order()) {
                 self.cpu_action_seq = seq;
             }
             if let Some(w) = write {
@@ -24299,7 +24367,11 @@ impl Exec {
         if (self.fixes_here || !self.late_labels.is_empty()) && self.submit_request.load(Ordering::Relaxed) {
             return true;
         }
-        if !self.pending_promises.is_empty() {
+        // (An interrupt joined it, and a thread has begun to wait for one since.)
+        if !self.joined.is_empty() && crate::hle::libs::agcdriver::eop_waited_for() {
+            return true;
+        }
+        if !self.pending_promises.is_empty() || !self.joined.is_empty() {
             if self.submit_request.load(Ordering::Relaxed) {
                 return true;
             }
