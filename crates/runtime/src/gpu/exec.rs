@@ -549,23 +549,47 @@ fn watch_changes(before: u64, now: u64) -> (u64, u64) {
     (now & !before, before & !now)
 }
 
+/// The records of `words` (WATCH_REC bytes each) with a word that is not zero, as bits.
+fn watch_full(words: &[u32]) -> u64 {
+    words.chunks_exact(WATCH_REC as usize / 4).take(64).enumerate().filter(|(_, r)| r.iter().any(|&w| w != 0)).fold(0, |m, (k, _)| m | 1 << k)
+}
+
+/// The watched range's whole records as guest memory holds them now.
+fn watch_guest(lo: u64, hi: u64) -> Option<Vec<u32>> {
+    let n = (hi - lo) / WATCH_REC * WATCH_REC;
+    super::cp::guest_readable(lo, n).then(|| (0..n / 4).map(|w| unsafe { std::ptr::read_volatile((lo + 4 * w) as *const u32) }).collect())
+}
+
 /// Diagnosis, not for main: at each watch note, whether a watched record went from zeros to data or
-/// back in guest memory (`watch_changes`). Each change is logged (the first 60), and a record going
-/// to zeros logs every writer's last notes with it: no cap a long run can use up before.
+/// back in guest memory (`watch_changes`; the card's copy: `watch_card`). Each change is logged, and
+/// a record going to zeros logs every writer's last notes with it: no cap a long run can use up
+/// before.
 fn watch_trip(lo: u64, hi: u64, by: &str) {
-    let n = ((hi - lo) / WATCH_REC).min(64);
-    let mut now = 0u64;
-    for k in 0..n {
-        let a = lo + k * WATCH_REC;
-        if super::cp::guest_readable(a, WATCH_REC) && (0..WATCH_REC / 4).any(|w| unsafe { std::ptr::read_volatile((a + 4 * w) as *const u32) } != 0) {
-            now |= 1 << k;
+    static CARD: std::sync::Once = std::sync::Once::new();
+    CARD.call_once(|| {
+        let r = crate::thread::spawn_host(
+            "gpu-watch-card",
+            1 << 20,
+            Box::new(|| {
+                crate::log::set_thread_name("gpu-watch-card");
+                crate::exception::arm_watch_current_thread(false);
+                watch_card()
+            }),
+        );
+        if let Err(e) = r {
+            crate::warn!("tripwire: no thread to read the card's copy: {e}");
         }
-    }
-    let (filled, emptied) = {
-        let mut g = WATCH_FULL.lock();
-        let before = g.replace(now);
-        watch_changes(before.unwrap_or(0), now)
-    };
+    });
+    let Some(words) = watch_guest(lo, hi) else { return };
+    let now = watch_full(&words);
+    let before = WATCH_FULL.lock().replace(now).unwrap_or(0);
+    watch_report("guest memory", by, before, now);
+}
+
+/// Logs a change of the records with data in `place` (the first 60), and at an emptied one every
+/// writer's last notes.
+fn watch_report(place: &str, by: &str, before: u64, now: u64) {
+    let (filled, emptied) = watch_changes(before, now);
     if filled | emptied == 0 {
         return;
     }
@@ -574,11 +598,58 @@ fn watch_trip(lo: u64, hi: u64, by: &str) {
         return;
     }
     let flip = super::FRAMES.load(Ordering::Relaxed);
-    crate::info!("tripwire: flip {flip}, seen at a note of {by}: records with data now {now:#b} of {n} from {lo:#x} (filled {filled:#b}, emptied {emptied:#b})");
+    crate::info!("tripwire: {place}, flip {flip}, seen by {by}: records with data now {now:#b} (filled {filled:#b}, emptied {emptied:#b})");
     if emptied != 0 {
         let mut lines: Vec<String> = WATCH_RING.lock().as_ref().map(|m| m.values().flat_map(|r| r.iter().cloned()).collect()).unwrap_or_default();
         lines.sort_by_key(|l| l.trim_start().strip_prefix("flip ").and_then(|l| l.split(' ').next()).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0));
         crate::info!("tripwire: every writer's last notes, by flip:\n{}", lines.join("\n"));
+    }
+}
+
+/// Diagnosis, not for main: the watched records as the mirror (the card's copy) holds them, read
+/// every 50 ms while their pages are valid there: changes as `watch_trip` logs them for guest
+/// memory, and a copy that differs from guest memory at two reads in a row (one alone may be a
+/// write-back under way).
+fn watch_card() {
+    const MOST: u64 = 64 * WATCH_REC;
+    let Ok((buf, _mem, ptr)) = hal::host_buffer(MOST, hal::BufUsage::TRANSFER_DST) else {
+        crate::warn!("tripwire: no buffer to read the card's copy into");
+        return;
+    };
+    let (mut before, mut apart, mut reads, mut said) = (0u64, false, 0u64, 0u32);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let Some((lo, hi)) = watch_range() else { continue };
+        let n = ((hi - lo) / WATCH_REC * WATCH_REC).min(MOST);
+        let Some((mbuf, _)) = super::resident::mirror_buffer() else { continue };
+        let mut pages = ((lo & !4095)..lo + n).step_by(4096);
+        if n == 0 || !pages.all(super::fe2::page_valid) {
+            continue;
+        }
+        let r = [hal::BufferCopy { src_offset: lo - super::resident::MIRROR_BASE, dst_offset: 0, size: n }];
+        if super::resident::one_off_now(|cmd| {
+            global_barrier(cmd);
+            hal::Cmd::raw(cmd).copy_buffer(mbuf, buf, &r);
+        })
+        .is_err() {
+            continue;
+        }
+        let card: Vec<u32> = (0..n / 4).map(|w| unsafe { std::ptr::read_volatile((ptr as *const u32).add(w as usize)) }).collect();
+        let now = watch_full(&card);
+        reads += 1;
+        if reads == 1 {
+            crate::info!("tripwire: the card's copy is read from flip {} on", super::FRAMES.load(Ordering::Relaxed));
+        }
+        watch_report("the card's copy", "its reader", before, now);
+        before = now;
+        let Some(guest) = watch_guest(lo, lo + n) else { continue };
+        let differ = guest != card;
+        if differ && apart && said < 20 {
+            said += 1;
+            let at = guest.iter().zip(&card).position(|(g, c)| g != c).unwrap_or(0);
+            crate::info!("tripwire: the card's copy and guest memory differ at two reads, flip {}: first at {:#x} (guest {:#x}, card {:#x}); records with data: guest {:#b}, card {now:#b}", super::FRAMES.load(Ordering::Relaxed), lo + 4 * at as u64, guest[at], card[at], watch_full(&guest));
+        }
+        apart = differ;
     }
 }
 
@@ -588,6 +659,16 @@ fn a_record_is_filled_or_emptied_once() {
     assert_eq!(watch_changes(0b11, 0b11), (0, 0));
     assert_eq!(watch_changes(0b11, 0b01), (0, 0b10));
     assert_eq!(watch_changes(0b01, 0b10), (0b10, 0b01));
+}
+
+#[test]
+fn a_record_counts_as_full_with_any_word_set() {
+    let mut words = vec![0u32; 2 * WATCH_REC as usize / 4];
+    assert_eq!(watch_full(&words), 0);
+    words[WATCH_REC as usize / 4 + 39] = 1;
+    assert_eq!(watch_full(&words), 0b10);
+    words[0] = 0x3f80_0000;
+    assert_eq!(watch_full(&words), 0b11);
 }
 
 fn watch_ring_push(key: &str, line: String) {
