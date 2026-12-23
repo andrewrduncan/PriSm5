@@ -2464,6 +2464,29 @@ fn program_tag(addr: u64) -> Option<u32> {
     Some(rdna::translate::code_tag(&insts))
 }
 
+/// The program at `addr` disassembled from its start to 16 instructions past `pc`, a line each
+/// (`DS_TRACE_PT_NULL`: where the pointer a read through a zero pointer used came from).
+pub(super) fn program_listing(addr: u64, pc: u32) -> Option<String> {
+    Some(listing(&rdna::decode_program(super::shaders::code_slice(addr)?).ok()?, pc))
+}
+
+fn listing(insts: &[rdna::Inst], pc: u32) -> String {
+    let end = insts.iter().position(|i| i.pc > pc).map_or(insts.len(), |k| (k + 16).min(insts.len()));
+    insts[..end].iter().map(|i| format!("\n    {}{}", if i.pc == pc { "> " } else { "  " }, rdna::disasm(i))).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn a_listing_marks_the_read_and_ends_past_it() {
+    // 20 x s_nop 0, s_endpgm: the mark at 0x8, then 16 more lines.
+    let words: Vec<u32> = std::iter::repeat(0xBF80_0000).take(20).chain([0xBF81_0000]).collect();
+    let insts = rdna::decode_program(&words).unwrap();
+    let l = listing(&insts, 0x8);
+    assert_eq!(l.lines().filter(|x| !x.is_empty()).count(), 3 + 16);
+    assert_eq!(l.matches("> ").count(), 1);
+    assert!(l.contains("> 000008: s_nop"), "{l}");
+}
+
 /// The program a `PT_NULL_READ` tag names, when `note_table_reader` met it.
 pub(super) fn tagged_program(tag: u32) -> Option<u64> {
     TAGGED.lock().get(&tag).copied()

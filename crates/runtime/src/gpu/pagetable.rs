@@ -972,6 +972,19 @@ fn note_null_read() {
         let program = super::exec::tagged_program(tag).map_or_else(|| "a program not named yet".to_string(), |a| format!("program {a:#x}"));
         crate::info!("gpu: guest page table: {at:#x} read through a zero pointer by {program} (tag {tag:#010x}) at pc {pc:#x}; batch {} completed", super::exec::completed_seq());
     }
+    // The first record of each program: its code to past the read, once.
+    static LISTED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+    if let Some(a) = super::exec::tagged_program(tag) {
+        let mut listed = LISTED.lock();
+        if !listed.contains(&tag) && listed.len() < 8 {
+            listed.push(tag);
+            drop(listed);
+            match super::exec::program_listing(a, pc) {
+                Some(code) => crate::info!("gpu: guest page table: program {a:#x} (tag {tag:#010x}), read at pc {pc:#x} marked '>':{code}"),
+                None => crate::info!("gpu: guest page table: program {a:#x}'s code is no longer readable"),
+            }
+        }
+    }
 }
 
 /// Lets one pass in at a time; it ends when what `enter` gave is dropped.
