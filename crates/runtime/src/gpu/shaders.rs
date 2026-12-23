@@ -8843,7 +8843,7 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         c.borrow_mut()
             .entry(ckey)
             .or_insert_with(|| {
-                if !insts.iter().any(|i| i.name() == Some("s_swappc_b64")) {
+                if !insts.iter().any(rdna::pcflow::is_call) {
                     return Calls::default();
                 }
                 let plan = rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base);

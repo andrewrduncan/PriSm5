@@ -5083,7 +5083,7 @@ fn has_pc_ops(code: &[Inst]) -> bool {
     if ops.peek().is_none() {
         return false;
     }
-    !ops.all(|i| i.name() == Some("s_swappc_b64")) || crate::pcflow::PcFlow::of(code).is_some_and(|f| !f.regions.is_empty())
+    !ops.all(crate::pcflow::is_call) || crate::pcflow::PcFlow::of(code).is_some_and(|f| !f.regions.is_empty())
 }
 
 impl Spec {
@@ -9065,7 +9065,7 @@ fn emit_pc_jump(tr: &mut T, ins: &Inst) -> R<()> {
             e(tr.b.i_sub(u, None, lo, bl))?
         }
     };
-    if name != "s_setpc_b64" {
+    if name != "s_setpc_b64" && !crate::pcflow::is_swap_jump(ins) {
         let (lo, hi) = pc_address(tr, ins.pc.wrapping_add(4))?;
         let d = ins.sdst() as u32;
         tr.set_sreg(d, lo)?;

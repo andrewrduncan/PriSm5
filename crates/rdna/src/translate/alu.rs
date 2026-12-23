@@ -692,7 +692,7 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         }
         "s_swappc_b64" | "s_setpc_b64" => {
             // (The dispatcher follows these: `emit_pc_jump`. Reached only outside it.)
-            if name == "s_swappc_b64" {
+            if crate::pcflow::is_call(ins) {
                 let (lo, hi) = super::pc_address(tr, ins.pc.wrapping_add(4))?;
                 set_s64(tr, d, lo, hi)?;
             }

@@ -19,6 +19,26 @@ pub fn is_pc_op(ins: &Inst) -> bool {
     matches!(ins.name(), Some("s_swappc_b64" | "s_setpc_b64")) && ins.enc == Enc::Sop1 || ins.enc == Enc::Sopk && ins.name() == Some("s_call_b64")
 }
 
+/// The SGPR number of the null register (a destination nothing keeps).
+const NULL: u16 = 125;
+
+/// `s_swappc_b64` whose destination is the null register: the return address is not kept, so it
+/// is a jump through its pair as `s_setpc_b64` is (a called function's return written that way:
+/// Wolverine's ray programs' material functions, `s_swappc_b64 null, s[14:15]`).
+pub fn is_swap_jump(ins: &Inst) -> bool {
+    ins.enc == Enc::Sop1 && ins.name() == Some("s_swappc_b64") && ins.sdst() == NULL
+}
+
+/// `s_setpc_b64`, or an `s_swappc_b64` that keeps no return address (`is_swap_jump`).
+pub fn is_setpc(ins: &Inst) -> bool {
+    ins.enc == Enc::Sop1 && ins.name() == Some("s_setpc_b64") || is_swap_jump(ins)
+}
+
+/// A call through an SGPR pair: `s_swappc_b64` that keeps its return address.
+pub fn is_call(ins: &Inst) -> bool {
+    ins.enc == Enc::Sop1 && ins.name() == Some("s_swappc_b64") && !is_swap_jump(ins)
+}
+
 /// `s_call_b64`'s target (pc + 4 + simm16 * 4).
 pub fn call_target(ins: &Inst) -> Option<u32> {
     (ins.enc == Enc::Sopk && ins.name() == Some("s_call_b64")).then(|| ins.pc.wrapping_add(4).wrapping_add((4 * (ins.simm16() as i16) as i32) as u32))
@@ -60,8 +80,8 @@ impl PcFlow {
                 f.starts.insert(ins.pc);
             }
             let name = ins.name().unwrap_or("");
-            let call = name == "s_swappc_b64" || call_target(ins).is_some();
-            let jump = name == "s_setpc_b64" || name == "s_branch" || ins.is_endpgm();
+            let call = is_call(ins) || call_target(ins).is_some();
+            let jump = is_setpc(ins) || name == "s_branch" || ins.is_endpgm();
             if let Some(n) = next.filter(|n| n.pc == end_pc(ins)) {
                 if call {
                     f.returns.push(n.pc);
@@ -75,7 +95,7 @@ impl PcFlow {
             if let Some(t) = call_target(ins) {
                 f.starts.insert(t);
             }
-            if name == "s_setpc_b64" {
+            if is_setpc(ins) {
                 if let Some(t) = static_target(code, k) {
                     f.static_jumps.push((ins.pc, t));
                     f.starts.insert(t);
@@ -88,7 +108,7 @@ impl PcFlow {
         let bounds: Vec<usize> = code.iter().enumerate().filter(|(_, i)| f.regions.contains(&i.pc)).map(|(k, _)| k).chain([code.len()]).collect();
         for w in bounds.windows(2) {
             let body = &code[w[0]..w[1]];
-            for ins in body.iter().filter(|i| i.name() == Some("s_setpc_b64") && i.enc == Enc::Sop1) {
+            for ins in body.iter().filter(|i| is_setpc(i)) {
                 let pair = ins.ssrc0();
                 if f.static_jumps.iter().any(|(p, _)| *p == ins.pc) || body.iter().any(|i| may_write(i, pair) || may_write(i, pair + 1)) {
                     continue;
@@ -96,7 +116,7 @@ impl PcFlow {
                 let to: Vec<u32> = code
                     .iter()
                     .zip(code.iter().skip(1))
-                    .filter(|(c, n)| c.name() == Some("s_swappc_b64") && c.enc == Enc::Sop1 && c.sdst() == pair && n.pc == end_pc(c))
+                    .filter(|(c, n)| is_call(c) && c.sdst() == pair && n.pc == end_pc(c))
                     .map(|(_, n)| n.pc)
                     .collect();
                 if !to.is_empty() {
@@ -117,7 +137,7 @@ impl PcFlow {
         if let Some(t) = call_target(ins) {
             return Some(vec![t]);
         }
-        Some(if ins.name() == Some("s_swappc_b64") {
+        Some(if is_call(ins) {
             // No callee linked: the call is skipped (its return point follows).
             if self.regions.is_empty() { next.into_iter().collect() } else { self.regions.clone() }
         } else if let Some(&(_, t)) = self.static_jumps.iter().find(|(p, _)| *p == ins.pc) {
@@ -138,7 +158,7 @@ impl PcFlow {
 fn may_write(ins: &Inst, r: u16) -> bool {
     let within = |d: u16, n: u16| (d..d + n).contains(&r);
     match ins.enc {
-        Enc::Sop1 if matches!(ins.name(), Some("s_setpc_b64" | "s_rfe_b64")) => false,
+        Enc::Sop1 if matches!(ins.name(), Some("s_setpc_b64" | "s_rfe_b64")) || is_swap_jump(ins) => false,
         Enc::Sop1 | Enc::Sop2 | Enc::Sopk => within(ins.sdst(), 2),
         Enc::Smem => within(ins.sdst(), 16),
         Enc::Vop3 | Enc::Vop3p => within(ins.vdst(), 2) || within(ins.sdst(), 2),
@@ -228,8 +248,8 @@ pub fn decode_reachable(words: &[u32]) -> Option<Vec<Inst>> {
                 // (A helper outside `words`, before the function for one, is not followed.)
                 todo.extend(usize::try_from(next as i64 + inst.simm16() as i16 as i64).ok().filter(|&t| t < words.len()));
             }
-            let computed = name == Some("s_setpc_b64");
-            let stop = matches!(name, Some("s_setpc_b64" | "s_branch" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
+            let computed = is_setpc(&inst);
+            let stop = computed || matches!(name, Some("s_branch" | "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end"));
             seen.insert(i, inst);
             if computed {
                 let before: Vec<Inst> = seen.range(i.saturating_sub(24)..=i).map(|(_, x)| x.clone()).collect();
@@ -365,6 +385,24 @@ mod tests {
         let f = PcFlow::of(&code).unwrap();
         let jump = code.iter().find(|i| i.pc == 0x104).unwrap();
         assert_eq!(f.successors(jump, None), Some(vec![4, 8, 12]));
+    }
+
+    /// A callee returning by `s_swappc_b64 null, s[14:15]` (no return address kept): a return, so
+    /// its flow ends there (the words behind it are data) and it returns to its calls only.
+    #[test]
+    fn a_swap_into_null_is_a_return() {
+        // s_nop ; s_swappc_b64 null, s[14:15] ; a word that is no instruction (Wolverine's).
+        let callee = [0xBF80_0000, 0xBEFD_210E, 0xD31E_2C38];
+        let got = decode_callee(&callee).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(is_swap_jump(&got[1]) && is_setpc(&got[1]) && !is_call(&got[1]));
+        let main = decode_program(&[0xBE8E_210E, 0xBF82_0001, 0xBF81_0000, 0xBF81_0000]).unwrap();
+        let code = link(&main, &[(0x100, &callee[..2])]).unwrap();
+        let f = PcFlow::of(&code).unwrap();
+        let ret = code.iter().find(|i| i.pc == 0x104).unwrap();
+        assert_eq!(f.successors(ret, None), Some(vec![4]));
+        // (Not a call: the analysis lists the caller's one only.)
+        assert_eq!(crate::analysis::analyze(&code, 16, 0).calls.len(), 1);
     }
 
     #[test]
