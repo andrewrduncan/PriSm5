@@ -534,6 +534,43 @@ pub fn watch_note(what: impl FnOnce() -> String, base: u64, size: u64) {
     }
 }
 
+/// Diagnosis, not for main: `DS_WATCH_CS=<hex program>`: the first dispatch of that program whose
+/// written binding holds a whole page sets the watch (`watch_range`) and front end 2's page trace
+/// on the first such page, for memory whose place changes from launch to launch. Its written
+/// bindings are logged (the first 40).
+fn watch_program(program: u64, base: u64, size: u64) {
+    static CS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cs = *CS.get_or_init(|| std::env::var("DS_WATCH_CS").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    if cs == 0 || program != cs {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!("tripwire: cs {program:#x} writes {base:#x}+{size:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
+    }
+    static SET: std::sync::Once = std::sync::Once::new();
+    if let Some(page) = first_whole_page(base, size) {
+        SET.call_once(|| {
+            crate::info!("tripwire: watching page {page:#x} from flip {} on", super::FRAMES.load(Ordering::Relaxed));
+            super::fe2::set_trace_page(page);
+            set_watch_range(Some((page, page + super::resident::PAGE)));
+        });
+    }
+}
+
+/// The first page lying wholly in [base, base + size).
+fn first_whole_page(base: u64, size: u64) -> Option<u64> {
+    let page = base.checked_next_multiple_of(super::resident::PAGE)?;
+    (page + super::resident::PAGE <= base.saturating_add(size)).then_some(page)
+}
+
+#[test]
+fn a_whole_page_lies_inside_the_binding() {
+    assert_eq!(first_whole_page(0x4b6353480, 10016), Some(0x4b6354000));
+    assert_eq!(first_whole_page(0x4b6354000, 0x1000), Some(0x4b6354000));
+    assert_eq!(first_whole_page(0x4b6354001, 0x1ffe), None);
+}
+
 /// The last watch notes of each writer (the 24 latest a writer, also those
 /// past its cap), dumped once when a guarded draw record is read
 /// (`watch_dump`).
@@ -612,7 +649,7 @@ fn watch_report(place: &str, by: &str, before: u64, now: u64) {
 /// write-back under way).
 fn watch_card() {
     const MOST: u64 = 64 * WATCH_REC;
-    let Ok((buf, _mem, ptr)) = hal::host_buffer(MOST, hal::BufUsage::TRANSFER_DST) else {
+    let Ok((buf, _mem, ptr)) = hal::host_buffer(MOST + 256, hal::BufUsage::TRANSFER_DST) else {
         crate::warn!("tripwire: no buffer to read the card's copy into");
         return;
     };
@@ -627,9 +664,17 @@ fn watch_card() {
             continue;
         }
         let r = [hal::BufferCopy { src_offset: lo - super::resident::MIRROR_BASE, dst_offset: 0, size: n }];
+        let maps = [super::resident::marks_for(false), super::resident::marks_for(true)];
         if super::resident::one_off_now(|cmd| {
             global_barrier(cmd);
             hal::Cmd::raw(cmd).copy_buffer(mbuf, buf, &r);
+            // (The first page's 32 mark words of both families' maps: written, not stored yet.)
+            for (k, m) in maps.iter().enumerate() {
+                if let Some(m) = *m {
+                    let at = (lo - super::resident::MIRROR_BASE) / super::resident::PAGE * 128;
+                    hal::Cmd::raw(cmd).copy_buffer(m, buf, &[hal::BufferCopy { src_offset: at, dst_offset: MOST + 128 * k as u64, size: 128 }]);
+                }
+            }
         })
         .is_err() {
             continue;
@@ -643,11 +688,17 @@ fn watch_card() {
         watch_report("the card's copy", "its reader", before, now);
         before = now;
         let Some(guest) = watch_guest(lo, lo + n) else { continue };
+        // (A change of guest memory no watch note saw.)
+        let full = watch_full(&guest);
+        let was = WATCH_FULL.lock().replace(full).unwrap_or(0);
+        watch_report("guest memory", "the card's reader", was, full);
         let differ = guest != card;
         if differ && apart && said < 20 {
             said += 1;
+            let marked = |k: u64| (0..32).map(|w| unsafe { std::ptr::read_volatile((ptr as *const u32).add(((MOST + 128 * k) / 4 + w) as usize)) }.count_ones()).sum::<u32>();
+            let (m0, m1) = (marked(0), if maps[1] == maps[0] { 0 } else { marked(1) });
             let at = guest.iter().zip(&card).position(|(g, c)| g != c).unwrap_or(0);
-            crate::info!("tripwire: the card's copy and guest memory differ at two reads, flip {}: first at {:#x} (guest {:#x}, card {:#x}); records with data: guest {:#b}, card {now:#b}", super::FRAMES.load(Ordering::Relaxed), lo + 4 * at as u64, guest[at], card[at], watch_full(&guest));
+            crate::info!("tripwire: the card's copy and guest memory differ at two reads, flip {}: first at {:#x} (guest {:#x}, card {:#x}); records with data: guest {:#b}, card {now:#b}; dwords of its first page marked and not stored: {m0} (graphics family), {m1} (compute family)", super::FRAMES.load(Ordering::Relaxed), lo + 4 * at as u64, guest[at], card[at], watch_full(&guest));
         }
         apart = differ;
     }
@@ -26070,6 +26121,7 @@ impl Exec {
                             info = hal::BufferRange { buffer: hbuf, offset: off, range: (bias + size).next_multiple_of(4).min(bias + avail) };
                             bound_size = size;
                             if found.tr.plan.resources[i].written {
+                                watch_program(p.addr, base, size);
                                 trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                 let whole = (base, size);
                                 let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);
@@ -26135,6 +26187,7 @@ impl Exec {
                                         self.submit_behind(s);
                                     }
                                     if found.tr.plan.resources[i].written {
+                                        watch_program(p.addr, base, size);
                                         trace_writes(|| format!("{:?} shader {:#x}{} {{{}}}", p.stage, p.addr, super::shaders::program_hash(p.addr).ok().and_then(super::particles::origin).map(|d| format!(" (from {d})")).unwrap_or_default(), if watch_range().is_some() { watch_resources(p) } else { String::new() }), base, size);
                                         let whole = (base, size);
                                         let (base, size) = stored_range(&found.tr.plan, i, res_i, base, size);

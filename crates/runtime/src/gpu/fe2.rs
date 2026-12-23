@@ -4781,8 +4781,22 @@ pub fn marks_taken(r: Option<()>, base: u64, size: u64, pages: &[u64]) {
 /// guest page logged with its state (the first 4,000): takes and what they found, writes found,
 /// invalidations, uploads recorded and validated, run claims, armings, faults.
 pub fn trace_page() -> u64 {
-    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var("DS_FE2_TRACE_PAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).map_or(0, |p| p & !(PAGE - 1)))
+    let p = TRACE_PAGE.load(Ordering::Relaxed);
+    if p != u64::MAX {
+        return p;
+    }
+    let p = std::env::var("DS_FE2_TRACE_PAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).map_or(0, |p| p & !(PAGE - 1));
+    // (Not over a page set meanwhile, `set_trace_page`.)
+    let _ = TRACE_PAGE.compare_exchange(u64::MAX, p, Ordering::Relaxed, Ordering::Relaxed);
+    TRACE_PAGE.load(Ordering::Relaxed)
+}
+
+/// `trace_page` (u64::MAX: not read from the environment yet).
+static TRACE_PAGE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Diagnosis, not for main: the page trace moved to `page` while running.
+pub fn set_trace_page(page: u64) {
+    TRACE_PAGE.store(page & !(PAGE - 1), Ordering::Relaxed);
 }
 
 /// The traced page when it lies in [a, b).
