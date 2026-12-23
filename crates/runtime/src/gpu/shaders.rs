@@ -929,6 +929,20 @@ impl<'a> Reader<'a> {
         Some(self.word(addr))
     }
 
+    /// For a report: the address that could not be read, the last words read before it (an offset
+    /// or a pointer the title's tables gave) and the draw's user data.
+    fn why_unread(&self, user: &[u32]) -> String {
+        let at = self.unread.last().map_or("no address found unreadable".into(), |r| format!("{:#x} not readable", r.0));
+        let mut end = self.words.len();
+        let mut before = Vec::new();
+        for &(a, n) in self.reads.iter().rev().take(4) {
+            let from = end.saturating_sub((n / 4) as usize);
+            before.push(format!("{a:#x}: {:x?}", &self.words[from..end.min(from + 4)]));
+            end = from;
+        }
+        format!("{at}; last read {}; user data {user:x?}", before.join(", "))
+    }
+
     /// The word at `addr`, aligned and known to be readable.
     #[inline(always)]
     fn word(&mut self, addr: u64) -> u32 {
@@ -1748,6 +1762,20 @@ impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
         let b = self.rd.ptr(ptr, self.user)?;
         self.rd.u32(b.wrapping_add(offset as u64))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_resource_says_what_it_read() {
+    let words = [7u32, 0x1234];
+    let at = words.as_ptr() as u64;
+    let mut rd = Reader::new(0);
+    // (As `word` and a failed `u32` leave them.)
+    rd.reads.push((at, 8));
+    rd.words.extend_from_slice(&words);
+    rd.unread.push((0x10, 4));
+    assert_eq!(rd.why_unread(&[5]), format!("0x10 not readable; last read {at:#x}: [7, 1234]; user data [5]"));
+    assert!(Reader::new(0).why_unread(&[]).starts_with("no address"));
 }
 
 #[cfg(test)]
@@ -8116,7 +8144,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         };
         if !block {
             if let Err(k) = resource_words(&mut rd, &plan, i, whole, user, &mut w) {
-                return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({:?})", spec.stage, res.dwords[k]));
+                // (The values first: the expression can fill a line of its own.)
+                return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable: {}; ({:?})", spec.stage, rd.why_unread(user), res.dwords[k]));
             }
         }
         match res.kind {
