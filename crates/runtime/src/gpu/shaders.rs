@@ -6954,6 +6954,8 @@ fn a_program_with_calls_and_empty_textures_is_left_out() {
     assert!(refused(&plan).is_none());
     plan.calls.push((0, Prov::Unknown, Prov::Unknown));
     assert!(refused(&plan).is_some_and(|w| w.contains("DS_STANDIN_CALLS")));
+    // (The rule `link_calls` keeps such a program unlinked by.)
+    assert_eq!(calls_guard(&plan), Some(1));
     plan.absent = 0;
     assert!(refused(&plan).is_none());
     // (The same with run-time images in the stand-ins' place, and nothing said against those
@@ -6998,6 +7000,15 @@ fn the_refused_programs_are_named_by_how_often() {
 /// Each refusal is logged once with the program's
 /// address and counted (`RUNTIME_WRITES`). `DS_RUNTIME_BUFFER_WRITES=1` runs those too
 /// (development).
+/// `refused`'s rule for programs that call functions: how many of its textures are only known as it
+/// runs (read as empty stand-ins or through the run-time heap), when it has calls, some, and
+/// `DS_STANDIN_CALLS=1` is not set. (`link_calls` then keeps the program unlinked, as on main.)
+fn calls_guard(plan: &Plan) -> Option<usize> {
+    static STANDIN_CALLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let unknown = plan.absent + plan.resources.iter().filter(|r| r.kind == ResKind::RuntimeImage).count();
+    (unknown > 0 && !plan.calls.is_empty() && !*STANDIN_CALLS.get_or_init(|| std::env::var("DS_STANDIN_CALLS").is_ok_and(|v| v == "1"))).then_some(unknown)
+}
+
 fn refused(plan: &Plan) -> Option<String> {
     static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !plan.errors.is_empty() {
@@ -7008,9 +7019,7 @@ fn refused(plan: &Plan) -> Option<String> {
     // not let the program back in). Spider-Man 2's first ray program to do so took pointers out of registers that held
     // vectors (50 million reads of unmapped addresses in one dispatch) and the driver took the card
     // away after 2 s (2026-12-23): left out until that is understood.
-    static STANDIN_CALLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let unknown = plan.absent + plan.resources.iter().filter(|r| r.kind == ResKind::RuntimeImage).count();
-    if unknown > 0 && !plan.calls.is_empty() && !*STANDIN_CALLS.get_or_init(|| std::env::var("DS_STANDIN_CALLS").is_ok_and(|v| v == "1")) {
+    if let Some(unknown) = calls_guard(plan) {
         return Some(format!("{} of its textures are only known as it runs, and it calls functions (DS_STANDIN_CALLS)", unknown));
     }
     // `DS_PICKED_WRITES=1` (GTA VI): programs run that write a buffer whose V# they pick from a
@@ -8780,6 +8789,8 @@ mod call_table_tests {
 pub static CALLEES_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Programs whose calls are not linked for such a callee (`first_undecodable`).
 pub static PROGRAMS_UNLINKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Programs whose calls are not linked because, linked, `calls_guard` would refuse them.
+pub static UNLINKED_FOR_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Callees decoded by their flow alone, their words not one run (`pcflow::decode_reachable`).
 pub static CALLEES_BY_FLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The most callees of a table left out at once for lack of room (`MOST_CALLEES`).
@@ -8823,6 +8834,26 @@ fn callee_error(hash: u64, words: &[u32]) -> Option<std::rc::Rc<str>> {
 /// translations are kept per linked program. Programs without calls come back unchanged (the
 /// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
 fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
+    let (linked, key) = link_calls_in(addr, insts.clone(), code_hash, user, spec);
+    if key == code_hash {
+        return (linked, key);
+    }
+    // Linked, the callees' textures may be ones only known as it runs: the program would be
+    // refused for them (`calls_guard`), its pass missing, where unlinked it runs (main's form, its
+    // calls skipped). Then it stays unlinked, named once and counted.
+    let plan = plan_of(spec.stage, addr, &linked, key, spec.user_sgprs, spec.user_base);
+    if let Some(n) = calls_guard(&plan) {
+        static NAMED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        if NAMED.lock().get_or_insert_with(Default::default).insert(addr) {
+            UNLINKED_FOR_TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::warn!("{:?} shader {addr:#x}: linked, {n} of its textures are only known as it runs (DS_STANDIN_CALLS): its calls are not linked", spec.stage);
+        }
+        return (insts, code_hash);
+    }
+    (linked, key)
+}
+
+fn link_calls_in(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
     use std::cell::RefCell;
     type Calls = std::rc::Rc<Vec<(u32, Prov, Prov, Option<CallTable>)>>;
     thread_local! {
