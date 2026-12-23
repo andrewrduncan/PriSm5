@@ -7371,6 +7371,12 @@ fn a_translations_kept_key_follows_from_its_own() {
     assert_eq!(kept_key(&t), (plan_key, spec_hash));
 }
 
+/// A translation made by a test, under made-up keys.
+#[cfg(test)]
+pub(crate) fn translated_for_test(insts: &[rdna::Inst], out: Output, plan: Plan, spec: Spec) -> Translated {
+    translated(insts, out, &Arc::new(plan), 0x1234_5678_9ABC_DEF0, 0x8FED_CBA9_8765_4321, spec)
+}
+
 /// `translate_code_for_spec` keeping neither the translation nor its plan,
 /// and quiet (no hitch notes or logs): `--precompile-all` makes thousands,
 /// of which only the pipelines are kept (all translations of the game's

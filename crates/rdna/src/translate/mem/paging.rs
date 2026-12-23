@@ -313,7 +313,7 @@ fn load_entries(tr: &mut T, at: Word, n: usize) -> R<Vec<Word>> {
 /// next page's lies in another leaf).
 #[allow(clippy::too_many_arguments)]
 fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, first: &[Word], direct: bool) -> R<Vec<Word>> {
-    use crate::translate::{PT_DIR, PT_DIR_SHIFT, PT_PAGE_SHIFT, PT_SPACE};
+    use crate::translate::{PT_BLOCK_READ, PT_DIR, PT_DIR_SHIFT, PT_PAGE_SHIFT, PT_SPACE};
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let z64 = tr.u64c(0);
     let found = first[0];
@@ -330,7 +330,7 @@ fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, first: &[W
             let three = tr.u64c(3);
             let dir = tr.u64c(PT_DIR);
             let da0 = e(tr.b.i_add(u64t, None, pt, dir))?;
-            let leaf = if direct {
+            let dir_entry = if direct {
                 found
             } else {
                 let space = tr.u64c(PT_SPACE);
@@ -342,6 +342,12 @@ fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, first: &[W
                 let da = e(tr.b.i_add(u64t, None, da0, doff))?;
                 load_entry(tr, da)?
             };
+            // (Its flag off: the leaf's address.)
+            let flag = tr.u64c(PT_BLOCK_READ);
+            let not_flag = tr.u64c(!PT_BLOCK_READ);
+            let reported = e(tr.b.bitwise_and(u64t, None, dir_entry, flag))?;
+            let unreported = e(tr.b.i_equal(b, None, reported, z64))?;
+            let leaf = e(tr.b.bitwise_and(u64t, None, dir_entry, not_flag))?;
             let has = e(tr.b.i_not_equal(b, None, leaf, z64))?;
             let sh = tr.u64c(PT_PAGE_SHIFT as u64);
             let ap = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
@@ -351,6 +357,10 @@ fn rare_entry(tr: &mut T, pt: Word, a: Word, rel: Word, inside: Word, first: &[W
             let la = e(tr.b.i_add(u64t, None, leaf, loff))?;
             let la = e(tr.b.select(u64t, None, has, la, da0))?;
             let mut v = load_entries(tr, la, first.len())?;
+            let mapped = e(tr.b.i_not_equal(b, None, v[0], z64))?;
+            let news = e(tr.b.logical_and(b, None, has, unreported))?;
+            let news = e(tr.b.logical_and(b, None, news, mapped))?;
+            report_block(tr, pt, a, news)?;
             if let Some(next) = v.get_mut(1) {
                 let last = e(tr.b.i_equal(b, None, li, lm))?;
                 *next = e(tr.b.select(u64t, None, last, z64, *next))?;
@@ -376,6 +386,38 @@ pub(in crate::translate) fn checked_address(tr: &mut T, a: Word) -> R<Word> {
     let good = e(tr.b.i_equal(b, None, top, set))?;
     let z = zero_page(tr)?;
     e(tr.b.select(u64t, None, good, a, z))
+}
+
+/// Tells the runtime that programs read the 2 MiB block of guest address `a`, outside the table's
+/// span, where `news` (its page's entry is mapped and its directory entry lacks
+/// [`crate::translate::PT_BLOCK_READ`]): the block's number into its slot of
+/// [`crate::translate::PT_BLOCK_READS`].
+fn report_block(tr: &mut T, pt: Word, a: Word, news: Word) -> R<()> {
+    use crate::translate::{PT_BLOCK_READS, PT_BLOCK_SLOTS, PT_DIR_SHIFT, PT_FEEDBACK};
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    tr.guarded(news, &mut |tr| {
+        let off = tr.u64c(PT_FEEDBACK);
+        let at = e(tr.b.i_add(u64t, None, pt, off))?;
+        let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+        let p = e(tr.b.convert_u_to_ptr(p64, None, at))?;
+        let (ma, ops) = aligned(8);
+        let words = e(tr.b.load(u64t, None, p, ma, ops))?;
+        let sh = tr.u64c(PT_DIR_SHIFT as u64);
+        let block = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+        let block = e(tr.b.u_convert(u, None, block))?;
+        let m = tr.u(PT_BLOCK_SLOTS as u32 - 1);
+        let slot = e(tr.b.bitwise_and(u, None, block, m))?;
+        let two = tr.u(2);
+        let k = e(tr.b.shift_left_logical(u, None, slot, two))?;
+        let k = e(tr.b.u_convert(u64t, None, k))?;
+        let first = tr.u64c(PT_BLOCK_READS);
+        let k = e(tr.b.i_add(u64t, None, k, first))?;
+        let at = e(tr.b.i_add(u64t, None, words, k))?;
+        let pu = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        let p = e(tr.b.convert_u_to_ptr(pu, None, at))?;
+        let (ma, ops) = aligned(4);
+        ok(tr.b.store(p, block, ma, ops))
+    })
 }
 
 /// Tells the runtime that programs read the region of the byte `rel` into the table's span, where
