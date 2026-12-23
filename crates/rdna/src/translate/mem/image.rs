@@ -743,9 +743,12 @@ fn runtime_slot(tr: &mut T, ins: &Inst, hc: u32) -> R<Word> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
     let dir = tr.runtime_dir.ok_or("run-time image without its directory")?;
     let base = ins.mimg_srsrc() as u32;
+    // (R128, word 0 bit 15: a 128-bit T#, its four SGPRs; the hardware takes dwords 4-7 as 0,
+    // and so do the key and the ring record, as the runtime decodes them.)
+    let r128 = (ins.w0 >> 15) & 1 != 0;
     let mut w = Vec::new();
     for k in 0..8 {
-        w.push(tr.sreg(base + k)?);
+        w.push(if r128 && k >= 4 { tr.u(0) } else { tr.sreg(base + k)? });
     }
     // (`runtime_image_key`.)
     let fnv = tr.u(0x0100_0193);

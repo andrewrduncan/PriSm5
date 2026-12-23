@@ -10579,6 +10579,56 @@ pub(crate) mod tests {
         assert_eq!(coords(&m, Op::ImageFetch), vec![2]);
     }
 
+    /// Run-time images (`ResKind::RuntimeImage`): a T# loaded through a pointer a lane picks
+    /// (v_readfirstlane, NBA's material records), whole and as a 128-bit T# (R128), sampled
+    /// through the heap: the program translates, declares the directory and its class's array,
+    /// and validates; with the switch off it is refused as before.
+    #[test]
+    fn a_run_time_image_is_looked_up_in_the_heap() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        for r128 in [false, true] {
+            // v_readfirstlane_b32 s2, v0 ; s_load_dwordx8 s[16:23], s[2:3], 0 ; s_waitcnt ;
+            // image_sample_lz v[4:7], v[0:1], s[16:23], s[8:11] dmask 0xf dim 2D (R128: s[16:19]) ;
+            // buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen ; s_endpgm
+            let words = [
+                0x7E04_0500,
+                0xF40C_0401,
+                0xFA00_0000,
+                0xBF8C_C07F,
+                (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | (0xF << 8) | (1 << 3) | ((r128 as u32) << 15),
+                4 << 8 | 4 << 16 | 2 << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].name(), Some("v_readfirstlane_b32"));
+            assert!(crate::analysis::analyze(&code, 16, 0).errors.iter().any(|e| e.contains("(Image) has unresolvable")));
+            crate::analysis::runtime_images_here(true);
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            crate::analysis::runtime_images_here(false);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let r = plan.resources.iter().position(|r| r.kind == ResKind::RuntimeImage).expect("a run-time image");
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::RuntimeImage => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            let o = translate(&code, &plan, &spec).unwrap();
+            // The directory and the 2D float class's array.
+            assert_eq!(o.runtime_heaps, 1 | 1 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float)), "resource {r}");
+            assert!(uses_runtime_set(&o.spirv));
+            spirv_val(&o.spirv).unwrap();
+        }
+    }
+
     /// A program's translation does not depend on its address (s_getpc_b64,
     /// the loop watchdog's record): copies at other addresses share it.
     #[test]

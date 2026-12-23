@@ -491,9 +491,18 @@ pub fn set_runtime_images(on: bool) {
     RUNTIME_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether run-time images are on (`set_runtime_images`).
+/// Whether run-time images are on (`set_runtime_images`, or this thread's `runtime_images_here`).
 pub fn runtime_images() -> bool {
-    RUNTIME_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
+    RUNTIME_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || HERE.with(|h| h.get())
+}
+
+thread_local! {
+    static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run-time images on for this thread's analyses only (tests beside others that run at once).
+pub fn runtime_images_here(on: bool) {
+    HERE.with(|h| h.set(on));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
