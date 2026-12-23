@@ -7,14 +7,16 @@ pub fn tsc() -> bool {
     *ON.get_or_init(|| std::env::var("DS_RECORD_TSC").ok().as_deref() == Some("1"))
 }
 
+/// A stage's binding facts come from its translation (`BindingFacts`, made with it), not from a
+/// scan of its bindings at each bind. On by default since 2026-12-23 on both systems; was opt-in
+/// on Linux only, from the start of the history (squashed, so no reason is recorded). The facts
+/// are made in one place (`shaders::translated`) from the same bindings and plan the translation
+/// keeps, and nothing changes those afterwards, so both ways give the same answers.
+/// `DS_RECORD_STATIC_BIND=0`: the scan, until the DeS texture-streaming and Madden gates (R2) pass
+/// and the scan goes.
 pub fn static_bind() -> bool {
-    #[cfg(unix)]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("DS_RECORD_STATIC_BIND").ok().as_deref() == Some("1"))
-    }
-    #[cfg(windows)]
-    { false }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RECORD_STATIC_BIND").ok().as_deref() != Some("0"))
 }
 
 /// A default-off switch read once (`DS_REC_*=1`).
