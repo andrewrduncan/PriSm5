@@ -381,6 +381,75 @@ sysv! {
     }
 }
 
+// Calls Gran Turismo 7 makes up to its first pictures that nothing served (found in one launch
+// with DS_LENIENT_IMPORTS=1). Their names are not known; each answer is the one the title's own
+// caller reads as "no such device or event", from its code, and each is logged once.
+sysv! {
+    /// libSceDeviceService 9ddRUOV8Q5A(kind): polled every 60 frames; the caller tests bits 0-1 of
+    /// the result for "the attached devices changed" and lists them only then. Nothing changes.
+    fn device_service_changes(_kind: u32) -> u32 {
+        stub_log("libSceDeviceService 9ddRUOV8Q5A (no device changes)", 0);
+        0
+    }
+    /// libSceDeviceService UNMEa+5lrUA(type, _, _, list, max, *count, *other, entry size): lists the
+    /// attached devices of one type; the caller skips on a negative result and reads the list only
+    /// when *count > 0. No external devices: success, both counts 0.
+    fn device_service_list(_kind: u32, _a: u64, _b: u64, _list: u64, _max: u32, count: *mut u32, other: *mut u32, _size: u64) -> i32 {
+        stub_log("libSceDeviceService UNMEa+5lrUA (device list: none attached)", 0);
+        for p in [count, other] {
+            if !p.is_null() {
+                unsafe { p.write_unaligned(0) };
+            }
+        }
+        0
+    }
+    /// libSceBluetoothHid tul3-GzejQc: the library's start (after its system module loads); a
+    /// non-zero result abandons the wheel library's set-up. The library is there; no device is paired.
+    fn bt_hid_start(_a: u64, _b: u64, _c: u64) -> i32 {
+        stub_log("libSceBluetoothHid tul3-GzejQc (started; no devices paired)", 0);
+        0
+    }
+    /// libSceBluetoothHid 4Ypfo9RIwfM(callback, 0, param): registers the connection callback, which
+    /// is never called (nothing connects).
+    fn bt_hid_callback(_cb: u64, _a: u64, _param: u64) -> i32 {
+        stub_log("libSceBluetoothHid 4Ypfo9RIwfM (callback registered, never called)", 0);
+        0
+    }
+    /// libSceBluetoothHid 4FUZ+c52d2k(vendor, product): called once per supported device model
+    /// (vendor 0x44f first); accepted, nothing matches.
+    fn bt_hid_model(_vendor: u32, _product: u32) -> i32 {
+        stub_log("libSceBluetoothHid 4FUZ+c52d2k (device model accepted; none present)", 0);
+        0
+    }
+    /// libSceShare T64o-315wbg(name, a, b, c): a sharing setting, between two of the feature calls;
+    /// the result is not read. Nothing is shared: accepted.
+    fn share_setting(_name: u64, _a: u32, _b: u32, _c: u32) -> i32 {
+        stub_log("libSceShare T64o-315wbg (sharing setting accepted)", 0);
+        0
+    }
+    /// libSceShare crFxyW3HdK0(*state): the sharing state, polled; the caller reads the word only on
+    /// success and acts on bits 2-5. Nothing is being shared or recorded: 0, the word 0.
+    fn share_state(state: *mut u32) -> i32 {
+        stub_log("libSceShare crFxyW3HdK0 (sharing state: idle)", 0);
+        if !state.is_null() {
+            unsafe { state.write_unaligned(0) };
+        }
+        0
+    }
+    /// libSceSystemGesture 1MMK0W-kMgA(handle, recognizer): called after each touch recognizer is
+    /// created; the result is not read. No touch input is mapped: accepted.
+    fn gesture_recognizer_set(_h: i32, _rec: u64) -> i32 {
+        stub_log("libSceSystemGesture 1MMK0W-kMgA (recognizer accepted; no touch input)", 0);
+        0
+    }
+    /// libSceSystemGesture wPJGwI2RM2I(handle): each frame after the primitive touch update; the
+    /// result is not read and the recognizers' event counts (served) stay 0.
+    fn gesture_frame(_h: i32) -> i32 {
+        stub_log("libSceSystemGesture wPJGwI2RM2I (no touch events)", 0);
+        0
+    }
+}
+
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
@@ -443,6 +512,15 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceVoiceQoS", [sceVoiceQoSInit, sceVoiceQoSEnd]);
     r.func_nid("libSceHmd2", "c812oYs7Vsc", "Hmd2 c812oYs7Vsc", hmd2_first_call as *const () as usize as u64);
     r.func_nid("libSceDeviceService", "84fDxStrG44", "DeviceService 84fDxStrG44", device_service_84fdx as *const () as usize as u64);
+    r.func_nid("libSceDeviceService", "9ddRUOV8Q5A", "DeviceService 9ddRUOV8Q5A", device_service_changes as *const () as usize as u64);
+    r.func_nid("libSceDeviceService", "UNMEa+5lrUA", "DeviceService UNMEa+5lrUA", device_service_list as *const () as usize as u64);
+    r.func_nid("libSceBluetoothHid", "tul3-GzejQc", "BluetoothHid tul3-GzejQc", bt_hid_start as *const () as usize as u64);
+    r.func_nid("libSceBluetoothHid", "4Ypfo9RIwfM", "BluetoothHid 4Ypfo9RIwfM", bt_hid_callback as *const () as usize as u64);
+    r.func_nid("libSceBluetoothHid", "4FUZ+c52d2k", "BluetoothHid 4FUZ+c52d2k", bt_hid_model as *const () as usize as u64);
+    r.func_nid("libSceShare", "T64o-315wbg", "Share T64o-315wbg", share_setting as *const () as usize as u64);
+    r.func_nid("libSceShare", "crFxyW3HdK0", "Share crFxyW3HdK0", share_state as *const () as usize as u64);
+    r.func_nid("libSceSystemGesture", "1MMK0W-kMgA", "SystemGesture 1MMK0W-kMgA", gesture_recognizer_set as *const () as usize as u64);
+    r.func_nid("libSceSystemGesture", "wPJGwI2RM2I", "SystemGesture wPJGwI2RM2I", gesture_frame as *const () as usize as u64);
     reg!(r, "libScePsml", [
         scePsmlMfsrInit, scePsmlMfsrGetSharedResourcesInitRequirement, scePsmlMfsrCreateSharedResources, scePsmlMfsrReleaseSharedResources,
         scePsmlMfsrGetContextBufferRequirement800M3_2, scePsmlMfsrCreateContext800M3_2, scePsmlMfsrReleaseContext,
@@ -476,6 +554,7 @@ mod tests {
             ("libSceNetCtl", "0cBgduPRR+M"), ("libSceWebBrowserDialog", "FraP7debcdg"), ("libScePsml_mfsr2", "o+NM86gEwFE"),
             ("libkernel", "Hc4CaR6JBL0"), ("libkernel", "B2n8aDorSH4"), ("libkernel", "PZQhiiLXRFs"), ("libkernel", "q2y-wDIVWZA"),
             ("libSceHmd2", "c812oYs7Vsc"), ("libSceDeviceService", "84fDxStrG44"),
+            ("libSceDeviceService", "9ddRUOV8Q5A"), ("libSceDeviceService", "UNMEa+5lrUA"), ("libSceBluetoothHid", "tul3-GzejQc"), ("libSceBluetoothHid", "4Ypfo9RIwfM"), ("libSceBluetoothHid", "4FUZ+c52d2k"), ("libSceShare", "T64o-315wbg"), ("libSceShare", "crFxyW3HdK0"), ("libSceSystemGesture", "1MMK0W-kMgA"), ("libSceSystemGesture", "wPJGwI2RM2I"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
         }
@@ -493,5 +572,27 @@ mod tests {
     #[test]
     fn device_service_start_call_is_accepted() {
         assert_eq!(unsafe { super::device_service_84fdx(3, 0) }, 0);
+    }
+
+    /// GT7's start-up calls get the answers its callers read as "nothing attached, nothing
+    /// shared, no touch": success, and every count or state word they read written as 0.
+    #[test]
+    fn gt7_start_calls_report_nothing_attached() {
+        unsafe {
+            assert_eq!(super::device_service_changes(1), 0);
+            let (mut count, mut other) = (7u32, 9u32);
+            assert_eq!(super::device_service_list(0x7001, 0, 0, 0, 1, &mut count, &mut other, 0x70), 0);
+            assert_eq!((count, other), (0, 0));
+            assert_eq!(super::device_service_list(0x7001, 0, 0, 0, 1, std::ptr::null_mut(), std::ptr::null_mut(), 0x70), 0);
+            assert_eq!(super::bt_hid_start(0, 0, 0x14), 0);
+            assert_eq!(super::bt_hid_callback(0, 0, 0), 0);
+            assert_eq!(super::bt_hid_model(0x44f, 0x1000), 0);
+            assert_eq!(super::share_setting(0, 0, 0, 9), 0);
+            let mut state = 0x3cu32;
+            assert_eq!(super::share_state(&mut state), 0);
+            assert_eq!(state, 0, "no sharing bits");
+            assert_eq!(super::gesture_recognizer_set(1, 0), 0);
+            assert_eq!(super::gesture_frame(1), 0);
+        }
     }
 }
