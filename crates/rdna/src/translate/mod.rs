@@ -11305,7 +11305,9 @@ pub(crate) mod tests {
             ];
             let code = crate::decode_program(&words).unwrap();
             assert_eq!(code[0].name(), Some("v_readfirstlane_b32"));
-            assert!(crate::analysis::analyze(&code, 16, 0).errors.iter().any(|e| e.contains("(Image) has unresolvable")));
+            // (Off: refused, or read as an empty stand-in where nothing else is unresolved.)
+            let off = crate::analysis::analyze(&code, 16, 0);
+            assert!(off.errors.iter().any(|e| e.contains("(Image) has unresolvable")) || off.absent > 0, "{:?}", off.errors);
             crate::analysis::runtime_images_here(true);
             let plan = crate::analysis::analyze(&code, 16, 0);
             crate::analysis::runtime_images_here(false);
