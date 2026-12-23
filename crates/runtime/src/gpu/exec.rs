@@ -20990,22 +20990,19 @@ impl Exec {
                 continue;
             }
             let len = (w.next_multiple_of(512) as u64 / 8) * (h.next_multiple_of(512) as u64 / 8) / 2;
-            // (Metal orders nothing by itself: the fill waits for the title's own writes of the
+            // (The fill waits for the title's own writes of the
             // CMASK (Madden 27 zeroes it with a compute pass each frame), and the next GPU work
             // waits for the fill, which the title's reader does not know of.)
-            if cfg!(gpu_metal) {
-                self.barrier_wanted = true;
-            }
+            self.barrier_wanted = true;
             match self.fill_in_place(meta, len.next_multiple_of(4), u32::MAX) {
                 // (A GPU write of this batch like the title's: a read-only binding of the CMASK
                 // recorded after is not copied from guest memory now (`snapshot_as`), when the fill
                 // has not run. Madden 27's tile pass bound its 24 KiB CMASK as such a snapshot,
                 // taken after the title's zeroing ran and before the fill: no quad drawn.)
-                Ok(true) if cfg!(gpu_metal) => {
+                Ok(true) => {
                     self.note_write(meta, len.next_multiple_of(4));
                     self.barrier_wanted = true;
                 }
-                Ok(true) => {}
                 Ok(false) => {
                     static N: AtomicU64 = AtomicU64::new(0);
                     if N.fetch_add(1, Ordering::Relaxed) < 8 {
