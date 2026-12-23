@@ -1,7 +1,7 @@
 //! Fatal-only diagnostics. Read current mappings at the fault, including dlopen'd drivers.
 //! No loader lock, allocation, logger, TLS or file formatting in the signal path.
 use super::Line;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
 struct Slot {
@@ -47,6 +47,146 @@ impl Drop for CompileNote {
     }
 }
 
+/// The markers on disk of the compiles under way (`compile_journal`): the compiling thread and
+/// its marker, open for appending. Whoever takes a descriptor out of its slot owns it, so none
+/// is written to after its file was closed (the number could by then be another file's).
+struct Marker {
+    tid: AtomicI32,
+    fd: AtomicI32,
+}
+static MARKERS: [Marker; 256] = [const { Marker { tid: AtomicI32::new(0), fd: AtomicI32::new(-1) } }; 256];
+/// The compiles in flight a next start reads (`pcache::Inflight`): the file, where its slots
+/// begin, how long each is, and the thread compiling in each (0: none).
+static INFLIGHT: [AtomicI32; 3] = [const { AtomicI32::new(-1) }; 3];
+static INFLIGHT_TIDS: [AtomicI32; 256] = [const { AtomicI32::new(0) }; 256];
+/// The process ends in a way that says nothing of its compiles (`end_compiles`).
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+fn this_thread() -> i32 {
+    unsafe { (crate::platform::sys::gettid() as i64) as i32 }
+}
+
+/// One compile's marker, for as long as the compile runs.
+#[derive(Debug)]
+pub struct CompileMarker {
+    slot: Option<usize>,
+    file: Option<std::fs::File>,
+}
+impl CompileMarker {
+    /// `file`: the marker, its try written. (With every slot taken it is only kept open: such a
+    /// compile counts as interrupted however the process ends.)
+    pub fn new(file: std::fs::File) -> Self {
+        use std::os::fd::IntoRawFd;
+        for (i, s) in MARKERS.iter().enumerate() {
+            if s.tid.compare_exchange(0, this_thread(), Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                s.fd.store(file.into_raw_fd(), Ordering::SeqCst);
+                // (A process ending meanwhile: `end_compiles` met the slot, or is seen here.)
+                if ENDED.load(Ordering::SeqCst) {
+                    unsafe { end_marker(s) };
+                }
+                return Self { slot: Some(i), file: None };
+            }
+        }
+        Self { slot: None, file: Some(file) }
+    }
+
+    /// The marker back; None once the ending process has written to it.
+    pub fn take(&mut self) -> Option<std::fs::File> {
+        use std::os::fd::FromRawFd;
+        if let Some(i) = self.slot.take() {
+            let fd = MARKERS[i].fd.swap(-1, Ordering::SeqCst);
+            MARKERS[i].tid.store(0, Ordering::SeqCst);
+            return (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
+        }
+        self.file.take()
+    }
+}
+impl Drop for CompileMarker {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// Signal safe. The marker's last line says that this process ended without the compile's doing.
+unsafe fn end_marker(m: &Marker) {
+    let fd = m.fd.swap(-1, Ordering::SeqCst);
+    if fd < 0 {
+        return;
+    }
+    let mut text = [0u8; 24];
+    let mut at = text.len() - 1;
+    text[at] = b'\n';
+    let mut n = std::process::id();
+    loop {
+        at -= 1;
+        text[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    at -= 6;
+    text[at..at + 6].copy_from_slice(b"ended ");
+    unsafe { libc::write(fd, text[at..].as_ptr().cast(), text.len() - at) };
+}
+
+/// The file of the compiles in flight, kept open by its owner for the process's life.
+pub fn inflight_table(fd: i32, first: i32, each: i32) {
+    INFLIGHT[1].store(first, Ordering::SeqCst);
+    INFLIGHT[2].store(each, Ordering::SeqCst);
+    INFLIGHT[0].store(fd, Ordering::SeqCst);
+}
+
+/// This thread's slot in it was just written: a compile began (`true`) or ended.
+pub fn inflight_slot(slot: u32, compiling: bool) {
+    let Some(t) = INFLIGHT_TIDS.get(slot as usize) else { return };
+    t.store(if compiling { this_thread() } else { 0 }, Ordering::SeqCst);
+    if compiling && ENDED.load(Ordering::SeqCst) {
+        unsafe { clear_inflight(slot as usize) };
+    }
+}
+
+/// Signal safe.
+unsafe fn clear_inflight(slot: usize) {
+    let [fd, first, each] = [0, 1, 2].map(|i| INFLIGHT[i].load(Ordering::SeqCst));
+    if fd >= 0 {
+        let zero = [0u8; 16];
+        unsafe { libc::pwrite(fd, zero.as_ptr().cast(), zero.len().min(each as usize), first as libc::off_t + slot as libc::off_t * each as libc::off_t) };
+    }
+}
+
+/// The process ends and its compiles did not end it: none of them counts as interrupted at the
+/// next start, except thread `except`'s (0: none). Signal safe; the compiles may still run.
+pub fn end_compiles(except: i32) {
+    ENDED.store(true, Ordering::SeqCst);
+    for m in &MARKERS {
+        let tid = m.tid.load(Ordering::SeqCst);
+        if tid != 0 && tid != except {
+            unsafe { end_marker(m) };
+        }
+    }
+    for (i, t) in INFLIGHT_TIDS.iter().enumerate() {
+        let tid = t.load(Ordering::SeqCst);
+        if tid != 0 && tid != except {
+            unsafe { clear_inflight(i) };
+        }
+    }
+}
+
+/// A fatal fault on thread `tid` at `rip`: which compiles it speaks against. On a compiling thread
+/// that thread's alone; in the game's own code none (Unreal's watchdog faults on purpose once the
+/// frames stop); anywhere else all of them, as a driver's own worker may be compiling for any.
+fn judge_compiles(tid: i32, rip: u64) {
+    let compiling = MARKERS.iter().any(|m| m.tid.load(Ordering::SeqCst) == tid)
+        || INFLIGHT_TIDS.iter().any(|t| t.load(Ordering::SeqCst) == tid)
+        || COMPILES.iter().any(|s| s.tid.load(Ordering::SeqCst) == tid);
+    if compiling {
+        end_compiles(tid);
+    } else if (crate::mem::MODULE_BASE..crate::mem::MODULE_END).contains(&rip) {
+        end_compiles(0);
+    }
+}
+
 fn mapping(line: &[u8]) -> Option<(u64, u64, u64)> {
     fn hex(v: &[u8]) -> Option<u64> {
         if v.is_empty() { return None; }
@@ -71,7 +211,8 @@ unsafe fn read_memory(addr: u64, bytes: &mut [u8]) -> usize {
 }
 
 pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
-    let tid = unsafe { (crate::platform::sys::gettid() as i64) as i32 };
+    let tid = this_thread();
+    judge_compiles(tid, rip);
     let mut name = [0u8; 16];
     crate::platform::sys::thread_name(&mut name);
     let mut l = Line { bytes: [0; 2048], used: 0 };
