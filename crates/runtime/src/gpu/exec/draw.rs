@@ -2406,9 +2406,9 @@ fn inline_spent(frame: u64, reserved: u64, ns: u64) {
 }
 
 /// Diagnosis, to go again: `DS_FIRST_USE_STALL=<ms>:<n>` holds the command processor for <ms> at
-/// every n-th first use of a graphics pipeline, as making it would (does a slow start alone
+/// every n-th graphics pipeline a draw uses for the first time, made ahead or not, as making it would (does a slow start alone
 /// lose what a title loads?).
-fn first_use_stall() {
+fn first_use_stall(hkey: u64) {
     static HOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     static USES: AtomicU64 = AtomicU64::new(0);
     let how = HOW.get_or_init(|| {
@@ -2417,6 +2417,10 @@ fn first_use_stall() {
         Some((ms.parse().ok()?, n.parse::<u64>().ok()?.max(1)))
     });
     let Some((ms, every)) = how else { return };
+    static SEEN: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+    if !SEEN.lock().insert(hkey) {
+        return;
+    }
     let n = USES.fetch_add(1, Ordering::Relaxed) + 1;
     if n % every == 0 {
         std::thread::sleep(std::time::Duration::from_millis(*ms));
@@ -4585,12 +4589,12 @@ impl Exec {
                                 crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
                             }
                         }
-                        first_use_stall();
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         p
                     }
                 };
+                first_use_stall(hkey);
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).
                 for t in colors.iter().flatten() {
