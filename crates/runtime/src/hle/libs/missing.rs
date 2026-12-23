@@ -225,11 +225,12 @@ fixed! {
     sceErrorDialogOpen => 0,
     sceErrorDialogUpdateStatus => 3,
     sceErrorDialogTerminate => 0,
-    // WebBrowserDialog: never opened (offline).
+    // WebBrowserDialog: closed by the user as soon as it opens (3: finished), so that a title
+    // waiting for its end does not wait for good.
     sceWebBrowserDialogInitialize => 0,
-    sceWebBrowserDialogOpen => 0x80B8_0005u32,
-    sceWebBrowserDialogUpdateStatus => 0,
-    sceWebBrowserDialogGetResult => 0x80B8_0006u32, // SCE_COMMON_DIALOG_ERROR_RESULT_NONE
+    sceWebBrowserDialogOpen => 0,
+    sceWebBrowserDialogUpdateStatus => 3,
+    sceWebBrowserDialogGetResult => 0,
     sceWebBrowserDialogTerminate => 0,
     // The user's use of a paid online feature, told to the system.
     sceNpNotifyPremiumFeature => 0,
