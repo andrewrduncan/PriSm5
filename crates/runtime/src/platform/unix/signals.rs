@@ -408,7 +408,12 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         // An armed page (`hosted`, Linux page arming): a data access (an armed page never
         // touched yet faults as not present, so the present bit is not asked for).
         if error & (16 | 32 | 64) == 0
-            && crate::hosted::linux_fault(unsafe { (*info).si_addr() } as u64, error & 2 != 0, unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64)
+            && crate::hosted::linux_fault(
+                unsafe { (*info).si_addr() } as u64,
+                error & 2 != 0,
+                unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64,
+                unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RSP] } as u64,
+            )
         {
             unsafe {
                 *errno = saved_errno;

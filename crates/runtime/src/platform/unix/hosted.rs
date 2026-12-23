@@ -126,6 +126,9 @@ pub fn on() -> bool {
 }
 
 pub fn init() {
+    // (Found here, outside any handler: `fault_code` only asks whether it was.)
+    let (b, e) = crate::exception::host_image();
+    crate::info!("host image: {b:#x}..{e:#x}");
     if wanted() {
         crate::info!("Linux page arming: {} (in-process write faults)", if on() { "on" } else { "off: needs the async write watch" });
     }
@@ -536,7 +539,21 @@ fn answer(addr: u64, write: bool, rip: u64) -> bool {
 
 /// The SIGSEGV handler's arming path (async-signal-safe): a fault on an armed page, answered
 /// here unless a remap holds the signal readers out (then the fault service, `service_fault`).
-pub fn linux_fault(addr: u64, write: bool, rip: u64) -> bool {
+/// The code a held page's fault is counted by (async-signal-safe): its instruction, or where a
+/// library function such as memcpy faulted, the return address at the top of the stack `sp` when
+/// that lies in this program (a leaf function's caller; front end 4's 'other code' faults were
+/// ours, 2026-12-23).
+fn fault_code(rip: u64, sp: u64) -> u64 {
+    let (b, e) = crate::exception::host_image_known();
+    if b == 0 || (b..e).contains(&rip) || (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&rip) || sp == 0 || sp % 8 != 0 {
+        return rip;
+    }
+    // SAFETY: the faulting thread's own stack, read in its own handler.
+    let ret = unsafe { std::ptr::read_volatile(sp as *const u64) };
+    if (b..e).contains(&ret) { ret } else { rip }
+}
+
+pub fn linux_fault(addr: u64, write: bool, rip: u64, sp: u64) -> bool {
     if !on() || !in_range(addr) || !is_armed(addr & !(PAGE - 1)) {
         return false;
     }
@@ -547,7 +564,7 @@ pub fn linux_fault(addr: u64, write: bool, rip: u64) -> bool {
     }
     if page_held(addr) {
         HOLD_GATE.fetch_sub(1, Ordering::AcqRel);
-        return wait_in_handler(addr, write, rip);
+        return wait_in_handler(addr, write, fault_code(rip, sp));
     }
     let ok = linux_fault_gated(addr, write, rip);
     HOLD_GATE.fetch_sub(1, Ordering::AcqRel);
@@ -922,6 +939,21 @@ mod held_tests {
             assert_eq!(std::slice::from_raw_parts(p as *const u8, 8), b"prism5c4");
             libc::munmap(p, PAGE as usize);
         }
+    }
+
+    #[test]
+    fn a_library_functions_fault_is_counted_by_its_caller_in_this_program() {
+        let (b, e) = crate::exception::host_image();
+        assert!(b != 0, "this program's image is found");
+        let ours = b + (e - b) / 2;
+        let stack = [ours, 0];
+        let sp = stack.as_ptr() as u64;
+        let lib = 0x7f00_0000_1234;
+        assert_eq!(fault_code(lib, sp), ours, "memcpy's caller");
+        assert_eq!(fault_code(ours + 8, sp), ours + 8, "our own instruction");
+        let other = [0x7f00_0000_9999u64, 0];
+        assert_eq!(fault_code(lib, other.as_ptr() as u64), lib, "no caller of ours on top");
+        assert_eq!(fault_code(lib, 0), lib);
     }
 
     /// Faults posted from handlers come out of `take_held` in order, with their details, and

@@ -1,6 +1,56 @@
-// Loader diagnostics use raw addresses for host frames until an ELF/DWARF symbolizer is wired.
+/// This program's own code: [start, end) of its file's mappings (the load base by `dladdr` of a
+/// function of it, the end from `/proc/self/maps` on Linux). (0, 0) where it can't be told. Until
+/// 2026-12-23 always (0, 0): every fault of our own code counted as 'other code' (front end 4's
+/// releases, the arming census) and was named by a bare address no one could resolve.
 pub fn host_image() -> (u64, u64) {
-    (0, 0)
+    *IMAGE.get_or_init(|| {
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(host_image as *const libc::c_void, &mut info) } == 0 || info.dli_fname.is_null() {
+            return (0, 0);
+        }
+        let base = info.dli_fbase as u64;
+        let file = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        image_end(&maps, base, &file).map_or((0, 0), |end| (base, end))
+    })
+}
+
+static IMAGE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+/// `host_image` if it was found already, else (0, 0): for signal handlers, which may not look.
+pub fn host_image_known() -> (u64, u64) {
+    IMAGE.get().copied().unwrap_or((0, 0))
+}
+
+/// The end of the mappings of `file` from `base` on, in a `/proc/self/maps` text (the program's
+/// path there may be the full one where `dladdr` gave the one it was started by).
+fn image_end(maps: &str, base: u64, file: &str) -> Option<u64> {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    maps.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let range = f.next()?;
+            let path = f.nth(4)?;
+            let (a, b) = range.split_once('-')?;
+            let (a, b) = (u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?);
+            (a >= base && path.rsplit('/').next() == Some(name)).then_some(b)
+        })
+        .max()
+}
+
+#[cfg(test)]
+#[test]
+fn the_programs_own_code_is_its_image() {
+    let maps = "55d0aa000000-55d0aa100000 r--p 00000000 08:02 1234 /data/bins/prism5-vk-x\n55d0aa100000-55d0ab000000 r-xp 00100000 08:02 1234 /data/bins/prism5-vk-x\n55d0ab000000-55d0ab100000 rw-p 00000000 00:00 0 \n7f0000000000-7f0000100000 r-xp 00000000 08:02 99 /usr/lib/libc.so.6\n";
+    assert_eq!(image_end(maps, 0x55d0_aa00_0000, "./prism5-vk-x"), Some(0x55d0_ab00_0000));
+    assert_eq!(image_end(maps, 0x55d0_aa00_0000, "other"), None);
+    let (b, e) = host_image();
+    let here = the_programs_own_code_is_its_image as usize as u64;
+    assert!(b != 0 || !cfg!(target_os = "linux"), "found on Linux");
+    if b != 0 {
+        assert!((b..e).contains(&here), "{b:#x}..{e:#x} holds {here:#x}");
+        assert_eq!(host_symbol(here), format!("prism5+{:#x}", here - b));
+    }
 }
 
 pub fn describe_guest(addr: u64) -> String {
@@ -9,16 +59,23 @@ pub fn describe_guest(addr: u64) -> String {
 pub fn frame_label(addr: u64) -> String {
     describe_guest(addr)
 }
+/// A host address: in this program, its offset (`addr2line -e <the binary> <offset>` names it:
+/// its own functions are not exported, so `dladdr` would name a wrong neighbour); elsewhere the
+/// library's symbol, or the library and the offset.
 pub fn host_symbol(addr: u64) -> String {
+    let (b, e) = host_image();
+    if (b..e).contains(&addr) {
+        return format!("prism5+{:#x}", addr - b);
+    }
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-    if unsafe { libc::dladdr(addr as _, &mut info) } != 0 && !info.dli_sname.is_null() {
-        format!(
-            "{}+{:#x}",
-            unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy(),
-            addr.saturating_sub(info.dli_saddr as u64)
-        )
+    if unsafe { libc::dladdr(addr as _, &mut info) } == 0 {
+        return format!("host {addr:#x}");
+    }
+    let lib = if info.dli_fname.is_null() { "?".into() } else { unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().rsplit('/').next().unwrap_or("?").to_string() };
+    if !info.dli_sname.is_null() {
+        format!("{lib}:{}+{:#x}", unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy(), addr.saturating_sub(info.dli_saddr as u64))
     } else {
-        format!("host {addr:#x}")
+        format!("{lib}+{:#x}", addr.saturating_sub(info.dli_fbase as u64))
     }
 }
 pub fn host_line(_addr: u64) -> Option<String> {
