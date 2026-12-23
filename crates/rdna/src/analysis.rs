@@ -658,6 +658,16 @@ pub struct Plan {
     /// further user data: `Prov::User(user_sgprs + i)` is `flats[i]`. Whoever resolves the plan
     /// gets their values from the vertex program and its user data, or leaves them out.
     pub flats: Vec<crate::flat::FlatField>,
+    /// The program can run an instruction twice: a branch back (to its own pc or an earlier one),
+    /// or a computed jump or call (`s_setpc_b64`, `s_swappc_b64`), which could lead anywhere.
+    /// Without one every invocation ends after at most one pass over the code, whatever the
+    /// memory it reads holds (`may_loop`).
+    pub may_loop: bool,
+}
+
+/// Whether `code` can run an instruction twice (`Plan::may_loop`).
+pub fn may_loop(code: &[Inst]) -> bool {
+    code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc) || i.base_name().is_some_and(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")))
 }
 
 impl Plan {
@@ -1818,7 +1828,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
     }
     // Final pass over reachable blocks with their converged entry states.
-    let mut plan = Plan { words, flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+    let mut plan = Plan { words, flats: std::mem::take(&mut scratch.flats), may_loop: may_loop(code), ..Plan::default() };
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
@@ -2829,6 +2839,28 @@ mod tests {
         // s_getpc_b64 is at pc 0xc: the next instruction's offset.
         let pc = Ptr::Pc(0xc + 4);
         assert_eq!(r.dwords, vec![Prov::PtrLo(pc.clone(), 0x474), Prov::PtrHi(pc, 0x474), Prov::Const(16), Prov::Const(0x1000_5004)]);
+    }
+
+    /// `may_loop`: a branch back (to an earlier pc or its own) or a computed jump; branches forward
+    /// only, like an emitter's 'skip this lane', are no loop.
+    #[test]
+    fn a_program_may_loop_only_with_a_branch_back_or_a_computed_jump() {
+        // s_cbranch_scc0 +1; s_nop 0; s_endpgm: forward only.
+        let forward = crate::decode_program(&[0xbf84_0001, 0xbf80_0000, 0xbf81_0000]).unwrap();
+        assert!(!may_loop(&forward));
+        assert!(!analyze(&forward, 0, 0).may_loop);
+        // s_nop 0; s_cbranch_scc0 -2 (back to the s_nop); s_endpgm.
+        let back = crate::decode_program(&[0xbf80_0000, 0xbf84_fffe, 0xbf81_0000]).unwrap();
+        assert_eq!(back[1].branch_target(), Some(0));
+        assert!(may_loop(&back));
+        assert!(analyze(&back, 0, 0).may_loop);
+        // s_branch -1: to itself.
+        let own = crate::decode_program(&[0xbf82_ffff, 0xbf81_0000]).unwrap();
+        assert!(may_loop(&own));
+        // s_setpc_b64 s[0:1]: wherever s[0:1] leads.
+        let jump = crate::decode_program(&[0xbe80_2000, 0xbf81_0000]).unwrap();
+        assert_eq!(jump[0].base_name(), Some("s_setpc_b64"));
+        assert!(may_loop(&jump));
     }
 
     /// A global load whose base is a lane's value: no error, no binding (the translation reads

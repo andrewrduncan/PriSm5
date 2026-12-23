@@ -6277,16 +6277,19 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
 /// write through a V# that is only known when the program runs (`Resource::runtime`) by a
-/// program that also uses atomics.
+/// program that also uses atomics and can loop.
 ///
 /// Such writes go through the guest page table; the executor does not learn their range, so a
 /// dispatch with one counts as touching unknown memory (`runtime_writes`): no barrier around it
 /// is skipped. Its pages are not marked as the GPU's. Programs that store this way and use no
 /// atomics run: a tiled lighting pass that also sets a byte flag through a V# from a per-volume
-/// record (while it was refused, every lit tile stayed black). The ones with atomics stay
-/// refused, the case the guard was made for: a ray-tracing library's bounding-box refit (counts
-/// arrivals with atomics, walks up a tree other dispatches made) looped without end and the
-/// device was lost (Galactic Racer, Ratchet). Each refusal is logged once with the program's
+/// record (while it was refused, every lit tile stayed black). So do the ones with atomics that
+/// cannot loop (`Plan::may_loop`: no branch back, no computed jump), which end whatever memory
+/// they read: a particle emitter takes a slot with an atomic add and stores the new particle
+/// there. The ones with atomics and a loop stay refused, the case the guard was made for: a
+/// ray-tracing library's bounding-box refit (counts arrivals with atomics, walks up a tree
+/// other dispatches made) looped without end and the device was lost (Galactic Racer, Ratchet).
+/// Each refusal is logged once with the program's
 /// address and counted (`RUNTIME_WRITES`). `DS_RUNTIME_BUFFER_WRITES=1` runs those too
 /// (development).
 fn refused(plan: &Plan) -> Option<String> {
@@ -6307,16 +6310,16 @@ fn refused(plan: &Plan) -> Option<String> {
     let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
     let on = *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1"));
     let atomics = plan.resources.iter().any(|r| r.atomic);
-    if on || !atomics {
+    if on || !atomics || !plan.may_loop {
         RUNTIME_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     RUNTIME_WRITES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(format!("resource {i} is written through a descriptor only known when the program runs, and the program uses atomics"))
+    Some(format!("resource {i} is written through a descriptor only known when the program runs, and the program uses atomics and can loop"))
 }
 
 /// Translations with writes through a V# only known when the program runs (`refused`): [run,
-/// refused for their atomics].
+/// refused for their atomics in a program that can loop].
 pub(crate) static RUNTIME_WRITES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The program writes through a V# only known when it runs: where, the executor does not learn.
@@ -6326,7 +6329,7 @@ pub(crate) fn runtime_writes(plan: &Plan) -> bool {
 
 #[cfg(test)]
 #[test]
-fn a_runtime_written_buffer_refuses_only_a_program_with_atomics() {
+fn a_runtime_written_buffer_refuses_only_a_program_with_atomics_and_a_loop() {
     use rdna::analysis::{Prov, ResKind, Resource, TableLayout};
     let res = |runtime: bool, written: bool, atomic: bool| Resource { kind: ResKind::Buffer, dwords: vec![Prov::Const(0); 4], written, read: !written || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime, open: false, picked: false };
     let mut plan = Plan::default();
@@ -6337,9 +6340,13 @@ fn a_runtime_written_buffer_refuses_only_a_program_with_atomics() {
     }
     // A lighting pass's byte flag: it runs.
     assert_eq!(refused(&plan), None);
-    // With a counter anywhere in the program (a tree refit's arrivals): refused.
+    // With a counter anywhere in the program but no loop (an emitter's slot): it runs.
     plan.resources.push(res(false, true, true));
+    assert_eq!(refused(&plan), None);
+    // With a counter and a loop (a tree refit's arrivals, walking up the tree): refused.
+    plan.may_loop = true;
     assert!(refused(&plan).is_some_and(|w| w.contains("atomics")));
+    plan.may_loop = false;
     // Read-only through such a V#: neither refused nor a write.
     plan.resources = vec![res(true, false, false)];
     assert!(!runtime_writes(&plan));

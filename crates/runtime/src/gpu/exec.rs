@@ -29291,14 +29291,14 @@ pub fn pool_chain_line() -> String {
 }
 
 /// `shaders::refused`'s translations with writes through a V# only known when the program runs:
-/// run, and refused for their atomics.
+/// run, and refused for their atomics and a loop.
 fn runtime_writes_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let [run, refused] = [0, 1].map(|i| super::shaders::RUNTIME_WRITES[i].load(Relaxed));
     if run + refused == 0 {
         return String::new();
     }
-    format!("    programs writing through a descriptor only known when they run: {run} translations run (barriers kept around them), {refused} refused for their atomics\n")
+    format!("    programs writing through a descriptor only known when they run: {run} translations run (barriers kept around them), {refused} refused for their atomics and a loop\n")
 }
 
 /// Status line of the buffers over a whole heap read through the guest page table
