@@ -1200,7 +1200,7 @@ pub mod history {
     }
 
     /// The guest return addresses on the calling thread's guest stack (words pointing into
-    /// executable guest mappings, the first 8), as mapping name + offset.
+    /// executable guest mappings, the first 24), as mapping name + offset.
     pub fn caller() -> String {
         let words = stack_words();
         if words.is_empty() {
@@ -1210,7 +1210,7 @@ pub mod history {
         let found: Vec<String> = words.iter().filter_map(|&w| {
             let v = m.find(w)?;
             (v.prot & crate::mem::PROT_CPU_EXEC != 0).then(|| format!("{}+{:#x}", v.name, w - v.start))
-        }).take(8).collect();
+        }).take(24).collect();
         if found.is_empty() { "no return address found".into() } else { found.join(" <- ") }
     }
 
