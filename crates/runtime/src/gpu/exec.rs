@@ -23522,6 +23522,26 @@ impl Exec {
         }
     }
 
+    /// `flush` waiting at most `max` for its batches (a frame capture's boundary,
+    /// `capture::BOUNDARY_WAIT`); whether they completed. Past `max` they stay in flight and
+    /// tracked: the batches may wait on the GPU for another queue whose command processor waits
+    /// for commands this one records only after the wait, so an unbounded wait would stop the
+    /// title. A deferred executor stops its chunk as `flush` does.
+    pub fn flush_bounded(&mut self, max: std::time::Duration) -> bool {
+        if self.deferred {
+            self.flush();
+            return true;
+        }
+        self.await_next = true;
+        self.submit_for("capture boundary");
+        self.await_next = false;
+        let done = wait_done_for(self.last_seq, max);
+        if done {
+            self.inflight.clear();
+        }
+        done
+    }
+
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
     /// `flush_if_writes` would wait for is submitted, not waited for.
     pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {

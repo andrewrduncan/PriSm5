@@ -6448,6 +6448,21 @@ impl Cp {
         }
     }
 
+    /// `sync` at a frame capture's boundary (flip `n`), waiting at most
+    /// `capture::BOUNDARY_WAIT`: past it the capture goes on and its file says the frame's
+    /// GPU work was not complete there (`capture::note_boundary_early`). The sync stays owed.
+    fn capture_sync(&mut self, n: u64) {
+        let Some(e) = self.exec.as_mut() else {
+            self.fence_pending = false;
+            return;
+        };
+        if e.flush_bounded(super::capture::BOUNDARY_WAIT) {
+            self.fence_pending = false;
+        } else {
+            super::capture::note_boundary_early(n, &self.name);
+        }
+    }
+
     /// A memory copy that would be deferred behind earlier GPU work, done by the GPU in order
     /// with it (`Exec::gpu_cp_copy`); false: take the CPU path. (`DS_GPU_DMA=0`: always.)
     fn gpu_cp_copy(&mut self, dst: u64, src: u64, bytes: u64) -> bool {
@@ -9901,7 +9916,7 @@ impl Cp {
             }
             self.recheck_dropped();
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-            if super::capture::needs_boundary_sync(n) { self.sync(); }
+            if super::capture::needs_boundary_sync(n) { self.capture_sync(n); }
             note_flip_clock();
             super::capture::on_flip(n);
             if !self.compute {

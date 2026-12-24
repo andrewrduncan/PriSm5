@@ -8,7 +8,7 @@ use super::cp::{Cp, Space};
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Flip number at which to start capturing (u64::MAX = not armed).
 static ARMED: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -16,6 +16,78 @@ static SCENE_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
 
 pub fn completed_flip() -> u64 { COMPLETED.load(Ordering::Acquire) }
+
+/// How long a capture waits for the GPU at its boundaries and before each readback. The
+/// graphics queue's batches it waits for can wait on the GPU for another queue whose command
+/// processor waits, in turn, for commands of the next frame, which the graphics thread records
+/// only after the capture lets it go: an unbounded wait never ends and the title stops (a
+/// title's frame on Linux and Windows, 2026-12-24). Past it the capture goes on without the
+/// wait and its file says so.
+pub const BOUNDARY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the capture in progress could not wait for: the flips whose boundary passed early
+/// (`note_boundary_early`), and whether a readback found the GPU still busy, after which it
+/// reads nothing back (`gpu_quiet`). Cleared when its file is written.
+static EARLY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static READBACKS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// The capture's boundary at flip `n` passed before the GPU completed the frame's work
+/// (`Cp::capture_sync`).
+pub fn note_boundary_early(n: u64, queue: &str) {
+    crate::warn!("capture: {queue}'s work not complete {} ms after flip {n}: the capture goes on without it", BOUNDARY_WAIT.as_millis());
+    EARLY.lock().push(n);
+}
+
+/// Text in place of a readback the capture left out.
+const NOT_READ: &str = "not read back: the GPU's earlier work did not complete in time";
+
+/// Whether the graphics queue's submitted work completed within `BOUNDARY_WAIT`, so that a
+/// readback (which queues behind it) can finish. Once it did not, the capture reads nothing
+/// more back: waiting again would hold the graphics thread again. Checked before the images'
+/// lock is taken: the batches' completion may need it.
+fn gpu_quiet() -> bool {
+    if READBACKS_OFF.load(Ordering::Acquire) {
+        return false;
+    }
+    let seq = super::exec::submitted_seq();
+    if super::exec::wait_done_for(seq, BOUNDARY_WAIT) {
+        return true;
+    }
+    READBACKS_OFF.store(true, Ordering::Release);
+    crate::warn!("capture: graphics batch {seq} not complete after {} ms: no more readbacks in this capture", BOUNDARY_WAIT.as_millis());
+    false
+}
+
+/// The capture's text with what it could not wait for said after its first line: the flips in
+/// `early` whose boundary passed early, and (`off`) that readbacks were left out.
+fn with_early_note(mut text: String, early: &[u64], off: bool) -> String {
+    if early.is_empty() && !off {
+        return text;
+    }
+    let mut note = String::new();
+    for n in early {
+        let _ = writeln!(note, "# boundary not complete: flip {n}'s GPU work was still running after {} ms; readbacks may precede GPU writes", BOUNDARY_WAIT.as_millis());
+    }
+    if off {
+        let _ = writeln!(note, "# readbacks left out from the first one the GPU's work did not let finish ({NOT_READ}); render targets not dumped");
+    }
+    match text.find('\n') {
+        Some(i) => text.insert_str(i + 1, &note),
+        None => {
+            text.push('\n');
+            text.push_str(&note);
+        }
+    }
+    text
+}
+
+/// A capture's readback through the images (`gpu_quiet` first).
+fn read_images<T>(f: impl FnOnce(&mut super::images::Images) -> Result<T, String>) -> Result<T, String> {
+    if !gpu_quiet() {
+        return Err(NOT_READ.into());
+    }
+    super::images::with(f)
+}
 
 /// Async flips ordinarily leave batches queued. A diagnostic frame's boundaries must
 /// complete before target readbacks, otherwise the snapshot can precede its GPU writes.
@@ -148,7 +220,11 @@ pub fn on_flip(flip: u64) {
 fn finish(c: Capture, dumps: bool) {
     let Some(dir) = crate::run_dir() else { return };
     let path = dir.join(format!("capture-{}.txt", c.flip));
-    let _ = std::fs::write(&path, &c.text);
+    // (The targets' readback decided first, so that the file can say what it left out.)
+    let targets = dumps && super::exec::enabled() && gpu_quiet();
+    let early = std::mem::take(&mut *EARLY.lock());
+    let off = READBACKS_OFF.swap(false, Ordering::AcqRel);
+    let _ = std::fs::write(&path, with_early_note(c.text, &early, off));
     if !c.regsets.is_empty() {
         let _ = std::fs::write(dir.join(format!("regsets-{}.txt", c.flip)), c.regsets.concat());
     }
@@ -160,7 +236,7 @@ fn finish(c: Capture, dumps: bool) {
     // of the frame completed before its flip.
     let frame_targets = scene_probe || std::env::var("DS_CAPTURE_TARGETS_FRAME").ok().as_deref() == Some("1");
     let target_dir = if frame_targets { dir.join(format!("targets-{}", c.flip)) } else { dir.join("targets") };
-    let rts = if dumps && super::exec::enabled() {
+    let rts = if targets {
         super::images::with(|im| if frame_targets { im.dump_frame_targets(&target_dir, &c.targets) } else { im.dump_targets(&target_dir) })
     } else { 0 };
     crate::info!("capture: {} event(s) -> {} ({dumped} shader binaries in shaders/, {tex} texture(s) in textures/, {rts} color render target(s) plus depth/stencil in {})", c.events, path.display(), target_dir.display());
@@ -487,7 +563,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         }
         if t.width > 4096 {
             done.push((flip, t.base));
-            for (n, data) in super::images::with(|im| im.raw_incarnations(t.base)) {
+            for (n, data) in read_images(|im| Ok(im.raw_incarnations(t.base))).unwrap_or_default() {
                 let _ = std::fs::write(dir.join(format!("{flip}_{event:04}_{i:02}_{:010x}_at_{n}.raw", t.base)), data);
             }
         }
@@ -496,7 +572,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         // few, another each frame.)
         if matches!(t.ty, 13) && t.depth <= 8 {
             for l in t.base_array as u32..t.depth as u32 {
-                match super::images::with(|im| im.snapshot_layer(t, l)) {
+                match read_images(|im| im.snapshot_layer(t, l)) {
                     Ok((k, raw)) => {
                         let _ = std::fs::write(dir.join(format!("{name}_l{l}_{}x{}x{}.raw", k.width, k.height, super::images::texel_bytes(k.format))), raw);
                         let _ = writeln!(s, "      input: {name}_l{l} from its {}-layer {}-level {:?} image", k.layers, k.levels, k.format);
@@ -510,7 +586,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         }
         // (A volume whole: light and fog differ by slice.)
         if t.ty == 10 {
-            match super::images::with(|im| im.snapshot_volume(t)) {
+            match read_images(|im| im.snapshot_volume(t)) {
                 Ok((k, raw)) => {
                     let _ = std::fs::write(dir.join(format!("{name}_v{}_{}x{}x{}.raw", k.layers, k.width, k.height, super::images::texel_bytes(k.format))), raw);
                     let _ = writeln!(s, "      input: {name} from its {}x{}x{} {:?} volume", k.width, k.height, k.layers, k.format);
@@ -521,15 +597,15 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
             }
             continue;
         }
-        if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
+        if let Ok((raw, w, h, texel)) = read_images(|im| im.snapshot_raw(t)) {
             let _ = std::fs::write(dir.join(format!("{name}_{w}x{h}x{texel}.raw")), raw);
         }
         for l in (1..=t.last_level).filter(|_| matches!(t.format, 5 | 11 | 20 | 36 | 71)) {
-            if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw_level(t, l)) {
+            if let Ok((raw, w, h, texel)) = read_images(|im| im.snapshot_raw_level(t, l)) {
                 let _ = std::fs::write(dir.join(format!("{name}_m{l}_{w}x{h}x{texel}.raw")), raw);
             }
         }
-        let note = match super::images::with(|im| im.snapshot(t)) {
+        let note = match read_images(|im| im.snapshot(t)) {
             Ok((rgba, w, h, stats)) => {
                 let _ = std::fs::write(dir.join(format!("{name}.png")), super::png::encode(w, h, &rgba));
                 stats.map(|x| format!(" ({x})")).unwrap_or_default()
@@ -715,7 +791,7 @@ fn texel_hex(b: &[u8]) -> String {
 /// when unchanged and `only_changes`).
 fn watch_image(t: &super::desc::Tsharp, x: u32, y: u32, only_changes: bool) -> Option<String> {
     let (sx, sy) = scaled(x, y, t.width, t.height);
-    let (now, w, h, fmt) = super::images::with(|im| im.texel_of(t, sx, sy)).ok()?;
+    let (now, w, h, fmt) = read_images(|im| im.texel_of(t, sx, sy)).ok()?;
     let mut g = LAST_PIXEL.lock();
     let before = g.get_or_insert_with(Default::default).insert(t.base, now.clone());
     match before {
@@ -769,7 +845,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
     if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
         let (x, y) = scaled(x, y, s.width, s.height);
         if x < s.width && y < s.height {
-            if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
+            if let Ok((raw, fmt)) = read_images(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
                 Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, x, y)?, t.key.format))
             }) {
@@ -780,7 +856,7 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let (x, y) = scaled(x, y, d.width, d.height);
         if x < d.width && y < d.height {
-            if let Ok(raw) = super::images::with(|im| -> Result<Vec<u8>, String> {
+            if let Ok(raw) = read_images(|im| -> Result<Vec<u8>, String> {
                 let t = im.target(&d)?;
                 im.read_back_texel(t.image, t.key.format, super::hal::Aspects::DEPTH, x, y)
             }) {
@@ -811,7 +887,7 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
     if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
         let dir = crate::run_dir()?.join("draws");
         let _ = std::fs::create_dir_all(&dir);
-        let r = super::images::with(|im| -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
+        let r = read_images(|im| -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
             let t = im.target(&s)?;
             let raw = im.read_back(t.image, t.key.format, t.key.width, t.key.height)?;
             Ok((raw, t.key.width, t.key.height, t.key.format))
@@ -852,7 +928,7 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
         }
     }
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
-        let r = super::images::with(|im| -> Result<Vec<u8>, String> {
+        let r = read_images(|im| -> Result<Vec<u8>, String> {
             let t = im.target(&d)?;
             im.read_back_aspect(t.image, t.key.format, super::hal::Aspects::DEPTH, t.key.width, t.key.height)
         });
@@ -900,7 +976,7 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
         }
     }
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::has_stencil(d.format)) {
-        let r = super::images::with(|im| -> Result<Vec<u8>, String> {
+        let r = read_images(|im| -> Result<Vec<u8>, String> {
             let t = im.target(&d)?;
             im.read_back_aspect(t.image, t.key.format, super::hal::Aspects::STENCIL, t.key.width, t.key.height)
         });
@@ -1056,10 +1132,13 @@ pub fn draw(cp: &Cp, what: &str) {
                 if super::exec::enabled() {
                     for r in p.resources.iter() {
                         if let super::shaders::Resolved::Image(t) = r {
+                            // (The zero share reads the image back: `gpu_quiet` first.)
+                            let stats = zero_stats() && gpu_quiet();
                             let d = super::images::with(|im| {
                                 let d = im.describe(t);
-                                match zero_stats().then(|| im.gpu_zero_stats(t)).flatten() {
+                                match stats.then(|| im.gpu_zero_stats(t)).flatten() {
                                     Some(z) => format!("{d}; {z}"),
+                                    None if zero_stats() && !stats => format!("{d}; zero share {NOT_READ}"),
                                     None => d,
                                 }
                             });
@@ -1320,13 +1399,13 @@ pub fn dispatch(cp: &Cp, what: &str) {
                     let name = format!("{}_{:04}_{:010x}_{:010x}.png", c.flip, c.events, p.addr, t.base);
                     if buffer_dump_limit(p.addr).is_some() || !only.is_empty() {
                         // Raw texels as well (mip 0, layer 0; e.g. probed values).
-                        if let Ok((raw, w, h, texel)) = super::images::with(|im| im.snapshot_raw(t)) {
+                        if let Ok((raw, w, h, texel)) = read_images(|im| im.snapshot_raw(t)) {
                             let _ = std::fs::write(dir.join(name.replace(".png", &format!("_{w}x{h}x{texel}.raw"))), raw);
                         }
                     }
                     // The watched pixel (scaled from the presented image's size).
                     let watch = watched.and_then(|(x, y)| watch_image(t, x, y, false));
-                    let r = super::images::with(|im| im.snapshot(t));
+                    let r = read_images(|im| im.snapshot(t));
                     match r {
                         Ok((rgba, w, h, stats)) => {
                             let _ = std::fs::write(dir.join(&name), super::png::encode(w, h, &rgba));
@@ -1365,3 +1444,33 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
     }
 }
+
+#[cfg(test)]
+mod bounded_wait_tests {
+    use super::*;
+
+    #[test]
+    fn an_early_boundary_is_said_after_the_first_line() {
+        let text = "# frame after flip 7\ndispatch #1\n".to_string();
+        assert_eq!(with_early_note(text.clone(), &[], false), text);
+        let t = with_early_note(text, &[7, 8], true);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], "# frame after flip 7");
+        assert!(lines[1].starts_with("# boundary not complete: flip 7's") && lines[2].starts_with("# boundary not complete: flip 8's"));
+        assert!(lines[3].starts_with("# readbacks left out") && lines[3].contains(NOT_READ));
+        assert_eq!(lines[4], "dispatch #1");
+        // (A text of one line without its newline: the note follows it.)
+        assert_eq!(with_early_note("# x".into(), &[], true).lines().count(), 2);
+    }
+
+    #[test]
+    fn readbacks_stay_off_once_the_gpu_was_late() {
+        // Nothing submitted: the GPU's work is complete and readbacks go ahead.
+        assert!(super::super::exec::submitted_seq() > 0 || gpu_quiet());
+        READBACKS_OFF.store(true, Ordering::Release);
+        assert!(!gpu_quiet());
+        assert_eq!(read_images(|_| Ok(1)), Err(NOT_READ.to_string()));
+        READBACKS_OFF.store(false, Ordering::Release);
+    }
+}
+
