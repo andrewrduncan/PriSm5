@@ -1275,7 +1275,7 @@ fn ps_dump(p: &Prepared, reg: &dyn Fn(u32) -> u32) {
 /// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
 /// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
-    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
+    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed) || super::super::history::on()
 }
 
 pub fn toggle_skip_vs(addr: u64) -> bool {
@@ -4716,6 +4716,9 @@ impl Exec {
             }
             if k == 1 && PS_DUMP_ANY.load(Ordering::Relaxed) {
                 ps_dump(p, &|r| reg(r));
+            }
+            if k == 1 && super::super::history::on() {
+                super::super::history::note('p', p.addr, self.last_seq, &p.resources);
             }
             if super::super::depthlist::on() {
                 let mut what = String::new();

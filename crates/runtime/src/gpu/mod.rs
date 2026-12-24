@@ -3126,6 +3126,7 @@ pub mod pipeuse;
 pub mod lockstat;
 pub mod backend;
 pub mod depthlist;
+pub mod history;
 pub mod exec;
 
 /// Whether a GPU import may cover guest [base, base+len) (`exec`).

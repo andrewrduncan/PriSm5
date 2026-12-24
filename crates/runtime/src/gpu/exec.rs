@@ -29532,6 +29532,9 @@ impl Exec {
         if !self.stopped {
             self.sync_depth_feeds(&p);
         }
+        if !self.stopped && super::history::on() {
+            super::history::note('c', p.addr, self.last_seq, &p.resources);
+        }
         if !self.stopped && super::depthlist::on() {
             let mut what = String::new();
             for (i, r) in p.resources.iter().enumerate() {

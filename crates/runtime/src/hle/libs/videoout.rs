@@ -1155,6 +1155,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
 #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     crate::gpu::depthlist::flush();
+    crate::gpu::history::flip(flip);
     let probe = {
         let mut g = PROBE.lock();
         let r = *g;
