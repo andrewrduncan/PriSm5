@@ -1161,7 +1161,10 @@ pub mod history {
     pub(super) fn note(what: &'static str, va: u64, size: u64, other: u64) {
         let batches = (crate::gpu::exec::submitted_seq(), crate::gpu::exec::completed_seq());
         if traced(va, size) || (other != 0 && traced(other, size)) {
-            let by = CURRENT.with(|c| c.get()).and_then(|id| CALLERS.lock().get(&id).cloned()).unwrap_or_else(|| format!("thread {}: {}", std::thread::current().name().unwrap_or("?"), caller()));
+            let (by, saved) = CURRENT.with(|c| c.get()).and_then(|id| CALLERS.lock().get(&id).cloned()).unwrap_or_else(|| (format!("thread {}: {}", std::thread::current().name().unwrap_or("?"), caller()), saved_words()));
+            // (An unmap of 1 MiB or more also names the words saved below each return address: the
+            // callers' registers their callees pushed, e.g. the object a release works on.)
+            let by = if what.starts_with("unmap") && size >= 1 << 20 { format!("{by}; saved below each return address: {saved}") } else { by };
             crate::info!("amm trace: flip {} {what} {va:#x}+{size:#x}{} (batch {} submitted, {} completed); submitted by {by}", crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), if other == 0 { String::new() } else { format!(" with {other:#x}") }, batches.0, batches.1);
         }
         let mut g = OPS.lock();
@@ -1176,14 +1179,14 @@ pub mod history {
         static CURRENT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     }
     /// Who submitted each AMM submission, while the trace is on (`submitted`); the newest 4096.
-    static CALLERS: Mutex<std::collections::BTreeMap<u32, String>> = Mutex::new(std::collections::BTreeMap::new());
+    static CALLERS: Mutex<std::collections::BTreeMap<u32, (String, String)>> = Mutex::new(std::collections::BTreeMap::new());
 
     /// Notes the submitting thread and its guest return addresses for submission `id` (trace on).
     pub(super) fn submitted(id: u32) {
         if !on() {
             return;
         }
-        let who = format!("thread {}: {}", std::thread::current().name().unwrap_or("?"), caller());
+        let who = (format!("thread {}: {}", std::thread::current().name().unwrap_or("?"), caller()), saved_words());
         let mut g = CALLERS.lock();
         g.insert(id, who);
         while g.len() > 4096 {
@@ -1212,6 +1215,26 @@ pub mod history {
             (v.prot & crate::mem::PROT_CPU_EXEC != 0).then(|| format!("{}+{:#x}", v.name, w - v.start))
         }).take(24).collect();
         if found.is_empty() { "no return address found".into() } else { found.join(" <- ") }
+    }
+
+    /// For the first 12 return addresses on this thread's stack: the 6 words below each (what its
+    /// callee pushed: the caller's saved registers), as "offset: words".
+    pub fn saved_words() -> String {
+        let words = stack_words();
+        let m = crate::mem::mapping_read();
+        let mut out = Vec::new();
+        for (i, &w) in words.iter().enumerate() {
+            let Some(v) = m.find(w) else { continue };
+            if v.prot & crate::mem::PROT_CPU_EXEC == 0 {
+                continue;
+            }
+            let below: Vec<String> = words[i.saturating_sub(6)..i].iter().rev().map(|x| format!("{x:x}")).collect();
+            out.push(format!("+{:#x}: {}", w - v.start, below.join(" ")));
+            if out.len() == 12 {
+                break;
+            }
+        }
+        out.join(" | ")
     }
 
     fn on() -> bool {
