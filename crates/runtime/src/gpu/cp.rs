@@ -6519,7 +6519,14 @@ impl Cp {
 
     /// Completes recorded GPU work (at synchronization points: the CP waits
     /// for shader work only where the packet stream asks it to).
+    #[track_caller]
     fn sync(&mut self) {
+        self.sync_for("");
+    }
+
+    /// `sync`, naming in the hitch report what the CPU waits to do.
+    #[track_caller]
+    fn sync_for(&mut self, why: &'static str) {
         self.fence_pending = false;
         if let Some(e) = self.exec.as_mut() {
             if e.busy() {
@@ -6527,7 +6534,11 @@ impl Cp {
                 SYNC_BY_OPCODE[k].fetch_add(1, Ordering::Relaxed);
                 e.flush_what = (self.cur_opcode as u64, 0, 0);
             }
-            e.flush();
+            if why.is_empty() {
+                e.flush();
+            } else {
+                e.flush_for(why);
+            }
         }
     }
 
@@ -9216,7 +9227,7 @@ impl Cp {
         }
         // (Held work: the effect ends the stretch, and the packet runs again after it.)
         if self.held.is_none() {
-            self.sync();
+            self.sync_for("GDS to memory");
         }
         false
     }
@@ -9235,9 +9246,16 @@ impl Cp {
         if dst_sel == 1 && !das {
             // Into GDS: now, after this queue's earlier GPU work (the shaders after it read it).
             let n = if daic { 1 } else { (bytes / 4).max(1) };
+            // From memory, both addresses counting up: copied by the GPU in order, no wait.
+            // (`DS_GDS_LOAD=1`: measurement; Madden's counter loads, near its device loss.)
+            if gds_load_on() && matches!(src_sel, 0 | 3) && !sas && !saic && !daic && valid(src, 4 * n) && self.held.is_none() && self.past_wait.is_none() {
+                if self.exec.as_mut().is_some_and(|e| e.gds_load(dst, src, 4 * n)) {
+                    return;
+                }
+            }
             // (From GDS: what the shaders before leave there.)
             if src_sel == 1 && !sas && self.exec.as_ref().is_some_and(|e| e.busy()) {
-                self.sync();
+                self.sync_for("GDS to GDS");
             }
             let words: Vec<u32> = match src_sel {
                 2 => vec![src as u32; n as usize],
@@ -9258,7 +9276,7 @@ impl Cp {
                 return;
             }
             if self.exec.as_ref().is_some_and(|e| e.busy()) {
-                self.sync();
+                self.sync_for("into GDS");
             }
             if daic {
                 gds_write(dst, *words.last().unwrap_or(&0));
@@ -10562,6 +10580,14 @@ mod whole_run_tests {
 /// The first 32 CP copies with a register or GDS end are logged with their
 /// operands (a title's queues that pass values through GDS or registers:
 /// which labels and counters they touch).
+/// `DS_GDS_LOAD=1`: DMA_DATA from memory into GDS copied by the GPU in order (`Exec::gds_load`)
+/// rather than after a drain. Off by default until checked against Madden 27's device loss (its
+/// GDS counter loads from a save slot; a stale count once lost the device).
+fn gds_load_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_GDS_LOAD").ok().as_deref() == Some("1"))
+}
+
 fn gds_note(queue: &str, packet: u64, what: impl FnOnce() -> String) {
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 32 {

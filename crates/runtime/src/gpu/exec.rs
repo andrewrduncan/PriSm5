@@ -4063,6 +4063,17 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
     out
 }
 
+/// Where a CP copy done by the GPU (`Exec::gpu_cp_copy`) can read its source: front end 2's
+/// mirror, inside its span; or, without front end 2 (Metal), the source's import
+/// (`gpu_cp_store`). Vulkan keeps the first only.
+fn cp_store_from_import_or_fe2(src: u64, bytes: u64) -> bool {
+    if super::fe2::on() {
+        super::fe2::in_span(src, bytes)
+    } else {
+        cfg!(gpu_metal)
+    }
+}
+
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
@@ -23803,6 +23814,8 @@ impl Exec {
         self.await_next = false;
         let tw = super::timeline::wait_start();
         let t = std::time::Instant::now();
+        // (A flush not given a reason names its caller in the hitch report.)
+        let caller = std::panic::Location::caller();
         wait_done(self.last_seq);
         tw.end(&self.name, || format!("wait: own batches (#{}, reason {}, stages {:x?})", self.last_seq, self.flush_why, self.sync_readers));
         super::hitch::note_since(super::hitch::Kind::GpuWait, t, || {
@@ -23811,6 +23824,9 @@ impl Exec {
                 let by = self.sync_readers;
                 format!(" at {a:#x}+{n:#x} for a {} of {:#x}/{:#x}", SYNC_NAMES.get(self.sync_why).unwrap_or(&"read"), by[0], by[1])
             });
+            if self.flush_why.is_empty() {
+                return format!("own batches for a CPU-side read (from {}:{} op {:#x})", caller.file().rsplit('/').next().unwrap_or(""), caller.line(), self.flush_what.0);
+            }
             format!("own batches for a CPU-side read ({}{of})", self.flush_why)
         });
         self.inflight.clear();
@@ -23978,6 +23994,49 @@ impl Exec {
         self.end_rendering_then_barrier();
         let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         hal::Cmd::raw(self.cmd()).update_buffer(fixed().gds, off, &data);
+        self.barrier();
+        true
+    }
+
+    /// DMA_DATA from memory into GDS done by the GPU, in order after this queue's earlier work
+    /// (which may write the source: Madden 27 saves a GDS counter to memory and loads it again
+    /// each pass), as `gds_update` writes words it was given. The source is read where shaders
+    /// see it: front end 2's mirror, or without it (Metal) its import, not under a home. False:
+    /// the CPU waits for that work and copies it (`cp::dma_data`).
+    pub fn gds_load(&mut self, off: u64, src: u64, bytes: u64) -> bool {
+        let off = off & (rdna::translate::GDS_BYTES as u64 - 1) & !3;
+        if !self.busy() || self.deferred || self.held || self.past_grow || bytes == 0 || bytes % 4 != 0 || off + bytes > rdna::translate::GDS_BYTES as u64 || sync_mode() || verify::enabled() || !self.unimported.is_empty() {
+            return false;
+        }
+        // A label held back over the source is written first, by the GPU in order before the
+        // copy (Madden 27 zeroes the counter's save slot so at a frame's end: the copy must take
+        // that zero, `cp::sync_reads`). One left to the CPU after the batch, or any other CPU
+        // action pending, would land after the copy read: the CPU path waits for it instead.
+        self.write_late_labels();
+        if !self.actions.is_empty() {
+            return false;
+        }
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        let from = if super::fe2::on() {
+            match self.fe2_place(src, bytes, false) {
+                Some((b, at, n)) if n >= bytes && !self.stopped => (b, at),
+                _ => return false,
+            }
+        } else {
+            match span(src, bytes).filter(|_| cfg!(gpu_metal) && !super::homes::overlaps(src, bytes)) {
+                Some((b, st, end)) if end >= src + bytes => (b, src - st),
+                _ => return false,
+            }
+        };
+        self.begin();
+        if !self.recording {
+            return false;
+        }
+        self.end_rendering_then_barrier();
+        hal::Cmd::raw(self.cmd()).copy_buffer(from.0, fixed().gds, &[hal::BufferCopy { src_offset: from.1, dst_offset: off, size: bytes }]);
         self.barrier();
         true
     }
@@ -25040,7 +25099,7 @@ impl Exec {
         // pass, waiting ~40 ms at times, 2026-12-17). Checked after the batch (`forward::completed`).
         let known = super::tune::forward_cp_copies() && super::forward::takes_cp(a, bytes) && self.source_settled(src, bytes);
         let words: Option<Vec<u32>> = known.then(|| (0..bytes / 4).map(|k| unsafe { std::ptr::read_volatile((src + 4 * k) as *const u32) }).collect());
-        let ok = super::fe2::on() && !self.held && !self.deferred && super::fe2::in_span(src, bytes) && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false);
+        let ok = cp_store_from_import_or_fe2(src, bytes) && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Copy(src), None, false);
         if ok {
             if let Some(w) = words {
                 self.forward_cp_write(a, w);
@@ -25060,7 +25119,7 @@ impl Exec {
     /// A CP fill of [a, a + bytes) with the dword `v` that follows earlier GPU work, performed as
     /// `gpu_cp_copy`'s copies are. False: not possible here.
     pub fn gpu_cp_fill(&mut self, a: u64, v: u32, bytes: u64) -> bool {
-        bytes % 4 == 0 && super::fe2::on() && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Fill(v), None, false)
+        bytes % 4 == 0 && (super::fe2::on() || cfg!(gpu_metal)) && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Fill(v), None, false)
     }
 
     /// Readers of `a` take `words`, which the GPU has just been recorded to store there
@@ -25201,6 +25260,12 @@ impl Exec {
         }
         let from = match what {
             CpData::Words(_) | CpData::Fill(_) => None,
+            // (Without front end 2, Metal: the source's import, where earlier GPU writes landed;
+            // not under a home, whose copy in video memory may be newer.)
+            CpData::Copy(src) if !super::fe2::on() => match span(src, bytes).filter(|_| !super::homes::overlaps(src, bytes)) {
+                Some((b, st, end)) if end >= src + bytes => Some((b, src - st)),
+                _ => return false,
+            },
             CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
@@ -26961,7 +27026,8 @@ impl Exec {
 
     /// The reason the next flush has (a deferred executor's stop statistics).
     #[track_caller]
-    fn flush_for(&mut self, why: &'static str) {
+    #[track_caller]
+    pub(super) fn flush_for(&mut self, why: &'static str) {
         self.flush_why = why;
         self.flush();
         self.flush_why = "";
