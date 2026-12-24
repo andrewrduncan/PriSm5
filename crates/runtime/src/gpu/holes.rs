@@ -134,11 +134,37 @@ pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
     n
 }
 
-/// `mapped_behind` from the guest's mapping table.
-pub fn guest_mapped_behind(run_end: u64, end: u64) -> bool {
+thread_local! {
+    /// `guest_mapped_behind`'s answers by (run end, end) while the mappings (`generation`) stand:
+    /// a binding cut short that isn't switched asks again at every bind, mostly 'no' (R3).
+    static BEHIND: std::cell::RefCell<((u64, u64), HashMap<(u64, u64), bool>)> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
+}
+
+/// `mapped_behind` from the guest's mapping table; kept per thread while the mappings
+/// (`generation`) stand.
+pub fn guest_mapped_behind(run_end: u64, end: u64, generation: (u64, u64)) -> bool {
+    if let Some(v) = BEHIND.with(|c| {
+        let c = c.borrow();
+        if c.0 == generation { c.1.get(&(run_end, end)).copied() } else { None }
+    }) {
+        return v;
+    }
     use crate::mem::VmaKind;
     let st = crate::mem::mapping_read();
-    mapped_behind(run_end, end, st.starting_in(run_end, end).map(|v| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0)))
+    let v = mapped_behind(run_end, end, st.starting_in(run_end, end).map(|v| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0)));
+    drop(st);
+    remember_behind(run_end, end, generation, v);
+    v
+}
+
+fn remember_behind(run_end: u64, end: u64, generation: (u64, u64), v: bool) {
+    BEHIND.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != generation || c.1.len() >= 4096 {
+            *c = (generation, HashMap::new());
+        }
+        c.1.insert((run_end, end), v);
+    });
 }
 
 /// Status line part ("" while none).
@@ -218,6 +244,22 @@ mod tests {
         assert_eq!(mapped_len(base, 0x40000000u64 * 32, pieces), 0x10a_0000);
         assert_eq!(mapped_len(base, 0x1000, pieces), 0x1000, "inside the first piece");
         assert_eq!(mapped_len(base, 1 << 30, pieces[1..2].iter().copied()), 0, "a reservation alone");
+    }
+
+    /// An answer holds while the mappings stand, and a change of them asks the table again.
+    #[test]
+    fn an_answer_is_kept_while_the_mappings_stand() {
+        let (run_end, end) = (0x7e57_1000_0000u64, 0x7e57_2000_0000u64);
+        remember_behind(run_end, end, (5, 1), true);
+        assert!(guest_mapped_behind(run_end, end, (5, 1)), "kept: the table isn't asked");
+        // A change of the mappings drops every answer kept under the old ones.
+        remember_behind(run_end + 0x1000, end, (6, 1), false);
+        BEHIND.with(|c| {
+            let c = c.borrow();
+            assert_eq!(c.0, (6, 1));
+            assert_eq!(c.1.get(&(run_end, end)), None, "the old answer is gone: asked again");
+            assert_eq!(c.1.get(&(run_end + 0x1000, end)), Some(&false));
+        });
     }
 
     #[test]
