@@ -2952,6 +2952,33 @@ fn put_alias<K: Eq + std::hash::Hash, P, C>(placed: &mut HashMap<K, P>, copied: 
     }
 }
 
+/// The write-back's baseline for `k` set back to `b` (as before a move), none if none.
+fn put_base_line<K: Eq + std::hash::Hash>(card_bytes: &mut HashMap<K, (u64, u64)>, k: K, b: Option<(u64, u64)>) {
+    match b {
+        Some(b) => {
+            card_bytes.insert(k, b);
+        }
+        None => {
+            card_bytes.remove(&k);
+        }
+    }
+}
+
+#[test]
+fn a_move_keeps_the_write_back_baseline() {
+    let mut m: HashMap<u32, (u64, u64)> = HashMap::default();
+    m.insert(1, (64, 0xaaaa));
+    let before = m.get(&1).copied();
+    // (What `map_insert` does in between: a baseline of the bytes now.)
+    m.insert(1, (64, 0xbbbb));
+    put_base_line(&mut m, 1, before);
+    assert_eq!(m.get(&1), Some(&(64, 0xaaaa)));
+    // None before: none after.
+    m.insert(2, (64, 0xcccc));
+    put_base_line(&mut m, 2, None);
+    assert!(!m.contains_key(&2));
+}
+
 #[test]
 fn a_block_view_stays_tied_to_its_texture_across_a_move() {
     let (mut placed, mut copied): (HashMap<u32, char>, HashMap<u32, char>) = (HashMap::default(), HashMap::default());
@@ -15210,8 +15237,14 @@ impl Images {
         // stale level over the texture's streamed pages: a title's ground in dark squares at a
         // 12 GB limit, 0.2.0's stopper 3.)
         let alias = take_alias(&mut self.placed, &mut self.copied, &key);
+        // (So does the write-back's baseline (`card_bytes`): `map_insert` takes it anew from the
+        // guest's bytes of the moment, which the CPU may have written since the image became the
+        // card's; a drop would then find them 'unchanged' and write the card's old content over
+        // them. Put back as it was, none if none. VULKAN on 2df1e69b8.)
+        let base_line = self.card_bytes.get(&key).copied();
         let made = self.remake(key, key.layers, out || big_on_small_card(&key), out);
         put_alias(&mut self.placed, &mut self.copied, key, alias);
+        put_base_line(&mut self.card_bytes, key, base_line);
         made?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.volume_guest_span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, volume, layout, mip_gens, block_gen, overwritten, writer);
