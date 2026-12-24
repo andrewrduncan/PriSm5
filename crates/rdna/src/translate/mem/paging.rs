@@ -2,10 +2,18 @@
 
 use super::*;
 
+/// The device address `at` bytes into the block whose address the program was handed
+/// ([`crate::translate::block_zero`]).
+fn in_block(tr: &mut T, base: Word, at: u64) -> R<Word> {
+    let k = tr.u64c(at);
+    e(tr.b.i_add(tr.t.u64, None, base, k))
+}
+
 /// The guest page table's device address ([`crate::translate::PT_BASE`]).
 pub(in crate::translate) fn page_table(tr: &mut T) -> R<Word> {
-    if let Some(a) = crate::translate::fixed_addresses().filter(|_| !tr.spec.pt_linear) {
-        return Ok(tr.u64c(a.table));
+    // (Under `pt_linear` the mirror's, which the header holds there.)
+    if let Some(base) = tr.base {
+        return if tr.spec.pt_linear { Ok(base) } else { in_block(tr, base, crate::translate::block_table()) };
     }
     match tr.pt_addr {
         Some(p) => Ok(p),
@@ -19,8 +27,8 @@ pub(in crate::translate) fn page_table(tr: &mut T) -> R<Word> {
 
 /// The mirror's device address, kept behind the page table's entries ([`crate::translate::PT_MIRROR`]).
 pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word> {
-    if let Some(a) = crate::translate::fixed_addresses() {
-        return Ok(tr.u64c(a.mirror));
+    if let Some(base) = tr.base {
+        return Ok(base);
     }
     let u64t = tr.t.u64;
     let off = tr.u64c(crate::translate::PT_MIRROR);
@@ -33,8 +41,8 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
 
 /// The zero page's device address (loaded once in the entry block).
 pub(in crate::translate) fn zero_page(tr: &mut T) -> R<Word> {
-    if let Some(a) = crate::translate::fixed_addresses() {
-        return Ok(tr.u64c(a.zero));
+    if let Some(base) = tr.base {
+        return in_block(tr, base, crate::translate::block_zero());
     }
     match tr.zero_addr {
         Some(z) => Ok(z),
@@ -178,7 +186,9 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let z64 = tr.u64c(0);
     if tr.spec.pt_linear {
+        let inside = mirror_holds(tr, rel, inside)?;
         let rel = e(tr.b.select(u64t, None, inside, rel, z64))?;
+        let rel = mirror_place(tr, rel)?;
         let base = match linear {
             Some(r) => {
                 let lo = tr.addr_info(r, 0)?;
@@ -231,8 +241,38 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         Some(x) => x,
         None => load_mirror_address(tr, pt)?,
     };
-    let there = e(tr.b.i_add(u64t, None, base, rel))?;
+    let at = mirror_place(tr, rel)?;
+    let there = e(tr.b.i_add(u64t, None, base, at))?;
     Ok((home, Some((flagged, there)), mapped))
+}
+
+/// Where the mirror holds the byte `rel` past the span's start, which it does hold
+/// ([`crate::translate::mirror_offset`] for programs).
+pub(in crate::translate) fn mirror_place(tr: &mut T, rel: Word) -> R<Word> {
+    use crate::translate::{MIRROR_AREAS, MIRROR_MOVED};
+    if !crate::translate::block_packed() {
+        return Ok(rel);
+    }
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let (second, moved) = (tr.u64c(MIRROR_AREAS[1].0), tr.u64c(MIRROR_MOVED));
+    let past = e(tr.b.u_greater_than_equal(b, None, rel, second))?;
+    let lower = e(tr.b.i_sub(u64t, None, rel, moved))?;
+    e(tr.b.select(u64t, None, past, lower, rel))
+}
+
+/// Whether the mirror holds the byte `rel` past the span's start (`inside`: it is in the span).
+fn mirror_holds(tr: &mut T, rel: Word, inside: Word) -> R<Word> {
+    use crate::translate::MIRROR_AREAS;
+    if !crate::translate::block_packed() {
+        return Ok(inside);
+    }
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let [(_, first), (at, second)] = MIRROR_AREAS;
+    let (first, at, second) = (tr.u64c(first), tr.u64c(at), tr.u64c(second));
+    let low = e(tr.b.u_less_than(b, None, rel, first))?;
+    let on = e(tr.b.i_sub(u64t, None, rel, at))?;
+    let high = e(tr.b.u_less_than(b, None, on, second))?;
+    e(tr.b.logical_or(b, None, low, high))
 }
 
 /// The offset in the table of the directory's entry for guest address `a`'s block (entry 0 past the

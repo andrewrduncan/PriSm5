@@ -833,12 +833,11 @@ pub mod tune {
     /// programs. 0: as the environment's switches say. 1: every one of them off. 255: the seven
     /// measured together. 1023: those and the experiment `DS_BUF_RUNS=3`
     /// (2 native waves, 4 native masks, 8 registers start undefined, 16 scalar reads, 32 no
-    /// SGPRs in the watchdog's record, 64 every native float part, 128 the fixed addresses,
+    /// SGPRs in the watchdog's record, 64 every native float part, 128 nothing (once the fixed addresses),
     /// 256 and 512 `DS_BUF_RUNS`; and past those eight, 1024: a store's write marks remember
     /// the map word and page of the store before, `rdna::translate::mark_runs`; 2048: the words
-    /// about a program's resources are loaded once, at its start, `rdna::translate::info_once`). The fixed
-    /// addresses need `DS_FIXED_ADDRS=1` at the start;
-    /// the bit then says whether programs use them. A program is translated and compiled anew
+    /// about a program's resources are loaded once, at its start, `rdna::translate::info_once`).
+    /// A program is translated and compiled anew
     /// the first time it is used under a set, and found again after.
     #[inline]
     pub fn tr_set() -> u32 {
@@ -3115,6 +3114,8 @@ pub mod prio;
 pub mod precache;
 pub mod snapkeep;
 pub mod fe2;
+#[cfg(gpu_vulkan)]
+pub mod block;
 pub mod mirror_probe;
 pub mod zk;
 pub mod kco;
@@ -4567,6 +4568,22 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
     s.push_str(&dmempool::line());
+    // (Start values: their pushes, with the bases and heads alone, `exec::push_translated`;
+    // scalar reads by program, `rdna::translate::scalar_reads_line`.)
+    {
+        let (b, h) = (exec::BASE_PUSHES[0].load(Ordering::Relaxed), exec::BASE_PUSHES[1].load(Ordering::Relaxed));
+        if b + h > 0 {
+            #[cfg(gpu_vulkan)]
+            let r = vk::pushkeep::REPLAYED.load(Ordering::Relaxed);
+            #[cfg(not(gpu_vulkan))]
+            let r = 0;
+            s.push_str(&format!("    start values: pushed {b} times with the bases, {h} times heads alone; {r} times again at replay (list starts, cuts, external steps)\n"));
+        }
+        let sr = rdna::translate::scalar_reads_line();
+        if !sr.is_empty() {
+            s.push_str(&format!("    {sr}\n"));
+        }
+    }
     // (A leak shows here before the limit stops the title.)
     #[cfg(target_os = "linux")]
     if let Ok(fds) = std::fs::read_dir("/proc/self/fd") {

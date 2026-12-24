@@ -647,17 +647,13 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
     use super::shaders::PrebuildTranslation;
 
     super::trcache::open_prebuild(store)?;
-    // Normal GPU setup creates the mirror before settling the fixed addresses
-    // that participate in the live translation key.
+    // Normal GPU setup creates the mirror before settling how programs reach the
+    // bases, which is part of the live translation key.
     if !super::exec::enabled() {
         return Err("--prebuild-translations requires GPU execution to be enabled".into());
     }
-    if let Some(addresses) = rdna::translate::fixed_addresses() {
-        crate::info!("translation prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
-    } else if super::fixedva::wanted()
-        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
-    {
-        return Err("translation prebuild could not establish the requested fixed addresses".into());
+    if let Some(b) = rdna::translate::base_push() {
+        crate::info!("translation prebuild: base addresses pushed (no address in the keys){}", if b.long_from_header { "; long programs read their header" } else { "" });
     } else {
         crate::info!("translation prebuild: dynamic addresses");
     }
@@ -708,17 +704,13 @@ pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize)
 
 #[cfg(unix)]
 fn init_graphics_prebuild_profile() -> Result<(), String> {
-    // Normal GPU setup creates the mirror before settling the fixed addresses
-    // that participate in the live translation key.
+    // Normal GPU setup creates the mirror before settling how programs reach the
+    // bases, which is part of the live translation key.
     if !super::exec::enabled() {
         return Err("graphics prebuild requires GPU execution to be enabled".into());
     }
-    if let Some(addresses) = rdna::translate::fixed_addresses() {
-        crate::info!("graphics prebuild: fixed addresses {:#x}/{:#x}/{:#x}", addresses.zero, addresses.table, addresses.mirror);
-    } else if super::fixedva::wanted()
-        && (super::fixedva::replay() || std::env::var("DS_FIXED_ADDRS").ok().as_deref() == Some("1"))
-    {
-        return Err("graphics prebuild could not establish the requested fixed addresses".into());
+    if let Some(b) = rdna::translate::base_push() {
+        crate::info!("graphics prebuild: base addresses pushed (no address in the keys){}", if b.long_from_header { "; long programs read their header" } else { "" });
     } else {
         crate::info!("graphics prebuild: dynamic addresses");
     }

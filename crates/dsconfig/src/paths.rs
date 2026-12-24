@@ -276,6 +276,16 @@ impl Paths {
         self.user.join("display.txt")
     }
 
+    /// The advanced settings the player chose (`advanced`).
+    pub fn advanced_file(&self) -> PathBuf {
+        self.user.join("advanced.txt")
+    }
+
+    /// Left by a start that didn't get that range (`address_range::fell_back`).
+    pub fn address_range_mark(&self) -> PathBuf {
+        self.cache.join("address-range-refused.txt")
+    }
+
     /// The keyboard and mouse layout.
     pub fn controls_file(&self) -> PathBuf {
         self.user.join("controls.txt")

@@ -59,6 +59,7 @@ use crate::gpu::vk::FreeTracked as _;
 #[cfg(gpu_vulkan)]
 use super::vk::ctx;
 use ash::vk;
+use dsconfig::address_range::AddressRange;
 use parking_lot::Mutex;
 use crate::platform::guestvm as vm;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -1729,6 +1730,44 @@ pub fn mirror() -> Option<(hal::Buffer, u64)> {
     MIRROR.get().map(|m| (m.buf, m.page))
 }
 
+/// Whether the mirror holds guest address `a` (`rdna::translate::mirror_offset`).
+#[inline]
+pub fn holds(a: u64) -> bool {
+    rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE)).is_some()
+}
+
+/// Whether it holds guest [base, base+size), in one piece.
+#[inline]
+pub fn holds_range(base: u64, size: u64) -> bool {
+    let end = base.saturating_add(size);
+    base >= MIRROR_BASE && end <= MIRROR_END && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
+}
+
+#[inline]
+fn off_of(a: u64) -> Option<u64> {
+    rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE))
+}
+
+/// The place in the mirror's buffer of guest address `a`, which it holds ([`holds`]): the only way
+/// from one to the other. (Everything counted by page goes by guest pages, `a - MIRROR_BASE`,
+/// whichever size the mirror has.)
+#[inline]
+#[track_caller]
+pub fn mirror_at(a: u64) -> u64 {
+    off_of(a).unwrap_or_else(|| panic!("guest {a:#x} is not in the mirror"))
+}
+
+/// The guest address at place `off` of the mirror's buffer.
+#[inline]
+pub fn guest_at(off: u64) -> u64 {
+    MIRROR_BASE + rdna::translate::mirror_rel(off)
+}
+
+/// The end of the last guest address the mirror holds.
+pub fn held_end() -> u64 {
+    guest_at(rdna::translate::block_zero() - 1) + 1
+}
+
 /// The mirror buffer and its sparse page size once made, residency on or
 /// not (front end 2: `fe2`).
 pub fn mirror_buffer() -> Option<(hal::Buffer, u64)> {
@@ -1756,15 +1795,17 @@ pub fn make_for_fe2() -> Result<String, String> {
 /// `make_for_fe2` with a line before and after each call (`mirror_probe::run_child`).
 pub fn make_for_fe2_noted(note: &dyn Fn(&str)) -> Result<String, String> {
     if MIRROR.get().is_none() {
-        note(&format!("mirror: making a sparse buffer of {} GiB", (MIRROR_END - MIRROR_BASE) >> 30));
-        let m = make_mirror()?;
-        note("mirror: made");
+        note("mirror: making the sparse buffer");
+        let m = make_mirror(note)?;
+        note(&format!("mirror: made, {} GiB", rdna::translate::block_zero() >> 30));
         let _ = MIRROR.set(m);
     }
     let m = MIRROR.get().ok_or("no mirror")?;
-    let at = MIRROR_END - m.page;
+    let at = held_end() - m.page;
     let data: Vec<u8> = (0..m.page).map(|i| (i * 7 + 3) as u8).collect();
-    note("mirror: binding its last page, writing it");
+    note("mirror: binding its last page");
+    back(at, m.page)?;
+    note("mirror: bound; writing it");
     upload_now(at, &data)?;
     note("mirror: reading it back");
     if readback_now(at, m.page)? != data {
@@ -1776,7 +1817,7 @@ pub fn make_for_fe2_noted(note: &dyn Fn(&str)) -> Result<String, String> {
         make_marks()?;
         note("written-bit maps: made");
     }
-    Ok(format!("mirror of {} GiB (sparse pages of {} KiB), written-bit map of {} MiB", (MIRROR_END - MIRROR_BASE) >> 30, m.page >> 10, MARK_BYTES >> 20))
+    Ok(format!("mirror of {} GiB (sparse pages of {} KiB), written-bit map of {} MiB", rdna::translate::block_zero() >> 30, m.page >> 10, MARK_BYTES >> 20))
 }
 
 /// Shared while pages are armed: mapping changes exclude it (`remap_guard`).
@@ -2079,6 +2120,7 @@ fn refill_spare(m: &Mirror) {
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
         let ta = std::time::Instant::now();
         SPARE_ALLOCATING.store(true, Release);
+        super::mirror_probe::step("mirror: allocating a block");
         let r = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) };
         SPARE_ALLOCATING.store(false, Release);
         if let Ok(mem) = r {
@@ -2299,6 +2341,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
         // `bind_queue`, 2026-11-16.)
         let t0 = std::time::Instant::now();
         let q = c.queue.lock();
+        super::mirror_probe::step("mirror: vkQueueBindSparse");
         let t1 = std::time::Instant::now();
         let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
         drop(q);
@@ -2307,6 +2350,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
         super::vk::mem_time("bind, the call", 0, t1);
         r
     };
+    super::mirror_probe::step("mirror: waiting for the bind's fence");
     let tf = std::time::Instant::now();
     let r = r.map_err(|e| format!("vkQueueBindSparse{what}: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
     super::vk::mem_time("bind, its fence", 0, tf);
@@ -2388,13 +2432,48 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 
 static MIRROR: std::sync::OnceLock<Mirror> = std::sync::OnceLock::new();
 
+/// The size this start asks for, the only one: the player's choice (`dsconfig::address_range`), or
+/// `DS_BLOCK_GIB` (84, 42 or off) over it. Read once: the separate check (`mirror_probe`), shader
+/// specs and the mirror itself all go by it.
+pub fn range() -> AddressRange {
+    static R: std::sync::OnceLock<AddressRange> = std::sync::OnceLock::new();
+    *R.get_or_init(|| range_of(std::env::var("DS_BLOCK_GIB").ok().as_deref(), || dsconfig::address_range::read(&dsconfig::paths::Paths::current())))
+}
+
+fn range_of(switch: Option<&str>, setting: impl Fn() -> AddressRange) -> AddressRange {
+    switch.and_then(AddressRange::from_key).unwrap_or_else(setting)
+}
+
+/// Leaves word for PriSm5 OS whether this start got its range (`dsconfig::address_range::fell_back`).
+pub fn note_range(got: bool) {
+    dsconfig::address_range::note_fallback(&dsconfig::paths::Paths::current(), (!got).then(range));
+}
+
+/// The block with its mirror, in the start's size ([`range`], `rdna::translate::mirror_offset`).
 #[cfg(gpu_vulkan)]
-fn make_mirror() -> Result<Mirror, String> {
-    let c = ctx();
-    if !c.sparse_buffers {
+fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
+    if !ctx().sparse_buffers {
         return Err("sparse buffers not enabled".into());
     }
-    let size = MIRROR_END - MIRROR_BASE;
+    // (Programs were handed a base without a mirror behind it: too late for one.)
+    if super::block::settled() {
+        return Err("the zero page and the page table were made before the mirror".into());
+    }
+    // (A test switch can ask for a mirror without front end 2.)
+    if range() == AddressRange::Off {
+        return Err("the graphics address range is off".into());
+    }
+    rdna::translate::set_block_packed(range() == AddressRange::Small);
+    make_mirror_sized(note).inspect_err(|_| rdna::translate::set_block_packed(false))
+}
+
+/// The mirror in the size the session's block has now.
+#[cfg(gpu_vulkan)]
+fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
+    let c = ctx();
+    let held = rdna::translate::block_zero();
+    // (Behind the mirror the zero page and the page table, reached from its address: `block`.)
+    let size = super::block::bytes();
     // (The device's own limit for all its sparse resources together, asked before the call: the
     // mirror and its written-bit maps, one or two, `make_sparse_marks`.)
     let together = size + MARK_BYTES * (1 + c.compute.is_some() as u64);
@@ -2410,51 +2489,69 @@ fn make_mirror() -> Result<Mirror, String> {
     if c.families.len() > 1 {
         bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
     }
-    let create = |at: Option<u64>| {
-        let mut info = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(at.unwrap_or(0));
-        let bi = if at.is_some() { bi.flags(bi.flags | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY).push_next(&mut info) } else { bi };
-        unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))
-    };
     // (Named before the call: a driver that fails or stops in it leaves this as the last line,
     // issue #7.)
-    crate::info!("resident: making the mirror: a sparse buffer of {} GiB, {}", size >> 30, if super::fixedva::replay() { "at its kept address (capture and replay)" } else { "at the address the driver gives" });
-    let buf = if super::fixedva::replay() {
-        use super::fixedva::{Slot, got, want};
-        let buf = create(Some(want(Slot::Mirror).1)).or_else(|e| {
-            crate::warn!("resident: the mirror not at its kept address: {e}");
-            create(Some(0))
-        })?;
-        got(Slot::Mirror, (0, unsafe { c.device.get_buffer_opaque_capture_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) }));
-        buf
-    } else {
-        create(None)?
-    };
+    crate::info!("resident: making the mirror: a sparse buffer of {} GiB, at the address the driver gives", size >> 30);
+    note(&format!("mirror: creating a sparse buffer of {} MiB, usage {:#x}", size >> 20, c.addressable(usage).as_raw()));
+    let buf = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))?;
+    note("mirror: created; asking what memory it needs");
     let req = unsafe { c.device.get_buffer_memory_requirements(buf) };
+    note(&format!("mirror: pages of {} KiB, memory types {:#x}; asking for its address", req.alignment >> 10, req.memory_type_bits));
     let Some(mem_type) = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
         unsafe { c.device.destroy_buffer(buf, None) };
         return Err("no device-local memory type for the mirror".into());
     };
-    let pages = (size / req.alignment) as usize;
+    // (By guest page, in either size.)
+    let pages = ((MIRROR_END - MIRROR_BASE) / req.alignment) as usize;
     // (Its device address too, when buffers have them: device faults name device addresses,
     // `vk::describe_address`.)
     let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
     crate::info!(
-        "resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, sparse pages of {} KiB, memory type {mem_type} of type bits {:#x}; device sparse address space {} GiB; device address {va:#x})",
-        size >> 30,
+        "resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({}{} GiB and the zero page and page table behind it, sparse pages of {} KiB, memory type {mem_type} of type bits {:#x}; device sparse address space {} GiB; device address {va:#x})",
+        if rdna::translate::block_packed() { "its two areas alone, " } else { "" },
+        held >> 30,
         req.alignment >> 10,
         req.memory_type_bits,
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
     let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
-    super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, size, None);
-    Ok(Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+    super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, held, None);
+    let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() };
+    note(&format!("mirror: at address {va:#x}; giving the zero page and the page table memory"));
+    if let Err(e) = back_tail(&m, va, note) {
+        unsafe { c.device.destroy_buffer(buf, None) };
+        return Err(e);
+    }
+    Ok(m)
+}
+
+/// Binds the zero page and the page table behind the mirror (`block`), from one allocation of their
+/// own and for good. The table is bound as one piece whose device address and place in memory agree
+/// within 2 MiB, so that the card can map it by large pages as it does an ordinary buffer's: every
+/// lookup reads it. `va`: the mirror's device address.
+#[cfg(gpu_vulkan)]
+fn back_tail(m: &Mirror, va: u64, note: &dyn Fn(&str)) -> Result<(), String> {
+    use super::block;
+    let c = ctx();
+    let t = block::tail_binds(va, m.page);
+    let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(t.bytes).memory_type_index(m.mem_type);
+    let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
+    let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai) }.map_err(|e| {
+        c.note_alloc_fail(m.mem_type, t.bytes);
+        format!("vkAllocateMemory (page table, {} MiB): {e}", t.bytes >> 20)
+    })?;
+    super::vk::track_mem(mem, Some("the page table"), std::panic::Location::caller(), t.bytes, c.is_local(m.mem_type));
+    note(&format!("mirror: {} MiB allocated from memory type {}; binding them", t.bytes >> 20, m.mem_type));
+    let binds = t.binds.map(|(at, off, n)| vk::SparseMemoryBind::default().resource_offset(at).size(n).memory(mem).memory_offset(off));
+    bind_pages_now(m, &binds, &[], " (page table)").inspect_err(|_| free_block_now(mem))
 }
 
 /// The mirror as a Metal placement-sparse buffer (pages of `SPARSE_PAGE`), its pages mapped to
 /// placement heaps of BLOCK bytes (`alloc_block_now`).
 #[cfg(gpu_metal)]
-fn make_mirror() -> Result<Mirror, String> {
+fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let size = MIRROR_END - MIRROR_BASE;
     let page = hal::metal::backend::SPARSE_PAGE;
     let buf = hal::metal::backend::sparse_buffer(size)?;
@@ -2488,7 +2585,7 @@ pub fn back(base: u64, len: u64) -> Result<(), String> {
 #[inline]
 pub fn backed_now(base: u64, len: u64) -> bool {
     let Some(m) = MIRROR.get() else { return false };
-    if len == 0 || base < MIRROR_BASE || base + len > MIRROR_END {
+    if len == 0 || !holds_range(base, len) {
         return false;
     }
     let first = (base - MIRROR_BASE) / m.page;
@@ -2613,7 +2710,7 @@ pub fn back_ahead_line() -> String {
 }
 
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
-    if base < MIRROR_BASE || base + len > MIRROR_END {
+    if !holds_range(base, len) {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
     }
     let first = (base - MIRROR_BASE) / m.page;
@@ -2668,9 +2765,9 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             // (The written-bit maps' bits of the page first, in the same bind: a page claimed
             // whose bits then found no memory was bound later without them.)
             claim_mark_page(g, m, p, &mut alloc_ns)?;
-            let (mem, off, blk) = take_page(g, m, &mut alloc_ns, false)?;
-            g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(off));
-            g.page_mem.insert(p, (blk, off));
+            let (mem, at, blk) = take_page(g, m, &mut alloc_ns, false)?;
+            g.pending.push(vk::SparseMemoryBind::default().resource_offset(mirror_at(MIRROR_BASE + p * m.page)).size(m.page).memory(mem).memory_offset(at));
+            g.page_mem.insert(p, (blk, at));
             g.claimed[w] |= bit;
         }
         Ok(())
@@ -2738,7 +2835,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         bind_ns += tb.elapsed().as_nanos() as u64;
         g.binding = false;
         for b in &binds {
-            let p = b.resource_offset / m.page;
+            let p = (guest_at(b.resource_offset) - MIRROR_BASE) / m.page;
             let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
             if r.is_ok() {
                 m.backed[w].fetch_or(bit, Ordering::AcqRel);
@@ -3120,7 +3217,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
     for &(w, bits) in &words {
         for i in 0..64u64 {
             if bits & (1 << i) != 0 {
-                unbinds.push(vk::SparseMemoryBind::default().resource_offset((w as u64 * 64 + i) * m.page).size(m.page));
+                unbinds.push(vk::SparseMemoryBind::default().resource_offset(mirror_at(MIRROR_BASE + (w as u64 * 64 + i) * m.page)).size(m.page));
             }
         }
     }
@@ -3237,7 +3334,7 @@ pub fn upload_now(at: u64, data: &[u8]) -> Result<(), String> {
     let (sbuf, smem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_SRC)?;
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
     let r = one_off(|cmd| {
-        hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[hal::BufferCopy { src_offset: 0, dst_offset: at - MIRROR_BASE, size: n }]);
+        hal::Cmd::raw(cmd).copy_buffer(sbuf, m.buf, &[hal::BufferCopy { src_offset: 0, dst_offset: mirror_at(at), size: n }]);
     });
     hal::free_buffer(sbuf, smem);
     STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
@@ -3249,7 +3346,7 @@ pub fn readback_now(at: u64, n: u64) -> Result<Vec<u8>, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let (dbuf, dmem, ptr) = hal::host_buffer(n.max(4), hal::BufUsage::TRANSFER_DST)?;
     let r = one_off(|cmd| {
-        hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: n }]);
+        hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &[hal::BufferCopy { src_offset: mirror_at(at), dst_offset: 0, size: n }]);
     });
     let out = r.map(|_| unsafe { std::slice::from_raw_parts(ptr, n as usize) }.to_vec());
     hal::free_buffer(dbuf, dmem);
@@ -3266,7 +3363,7 @@ pub fn readback_pages(pages: &[u64]) -> Result<Vec<u8>, String> {
     }
     let n = pages.len() as u64 * PAGE;
     let (dbuf, dmem, ptr) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST)?;
-    let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| hal::BufferCopy { src_offset: p - MIRROR_BASE, dst_offset: i as u64 * PAGE, size: PAGE }).collect();
+    let regions: Vec<hal::BufferCopy> = pages.iter().enumerate().map(|(i, &p)| hal::BufferCopy { src_offset: mirror_at(p), dst_offset: i as u64 * PAGE, size: PAGE }).collect();
     let r = one_off(|cmd| {
         hal::Cmd::raw(cmd).copy_buffer(m.buf, dbuf, &regions);
     });
@@ -3282,7 +3379,7 @@ pub fn init() {
     if !wanted() || MIRROR.get().is_some() {
         return;
     }
-    match make_mirror() {
+    match make_mirror(&|_| {}) {
         Ok(m) => {
             let _ = MIRROR.set(m);
         }
@@ -3290,6 +3387,11 @@ pub fn init() {
             crate::error!("resident: DS_RESIDENT=1 but no mirror: {e}");
             return;
         }
+    }
+    // (Its gather takes a page's number for its place in the mirror.)
+    if rdna::translate::block_packed() {
+        crate::warn!("resident: DS_RESIDENT needs the mirror of the whole span: off");
+        return;
     }
     ON.store(true, Ordering::Release);
     match self_test() {
@@ -3345,7 +3447,7 @@ fn self_test() -> Result<String, String> {
     unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
     r?;
     let m = MIRROR.get().ok_or("no mirror")?;
-    let at = MIRROR_END - m.page;
+    let at = held_end() - m.page;
     let data: Vec<u8> = (0..m.page).map(|i| (i * 7 + 3) as u8).collect();
     upload_now(at, &data)?;
     let back = readback_now(at, m.page)?;
@@ -4709,7 +4811,7 @@ fn release_dirty(page: u64, fault: bool) -> bool {
         (|| -> Result<(), String> {
             hal::reset(rb.cmd).map_err(|e| format!("reset: {e}"))?;
             hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
-            hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: a - MIRROR_BASE, dst_offset: 0, size: n }]);
+            hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: mirror_at(a), dst_offset: 0, size: n }]);
             hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
             hal::reset_fence(rb.fence).map_err(|e| format!("fence reset: {e}"))?;
             hal::submit(if rb.copy { hal::Queue::Copy } else { hal::Queue::Main }, &[rb.cmd], &[], &[], Some(rb.fence))?;
@@ -5130,13 +5232,13 @@ pub fn owned_line() -> String {
 /// exercised in the game: guest pages are needed).
 fn owned_self_test() -> Result<String, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
-    let at = MIRROR_END - m.page;
+    let at = held_end() - m.page;
     let data: Vec<u8> = (0..PAGE).map(|i| (i * 13 + 5) as u8).collect();
     upload_now(at, &data)?;
     let rb = readback_ctx()?;
     {
         hal::begin(rb.cmd, true).map_err(|e| format!("begin: {e}"))?;
-        hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: at - MIRROR_BASE, dst_offset: 0, size: PAGE }]);
+        hal::Cmd::raw(rb.cmd).copy_buffer(m.buf, rb.buf, &[hal::BufferCopy { src_offset: mirror_at(at), dst_offset: 0, size: PAGE }]);
         hal::end(rb.cmd).map_err(|e| format!("end: {e}"))?;
         hal::submit(if rb.copy { hal::Queue::Copy } else { hal::Queue::Main }, &[rb.cmd], &[], &[], Some(rb.fence))?;
         hal::wait_fence_done(rb.fence, 10_000_000_000).map_err(|e| format!("wait: {e}"))?;
@@ -5296,6 +5398,17 @@ pub fn one_off_now(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+
+    /// A start asks for one size: the player's, `DS_BLOCK_GIB` over it, and a value that isn't one
+    /// changes nothing. (Only the small one packs the block.)
+    #[test]
+    fn a_start_asks_for_the_players_size_alone() {
+        use AddressRange::*;
+        for set in [Large, Small, Off] {
+            assert_eq!((range_of(None, || set), range_of(Some("63"), || set)), (set, set));
+            assert_eq!((range_of(Some("84"), || set), range_of(Some("42"), || set), range_of(Some("off"), || set)), (Large, Small, Off));
+        }
+    }
 
     /// Pages of the mirror's blocks in system memory are taken after every free page in video
     /// memory, whatever the order they were freed in.

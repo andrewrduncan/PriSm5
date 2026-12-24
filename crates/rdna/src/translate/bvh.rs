@@ -321,6 +321,14 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
     let result = tr.b.variable(p_v4u, None, StorageClass::Function, Some(nothing));
     // (Values the program's function loaded do not exist here: these come as parameters.)
     (tr.pt_addr, tr.zero_addr) = (Some(pt), Some(zero));
+    // (The handed-in base too: here it is the table's address less the table's place in the block;
+    // under `pt_linear` `pt` is the block's address itself.)
+    if tr.base.is_some() && tr.spec.pt_linear {
+        tr.base = Some(pt);
+    } else if tr.base.is_some() {
+        let k = tr.u64c(super::block_table());
+        tr.base = Some(e(tr.b.i_sub(u64t, None, pt, k))?);
+    }
     if super::mirror_pages() {
         tr.mirror_addr = Some(load_mirror_address(tr, pt)?);
     }
