@@ -2242,6 +2242,7 @@ fn refill_spare(m: &Mirror) {
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
         let ta = std::time::Instant::now();
         SPARE_ALLOCATING.store(true, Release);
+        super::mirror_probe::step("mirror: allocating a block");
         let r = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Mirror) };
         SPARE_ALLOCATING.store(false, Release);
         if let Ok(mem) = r {
@@ -2463,6 +2464,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
         // `bind_queue`, 2026-11-16.)
         let t0 = std::time::Instant::now();
         let q = c.queue.lock();
+        super::mirror_probe::step("mirror: vkQueueBindSparse");
         let t1 = std::time::Instant::now();
         let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
         drop(q);
@@ -2471,6 +2473,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
         super::vk::mem_time("bind, the call", 0, t1);
         r
     };
+    super::mirror_probe::step("mirror: waiting for the bind's fence");
     let tf = std::time::Instant::now();
     let r = r.map_err(|e| format!("vkQueueBindSparse{what}: {e}")).and_then(|_| hal::wait_fence_done(fence, u64::MAX).map_err(|e| format!("bind fence: {e}")));
     super::vk::mem_time("bind, its fence", 0, tf);
