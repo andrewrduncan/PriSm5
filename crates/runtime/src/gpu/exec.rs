@@ -1160,14 +1160,17 @@ fn reap_spans() {
     maybe_evict_pipes();
     let t_images = t.elapsed();
     super::resident::maybe_unback();
+    let t_unback = t.elapsed();
     super::images::maybe_evict();
+    let t_evict = t.elapsed();
     crate::mem::retry_deferred();
     let ns = t.elapsed().as_nanos() as u64;
     REAP_NS[0].fetch_add(ns, Ordering::Relaxed);
     REAP_NS[1].fetch_max(ns, Ordering::Relaxed);
     REAP_NS[2].fetch_add(t_spans.as_nanos() as u64, Ordering::Relaxed);
     super::hitch::note_since(super::hitch::Kind::Mirror, t, || {
-        format!("freeing dropped imports {} ms, images {} ms, then unbacking, eviction and deferred decommits", t_spans.as_millis(), (t_images - t_spans).as_millis())
+        let d = t.elapsed();
+        format!("freeing dropped imports {} ms, images {} ms, unbacking {} ms, eviction {} ms, deferred decommits {} ms", t_spans.as_millis(), (t_images - t_spans).as_millis(), (t_unback - t_images).as_millis(), (t_evict - t_unback).as_millis(), (d - t_evict).as_millis())
     });
 }
 

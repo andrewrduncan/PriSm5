@@ -5152,6 +5152,50 @@ fn make_room(frame: u64, ms: u64) {
 /// driver reports here leaves it out (23.4 of the RTX 4090's 24.1 GB while
 /// others held 7.8 GB: textures of four levels, 11.8 GB, were kept and the
 /// GPU's time per frame rose as ours passed 16 GB, FINDINGS.md 2026-11-02).
+/// `maybe_evict`'s steps timed, in order: make_room; retiring; dead images; the budget, trimming
+/// and parking; the over-budget line and marks; age_out; up to evicting; evict. A pass of 10 ms or
+/// more is logged, at most every 10 s (the reaper's stalls, `exec::reap_spans`).
+struct EvictSteps {
+    t0: std::time::Instant,
+    at: std::cell::Cell<[u32; 8]>,
+}
+
+impl EvictSteps {
+    fn new() -> Self {
+        EvictSteps { t0: std::time::Instant::now(), at: std::cell::Cell::new([0; 8]) }
+    }
+    fn mark(&self, i: usize) {
+        let mut a = self.at.get();
+        a[i] = self.t0.elapsed().as_micros() as u32;
+        self.at.set(a);
+    }
+}
+
+impl Drop for EvictSteps {
+    fn drop(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let total = self.t0.elapsed().as_micros() as u64;
+        if total < 10_000 {
+            return;
+        }
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let s = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 10_000;
+        if s < LAST.load(Relaxed) + 10_000 {
+            return;
+        }
+        LAST.store(s, Relaxed);
+        let a = self.at.get();
+        let mut prev = 0u32;
+        let parts: Vec<String> = a.iter().map(|&t| {
+            let d = if t >= prev { t - prev } else { 0 };
+            if t != 0 { prev = t; }
+            format!("{}", d / 1000)
+        }).collect();
+        crate::info!("images: eviction pass {} ms, steps (ms) {}", total / 1000, parts.join("/"));
+    }
+}
+
 pub fn maybe_evict() {
     use std::sync::atomic::Ordering::Relaxed;
     if !super::tune::image_evict() {
@@ -5161,7 +5205,9 @@ pub fn maybe_evict() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + EVICT_CHECK_MS;
     let frame = super::FRAMES.load(Relaxed);
+    let st = EvictSteps::new();
     make_room(frame, ms);
+    st.mark(0);
     static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
         LAST_RETIRE.store(ms, Relaxed);
@@ -5179,6 +5225,7 @@ pub fn maybe_evict() {
             super::exec::bury_images(out);
         }
     }
+    st.mark(1);
     if ms < LAST.load(Relaxed) + EVICT_CHECK_MS {
         return;
     }
@@ -5194,6 +5241,7 @@ pub fn maybe_evict() {
             super::exec::bury_images(out);
         }
     }
+    st.mark(2);
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
     // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
@@ -5212,12 +5260,14 @@ pub fn maybe_evict() {
                 static LAST_PARK_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if ms >= LAST_PARK_LOG.load(Relaxed) + 30_000 {
                     LAST_PARK_LOG.store(ms, Relaxed);
+                    im.note_purged();
                     crate::info!("images: {}", park_line(Some(im.parked.len())));
                 }
             }
         }
     }
     // (Slab memory no image uses is free for new images; purgeable memory the OS takes back.)
+    st.mark(3);
     let used = raw_used.saturating_sub(hal::idle_image_bytes()).saturating_sub(PARKED_BYTES.load(Relaxed));
     if budget > 0 {
         let pm = used.saturating_mul(1000) / budget;
@@ -5267,7 +5317,9 @@ pub fn maybe_evict() {
         }
     }
     OVER_HIGH.store(budget > 0 && used > high, Relaxed);
+    st.mark(4);
     age_out(frame, ms, used > budget / 2);
+    st.mark(5);
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
@@ -5305,7 +5357,9 @@ pub fn maybe_evict() {
     let Some(mut g) = IMAGES.try_lock() else { return };
     let timing = CacheTiming::acquired(requested);
     let Some(im) = g.as_mut() else { return };
+    st.mark(6);
     let out = im.evict(frame, want);
+    st.mark(7);
     if limit_start(0).is_some() {
         MOVE_OUT_WANT.store(want.saturating_sub(out.1), Relaxed);
     }
@@ -15674,10 +15728,16 @@ impl Images {
         }
         let v = self.parked.values().filter(|p| p.volatile).map(|p| p.img.bytes).sum();
         PARKED_BYTES.store(v, Relaxed);
-        // (Those whose memory the OS took meanwhile, for the log.)
-        let gone: u64 = self.parked.values().filter(|p| p.volatile && <hal::B as hal::Backend>::purged(p.img.image) == Some(true)).map(|p| p.img.bytes).sum();
-        PURGED_NOW.store(gone, Relaxed);
         v
+    }
+
+    /// Notes the bytes of parked textures whose memory the OS took (`PURGED_NOW`, for the log):
+    /// a query of each one's purgeable state, so only when the line is written. Asked at every
+    /// eviction check, under the cache's lock, it took 12-25 ms there with Madden 27's ~7,500
+    /// parked textures on Metal, and the recorders waited for the lock (2026-12-24).
+    fn note_purged(&self) {
+        let gone: u64 = self.parked.values().filter(|p| p.volatile && <hal::B as hal::Backend>::purged(p.img.image) == Some(true)).map(|p| p.img.bytes).sum();
+        PURGED_NOW.store(gone, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Takes `key`'s parked texture back into the cache: false when there is none, or the OS
