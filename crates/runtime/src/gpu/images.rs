@@ -2124,54 +2124,104 @@ fn is_block(fmt: u16) -> bool {
     (169..=182).contains(&fmt)
 }
 
-/// A store to a linear (SW_LINEAR) 2D image: where its level lies in guest memory.
+/// A store to one layer of a linear (SW_LINEAR) 2D image: where its level lies in guest memory.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearStore {
     pub image: hal::Image,
-    /// The image's guest base, and its level's byte offset and bytes from there.
+    /// The image's guest base, and the byte offset and bytes of the layer's level from there.
     pub base: u64,
     pub offset: u64,
     pub bytes: u64,
     pub level: u32,
+    pub layer: u32,
     pub width: u32,
     pub height: u32,
     /// Row pitch in texels.
     pub pitch: u32,
+    /// Written back after every batch storing to it, whether or not the CPU writes its memory:
+    /// a layer's level of at most [`LINEAR_SMALL`] bytes of an array or cube.
+    pub always: bool,
 }
 
-/// The level a storage binding of T# `t` (image `image`) writes, when the image is linear,
-/// 2D, of one layer and of a format with power-of-two texels: GPU-written images live in
+/// See [`LinearStore::always`].
+const LINEAR_SMALL: u64 = 64 << 10;
+
+/// The level a storage binding of T# `t` (image `image`) writes, a store for each layer, when
+/// the image is linear, 2D (arrays and cubes too) and of a format with power-of-two texels: GPU-written images live in
 /// device images, never in guest memory, but the console's GPU writes such an image's bytes
 /// where the CPU reads them (Ratchet & Clank: Rift Apart polls a 384x216 R32F one, its
 /// occlusion depth, for a -1.0 sentinel to change), so the executor copies it back to guest
 /// memory after the batch (`Exec::linear_write_back`). Tiled images are left as they are: the
-/// GPU's own layouts, read by GPU work.
-pub fn linear_store(t: &Tsharp, image: hal::Image) -> Option<LinearStore> {
+/// GPU's own layouts, read by GPU work. A title may also copy a small cube of its sky, mip by
+/// mip and face by face, into such an image for its own light calculation: the CPU then only
+/// reads it, so nothing but the store itself tells (`LinearStore::always`).
+pub fn linear_store(t: &Tsharp, image: hal::Image) -> Vec<LinearStore> {
     if t.sw_mode != 0 {
-        return None;
+        return Vec::new();
     }
-    // (2D, type 9: one layer; the T#'s depth field is not a layer count there.)
     let refuse = |why: &str| {
         static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
         if SEEN.lock().get_or_insert_with(Default::default).insert(t.base) {
             crate::info!("images: linear storage image {:#x} {}x{} (type {}, format {}) not written back: {why}", t.base, t.width, t.height, t.ty, t.format);
         }
-        None
+        Vec::new()
     };
-    if t.ty != 9 {
-        return refuse("not 2D");
-    }
+    // (A plain 2D T#'s depth field is not a layer count; an array's or cube's is its last layer.)
+    let layers = match t.ty {
+        9 => 0..1,
+        11 | 13 => t.base_array..t.depth.max(t.base_array + 1),
+        _ => return refuse("not 2D"),
+    };
     if is_block(t.format) || is_rgb32(t.format) {
         return refuse("block or 96-bit format");
     }
     let Some(el) = elem_log2(t.format) else { return refuse("unknown format") };
-    let Some(lay) = tiling::layout(0, el, t.width, t.height, t.last_level + 1, false) else { return refuse("no layout") };
+    // (The whole chain's: a view of one level says in MAX_MIP how many there are, and the levels
+    // lie from the smallest up.)
+    let levels = t.max_mip.max(t.last_level) + 1;
+    let Some(lay) = tiling::layout(0, el, t.width, t.height, levels, false) else { return refuse("no layout") };
     let Some(mip) = lay.mips.get(t.base_level as usize) else { return refuse("level past the layout") };
     if mip.width == 0 || mip.height == 0 {
         return refuse("empty level");
     }
     let bytes = ((mip.pitch as u64) * (mip.height as u64 - 1) + mip.width as u64) << el;
-    Some(LinearStore { image, base: t.base, offset: mip.offset, bytes, level: t.base_level, width: mip.width, height: mip.height, pitch: mip.pitch })
+    let always = t.ty != 9 && bytes <= LINEAR_SMALL;
+    layers
+        .map(|layer| LinearStore {
+            image,
+            base: t.base,
+            offset: lay.slice_size * layer as u64 + mip.offset,
+            bytes,
+            level: t.base_level,
+            layer,
+            width: mip.width,
+            height: mip.height,
+            pitch: mip.pitch,
+            always,
+        })
+        .collect()
+}
+
+#[test]
+fn linear_stores_of_layers_and_levels() {
+    // A 16x16 R32_UINT cube's faces, five levels, as the views of one level and one face that a
+    // title's copies bind: rows of 256 bytes, the levels from the smallest up.
+    let view = |level: u32, face: u32| Tsharp::decode(&[0x120287b7, 0xc140_0000, 0x0003_c003, 0xd000_0204 | level << 12 | level << 16, face << 16 | face, 0x0070_0040, 0, 0]);
+    let slice = (1 + 2 + 4 + 8 + 16) * 256;
+    for (level, face, offset) in [(0, 0, 15 * 256), (4, 0, 0), (3, 1, slice + 256), (0, 5, 5 * slice + 15 * 256)] {
+        let v = linear_store(&view(level, face), hal::Image::default());
+        assert_eq!(v.len(), 1);
+        let s = v[0];
+        assert_eq!((s.base, s.offset, s.level, s.layer, s.width, s.pitch, s.always), (0x12_0287_b700, offset, level, face, 16 >> level, 64, true));
+        assert_eq!(s.bytes, (64 * (s.height as u64 - 1) + s.width as u64) * 4);
+    }
+    // All six faces in one view.
+    let all = Tsharp::decode(&[0x120287b7, 0xc140_0000, 0x0003_c003, 0xd000_0204, 5, 0x0070_0040, 0, 0]);
+    assert_eq!(linear_store(&all, hal::Image::default()).iter().map(|s| s.layer).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+    // A plain 2D image has one layer whatever the field says, and waits for the CPU's writes.
+    let flat = Tsharp::decode(&[0x120287b7, 0xc140_0000, 0x0003_c003, 0x9000_0204, 5, 0, 0, 0]);
+    let v = linear_store(&flat, hal::Image::default());
+    assert_eq!((v.len(), v[0].layer, v[0].offset, v[0].always), (1, 0, 0, false));
 }
 
 /// Bytes per texel (per 4x4 block for compressed formats); 0 if unknown.

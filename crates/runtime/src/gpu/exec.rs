@@ -20343,8 +20343,11 @@ impl Exec {
         // Only images whose memory the CPU wrote (a title preparing what it will read back, as
         // the -1.0 sentinel above; from then on every time): the rest are GPU work's own
         // (Astro Bot's 37 linear render-chain images, 51.0 against 54.5 fps written back after
-        // every batch).
+        // every batch). Small layers of arrays and cubes go back each time.
         stores.retain(|ls| {
+            if ls.always {
+                return true;
+            }
             let (keep, found) = CPU_SIDE.lock().get_or_insert_with(Default::default).stored(ls.base + ls.offset, ls.bytes);
             if found {
                 crate::info!("gpu[{}]: linear image {:#x} {}x{} (level {}, pitch {}): the CPU writes its memory; written back to guest memory after the batches storing to it from now on", self.name, ls.base, ls.width, ls.height, ls.level, ls.pitch);
@@ -20364,7 +20367,7 @@ impl Exec {
                 buffer_offset: off,
                 buffer_row_length: ls.pitch,
                 buffer_image_height: 0,
-                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: 0, layer_count: 1 },
+                image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: ls.level, base_array_layer: ls.layer, layer_count: 1 },
                 image_offset: hal::Offset3D { x: 0, y: 0, z: 0 },
                 image_extent: hal::Extent3D { width: ls.width, height: ls.height, depth: 1 },
             };
@@ -27845,9 +27848,7 @@ impl Exec {
                         bound.images.push(image);
                         if storage {
                             bound.stored.push(image);
-                            if let Some(ls) = super::images::linear_store(t, image) {
-                                bound.linear_stores.push(ls);
-                            }
+                            bound.linear_stores.extend(super::images::linear_store(t, image));
                         } else if super::images::vk_format(t.format) == Some(hal::Format::R8_UINT) {
                             bound.stencil_views.push(image);
                         }
@@ -29763,7 +29764,7 @@ impl Exec {
             self.since_unknown |= unknown;
         }
         for ls in &bound.linear_stores {
-            if !self.linear_written.iter().any(|x| x.image == ls.image && x.level == ls.level) {
+            if !self.linear_written.iter().any(|x| x.image == ls.image && x.level == ls.level && x.layer == ls.layer) {
                 self.linear_written.push(*ls);
             }
         }
