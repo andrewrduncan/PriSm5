@@ -1205,7 +1205,7 @@ pub fn request_ps_dump(addr: u64, n: u32) {
 /// buffer's stride times its records up to 4 MiB; a pointer's first 4 KiB, or less where the
 /// mapping ends). Guest memory as the draw is recorded: what the GPU wrote is there only as far
 /// as it was written back.
-fn ps_dump(p: &Prepared) {
+fn ps_dump(p: &Prepared, reg: &dyn Fn(u32) -> u32) {
     let left = {
         let mut g = PS_DUMP.lock();
         if g.0 != p.addr || g.1 == 0 {
@@ -1217,7 +1217,29 @@ fn ps_dump(p: &Prepared) {
     };
     let Some(dir) = crate::run_dir() else { return };
     let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    // The images' values at the end of this flip too, to follow a pass that reads what an earlier
+    // frame left (`imgprobe 1`).
+    *crate::hle::libs::videoout::PROBE.lock() = Some((1, 0.5, 0.4));
+    static FILES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let files = FILES.fetch_add(1, Ordering::Relaxed) < 24;
     let mut names = Vec::new();
+    names.push(format!(
+        "target {:#x} info {:#x} blend {:#x} color control {:#x} mask {:#x} export {:#x} constant {:?}",
+        (reg(0x28C60) as u64) << 8 | (reg(0x28E40) as u64 & 0xFF) << 40,
+        reg(0x28C70),
+        reg(0x28780),
+        reg(0x28808),
+        reg(0x28238),
+        reg(0x28714),
+        [0x28414, 0x28418, 0x2841C, 0x28420].map(|r| f32::from_bits(reg(r)))
+    ));
+    if files {
+        // The program itself (8 KiB, or less where the mapping ends).
+        if let Some(n) = (4..=13).rev().map(|k| 1u64 << k).find(|&n| crate::gpu::cp::guest_readable(p.addr, n)) {
+            let code = unsafe { std::slice::from_raw_parts(p.addr as *const u8, n as usize) };
+            let _ = std::fs::write(dir.join(format!("psdump-code-{:x}.bin", p.addr)), code);
+        }
+    }
     for (i, r) in p.resources.iter().enumerate() {
         let (base, len, what) = match r {
             Resolved::Buffer(v) => (v.base, (v.stride.max(1) as u64 * v.num_records as u64).min(4 << 20), format!("stride {}, {} records", v.stride, v.num_records)),
@@ -1229,6 +1251,11 @@ fn ps_dump(p: &Prepared) {
             continue;
         }
         let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+        let floats: Vec<f32> = bytes.chunks_exact(4).take(48).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        names.push(format!("res{i} {base:#x} {len} bytes ({what}) {floats:?}"));
+        if !files {
+            continue;
+        }
         let name = format!("psdump-{flip}-{left:03}-res{i}-{base:x}.bin");
         if std::fs::write(dir.join(&name), bytes).is_ok() {
             names.push(format!("{name} ({what})"));
@@ -4680,7 +4707,7 @@ impl Exec {
                 TRACE_DRAW.with(|c| c.set(false));
             }
             if k == 1 && PS_DUMP_ANY.load(Ordering::Relaxed) {
-                ps_dump(p);
+                ps_dump(p, &|r| reg(r));
             }
             if super::super::depthlist::on() {
                 let mut what = String::new();
