@@ -180,7 +180,7 @@ pub(super) struct LeanPlan {
     wide_mode: bool,
     /// Uses what only `lean_chains` allows (more than `MAX_NODES` nodes, `Ptr::Words`).
     wide: bool,
-    nodes: RefCell<Vec<(Ptr, Node)>>,
+    nodes: RefCell<Build>,
     res: Vec<Res>,
     fmt_mask: u64,
     dim3: u64,
@@ -271,7 +271,36 @@ pub(super) fn check_on() -> bool {
 }
 
 /// The root a pointer comes from, adding its chain's nodes (inner first).
-fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
+/// A plan's nodes while it is compiled, with an index by chain hash: finding a chain's node costs
+/// one lookup, not a search of the nodes so far (a wide plan has thousands).
+#[derive(Default)]
+struct Build {
+    v: Vec<(Ptr, Node)>,
+    at: std::collections::HashMap<u64, Vec<u16>>,
+}
+
+impl Build {
+    fn find(&self, h: u64, p: &Ptr) -> Option<u16> {
+        self.at.get(&h)?.iter().copied().find(|&i| &self.v[i as usize].0 == p)
+    }
+
+    fn push(&mut self, p: Ptr, n: Node) -> u16 {
+        let i = self.v.len() as u16;
+        self.at.entry(n.hash).or_default().push(i);
+        self.v.push((p, n));
+        i
+    }
+
+}
+
+impl std::ops::Deref for Build {
+    type Target = Vec<(Ptr, Node)>;
+    fn deref(&self) -> &Self::Target {
+        &self.v
+    }
+}
+
+fn root_of(p: &Ptr, nodes: &mut Build) -> Option<Root> {
     match p {
         Ptr::User(k) => Some(Root::User(*k)),
         Ptr::Pc(o) => Some(Root::Pc(*o)),
@@ -284,8 +313,8 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
                 return None;
             }
             let h = super::ptr_hash(p);
-            if let Some(i) = nodes.iter().position(|(q, n)| n.hash == h && q == p) {
-                return Some(Root::Node(i as u16));
+            if let Some(i) = nodes.find(h, p) {
+                return Some(Root::Node(i));
             }
             let (lo, hi) = (word_of(&w[0], nodes), word_of(&w[1], nodes));
             if matches!(lo, Word::Bad) || matches!(hi, Word::Bad) {
@@ -296,26 +325,24 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
                 ROOT_FAIL.with(|c| c.set(2));
                 return None;
             }
-            nodes.push((p.clone(), Node { from: Root::Pc(0), off: 0, mask: u64::MAX, words: Some((lo, hi)), hash: h }));
-            Some(Root::Node((nodes.len() - 1) as u16))
+            Some(Root::Node(nodes.push(p.clone(), Node { from: Root::Pc(0), off: 0, mask: u64::MAX, words: Some((lo, hi)), hash: h })))
         }
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             let h = super::ptr_hash(p);
-            if let Some(i) = nodes.iter().position(|(q, n)| n.hash == h && q == p) {
-                return Some(Root::Node(i as u16));
+            if let Some(i) = nodes.find(h, p) {
+                return Some(Root::Node(i));
             }
             let from = root_of(inner, nodes)?;
             if nodes.len() >= if lean_chains() == 0 { MAX_NODES } else { WIDE_NODES } {
                 ROOT_FAIL.with(|c| c.set(2));
                 return None;
             }
-            nodes.push((p.clone(), Node { from, off: *off, mask: if matches!(p, Ptr::Base(..)) { 0xFFFF_FFFF_FFFF } else { u64::MAX }, words: None, hash: h }));
-            Some(Root::Node((nodes.len() - 1) as u16))
+            Some(Root::Node(nodes.push(p.clone(), Node { from, off: *off, mask: if matches!(p, Ptr::Base(..)) { 0xFFFF_FFFF_FFFF } else { u64::MAX }, words: None, hash: h })))
         }
     }
 }
 
-fn word_of(p: &Prov, nodes: &mut Vec<(Ptr, Node)>) -> Word {
+fn word_of(p: &Prov, nodes: &mut Build) -> Word {
     match p {
         Prov::User(k) => Word::User(*k),
         Prov::Const(c) => Word::Const(*c),
@@ -327,7 +354,7 @@ fn word_of(p: &Prov, nodes: &mut Vec<(Ptr, Node)>) -> Word {
     }
 }
 
-fn compile_loads(plan: &Plan, nodes: &mut Vec<(Ptr, Node)>) -> Option<Vec<Load>> {
+fn compile_loads(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
     let mut v = Vec::with_capacity(plan.loads.len());
     for (j, l) in plan.loads.iter().enumerate() {
         v.push(Load { from: root_of(&l.ptr, nodes)?, off: l.offset, dwords: l.dwords, data: plan.load_data.get(j).copied().unwrap_or(false) });
@@ -345,7 +372,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         return hit;
     }
     let plan: Arc<Plan> = super::LOCAL_PLANS.with(|c| c.borrow().get(&key).map(|p| (**p).clone()))?;
-    let mut nodes: Vec<(Ptr, Node)> = Vec::new();
+    let mut nodes = Build::default();
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
     let mut why: u8 = if ok { 0 } else { 1 };
@@ -559,6 +586,9 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
     if r.is_some() {
         let c = crate::hostarch::cycles().wrapping_sub(t0);
         time(0, c);
+        if stage == Stage::Fragment {
+            pixel(0, c);
+        }
         if costs_on() && LAST_WIDE.with(|w| w.get()) {
             cost_note(addr, 0, c);
         }
@@ -658,6 +688,25 @@ thread_local! {
 
 /// Adds one preparation's cycles to kind `k` (0 lean, 1 the full path with the lane off, 2 the
 /// full path for what the lane left).
+/// Pixel-stage preparations' cycles and count, lean (0) and on the full path (1), since the last
+/// profile reset (`reset_cycles`), and the flip counter then: the status line's CPU per frame.
+static PIXEL: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static PIXEL_FLIP: AtomicU64 = AtomicU64::new(0);
+
+/// Notes a pixel-stage preparation's cycles (`k` 0 lean, 1 full path).
+pub(super) fn pixel(k: usize, cycles: u64) {
+    PIXEL[k][0].fetch_add(cycles, Ordering::Relaxed);
+    PIXEL[k][1].fetch_add(1, Ordering::Relaxed);
+}
+
+fn pixel_line() -> String {
+    let frames = super::super::FRAMES.load(Ordering::Relaxed).saturating_sub(PIXEL_FLIP.load(Ordering::Relaxed)).max(1);
+    let hz = super::super::threadcpu::tsc_hz();
+    let ms = |k: usize| PIXEL[k][0].load(Ordering::Relaxed) as f64 * 1e3 / hz / frames as f64;
+    let n = |k: usize| PIXEL[k][1].load(Ordering::Relaxed) / frames;
+    format!("    pixel-stage preparation CPU per frame over {frames} flips (`tune lean_chains` {}): {:.2} ms ({:.2} ms lean x {} a frame, {:.2} ms full path x {} a frame)\n", lean_chains(), ms(0) + ms(1), ms(0), n(0), ms(1), n(1))
+}
+
 pub(super) fn time(k: usize, cycles: u64) {
     CYC_LOCAL.with(|c| {
         let mut v = c.get();
@@ -683,6 +732,10 @@ pub fn reset_cycles() {
         c.store(0, Ordering::Relaxed);
     }
     costs_reset();
+    for c in PIXEL.iter().flatten() {
+        c.store(0, Ordering::Relaxed);
+    }
+    PIXEL_FLIP.store(super::super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1472,7 +1525,7 @@ pub fn status() -> String {
                 p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
-    let timing = costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
+    let timing = pixel_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
     if s.iter().all(|&x| x == 0) {
         return timing;
@@ -1532,8 +1585,9 @@ mod tests {
         let ch = chains();
         let mut full = Reader::new(0);
         let want: Vec<Option<u64>> = ch.iter().map(|p| full.ptr(p, &user)).collect();
-        let mut nodes = Vec::new();
+        let mut nodes = Build::default();
         let roots: Vec<Root> = ch.iter().map(|p| root_of(p, &mut nodes).expect("compiled")).collect();
+        let nodes = nodes.v;
         let mut vals = ValsBack(Vals::take(nodes.len()));
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
@@ -1561,11 +1615,11 @@ mod tests {
         // With the old limits: the pointer of two words and the 49th node are refused, by reason.
         assert!(crate::gpu::tune::set("lean_chains", 0));
         let ch = chains();
-        let mut nodes = Vec::new();
+        let mut nodes = Build::default();
         ROOT_FAIL.with(|c| c.set(0));
         assert!(root_of(&ch[71], &mut nodes).is_none());
         assert_eq!(ROOT_FAIL.with(|c| c.get()), 1);
-        let mut nodes = Vec::new();
+        let mut nodes = Build::default();
         ROOT_FAIL.with(|c| c.set(0));
         assert!(ch.iter().take(70).map(|p| root_of(p, &mut nodes)).any(|r| r.is_none()));
         assert_eq!(ROOT_FAIL.with(|c| c.get()), 2);

@@ -3466,6 +3466,9 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let r = prepare(addr, insts, code_hash, user, spec, tmpl);
     let c = crate::hostarch::cycles().wrapping_sub(t0);
     lean::time(2, c);
+    if spec.stage == Stage::Fragment {
+        lean::pixel(1, c);
+    }
     if lean::costs_on() {
         lean::cost_note(addr, 1, c);
     }
