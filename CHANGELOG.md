@@ -7,13 +7,13 @@
 Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. If you are on
 **Developer**, you get the same changes there. Settings and saves stay where they are.
 
-### Windows on AMD
+### Starting games
 
-- The graphics card is asked for one 84 GB range of addresses, and the driver chooses where it lies.
-  PriSm5 no longer depends on a fixed place, on any system. The range is address space, not memory.
-- If a driver refuses or crashes on the request, a separate check finds out first and the game takes
+- Vulkan (Linux and Windows): the graphics card is asked for one 84 GB range of addresses, and the
+  driver chooses where it lies. PriSm5 no longer depends on a fixed place. The range is address space, not memory.
+- Windows on AMD: if a driver refuses or crashes on the request, a separate check finds out first and the game takes
   a slower way instead of ending. The check is repeated, so one failed try is not remembered.
-- A game's own address range is claimed before anything else in its process can take part of it. When
+- Windows: a game's own address range is claimed before anything else in its process can take part of it. When
   Windows had put something there, a game could run very slowly for the whole session.
 - Fixed a start of STAR WARS Galactic Racer that could end at once.
 
