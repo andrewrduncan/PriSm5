@@ -321,6 +321,94 @@ fn live_jobs() -> Vec<(u32, Job)> {
     jobs
 }
 
+/// One graphics recipe's row of `--compile-bench` (`bench_gfx`): its programs' hashes, their
+/// SPIR-V words together, translation and compile ms, and whether a module was replaced.
+pub(crate) struct GfxBenchRow {
+    pub vs: u64,
+    pub ps: u64,
+    pub words: usize,
+    pub translate_ms: f64,
+    pub compile_ms: f64,
+    pub replaced: bool,
+}
+
+/// `--compile-bench` with `DS_CB_GFX=1`: the learned graphics recipes whose vertex or pixel
+/// program's hash is in `only` (all when empty), at most `max`, the largest first: each one's
+/// stages translated from the kept code as a session's start does (`gfx_specs`) and its pipeline
+/// made and timed (`exec::bench_gfx_pipeline`). `spv_out`: each stage's module written there as
+/// `<hash>.spv` (pixel) and `<hash>.vs.spv` (vertex), as translated; `spv_in`: such a file there
+/// replaces the stage's module, so that a changed form of one program is timed without the game.
+pub(crate) fn bench_gfx(only: &[u64], max: usize, spv_out: Option<&std::path::Path>, spv_in: Option<&std::path::Path>) -> Vec<GfxBenchRow> {
+    load();
+    let mut recipes: Vec<(GfxRecipe, usize)> = gfx_learned(|g| g.recipes.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| only.is_empty() || only.contains(&r.ps) || only.contains(&r.vs))
+        .filter_map(|r| {
+            let n = code_of(r.vs)?.len() + if r.ps == 0 { 0 } else { code_of(r.ps)?.len() };
+            Some((r, n))
+        })
+        .collect();
+    recipes.sort_by(|a, b| b.1.cmp(&a.1));
+    recipes.truncate(max);
+    crate::info!("compile bench: {} graphics recipes (the largest first)", recipes.len());
+    let module = |tr: std::sync::Arc<super::shaders::Translated>, name: String| -> (std::sync::Arc<super::shaders::Translated>, bool) {
+        if let Some(d) = spv_out {
+            let bytes: Vec<u8> = tr.spirv().iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(d.join(&name), bytes);
+        }
+        match spv_in.and_then(|d| std::fs::read(d.join(&name)).ok()) {
+            Some(b) => {
+                let mut t = (*tr).clone();
+                t.set_spirv(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+                (std::sync::Arc::new(t), true)
+            }
+            None => (tr, false),
+        }
+    };
+    let mut rows = Vec::new();
+    for (r, _) in recipes {
+        let t0 = std::time::Instant::now();
+        let made = (|| -> Result<GfxBenchRow, String> {
+            let (vs_spec, ps_spec) = gfx_specs(&r, 0, 0).ok_or("no vertex spec")?;
+            let vs_code = code_of(r.vs).ok_or("no vertex code")?;
+            let (vs_tr, vs_new) = module(super::shaders::translate_code_for_spec(&vs_code, r.vs, vs_spec)?, format!("{:016x}.vs.spv", r.vs));
+            let ps_tr = match ps_spec {
+                Some(s) => {
+                    let code = code_of(r.ps).ok_or("no pixel code")?;
+                    Some(module(super::shaders::translate_code_for_spec(&code, r.ps, s)?, format!("{:016x}.spv", r.ps)))
+                }
+                None => None,
+            };
+            let translate_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let d = super::exec::bench_gfx_pipeline((&*vs_tr, 0), ps_tr.as_ref().map(|(t, _)| (&**t, 0)), &r.state)?;
+            Ok(GfxBenchRow {
+                vs: r.vs,
+                ps: r.ps,
+                words: vs_tr.spirv_len() + ps_tr.as_ref().map_or(0, |(t, _)| t.spirv_len()),
+                translate_ms,
+                compile_ms: d.as_secs_f64() * 1e3,
+                replaced: vs_new || ps_tr.as_ref().is_some_and(|(_, n)| *n),
+            })
+        })();
+        match made {
+            Ok(row) => {
+                crate::info!(
+                    "compile bench: vs {:#018x} ps {:#018x}: {} SPIR-V words{}, translated in {:.0} ms, compiled in {:.0} ms",
+                    row.vs,
+                    row.ps,
+                    row.words,
+                    if row.replaced { " (replaced)" } else { "" },
+                    row.translate_ms,
+                    row.compile_ms
+                );
+                rows.push(row);
+            }
+            Err(e) => crate::warn!("compile bench: vs {:#018x} ps {:#018x}: {e}", r.vs, r.ps),
+        }
+    }
+    rows
+}
+
 /// The key specs of a learned graphics recipe's stages (the programs at `vs_addr` / `ps_addr`,
 /// 0 unknown), as `run_gfx` translates them; None when the vertex stage is being dumped.
 fn gfx_specs(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) -> Option<(Spec, Option<Spec>)> {

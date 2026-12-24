@@ -1414,6 +1414,28 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
         return 2;
     }
     super::fixedva::init();
+    // DS_CB_GFX=1: the learned graphics recipes instead (`precompile::bench_gfx`): those whose
+    // pixel or vertex program is in DS_CB_HASHES (all, when it is not set), up to <max programs>,
+    // the largest first; DS_CB_SPV / DS_CB_SPV_IN write and replace their stages' modules
+    // (`<hash>.spv` pixel, `<hash>.vs.spv` vertex).
+    if std::env::var("DS_CB_GFX").ok().as_deref() == Some("1") {
+        let t_all = Instant::now();
+        let mut rows = super::precompile::bench_gfx(&only, max, spv_dir.as_deref(), spv_in.as_deref());
+        rows.sort_by(|a, b| b.compile_ms.total_cmp(&a.compile_ms));
+        let total: f64 = rows.iter().map(|r| r.compile_ms).sum();
+        let words: usize = rows.iter().map(|r| r.words).sum();
+        crate::info!("compile bench: {} graphics pipelines in {:.1} s ({:.1} s of compiles, {:.1} us per SPIR-V word); slowest:", rows.len(), t_all.elapsed().as_secs_f64(), total / 1e3, total * 1e3 / words.max(1) as f64);
+        for r in rows.iter().take(15) {
+            crate::info!("    vs {:#018x} ps {:#018x}: {:.0} ms ({} words, {:.1} us per word{})", r.vs, r.ps, r.compile_ms, r.words, r.compile_ms * 1e3 / r.words.max(1) as f64, if r.replaced { ", replaced" } else { "" });
+        }
+        if let Some(f) = std::env::var("DS_CB_ROWS").ok().filter(|f| !f.is_empty()) {
+            let csv: String = rows.iter().map(|r| format!("{:016x},{:016x},{},{:.1},{:.1},{}\n", r.vs, r.ps, r.words, r.translate_ms, r.compile_ms, r.replaced as u8)).collect();
+            if let Err(e) = std::fs::write(&f, csv) {
+                crate::warn!("compile bench: cannot write {f}: {e}");
+            }
+        }
+        return 0;
+    }
     // DS_CB_BUNDLES=1: the game's own compute programs (the particle
     // bundles' and the engine's shader files) instead of the learned ones,
     // each with the spec guessed from its shader object: what compiling

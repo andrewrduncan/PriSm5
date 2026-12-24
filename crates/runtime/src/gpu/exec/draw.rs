@@ -1835,6 +1835,36 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
     gfx_pipe_with(&key, hkey, vs, ps, push_mode, &created).ok().map(|_| created.get())
 }
 
+/// `--compile-bench` with graphics recipes (`DS_CB_GFX=1`): the pipeline of these stages and
+/// `state` made under a key of its own (the pipeline store does not serve it; with
+/// `exec::FORCE_NONCE` the driver's cache does not either) and let go: the driver's time.
+pub(crate) fn bench_gfx_pipeline(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> Result<std::time::Duration, String> {
+    let key = GfxKey {
+        vs: vs.0.key,
+        ps: ps.map_or(0, |p| p.0.key),
+        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
+        colors: state.colors,
+        blend: state.blend,
+        masks: state.masks,
+        depth: state.depth,
+        topology_class: state.topology_class,
+        depth_clamp: state.depth_clamp,
+        fill: state.fill,
+    };
+    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
+    let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
+    // (A key no session uses: this time and this process's id in it.)
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) ^ (std::process::id() as u64) << 32;
+    let hkey = super::push_key(hash_gfx_key(&key) ^ nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15), push_mode);
+    let t = std::time::Instant::now();
+    let p = graphics_pipeline(&key, hkey, vs, ps, push_mode)?;
+    let d = t.elapsed();
+    hal::destroy_pipeline(p.pipeline);
+    hal::destroy_pipeline_layout(p.layout);
+    hal::destroy_bind_layout(p.set_layout);
+    Ok(d)
+}
+
 /// The place among the pipelines the last sessions used (`pipeuse::ahead_rank`) of the graphics
 /// pipeline of stages with the translation keys `vs` and `ps` (0: none) and `state`, in a push
 /// mode whose pipeline the store holds; not for a rectangle list's (its key needs the
