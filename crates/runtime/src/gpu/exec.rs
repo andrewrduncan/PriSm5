@@ -22872,6 +22872,7 @@ impl Exec {
         let shared = if share { super::precache::insert(base, size, n) } else { None };
         if big {
             if shared.is_none() {
+                super::precache::big_refused(base, size);
                 return None;
             }
             super::precache::big_made(base, size);
