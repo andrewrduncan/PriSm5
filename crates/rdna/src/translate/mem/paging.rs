@@ -486,6 +486,18 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     Ok((p, inr))
 }
 
+/// The bytes a V# of `records` and `stride` covers (no stride: `records` counts bytes), in 64 bits:
+/// 2^30 records of 32 bytes are 0 in 32, and every read of such a table was past its end.
+fn vsharp_bytes(tr: &mut T, records: Word, stride: Word) -> R<Word> {
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let zero = tr.u(0);
+    let strided = e(tr.b.i_not_equal(b, None, stride, zero))?;
+    let n = e(tr.b.u_convert(u64t, None, records))?;
+    let by = e(tr.b.u_convert(u64t, None, stride))?;
+    let bytes = e(tr.b.i_mul(u64t, None, n, by))?;
+    e(tr.b.select(u64t, None, strided, bytes, n))
+}
+
 /// A GPU-resolved resource's V# from the four SGPRs at `sr` (`Spec::gpu_res`).
 pub(super) fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<crate::translate::RtVsharp> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
@@ -519,9 +531,12 @@ pub(super) fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<crate::translate::Rt
     let idx_checked = e(tr.b.logical_and(b, None, idx_checked, structured))?;
     let all = tr.u(u32::MAX);
     let limit = e(tr.b.select(u, None, idx_checked, w2, all))?;
-    let bytes = e(tr.b.i_mul(u, None, w2, stride))?;
-    let extent = e(tr.b.select(u, None, structured, bytes, w2))?;
-    // (Not past 4 GiB: a V# over all of it, `address_windows`, keeps its range.)
+    let bytes = vsharp_bytes(tr, w2, stride)?;
+    let most = tr.u64c(u32::MAX as u64);
+    let past = e(tr.b.u_greater_than(b, None, bytes, most))?;
+    let bytes = e(tr.b.u_convert(u, None, bytes))?;
+    let extent = e(tr.b.select(u, None, past, all, bytes))?;
+    // (Nor past 4 GiB by the bias: a V# over all of it, `address_windows`, keeps its range.)
     let sum = e(tr.b.i_add(u, None, extent, bias))?;
     let wrapped = e(tr.b.u_less_than(b, None, sum, extent))?;
     let extent = e(tr.b.select(u, None, wrapped, all, sum))?;
@@ -690,11 +705,7 @@ pub(super) fn gpu_sbuf(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     let m14 = tr.u(0x3FFF);
     let stride = e(tr.b.bitwise_and(u, None, stride, m14))?;
     let zero = tr.u(0);
-    let strided = e(tr.b.i_not_equal(b, None, stride, zero))?;
-    let rs = e(tr.b.u_convert(u64t, None, stride))?;
-    let rn = e(tr.b.u_convert(u64t, None, w2))?;
-    let rbytes = e(tr.b.i_mul(u64t, None, rs, rn))?;
-    let limit = e(tr.b.select(u64t, None, strided, rbytes, rn))?;
+    let limit = vsharp_bytes(tr, w2, stride)?;
     let mut off = tr.u(ins.smem_offset() as u32);
     if ins.smem_soffset() != crate::OP_NULL {
         let so = tr.operand(ins, ins.smem_soffset())?;

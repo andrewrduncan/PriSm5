@@ -11832,6 +11832,78 @@ mod span_lookup_tests {
         MEM.lock().unmap_range(meta, meta + size);
     }
 
+    /// A table of 4 GiB and more that goes on past a hole in the guest's mappings is read through the
+    /// page table all the same: 2^30 records of 32 bytes are 0 bytes in 32 bits, and every read of it
+    /// was past its end. By a scalar load and by a vector one, bound (no hole yet) and through the table.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_table_over_4_gib_with_a_hole_is_read() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 5 * len, PAGE, 3).unwrap();
+        // (Each in windows of its own, the table last. Its middle piece goes later: the hole.)
+        let at = crate::mem::MMAP_BASE + 0xB000_0000;
+        let (code, out, table) = (at, at + 0x1000_0000, at + 0x2000_0000);
+        let (hole, behind) = (table + len, table + 2 * len);
+        for (k, a) in [table, behind, code, out, hole].into_iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "large table test").unwrap();
+        }
+        let (table_w, out_w) = (table as *mut u32, out as *mut u32);
+        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; v_mov_b32 v3, s8; buffer_load_dword v2, off, s[0:3], 0;
+        // s_waitcnt 0; buffer_store_dwordx2 v2, off, s[4:7], 0; s_endpgm
+        let words = [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E06_0208, 0xE030_0000, 0x8000_0200, 0xBF8C_0000, 0xE074_0000, 0x8001_0200, 0xBF81_0000];
+        for (k, w) in words.into_iter().enumerate() {
+            unsafe { (code as *mut u32).add(k).write_volatile(w) };
+        }
+        let mut cp = super::super::cp::Cp::new("large-table", true);
+        let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        let whole = [table as u32, (table >> 32) as u32 | 32 << 16, 1 << 30, 0x1204];
+        let user: Vec<u32> = whole.into_iter().chain(raw(out, len)).collect();
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        for (k, v) in user.into_iter().enumerate() {
+            cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+        }
+        let mut exec = super::Exec::new("large-table").unwrap();
+        unsafe { table_w.write_volatile(0x1234_5678) };
+        // One command by itself: what it stored.
+        let mut read = || {
+            unsafe { (out_w.write_volatile(0xDEAD), out_w.add(1).write_volatile(0xDEAD)) };
+            exec.begin();
+            exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+            exec.submit_for("large table test");
+            exec.wait_own();
+            unsafe { (out_w.read_volatile(), out_w.add(1).read_volatile()) }
+        };
+        // Until its pipelines are made; then some more of each.
+        let mut reads = |how: &str| {
+            let t0 = std::time::Instant::now();
+            while read() != (0x1234_5678, 0x1234_5678) {
+                assert!(t0.elapsed().as_secs() < 20, "{how}: vector and scalar load {:x?}", read());
+            }
+            for _ in 0..8 {
+                assert_eq!(read(), (0x1234_5678, 0x1234_5678), "{how}");
+            }
+        };
+        reads("bound");
+        assert_eq!(super::super::holes::at(code), 0, "a hole noted where there is none");
+        MEM.lock().unmap_range(hole, hole + len);
+        reads("with a hole");
+        assert_ne!(super::super::holes::at(code), 0, "the hole was never noted");
+        reads("through the page table");
+        for a in [table, behind, code, out] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
     #[test]
     fn a_known_import_is_found_for_any_range_inside_it() {
         let (w, b) = (window_bytes(), hal::Buffer::default());

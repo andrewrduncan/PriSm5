@@ -7524,7 +7524,7 @@ impl Cp {
 
     /// Writes a register, with its dirty bits and diagnostics. True when
     /// the index is in the register file (`note_high` can cover a packet).
-    fn write_reg(&mut self, space: Space, index: u32, value: u32) -> bool {
+    pub(super) fn write_reg(&mut self, space: Space, index: u32, value: u32) -> bool {
         if space == Space::Ctx && traced_ctx_reg(index) {
             trace_ctx_write(&self.name, index, value, self.cur_packet);
         }
