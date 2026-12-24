@@ -351,9 +351,14 @@ pub fn shares(base: u64) -> bool {
 
 /// Whether a buffer over `tune pre_max` at `base` may be copied: only into a shared copy, which
 /// the batches after it bind too, and not one that has to be made again and again
-/// (`BigCopies`).
+/// (`big_wanted`, asked before one is made: one that is there serves).
 pub fn big(base: u64, size: u64) -> bool {
-    fits(base, size) && super::tune::share_outside_big() && shares(base) && BIG.lock().wanted((base, size), super::FRAMES.load(Ordering::Relaxed))
+    fits(base, size) && super::tune::share_outside_big() && shares(base)
+}
+
+/// Whether the copy of a buffer over `tune pre_max` may be made now (`BigCopies`).
+pub fn big_wanted(base: u64, size: u64) -> bool {
+    BIG.lock().wanted((base, size), super::FRAMES.load(Ordering::Relaxed))
 }
 
 /// Whether [base, base+size) fits a chunk as it is copied: from a 16-byte boundary, in whole
@@ -363,8 +368,9 @@ fn fits(base: u64, size: u64) -> bool {
 }
 
 /// No room for the copy of a buffer over `tune pre_max`: read in place for a while, not asked for
-/// by every batch.
-pub fn big_refused(base: u64, size: u64) {
+/// by every batch. (Not for a copy another batch is making, or one whose take failed: the next
+/// batch has it, or tries again.)
+fn big_refused(base: u64, size: u64) {
     BIG.lock().rest((base, size), super::FRAMES.load(Ordering::Relaxed));
 }
 
@@ -415,6 +421,7 @@ fn a_large_copy_made_again_at_once_is_read_in_place_for_a_while() {
     let k = (0x802_0000_0000, 17 << 20);
     assert!(b.wanted(k, 100));
     b.made(k, 100);
+    assert!(b.wanted(k, 100), "made by one batch, asked for by a second before it is submitted");
     assert!(b.wanted(k, 101), "changed once: copied again");
     b.made(k, 101);
     assert!(!b.wanted(k, 102) && !b.wanted(k, 101 + BigCopies::REST - 1), "written all the time: in place");
@@ -903,6 +910,9 @@ pub fn insert(base: u64, size: u64, n: u64) -> Option<(Arc<Chunk>, u64, u64)> {
     }
     let Some((slot, chunk, offset)) = c.alloc(n) else {
         STATS[6].fetch_add(1, Ordering::Relaxed);
+        if size > super::tune::pre_max() {
+            big_refused(base, size);
+        }
         c.bounds_changed();
         return None;
     };
