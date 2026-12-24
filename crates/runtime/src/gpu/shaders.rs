@@ -1836,11 +1836,12 @@ fn moved_put(key: MovedKey, tagged: &[(u64, u64, u32)], tables: &[TablePicks]) -
         }
     }
     let shapes = g.shapes.entry(key.hash).or_default();
+    let mut dropped = 0;
     let shape = match shapes.iter().find(|s| s.key == key.words && s.ranges == ranges) {
         Some(s) => s.clone(),
         None => {
             if shapes.len() >= MOVED_SHAPES {
-                shapes.remove(0);
+                dropped = shapes.remove(0).answers.lock().values().map(|e| e.bytes()).sum();
             }
             let mut runs: Vec<MovedRange> = Vec::new();
             for r in &ranges {
@@ -1854,6 +1855,7 @@ fn moved_put(key: MovedKey, tagged: &[(u64, u64, u32)], tables: &[TablePicks]) -
             s
         }
     };
+    g.bytes = g.bytes.saturating_sub(dropped);
     if shape.answers.lock().insert(hash, m).is_none() {
         g.bytes += bytes;
     }
