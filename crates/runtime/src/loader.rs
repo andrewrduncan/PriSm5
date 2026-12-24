@@ -200,6 +200,10 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
         match ph.p_type {
             sce_elf::PT_LOAD | sce_elf::PT_SCE_RELRO => {
                 if let Some(data) = m.segment_data(i) {
+                    // (A damaged file: never past the image.)
+                    if ph.p_vaddr + data.len() as u64 > image_size {
+                        return Err(format!("{}: segment {i} is larger than its memory", path.display()));
+                    }
                     unsafe {
                         std::ptr::copy_nonoverlapping(data.as_ptr(), (base + ph.p_vaddr) as *mut u8, data.len());
                     }
@@ -447,10 +451,12 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
             let lib = m.dynamic.import_lib_by_id(lib_id).map(|l| l.name.as_str()).unwrap_or("?");
             let _ = writeln!(f, "{} {:#x} {nid} {lib}", m.name, r.offset);
         }
-        let target = m.base + r.offset;
-        if r.offset >= m.image_size {
+        if r.offset.checked_add(8).is_none_or(|end| end > m.image_size) {
             return Err(format!("{}: relocation offset {:#x} outside image", m.name, r.offset));
         }
+        let target = m.base + r.offset;
+        // (Thread-local relocations name their symbol directly; 0: none.)
+        let tls_sym = || m.dynamic.symbols.get(r.sym()).ok_or_else(|| format!("{}: bad TLS symbol index {}", m.name, r.sym()));
         let symval = |cache: &mut HashMap<usize, u64>, stats: &mut LinkStats| -> Result<u64, String> {
             let idx = r.sym();
             if let Some(v) = cache.get(&idx) {
@@ -468,7 +474,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
             reloc::GLOB_DAT | reloc::JUMP_SLOT => symval(&mut cache, &mut stats)?,
             reloc::DTPMOD64 => {
                 if r.sym() != 0 {
-                    let sym = &m.dynamic.symbols[r.sym()];
+                    let sym = tls_sym()?;
                     let local = sym.bind() == sce_elf::STB_LOCAL || sym.name.is_empty();
                     if !sym.is_defined() && !local {
                         return Err(format!("{}: imported TLS module symbol {} unsupported", m.name, sym.name));
@@ -477,7 +483,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
                 own_tls
             }
             reloc::DTPOFF64 => {
-                let sv = if r.sym() != 0 { m.dynamic.symbols[r.sym()].value } else { 0 };
+                let sv = if r.sym() != 0 { tls_sym()?.value } else { 0 };
                 sv.wrapping_add(r.addend as u64)
             }
             reloc::TPOFF64 => {
@@ -485,7 +491,7 @@ pub fn relocate(m: &LoadedModule) -> Result<LinkStats, String> {
                 if t.offset == 0 {
                     return Err(format!("{}: TPOFF64 for dynamically allocated TLS", m.name));
                 }
-                let sv = if r.sym() != 0 { m.dynamic.symbols[r.sym()].value } else { 0 };
+                let sv = if r.sym() != 0 { tls_sym()?.value } else { 0 };
                 sv.wrapping_add(r.addend as u64).wrapping_sub(t.offset)
             }
             t => return Err(format!("{}: unsupported relocation type {t}", m.name)),

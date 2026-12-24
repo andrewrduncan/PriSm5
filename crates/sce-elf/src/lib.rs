@@ -241,7 +241,10 @@ impl Module {
             bail!("not a SELF or ELF file (magic {magic:#010x})");
         };
 
-        let e = &bytes[elf_off..];
+        let e = bytes.get(elf_off..).unwrap_or_default();
+        if e.len() < 64 {
+            bail!("truncated ELF header");
+        }
         if rd::<4>(e, 0)? != ELF_MAGIC {
             bail!("embedded ELF magic missing at {elf_off:#x}");
         }
@@ -265,7 +268,9 @@ impl Module {
         }
         let mut phdrs = Vec::with_capacity(ehdr.e_phnum as usize);
         for i in 0..ehdr.e_phnum as usize {
-            let o = ehdr.e_phoff as usize + i * 56;
+            let Some(o) = (ehdr.e_phoff as usize).checked_add(i * 56).filter(|&o| o < e.len()) else {
+                bail!("program header {i} outside the file");
+            };
             phdrs.push(Phdr {
                 p_type: u32_at(e, o)?,
                 p_flags: u32_at(e, o + 4)?,
@@ -276,6 +281,11 @@ impl Module {
                 p_memsz: u64_at(e, o + 40)?,
                 p_align: u64_at(e, o + 48)?,
             });
+        }
+
+        // A damaged file's segment must not wrap around the address space (`image_span`).
+        if let Some(i) = phdrs.iter().position(|p| matches!(p.p_type, PT_LOAD | PT_SCE_RELRO) && p.p_vaddr.checked_add(p.p_memsz).is_none_or(|end| end > 1 << 40)) {
+            bail!("segment {i} has an impossible address range");
         }
 
         // Locate every program header's bytes.
@@ -344,7 +354,7 @@ impl Module {
     pub fn segment_data(&self, i: usize) -> Option<&[u8]> {
         let p = self.phdrs.get(i)?;
         let off = self.sources.get(i).copied().flatten()? as usize;
-        self.bytes.get(off..off + p.p_filesz as usize)
+        self.bytes.get(off..off.checked_add(p.p_filesz as usize)?)
     }
 
     pub fn find_phdr(&self, p_type: u32) -> Option<usize> {
@@ -662,5 +672,35 @@ impl DynamicInfo {
     }
     pub fn needed_module_by_id(&self, id: u64) -> Option<&ModuleRef> {
         self.needed_modules.iter().find(|m| m.id as u64 == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ELF header and one program header with the given range.
+    fn elf(vaddr: u64, memsz: u64) -> Vec<u8> {
+        let mut b = vec![0u8; 0x100];
+        b[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        b[0x12..0x14].copy_from_slice(&62u16.to_le_bytes());
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        b[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes());
+        b[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        b[64 + 16..64 + 24].copy_from_slice(&vaddr.to_le_bytes());
+        b[64 + 40..64 + 48].copy_from_slice(&memsz.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_in_words() {
+        assert!(Module::parse(elf(0x4000, 0x1000)).is_ok());
+        assert!(Module::parse(b"\x7fELF".to_vec()).is_err());
+        assert!(Module::parse(elf(0x4000, 0x1000)[..63].to_vec()).is_err());
+        assert!(Module::parse(elf(u64::MAX - 0xFFF, 0x2000)).is_err());
+        let mut far = elf(0, 0x1000);
+        far[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Module::parse(far).is_err());
     }
 }
