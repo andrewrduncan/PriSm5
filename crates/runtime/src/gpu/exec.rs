@@ -15473,6 +15473,14 @@ pub static MEMO_GEN_MISS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// clears them.
 static PLACE_CENSUS: [[[AtomicU64; 2]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 3] }; 2];
 static READ_WAITS_BY_PLACE: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// The census's first class split further (`DS_PLACE_CENSUS=1`, issue #19's speed work on
+/// Astro, 2026-12-24): placements front end 2 checked in full (neither memo nor the lean check
+/// answered) whose range an earlier batch of this executor placed at the same epoch, wanted
+/// state and mappings: [such, of them with the range's word generations unchanged since that
+/// placement's check (nothing written into its pages noted since), of those whose check had
+/// nothing to do, of those whose result was that placement's]. The last is what a placement
+/// memo kept across batches would have answered: the time it could save.
+static PLACE_ACROSS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn place_census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -15490,13 +15498,17 @@ fn place_census_line() -> String {
     };
     let w = |f: usize, k: usize| READ_WAITS_BY_PLACE[f][k].load(Ordering::Relaxed);
     format!(
-        "    batch starts' census (`DS_PLACE_CENSUS`): placements the memo did not answer, at a batch's first command: {}; at later commands: {}; shader-read waits at first commands {} ({:.0} us each), at later ones {} ({:.0} us each)\n",
+        "    batch starts' census (`DS_PLACE_CENSUS`): placements the memo did not answer, at a batch's first command: {}; at later commands: {}; shader-read waits at first commands {} ({:.0} us each), at later ones {} ({:.0} us each)\n    of them checked in full with the range placed by an earlier batch at the same key: {}; nothing written into its words since {}; of those with nothing to do {}; and the same result (a memo across batches would answer) {}\n",
         part(0),
         part(1),
         w(0, 0),
         w(0, 1) as f64 / 1e3 / w(0, 0).max(1) as f64,
         w(1, 0),
-        w(1, 1) as f64 / 1e3 / w(1, 0).max(1) as f64
+        w(1, 1) as f64 / 1e3 / w(1, 0).max(1) as f64,
+        PLACE_ACROSS[0].load(Ordering::Relaxed),
+        PLACE_ACROSS[1].load(Ordering::Relaxed),
+        PLACE_ACROSS[2].load(Ordering::Relaxed),
+        PLACE_ACROSS[3].load(Ordering::Relaxed)
     )
 }
 
@@ -16492,7 +16504,7 @@ pub fn reset_shader_profile() {
     for c in DRAW_STEPS.iter().flatten().chain(DRAW_STEPS_GPU.iter().flatten()).chain(HAZARD_STEPS.iter().flatten()).chain(CS_STEPS.iter().flatten()).chain(COPY_STEPS.iter().flatten()).chain(DRAW_STEPS_FIRST.iter().flatten()).chain(CS_STEPS_FIRST.iter().flatten()).chain(SYNC_STEPS.iter()).chain(WAIT_NS.iter()).chain(BIND_STEPS_BY.iter().flatten()).chain(PRE_STEPS_BY.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
-    for c in CS_PHASES.iter().chain(DRAW_PHASES.iter()).chain(PLACE_PHASES.iter().flatten().flatten()).chain(PLACE_CENSUS.iter().flatten().flatten()).chain(READ_WAITS_BY_PLACE.iter().flatten()) {
+    for c in CS_PHASES.iter().chain(DRAW_PHASES.iter()).chain(PLACE_PHASES.iter().flatten().flatten()).chain(PLACE_CENSUS.iter().flatten().flatten()).chain(PLACE_ACROSS.iter()).chain(READ_WAITS_BY_PLACE.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     for (r, c) in SYNC_WHY_AT_RESET.iter().zip(SYNC_WHY.iter()) {
@@ -20776,8 +20788,19 @@ impl Exec {
         } else {
             2
         };
+        // (Read before the placement: its own check may bump them.)
+        let gens_same = class == 0 && m.gens.is_some() && m.gens == memo_gens(base, size);
         let t = std::time::Instant::now();
         let r = self.fe2_place_memo(base, size, written);
+        if !hit && class == 0 && PLACE_HOW.with(|c| c.get()) == 2 {
+            let nothing = super::fe2::last_fine() != 2;
+            let same = r == Some(m.result);
+            for (k, on) in [true, gens_same, gens_same && nothing, gens_same && nothing && same].into_iter().enumerate() {
+                if on {
+                    PLACE_ACROSS[k].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         if !hit {
             let c = &PLACE_CENSUS[!first as usize][class];
             c[0].fetch_add(1, Ordering::Relaxed);
