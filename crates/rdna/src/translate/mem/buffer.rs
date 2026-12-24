@@ -174,6 +174,14 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         }
         tr.rt_vsharp = Some(v);
     }
+    if tr.bvh_buf_lists.contains(&ins.pc) {
+        let idx = tr.vreg(ins.buf_vaddr() as u32)?;
+        let (records, base) = match tr.rt_vsharp.filter(|v| v.r == r) {
+            Some(v) => (v.limit, v.base),
+            None => (tr.res_info(r, 3)?, tr.u64c(0)),
+        };
+        crate::translate::bvh::note_leaf_out(tr, ins.pc, idx, records, base)?;
+    }
     let addr = buffer_addr(tr, ins, r)?;
     if let Some(v) = tr.rt_vsharp.filter(|_| !tr.page_runs.contains_key(&ins.pc) && tr.plan.resources[r].runtime) {
         let act = tr.active()?;
