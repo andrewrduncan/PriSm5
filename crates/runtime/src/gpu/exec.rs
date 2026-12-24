@@ -851,6 +851,9 @@ struct Span {
     /// batch dropped past a label wait) was settled by age alone.
     first_use: AtomicU64,
     used_at: AtomicU64,
+    /// A piece of a window whose other pages changed (`pieces_of`): the flip it was cut at
+    /// (u64::MAX: a window imported whole). Joined again once settled (`rejoin_pieces`).
+    cut_at: u64,
 }
 
 /// Imports whose guest pages were remapped (`revalidate_spans`), freed once
@@ -1149,6 +1152,7 @@ fn reap_spans() {
     reap_dead_spans();
     import_age_census();
     evict_cold_imports();
+    rejoin_pieces();
     give_back_guest();
     let t_spans = t.elapsed();
     reap_dead_images();
@@ -2877,12 +2881,26 @@ fn revalidate_spans() {
     let mut g = SPANS.write();
     let under_way = DropUnderWay::begin();
     let mut dead = Vec::new();
+    // Windows dropped whose untouched pages stay listed as pieces over the window's own memory
+    // (`window_pieces`): their indices in `dead`, with the changed ranges to import again.
+    let mut in_pieces: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
+    let mut pieces: Vec<Span> = Vec::new();
     let mut i = 0;
     while i < g.len() {
         let s = &g[i];
         if s.valid && changed.iter().any(|&(a, b)| a < s.end && s.start < b) {
             if IMPORTS_STALE.fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu: guest range {:#x}..{:#x} imported for the GPU was remapped (imported again on its next use)", s.start, s.end);
+            }
+            // (Its untouched pages kept, at the same GPU addresses: their table entries stay.)
+            if keep_pieces_on() && !super::dmempool::on() {
+                let (keep, gone) = window_pieces(s.start, s.end, &changed, fixed().import_align.max(4096));
+                if !keep.is_empty() {
+                    if let Some(made) = pieces_of(s, &keep) {
+                        in_pieces.push((dead.len(), gone));
+                        pieces.extend(made);
+                    }
+                }
             }
             // Freed once no batch can use it (recorded work may). Only its
             // changed pages left the guest page table (above): its other
@@ -2896,23 +2914,41 @@ fn revalidate_spans() {
             i += 1;
         }
     }
+    // What each dropped window imports again: all of it, or, kept in pieces, its changed ranges
+    // alone (at their own pages: a window grown over the pieces would import them again).
+    let mut ranges_dead: Vec<Reimport> = Vec::with_capacity(dead.len());
+    for (k, d) in dead.iter().enumerate() {
+        match in_pieces.iter().find(|p| p.0 == k) {
+            Some((_, gone)) => ranges_dead.extend(gone.iter().map(|&(a, b)| Reimport { start: a, end: b, buffer: d.buffer, covered: Vec::new(), exact: true })),
+            None => ranges_dead.push(Reimport { start: d.start, end: d.end, buffer: d.buffer, covered: Vec::new(), exact: false }),
+        }
+    }
     // Windows still valid over a dropped one's pages map them again (two
     // windows may cover the same pages); they cover those pages from now on.
-    let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
-    for d in &dead {
-        let mut c = Vec::new();
-        for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
+    // (Pieces are listed after: their entries are the dropped window's already.)
+    for r in ranges_dead.iter_mut() {
+        for v in g.iter().filter(|v| v.valid && v.start < r.end && r.start < v.end) {
             super::pagetable::map(v.start, v.end - v.start, hal::buffer_address(v.buffer));
-            c.push((v.start, v.end));
+            r.covered.push((v.start, v.end));
         }
-        covers.push(c);
+    }
+    if !pieces.is_empty() {
+        PIECES[0].fetch_add(in_pieces.len() as u64, Ordering::Relaxed);
+        PIECES[1].fetch_add(pieces.iter().map(|p| p.end - p.start).sum(), Ordering::Relaxed);
+        PIECES[2].fetch_add(ranges_dead.iter().filter(|r| r.exact).map(|r| r.end - r.start).sum(), Ordering::Relaxed);
+        for p in &pieces {
+            let va = hal::buffer_address(p.buffer);
+            hal::note_gpu_range(p.buffer, va, p.end - p.start, || format!("guest import {:#x}..{:#x} (a piece kept)", p.start, p.end));
+            #[cfg(gpu_vulkan)]
+            super::vk::defer::digest::register_guest_buffer(p.buffer, "import", p.start, p.end - p.start, Some(SPAN_GEN.load(Ordering::Acquire)));
+        }
+        g.extend(pieces);
     }
     if !dead.is_empty() {
         DROP_GEN.fetch_add(1, Ordering::AcqRel);
         CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     }
     drop(g);
-    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered }).collect();
     if !dead.is_empty() {
         // (Listed at once, held: `imports_may_cover` sees their pages pinned.)
         let mut gy = GRAVEYARD.lock();
@@ -2939,6 +2975,195 @@ struct Reimport {
     end: u64,
     buffer: hal::Buffer,
     covered: Vec<(u64, u64)>,
+    /// Imported at its own pages, not in the usual windows joined with those around it: the
+    /// changed pages of a window kept in pieces (`window_pieces`).
+    exact: bool,
+}
+
+/// A window's untouched pages kept when some of its pages change (`DS_KEEP_PIECES=0`: the whole
+/// window is dropped and imported again, as before 2026-12-24).
+fn keep_pieces_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_KEEP_PIECES").ok().as_deref() != Some("0"))
+}
+
+/// Windows kept in pieces: [windows, bytes kept, bytes of changed pages imported again for them].
+pub static PIECES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Window [s, e) when guest ranges `changed` changed: the pieces of it they leave untouched, and
+/// the ranges in it they touch (to import again), both cut at `align`. A title that commits and
+/// decommits 8 MiB at a time inside a window of 100 MiB and more had the whole window dropped and
+/// imported again for each (6-16 ms in the driver a time, Madden, 2026-12-24).
+fn window_pieces(s: u64, e: u64, changed: &[(u64, u64)], align: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let mut gone: Vec<(u64, u64)> = changed.iter().filter(|&&(a, b)| a < e && s < b).map(|&(a, b)| ((a & !(align - 1)).max(s), b.next_multiple_of(align).min(e))).collect();
+    gone.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(gone.len());
+    for (a, b) in gone {
+        match merged.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let mut keep = Vec::new();
+    let mut x = s;
+    for &(a, b) in &merged {
+        if a > x {
+            keep.push((x, a));
+        }
+        x = x.max(b);
+    }
+    if x < e {
+        keep.push((x, e));
+    }
+    (keep, merged)
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_keeps_the_pages_a_change_leaves() {
+    const M: u64 = 1 << 20;
+    const K64: u64 = 64 << 10;
+    // One change in the middle: two pieces, the change imported again.
+    assert_eq!(window_pieces(0, 100 * M, &[(40 * M, 48 * M)], K64), (vec![(0, 40 * M), (48 * M, 100 * M)], vec![(40 * M, 48 * M)]));
+    // Cut at the alignment, clipped to the window; ranges outside it ignored.
+    assert_eq!(window_pieces(16 * M, 32 * M, &[(20 * M + 4096, 20 * M + 8192), (0, M), (31 * M, 40 * M)], K64), (vec![(16 * M, 20 * M), (20 * M + K64, 31 * M)], vec![(20 * M, 20 * M + K64), (31 * M, 32 * M)]));
+    // Overlapping and touching changes merge; a change at the start leaves one piece.
+    assert_eq!(window_pieces(0, 10 * M, &[(0, 2 * M), (M, 3 * M), (3 * M, 4 * M)], 4096), (vec![(4 * M, 10 * M)], vec![(0, 4 * M)]));
+    // A change over all of it leaves nothing to keep.
+    assert_eq!(window_pieces(0, 4 * M, &[(0, 8 * M)], 4096), (vec![], vec![(0, 4 * M)]));
+}
+
+/// Flips after its last cut that a host pointer window's pieces are joined again
+/// (`rejoin_pieces`).
+const REJOIN_FLIPS: u64 = 30;
+
+/// Whether the pieces of one memory (their `cut_at` flips) are joined again at flip `now`: once
+/// the newest cut is `REJOIN_FLIPS` old (a burst of mapping changes over).
+fn pieces_settled(cuts: &[u64], now: u64) -> bool {
+    cuts.iter().all(|&c| c != u64::MAX && now.saturating_sub(c) >= REJOIN_FLIPS)
+}
+
+#[cfg(test)]
+#[test]
+fn pieces_are_joined_once_the_last_cut_has_settled() {
+    assert!(!pieces_settled(&[100, 125], 150), "cut 25 flips ago");
+    assert!(pieces_settled(&[100, 120], 150));
+    assert!(!pieces_settled(&[100, u64::MAX], 500), "a window imported whole is no piece");
+}
+
+/// Pieces of host pointer windows joined into windows imported afresh, once their pages have
+/// settled (`pieces_settled`). Such an import names guest addresses; kept on, it would name pages
+/// the title unmapped or mapped anew for as long as its pieces live, and a driver that pins its
+/// pages again by address (Windows short of memory) could fail there. A burst of mapping changes
+/// now costs one import at its end, not one each. Windows of dma-bufs hold the pages themselves
+/// (`hal::holds_pages`) and keep their pieces.
+fn rejoin_pieces() {
+    if !keep_pieces_on() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::FRAMES.load(Ordering::Relaxed);
+    // (Looked at under the read lock; the memories asked without it: `holds_pages` takes the
+    // chunks' lock.)
+    let cut: Vec<(u64, hal::Buffer, hal::Memory, u64)> = spans_read().iter().filter(|s| s.valid && s.cut_at != u64::MAX).map(|s| (s.start, s.buffer, s.mem, s.cut_at)).collect();
+    if cut.is_empty() {
+        return;
+    }
+    let mut by_mem: HashMap<u64, Vec<(u64, hal::Buffer, u64)>> = HashMap::new();
+    for &(start, buffer, mem, at) in &cut {
+        if hal::holds_pages(mem) {
+            continue;
+        }
+        let Some((id, _)) = hal::shared_memory(mem) else { continue };
+        by_mem.entry(id).or_default().push((start, buffer, at));
+    }
+    let due: std::collections::HashSet<(u64, hal::Buffer)> = by_mem.values().filter(|v| pieces_settled(&v.iter().map(|p| p.2).collect::<Vec<_>>(), now)).flat_map(|v| v.iter().map(|p| (p.0, p.1))).collect();
+    if due.is_empty() {
+        return;
+    }
+    let mut g = SPANS.write();
+    let mut chosen: Vec<usize> = g.iter().enumerate().filter(|(_, s)| s.valid && due.contains(&(s.start, s.buffer))).map(|(i, _)| i).collect();
+    if chosen.is_empty() {
+        return;
+    }
+    chosen.sort_unstable_by(|a, b| b.cmp(a));
+    let under_way = DropUnderWay::begin();
+    let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
+    // (Windows still listed over their pages map them again, as at any drop.)
+    let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
+    for d in &dead {
+        let mut c = Vec::new();
+        for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
+            super::pagetable::map(v.start, v.end - v.start, hal::buffer_address(v.buffer));
+            c.push((v.start, v.end));
+        }
+        covers.push(c);
+    }
+    DROP_GEN.fetch_add(1, Ordering::AcqRel);
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    drop(g);
+    PIECES_JOINED[0].fetch_add(dead.len() as u64, Ordering::Relaxed);
+    PIECES_JOINED[1].fetch_add(dead.iter().map(|d| d.end - d.start).sum(), Ordering::Relaxed);
+    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered, exact: false }).collect();
+    {
+        let mut gy = GRAVEYARD.lock();
+        gy.extend(dead.into_iter().map(|mut span| {
+            span.valid = false;
+            hal::note_gpu_dropped(span.buffer);
+            Dead { span, generation: u64::MAX, seq: None, held: true }
+        }));
+        GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
+    }
+    drop(under_way);
+    // (Imported again in the usual windows, joined with those around them; cold ones at their
+    // next use.)
+    reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
+}
+
+/// Pieces joined again (`rejoin_pieces`): [pieces, bytes].
+pub static PIECES_JOINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Window `s`'s pages `keep` as windows of their own over its memory (`hal::sub_buffer`), at the
+/// GPU addresses it gives them; None (and nothing made) where the backend cannot.
+fn pieces_of(s: &Span, keep: &[(u64, u64)]) -> Option<Vec<Span>> {
+    let base = hal::buffer_address(s.buffer);
+    let mut made: Vec<Span> = Vec::with_capacity(keep.len());
+    let mut failed = None;
+    for &(a, b) in keep {
+        match hal::sub_buffer(s.buffer, s.mem, a - s.start, b - a) {
+            Ok((buffer, mem, va)) => {
+                made.push(Span {
+                    start: a,
+                    end: b,
+                    alias: s.alias,
+                    buffer,
+                    mem,
+                    valid: true,
+                    born: s.born,
+                    first_use: AtomicU64::new(s.first_use.load(Ordering::Relaxed)),
+                    used_at: AtomicU64::new(s.used_at.load(Ordering::Relaxed)),
+                    cut_at: super::FRAMES.load(Ordering::Relaxed),
+                });
+                // (The guest page table's entries for these pages lead to the window's address.)
+                if va != base + (a - s.start) {
+                    failed = Some(format!("its address {va:#x}, not {:#x}", base + (a - s.start)));
+                    break;
+                }
+            }
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    let Some(why) = failed else { return Some(made) };
+    for p in made {
+        hal::free_buffer(p.buffer, p.mem);
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::info!("gpu: window {:#x}..{:#x} not kept in pieces ({why}): dropped and imported again whole", s.start, s.end);
+    }
+    None
 }
 
 /// The write-back stores through the guest page table (and GPU-resolved
@@ -2973,7 +3198,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
                 continue;
             }
             let t0 = std::time::Instant::now();
-            let (made, failed) = import_mappings(r.start, r.end, &mut r.covered);
+            let (made, failed) = import_mappings(r.start, r.end, &mut r.covered, r.exact);
             REIMPORTS.fetch_add(made + failed, Ordering::Relaxed);
             REIMPORT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -3038,7 +3263,7 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
 /// Imports the usable mappings of guest [s, e) (a dropped or replaced
 /// window's), window by window from each one's start: (imports made or
 /// found, those that failed).
-fn import_mappings(s: u64, e: u64, covered: &mut Vec<(u64, u64)>) -> (u64, u64) {
+fn import_mappings(s: u64, e: u64, covered: &mut Vec<(u64, u64)>, exact: bool) -> (u64, u64) {
     let (mut made, mut failed) = (0, 0);
     let mut a = s;
     while a < e {
@@ -3052,7 +3277,9 @@ fn import_mappings(s: u64, e: u64, covered: &mut Vec<(u64, u64)>) -> (u64, u64) 
             }
         };
         let Some(b) = next else { break };
-        a = match import_span(b, 4) {
+        // (Exact: the mapping's pages up to `e` alone, in no window joined with others.)
+        let got = if exact { import_span_win(b, e - b, fixed().import_align.max(4096)) } else { import_span(b, 4) };
+        a = match got {
             Some((_, start, end)) if end > b => {
                 made += 1;
                 covered.push((start, end));
@@ -4431,7 +4658,7 @@ fn evict_cold_imports() {
     } else if passes < 10 || passes % 100 == 0 {
         crate::info!("gpu: {n} cold imports dropped ({} MiB of {} wanted, the coldest of {} unused {flips}+ flips): the host heap's use {} MiB ({} of it dropped, waiting to be freed) of a budget of {} (pass {})", bytes >> 20, excess >> 20, cand.len(), heap_used >> 20, pending >> 20, budget >> 20, passes + 1);
     }
-    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered }).collect();
+    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered, exact: false }).collect();
     {
         let mut gy = GRAVEYARD.lock();
         gy.extend(dead.into_iter().map(|mut span| {
@@ -4940,7 +5167,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
             crate::info!("gpu: import window {:#x}..{:#x} replaced by {start:#x}..{end:#x} (one window per page)", d.start, d.end);
         }
     }
-    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered }).collect();
+    let ranges_dead: Vec<Reimport> = dead.iter().zip(covers).map(|(d, covered)| Reimport { start: d.start, end: d.end, buffer: d.buffer, covered, exact: false }).collect();
     {
         let mut gy = GRAVEYARD.lock();
         gy.extend(dead.into_iter().map(|mut span| {
@@ -5332,6 +5559,7 @@ fn import_once(base: u64, size: u64, window: u64, narrow: bool) -> Option<Option
                 born: super::FRAMES.load(Ordering::Relaxed),
                 first_use: AtomicU64::new(u64::MAX),
                 used_at: AtomicU64::new(u64::MAX),
+                cut_at: u64::MAX,
             });
             super::pagetable::map(start, end - start, va);
             // The windows it contains leave the list (`import_union`): later bindings find this

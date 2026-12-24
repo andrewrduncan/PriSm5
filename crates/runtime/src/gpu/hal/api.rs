@@ -279,6 +279,14 @@ pub trait Backend: Sized + 'static {
     /// Guest memory [ptr, ptr+size) as a buffer in place (page aligned): the GPU uses the
     /// game's pages directly. Has a GPU address.
     fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<OwnedBuffer<Self>, String>;
+    /// [offset, offset+size) of an imported buffer (`import_guest`, or one of these) as a buffer
+    /// of its own over the same memory, at the same GPU addresses; the memory is freed with the
+    /// last buffer over it (`destroy_buffer` of each, with the memory they return). Backends that
+    /// cannot refuse it (the caller imports those pages again instead).
+    fn sub_buffer(buffer: Self::Buffer, memory: Self::Memory, offset: u64, size: u64) -> Result<OwnedBuffer<Self>, String> {
+        let _ = (buffer, memory, offset, size);
+        Err("pieces of an import are not offered here".into())
+    }
     /// Uses only `b.buffer` and `b.memory` (the core keeps those two and frees with them).
     fn destroy_buffer(b: OwnedBuffer<Self>);
     /// The GPU address of an addressed buffer (addressed placement, ADDRESS usage, imports); 0
@@ -367,6 +375,13 @@ pub fn upload_buffer(size: u64, usage: BufUsage) -> Result<(Buffer, Memory, *mut
 #[track_caller]
 pub fn import_guest(ptr: u64, size: u64, usage: BufUsage) -> Result<(Buffer, Memory, u64), String> {
     let b = super::B::import_guest(ptr, size, usage)?;
+    Ok((b.buffer, b.memory, b.address))
+}
+
+/// [offset, offset+size) of an imported buffer as a buffer of its own over the same memory
+/// (`Backend::sub_buffer`): its buffer, memory (freed with `free_buffer` as any) and GPU address.
+pub fn sub_buffer(buffer: Buffer, memory: Memory, offset: u64, size: u64) -> Result<(Buffer, Memory, u64), String> {
+    let b = super::B::sub_buffer(buffer, memory, offset, size)?;
     Ok((b.buffer, b.memory, b.address))
 }
 

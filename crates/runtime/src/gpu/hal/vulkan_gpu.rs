@@ -660,13 +660,12 @@ impl GpuBackend for Vulkan {
         }
     }
     fn shared_memory(mem: vk::DeviceMemory) -> Option<(u64, u64)> {
+        // (A dma-buf chunk, else a window's memory its pieces share: `hostmem::sub_buffer`.)
         #[cfg(target_os = "linux")]
-        return crate::gpu::vk::hostmem::dmabuf::shared_chunk(mem);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = mem;
-            None
+        if let Some(c) = crate::gpu::vk::hostmem::dmabuf::shared_chunk(mem) {
+            return Some(c);
         }
+        crate::gpu::vk::hostmem::piece_group(mem)
     }
     #[cfg(target_os = "linux")]
     fn holds_pages(mem: vk::DeviceMemory) -> bool {
@@ -675,7 +674,7 @@ impl GpuBackend for Vulkan {
     #[cfg(target_os = "linux")]
     fn shared_memories(buffer: vk::Buffer, mem: vk::DeviceMemory) -> Vec<(u64, u64)> {
         use crate::gpu::vk::hostmem::dmabuf;
-        dmabuf::sparse_chunks(buffer).into_iter().chain([mem]).filter_map(dmabuf::shared_chunk).collect()
+        dmabuf::sparse_chunks(buffer).into_iter().chain([mem]).filter_map(|m| dmabuf::shared_chunk(m).or_else(|| crate::gpu::vk::hostmem::piece_group(m))).collect()
     }
     fn host_budget() -> Option<(u64, u64)> {
         ctx().host_budget()
