@@ -3464,7 +3464,11 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     }
     let t0 = crate::hostarch::cycles();
     let r = prepare(addr, insts, code_hash, user, spec, tmpl);
-    lean::time(2, crate::hostarch::cycles().wrapping_sub(t0));
+    let c = crate::hostarch::cycles().wrapping_sub(t0);
+    lean::time(2, c);
+    if lean::costs_on() {
+        lean::cost_note(addr, 1, c);
+    }
     if let Ok(p) = &r {
         lean::learn(p, spec, tkey);
     }

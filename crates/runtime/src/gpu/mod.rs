@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 239] = [
+    static ALL: [Tunable; 240] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -291,6 +291,7 @@ pub mod tune {
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -795,6 +796,7 @@ pub mod tune {
     const FEED_BY: usize = 236;
     const CHAIN_NUMBERS: usize = 237;
     const CHAIN_STATS: usize = 238;
+    const LEAN_CHAINS: usize = 239;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -823,6 +825,13 @@ pub mod tune {
     #[inline]
     pub fn chain_stats() -> u64 {
         get(CHAIN_STATS)
+    }
+
+    /// `tune lean_chains` (#21, default 0; `shaders::lean`): 1 the lean lane takes plans of up to
+    /// 8,192 pointer chain nodes and pointers made of two computed words (0: 48 nodes, none such);
+    /// 2 as 1, every lean preparation checked against the full path's.
+    pub fn lean_chains() -> u64 {
+        get(LEAN_CHAINS)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1157,6 +1166,7 @@ pub mod tune {
         assert_eq!(ALL[FEED_BY].name, "feed_by");
         assert_eq!(ALL[CHAIN_NUMBERS].name, "chain_numbers");
         assert_eq!(ALL[CHAIN_STATS].name, "chain_stats");
+        assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
     }
 
     #[cfg(test)]
