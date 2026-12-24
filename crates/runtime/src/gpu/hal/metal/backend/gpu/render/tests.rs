@@ -493,6 +493,36 @@ fn clears_inside_a_pass() {
     assert_eq!(px(&area, w, 9, 5), [255, 0, 0, 255], "outside it, kept");
 }
 
+/// A clear inside `begin_conditional` runs where its dword is not 0 and draws nothing where it
+/// is (`Exec::clear_on_gpu`'s fast clears decided on the GPU, no drain).
+#[test]
+fn conditional_clears_follow_their_dword() {
+    assert!(M::conditional());
+    let (w, h) = (16, 16);
+    let f = Format::R8G8B8A8_UNORM;
+    let (off, on) = (target(f, w, h), target(f, w, h));
+    let words = host(16);
+    put(&words, 0, &[0u32, 1u32]);
+    let (mut a, mut b) = (None, None);
+    one_shot(|c| {
+        for (t, at) in [(&off, 0u64), (&on, 4u64)] {
+            color_pass(c, t, BLUE, None);
+            M::end_rendering(c);
+            M::begin_conditional(c, words.buffer, at);
+            let colors = [Some(ColorAttachment { view: t.view, load: LoadOp::Load, clear: ClearColor::Float([0.0; 4]) })];
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::clear_attachments(c, &[ClearAttachment::Color { index: 0, value: ClearColor::Float(RED) }], &[Rect { x: 0, y: 0, width: w, height: h }]);
+            M::end_rendering(c);
+            M::end_conditional(c);
+        }
+        a = Some(off.read_back(c, Aspects::COLOR, 4));
+        b = Some(on.read_back(c, Aspects::COLOR, 4));
+    });
+    let (a, b) = (read::<u8>(&a.unwrap()), read::<u8>(&b.unwrap()));
+    assert!(a.chunks(4).all(|p| p == [0, 0, 255, 255]), "dword 0: not cleared");
+    assert!(b.chunks(4).all(|p| p == [255, 0, 0, 255]), "dword 1: cleared");
+}
+
 #[test]
 fn rect_lists() {
     let (w, h) = (32, 32);

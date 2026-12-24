@@ -474,6 +474,9 @@ struct Rec {
     /// `DS_METAL_ROUTE_STATS=1`: the attachments of the last pass ended, and whether compute work
     /// was encoded since (`render::note_begin`).
     pub(super) ended: Option<(Vec<usize>, bool)>,
+    /// Inside `begin_conditional`: the GPU address of the dword deciding the clears recorded
+    /// (`render::clear_quads` reads it; 0: none).
+    pub(super) cond: u64,
 }
 
 /// `DS_SCOPED_BARRIERS=compute|graphics` (measurement only, unsafe; docs/design/async-compute.md
@@ -610,6 +613,7 @@ impl Rec {
             label: None,
             scoped: None,
             ended: None,
+            cond: 0,
         })
     }
 
@@ -1813,6 +1817,20 @@ impl GpuBackend for Metal {
     }
     fn clear_attachments(cmd: Cmd, clears: &[ClearAttachment], rects: &[Rect]) {
         render::clear_attachments(&mut rec(cmd), clears, rects);
+    }
+    /// Conditional clears only: Metal has no predication, so a clear quad recorded inside reads
+    /// the dword itself and draws nothing where it is 0 (`render::clear_quads`). That is all the
+    /// executor records there (`Exec::clear_on_gpu`); a draw or dispatch inside would run
+    /// unconditionally.
+    fn conditional() -> bool {
+        std::env::var("DS_METAL_CONDITIONAL").ok().as_deref() != Some("0")
+    }
+    fn begin_conditional(cmd: Cmd, buf: Buffer, offset: u64) {
+        let a = buffer_gpu_address(buf);
+        rec(cmd).cond = if a != 0 { a + offset } else { 0 };
+    }
+    fn end_conditional(cmd: Cmd) {
+        rec(cmd).cond = 0;
     }
     fn set_viewport(cmd: Cmd, v: Viewport) {
         rec(cmd).gfx.set(|g| g.viewport = Some(v));

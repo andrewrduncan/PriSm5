@@ -22735,7 +22735,7 @@ impl Exec {
         use hal::ClearAttachment;
         use rdna::kernels::{CLEAR_COUNTER_AT, CLEAR_MASK_AT, CLEAR_OPEN_AT, CLEAR_REGION, CLEAR_SLOTS, CLEAR_VALUE_AT, CLEAR_WORDS_AT};
         // (As `reload_on_gpu`: a parallel recorder stops here; a compute queue has no passes.)
-        if self.held || self.deferred || self.batch_c || !super::tune::clear_gpu() || !super::fe2::on() || !hal::Cmd::conditional() {
+        if self.held || self.deferred || self.batch_c || !super::tune::clear_gpu() || !(super::fe2::on() || cfg!(gpu_metal)) || !hal::Cmd::conditional() {
             super::images::CLEARS_LEFT[if self.deferred { 0 } else if self.batch_c { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -22755,6 +22755,17 @@ impl Exec {
         let Some(buf) = self.clear_regions(region * list.len() as u64) else { return false };
         let mut from = Vec::with_capacity(list.len());
         for g in &list {
+            if !super::fe2::on() {
+                // (Metal, without front end 2: the metadata's words where the GPU reads guest
+                // memory, its import, which shader stores bound in place write. Not under a home,
+                // whose copy in video memory may be newer.)
+                let n = super::images::CLEAR_SAMPLE;
+                match span(g.meta, n).filter(|_| !super::homes::overlaps(g.meta, n)) {
+                    Some((b, start, _)) => from.push((b, g.meta - start)),
+                    None => return false,
+                }
+                continue;
+            }
             match self.fe2_place(g.meta, super::images::CLEAR_SAMPLE, false) {
                 Some((b, at, n)) if n >= super::images::CLEAR_SAMPLE && !self.stopped => from.push((b, at)),
                 _ => return false,
@@ -22802,7 +22813,11 @@ impl Exec {
             }
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             cmd.update_buffer(buf, at + 4 * CLEAR_MASK_AT as u64, &bytes);
-            cmd.copy_buffer(g.counter.0, buf, &[hal::BufferCopy { src_offset: g.counter.1, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]);
+            match g.counter {
+                Some((cb, co)) => cmd.copy_buffer(cb, buf, &[hal::BufferCopy { src_offset: co, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]),
+                // (No counter: one past `before` (0), so the gate reads the words as written.)
+                None => cmd.update_buffer(buf, at + 4 * CLEAR_COUNTER_AT as u64, &1u32.to_le_bytes()),
+            }
             cmd.copy_buffer(from[i].0, buf, &[hal::BufferCopy { src_offset: from[i].1, dst_offset: at + 4 * CLEAR_WORDS_AT as u64, size: super::images::CLEAR_SAMPLE }]);
         }
         self.barrier();
