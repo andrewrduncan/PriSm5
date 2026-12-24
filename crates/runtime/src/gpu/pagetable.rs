@@ -24,7 +24,7 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_TREE_OUT, PT_LEAF_OUT, PT_LEAF_BOX, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -45,7 +45,8 @@ pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_REGIONS + 4 * REGIONS as u64;
+const FEEDBACK_BYTES: u64 = PT_LEAF_BOX + 32;
+const _: () = assert!(PT_LEAF_OUT >= PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -861,6 +862,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
 /// guest address.
 pub fn misses() -> (u32, u64) {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return (0, 0) };
+    note_tree_out();
     // SAFETY: host-visible words the shaders update atomically.
     unsafe {
         let n = std::ptr::read_volatile(t.feedback);
@@ -868,6 +870,217 @@ pub fn misses() -> (u32, u64) {
         let hi = std::ptr::read_volatile(t.feedback.add(3)) as u64;
         (n, lo | hi << 32)
     }
+}
+
+/// Box tests that met a node past their tree's size (`DS_BVH_SIZE`, `PT_TREE_OUT`): the count,
+/// and the first one's node offset in its tree, child pointer (or the node's own kind with bit
+/// 63, a node itself past the size) and tree base.
+pub fn tree_out() -> Option<(u32, u64, u64, u64)> {
+    out_words(PT_TREE_OUT)
+}
+
+/// Leaf lists read past their record count (`DS_BVH_SIZE`, `PT_LEAF_OUT`): the count, and the
+/// first one's pc << 32 | index, record count and V# base.
+pub fn leaf_out() -> Option<(u32, u64, u64, u64)> {
+    out_words(PT_LEAF_OUT)
+}
+
+/// The u32 after a count at `at` in the feedback words (`PT_LEAF_OUT`: lanes far past a list's
+/// end; `PT_TREE_OUT`: the first's tree size in nodes).
+fn far_count(at: u64) -> u32 {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return 0 };
+    // SAFETY: a host-visible word within FEEDBACK_BYTES.
+    unsafe { std::ptr::read_volatile(t.feedback.add((at / 4 + 1) as usize)) }
+}
+
+/// A count and three u64 at `at` in the feedback words, if the count isn't 0.
+fn out_words(at: u64) -> Option<(u32, u64, u64, u64)> {
+    let t = TABLE.get().and_then(|t| t.as_ref())?;
+    // SAFETY: host-visible words the shaders update atomically, within FEEDBACK_BYTES.
+    let w = |k: u64| unsafe { std::ptr::read_volatile(t.feedback.add(((at + k) / 4) as usize)) as u64 | (std::ptr::read_volatile(t.feedback.add(((at + k) / 4 + 1) as usize)) as u64) << 32 };
+    let n = unsafe { std::ptr::read_volatile(t.feedback.add((at / 4) as usize)) };
+    (n != 0).then(|| (n, w(8), w(16), w(24)))
+}
+
+/// Lists dumped so far (`note_leaf_lists`), by base.
+static LISTS_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Lists dumped at most (`note_leaf_lists`).
+const LISTS_DUMPED: usize = 5;
+
+/// `DS_BVH_SIZE`: the first lanes far past a leaf list's end (`leaf_out`), up to
+/// [`LISTS_DUMPED`] distinct lists, each once: what its last records and the words after them
+/// hold in guest memory, how many of its records carry the end mark (second dword negative) and
+/// where the last does, the header words the walk took its count from, and who wrote the page of
+/// its last record (the page's state with its last CPU write found, the GPU-written mark, the
+/// homes over it, file reads into it). The record is cleared after each so the next is taken.
+fn note_leaf_lists() {
+    let Some((n, pi, records, base)) = leaf_out().filter(|&(_, pi, ..)| pi != 0) else { return };
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    // SAFETY: host-visible words within FEEDBACK_BYTES (read before they are cleared below).
+    let boxw: [u32; 5] = core::array::from_fn(|k| unsafe { std::ptr::read_volatile(t.feedback.add((PT_LEAF_BOX / 4) as usize + k)) });
+    let mut seen = LISTS_SEEN.lock();
+    if seen.len() >= LISTS_DUMPED {
+        return;
+    }
+    // (Cleared for the next lane's record: index, count and base; the counts stay.)
+    // SAFETY: host-visible words within FEEDBACK_BYTES; a lane racing this only records again.
+    unsafe {
+        for k in 2..((PT_LEAF_BOX - PT_LEAF_OUT) / 4 + 5) as usize {
+            std::ptr::write_volatile(t.feedback.add((PT_LEAF_OUT / 4) as usize + k), 0);
+        }
+        std::ptr::write_volatile(t.feedback.add((PT_LEAF_OUT / 4) as usize + 1), 0);
+    }
+    if seen.contains(&base) {
+        return;
+    }
+    seen.push(base);
+    let k = seen.len();
+    drop(seen);
+    crate::warn!("gpu: leaf list {k} of {LISTS_DUMPED} read past its end (DS_BVH_SIZE; {} lanes far past, {n} at or past, flip {}): {}; {}", far_count(PT_LEAF_OUT), super::FRAMES.load(Ordering::Relaxed), leaf_list_dump(base, records, pi >> 32, pi & 0xffff_ffff), last_box(base, &boxw));
+}
+
+/// [`note_leaf_lists`]' text for the recorded lane's last box test (`PT_LEAF_BOX`: the node's
+/// offset from the tree at `base`, the four children it was returned) and that node's 16 words as
+/// guest memory holds them now.
+fn last_box(base: u64, w: &[u32; 5]) -> String {
+    let node = base + w[0] as u64;
+    let words = (0..16u64).map(|k| {
+        let a = node + 4 * k;
+        // SAFETY: read only where the guest's memory is mapped readable.
+        if super::cp::guest_readable(a, 4) { format!("{:#x}", unsafe { std::ptr::read_volatile(a as *const u32) }) } else { "unmapped".into() }
+    });
+    format!("its lane's last box test: the node at offset {:#x} ({node:#x}) returned the children [{:#x}, {:#x}, {:#x}, {:#x}]; the node's words now [{}]", w[0], w[1], w[2], w[3], w[4], words.collect::<Vec<_>>().join(" "))
+}
+
+/// The list's records as guest memory holds them, written beside the log as
+/// `leaf-list-<base>.bin` (to compare with the file it was read from).
+fn save_list(base: u64, records: u64) -> String {
+    let Some(dir) = crate::log::path().and_then(|p| p.parent()) else { return "not saved (no log folder)".into() };
+    let len = records.min(1 << 20) * 8;
+    if !super::cp::guest_readable(base, len) {
+        return "not saved (not all mapped)".into();
+    }
+    // SAFETY: `len` bytes of the guest's memory, mapped readable (checked above).
+    let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) }.to_vec();
+    let path = dir.join(format!("leaf-list-{base:x}.bin"));
+    let saved = match std::fs::write(&path, &bytes) {
+        Ok(()) => format!("saved to {}", path.display()),
+        Err(e) => format!("not saved ({e})"),
+    };
+    format!("{saved}; {}", against_file(base, &bytes, dir))
+}
+
+/// The list's records (`bytes`, from guest `base`) against the file read that put them there
+/// (the newest in the file-read history over `base` that covers them all): the same bytes read
+/// again through the game's mount, saved beside the log as `leaf-list-<base>.file.bin`, and
+/// the records that differ, by kind (zero here and not in the file, the other way, both
+/// non-zero).
+fn against_file(base: u64, bytes: &[u8], dir: &std::path::Path) -> String {
+    let end = base + bytes.len() as u64;
+    // (A history line: "read of '<path>' [..] ... destination <d>+<len>, offset <o>, result ...".)
+    let parse = |t: &str| -> Option<(String, u64, u64, u64)> {
+        let path = t.split("read of '").nth(1)?.split('\'').next()?.to_string();
+        let dest = t.split("destination ").nth(1)?.split(',').next()?;
+        let (d, l) = dest.split_once('+')?;
+        let hex = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let off = t.split(", offset ").nth(1)?.split(',').next()?;
+        Some((path, hex(d)?, hex(l)?, hex(off)?))
+    };
+    let reads = crate::platform::file_hooks::read_history(base);
+    let Some((path, d, _, off)) = reads.iter().filter_map(|t| parse(t)).find(|&(_, d, l, _)| d <= base && end <= d + l) else {
+        return format!("no file read over all of it in the history ({} over its start)", reads.len());
+    };
+    let Some(r) = crate::hle::kernel::fs::resolve(&path) else { return format!("{path}: not resolved") };
+    let Some((a, rel)) = r.zar else { return format!("{path}: not on the archive") };
+    let Some(node) = a.lookup(&rel) else { return format!("{path}: not in the archive") };
+    let mut file = vec![0u8; bytes.len()];
+    let at = off + (base - d);
+    match a.read_at(node, at, &mut file) {
+        Ok(n) if n == file.len() => {}
+        Ok(n) => return format!("{path} at {at:#x}: read {n:#x} of {:#x} bytes", file.len()),
+        Err(e) => return format!("{path} at {at:#x}: {e}"),
+    }
+    let _ = std::fs::write(dir.join(format!("leaf-list-{base:x}.file.bin")), &file);
+    let (mut same, mut zero_here, mut zero_there, mut other, mut first) = (0u64, 0u64, 0u64, 0u64, None);
+    for (k, (g, f)) in bytes.chunks_exact(8).zip(file.chunks_exact(8)).enumerate() {
+        if g == f {
+            same += 1;
+            continue;
+        }
+        first.get_or_insert(k);
+        match (g.iter().all(|&x| x == 0), f.iter().all(|&x| x == 0)) {
+            (true, false) => zero_here += 1,
+            (false, true) => zero_there += 1,
+            _ => other += 1,
+        }
+    }
+    let first = first.map_or("none".to_string(), |k| {
+        let w = |b: &[u8]| format!("{:#x}:{:#x}", u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()));
+        format!("[{k:#x}] here {} in the file {}", w(&bytes[k * 8..k * 8 + 8]), w(&file[k * 8..k * 8 + 8]))
+    });
+    let zeros_in_file = file.chunks_exact(8).filter(|r| r.iter().all(|&x| x == 0)).count();
+    format!("against '{path}' at {at:#x} (read again through the mount): {same} records the same, {zero_here} zero here and not in the file, {zero_there} zero in the file and not here, {other} otherwise different (the first {first}); the file has {zeros_in_file} zero records there")
+}
+
+/// [`note_leaf_lists`]' text for the list of `records` 8-byte records at `base`, read past at
+/// `idx` by the instruction at `pc`.
+fn leaf_list_dump(base: u64, records: u64, pc: u64, idx: u64) -> String {
+    let rec = |i: u64| -> Option<(u32, u32)> {
+        let a = base + i * 8;
+        // SAFETY: read only where the guest's memory is mapped readable.
+        super::cp::guest_readable(a, 8).then(|| unsafe { (std::ptr::read_volatile(a as *const u32), std::ptr::read_volatile((a + 4) as *const u32)) })
+    };
+    let show = |i: u64| rec(i).map_or("unmapped".to_string(), |(a, b)| format!("{a:#x}:{b:#x}"));
+    let tail: Vec<String> = (records.saturating_sub(6)..records + 3).map(|i| format!("[{i:#x}] {}", show(i))).collect();
+    // (The whole list, up to 1 Mi records: end marks, zero records, unmapped ones.)
+    let (mut marks, mut last_mark, mut zeros, mut unmapped, mut zero_tail) = (0u64, None, 0u64, 0u64, 0u64);
+    for i in 0..records.min(1 << 20) {
+        match rec(i) {
+            None => unmapped += 1,
+            Some((0, 0)) => {
+                zeros += 1;
+                zero_tail += 1;
+            }
+            Some((_, b)) => {
+                zero_tail = 0;
+                if (b as i32) < 0 {
+                    marks += 1;
+                    last_mark = Some(i);
+                }
+            }
+        }
+    }
+    let word = |a: u64| super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) });
+    let hdr: Vec<String> = (0..4u64).map(|w| word(base + 0x58 + 4 * w).map_or("unmapped".into(), |x| format!("{x:#x}"))).collect();
+    let last = base + records.saturating_sub(1) * 8;
+    let page = last & !(super::resident::PAGE - 1);
+    let reads = crate::platform::file_hooks::read_history(last);
+    format!(
+        "pc {pc:#x} read index {idx:#x}; the list at {base:#x}, {records:#x} records ({}; its header's words +0x58..+0x64 now [{}]); its last records and after: {}; of its records {marks} carry the end mark (the last at {}), {zeros} are zero ({zero_tail} at its end), {unmapped} unmapped; its last record's page {page:#x}: {}, GPU-written {}, homes [{}]; file reads into it: [{}]",
+        save_list(base, records),
+        hdr.join(", "),
+        tail.join(" "),
+        last_mark.map_or("none".to_string(), |i| format!("{i:#x}")),
+        super::fe2::page_state(last, 0),
+        super::fe2::audit_gpu_page(page),
+        super::homes::describe(last, 8),
+        reads.join("; ")
+    )
+}
+
+/// Says the first box test past its tree's size, and the first leaf list read past its end,
+/// once each (`tree_out`, `leaf_out`).
+fn note_tree_out() {
+    note_leaf_lists();
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some((n, off, what, base)) = tree_out() else { return };
+    SAID.store(true, Ordering::Relaxed);
+    let what = if what >> 63 != 0 { format!("the node itself lies past it (kind {})", what & 7) } else { format!("it returned the child {what:#x} (offset {:#x}, kind {})", (what & !7) << 3, what & 7) };
+    let nodes = far_count(PT_TREE_OUT) as u64;
+    crate::warn!("gpu: a ray test met a box node past its tree's size (DS_BVH_SIZE; {n} so far, flip {}): tree at {base:#x}, size {nodes:#x} nodes ({:#x} bytes), node at offset {off:#x}: {what}", super::FRAMES.load(Ordering::Relaxed), nodes << 6);
 }
 
 /// Where a ray tree began whose memory was gone when a ray walked it to `last` (GTA VI): its list
@@ -1242,6 +1455,7 @@ pub fn status() -> String {
     let (n, last) = misses();
     let paged = PAGED_IN.load(Ordering::Relaxed) >> 20;
     let left = READS_LEFT.load(Ordering::Relaxed);
+    let tree = tree_out().map_or(String::new(), |(n, ..)| format!("; box nodes past their tree's size {n}")) + &leaf_out().map_or(String::new(), |(n, ..)| format!("; leaf list reads past their end {n} ({} far past)", far_count(PT_LEAF_OUT)));
     let why = if n > 0 {
         let e = written_entry(last).map_or("not kept".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));
@@ -1250,7 +1464,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}{tree}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),

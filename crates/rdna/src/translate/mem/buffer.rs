@@ -170,6 +170,14 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
         tr.rt_vsharp = Some(v);
     }
+    if tr.bvh_buf_lists.contains(&ins.pc) {
+        let idx = tr.vreg(ins.buf_vaddr() as u32)?;
+        let (records, base) = match tr.rt_vsharp.filter(|v| v.r == r) {
+            Some(v) => (v.limit, v.base),
+            None => (tr.res_info(r, 3)?, tr.u64c(0)),
+        };
+        crate::translate::bvh::note_leaf_out(tr, ins.pc, idx, records, base)?;
+    }
     let addr = buffer_addr(tr, ins, r)?;
     // (The address read, not the buffer's first byte: a page missing further in, or behind a hole in
     // the title's mappings, was never named, so never imported. A run's lookup reports its own.)

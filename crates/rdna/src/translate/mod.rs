@@ -767,6 +767,16 @@ pub const PT_FEEDBACK: u64 = ((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8;
 /// Byte offset, from the table's address, of the mirror's device address (u64: that of guest
 /// PT_BASE in the buffer that holds the whole span at guest offsets).
 pub const PT_MIRROR: u64 = PT_FEEDBACK + 8;
+/// In the feedback words: box tests that met a node past their tree's size (`DS_BVH_SIZE`), the
+/// first of them (a u32 count, then the node's offset, the child or the marked kind, the base).
+pub const PT_TREE_OUT: u64 = 32;
+/// In the feedback words, after the regions' (`DS_BVH_SIZE`): indexed buffer reads in a ray test's
+/// loop past their V#'s record count (a leaf list read from past its end), and the first of them
+/// (a u32 count, then the pc and index, the record count, the V#'s base).
+pub const PT_LEAF_OUT: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
+/// After `PT_LEAF_OUT`'s first 32 bytes: the recorded lane's last box test, the node's offset (u32)
+/// and the four children it was returned (u32 each).
+pub const PT_LEAF_BOX: u64 = PT_LEAF_OUT + 32;
 /// Set in an entry (a page's address, its low bits free): the mirror holds the page current, for
 /// reads. The write-back stores to the entry's address all the same.
 pub const PT_IN_MIRROR: u64 = 1;
@@ -1371,6 +1381,9 @@ impl Spec {
         }
         if bvh::list_end(self) {
             0x4256_4C45u32.hash(state);
+        }
+        if bvh::size_mode() != 0 {
+            (0x4256_535Au32, bvh::size_mode()).hash(state);
         }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
@@ -2411,6 +2424,12 @@ pub(crate) struct T<'a> {
     pub page_runs: HashMap<u32, mem::Member>,
     /// Reads of a tree's leaf lists ([`bvh::list_reads`]; empty without [`bvh::list_end`]).
     pub bvh_lists: crate::HashSet<u32>,
+    /// Indexed buffer reads in a ray test's loops ([`bvh::buffer_lists`]; empty without
+    /// [`bvh::size_mode`]).
+    pub bvh_buf_lists: crate::HashSet<u32>,
+    /// The lane's last box test (`bvh::size_mode`): Private variables of the node's offset in
+    /// its tree and the four children returned, made at the first ray test.
+    pub bvh_last: Option<(Word, Word)>,
     pub page_spans: HashMap<u32, mem::Span>,
     /// Casts made in this block, by the type asked for and the value ([`T::bitcast_cached`]).
     bitcasts: HashMap<(Word, Word), Word>,
@@ -5701,6 +5720,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         bvh_fn: None,
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
+        bvh_buf_lists: if bvh::size_mode() != 0 && !spec.pt_linear { bvh::buffer_lists(code) } else { Default::default() },
+        bvh_last: None,
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,
@@ -11338,6 +11359,32 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         assert_eq!(code[5].branch_target(), Some(8), "{:?}", code[5].name());
         assert_eq!(bvh::list_reads(&code).into_iter().collect::<Vec<_>>(), [32]);
+    }
+
+    /// Leaf lists read through a V# (Ratchet & Clank's walk) are the indexed two-word buffer reads
+    /// in a loop that also tests rays; one outside it, or not indexed, is not.
+    #[test]
+    fn indexed_leaf_lists_of_a_walk() {
+        use crate::asm::{Asm, Src};
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_dwordx2", 2, 0, 4, Src::I(0), 0, false, true); // 0: before
+        let top = a.words().len() as u32 * 4; // 8
+        // 8: image_bvh_intersect_ray v[0:3], v[16:...], s[28:31] (as in `ray_intersection`)
+        let mut words = a.words();
+        words.extend([0x3C << 26 | (0xE6 & 0x7F) << 18 | 1 << 12 | 0xF << 8 | 0xE6 >> 7, 7 << 16 | 16]);
+        let mut a = Asm::new();
+        a.mubuf("buffer_load_dwordx2", 2, 0, 4, Src::I(0), 0, false, true); // in the walk
+        a.mubuf("buffer_load_dwordx2", 2, 0, 4, Src::I(0), 0, true, false); // not indexed
+        words.extend(a.words());
+        let here = words.len() as u32 * 4;
+        words.push(0xBF89_0000 | (((top as i32 - here as i32 - 4) / 4) as i16 as u16) as u32); // s_cbranch_execnz
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let tests: Vec<u32> = code.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))).map(|i| i.pc).collect();
+        assert_eq!(tests, [top]);
+        let pcs: Vec<u32> = bvh::buffer_lists(&code).into_iter().collect();
+        assert_eq!(pcs.len(), 1);
+        assert!(pcs[0] > top && pcs[0] < here, "{pcs:?}");
     }
 
     /// A spec's own set of translation switches decides its hash and stays with the thread only
