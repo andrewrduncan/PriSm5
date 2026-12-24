@@ -95,6 +95,9 @@ struct Cycle {
     win_cycles: u64,
     win_top: u64,
     win_ms: u64,
+    /// Dwords taken from the top in each of the last finished cycles, the newest at `hist_at - 1`.
+    hist: [u32; 8],
+    hist_at: usize,
 }
 
 /// Large buffers followed per thread: a thread may take turns between buffers (one being
@@ -139,6 +142,8 @@ fn cycle_census(buf: u64, up_before: u64) {
             if let Some(st) = c.start {
                 let ms = now.duration_since(st).as_millis() as u64;
                 c.cycles += 1;
+                c.hist[c.hist_at % 8] = c.cur_top.min(u32::MAX as u64) as u32;
+                c.hist_at += 1;
                 c.peak_ms = c.peak_ms.max(ms);
                 c.peak_up = c.peak_up.max(c.last_up.wrapping_sub(bottom) / 4);
                 c.peak_top = c.peak_top.max(c.cur_top);
@@ -175,9 +180,12 @@ fn cycle_note(buf: u64) -> String {
     CYCLES.with_borrow(|slots| {
         let Some(c) = slots.iter().find(|c| c.buf == buf) else { return String::new() };
         let ms = |t: Option<std::time::Instant>| t.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+        // (The last cycles' takes from the top, oldest first: a jump in one frame shows apart from a climb.)
+        let n = c.hist_at.min(8);
+        let last: Vec<String> = (c.hist_at - n..c.hist_at).map(|i| c.hist[i % 8].to_string()).collect();
         format!(
-            "; first written here {} ms ago; this cycle {} ms old, {} cycles before it (longest {} ms, most written up {} dw, most taken from the top {} dw)",
-            ms(c.first), ms(c.start), c.cycles, c.peak_ms, c.peak_up, c.peak_top
+            "; first written here {} ms ago; this cycle {} ms old, {} cycles before it (longest {} ms, most written up {} dw, most taken from the top {} dw; the last {n} cycles took {} dw from the top, oldest first)",
+            ms(c.first), ms(c.start), c.cycles, c.peak_ms, c.peak_up, c.peak_top, last.join(", ")
         )
     })
 }
