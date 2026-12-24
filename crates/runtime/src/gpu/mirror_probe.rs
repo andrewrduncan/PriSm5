@@ -8,12 +8,11 @@
 //! written-bit maps), one line before and after each call, and ends. It asks for the size the start
 //! asks for, one and no other (`resident::range`: the player's choice, 84 GiB unless changed; with
 //! 'off' nothing is asked). After a fault, a refusal or a panic it is asked a second time in the same
-//! start: on a PC that made the mirror in thirteen starts of a day one ended with 0xc0000409, ours or
-//! the driver's not known (2026-12-24). After two, or no end within `PROBE_SECS`, front end 2 is off for this start (`DS_FE2=0`, for the
-//! processes it starts too), one line in the log (`report`) names each try's end and the setting, and
-//! the game runs the slower way. Only a yes is kept, by the size, the graphics devices and drivers
-//! Vulkan lists and PriSm5's build (`mirror-probe.txt` in the cache folder); after a no the next start
-//! asks again, a quarter of a second a try.
+//! start: what else the PC does can decide it. After two, or no end within `PROBE_SECS`, front end 2
+//! is off for this start (`DS_FE2=0`, for the processes it starts too), one line in the log (`report`)
+//! names each try's end and the setting, and the game runs the slower way. Only a yes is kept, by the
+//! size, the graphics devices and drivers Vulkan lists and PriSm5's build (`mirror-probe.txt` in the
+//! cache folder); after a no the next start asks again, a quarter of a second a try.
 //!
 //! `DS_MIRROR_PROBE=0` never asks, `=1` asks on every driver and every start (kept answers
 //! aside), `=crash` makes the separate process fault before it opens the device, as the driver
@@ -389,6 +388,10 @@ mod win {
             say(&format!("panic: {}", info.to_string().replace(['\r', '\n'], " ")));
             unsafe { TerminateProcess(GetCurrentProcess(), PANICKED) };
         }));
+        // (A start's clock, 0.1 s to calibrate: a step here that takes long is noted as a hitch
+        // (`hitch::note_since`), which reads it. Without it a slow bind panicked, a fast one didn't:
+        // on a busy PC 180 of 489 checks.)
+        crate::hle::kernel::time::init();
         let test = mode(std::env::var("DS_MIRROR_PROBE").ok().as_deref());
         if test == Mode::Panic {
             panic!("a test (DS_MIRROR_PROBE=panic)");
