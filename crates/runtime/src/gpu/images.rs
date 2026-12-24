@@ -79,16 +79,18 @@ fn depth_side_changed(base: u64) {
 }
 
 /// Image `k` is drawn again after a pause (`UseStamp::stamp_drawn`): where a color and a depth
-/// image share its address, what reads there find may change (`Images::drawn_last`).
+/// image share its address, what reads there find may change (`Images::written_last`).
 pub fn drawn_again(k: &ImageKey) {
     with(|im| im.note_drawn_again(k));
 }
 
 /// Of a depth image and a color image of one size at one address, whether reads in a format of
-/// the depth plane take the depth image: the one drawn last holds the memory's contents. Drawn
-/// in the same frame, the depth image, unless the color image has the very format read.
-fn depth_drawn_last(depth: Option<u64>, color: Option<u64>, same_format: bool) -> bool {
-    if same_format { depth > color } else { depth >= color }
+/// the depth plane take the depth image: the one written last holds the memory's contents.
+/// Frames do not order two writes in the same frame (a title may give both the same memory in
+/// turn within one): then the depth image, unless the color image has the very format read.
+/// A depth image never written gives way.
+fn depth_written_last(depth: Option<u64>, color: Option<u64>, same_format: bool) -> bool {
+    depth.is_some() && if same_format { depth > color } else { depth >= color }
 }
 
 /// A sampled view's memo (`view_hit`, `Images::view`): it holds while the images at the T#'s
@@ -3491,11 +3493,13 @@ pub struct UseStamp(&'static Stamps);
 pub struct Stamps {
     used: std::sync::atomic::AtomicU64,
     drawn: std::sync::atomic::AtomicU64,
+    /// One past the last frame it was cleared or copied into whole (0: never).
+    filled: std::sync::atomic::AtomicU64,
 }
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -3533,6 +3537,21 @@ impl UseStamp {
     pub fn last_drawn(&self) -> Option<u64> {
         let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
         (v != 0).then_some(v >> 16)
+    }
+
+    /// Notes GPU work other than draws and storage stores that gives the image its contents in
+    /// `frame`: a clear, a copy of the whole. True as `stamp_drawn`'s.
+    fn stamp_filled(&self, frame: u64) -> bool {
+        let last = self.last_written();
+        self.0.filled.fetch_max(frame + 1, std::sync::atomic::Ordering::Relaxed);
+        last.is_none_or(|l| frame > l + 1)
+    }
+
+    /// The last frame GPU work is known to have written the image: `last_drawn`, or a clear or
+    /// copy after it. (A buffer write that may cover it is not counted: such bindings often store
+    /// elsewhere.)
+    fn last_written(&self) -> Option<u64> {
+        self.last_drawn().max(self.0.filled.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1))
     }
 
     /// In how many of the 4 frames before `frame` draws wrote the image.
@@ -13271,6 +13290,9 @@ impl Images {
             i.gpu_written = true;
             i.unsequenced_write = true;
             i.write_gen = i.write_gen.max(prev.write_gen);
+            if let Some(f) = prev.used.last_written() {
+                i.used.stamp_filled(f);
+            }
         }
         self.gpu_bases.insert(into.base);
         self.note_gen += 1;
@@ -13649,7 +13671,7 @@ impl Images {
             let color = self.alias(key, true);
             let depth = if storage { None } else { self.depth_alias(key) };
             return match (color, depth) {
-                (Some(c), Some(d)) if !self.drawn_last(&d, &c, key) => Some((c, "alias")),
+                (Some(c), Some(d)) if !self.written_last(&d, &c, key) => Some((c, "alias")),
                 (_, Some(d)) => Some((d, if key.format == hal::Format::R8_UINT { "stencil of" } else { "depth of" })),
                 (Some(c), None) => Some((c, "alias")),
                 (None, None) => exact.map(|_| (*key, "exact")),
@@ -13661,25 +13683,39 @@ impl Images {
     /// Whether reads as `key` take depth image `d` rather than color image `c` at that address: a
     /// title that places its targets anew (at a camera cut) puts a depth surface where a color
     /// target was, whose image stays here until it is evicted.
-    fn drawn_last(&self, d: &ImageKey, c: &ImageKey, key: &ImageKey) -> bool {
-        let at = |k: &ImageKey| self.map.get(k).and_then(|i| i.used.last_drawn());
-        depth_drawn_last(at(d), at(c), c.format == key.format)
+    fn written_last(&self, d: &ImageKey, c: &ImageKey, key: &ImageKey) -> bool {
+        let at = |k: &ImageKey| self.map.get(k).and_then(|i| i.used.last_written());
+        depth_written_last(at(d), at(c), c.format == key.format)
     }
 
     /// `drawn_again`: lookups at the address of `k` (a depth image: of its stencil plane too) are
     /// made anew where images of both kinds lie.
     fn note_drawn_again(&self, k: &ImageKey) {
-        let kinds = |base: u64| {
-            let at = self.by_base.get(&base).map_or(&[][..], |v| &v[..]);
-            (at.iter().any(|k| !is_depth(k.format)), at.iter().any(|k| is_depth(k.format)))
-        };
-        if kinds(k.base) == (true, true) {
+        let at = |base: u64| self.by_base.get(&base).map_or(&[][..], |v| &v[..]);
+        let color = |base: u64| at(base).iter().any(|k| !is_depth(k.format));
+        if !is_depth(k.format) {
+            if at(k.base).iter().any(|k| is_depth(k.format)) || self.stencil_of.contains_key(&k.base) {
+                depth_side_changed(k.base);
+            }
+            return;
+        }
+        if color(k.base) {
             depth_side_changed(k.base);
         }
-        for (&base, d) in &self.stencil_of {
-            if (d == k || base == k.base) && base != d.base && kinds(base).0 {
-                depth_side_changed(base);
+        if has_stencil(k.format) {
+            for (&base, _) in self.stencil_of.iter().filter(|&(&base, d)| d == k && base != k.base) {
+                if color(base) {
+                    depth_side_changed(base);
+                }
             }
+        }
+    }
+
+    /// A clear or whole copy into `k` is being recorded (`UseStamp::stamp_filled`).
+    fn note_filled(&self, k: &ImageKey) {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if self.map.get(k).is_some_and(|i| i.used.stamp_filled(frame)) {
+            self.note_drawn_again(k);
         }
     }
 
@@ -13961,6 +13997,7 @@ impl Images {
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
             }
+            self.note_filled(&c.key);
             depth_side_changed(c.key.base);
         }
         out
@@ -14704,6 +14741,9 @@ impl Images {
             }
             out.push(FastClear { key: *k, image: img.image, meta, clear, known, kept, layers });
         }
+        for c in &out {
+            self.note_filled(&c.key);
+        }
         out
     }
 
@@ -15174,6 +15214,7 @@ impl Images {
                 continue;
             }
             self.unplace(&k, false, "cleared by a fill");
+            self.note_filled(&k);
             let Some(img) = self.map.get_mut(&k) else { continue };
             img.unsequenced_write = true;
             if img.overwritten {
@@ -18633,9 +18674,9 @@ fn left_to_fill(mode: u8, key: &ImageKey) -> bool {
 mod dry_lookup_tests {
     use super::*;
 
-    /// A depth surface placed where a color target was: reads of the plane take the one drawn last.
+    /// A depth surface placed where a color target was: reads of the plane take the one written last.
     #[test]
-    fn reads_of_a_shared_address_take_the_image_drawn_last() {
+    fn reads_of_a_shared_address_take_the_image_written_last() {
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
         let mut tex = Tsharp::decode(&[0x038d0f00, 0xc4700000, 0x00b3c13f, 0x91b00fac, 0, 0x00700000, 0, 0]);
         tex.base = 0x7655_0000;
@@ -18655,6 +18696,7 @@ mod dry_lookup_tests {
         let (color, color_drawn) = add(hal::Format::R16G16_SFLOAT, 1);
         let (depth, depth_drawn) = add(hal::Format::D32_SFLOAT_S8_UINT, 2);
         let found = |im: &Images| im.lookup(&read, false).unwrap();
+        assert_eq!(found(&im), (color, "alias"), "neither written");
         assert!(color_drawn.stamp_drawn(10), "its first frame");
         assert_eq!(found(&im), (color, "alias"));
         // The depth surface takes over the address; its first draw drops what was remembered.
@@ -18669,10 +18711,16 @@ mod dry_lookup_tests {
         assert_eq!(found(&im), (depth, "depth of"));
         color_drawn.stamp_drawn(14);
         assert_eq!(found(&im), (color, "alias"));
+        // The depth image drawn, then the color image only cleared: the color image.
+        depth_drawn.stamp_drawn(20);
+        assert_eq!(found(&im), (depth, "depth of"));
+        assert!(color_drawn.stamp_filled(22) && !color_drawn.stamp_filled(23));
+        assert_eq!((color_drawn.last_drawn(), color_drawn.last_written()), (Some(14), Some(23)));
+        assert_eq!(found(&im), (color, "alias"));
         // Writes always go to the color image.
         assert_eq!(im.lookup(&read, true), Some((color, "alias")));
         // An image of the very format read gives way only to a depth image drawn after it.
-        assert!(!depth_drawn_last(Some(5), Some(5), true) && depth_drawn_last(Some(6), Some(5), true) && !depth_drawn_last(None, Some(5), false));
+        assert!(!depth_written_last(Some(5), Some(5), true) && depth_written_last(Some(6), Some(5), true) && !depth_written_last(None, Some(5), false));
     }
 
     #[test]
