@@ -3449,7 +3449,8 @@ fn evicted_again_part() -> String {
         .map(|(s, c)| format!("{s} s: {} ({} MiB)", c[0].load(std::sync::atomic::Ordering::Relaxed), c[1].load(std::sync::atomic::Ordering::Relaxed) >> 20))
         .collect();
     let moved = [0, 1].map(|k| MOVED_OUT[k].load(std::sync::atomic::Ordering::Relaxed));
-    format!(", of them made again within {}; GPU-written images moved to system memory with their contents {} ({} MiB)", v.join(", "), moved[0], moved[1] >> 20)
+    let rounds = [0, 1].map(|k| MOVE_ROUNDS[k].load(std::sync::atomic::Ordering::Relaxed));
+    format!(", of them made again within {}; GPU-written images moved to system memory with their contents {} ({} MiB) in {} rounds, the longest {:.1} ms", v.join(", "), moved[0], moved[1] >> 20, rounds[0], rounds[1] as f64 / 1e3)
 }
 /// An uploaded image is evicted under pressure only when unused for this
 /// many frames. GPU-written ones, whose contents guest memory does not
@@ -4091,6 +4092,9 @@ static MOVE_OUT_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// GPU-written images moved to system memory for the video memory limit: [count, bytes].
 static MOVED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Rounds of `move_out_written`, and the longest of them, microseconds.
+static MOVE_ROUNDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Images copied out by the batched uploads, with the flip they were: those go ahead of the next
 /// batch, which the graveyard's rule (`exec::reap_dead_images`: the batches submitted so far) does
 /// not wait for. So they are buried `LEAVES_AFTER` flips later, batches after the copy submitted.
@@ -4127,6 +4131,14 @@ pub fn wants_move_out() -> bool {
 /// Moves GPU-written images, unused for `MoveOut::AGE` flips and the longest first, to system
 /// memory: at most `MOVES` of them and about `MOVE_BYTES` a call. The caller has ended its batch.
 pub fn move_out_written() {
+    // (The round's time, with the wait for the lock: it holds up the command processor's thread.)
+    let t0 = std::time::Instant::now();
+    move_out_round();
+    MOVE_ROUNDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MOVE_ROUNDS[1].fetch_max(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn move_out_round() {
     use std::sync::atomic::Ordering::Relaxed;
     const MOVES: usize = 8;
     const MOVE_BYTES: u64 = 128 << 20;
@@ -4134,8 +4146,9 @@ pub fn move_out_written() {
     let mut g = IMAGES.lock();
     let Some(im) = g.as_mut() else { return };
     let mut all = 0;
+    let mut wait = 1000;
     // (One that can't move this round is passed over, not the end of the round: the others
-    // behind it get their turn. R3 on 523681d04.)
+    // behind it get their turn.)
     let mut skip = std::collections::HashSet::default();
     let mut refused = 0u32;
     for _ in 0..MOVES {
@@ -4154,6 +4167,9 @@ pub fn move_out_written() {
                 all += bytes;
                 let _ = MOVE_OUT_WANT.fetch_update(Relaxed, Relaxed, |w| Some(w.saturating_sub(bytes)));
             }
+            // (A batch was opened meanwhile: that holds for every image, and `move_image` has set
+            // when to try again, some ms from now.)
+            Ok(false) if !super::exec::no_batch_open() => return,
             Ok(false) => {
                 skip.insert(key);
                 refused += 1;
@@ -4161,13 +4177,14 @@ pub fn move_out_written() {
             Err(e) => {
                 skip.insert(key);
                 refused += 1;
+                wait = 10_000;
                 crate::warn!("images: moving image {:#x} to system memory: {e}", key.base);
             }
         }
     }
-    // (Nothing moved and something refused: wait a second before asking again.)
+    // (Nothing moved and something refused: wait a second before asking again, ten after a failure.)
     if all == 0 && refused > 0 {
-        MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 1000, Relaxed);
+        MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + wait, Relaxed);
     }
 }
 
@@ -4181,7 +4198,7 @@ fn move_out_pick<K: Copy + Eq + std::hash::Hash>(c: impl Iterator<Item = (K, boo
 mod move_out_tests {
     use super::*;
 
-    /// R3 on 523681d04: a lent (or otherwise unmovable) oldest image is passed over, and one
+    /// A lent (or otherwise unmovable) oldest image is passed over, and one
     /// refused this round doesn't keep the others behind it from their turn.
     #[test]
     fn one_that_cannot_move_keeps_no_other_back() {
