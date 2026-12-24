@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 238] = [
+    static ALL: [Tunable; 240] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -289,6 +289,8 @@ pub mod tune {
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "record_names", env: "DS_RECORD_NAMES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "group_room", env: "DS_GROUP_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "group_moved", env: "DS_GROUP_MOVED", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -530,6 +532,19 @@ pub mod tune {
     #[inline]
     pub fn group_picks() -> u64 {
         get(GROUP_PICKS)
+    }
+
+    /// The textures that all tables of a stage name are put together from what each of the draw's
+    /// records names, known by its words (`shaders::RecordNames`).
+    #[inline]
+    pub fn record_names() -> bool {
+        get(RECORD_NAMES) != 0
+    }
+
+    /// How many times 32 MiB the answers known by their words may take (`shaders::MOVED`).
+    #[inline]
+    pub fn group_room() -> usize {
+        get(GROUP_ROOM).clamp(1, 16) as usize
     }
 
     /// The textures that all tables of a stage name are known by the words of the draw's records,
@@ -800,7 +815,9 @@ pub mod tune {
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
-    const GROUP_MOVED: usize = 237;
+    const RECORD_NAMES: usize = 237;
+    const GROUP_ROOM: usize = 238;
+    const GROUP_MOVED: usize = 239;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1130,6 +1147,8 @@ pub mod tune {
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
+        assert_eq!(ALL[RECORD_NAMES].name, "record_names");
+        assert_eq!(ALL[GROUP_ROOM].name, "group_room");
         assert_eq!(ALL[GROUP_MOVED].name, "group_moved");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
