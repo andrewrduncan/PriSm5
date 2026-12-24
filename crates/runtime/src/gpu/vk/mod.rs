@@ -649,7 +649,7 @@ fn init_inner() -> Result<(), String> {
         );
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         instance.get_physical_device_properties2(pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver));
-        crate::gpu::compile::BIG_MEASURED.store(driver.driver_id == vk::DriverId::MESA_RADV, std::sync::atomic::Ordering::Relaxed);
+        crate::gpu::compile::BIG_MEASURED.store(driver.driver_id == vk::DriverId::MESA_RADV || cfg!(windows) && driver.driver_id == vk::DriverId::AMD_PROPRIETARY, std::sync::atomic::Ordering::Relaxed);
         DRIVER_ID.store(driver.driver_id.as_raw(), std::sync::atomic::Ordering::Relaxed);
         // (The driver's version and pipeline cache id: players' logs are compared by them.)
         let driver_desc = {
