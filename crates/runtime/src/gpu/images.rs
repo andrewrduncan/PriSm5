@@ -3674,6 +3674,14 @@ fn free_left_targets(frame: u64) {
 }
 /// Flips within which a GPU-written image was used for `promote_written` to take it.
 const PROMOTE_USED: u64 = 4;
+/// Of images as (bytes, flip of their last use): how many work used in flip `frame` or the one
+/// before (`frame` may have only begun), and their bytes. For images in system memory that is the
+/// most a frame can read of them over the bus if it reads each once; it may read less of one, or
+/// one several times.
+fn used_last_flip(images: impl Iterator<Item = (u64, u64)>, frame: u64) -> (usize, u64) {
+    images.filter(|(_, used)| frame.saturating_sub(*used) <= 1).fold((0, 0), |(n, all), (bytes, _)| (n + 1, all + bytes))
+}
+
 /// When `written_to_promote` looks next (`pressure_clock_ms`): later after a move that got no video
 /// memory.
 static PROMOTE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -14391,7 +14399,8 @@ impl Images {
         let one = |(k, i): &(&ImageKey, &Image)| {
             format!("{:#x} {}x{}x{} {:?} {} MiB {}used {} flips ago{}", k.base, k.width, k.height, k.layers, k.format, i.bytes >> 20, if i.gpu_written { "GPU-written " } else if !i.gpu_parts.is_empty() { "GPU-written in part " } else { "" }, frame.saturating_sub(i.used.get()), if self.refreshing.contains_key(*k) { " refreshing" } else if self.shown.contains(*k) { ", shown: stays" } else { "" })
         };
-        format!("{} images, {} MiB: {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
+        let (in_use, bytes) = used_last_flip(v.iter().map(|(_, i)| (i.bytes, i.used.get())), frame);
+        format!("{} images, {} MiB, of them used in the last flip {}, {} MiB: {}", v.len(), v.iter().map(|x| x.1.bytes).sum::<u64>() >> 20, in_use, bytes >> 20, v.iter().take(n).map(one).collect::<Vec<_>>().join("; "))
     }
 
     /// Makes GPU-written image `key` again in video memory, with its contents: what is known of it
@@ -17406,6 +17415,15 @@ mod promote_tests {
         assert!(room >= mib(127) && room < mib(1_314), "{}", room >> 20);
         assert_eq!(promote_room(mib(14_000), mib(100), mib(14_326), 85), 0);
         assert_eq!(promote_room(mib(100), mib(200), 0, 85), 0);
+    }
+
+    /// In use: flips 100 and 99 of flip 100, not 98; an image made at this flip counts, and one
+    /// stamped a flip ahead by another thread.
+    #[test]
+    fn images_of_this_flip_and_the_last_count_as_in_use() {
+        let images = [(64, 100), (32, 99), (16, 98), (8, 0), (4, 101)];
+        assert_eq!(used_last_flip(images.into_iter(), 100), (3, 100));
+        assert_eq!(used_last_flip(std::iter::empty(), 100), (0, 0));
     }
 
     #[test]
