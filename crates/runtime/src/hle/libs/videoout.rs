@@ -1170,6 +1170,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         if crate::gpu::present::ready() && crate::gpu::exec::enabled() {
             let lines = crate::gpu::images::with(|im| im.probe_used(u, v));
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
+            crate::info!("written by flip {flip}: {}", crate::gpu::images::with(|im| im.write_order(0)));
         }
     }
     // (A NaN census a shot's collapsed colour channel asked for: `images::picture_channel_check`.)

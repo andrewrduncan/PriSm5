@@ -1233,6 +1233,14 @@ fn ps_dump(p: &Prepared, reg: &dyn Fn(u32) -> u32) {
         reg(0x28714),
         [0x28414, 0x28418, 0x2841C, 0x28420].map(|r| f32::from_bits(reg(r)))
     ));
+    let target = (reg(0x28C60) as u64) << 8 | (reg(0x28E40) as u64 & 0xFF) << 40;
+    let read = p.resources.iter().find_map(|r| match r {
+        Resolved::Image(t) if t.width >= 1024 => Some(t.base),
+        _ => None,
+    });
+    // (The state as this draw is recorded; again at the flip, in the probe's lines.)
+    let order = images::with(|im| format!("target: {} | read: {}", im.write_order(target), read.map_or(String::new(), |b| im.write_order(b))));
+    names.push(format!("written before: {order}"));
     if files {
         // The program itself (8 KiB, or less where the mapping ends).
         if let Some(n) = (4..=13).rev().map(|k| 1u64 << k).find(|&n| crate::gpu::cp::guest_readable(p.addr, n)) {

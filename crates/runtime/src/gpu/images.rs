@@ -17354,6 +17354,15 @@ impl Images {
         Some(raw)
     }
 
+    /// `psdump`: the last writer and write number (they count up over all images) of the images of
+    /// at most four texels used lately and of the ones at `base`: what was written before a draw.
+    pub fn write_order(&self, base: u64) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut v: Vec<&Image> = self.map.values().filter(|i| i.gpu_written && (i.key.base == base || i.key.width * i.key.height <= 4 && frame.saturating_sub(i.used.get()) <= 2)).collect();
+        v.sort_by_key(|i| (i.key.base, i.key.format.as_raw(), i.key.width));
+        v.iter().map(|i| format!("{:#x} {}x{} {:?} writer {:#x} write {}{}", i.key.base, i.key.width, i.key.height, i.key.format, i.writer, i.write_gen, if i.overwritten { " overwritten" } else { "" })).collect::<Vec<_>>().join("; ")
+    }
+
     pub fn probe_used(&mut self, u: f32, v: f32) -> Vec<String> {
         use hal::Format as F;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
