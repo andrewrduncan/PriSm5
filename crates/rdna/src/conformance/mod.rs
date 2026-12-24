@@ -14,12 +14,14 @@
 //! - `rays`: random ray-node tests that compare the ways a ray test can run (`--bvh-check`).
 //! - `valu`: per-instruction cases generated from reference models over edge-value grids.
 //! - `valu16`: the same for f16 and 16-bit integer instructions (op_sel, packed math).
+//! - `walk`: a game's ray walk's end test cut out with its own instructions (#23).
 
 mod cases;
 pub mod masks;
 pub mod rays;
 pub mod valu;
 pub mod valu16;
+pub mod walk;
 
 use crate::emu::{Env, Group, Launch};
 
@@ -102,10 +104,15 @@ pub fn cases() -> Vec<Case> {
     if std::env::var("DS_CONF_ONLY_MASKS").is_ok_and(|v| v == "1") {
         return masks::cases();
     }
+    // (`DS_CONF_ONLY_WALK=1`: the leaf walk's cases alone.)
+    if std::env::var("DS_CONF_ONLY_WALK").is_ok_and(|v| v == "1") {
+        return walk::cases();
+    }
     let mut v = cases::all();
     v.extend(valu::cases());
     v.extend(valu16::cases());
     v.extend(masks::cases());
+    v.extend(walk::cases());
     v
 }
 
@@ -308,7 +315,10 @@ mod tests {
                     if lane_reads && (c.name.ends_with("not there") && !asks || out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"))) {
                         failures.push(format!("{}: lane reads within subgroups of 32: {:?}", c.name, out.warnings));
                     }
-                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") && !lane_reads && !c.name.starts_with("a wave of 64 summed") {
+                    if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") && !lane_reads && !c.name.starts_with("a wave of 64 summed")
+                        // (The leaf walk's end test in two waves: lanes keep their own bits there, and the card
+                        // gives the reference's answer in both forms.)
+                        && !c.name.starts_with("leaf walk ends") {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     // (Its LDS in order without workgroup barriers: the wave is one subgroup.)
