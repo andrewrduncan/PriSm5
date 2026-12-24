@@ -134,11 +134,41 @@ pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
     n
 }
 
-/// `mapped_behind` from the guest's mapping table.
-pub fn guest_mapped_behind(run_end: u64, end: u64) -> bool {
+/// Answers about the guest's mappings by range, kept while the mappings (their generation) stand.
+#[derive(Default)]
+struct Kept {
+    generation: (u64, u64),
+    answers: HashMap<(u64, u64), bool>,
+}
+
+impl Kept {
+    const MAX: usize = 4096;
+
+    /// The answer for `range` at `generation`: the one kept, else `ask`'s.
+    fn get(&mut self, generation: (u64, u64), range: (u64, u64), ask: impl FnOnce() -> bool) -> bool {
+        if self.generation != generation || self.answers.len() >= Self::MAX {
+            *self = Kept { generation, answers: HashMap::new() };
+        }
+        *self.answers.entry(range).or_insert_with(ask)
+    }
+}
+
+thread_local! {
+    /// `guest_mapped_behind`'s answers: a cut binding with nothing behind is never noted, and
+    /// would be looked up in the mapping table at every draw that binds it.
+    static BEHIND: std::cell::RefCell<Kept> = std::cell::RefCell::new(Kept::default());
+}
+
+/// `mapped_behind` from the guest's mapping table, whose `generation` was read before (a change
+/// meanwhile leaves an answer kept for a generation already past).
+pub fn guest_mapped_behind(run_end: u64, end: u64, generation: (u64, u64)) -> bool {
     use crate::mem::VmaKind;
-    let st = crate::mem::mapping_read();
-    mapped_behind(run_end, end, st.starting_in(run_end, end).map(|v| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0)))
+    BEHIND.with(|k| {
+        k.borrow_mut().get(generation, (run_end, end), || {
+            let st = crate::mem::mapping_read();
+            mapped_behind(run_end, end, st.starting_in(run_end, end).map(|v| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0)))
+        })
+    })
 }
 
 /// Status line part ("" while none).
@@ -191,6 +221,18 @@ mod tests {
         assert!(!mapped_behind(hole, hole + 0x1_0000, pieces[2..].iter().copied()));
         // No hole at all: nothing behind.
         assert!(!mapped_behind(base + 0x10a_0000, end, std::iter::empty()));
+    }
+
+    /// A 'nothing behind' is asked once while the mappings stand, and again once they changed.
+    #[test]
+    fn an_answer_is_kept_while_the_mappings_stand() {
+        let mut k = Kept::default();
+        let range = (0x87f_0060_0000u64, 0x87f_0100_0000u64);
+        assert!(!k.get((1, 1), range, || false));
+        assert!(!k.get((1, 1), range, || panic!("asked again")));
+        assert!(k.get((1, 1), (range.0, range.1 + 0x4000), || true), "another range is its own question");
+        assert!(k.get((2, 1), range, || true), "memory mapped behind it since");
+        assert!(!k.get((2, 2), range, || false), "a view changed");
     }
 
     /// A hole that appears after the first bind (the title reserves and commits as it goes): the

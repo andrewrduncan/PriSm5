@@ -27289,7 +27289,7 @@ impl Exec {
                                     && matches!(res_i, Resolved::Buffer(_))
                                     && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
                                     && super::pagetable::address() != 0
-                                    && super::holes::guest_mapped_behind(end, base + size)
+                                    && super::holes::guest_mapped_behind(end, base + size, maps_generation())
                                 {
                                     // (Also a stage that reads nothing else through the page table: its
                                     // translation then loads the table's address itself. Keeping
