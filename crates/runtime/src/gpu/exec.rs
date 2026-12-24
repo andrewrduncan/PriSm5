@@ -17404,6 +17404,13 @@ impl JoinLay {
 /// A batched run's first command as later ones are joined to it (`tune join`): what it
 /// resolved, its SGPR data as bound, its ring, front end 2's view its bindings were checked
 /// for, and what it writes.
+/// Whether a later command's rebound resources keep its run's writes from the mirror
+/// (`JoinRun::mirror`, R2): each written range they bind from the mirror is one of the run's,
+/// and none of the run's is bound by them to home.
+fn join_mirror_holds(j: &JoinRun, later: &Bound) -> bool {
+    later.mirror_writes.iter().all(|w| j.mirror.contains(w)) && later.sized_writes.iter().filter(|w| !later.mirror_writes.contains(w)).all(|w| !j.mirror.contains(w))
+}
+
 struct JoinRun {
     lay: JoinLay,
     found: std::sync::Arc<shaders::Found>,
@@ -28591,6 +28598,7 @@ impl Exec {
         } else {
             self.bound_pool.pop().unwrap_or_default()
         };
+        debug_assert!(join_mirror_holds(j, &bound), "a joined command's writes from the mirror are not its run's");
         if let Some(lb) = lean_block {
             let mut a = self.join_breads.clone();
             let mut b = bound.reads.clone();
@@ -28703,6 +28711,7 @@ impl Exec {
         } else {
             self.bound_pool.pop().unwrap_or_default()
         };
+        debug_assert!(join_mirror_holds(j, &bound), "a joined command's writes from the mirror are not its run's");
         if r.uses != self.cmd_uses.get() {
             self.recycle(bound);
             return refuse(5);
