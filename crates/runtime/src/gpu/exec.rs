@@ -12393,6 +12393,8 @@ enum CpData<'a> {
     Copy(u64),
     /// The GDS bytes at this offset (`gds_range`).
     Gds(u64),
+    /// This word at every 16th byte, the 8 bytes after each left as they are (`Exec::gpu_cp_counters`).
+    Counters(u64),
 }
 
 /// The timeline's record of the last deferred CP writes: batch, opcode, range.
@@ -19917,7 +19919,7 @@ impl Exec {
         self.slots[self.cur].put_seg(which, seg);
     }
 
-    fn begin(&mut self) {
+    pub(super) fn begin(&mut self) {
         if self.recording {
             return;
         }
@@ -25528,6 +25530,12 @@ impl Exec {
         bytes % 4 == 0 && (super::fe2::on() || cfg!(gpu_metal)) && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Fill(v), None, false)
     }
 
+    /// The occlusion counters of a dump (`Cp::zpass_dump`): `v` for each of 16 render backends, 16
+    /// bytes apart from `a` on, as `gpu_cp_write` writes. False: not possible here.
+    pub fn gpu_cp_counters(&mut self, a: u64, v: u64) -> bool {
+        self.gpu_cp_store(a, 16 * 15 + 8, CpData::Counters(v), None, false)
+    }
+
     /// Readers of `a` take `words`, which the GPU has just been recorded to store there
     /// (`gpu_cp_write`), without waiting for it (`forward::add_cp`).
     pub fn forward_cp_write(&mut self, a: u64, words: Vec<u32>) {
@@ -25623,7 +25631,7 @@ impl Exec {
         self.write_late_labels();
         let data = match what {
             CpData::Words(w) => w,
-            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) => &[],
+            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) => &[],
         };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
@@ -25665,7 +25673,7 @@ impl Exec {
             return false;
         }
         let from = match what {
-            CpData::Words(_) | CpData::Fill(_) => None,
+            CpData::Words(_) | CpData::Fill(_) | CpData::Counters(_) => None,
             // (Without front end 2, Metal: the source's import, where earlier GPU writes landed;
             // not under a home, whose copy in video memory may be newer.)
             CpData::Copy(src) if !super::fe2::on() => match span(src, bytes).filter(|_| !super::homes::overlaps(src, bytes)) {
@@ -25753,6 +25761,7 @@ impl Exec {
             Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
+                CpData::Counters(v) => (0..bytes.div_ceil(16)).for_each(|k| hal::Cmd::raw(cmd).update_buffer(to, at + 16 * k, &v.to_le_bytes())),
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
