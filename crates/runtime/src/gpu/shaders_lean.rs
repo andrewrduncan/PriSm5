@@ -33,6 +33,15 @@ const WIDE_NODES: usize = 8192;
 /// of two computed words); 1 plans of up to `WIDE_NODES` nodes and `Ptr::Words` pointers take
 /// the lane; 2 as 1, and every lean preparation is made by the full path too and compared
 /// (`DS_LEAN_CHECK=1`'s comparison, read ranges as covered bytes).
+fn lean_tables() -> u64 {
+    super::super::tune::lean_tables()
+}
+
+/// What a plan is compiled for: bit 0 `lean_chains`, bit 1 `lean_tables` (a change compiles it again).
+fn lane_mode() -> u8 {
+    (lean_chains() != 0) as u8 | ((lean_tables() != 0) as u8) << 1
+}
+
 fn lean_chains() -> u64 {
     super::super::tune::lean_chains()
 }
@@ -148,6 +157,9 @@ struct Res {
     delegate: bool,
     /// `super::picked_whole` of its words.
     whole: bool,
+    /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
+    /// the plan lists records that pick its entries (then taken only when listed whole).
+    table: Option<(super::ImageFacts, bool)>,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
@@ -176,8 +188,8 @@ struct TrEntry {
 /// A plan compiled for one thread.
 pub(super) struct LeanPlan {
     key: u64,
-    /// Compiled with `lean_chains` on (its limits; a change compiles the plan again).
-    wide_mode: bool,
+    /// `lane_mode` it was compiled in.
+    wide_mode: u8,
     /// Uses what only `lean_chains` allows (more than `MAX_NODES` nodes, `Ptr::Words`).
     wide: bool,
     nodes: RefCell<Build>,
@@ -240,8 +252,8 @@ const FAIL_NAMES: [&str; 5] = ["descriptor pointer", "descriptor word", "image d
 
 /// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
 /// resource, open resource, pointer chain too deep, scalar loads not compiled, buffer picked from records].
-static WHY: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
-const WHY_NAMES: [&str; 11] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer", "pointer of computed words", "more chain nodes than the cap", "pointer of words without a rule"];
+static WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const WHY_NAMES: [&str; 12] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer", "pointer of computed words", "more chain nodes than the cap", "pointer of words without a rule", "learned image table"];
 
 /// Translations kept per plan (round robin).
 const TRS_PER_PLAN: usize = 16;
@@ -267,7 +279,7 @@ fn slot(key: u64) -> usize {
 /// `DS_LEAN_CHECK=1`: every stage prepared both ways and compared (`compare`).
 pub(super) fn check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2
+    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2
 }
 
 /// The root a pointer comes from, adding its chain's nodes (inner first).
@@ -366,7 +378,7 @@ fn compile_loads(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
 /// first use; None while the full path has not made the plan).
 fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>> {
     let s = slot(key);
-    let wide_mode = lean_chains() != 0;
+    let wide_mode = lane_mode();
     let hit = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|p| p.key == key && p.wide_mode == wide_mode).cloned()));
     if hit.is_some() {
         return hit;
@@ -384,9 +396,12 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // (`DS_LEAN_RUNTIME=1`: read-only runtime buffers take the lean path.
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
-        if r.kind == ResKind::ImageTable || (r.runtime && !runtime_ok) || r.open || r.picked {
+        let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables) || translate::learned_table(&plan, i, translate::Learn::Pools));
+        let table_ok = r.kind == ResKind::ImageTable && !r.written && !learned && lean_tables() != 0;
+        let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
+        if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
             if ok {
-                why = if r.kind == ResKind::ImageTable { 2 } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
+                why = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
             }
             ok = false;
         }
@@ -411,7 +426,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // the full path resolves through chains this plan does not hold.)
         let no_rule = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_));
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords) });
+        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
     }
     if compile_loads(&plan, &mut nodes).is_none() {
         if ok {
@@ -764,7 +779,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let lp = plan_for(plan_key, insts, stage)?;
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
-        WHY[lp.why as usize & 7].fetch_add(1, Ordering::Relaxed);
+        WHY[(lp.why as usize).min(WHY_NAMES.len() - 1)].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -780,6 +795,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let mut resources = pool::resolved(nres);
     let mut res_addrs = pool::addrs(nres);
     specs.clear();
+    let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
     let compute = stage == Stage::Compute;
     let mut specialized = 0u64;
     mark(0);
@@ -911,6 +927,39 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 specs.push(ResSpec::Sampler);
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
+            ResKind::ImageTable if r.table.is_some() => {
+                // (The full path's own loop, `table_entries`: the same reads in the same order. A
+                // table its records pick from, not listed whole, is left to the full path: its
+                // picks walk the records.)
+                let (facts, listed) = r.table.unwrap();
+                let res = &lp.plan.resources[i];
+                let sh = super::table_shape(res, &w);
+                let whole = res.dwords.len() == 4 && !sh.cut;
+                if listed && !whole {
+                    FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
+                    fail(resources, res_addrs);
+                    return None;
+                }
+                let l = &res.layout;
+                let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
+                let picked: Option<Vec<u32>> = listed.then(|| (0..sh.n).filter_map(offset).collect());
+                let n = picked.as_ref().map_or(sh.n, |p| p.len() as u64);
+                let tbase = if picked.is_some() { Vsharp::decode(&w).base } else { sh.tbase + l.start as u64 };
+                match super::table_entries(&mut rd, res, i, tbase, l.stride as u64, n, sh.stop, sh.cut, picked.as_deref(), facts, addr, stage) {
+                    Ok((entries, dim, class)) => {
+                        specs.push(ResSpec::Image { dim, class, depth: false, order: 0 });
+                        resources.push(Resolved::ImageTable(entries));
+                        if let Some(p) = picked {
+                            picks.push((i, p));
+                        }
+                    }
+                    Err(_) => {
+                        FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
+                        fail(resources, res_addrs);
+                        return None;
+                    }
+                }
+            }
             ResKind::ImageTable => {
                 FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                 fail(resources, res_addrs);
@@ -991,10 +1040,27 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     for k in 0..te.nres {
         sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
     }
+    // (Whole tables' entry lists, as the full path writes them.)
+    for (r, p) in &picks {
+        let Some(at) = translate::pick_info_offset(&te.tr.plan, *r) else { continue };
+        let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize];
+        list.fill(u32::MAX);
+        list[..p.len()].copy_from_slice(p);
+    }
     for (k, r) in resources.iter().enumerate() {
-        if let Resolved::Image(t) = r {
-            sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k] = super::super::lodstats::info(t);
-            super::super::lodstats::note(&t.raw);
+        match r {
+            Resolved::Image(t) => {
+                sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k] = super::super::lodstats::info(t);
+                super::super::lodstats::note(&t.raw);
+            }
+            // (As the full path: each entry's, in its table's slot; `table_entries` noted them.)
+            Resolved::ImageTable(entries) => {
+                let at = (translate::lod_info_offset(&te.tr.plan) + translate::IMAGE_TABLE_LEN * translate::table_slot(&te.tr.plan, k)) as usize;
+                for (j, t) in entries.iter().enumerate().take(translate::IMAGE_TABLE_LEN as usize) {
+                    sgpr_data[at + j] = t.as_ref().map(super::super::lodstats::info).unwrap_or(0);
+                }
+            }
+            _ => {}
         }
     }
     drop(trs);
@@ -1339,7 +1405,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
     }
     let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(p.code_hash);
     let s = slot(plan_key);
-    let wide_mode = lean_chains() != 0;
+    let wide_mode = lane_mode();
     let Some(lp) = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|q| q.key == plan_key && q.wide_mode == wide_mode).cloned())) else { return };
     if !lp.ok {
         return;

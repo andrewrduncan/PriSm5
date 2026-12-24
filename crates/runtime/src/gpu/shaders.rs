@@ -8413,7 +8413,7 @@ struct PlanRec {
 /// What a plan alone says of an image or image table: worked out once and kept in its record, as
 /// GTA VI's materials ask for each of theirs at each draw.
 #[derive(Clone, Copy)]
-struct ImageFacts {
+pub(super) struct ImageFacts {
     /// `table_keyed`.
     keyed: Option<ImageDim>,
     sampled: bool,
@@ -8421,6 +8421,116 @@ struct ImageFacts {
     dim: ImageDim,
     /// Another resource reads the same table in another dimension.
     mixed: bool,
+}
+
+/// A read-only image table's base, its entries (at most `IMAGE_TABLE_LEN`), whether they stop at the
+/// first that is no usable T#, and whether the table has more than are bound (`cut`): from its V#
+/// or 2-word pointer `w` (the full path's and the lean lane's, `table_entries`).
+pub(super) struct TableShape {
+    pub tbase: u64,
+    pub n: u64,
+    pub stop: bool,
+    pub cut: bool,
+}
+
+pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> TableShape {
+    let len = rdna::translate::IMAGE_TABLE_LEN as u64;
+    // More entries than are bound: the last one bound stands for all past it
+    // (`table_index`), which are other textures.
+    let mut cut = false;
+    let (tbase, n, stop) = if res.dwords.len() == 2 {
+        let b = w[0] as u64 | ((w[1] as u64) << 32);
+        match res.extent {
+            Some(e) => (b, (e as u64 / 32).min(len), false),
+            None => (b, 32.min(len), true),
+        }
+    } else {
+        let v = Vsharp::decode(w);
+        let l = &res.layout;
+        // Entries whose whole T# lies in the V#'s range.
+        let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+        let n = n.min(l.count.map_or(u64::MAX, |c| c as u64));
+        cut = n > len;
+        (v.base, n.min(len), false)
+    };
+    TableShape { tbase, n, stop, cut }
+}
+
+/// A read-only image table's entries, from `tbase` (`picked`: at those offsets, else `n` from
+/// `tstride` apart) as `prepare` binds them, and the dimension and number class of its view: one
+/// loop for the full path and the lean lane (the same reads in the same order).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: usize, tbase: u64, tstride: u64, n: u64, stop: bool, cut: bool, picked: Option<&[u32]>, facts: ImageFacts, addr: u64, stage: Stage) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut first: Option<(ImageDim, u16)> = None;
+    let mut null = true;
+    // (Keyed by its instructions where they address it only as 2D or only as a 2D
+    // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
+    let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
+    let want_class = sampled.then_some(rdna::translate::NumClass::Float);
+    // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
+    // 2D ones): this resource's instructions take theirs, the others' stay null here.
+    let of_kind = |d: ImageDim| match res.dim {
+        3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
+        2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
+        _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
+    };
+    for k in 0..n {
+        let a = match &picked {
+            // (The second T# of a load of two, `TableLayout::of`.)
+            Some(p) => tbase + p[k as usize] as u64 + res.layout.first() as u64,
+            None => tbase + tstride * k,
+        };
+        let mut d = [0u32; 8];
+        let ok = rd.read_into(a, &mut d);
+        null &= ok && d == [0; 8];
+        let t = Tsharp::decode(&d);
+        if ok {
+            super::lodstats::note(&t.raw);
+        }
+        let dim = ImageDim::from_type(t.ty, t.depth);
+        let fits = match keyed {
+            Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
+            None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
+        };
+        let class_fits = match (want_class, first) {
+            (Some(c), _) => num_class(t.format) == c,
+            (None, Some((_, f))) => num_class(t.format) == num_class(f),
+            (None, None) => true,
+        };
+        let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
+        let usable = image && fits && class_fits;
+        if !usable && stop && !(mixed && image) {
+            break;
+        }
+        if usable && first.is_none() {
+            first = Some((dim.unwrap(), t.format));
+        }
+        entries.push(usable.then_some(t));
+    }
+    // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
+    // people, with entry 63 of its array a depth image of two channels, had yellow
+    // arms.)
+    if cut && picked.is_none() {
+        if let Some(last) = entries.last_mut() {
+            *last = None;
+        }
+    }
+    let (dim, class) = match (keyed, first) {
+        (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
+        (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
+        (None, Some((dim, format))) => (dim, num_class(format)),
+        // Nothing but null T#s, which read 0 (records without a texture, such as
+        // lights that project none): the dimension is the instructions'.
+        (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
+        (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", stage)),
+    };
+    Ok((entries, dim, class))
+}
+
+/// `image_facts` without a plan's record (the lean lane keeps them in its plan).
+pub(super) fn image_facts_of(plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageFacts {
+    image_facts(None, plan_key, insts, plan, r)
 }
 
 fn image_facts(rec: Option<&mut PlanRec>, plan_key: u64, insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageFacts {
@@ -8926,25 +9036,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // offsets, else up to the first entry that is no usable T#
                 // (at most 32: the title's waterfall loops select entries by
                 // a 32-bit mask).
-                let len = rdna::translate::IMAGE_TABLE_LEN as u64;
-                // More entries than are bound: the last one bound stands for all past it
-                // (`table_index`), which are other textures.
-                let mut cut = false;
-                let (tbase, n, stop) = if res.dwords.len() == 2 {
-                    let b = w[0] as u64 | ((w[1] as u64) << 32);
-                    match res.extent {
-                        Some(e) => (b, (e as u64 / 32).min(len), false),
-                        None => (b, 32.min(len), true),
-                    }
-                } else {
-                    let v = Vsharp::decode(&w);
-                    let l = &res.layout;
-                    // Entries whose whole T# lies in the V#'s range.
-                    let n = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                    let n = n.min(l.count.map_or(u64::MAX, |c| c as u64));
-                    cut = n > len;
-                    (v.base, n.min(len), false)
-                };
+                let TableShape { tbase, n, stop, cut } = table_shape(res, &w);
                 let (mut tbase, tstride) = (tbase + res.layout.start as u64, res.layout.stride as u64);
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
@@ -9021,70 +9113,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 if picked.is_some() {
                     tbase = Vsharp::decode(&w).base;
                 }
-                let mut entries = Vec::with_capacity(n as usize);
-                let mut first: Option<(ImageDim, u16)> = None;
-                let mut null = true;
-                // (Keyed by its instructions where they address it only as 2D or only as a 2D
-                // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
-                let ImageFacts { keyed, sampled, dim: inst, mixed } = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
-                let want_class = sampled.then_some(rdna::translate::NumClass::Float);
-                // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
-                // 2D ones): this resource's instructions take theirs, the others' stay null here.
-                let of_kind = |d: ImageDim| match res.dim {
-                    3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
-                    2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
-                    _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
-                };
-                for k in 0..n {
-                    let a = match &picked {
-                        // (The second T# of a load of two, `TableLayout::of`.)
-                        Some(p) => tbase + p[k as usize] as u64 + res.layout.first() as u64,
-                        None => tbase + tstride * k,
-                    };
-                    let mut d = [0u32; 8];
-                    let ok = rd.read_into(a, &mut d);
-                    null &= ok && d == [0; 8];
-                    let t = Tsharp::decode(&d);
-                    if ok {
-                        super::lodstats::note(&t.raw);
-                    }
-                    let dim = ImageDim::from_type(t.ty, t.depth);
-                    let fits = match keyed {
-                        Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
-                        None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
-                    };
-                    let class_fits = match (want_class, first) {
-                        (Some(c), _) => num_class(t.format) == c,
-                        (None, Some((_, f))) => num_class(t.format) == num_class(f),
-                        (None, None) => true,
-                    };
-                    let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
-                    let usable = image && fits && class_fits;
-                    if !usable && stop && !(mixed && image) {
-                        break;
-                    }
-                    if usable && first.is_none() {
-                        first = Some((dim.unwrap(), t.format));
-                    }
-                    entries.push(usable.then_some(t));
-                }
-                // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
-                // people, with entry 63 of its array a depth image of two channels, had yellow
-                // arms.)
-                if cut && picked.is_none() {
-                    if let Some(last) = entries.last_mut() {
-                        *last = None;
-                    }
-                }
-                let (dim, class) = match (keyed, first) {
-                    (Some(k), Some((_, format))) => (k, want_class.unwrap_or(num_class(format))),
-                    (Some(k), None) => (k, want_class.unwrap_or(rdna::translate::NumClass::Float)),
-                    (None, Some((dim, format))) => (dim, num_class(format)),
-                    // Nothing but null T#s, which read 0 (records without a texture, such as
-                    // lights that project none): the dimension is the instructions'.
-                    (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
-                    (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
-                };
+                let facts = image_facts(rec.get_mut(), plan_key, &insts, &plan, i);
+                let (entries, dim, class) = table_entries(&mut rd, res, i, tbase, tstride, n, stop, cut, picked.as_deref(), facts, addr, spec.stage)?;
                 if tl0 != 0 {
                     use std::sync::atomic::Ordering::Relaxed;
                     let tl3 = crate::hostarch::cycles();
