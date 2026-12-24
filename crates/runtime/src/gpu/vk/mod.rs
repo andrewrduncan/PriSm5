@@ -2976,11 +2976,13 @@ pub fn system_line() -> String {
         return String::new();
     }
     format!(
-        "    system memory for want of video memory: images and buffers {} MiB now ({} placed there in all, at most {} MiB at once, {} textures moved back); refused {} times for want of room or a failed allocation (each refusing that size and more for {GATE_MS} ms)\n",
+        "    system memory for want of video memory: images and buffers {} MiB now ({} placed there in all, at most {} MiB at once, {} textures moved back; up to {} MiB for textures, {} for the rest); refused {} times for want of room or a failed allocation (each refusing that size and more for {GATE_MS} ms)\n",
         s[0] >> 20,
         s[1],
         SYSTEM_PEAK.load(Relaxed) >> 20,
         s[3],
+        limit::system_cap(free_at_start(), SYSTEM_CAP, limit::Class::Texture) >> 20,
+        SYSTEM_CAP >> 20,
         s[2]
     )
 }

@@ -81,7 +81,7 @@ fn after(limit: u64, granted: u64) -> u64 {
 /// How much images may take of the PC's memory for want of video memory, of which `free` bytes
 /// were free at the start (0: not known): a quarter for textures, at least 1 GiB, at most `most`;
 /// what a frame cannot do without may go on to `most`.
-fn system_cap(free: u64, most: u64, class: Class) -> u64 {
+pub fn system_cap(free: u64, most: u64, class: Class) -> u64 {
     match class {
         Class::Texture if free != 0 => (free / 4).max(1 << 30).min(most),
         _ => most,
