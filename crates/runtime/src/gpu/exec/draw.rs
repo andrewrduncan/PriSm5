@@ -1203,7 +1203,8 @@ pub fn request_ps_dump(addr: u64, n: u32) {
 
 /// One draw of the asked dump: `psdump-<flip>-<draws left>-res<N>-<base>.bin` per resource (a
 /// buffer's stride times its records up to 4 MiB; a pointer's first 4 KiB, or less where the
-/// mapping ends). Guest memory as the draw is recorded: what the GPU wrote is there only as far
+/// mapping ends) and per pointer in its user data; the values it loads itself go to the log.
+/// Guest memory as the draw is recorded: what the GPU wrote is there only as far
 /// as it was written back.
 fn ps_dump(p: &Prepared) {
     let left = {
@@ -1234,7 +1235,21 @@ fn ps_dump(p: &Prepared) {
             names.push(format!("{name} ({what})"));
         }
     }
-    crate::info!("psdump: ps {:#x}, flip {flip}, {left} draws left: {}", p.addr, names.join(", "));
+    // The tables its user data points to (constants a program loads straight from them are in no
+    // resource), 4 KiB each, and the values it loaded.
+    let user = p.user.words();
+    for i in 0..user.len().saturating_sub(1) {
+        let a = user[i] as u64 | (user[i + 1] as u64) << 32;
+        if a >> 40 != 0 || a >> 32 == 0 || a & 3 != 0 || !crate::gpu::cp::guest_readable(a, 4096) {
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, 4096) };
+        let name = format!("psdump-{flip}-{left:03}-user{i}-{a:x}.bin");
+        if std::fs::write(dir.join(&name), bytes).is_ok() {
+            names.push(name);
+        }
+    }
+    crate::info!("psdump: ps {:#x}, flip {flip}, {left} draws left: {} | {}", p.addr, names.join(", "), super::super::shaders::describe_loads(p).join(" | "));
 }
 
 /// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
