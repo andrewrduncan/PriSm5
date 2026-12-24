@@ -18620,6 +18620,9 @@ mod promote_tests {
             im.gpu_bases.insert(view.base);
             let texture = im.map[&pool].image;
             im.placed.insert(view, (pool, texture));
+            // (The write-back's baseline, which the move must keep (0a3322a1b): `map_insert`
+            // clears it for the key.)
+            im.card_bytes.insert(view, (64, 0xDEAD_BEEF));
             for out in [true, false] {
                 let before = im.map[&view].image;
                 im.map[&view].used.0.used.store(old, SeqCst);
@@ -18644,6 +18647,7 @@ mod promote_tests {
                 });
                 assert_eq!(stored_at.iter().zip(dst_at.iter()).filter(|(a, b)| a != b).count(), 0, "words of the texture changed, out {out}");
                 assert!(im.placed.get(&view) == Some(&(pool, texture)), "still tied, out {out}");
+                assert_eq!(im.card_bytes.get(&view), Some(&(64, 0xDEAD_BEEF)), "the baseline kept, out {out}");
             }
         });
     }
