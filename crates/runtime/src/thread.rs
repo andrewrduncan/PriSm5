@@ -22,6 +22,10 @@ std::arch::global_asm!(
     "mov rax, rdi",
     "mov rdi, rsi",
     "mov rsi, rdx",
+    // The title's frame chain ends at its thread's entry: a title that walks saved rbps for a
+    // call stack would go on into the host's frames, where rbp holds any value (NBA 2K27 on
+    // Windows read [0x20 + 8]). A fiber's first frame does the same (`fiber::prepare_stack`).
+    "xor ebp, ebp",
     "call rax",
     "ds_guest_thread_resume:",
     "add rsp, 8",
@@ -439,6 +443,40 @@ pub fn title_stack() -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod stack_tests {
+
+    #[cfg(target_arch = "x86_64")]
+    std::arch::global_asm!(
+        // A title function's prologue, then its caller's frame: [rbp], what a stack walk reads next.
+        "ds_test_outer_frame:",
+        "push rbp",
+        "mov rbp, rsp",
+        "mov rax, [rbp]",
+        "add rax, rdi",
+        "add rax, rsi",
+        "pop rbp",
+        "ret",
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_threads_frame_chain_ends_at_its_entry() {
+        #[cfg(not(target_os = "macos"))]
+        unsafe extern "sysv64" {
+            fn ds_test_outer_frame();
+        }
+        #[cfg(target_os = "macos")]
+        unsafe extern "sysv64" {
+            #[link_name = "\x01ds_test_outer_frame"]
+            fn ds_test_outer_frame();
+        }
+        let mut saved = 0u64;
+        let keep = std::hint::black_box(0x1234_5678u64);
+        // (The arguments arrive, the caller's own registers are back afterwards.)
+        let r = unsafe { ds_guest_thread_call(ds_test_outer_frame as *const () as u64, 0x100, 0x23, &mut saved) };
+        assert_eq!(r, 0x123, "the outermost saved rbp isn't 0");
+        assert_ne!(saved, 0);
+        assert_eq!(std::hint::black_box(keep), 0x1234_5678);
+    }
     /// The calling thread's stack is known on every system and holds the caller's locals: a
     /// collector that takes it as its roots' range sees them.
     #[test]
