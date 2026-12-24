@@ -135,6 +135,9 @@ enum Word {
     PtrHi(Root, u32),
     /// No provenance the lean path evaluates (the full path reports it).
     Bad,
+    /// Word `.1` (0 low, 1 high) of the `Ptr::Words` node `.0`, an expression or a record's word:
+    /// made by the full path's own evaluator (`Reader::eval`), as it makes it there.
+    Full(u16, bool),
 }
 
 /// A resource: its descriptor's first dword's pointer and offset when read from memory, whether
@@ -202,6 +205,8 @@ pub(super) struct LeanPlan {
     ok: bool,
     /// Why not (`WHY_NAMES`), the first reason found.
     why: u8,
+    /// Every reason found (bit n: `WHY_NAMES[n]`; a plan's scalar loads to their first refused).
+    whys: u16,
     hints: Cell<[u32; 3]>,
     trs: RefCell<Vec<TrEntry>>,
     /// The next entry `learn` replaces when `trs` is full.
@@ -253,6 +258,10 @@ const FAIL_NAMES: [&str; 5] = ["descriptor pointer", "descriptor word", "image d
 /// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
 /// resource, open resource, pointer chain too deep, scalar loads not compiled, buffer picked from records].
 static WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// The same preparations by every reason their plan has (`LeanPlan::whys`), and by the reason when
+/// it is the plan's only one (what the lane would take with that reason gone).
+static WHY_ALL: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static WHY_ONLY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const WHY_NAMES: [&str; 12] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer", "pointer of computed words", "more chain nodes than the cap", "pointer of words without a rule", "learned image table"];
 
 /// Translations kept per plan (round robin).
@@ -329,6 +338,14 @@ fn root_of(p: &Ptr, nodes: &mut Build) -> Option<Root> {
                 return Some(Root::Node(i));
             }
             let (lo, hi) = (word_of(&w[0], nodes), word_of(&w[1], nodes));
+            // (A word of an expression or a record: the full path's evaluator makes it. This
+            // node's number is the next one: nothing is pushed in between.)
+            let at = nodes.len() as u16;
+            let full = |x: Word, p: &Prov, high: bool| match x {
+                Word::Bad if matches!(p, Prov::Expr(_) | Prov::Record(_)) => Word::Full(at, high),
+                x => x,
+            };
+            let (lo, hi) = (full(lo, &w[0], false), full(hi, &w[1], true));
             if matches!(lo, Word::Bad) || matches!(hi, Word::Bad) {
                 ROOT_FAIL.with(|c| c.set(3));
                 return None;
@@ -388,6 +405,8 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
     let mut why: u8 = if ok { 0 } else { 1 };
+    // (Every reason the plan has, not only the first: `WHY_ALL`.)
+    let mut whys: u16 = (!ok as u16) << 1;
     ROOT_FAIL.with(|c| c.set(0));
     // (A pointer chain's reason by `root_of`: [pointer chain, of computed words, node cap,
     // computed words without a rule].)
@@ -400,11 +419,14 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let table_ok = r.kind == ResKind::ImageTable && !r.written && !learned && lean_tables() != 0;
         let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
+            let w = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
             if ok {
-                why = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
+                why = w;
             }
+            whys |= 1 << w;
             ok = false;
         }
+        ROOT_FAIL.with(|c| c.set(0));
         let first = match r.dwords.first() {
             Some(Prov::Mem(p, off)) => match root_of(p, &mut nodes) {
                 Some(rt) => Some((rt, *off)),
@@ -412,6 +434,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
                     if ok {
                         why = chain_why();
                     }
+                    whys |= 1 << chain_why();
                     ok = false;
                     None
                 }
@@ -428,10 +451,13 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
         res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
     }
+    ROOT_FAIL.with(|c| c.set(0));
     if compile_loads(&plan, &mut nodes).is_none() {
+        let w = if ROOT_FAIL.with(|c| c.get()) == 0 { 6 } else { chain_why() };
         if ok {
-            why = if ROOT_FAIL.with(|c| c.get()) == 0 { 6 } else { chain_why() };
+            why = w;
         }
+        whys |= 1 << w;
         ok = false;
     }
     let has_buffers = plan.resources.iter().any(|r| r.kind == ResKind::Buffer);
@@ -455,6 +481,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         cmp,
         ok,
         why,
+        whys,
         hints: Cell::new(super::READ_HINTS.with(|h| h.borrow().get(&key).copied().unwrap_or([0; 3]))),
         trs: RefCell::new(Vec::new()),
         next: Cell::new(0),
@@ -538,7 +565,7 @@ impl std::ops::DerefMut for ValsBack {
     }
 }
 
-fn node_val(i: usize, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, user: &[u32], code_base: u64) -> Option<u64> {
+fn node_val<'a>(i: usize, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     if let Some(v) = vals.get(i) {
         return Some(v);
     }
@@ -561,7 +588,7 @@ fn node_val(i: usize, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, u
     Some(v)
 }
 
-fn root_val(r: Root, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, user: &[u32], code_base: u64) -> Option<u64> {
+fn root_val<'a>(r: Root, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     match r {
         Root::User(k) => Some((*user.get(k as usize)? as u64) | ((*user.get(k as usize + 1)? as u64) << 32)),
         Root::Pc(o) => Some(code_base + o),
@@ -570,7 +597,7 @@ fn root_val(r: Root, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, us
     }
 }
 
-fn eval_word(w: Word, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, user: &[u32], code_base: u64) -> Option<u32> {
+fn eval_word<'a>(w: Word, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u32> {
     match w {
         Word::User(k) => user.get(k as usize).copied(),
         Word::Const(c) => Some(c),
@@ -581,6 +608,10 @@ fn eval_word(w: Word, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, u
         Word::PtrLo(r, b) => Some((root_val(r, nodes, vals, rd, user, code_base)? + b as u64) as u32),
         Word::PtrHi(r, b) => Some(((root_val(r, nodes, vals, rd, user, code_base)? + b as u64) >> 32) as u32),
         Word::Bad => None,
+        Word::Full(i, high) => match &nodes[i as usize].0 {
+            Ptr::Words(w) => rd.eval(&w[high as usize], user),
+            _ => None,
+        },
     }
 }
 
@@ -780,6 +811,14 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
         WHY[(lp.why as usize).min(WHY_NAMES.len() - 1)].fetch_add(1, Ordering::Relaxed);
+        for b in 1..WHY_NAMES.len() {
+            if lp.whys & (1 << b) != 0 {
+                WHY_ALL[b].fetch_add(1, Ordering::Relaxed);
+                if lp.whys.count_ones() == 1 {
+                    WHY_ONLY[b].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         return None;
     }
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
@@ -1094,8 +1133,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let used = [rd.reads.len() as u32, rd.words.len() as u32, 0];
     lp.hints.set(used);
     rd.save_spans();
-    drop(nodes_ref);
     let Reader { reads, words, unread, chain_vals, .. } = rd;
+    drop(nodes_ref);
     pool::put_addrs(chain_vals);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
@@ -1217,7 +1256,8 @@ fn jword(w: Word, nodes: &[(Ptr, Node)], s: &mut JNodes, rd: &mut Reader, code_b
         }
         Word::PtrLo(r, b) => Some((jroot(r, nodes, s, rd, code_base)?.0 + b as u64) as u32),
         Word::PtrHi(r, b) => Some(((jroot(r, nodes, s, rd, code_base)?.0 + b as u64) >> 32) as u32),
-        Word::Bad => None,
+        // (Joins take no plan with word nodes, `join_items`.)
+        Word::Bad | Word::Full(..) => None,
     }
 }
 
@@ -1328,7 +1368,7 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
                 Word::User(u) => same &= s.user.get(u as usize) == s.first.user.get(u as usize),
                 Word::Const(_) => {}
                 Word::Mem(rt, _) | Word::PtrLo(rt, _) | Word::PtrHi(rt, _) => same &= jroot(rt, nodes, s, rd, addr)?.1,
-                Word::Bad => return None,
+                Word::Bad | Word::Full(..) => return None,
             }
         }
         if same {
@@ -1596,7 +1636,7 @@ pub fn status() -> String {
     if s.iter().all(|&x| x == 0) {
         return timing;
     }
-    let why: Vec<String> = (1..WHY_NAMES.len()).map(|k| format!("{} {}", WHY_NAMES[k], WHY[k].load(Ordering::Relaxed))).collect();
+    let why: Vec<String> = (1..WHY_NAMES.len()).map(|k| format!("{} {} (in all {}, the only one {})", WHY_NAMES[k], WHY[k].load(Ordering::Relaxed), WHY_ALL[k].load(Ordering::Relaxed), WHY_ONLY[k].load(Ordering::Relaxed))).collect();
     format!(
         "    lean stage preparations (`tune lean`; unsupported by reason: {}): {} made here, left to the full path: {} unsupported plans, {} translations not in the table, {} unreadable or unevaluable ({}), {} diagnoses; checked {}, differing {} (equal at a second lean read {}, still differing {})\n",
         why.join(", "),
@@ -1690,6 +1730,33 @@ mod tests {
         assert!(ch.iter().take(70).map(|p| root_of(p, &mut nodes)).any(|r| r.is_none()));
         assert_eq!(ROOT_FAIL.with(|c| c.get()), 2);
         assert_eq!(nodes.len(), MAX_NODES);
+    }
+
+    /// A pointer whose low word is an expression (user word 0 plus 0x1000) and whose high word is
+    /// user word 1, followed one step: its expression is made by the full path's evaluator, with
+    /// the value and the bytes read as the full path's.
+    #[test]
+    fn a_pointer_of_an_expression_word_reads_what_the_full_path_reads() {
+        use rdna::analysis::{BinOp, Expr};
+        let a = memory();
+        assert!(crate::gpu::tune::set("lean_chains", 1));
+        let user = [a as u32, (a >> 32) as u32];
+        let lo = Prov::Expr(Shared::new(Expr::Bin(BinOp::Add, Shared::new(Expr::Leaf(Prov::User(0))), Shared::new(Expr::Leaf(Prov::Const(0x1000))))));
+        let words = Shared::new(Ptr::Words(Shared::new([lo, Prov::User(1)])));
+        let ch = [Ptr::Mem(words.clone(), 16), (*words).clone()];
+        let mut full = Reader::new(0);
+        let want: Vec<Option<u64>> = ch.iter().map(|p| full.ptr(p, &user)).collect();
+        let mut nodes = Build::default();
+        let roots: Vec<Root> = ch.iter().map(|p| root_of(p, &mut nodes).expect("compiled")).collect();
+        assert!(nodes.iter().any(|(_, n)| matches!(n.words, Some((Word::Full(_, false), Word::User(1))))));
+        let nodes = nodes.v;
+        let mut vals = ValsBack(Vals::take(nodes.len()));
+        let mut rd = Reader::lean(0, [0; 3]);
+        let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
+        assert_eq!(want, got);
+        assert_eq!(got[1], Some(a + 0x1000));
+        assert_eq!(got[0], Some((4 | 5u64 << 32) as u64));
+        assert_eq!(covered(&full.reads), covered(&rd.reads));
     }
 
     #[test]
