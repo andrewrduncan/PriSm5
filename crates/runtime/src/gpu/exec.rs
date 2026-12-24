@@ -13425,6 +13425,17 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
         "-".into()
     };
     let busy = |a: u64, len: u64| INFLIGHT.latest(&[(a, len)]).map_or("none".to_string(), |s| format!("batch {s}"));
+    // How the card reaches the record (MAIN 2026-12-24, a copy taken at a new mapping and never
+    // marked old): the import window over it and the flip it was imported at, the homes over it,
+    // and the invalidation generation of its page's word (CPU writes we noticed; 0: none).
+    let ra = v.base + (idx.max(0) as u64) * stride;
+    let win = window_buffer_of(ra).map_or("none".to_string(), |(s, e, _, _, born)| format!("{s:#x}..{e:#x} imported at flip {born}"));
+    let homes = super::homes::describe(ra, stride);
+    out.push_str(&format!(
+        "; the record's import window {win}, homes [{homes}], its page's word generation {} (flip now {})",
+        super::fe2::word_gen(ra & !(super::resident::PAGE - 1)),
+        super::FRAMES.load(Ordering::Relaxed)
+    ));
     out.push_str(&format!(
         "; the card loaded [{:#x}, {:#x}] (v16, v17); header +0x58..+0x64 now [{}], handed [{:#x}, {:#x}, {:#x}, {:#x}]; the record at the index past the count now {past}; unfinished writer of the header {}, of that record {} (done {})",
         vgprs.get(16).copied().unwrap_or(0),
