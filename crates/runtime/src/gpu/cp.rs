@@ -5138,6 +5138,11 @@ impl Cp {
         lap.mark(10);
         super::par::RUNS.fetch_add(1, Ordering::Relaxed);
         super::par::CHUNKS.fetch_add(starts.len() as u64, Ordering::Relaxed);
+        // (Runs opened at a multi-draw packet, `run_start`: R2's census.)
+        if matches!((f.rd(from) >> 8) & 0xFF, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) {
+            super::par::FROM_MULTI[0].fetch_add(1, Ordering::Relaxed);
+            super::par::FROM_MULTI[1].fetch_add(n as u64, Ordering::Relaxed);
+        }
         if let Some(e) = self.exec.as_mut() {
             // (Diagnosis, `gpu::parstale`: what it wrote before this run is not the run's.)
             e.stale_writes.clear();
