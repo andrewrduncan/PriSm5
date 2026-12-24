@@ -2362,6 +2362,64 @@ impl RegRead for StageRegs {
     }
 }
 
+/// A draw's pixel stage snapshot with its vertex stage's beside it: a pixel program that takes
+/// values from the vertex program (`vertex_words`) needs that one's address and user data, which
+/// are not among its own registers. A register in neither is a miss of the vertex snapshot.
+pub struct WithVertex<'a> {
+    pub ps: &'a StageRegs,
+    pub vs: &'a StageRegs,
+}
+
+impl RegRead for WithVertex<'_> {
+    fn sh(&self, i: u32) -> u32 {
+        match reg_lists(self.ps.kind).0.binary_search(&i) {
+            Ok(k) => self.ps.sh[k],
+            Err(_) => self.vs.sh(i),
+        }
+    }
+    fn ctx(&self, a: u32) -> u32 {
+        self.ps.ctx(a)
+    }
+}
+
+#[cfg(test)]
+mod with_vertex_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Every register reads as its own number, so a value says which one was read.
+    struct Numbered;
+    impl RegRead for Numbered {
+        fn sh(&self, i: u32) -> u32 {
+            i
+        }
+        fn ctx(&self, a: u32) -> u32 {
+            a
+        }
+    }
+
+    #[test]
+    fn a_pixel_snapshot_reads_the_vertex_programs_words_beside_it() {
+        let (vs, ps) = (StageRegs::capture(StageKind::Vertex, &Numbered), StageRegs::capture(StageKind::Pixel, &Numbered));
+        let missed = |r: &StageRegs| r.missed.load(Ordering::Relaxed);
+        let both = WithVertex { ps: &ps, vs: &vs };
+        // What `vertex_words` reads: the vertex program's address, size and user data, and the
+        // pixel stage's own input map.
+        assert_eq!(ngg_addr_of(&both), ngg_addr_of(&Numbered));
+        for i in [GS_RSRC2, PS_RSRC2, PS_PGM_LO].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).chain(PS_USER_DATA..PS_USER_DATA + 32) {
+            assert_eq!(both.sh(i), i);
+        }
+        assert_eq!(both.ctx(SPI_PS_INPUT_CNTL_0), SPI_PS_INPUT_CNTL_0);
+        assert!(!missed(&ps) && !missed(&vs));
+        // A register of neither stage is still a miss, and one of the vertex stage is one for the
+        // pixel snapshot alone.
+        both.sh(CS_PGM_LO);
+        assert!(missed(&vs) && !missed(&ps));
+        ps.sh(GS_USER_DATA);
+        assert!(missed(&ps));
+    }
+}
+
 /// Whether the guest words a preparation read are still in memory and what
 /// it could not read still cannot be read (a preparation made ahead of
 /// execution, or a reused one, is used only then): a data load from pages
