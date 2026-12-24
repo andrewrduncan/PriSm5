@@ -13426,7 +13426,9 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
     };
     let busy = |a: u64, len: u64| INFLIGHT.latest(&[(a, len)]).map_or("none".to_string(), |s| format!("batch {s}"));
     out.push_str(&format!(
-        "; header +0x58..+0x64 now [{}], handed [{:#x}, {:#x}, {:#x}, {:#x}]; the record at the index past the count now {past}; unfinished writer of the header {}, of that record {} (done {})",
+        "; the card loaded [{:#x}, {:#x}] (v16, v17); header +0x58..+0x64 now [{}], handed [{:#x}, {:#x}, {:#x}, {:#x}]; the record at the index past the count now {past}; unfinished writer of the header {}, of that record {} (done {})",
+        vgprs.get(16).copied().unwrap_or(0),
+        vgprs.get(17).copied().unwrap_or(0),
         hdr.join(", "),
         sgprs[k],
         sgprs[k + 1],
