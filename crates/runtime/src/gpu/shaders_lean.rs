@@ -1657,8 +1657,13 @@ mod tests {
 
     /// Guest memory for the chains: at `a` 70 pointers (to 16-byte records at `a + 0x1000`, whose
     /// first two words are the record's number times 3, plus 1 and 2), at `a + 0x2000` the two
-    /// words of `a + 0x1000`.
+    /// words of `a + 0x1000`. Mapped and written once: the tests that share it run on any thread.
     fn memory() -> u64 {
+        static ONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *ONCE.get_or_init(map_memory)
+    }
+
+    fn map_memory() -> u64 {
         crate::mem::reserve_guest_range().unwrap();
         let a = crate::mem::GUEST_BASE + 0x0310_0000;
         let len = 4 * crate::mem::PAGE;
