@@ -15800,7 +15800,9 @@ impl Images {
     /// `DS_WRITE_BACK_AUDIT=1`: a GPU-written image refused its write-back because its guest
     /// bytes changed since it became the GPU's is read back and compared with those bytes as an
     /// upload would read them: the same (guest memory already holds what the card did: nothing is
-    /// lost) or different (what only the card held is lost with it, the white picture's way).
+    /// lost) or different: what only the card held is lost with it (the white picture's way), or
+    /// the game wrote newer bytes there, rightly kept; the named lines give the flips since its
+    /// last draw to tell them apart (R3).
     /// Counted in `WRITE_BACK_AUDIT`, the first 16 of each named.
     fn audit_changed(&mut self, img: &Image, no_base_line: bool) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -15826,8 +15828,11 @@ impl Images {
         let n = WRITE_BACK_AUDIT[if same { 0 } else { 1 }].fetch_add(1, Relaxed);
         if n < 16 {
             crate::info!(
-                "images: write-back audit: {:#x} {}x{} {:?} (T# format {} swizzle mode {}), guest bytes changed{}: guest memory holds {} the card's",
-                k.base, k.width, k.height, k.format, t.format, t.sw_mode, if no_base_line { ", no baseline taken" } else { "" }, if same { "the same as" } else { "OTHER bytes than" }
+                "images: write-back audit: {:#x} {}x{} {:?} (T# format {} swizzle mode {}), guest bytes changed{}, last drawn {} flips ago, last used {}: guest memory holds {} the card's",
+                k.base, k.width, k.height, k.format, t.format, t.sw_mode, if no_base_line { ", no baseline taken" } else { "" },
+                img.used.last_drawn().map_or("never".to_string(), |d| super::FRAMES.load(Relaxed).saturating_sub(d).to_string()),
+                super::FRAMES.load(Relaxed).saturating_sub(img.used.get()),
+                if same { "the same as" } else { "OTHER bytes than" }
             );
         }
     }
