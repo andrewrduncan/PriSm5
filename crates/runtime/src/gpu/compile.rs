@@ -790,14 +790,18 @@ pub const BIG_COMPILE_WORDS: usize = 300_000;
 /// read and reset every second; it stood no higher than the growth that stayed). Eight at once of
 /// another title's, up to 862k words, behind a still picture: 7.0M words under way and 0.8 GiB
 /// more in all, ~300 a word against the mean under way.
-/// Taken as about twice that: a compile is let in once, and nothing looks again.
+/// AMD's Windows driver: four at once of a third title's, 766k-770k words each, 3.07M in all, and
+/// at most 1.0 GiB more of private memory from before the first to their height, whatever else
+/// the process took meanwhile included: ~350 a word (2026-12-24, read about every 1.5 s).
+/// Taken as about one and a half times the larger: a compile is let in once, and nothing looks again.
 const BIG_BYTES_PER_WORD: u64 = 512;
 /// The largest programs that was measured on. A compiler's memory for one very large function need
 /// not grow in step, so larger ones go two at a time, as on other drivers.
 const BIG_MEASURED_WORDS: usize = 862_000;
 /// Memory left alone by them.
 const BIG_SPARE: u64 = 4 << 30;
-/// Whether the driver in use is the one that was measured on. On others two run at a time.
+/// Whether the driver in use is one of those that were measured on (RADV, AMD's on Windows). On
+/// others two run at a time.
 pub static BIG_MEASURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The large compiles under way: how many, and the memory they are taken to need.
@@ -865,6 +869,14 @@ fn big_room(words: usize) -> Option<u64> {
     #[cfg(target_os = "linux")]
     if by_memory(words, BIG_MEASURED.load(Ordering::Relaxed)) {
         return Some(crate::sections::memory_room().1);
+    }
+    // (Private memory counts against the commit limit too, which can be the nearer end.)
+    #[cfg(windows)]
+    if by_memory(words, BIG_MEASURED.load(Ordering::Relaxed)) {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        return (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullAvailPhys.min(m.ullAvailPageFile));
     }
     None
 }
