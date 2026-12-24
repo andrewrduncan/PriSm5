@@ -229,6 +229,18 @@ pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
     let r = if tr.spec.bvh_hw { hardware(tr, &call, w1, w3)? } else { arithmetic(tr, &call)? };
     if let Some((limit, past)) = size {
         note_out_of_tree(tr, act, kind_asked, off, past, limit, r, base)?;
+        // (The lane's last box test, for a list read past its end later: `note_leaf_out`.)
+        let (k4, k5) = (tr.u(4), tr.u(5));
+        let is4 = e(tr.b.i_equal(b, None, kind_asked, k4))?;
+        let is5 = e(tr.b.i_equal(b, None, kind_asked, k5))?;
+        let boxed = e(tr.b.logical_or(b, None, is4, is5))?;
+        let boxed = e(tr.b.logical_and(b, None, boxed, act))?;
+        let (vo, vr) = last_box_vars(tr);
+        let off32 = e(tr.b.u_convert(u, None, off))?;
+        tr.guarded(boxed, &mut |tr| {
+            ok(tr.b.store(vo, off32, None, []))?;
+            ok(tr.b.store(vr, r, None, []))
+        })?;
     }
     let vd = ins.vdst() as u32;
     for k in 0..4 {
@@ -319,6 +331,18 @@ fn note_out_of_tree(tr: &mut T, act: Word, kind: Word, off: Word, past: Word, li
     })
 }
 
+/// The Private variables of the lane's last box test (`T::bvh_last`), made at the first use.
+fn last_box_vars(tr: &mut T) -> (Word, Word) {
+    if let Some(v) = tr.bvh_last {
+        return v;
+    }
+    let po = tr.b.type_pointer(None, StorageClass::Private, tr.t.u32);
+    let pr = tr.b.type_pointer(None, StorageClass::Private, tr.t.v4u);
+    let v = (tr.global_var(po, StorageClass::Private), tr.global_var(pr, StorageClass::Private));
+    tr.bvh_last = Some(v);
+    v
+}
+
 /// `size_mode`: counts the lanes of an indexed read in a ray test's loop (`buffer_lists`) whose
 /// index is at or past the V#'s record count, and apart those far past it (more than the one
 /// entry after the last), recording the first of those (`PT_LEAF_OUT`: the two u32 counts; pc and
@@ -371,6 +395,21 @@ pub(super) fn note_leaf_out(tr: &mut T, pc: u32, idx: Word, records: Word, base:
                     let p = e(tr.b.convert_u_to_ptr(p64, None, a))?;
                     let (ma, ops) = aligned(8);
                     ok(tr.b.store(p, v, ma, ops))?;
+                }
+                // (Its last box test: the node's offset and the children it was returned.)
+                if let Some((vo, vr)) = tr.bvh_last {
+                    let o = e(tr.b.load(tr.t.u32, None, vo, None, []))?;
+                    let rv = e(tr.b.load(tr.t.v4u, None, vr, None, []))?;
+                    let mut words = vec![o];
+                    for k in 0..4 {
+                        words.push(e(tr.b.composite_extract(tr.t.u32, None, rv, [k]))?);
+                    }
+                    for (k, w) in words.into_iter().enumerate() {
+                        let a = at(tr, 32 + 4 * k as u64)?;
+                        let p = e(tr.b.convert_u_to_ptr(p32, None, a))?;
+                        let (ma, ops) = aligned(4);
+                        ok(tr.b.store(p, w, ma, ops))?;
+                    }
                 }
                 Ok(())
             })

@@ -774,6 +774,9 @@ pub const PT_TREE_OUT: u64 = 32;
 /// loop past their V#'s record count (a leaf list read from past its end), and the first of them
 /// (a u32 count, then the pc and index, the record count, the V#'s base).
 pub const PT_LEAF_OUT: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
+/// After `PT_LEAF_OUT`'s first 32 bytes: the recorded lane's last box test, the node's offset (u32)
+/// and the four children it was returned (u32 each).
+pub const PT_LEAF_BOX: u64 = PT_LEAF_OUT + 32;
 /// Set in an entry (a page's address, its low bits free): the mirror holds the page current, for
 /// reads. The write-back stores to the entry's address all the same.
 pub const PT_IN_MIRROR: u64 = 1;
@@ -2424,6 +2427,9 @@ pub(crate) struct T<'a> {
     /// Indexed buffer reads in a ray test's loops ([`bvh::buffer_lists`]; empty without
     /// [`bvh::size_mode`]).
     pub bvh_buf_lists: crate::HashSet<u32>,
+    /// The lane's last box test (`bvh::size_mode`): Private variables of the node's offset in
+    /// its tree and the four children returned, made at the first ray test.
+    pub bvh_last: Option<(Word, Word)>,
     pub page_spans: HashMap<u32, mem::Span>,
     /// Casts made in this block, by the type asked for and the value ([`T::bitcast_cached`]).
     bitcasts: HashMap<(Word, Word), Word>,
@@ -5715,6 +5721,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         bvh_set: None,
         bvh_lists: if bvh::list_end(spec) { bvh::list_reads(code) } else { Default::default() },
         bvh_buf_lists: if bvh::size_mode() != 0 && !spec.pt_linear { bvh::buffer_lists(code) } else { Default::default() },
+        bvh_last: None,
         batch_wg: None,
         pt_addr: None,
         mirror_addr: None,

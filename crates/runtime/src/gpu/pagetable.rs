@@ -24,7 +24,7 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_TREE_OUT, PT_LEAF_OUT, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_TREE_OUT, PT_LEAF_OUT, PT_LEAF_BOX, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -45,7 +45,7 @@ pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_LEAF_OUT + 32;
+const FEEDBACK_BYTES: u64 = PT_LEAF_BOX + 32;
 const _: () = assert!(PT_LEAF_OUT >= PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
@@ -916,6 +916,8 @@ const LISTS_DUMPED: usize = 5;
 fn note_leaf_lists() {
     let Some((n, pi, records, base)) = leaf_out().filter(|&(_, pi, ..)| pi != 0) else { return };
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    // SAFETY: host-visible words within FEEDBACK_BYTES (read before they are cleared below).
+    let boxw: [u32; 5] = core::array::from_fn(|k| unsafe { std::ptr::read_volatile(t.feedback.add((PT_LEAF_BOX / 4) as usize + k)) });
     let mut seen = LISTS_SEEN.lock();
     if seen.len() >= LISTS_DUMPED {
         return;
@@ -923,7 +925,7 @@ fn note_leaf_lists() {
     // (Cleared for the next lane's record: index, count and base; the counts stay.)
     // SAFETY: host-visible words within FEEDBACK_BYTES; a lane racing this only records again.
     unsafe {
-        for k in 2..8 {
+        for k in 2..((PT_LEAF_BOX - PT_LEAF_OUT) / 4 + 5) as usize {
             std::ptr::write_volatile(t.feedback.add((PT_LEAF_OUT / 4) as usize + k), 0);
         }
         std::ptr::write_volatile(t.feedback.add((PT_LEAF_OUT / 4) as usize + 1), 0);
@@ -934,7 +936,37 @@ fn note_leaf_lists() {
     seen.push(base);
     let k = seen.len();
     drop(seen);
-    crate::warn!("gpu: leaf list {k} of {LISTS_DUMPED} read past its end (DS_BVH_SIZE; {} lanes far past, {n} at or past, flip {}): {}", far_count(PT_LEAF_OUT), super::FRAMES.load(Ordering::Relaxed), leaf_list_dump(base, records, pi >> 32, pi & 0xffff_ffff));
+    crate::warn!("gpu: leaf list {k} of {LISTS_DUMPED} read past its end (DS_BVH_SIZE; {} lanes far past, {n} at or past, flip {}): {}; {}", far_count(PT_LEAF_OUT), super::FRAMES.load(Ordering::Relaxed), leaf_list_dump(base, records, pi >> 32, pi & 0xffff_ffff), last_box(base, &boxw));
+}
+
+/// [`note_leaf_lists`]' text for the recorded lane's last box test (`PT_LEAF_BOX`: the node's
+/// offset from the tree at `base`, the four children it was returned) and that node's 16 words as
+/// guest memory holds them now.
+fn last_box(base: u64, w: &[u32; 5]) -> String {
+    let node = base + w[0] as u64;
+    let words = (0..16u64).map(|k| {
+        let a = node + 4 * k;
+        // SAFETY: read only where the guest's memory is mapped readable.
+        if super::cp::guest_readable(a, 4) { format!("{:#x}", unsafe { std::ptr::read_volatile(a as *const u32) }) } else { "unmapped".into() }
+    });
+    format!("its lane's last box test: the node at offset {:#x} ({node:#x}) returned the children [{:#x}, {:#x}, {:#x}, {:#x}]; the node's words now [{}]", w[0], w[1], w[2], w[3], w[4], words.collect::<Vec<_>>().join(" "))
+}
+
+/// The list's records as guest memory holds them, written beside the log as
+/// `leaf-list-<base>.bin` (to compare with the file it was read from).
+fn save_list(base: u64, records: u64) -> String {
+    let Some(dir) = crate::log::path().and_then(|p| p.parent()) else { return "not saved (no log folder)".into() };
+    let len = records.min(1 << 20) * 8;
+    if !super::cp::guest_readable(base, len) {
+        return "not saved (not all mapped)".into();
+    }
+    // SAFETY: `len` bytes of the guest's memory, mapped readable (checked above).
+    let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) }.to_vec();
+    let path = dir.join(format!("leaf-list-{base:x}.bin"));
+    match std::fs::write(&path, bytes) {
+        Ok(()) => format!("saved to {}", path.display()),
+        Err(e) => format!("not saved ({e})"),
+    }
 }
 
 /// [`note_leaf_lists`]' text for the list of `records` 8-byte records at `base`, read past at
@@ -971,7 +1003,8 @@ fn leaf_list_dump(base: u64, records: u64, pc: u64, idx: u64) -> String {
     let page = last & !(super::resident::PAGE - 1);
     let reads = crate::platform::file_hooks::read_history(last);
     format!(
-        "pc {pc:#x} read index {idx:#x}; the list at {base:#x}, {records:#x} records (its header's words +0x58..+0x64 now [{}]); its last records and after: {}; of its records {marks} carry the end mark (the last at {}), {zeros} are zero ({zero_tail} at its end), {unmapped} unmapped; its last record's page {page:#x}: {}, GPU-written {}, homes [{}]; file reads into it: [{}]",
+        "pc {pc:#x} read index {idx:#x}; the list at {base:#x}, {records:#x} records ({}; its header's words +0x58..+0x64 now [{}]); its last records and after: {}; of its records {marks} carry the end mark (the last at {}), {zeros} are zero ({zero_tail} at its end), {unmapped} unmapped; its last record's page {page:#x}: {}, GPU-written {}, homes [{}]; file reads into it: [{}]",
+        save_list(base, records),
         hdr.join(", "),
         tail.join(" "),
         last_mark.map_or("none".to_string(), |i| format!("{i:#x}")),
