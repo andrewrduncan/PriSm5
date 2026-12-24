@@ -391,17 +391,39 @@ pub fn current_stack() -> Option<(u64, u64)> {
         let (mut lo, mut hi) = (0usize, 0usize);
         windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
         let hi = crate::hle::libs::fiber::thread_stack_top().unwrap_or(hi as u64);
-        // (Windows keeps the lowest pages of a stack out of use, a guard page among them; the
-        // console's stacks are readable to their low end, and a title may read its own whole one
-        // for the addresses of its callers. The range starts at the first page it can read. A stack
-        // still growing keeps its reservation's low end: its guard page is far above it.)
-        let lo = lo as u64;
-        let low = crate::platform::guestvm::query(hi.saturating_sub(8)).map_or(lo, |r| r.base);
-        let lo = if low > lo && low - lo <= 64 << 10 { low } else { lo };
+        // (The console's stacks are readable to their low end, and a title may read its own whole
+        // one for the addresses of its callers. Windows rounds a reservation up to whole MiB and
+        // keeps a guard page below the pages in use: the range starts above the last page that
+        // can't be read. `spawn_host` puts all it was asked for in use at once.)
+        let lo = readable_from(lo as u64, hi, |p| {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+            let r = crate::platform::guestvm::query(p)?;
+            Some((r.base + r.size, r.state == MEM_COMMIT && r.protect & (PAGE_GUARD | PAGE_NOACCESS) == 0))
+        });
         if hi > lo { Some((lo, hi - lo)) } else { None }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     None
+}
+
+/// The lowest address from which [lo, hi) can be read whole; `lo` when nothing up to `hi` can or a
+/// question goes unanswered. `region(p)`: where the pages alike from `p` on end, and whether they
+/// can be read. (Asked from the low end up: the system describes pages from the one asked about
+/// upward, so asked about the top page it names that page as the start.)
+#[cfg(any(windows, test))]
+fn readable_from(lo: u64, hi: u64, region: impl Fn(u64) -> Option<(u64, bool)>) -> u64 {
+    let (mut at, mut from) = (lo, lo);
+    while at < hi {
+        let Some((end, readable)) = region(at) else { return lo };
+        if end <= at {
+            return lo;
+        }
+        if !readable {
+            from = end;
+        }
+        at = end;
+    }
+    if from < hi { from } else { lo }
 }
 
 /// [`current_stack`] for a title, with one warning where it is unknown: a collector that takes
@@ -444,6 +466,23 @@ mod stack_tests {
         assert!(size as usize >= host_stack, "{size:#x} < {host_stack:#x}");
     }
 
+    /// A stack's range starts above its reserved and guard pages, wherever they end, and keeps
+    /// every page in use; the pages are described from the one asked about upward.
+    #[test]
+    fn a_stack_range_starts_above_the_pages_that_cannot_be_read() {
+        let walk = |regions: &[(u64, bool)]| {
+            let hi = regions.last().unwrap().0;
+            super::readable_from(0x10000, hi, |p| regions.iter().find(|r| p < r.0).copied())
+        };
+        // Reserved up to the MiB, the guard pages, the pages in use (two protections).
+        assert_eq!(walk(&[(0xe0000, false), (0xe3000, false), (0x180000, true), (0x200000, true)]), 0xe3000);
+        assert_eq!(walk(&[(0x13000, false), (0x200000, true)]), 0x13000);
+        // Readable from the low end; nothing readable; no answer.
+        assert_eq!(walk(&[(0x200000, true)]), 0x10000);
+        assert_eq!(walk(&[(0x200000, false)]), 0x10000);
+        assert_eq!(super::readable_from(0x10000, 0x20000, |_| None), 0x10000);
+    }
+
     /// A guest thread reads its whole stack as it is told of it, from the top to the low end, as a
     /// title does that collects its callers' addresses: no page of it faults.
     #[test]
@@ -463,7 +502,7 @@ mod stack_tests {
             }),
         )
         .unwrap();
-        assert!(rx.recv().expect("the thread read its stack to the end") > 0);
+        assert!(rx.recv().expect("the thread read its stack to the end") >= (256 << 10) + (1 << 20), "all it was asked for");
     }
 }
 
