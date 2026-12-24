@@ -46,9 +46,8 @@ fn lean_chains() -> u64 {
     super::super::tune::lean_chains()
 }
 
-/// `DS_LEAN_COSTS=1` (diagnosis, #21): preparations and cycles by program, of plans only
-/// `lean_chains` lets the lane take (made here) and of every preparation the lane left to the full
-/// path (`prepare_stage`), for the status line's table: [program, lean count, lean cycles, full
+/// `DS_LEAN_COSTS=1` (diagnosis, #21): preparations and cycles by program, of every lean one
+/// (made here) and of every preparation the lane left to the full path (`prepare_stage`), for the status line's table: [program, lean count, lean cycles, full
 /// count, full cycles] in slots by program (one program a slot; a later one does not displace it).
 pub(super) fn costs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -81,7 +80,7 @@ fn costs_line() -> String {
     let mut v: Vec<[u64; 5]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
     v.sort_by_key(|e| std::cmp::Reverse(e[2] + e[4]));
     let each = |n: u64, c: u64| if n == 0 { "-".to_string() } else { format!("{n} x {:.1} us", c as f64 * 1e6 / hz / n as f64) };
-    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean (newly covered) {}, full path {}\n", e[0], each(e[1], e[2]), each(e[3], e[4]))).collect();
+    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}\n", e[0], each(e[1], e[2]), each(e[3], e[4]))).collect();
     format!("    preparations by program (`DS_LEAN_COSTS`; `tune lean_chains` {}):\n{}", lean_chains(), rows.concat())
 }
 
@@ -95,8 +94,6 @@ fn costs_reset() {
 }
 
 thread_local! {
-    /// The last lean preparation's plan used what only `lean_chains` allows.
-    static LAST_WIDE: Cell<bool> = const { Cell::new(false) };
     /// Why `root_of` last failed: 1 a pointer of two computed words (with `lean_chains` 0), 2 the
     /// node cap, 3 a pointer of two words one of which has no rule here.
     static ROOT_FAIL: Cell<u8> = const { Cell::new(0) };
@@ -740,7 +737,7 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
         if stage == Stage::Fragment {
             pixel(0, c);
         }
-        if costs_on() && LAST_WIDE.with(|w| w.get()) {
+        if costs_on() {
             cost_note(addr, 0, c);
         }
         if twice_on() {
@@ -972,7 +969,6 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let nodes_ref = lp.nodes.borrow();
     let nodes: &[(Ptr, Node)] = &nodes_ref;
     let mut vals = ValsBack(Vals::take(nodes.len()));
-    LAST_WIDE.with(|w| w.set(lp.wide));
     let code_base = addr;
     let nres = lp.res.len();
     let mut resources = pool::resolved(nres);
