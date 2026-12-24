@@ -963,10 +963,63 @@ fn save_list(base: u64, records: u64) -> String {
     // SAFETY: `len` bytes of the guest's memory, mapped readable (checked above).
     let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) }.to_vec();
     let path = dir.join(format!("leaf-list-{base:x}.bin"));
-    match std::fs::write(&path, bytes) {
+    let saved = match std::fs::write(&path, &bytes) {
         Ok(()) => format!("saved to {}", path.display()),
         Err(e) => format!("not saved ({e})"),
+    };
+    format!("{saved}; {}", against_file(base, &bytes, dir))
+}
+
+/// The list's records (`bytes`, from guest `base`) against the file read that put them there
+/// (the newest in the file-read history over `base` that covers them all): the same bytes read
+/// again through the game's mount, saved beside the log as `leaf-list-<base>.file.bin`, and
+/// the records that differ, by kind (zero here and not in the file, the other way, both
+/// non-zero).
+fn against_file(base: u64, bytes: &[u8], dir: &std::path::Path) -> String {
+    let end = base + bytes.len() as u64;
+    // (A history line: "read of '<path>' [..] ... destination <d>+<len>, offset <o>, result ...".)
+    let parse = |t: &str| -> Option<(String, u64, u64, u64)> {
+        let path = t.split("read of '").nth(1)?.split('\'').next()?.to_string();
+        let dest = t.split("destination ").nth(1)?.split(',').next()?;
+        let (d, l) = dest.split_once('+')?;
+        let hex = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+        let off = t.split(", offset ").nth(1)?.split(',').next()?;
+        Some((path, hex(d)?, hex(l)?, hex(off)?))
+    };
+    let reads = crate::platform::file_hooks::read_history(base);
+    let Some((path, d, _, off)) = reads.iter().filter_map(|t| parse(t)).find(|&(_, d, l, _)| d <= base && end <= d + l) else {
+        return format!("no file read over all of it in the history ({} over its start)", reads.len());
+    };
+    let Some(r) = crate::hle::kernel::fs::resolve(&path) else { return format!("{path}: not resolved") };
+    let Some((a, rel)) = r.zar else { return format!("{path}: not on the archive") };
+    let Some(node) = a.lookup(&rel) else { return format!("{path}: not in the archive") };
+    let mut file = vec![0u8; bytes.len()];
+    let at = off + (base - d);
+    match a.read_at(node, at, &mut file) {
+        Ok(n) if n == file.len() => {}
+        Ok(n) => return format!("{path} at {at:#x}: read {n:#x} of {:#x} bytes", file.len()),
+        Err(e) => return format!("{path} at {at:#x}: {e}"),
     }
+    let _ = std::fs::write(dir.join(format!("leaf-list-{base:x}.file.bin")), &file);
+    let (mut same, mut zero_here, mut zero_there, mut other, mut first) = (0u64, 0u64, 0u64, 0u64, None);
+    for (k, (g, f)) in bytes.chunks_exact(8).zip(file.chunks_exact(8)).enumerate() {
+        if g == f {
+            same += 1;
+            continue;
+        }
+        first.get_or_insert(k);
+        match (g.iter().all(|&x| x == 0), f.iter().all(|&x| x == 0)) {
+            (true, false) => zero_here += 1,
+            (false, true) => zero_there += 1,
+            _ => other += 1,
+        }
+    }
+    let first = first.map_or("none".to_string(), |k| {
+        let w = |b: &[u8]| format!("{:#x}:{:#x}", u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()));
+        format!("[{k:#x}] here {} in the file {}", w(&bytes[k * 8..k * 8 + 8]), w(&file[k * 8..k * 8 + 8]))
+    });
+    let zeros_in_file = file.chunks_exact(8).filter(|r| r.iter().all(|&x| x == 0)).count();
+    format!("against '{path}' at {at:#x} (read again through the mount): {same} records the same, {zero_here} zero here and not in the file, {zero_there} zero in the file and not here, {other} otherwise different (the first {first}); the file has {zeros_in_file} zero records there")
 }
 
 /// [`note_leaf_lists`]' text for the list of `records` 8-byte records at `base`, read past at
