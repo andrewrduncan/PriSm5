@@ -34,11 +34,16 @@ pub struct Setting {
     /// One plain sentence for the player: what it is for, or when to change it.
     pub about: &'static str,
     pub choices: &'static [Choice],
-    /// The key used while the player has chosen none.
+    /// The key used while the player has chosen none: one of `choices`, or [`AT_START`] where the
+    /// runtime works the value out at each start.
     pub automatic: &'static str,
-    /// The systems whose runtime reads it (`std::env::consts::OS`).
+    /// The systems whose runtime reads it (`std::env::consts::OS`); none: no runtime reads it yet,
+    /// and the app doesn't list it.
     pub systems: &'static [&'static str],
 }
+
+/// `Setting::automatic` of a setting whose automatic value only the running game knows.
+pub const AT_START: &str = "at_start";
 
 /// How large a range of addresses the graphics card is asked for (`address_range`).
 pub static ADDRESS_RANGE: Setting = Setting {
@@ -50,8 +55,28 @@ pub static ADDRESS_RANGE: Setting = Setting {
     systems: &["windows", "linux"],
 };
 
+/// The most video memory a game may use, in GB (`video_memory_limit`). The automatic limit follows
+/// the card and what the driver grants, so it is worked out at each start.
+pub static VIDEO_MEMORY_LIMIT: Setting = Setting {
+    id: "video_memory_limit",
+    name: "Video memory limit",
+    about: "Choose a lower limit to leave more of the graphics card's memory to other programs.",
+    choices: &[
+        Choice { key: "6", label: "6 GB" },
+        Choice { key: "8", label: "8 GB" },
+        Choice { key: "10", label: "10 GB" },
+        Choice { key: "12", label: "12 GB" },
+        Choice { key: "16", label: "16 GB" },
+        Choice { key: "20", label: "20 GB" },
+        Choice { key: "24", label: "24 GB" },
+    ],
+    automatic: AT_START,
+    // (The change that makes the runtime keep to it adds the systems.)
+    systems: &[],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {
@@ -68,16 +93,16 @@ impl Setting {
         read_kv(&paths.advanced_file()).iter().rev().find(|(k, _)| k == self.id).and_then(|(_, v)| self.choice(v)).map(|c| c.key)
     }
 
-    /// The value in force: the player's, else the automatic one.
+    /// The value in force: the player's, else the automatic one ([`AT_START`]: the runtime's own).
     pub fn value(&self, paths: &Paths) -> &'static str {
         self.chosen(paths).unwrap_or(self.automatic)
     }
 
-    /// The app's choices for this setting: automatic first (None, with its value named), then each
+    /// The app's choices for this setting: automatic first (None, its value named if known), then each
     /// value. The first of each pair is what [`Setting::choose`] takes.
     pub fn options(&self) -> Vec<(Option<&'static str>, String)> {
-        let auto = self.choice(self.automatic).map_or("", |c| c.label);
-        std::iter::once((None, format!("Automatic ({auto})"))).chain(self.choices.iter().map(|c| (Some(c.key), c.label.to_string()))).collect()
+        let auto = self.choice(self.automatic).map_or("Automatic".into(), |c| format!("Automatic ({})", c.label));
+        std::iter::once((None, auto)).chain(self.choices.iter().map(|c| (Some(c.key), c.label.to_string()))).collect()
     }
 
     /// Keeps the player's choice, or None: automatic again. The file's other lines stay, those of
@@ -118,12 +143,23 @@ mod tests {
         let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         for (i, s) in CATALOGUE.iter().enumerate() {
             assert!(plain(s.id) && CATALOGUE[..i].iter().all(|o| o.id != s.id), "{}", s.id);
-            assert!(!s.name.is_empty() && s.about.ends_with('.') && !s.systems.is_empty(), "{}", s.id);
-            assert!(s.choice(s.automatic).is_some(), "{}: automatic", s.id);
+            assert!(!s.name.is_empty() && s.about.ends_with('.'), "{}", s.id);
+            assert!(s.choice(s.automatic).is_some() != (s.automatic == AT_START), "{}: automatic", s.id);
             for (j, c) in s.choices.iter().enumerate() {
                 assert!(plain(c.key) && !c.label.is_empty() && s.choices[..j].iter().all(|o| o.key != c.key), "{}: {}", s.id, c.key);
             }
         }
+    }
+
+    /// A setting no runtime reads yet is in the catalogue and not in the app's list; one worked out
+    /// at the start is called Automatic, without a value.
+    #[test]
+    fn a_setting_without_a_reader_is_not_listed() {
+        for s in CATALOGUE.iter().filter(|s| s.systems.is_empty()) {
+            assert!(here().all(|h| h.id != s.id), "{}", s.id);
+        }
+        assert_eq!(VIDEO_MEMORY_LIMIT.options()[0], (None, "Automatic".to_string()));
+        assert_eq!(ADDRESS_RANGE.options()[0], (None, "Automatic (84 GB)".to_string()));
     }
 
     #[test]
