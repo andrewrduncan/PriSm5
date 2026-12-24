@@ -215,6 +215,11 @@ pub fn take<R: RegRead + ?Sized>(slot: &Slot, live: &R, wave64: bool) -> Option<
         STATS[STALE_WORDS].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    // Bits past a hole noted for its program since it was made (`holes`).
+    if shaders::holes_lacking(&p) {
+        STATS[STALE_PROGRAM].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     STATS[USED].fetch_add(1, Ordering::Relaxed);
     // (Made ahead.)
     p.ahead = 2;

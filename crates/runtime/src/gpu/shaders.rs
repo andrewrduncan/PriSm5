@@ -129,14 +129,41 @@ impl Drop for GpuDrawMasks {
     }
 }
 
-/// The GPU-resolved masks of a batched draw stage being prepared (0:
-/// vertex, 1: pixel), when the page table exists.
-/// Resources of program `addr` read through the page table for going on past a hole in the
-/// guest's mappings (`holes`): none without a page table.
-fn holes_now(addr: u64) -> u64 {
-    if super::pagetable::address() == 0 { 0 } else { super::holes::bits(addr) }
+/// Resources of program `addr` with code `code_hash` read through the page table for going on
+/// past a hole in the guest's mappings (`holes`): none without a page table.
+fn holes_now(addr: u64, code_hash: u64) -> u64 {
+    if super::pagetable::address() == 0 { 0 } else { super::holes::bits(addr, code_hash) }
 }
 
+/// The hole bits a stage's specialization is about to be made with, and the notes count read
+/// before them (a note made meanwhile is seen at the record's next use, `holes_hold`).
+fn holes_seen(addr: u64, code_hash: u64) -> (u64, std::cell::Cell<u64>) {
+    let n = super::holes::notes();
+    (holes_now(addr, code_hash), std::cell::Cell::new(n))
+}
+
+/// Whether a record made with `kept` (`holes_seen`) holds for its program still: no note since,
+/// or none that changed its bits. (Only the program a note is about is prepared again.)
+pub(super) fn holes_hold(kept: &(u64, std::cell::Cell<u64>), addr: u64, code_hash: u64) -> bool {
+    let n = super::holes::notes();
+    if kept.1.get() == n {
+        return true;
+    }
+    let same = holes_now(addr, code_hash) == kept.0;
+    if same {
+        kept.1.set(n);
+    }
+    same
+}
+
+/// Whether a stage prepared ahead lacks bits noted for its program since (`ahead::take`).
+pub(super) fn holes_lacking(p: &Prepared) -> bool {
+    let fits = super::holes::fitting(p.found.tr.plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written));
+    holes_now(p.addr, p.code_hash) & fits & !p.found.tr.spec.gpu_res != 0
+}
+
+/// The GPU-resolved masks of a batched draw stage being prepared (0:
+/// vertex, 1: pixel), when the page table exists.
 fn gpu_draw_masks_now(stage: usize) -> Option<(u64, u64)> {
     let m = GPU_DRAW_MASKS.with(|c| c.get())?;
     (super::pagetable::address() != 0).then_some(m[stage])
@@ -2292,7 +2319,9 @@ pub(super) fn draw_cache_gens(vs: u64) -> Option<[u64; 3]> {
     }
     let registrations = crate::hle::libs::agc::shader_registrations();
     (registrations == guest_gpu::shader_metadata::published_shader_registrations()).then(|| [
-        super::tune::generation(),
+        // (With the notes of buffers past a hole: this cache is keyed by registers and knows no
+        // program's code hash, so any note makes its records again; `holes`.)
+        super::tune::generation() ^ super::holes::notes().rotate_left(40),
         BATCH_GEN.load(std::sync::atomic::Ordering::Acquire),
         registrations,
     ])
@@ -3491,8 +3520,14 @@ pub fn prep_memo_key<R: RegRead + ?Sized>(kind: StageKind, packet: u64, r: &R, e
     h.write_u64(packet);
     h.write_u64(kind as u64);
     h.write_u64(extra);
-    // (A buffer found past a hole changes the preparation of its program, `holes`.)
-    h.write_u64(super::holes::HOLES[1].load(std::sync::atomic::Ordering::Relaxed));
+    // (A buffer found past a hole changes the preparation of its program, `holes`: that
+    // program's bits, not a count of all.)
+    let pgm = match kind {
+        StageKind::Compute => CS_PGM_LO,
+        StageKind::Pixel => PS_PGM_LO,
+        StageKind::Vertex => ES_PGM_LO,
+    };
+    h.write_u64(super::holes::at(((r.sh(pgm) as u64) | ((r.sh(pgm + 1) as u64 & 0xFF) << 32)) << 8));
     for &i in sh {
         h.write_u32(r.sh(i));
     }
@@ -3613,7 +3648,7 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
-    let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash);
+    let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash, holes_now(addr, code_hash));
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -3698,6 +3733,9 @@ struct CsTmpl {
     wave64: bool,
     lod_measure: bool,
     tune_gen: u64,
+    /// The hole bits its specialization was made with and the notes count they hold at
+    /// (`holes_seen`, `holes_hold`).
+    holes: (u64, std::cell::Cell<u64>),
     batch_gen: u64,
     regs: u64,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
@@ -3785,7 +3823,7 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen && e.regs == regs && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.batch_gen == batch_gen && e.regs == regs && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -3803,8 +3841,8 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
             tmpl_census(2, 1);
             return None;
         };
-        tmpl_census(2, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen && e.regs == regs {
+        tmpl_census(2, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.batch_gen == batch_gen { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.batch_gen == batch_gen && e.regs == regs {
             e.used.set(tmpl_tick());
             Some((e.insts.clone()?, e.code_hash, (**e.spec.as_ref()?).clone(), (e.id, e.tkey)))
         } else {
@@ -3815,7 +3853,7 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
         Some((insts, code_hash, mut spec, id)) => {
             prep_lap(1);
             if r2_check() {
-                r2_check_spec("cs", addr, &spec, cs_spec(addr, rsrc2, local, wave64, code_hash));
+                r2_check_spec("cs", addr, &spec, cs_spec(addr, rsrc2, local, wave64, code_hash, holes_now(addr, code_hash)));
             }
             let (ps_inputs, resources) = spec_vecs();
             spec.ps_inputs = ps_inputs;
@@ -3825,7 +3863,8 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
         None => {
             let (insts, code_hash) = program_local(addr)?;
             prep_lap(1);
-            let spec = cs_spec(addr, rsrc2, local, wave64, code_hash);
+            let holes = holes_seen(addr, code_hash);
+            let spec = cs_spec(addr, rsrc2, local, wave64, code_hash, holes.0);
             let id = next_tmpl_id();
             let tkey = if LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr)) { tmpl_key(&spec) } else { 0 };
             // (The template: the switches, batchable programs and shader
@@ -3840,12 +3879,12 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
                 }
                 let mut t = t.borrow_mut();
                 if t.is_empty() {
-                    t.resize_with(CS_TMPL_SLOTS, || CsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, local: [0; 3], wave64: false, lod_measure: false, tune_gen: 0, batch_gen: 0, regs: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
+                    t.resize_with(CS_TMPL_SLOTS, || CsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, local: [0; 3], wave64: false, lod_measure: false, tune_gen: 0, holes: (0, std::cell::Cell::new(u64::MAX)), batch_gen: 0, regs: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
                 }
                 let mut tmpl = spec.clone();
                 tmpl.ps_inputs = Vec::new();
                 tmpl.resources = Vec::new();
-                t[slot] = CsTmpl { id, tkey, addr, rsrc2, local, wave64, lod_measure, tune_gen, batch_gen, regs, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                t[slot] = CsTmpl { id, tkey, addr, rsrc2, local, wave64, lod_measure, tune_gen, holes, batch_gen, regs, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
             });
             (insts, code_hash, spec, (id, tkey))
         }
@@ -3867,7 +3906,7 @@ pub(crate) fn lds_in_device_memory(rsrc2: u32) -> bool {
 
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
-fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64) -> Spec {
+fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64, holes: u64) -> Spec {
     let user_sgprs = ((rsrc2 >> 1) & 0x1F).min(16) as u16;
     let (ps_inputs, resources) = spec_vecs();
     let batched = cs_batch_enabled(super::tune::batch_cs() && batchable(addr), code_hash, unbatch_tess_morph_interior());
@@ -3972,9 +4011,8 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
             spec.pt_linear = super::fe2::on();
         }
     }
-    // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
-    // table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
-    let holes = holes_now(addr);
+    // Buffers that go on past a hole in the guest's mappings (`holes`, `holes_seen`): read through
+    // the page table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
     if holes != 0 {
         spec.gpu_res |= holes;
         spec.pt_linear = false;
@@ -4659,7 +4697,7 @@ fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             let _ = super::capture::save_program(addr);
         }
     }
-    let mut spec = ps_spec(addr, rsrc2, &ctx);
+    let mut spec = ps_spec(addr, rsrc2, &ctx, holes_now(addr, code_hash));
     // `DS_PROFILE_PS_TESTS=1` (profiles): when the draw's depth tests run.
     if ps_tests_census() {
         let class = if spec.early_tests {
@@ -4778,6 +4816,9 @@ struct PsTmpl {
     lod_measure: bool,
     key: [u32; PS_KEY_MAX],
     tune_gen: u64,
+    /// The hole bits its specialization was made with and the notes count they hold at
+    /// (`holes_seen`, `holes_hold`).
+    holes: (u64, std::cell::Cell<u64>),
     regs: u64,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
@@ -4819,7 +4860,7 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.regs == regs && e.key[..n] == key[..n] && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.regs == regs && e.key[..n] == key[..n] && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -4838,8 +4879,8 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             tmpl_census(1, 1);
             return None;
         };
-        tmpl_census(1, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.key[..n] == key[..n] { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.regs == regs && e.key[..n] == key[..n] {
+        tmpl_census(1, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.key[..n] == key[..n] { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.regs == regs && e.key[..n] == key[..n] {
             // (The template's vectors are empty: its clone allocates nothing.)
             e.used.set(tmpl_tick());
             let mut spec = (**e.spec.as_ref()?).clone();
@@ -4856,14 +4897,15 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         Some(h) => {
             prep_lap(1);
             if r2_check() {
-                r2_check_spec("ps", addr, &h.2, ps_spec(addr, rsrc2, &|a: u32| cp.ctx(a)));
+                r2_check_spec("ps", addr, &h.2, ps_spec(addr, rsrc2, &|a: u32| cp.ctx(a), holes_now(addr, h.1)));
             }
             h
         }
         None => {
             let (insts, code_hash) = program_local(addr)?;
             prep_lap(1);
-            let spec = ps_spec(addr, rsrc2, &|a: u32| cp.ctx(a));
+            let holes = holes_seen(addr, code_hash);
+            let spec = ps_spec(addr, rsrc2, &|a: u32| cp.ctx(a), holes.0);
             let id = next_tmpl_id();
             let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
             let tkey = if registered { tmpl_key(&spec) } else { 0 };
@@ -4871,12 +4913,12 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
                 PS_TMPLS.with(|t| {
                     let mut t = t.borrow_mut();
                     if t.is_empty() {
-                        t.resize_with(PS_TMPL_SLOTS, || PsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, n: 0, batched: false, lod_measure: false, key: [0; PS_KEY_MAX], tune_gen: 0, regs: 0, insts: None, code_hash: 0, inputs: Vec::new(), spec: None, used: std::cell::Cell::new(0) });
+                        t.resize_with(PS_TMPL_SLOTS, || PsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, n: 0, batched: false, lod_measure: false, key: [0; PS_KEY_MAX], tune_gen: 0, holes: (0, std::cell::Cell::new(u64::MAX)), regs: 0, insts: None, code_hash: 0, inputs: Vec::new(), spec: None, used: std::cell::Cell::new(0) });
                     }
                     let mut tmpl = spec.clone();
                     let inputs = std::mem::take(&mut tmpl.ps_inputs);
                     tmpl.resources = Vec::new();
-                    t[slot] = PsTmpl { id, tkey, addr, rsrc2, n: n as u8, batched, lod_measure, key, tune_gen, regs, insts: Some(insts.clone()), code_hash, inputs, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                    t[slot] = PsTmpl { id, tkey, addr, rsrc2, n: n as u8, batched, lod_measure, key, tune_gen, holes, regs, insts: Some(insts.clone()), code_hash, inputs, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
                 });
             }
             (insts, code_hash, spec, (id, tkey))
@@ -4910,7 +4952,7 @@ pub fn note_custom_inputs(code: u64, mask: u32) {
 
 /// The specialization of pixel program `addr` for the draw's registers
 /// (`ctx` by byte address), before its resources (`prepare` adds them).
-fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
+fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec {
     let user_sgprs = user_count(rsrc2);
     let in_control = ctx(SPI_PS_IN_CONTROL);
     let (mut ps_inputs, resources) = spec_vecs();
@@ -5028,9 +5070,8 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         spec.lod_stats = false;
         spec.lod_lean = false;
     }
-    // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
-    // table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
-    let holes = holes_now(addr);
+    // Buffers that go on past a hole in the guest's mappings (`holes`, `holes_seen`): read through
+    // the page table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
     if holes != 0 {
         spec.gpu_res |= holes;
         spec.pt_linear = false;
@@ -5214,7 +5255,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let (insts, code_hash) = program_local(addr)?;
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
-    let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
+    let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes_now(addr, code_hash));
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -5236,6 +5277,9 @@ struct NggTmpl {
     base_instance: Option<u16>,
     batched: bool,
     tune_gen: u64,
+    /// The hole bits its specialization was made with and the notes count they hold at
+    /// (`holes_seen`, `holes_hold`).
+    holes: (u64, std::cell::Cell<u64>),
     regs: u64,
     /// `Spec::pos_xform` of the draw it was made for.
     pos_xform: u32,
@@ -5281,7 +5325,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs && e.pos_xform == pos_xform && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.regs == regs && e.pos_xform == pos_xform && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -5299,8 +5343,8 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             tmpl_census(0, 1);
             return None;
         };
-        tmpl_census(0, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.pos_xform == pos_xform { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs && e.pos_xform == pos_xform {
+        tmpl_census(0, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.pos_xform == pos_xform { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && holes_hold(&e.holes, addr, e.code_hash) && e.regs == regs && e.pos_xform == pos_xform {
             e.used.set(tmpl_tick());
             let mut spec = (**e.spec.as_ref()?).clone();
             let (ps_inputs, resources) = spec_vecs();
@@ -5315,14 +5359,15 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         Some(h) => {
             prep_lap(1);
             if r2_check() {
-                r2_check_spec("vs", addr, &h.2, ngg_spec(addr, rsrc2, stages, &h.0, pos_xform));
+                r2_check_spec("vs", addr, &h.2, ngg_spec(addr, rsrc2, stages, &h.0, pos_xform, holes_now(addr, h.1)));
             }
             h
         }
         None => {
             let (insts, code_hash) = program_local(addr)?;
             prep_lap(1);
-            let spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform);
+            let holes = holes_seen(addr, code_hash);
+            let spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes.0);
             let id = next_tmpl_id();
             let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
             let tkey = if registered { tmpl_key(&spec) } else { 0 };
@@ -5330,12 +5375,12 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
                 NGG_TMPLS.with(|t| {
                     let mut t = t.borrow_mut();
                     if t.is_empty() {
-                        t.resize_with(NGG_TMPL_SLOTS, || NggTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, wave: 0, base_instance: None, batched: false, tune_gen: 0, regs: 0, pos_xform: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
+                        t.resize_with(NGG_TMPL_SLOTS, || NggTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, wave: 0, base_instance: None, batched: false, tune_gen: 0, holes: (0, std::cell::Cell::new(u64::MAX)), regs: 0, pos_xform: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
                     }
                     let mut tmpl = spec.clone();
                     tmpl.ps_inputs = Vec::new();
                     tmpl.resources = Vec::new();
-                    t[slot] = NggTmpl { id, tkey, addr, rsrc2, wave, base_instance, batched, tune_gen, regs, pos_xform, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                    t[slot] = NggTmpl { id, tkey, addr, rsrc2, wave, base_instance, batched, tune_gen, holes, regs, pos_xform, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
                 });
             }
             (insts, code_hash, spec, (id, tkey))
@@ -5400,7 +5445,7 @@ pub static CLIP_DISTANCES: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// written as ones that clip (`translate::cull_as_clip`).
 pub static CULL_AS_CLIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32) -> Spec {
+fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform: u32, holes: u64) -> Spec {
     let user_sgprs = user_count(rsrc2);
     // (The distances only for a program that exports more than its position.)
     let more = insts.iter().any(|i| i.enc == rdna::Enc::Exp && matches!(i.exp_target(), 13..=15));
@@ -5493,9 +5538,8 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
             spec.pt_linear = super::fe2::on();
         }
     }
-    // Buffers that go on past a hole in the guest's mappings (`holes`): read through the page
-    // table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
-    let holes = holes_now(addr);
+    // Buffers that go on past a hole in the guest's mappings (`holes`, `holes_seen`): read through
+    // the page table, not front end 2's mirror, which doesn't span them (R2: through it they'd read 0).
     if holes != 0 {
         spec.gpu_res |= holes;
         spec.pt_linear = false;
@@ -8162,6 +8206,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         static SAVED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
         let saved = if SAVED.lock().get_or_insert_with(Default::default).insert(addr) { super::capture::save_program(addr).map(|f| format!("; program saved to {}", f.display())).unwrap_or_default() } else { String::new() };
         return Err(format!("{:?} shader {addr:#x}: {}{saved}", spec.stage, why));
+    }
+    // Bits past a hole the plan doesn't read as buffers it doesn't write (`holes`: the same code
+    // under another user-data layout numbers its resources otherwise): read as bound.
+    let misfit = holes_now(addr, code_hash) & spec.gpu_res & !super::holes::fitting(plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written));
+    if misfit != 0 {
+        spec.gpu_res &= !misfit;
+        super::holes::misfit(addr, misfit);
     }
     if !plan.flats.is_empty() && VERTEX_WORDS_OF.with(|c| c.get()) != plan_key {
         return Err(VERTEX_WORDS_MISSING.into());

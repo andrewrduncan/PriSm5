@@ -17451,6 +17451,8 @@ impl JoinLay {
 /// resolved, its SGPR data as bound, its ring, front end 2's view its bindings were checked
 /// for, and what it writes.
 struct JoinRun {
+    /// Its program's bits past a hole when it was made (`holes`).
+    holes: u64,
     lay: JoinLay,
     found: std::sync::Arc<shaders::Found>,
     template: Vec<u32>,
@@ -27285,7 +27287,7 @@ impl Exec {
                                 // (A read-only buffer the guest has more of behind the hole: its
                                 // program reads it through the page table from its next
                                 // preparation on, `holes`.)
-                                if read_only && end > base && i < 64 && !super::holes::known(p.addr, i)
+                                if read_only && end > base && i < 64 && !super::holes::known(p.addr, p.code_hash, i)
                                     && matches!(res_i, Resolved::Buffer(_))
                                     && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
                                     && super::pagetable::address() != 0
@@ -27294,7 +27296,7 @@ impl Exec {
                                     // (Also a stage that reads nothing else through the page table: its
                                     // translation then loads the table's address itself. Keeping
                                     // those bound up to the hole left people missing, joint-n2.)
-                                    super::holes::note(p.addr, i, found.tr.out.guest_reads);
+                                    super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
                                 }
                                 if end > base {
                                     size = end - base;
@@ -28560,7 +28562,8 @@ impl Exec {
         if self.fe2_want(super::precache::epoch() as u32) > j.fe2_want {
             return refuse(3);
         }
-        if j.gens.is_none() || shaders::join_gens() != j.gens {
+        // (Bits past a hole noted for its program since: its stage is prepared again, `holes`.)
+        if j.gens.is_none() || shaders::join_gens() != j.gens || super::holes::bits(j.proto.addr, j.proto.code_hash) != j.holes {
             return refuse(23);
         }
         let t0 = tsc();
@@ -30217,6 +30220,7 @@ impl Exec {
                                 regs: gpu_run_regs(cp),
                                 wave64,
                                 gens: shaders::join_gens(),
+                                holes: super::holes::bits(p.addr, p.code_hash),
                                 proto: p.clone(),
                                 first: shaders::JoinFirst::new(std::array::from_fn(|i| cp.reg(Space::Sh, 0x240 + i as u32))),
                             })

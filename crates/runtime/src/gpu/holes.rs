@@ -9,21 +9,26 @@
 //! of its V#), where each page is there or not and holes read 0. The draw that found the hole
 //! keeps the short binding.
 //!
-//! Programs are known by address: code replaced at the same address keeps its bits, which reads
-//! right still (through the page table), only slower.
+//! Programs are known by address and code hash: other code at the address has none of the old
+//! code's bits (its first note replaces the entry), and a preparation keeps of the bits only those
+//! its plan reads as buffers it doesn't write (`fitting`: the same code under another user-data
+//! layout may number its resources otherwise). A note re-prepares its own program only: each
+//! record of a prepared stage keeps the bits it was made with (`shaders::holes_hold`).
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-/// Program address -> the resources (bit n: resource n) to read through the page table.
-static FOUND: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+/// Program address -> its code hash and the resources (bit n: resource n) to read through the
+/// page table. (Copied once per note, `Arc::make_mut`; threads hold the copy they took.)
+static FOUND: Mutex<Option<Arc<HashMap<u64, (u64, u64)>>>> = Mutex::new(None);
 /// Programs in `FOUND` (none: `bits` takes no lock).
 static FOUND_N: AtomicU64 = AtomicU64::new(0);
-/// Programs given the page-table read, resources, stage preparations that took them, and of
-/// the resources those whose program read nothing else through the page table (for the
-/// status line).
-pub static HOLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Programs given the page-table read, resources, stage preparations that took them, of the
+/// resources those whose program read nothing else through the page table, and preparations
+/// that left bits out for not fitting their plan (for the status line).
+pub static HOLES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Notes made (`FOUND`'s generation: each thread's copy holds while it stands).
 static NOTES: AtomicU64 = AtomicU64::new(0);
@@ -32,13 +37,13 @@ thread_local! {
     /// This thread's copy of `FOUND` and the `NOTES` it was taken at: every stage preparation and
     /// every cut binding asks, on all threads, so the shared map's lock is taken only when a
     /// note has been made since.
-    static COPY: std::cell::RefCell<(u64, HashMap<u64, u64>)> = std::cell::RefCell::new((0, HashMap::new()));
+    static COPY: std::cell::RefCell<(u64, Arc<HashMap<u64, (u64, u64)>>)> = std::cell::RefCell::new((0, Arc::default()));
 }
 
-/// Resources of program `addr` read through the page table (`Spec::gpu_res`).
-pub fn bits(addr: u64) -> u64 {
+/// The entry at `addr` (code hash, bits), from this thread's copy.
+fn entry(addr: u64) -> Option<(u64, u64)> {
     if FOUND_N.load(Ordering::Relaxed) == 0 {
-        return 0;
+        return None;
     }
     let n = NOTES.load(Ordering::Acquire);
     COPY.with(|c| {
@@ -47,31 +52,65 @@ pub fn bits(addr: u64) -> u64 {
             // (The count before the copy: a note made during it is taken in again next time.)
             *c = (n, FOUND.lock().clone().unwrap_or_default());
         }
-        c.1.get(&addr).copied().unwrap_or(0)
+        c.1.get(&addr).copied()
     })
 }
 
-/// Whether resource `r` of program `addr` is known already.
-pub fn known(addr: u64, r: usize) -> bool {
-    r >= 64 || bits(addr) & (1 << r) != 0
+/// Resources of program `addr` with code `hash` read through the page table (`Spec::gpu_res`).
+pub fn bits(addr: u64, hash: u64) -> u64 {
+    entry(addr).filter(|e| e.0 == hash).map_or(0, |e| e.1)
 }
 
-/// Notes resource `r` of program `addr` as read through the page table from its next
-/// preparation on: the switches' generation moves, so stages prepared or templated before are
-/// prepared again. `paged`: the program reads other memory through the page table already.
-pub fn note(addr: u64, r: usize, paged: bool) {
+/// What a key of the stage whose program lies at `addr` takes (`shaders::prep_memo_key`): its
+/// entry's bits and hash, whatever code is there now.
+pub fn at(addr: u64) -> u64 {
+    entry(addr).map_or(0, |e| e.1 ^ e.0)
+}
+
+/// Notes made so far: while it stands, no program's bits changed.
+pub fn notes() -> u64 {
+    NOTES.load(Ordering::Acquire)
+}
+
+/// Whether resource `r` of program `addr` with code `hash` is known already.
+pub fn known(addr: u64, hash: u64, r: usize) -> bool {
+    r >= 64 || bits(addr, hash) & (1 << r) != 0
+}
+
+/// Of the resources of a plan (true: a buffer it doesn't write), those the page-table read fits
+/// (what `rdna::translate` takes as GPU-resolved).
+pub fn fitting(buffers_read_only: impl IntoIterator<Item = bool>) -> u64 {
+    buffers_read_only.into_iter().take(64).enumerate().fold(0, |m, (r, ok)| m | (ok as u64) << r)
+}
+
+/// Bits a preparation of program `addr` left out for not fitting its plan.
+pub fn misfit(addr: u64, bits: u64) {
+    if HOLES[4].fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::info!("gpu: program {addr:#x}: resources {bits:#x} past a hole don't fit this plan (written, not buffers, or none): read as bound");
+    }
+}
+
+/// Notes resource `r` of program `addr` with code `hash` as read through the page table from its
+/// next preparation on: the records of its prepared stages see the bits change and are made
+/// again; other programs' stay. `paged`: the program reads other memory through the page table
+/// already.
+pub fn note(addr: u64, hash: u64, r: usize, paged: bool) {
     if r >= 64 {
         return;
     }
     let first = {
         let mut g = FOUND.lock();
-        let m = g.get_or_insert_with(HashMap::new);
-        let e = m.entry(addr).or_insert(0);
-        let first = *e == 0;
-        if *e & (1 << r) != 0 {
+        let m = Arc::make_mut(g.get_or_insert_with(Arc::default));
+        let e = m.entry(addr).or_insert((hash, 0));
+        if e.0 != hash {
+            // Other code at the address: the old code's bits aren't this one's.
+            *e = (hash, 0);
+        }
+        let first = e.1 == 0;
+        if e.1 & (1 << r) != 0 {
             return;
         }
-        *e |= 1 << r;
+        e.1 |= 1 << r;
         NOTES.fetch_add(1, Ordering::Release);
         first
     };
@@ -83,7 +122,6 @@ pub fn note(addr: u64, r: usize, paged: bool) {
     if !paged {
         HOLES[3].fetch_add(1, Ordering::Relaxed);
     }
-    super::tune::moved();
     if n <= 64 {
         crate::info!("gpu: program {addr:#x}: resource {r} goes on past a hole in the guest's mappings: read through the page table from now on{}", if paged { "" } else { " (its first read through it)" });
     }
@@ -173,40 +211,63 @@ pub fn guest_mapped_behind(run_end: u64, end: u64, generation: (u64, u64)) -> bo
 
 /// Status line part ("" while none).
 pub fn line() -> String {
-    let [p, r, n, first] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
+    let [p, r, n, first, misfit] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
     if r == 0 {
         return String::new();
     }
-    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them)\n")
+    let misfit = if misfit > 0 { format!("; {misfit} preparations left bits out that their plan doesn't read as buffers") } else { String::new() };
+    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){misfit}\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A title's table: committed pieces with a 64 KiB reservation between them, a slot read
-    /// behind it.
     /// A thread's copy of the found programs takes in a note made after it was taken, on that
     /// thread and on another that asked before.
     #[test]
     fn a_note_reaches_every_threads_copy() {
-        let (a, b) = (0x7e57_0000_1000u64, 0x7e57_0000_2000u64);
-        note(a, 3, true);
-        assert_eq!(bits(a) & (1 << 3), 1 << 3);
+        let (a, b, h) = (0x7e57_0000_1000u64, 0x7e57_0000_2000u64, 0x77);
+        note(a, h, 3, true);
+        assert_eq!(bits(a, h) & (1 << 3), 1 << 3);
         let other = std::thread::spawn(move || {
-            let before = bits(b);
+            let before = bits(b, h);
             std::thread::park();
-            (before, bits(b))
+            (before, bits(b, h))
         });
         std::thread::sleep(std::time::Duration::from_millis(20));
-        note(b, 5, false);
+        note(b, h, 5, false);
         other.thread().unpark();
         let (before, after) = other.join().unwrap();
         assert_eq!(before & (1 << 5), 0);
         assert_eq!(after & (1 << 5), 1 << 5);
-        assert_eq!(bits(b) & (1 << 5), 1 << 5);
+        assert_eq!(bits(b, h) & (1 << 5), 1 << 5);
     }
 
+    /// Other code at a program's address, which writes resource 2: none of the old code's bits.
+    /// And the same code whose plan (another user-data layout) has resource 2 written: the bit
+    /// doesn't fit, its preparation reads it as bound (`shaders::prepare`).
+    #[test]
+    fn other_code_at_the_address_has_none_of_its_bits() {
+        let (addr, old, new) = (0x7e57_0000_3000u64, 0xa1d, 0xbe7);
+        note(addr, old, 2, false);
+        assert_eq!(bits(addr, old), 1 << 2);
+        assert_eq!(bits(addr, new), 0, "other code at the address");
+        assert!(!known(addr, new, 2));
+        let before = notes();
+        note(addr, new, 4, false);
+        assert!(notes() > before);
+        assert_eq!(bits(addr, new), 1 << 4, "the new code's own note");
+        assert_eq!(bits(addr, old), 0, "the old code's bits went with it");
+        // Resources 0..4 of a plan: 2 written, 3 an image.
+        let plan = fitting([true, true, false, false, true]);
+        assert_eq!(plan, 0b10011);
+        assert_eq!((1u64 << 2) & plan, 0, "resource 2, now written, is left out");
+        assert_eq!(bits(addr, new) & plan, 1 << 4);
+    }
+
+    /// A title's table: committed pieces with a 64 KiB reservation between them, a slot read
+    /// behind it.
     #[test]
     fn memory_behind_a_hole_is_found() {
         let base = 0x87f_0000_0000u64;
@@ -264,12 +325,12 @@ mod tests {
 
     #[test]
     fn a_noted_resource_is_read_through_the_page_table() {
-        let addr = 0x8000_dead_0000;
-        assert_eq!(bits(addr), 0);
-        note(addr, 3, true);
-        note(addr, 3, true);
-        note(addr, 70, false);
-        assert_eq!(bits(addr), 1 << 3);
-        assert!(known(addr, 3) && !known(addr, 2));
+        let (addr, h) = (0x8000_dead_0000, 0x5eed);
+        assert_eq!(bits(addr, h), 0);
+        note(addr, h, 3, true);
+        note(addr, h, 3, true);
+        note(addr, h, 70, false);
+        assert_eq!(bits(addr, h), 1 << 3);
+        assert!(known(addr, h, 3) && !known(addr, h, 2));
     }
 }
