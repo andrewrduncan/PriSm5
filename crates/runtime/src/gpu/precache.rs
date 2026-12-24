@@ -349,6 +349,95 @@ pub fn shares(base: u64) -> bool {
     enabled() || super::tune::share_outside() && !super::resident::holds(base) && super::fe2::on() && crate::mem::write_watched()
 }
 
+/// Whether a buffer over `tune pre_max` at `base` may be copied: only into a shared copy, which
+/// the batches after it bind too, and not one that has to be made again and again
+/// (`big_wanted`, asked before one is made: one that is there serves).
+pub fn big(base: u64, size: u64) -> bool {
+    fits(base, size) && super::tune::share_outside_big() && shares(base)
+}
+
+/// Whether the copy of a buffer over `tune pre_max` may be made now (`BigCopies`).
+pub fn big_wanted(base: u64, size: u64) -> bool {
+    BIG.lock().wanted((base, size), super::FRAMES.load(Ordering::Relaxed))
+}
+
+/// Whether [base, base+size) fits a chunk as it is copied: from a 16-byte boundary, in whole
+/// 256-byte blocks (`Cache::alloc`).
+fn fits(base: u64, size: u64) -> bool {
+    size <= CHUNK && ((base & 15) + size).next_multiple_of(256) <= CHUNK
+}
+
+/// No room for the copy of a buffer over `tune pre_max`: read in place for a while, not asked for
+/// by every batch. (Not for a copy another batch is making, or one whose take failed: the next
+/// batch has it, or tries again.)
+fn big_refused(base: u64, size: u64) {
+    BIG.lock().rest((base, size), super::FRAMES.load(Ordering::Relaxed));
+}
+
+/// The copy of a buffer over `tune pre_max` was made (`big`).
+pub fn big_made(base: u64, size: u64) {
+    BIG.lock().made((base, size), super::FRAMES.load(Ordering::Relaxed));
+}
+
+static BIG: Mutex<BigCopies> = Mutex::new(BigCopies(BTreeMap::new()));
+
+/// When the copy of each large buffer was made last, and until when it is read in place. A copy
+/// made again within `SOON` flips was for nothing: the title or the card writes the buffer all the
+/// time, or video memory is too short to keep it.
+struct BigCopies(BTreeMap<(u64, u64), (u64, u64)>);
+
+impl BigCopies {
+    const SOON: u64 = 8;
+    const REST: u64 = 240;
+    const MOST: usize = 1024;
+
+    fn wanted(&self, k: (u64, u64), flip: u64) -> bool {
+        self.0.get(&k).is_none_or(|e| flip >= e.1)
+    }
+
+    fn rest(&mut self, k: (u64, u64), flip: u64) {
+        self.room(k);
+        self.0.insert(k, (flip, flip + Self::REST));
+    }
+
+    fn made(&mut self, k: (u64, u64), flip: u64) {
+        self.room(k);
+        let soon = self.0.get(&k).is_some_and(|e| flip.saturating_sub(e.0) < Self::SOON);
+        self.0.insert(k, (flip, if soon { flip + Self::REST } else { 0 }));
+    }
+
+    /// Room for one more: the list only saves copies, so a full one starts again.
+    fn room(&mut self, k: (u64, u64)) {
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&k) {
+            self.0.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_large_copy_made_again_at_once_is_read_in_place_for_a_while() {
+    let mut b = BigCopies(BTreeMap::new());
+    let k = (0x802_0000_0000, 17 << 20);
+    assert!(b.wanted(k, 100));
+    b.made(k, 100);
+    assert!(b.wanted(k, 100), "made by one batch, asked for by a second before it is submitted");
+    assert!(b.wanted(k, 101), "changed once: copied again");
+    b.made(k, 101);
+    assert!(!b.wanted(k, 102) && !b.wanted(k, 101 + BigCopies::REST - 1), "written all the time: in place");
+    assert!(b.wanted((k.0, 9 << 20), 102), "another binding is another buffer");
+    assert!(b.wanted(k, 101 + BigCopies::REST));
+    b.made(k, 101 + BigCopies::REST);
+    assert!(b.wanted(k, 102 + BigCopies::REST), "at rest since: one more try");
+    b.rest(k, 1000);
+    assert!(!b.wanted(k, 1001) && b.wanted(k, 1000 + BigCopies::REST), "no room: not asked for by every batch");
+    assert!(fits(0x802_0000_0000, CHUNK) && !fits(0x802_0000_0004, CHUNK) && !fits(0x802_0000_0000, CHUNK + 4) && !fits(4, u64::MAX));
+    for i in 0..2 * BigCopies::MOST as u64 {
+        b.made((i << 25, 9 << 20), 500);
+    }
+    assert!(b.0.len() <= BigCopies::MOST);
+}
+
 /// Whether a binding of `size` bytes is worth sharing (`tune pre_share_min`;
 /// smaller copies cost less than their checks).
 pub fn worth(size: u64) -> bool {
@@ -821,6 +910,9 @@ pub fn insert(base: u64, size: u64, n: u64) -> Option<(Arc<Chunk>, u64, u64)> {
     }
     let Some((slot, chunk, offset)) = c.alloc(n) else {
         STATS[6].fetch_add(1, Ordering::Relaxed);
+        if size > super::tune::pre_max() {
+            big_refused(base, size);
+        }
         c.bounds_changed();
         return None;
     };
