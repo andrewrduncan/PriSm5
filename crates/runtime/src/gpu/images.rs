@@ -3449,7 +3449,8 @@ fn evicted_again_part() -> String {
         .map(|(s, c)| format!("{s} s: {} ({} MiB)", c[0].load(std::sync::atomic::Ordering::Relaxed), c[1].load(std::sync::atomic::Ordering::Relaxed) >> 20))
         .collect();
     let moved = [0, 1].map(|k| MOVED_OUT[k].load(std::sync::atomic::Ordering::Relaxed));
-    format!(", of them made again within {}; GPU-written images moved to system memory with their contents {} ({} MiB)", v.join(", "), moved[0], moved[1] >> 20)
+    let rounds = [0, 1].map(|k| MOVE_ROUNDS[k].load(std::sync::atomic::Ordering::Relaxed));
+    format!(", of them made again within {}; GPU-written images moved to system memory with their contents {} ({} MiB) in {} rounds, the longest {:.1} ms", v.join(", "), moved[0], moved[1] >> 20, rounds[0], rounds[1] as f64 / 1e3)
 }
 /// An uploaded image is evicted under pressure only when unused for this
 /// many frames. GPU-written ones, whose contents guest memory does not
@@ -4091,6 +4092,9 @@ static MOVE_OUT_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// GPU-written images moved to system memory for the video memory limit: [count, bytes].
 static MOVED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Rounds of `move_out_written`, and the longest of them, microseconds.
+static MOVE_ROUNDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Images copied out by the batched uploads, with the flip they were: those go ahead of the next
 /// batch, which the graveyard's rule (`exec::reap_dead_images`: the batches submitted so far) does
 /// not wait for. So they are buried `LEAVES_AFTER` flips later, batches after the copy submitted.
@@ -4117,7 +4121,7 @@ pub fn wants_move_out() -> bool {
     if MOVE_OUT_WANT.load(Relaxed) == 0 || pressure_clock_ms() < MOVE_OUT_NEXT_MS.load(Relaxed) {
         return false;
     }
-    let found = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.written_to_move_out(super::FRAMES.load(Relaxed)).is_some()));
+    let found = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.written_to_move_out(super::FRAMES.load(Relaxed), &Default::default()).is_some()));
     if found == Some(false) {
         MOVE_OUT_WANT.store(0, Relaxed);
     }
@@ -4127,6 +4131,14 @@ pub fn wants_move_out() -> bool {
 /// Moves GPU-written images, unused for `MoveOut::AGE` flips and the longest first, to system
 /// memory: at most `MOVES` of them and about `MOVE_BYTES` a call. The caller has ended its batch.
 pub fn move_out_written() {
+    // (The round's time, with the wait for the lock: it holds up the command processor's thread.)
+    let t0 = std::time::Instant::now();
+    move_out_round();
+    MOVE_ROUNDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MOVE_ROUNDS[1].fetch_max(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn move_out_round() {
     use std::sync::atomic::Ordering::Relaxed;
     const MOVES: usize = 8;
     const MOVE_BYTES: u64 = 128 << 20;
@@ -4134,34 +4146,73 @@ pub fn move_out_written() {
     let mut g = IMAGES.lock();
     let Some(im) = g.as_mut() else { return };
     let mut all = 0;
+    let mut wait = 1000;
+    // (One that can't move this round is passed over, not the end of the round: the others
+    // behind it get their turn.)
+    let mut skip = std::collections::HashSet::default();
+    let mut refused = 0u32;
     for _ in 0..MOVES {
         if all >= MOVE_BYTES || MOVE_OUT_WANT.load(Relaxed) == 0 {
             return;
         }
-        let Some(key) = im.written_to_move_out(super::FRAMES.load(Relaxed)) else { return };
+        let Some(key) = im.written_to_move_out(super::FRAMES.load(Relaxed), &skip) else { break };
         let bytes = im.map.get(&key).map_or(0, |i| i.bytes);
         if !hal::system_can_take(bytes) {
-            MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 1000, Relaxed);
-            return;
+            skip.insert(key);
+            refused += 1;
+            continue;
         }
         match im.move_image(key, true) {
             Ok(true) => {
                 all += bytes;
                 let _ = MOVE_OUT_WANT.fetch_update(Relaxed, Relaxed, |w| Some(w.saturating_sub(bytes)));
             }
-            Ok(false) => return,
+            // (A batch was opened meanwhile: that holds for every image, and `move_image` has set
+            // when to try again, some ms from now.)
+            Ok(false) if !super::exec::no_batch_open() => return,
+            Ok(false) => {
+                skip.insert(key);
+                refused += 1;
+            }
             Err(e) => {
-                MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 10_000, Relaxed);
+                skip.insert(key);
+                refused += 1;
+                wait = 10_000;
                 crate::warn!("images: moving image {:#x} to system memory: {e}", key.base);
-                return;
             }
         }
     }
+    // (Nothing moved and something refused: wait a second before asking again, ten after a failure.)
+    if all == 0 && refused > 0 {
+        MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + wait, Relaxed);
+    }
+}
+
+/// Of (key, may move, last used) the one to move out next: may move, not in `skip`, unused the
+/// longest.
+fn move_out_pick<K: Copy + Eq + std::hash::Hash>(c: impl Iterator<Item = (K, bool, u64)>, skip: &std::collections::HashSet<K>) -> Option<K> {
+    c.filter(|(k, may, _)| *may && !skip.contains(k)).min_by_key(|(_, _, used)| *used).map(|(k, _, _)| k)
 }
 
 #[cfg(test)]
 mod move_out_tests {
     use super::*;
+
+    /// A lent (or otherwise unmovable) oldest image is passed over, and one
+    /// refused this round doesn't keep the others behind it from their turn.
+    #[test]
+    fn one_that_cannot_move_keeps_no_other_back() {
+        let none = std::collections::HashSet::new();
+        // 'a' the oldest but lent (may = false): 'b' goes.
+        let c = [('a', false, 10u64), ('b', true, 20), ('c', true, 30)];
+        assert_eq!(move_out_pick(c.iter().copied(), &none), Some('b'));
+        // 'b' refused this round: 'c' next, then nothing.
+        let mut skip = std::collections::HashSet::new();
+        skip.insert('b');
+        assert_eq!(move_out_pick(c.iter().copied(), &skip), Some('c'));
+        skip.insert('c');
+        assert_eq!(move_out_pick(c.iter().copied(), &skip), None);
+    }
 
     /// The copy is submitted with the next batch: the old image must outlive it.
     #[test]
@@ -14980,16 +15031,22 @@ impl Images {
             .map(|(k, _)| *k)
     }
 
-    /// The GPU-written image in video memory to move to system memory next, unused the longest.
-    fn written_to_move_out(&self, frame: u64) -> Option<ImageKey> {
-        self.map
-            .iter()
-            .filter(|(k, i)| {
+    /// The GPU-written image in video memory to move to system memory next, unused the longest:
+    /// not one lent to native work (`move_image` refuses it, as the move back leaves it out), nor
+    /// one in `skip` (refused this round).
+    fn written_to_move_out(&self, frame: u64, skip: &std::collections::HashSet<ImageKey>) -> Option<ImageKey> {
+        #[cfg(target_os = "linux")]
+        let lent = |k: &ImageKey, i: &Image| key_range_reserved(k, i.span);
+        #[cfg(not(target_os = "linux"))]
+        let lent = |_: &ImageKey, _: &Image| false;
+        move_out_pick(
+            self.map.iter().map(|(k, i)| {
                 let last = MoveOut { written: i.gpu_written, bytes: i.bytes, unused: frame.saturating_sub(i.used.get()) };
-                last.may() && !<hal::B as hal::Backend>::in_system(&i.mem) && !pinned_image(k) && !self.refreshing.contains_key(*k) && !self.shown.contains(*k)
-            })
-            .min_by_key(|(_, i)| i.used.get())
-            .map(|(k, _)| *k)
+                let may = last.may() && !<hal::B as hal::Backend>::in_system(&i.mem) && !pinned_image(k) && !self.refreshing.contains_key(k) && !self.shown.contains(k);
+                (*k, may && !lent(k, i), i.used.get())
+            }),
+            skip,
+        )
     }
 
     /// The images in system memory, largest first, with what decides whether they move back.
