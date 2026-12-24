@@ -103,7 +103,8 @@ pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) ->
         f();
         0
     }
-    let stack = (stack_size + 0xFFFF) & !0xFFFF;
+    // (64 KiB more than asked: Windows keeps the lowest pages of a stack for its guard page.)
+    let stack = (stack_size + 0x1FFFF) & !0xFFFF;
     let param = Box::into_raw(Box::new(f)) as *mut std::ffi::c_void;
     let mut tid = 0u32;
     let h = unsafe { CreateThread(std::ptr::null(), stack, Some(proc_), param, 0, &mut tid) };
