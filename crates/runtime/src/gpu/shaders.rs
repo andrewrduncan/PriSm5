@@ -8448,6 +8448,81 @@ pub(super) struct TableShape {
     pub cut: bool,
 }
 
+/// What an image table binds (the full path's and the lean lane's choice): the entries the
+/// draw's records pick (`Records`), all offsets of a table listed whole (`Whole`), the learned
+/// list (`List`, `tablelearn`), or the table as read with its learned entries' offsets kept
+/// (`BoundWhole`) or without (`Plain`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TableArm {
+    Records,
+    Whole,
+    List,
+    BoundWhole,
+    Plain,
+}
+
+/// The arm of an image table: `learn` learned (`translate::learned_table`, tables), `pool` taken
+/// as a pool (its records past `RECORDS`), `listed` the plan lists records that pick from it,
+/// `whole` it is listed whole, `cut` its V# range cuts it, `learn_tables` the tune.
+pub(super) fn table_arm(learn: bool, pool: bool, listed: bool, whole: bool, cut: bool, learn_tables: u64) -> TableArm {
+    if listed && !pool {
+        if whole { TableArm::Whole } else { TableArm::Records }
+    } else if pool || cut && learn && learn_tables > 0 {
+        TableArm::List
+    } else if learn {
+        TableArm::BoundWhole
+    } else {
+        TableArm::Plain
+    }
+}
+
+/// Learned image table `i`'s number and the offsets of the entries to bind now
+/// (`tablelearn::list`), from its V# words `w`: the full path's and the lean lane's.
+pub(super) fn learned_list(plan_key: u64, res: &rdna::analysis::Resource, i: usize, w: &[u32; 8]) -> (u32, Vec<u32>) {
+    let l = &res.layout;
+    let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
+    let v = Vsharp::decode(w);
+    let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
+    super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset))
+}
+
+/// Under learning (`learn` not `No`), the other learned tables' lists: the picked ones' picks,
+/// and of those bound whole the offsets their loads reach (the entries before those dropped).
+/// The full path's and the lean lane's.
+pub(super) fn learned_rest(plan: &Plan, learn: translate::Learn, picks: &[(usize, Vec<u32>)], bound_whole: Vec<usize>, resources: &mut [Resolved], learned: &mut Vec<(usize, Vec<u32>, u32)>) {
+    if learn == translate::Learn::No {
+        return;
+    }
+    for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(plan, *i, learn)) {
+        learned.push((*i, p.clone(), 0));
+    }
+    for i in bound_whole {
+        let l = &plan.resources[i].layout;
+        let Some(Resolved::ImageTable(e)) = resources.get_mut(i) else { continue };
+        // (Entries before the first that a load can reach have no offset.)
+        let at = |k: usize| l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64;
+        let from = (0..e.len()).find(|&k| at(k) >= 0).unwrap_or(e.len());
+        learned.push((i, (from..e.len()).map(|k| at(k) as u32).collect(), 0));
+        e.drain(..from);
+    }
+}
+
+/// The learned lists into the SGPR data, after its other words (`learn_info_offset`): the
+/// full path's and the lean lane's.
+pub(super) fn write_learned(sgpr_data: &mut Vec<u32>, plan: &Plan, learn: translate::Learn, learned: &[(usize, Vec<u32>, u32)]) {
+    if learn == translate::Learn::No {
+        return;
+    }
+    sgpr_data.resize((translate::sgpr_data_dwords(plan) + translate::learn_dwords(plan, learn)) as usize, 0);
+    for (r, p, number) in learned {
+        let Some(at) = translate::learn_info_offset(plan, *r, learn) else { continue };
+        let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize + 1];
+        list.fill(u32::MAX);
+        list[..p.len()].copy_from_slice(p);
+        list[translate::IMAGE_TABLE_LEN as usize] = *number;
+    }
+}
+
 pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> TableShape {
     let len = rdna::translate::IMAGE_TABLE_LEN as u64;
     // More entries than are bound: the last one bound stands for all past it
@@ -9083,7 +9158,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     && super::tune::learn_tables() > 1
                     && translate::learned_table(&plan, i, translate::Learn::Pools)
                     && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
-                let picked = pick.filter(|_| !pool).map(|l| match whole {
+                let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
+                let arm = table_arm(learn, pool, pick.is_some(), whole, cut, super::tune::learn_tables());
+                let picked = pick.filter(|_| matches!(arm, TableArm::Records | TableArm::Whole)).map(|l| match arm == TableArm::Whole {
                     true => (0..n).filter_map(offset).collect(),
                     false => match had {
                         Some(t) if super::tune::group_picks() < 2 => t.picks.clone(),
@@ -9099,24 +9176,28 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         }
                     },
                 });
-                let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
                 if tl0 != 0 {
                     let learned_any = learn || translate::learned_table(&plan, i, translate::Learn::Pools);
-                    let by_records = pick.is_some() && !whole;
+                    let by_records = arm == TableArm::Records || pool;
                     arms[0] |= learned_any;
                     arms[1] |= learned_any && by_records;
                     arms[2] |= by_records;
                     if learned_any {
-                        let arm = if by_records { 6 } else if cut && learn && super::tune::learn_tables() > 0 { 3 } else if cut { 7 } else if pick.is_some() { 4 } else { 5 };
-                        LEARN_ARMS[arm].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let k = match arm {
+                            _ if pool => 6,
+                            TableArm::Records => 6,
+                            TableArm::List => 3,
+                            TableArm::Whole => 4,
+                            TableArm::BoundWhole => 5,
+                            TableArm::Plain => 7,
+                        };
+                        LEARN_ARMS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 let mut number = 0;
                 let picked = match picked {
-                    None if pool || cut && learn && super::tune::learn_tables() > 0 => {
-                        let v = Vsharp::decode(&w);
-                        let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset));
+                    None if arm == TableArm::List => {
+                        let (k, p) = learned_list(plan_key, res, i, &w);
                         number = k;
                         if pool {
                             spec.learn = translate::Learn::Pools;
@@ -9170,20 +9251,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         LEARN_ARMS[1].fetch_add(!arms[1] as u64, Relaxed);
         LEARN_ARMS[2].fetch_add(!arms[2] as u64, Relaxed);
     }
-    if spec.learn != translate::Learn::No {
-        for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(&plan, *i, spec.learn)) {
-            learned.push((*i, p.clone(), 0));
-        }
-        for i in bound_whole {
-            let l = &plan.resources[i].layout;
-            let Some(Resolved::ImageTable(e)) = resources.get_mut(i) else { continue };
-            // (Entries before the first that a load can reach have no offset.)
-            let at = |k: usize| l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64;
-            let from = (0..e.len()).find(|&k| at(k) >= 0).unwrap_or(e.len());
-            learned.push((i, (from..e.len()).map(|k| at(k) as u32).collect(), 0));
-            e.drain(..from);
-        }
-    }
+    learned_rest(&plan, spec.learn, &picks, bound_whole, &mut resources, &mut learned);
     if let (Some(Some((key, hash))), Some(walked), false) = (group_key, rd.walked.take(), group_new.is_empty()) {
         group_put(key, hash, walked, group_new);
     }
@@ -9377,16 +9445,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         list.fill(u32::MAX);
         list[..p.len()].copy_from_slice(p);
     }
-    if spec.learn != translate::Learn::No {
-        sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
-        for (r, p, number) in &learned {
-            let Some(at) = translate::learn_info_offset(&tr.plan, *r, spec.learn) else { continue };
-            let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize + 1];
-            list.fill(u32::MAX);
-            list[..p.len()].copy_from_slice(p);
-            list[translate::IMAGE_TABLE_LEN as usize] = *number;
-        }
-    }
+    write_learned(&mut sgpr_data, &tr.plan, spec.learn, &learned);
     // (The V#s bound for those the program picks.)
     for (k, r) in resources.iter().enumerate() {
         if let (Some(at), Resolved::Buffer(v)) = (translate::picked_info_offset(&tr.plan, k), r) {

@@ -37,9 +37,15 @@ fn lean_tables() -> u64 {
     super::super::tune::lean_tables()
 }
 
-/// What a plan is compiled for: bit 0 `lean_chains`, bit 1 `lean_tables` (a change compiles it again).
+/// `tune lean_learned` (#22, default 0): learned image tables take the lane too (with `lean_tables`).
+fn lean_learned() -> u64 {
+    super::super::tune::lean_learned()
+}
+
+/// What a plan is compiled for: bit 0 `lean_chains`, bit 1 `lean_tables`, bit 2 `lean_learned` (a
+/// change compiles it again).
 fn lane_mode() -> u8 {
-    (lean_chains() != 0) as u8 | ((lean_tables() != 0) as u8) << 1
+    (lean_chains() != 0) as u8 | ((lean_tables() != 0) as u8) << 1 | ((lean_learned() != 0) as u8) << 2
 }
 
 fn lean_chains() -> u64 {
@@ -163,6 +169,9 @@ struct Res {
     /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
     /// the plan lists records that pick its entries (then taken only when listed whole).
     table: Option<(super::ImageFacts, bool)>,
+    /// A learned table (`translate::learned_table` with `Learn::Tables`, `lean_learned`): bound as
+    /// the full path binds it (`shaders::learned_arm`).
+    learned: bool,
 }
 
 /// A scalar load: `dwords` at `off` from `from`; `data`: `Plan::load_data`.
@@ -288,7 +297,7 @@ fn slot(key: u64) -> usize {
 /// `DS_LEAN_CHECK=1`: every stage prepared both ways and compared (`compare`).
 pub(super) fn check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2
+    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2 || lean_learned() == 2
 }
 
 /// The root a pointer comes from, adding its chain's nodes (inner first).
@@ -416,7 +425,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
         let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables) || translate::learned_table(&plan, i, translate::Learn::Pools));
-        let table_ok = r.kind == ResKind::ImageTable && !r.written && !learned && lean_tables() != 0;
+        let table_ok = r.kind == ResKind::ImageTable && !r.written && (!learned || lean_learned() != 0) && lean_tables() != 0;
         let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
             let w = if r.kind == ResKind::ImageTable { if learned && lean_tables() != 0 { 11 } else { 2 } } else if r.picked { 7 } else if r.runtime { 3 } else { 4 };
@@ -449,7 +458,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // the full path resolves through chains this plan does not hold.)
         let no_rule = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_));
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
+        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table, learned: r.kind == ResKind::ImageTable && translate::learned_table(&plan, i, translate::Learn::Tables) });
     }
     ROOT_FAIL.with(|c| c.set(0));
     if compile_loads(&plan, &mut nodes).is_none() {
@@ -839,6 +848,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let mut res_addrs = pool::addrs(nres);
     specs.clear();
     let mut picks: Vec<(usize, Vec<u32>)> = Vec::new();
+    // (Learned tables, `lean_learned`: as the full path, `shaders::learned_rest`.)
+    let mut learn = translate::Learn::No;
+    let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
+    let mut bound_whole: Vec<usize> = Vec::new();
     let compute = stage == Stage::Compute;
     let mut specialized = 0u64;
     mark(0);
@@ -978,22 +991,41 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let res = &lp.plan.resources[i];
                 let sh = super::table_shape(res, &w);
                 let whole = res.dwords.len() == 4 && !sh.cut;
-                if listed && !whole {
+                // (No pool here: a pool is a table the records pick from, left to the full path.)
+                let arm = super::table_arm(r.learned, false, listed, whole, sh.cut, super::super::tune::learn_tables());
+                if arm == super::TableArm::Records {
                     FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
                     return None;
                 }
                 let l = &res.layout;
                 let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
-                let picked: Option<Vec<u32>> = listed.then(|| (0..sh.n).filter_map(offset).collect());
+                // (A learned table not listed and cut: the entries learned so far, read now as the
+                // full path reads them; a table still learning binds its list as it stands.)
+                let mut number = 0;
+                let picked: Option<Vec<u32>> = match arm {
+                    super::TableArm::Whole => Some((0..sh.n).filter_map(offset).collect()),
+                    super::TableArm::List => {
+                        let (k, p) = super::learned_list(lp.key, res, i, &w);
+                        number = k;
+                        if learn == translate::Learn::No {
+                            learn = translate::Learn::Tables;
+                        }
+                        Some(p)
+                    }
+                    _ => None,
+                };
                 let n = picked.as_ref().map_or(sh.n, |p| p.len() as u64);
                 let tbase = if picked.is_some() { Vsharp::decode(&w).base } else { sh.tbase + l.start as u64 };
                 match super::table_entries(&mut rd, res, i, tbase, l.stride as u64, n, sh.stop, sh.cut, picked.as_deref(), facts, addr, stage) {
                     Ok((entries, dim, class)) => {
                         specs.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                         resources.push(Resolved::ImageTable(entries));
-                        if let Some(p) = picked {
-                            picks.push((i, p));
+                        match picked {
+                            Some(p) if r.learned => learned.push((i, p, number)),
+                            Some(p) => picks.push((i, p)),
+                            None if r.learned => bound_whole.push(i),
+                            None => {}
                         }
                     }
                     Err(_) => {
@@ -1034,10 +1066,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
     }
-    // The translation by template and resource specializations.
+    super::learned_rest(&lp.plan, learn, &picks, bound_whole, &mut resources, &mut learned);
+    // The translation by template and resource specializations, and learning (`spec.learn`, part
+    // of a translation's identity as on the full path).
     let found_tr = {
         let trs = lp.trs.borrow();
-        trs.iter().position(|e| e.tkey == tkey && e.resources == *specs)
+        trs.iter().position(|e| e.tkey == tkey && e.resources == *specs && e.tr.spec.learn == learn)
     };
     let Some(ti) = found_tr else {
         fail(resources, res_addrs);
@@ -1090,6 +1124,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         list.fill(u32::MAX);
         list[..p.len()].copy_from_slice(p);
     }
+    super::write_learned(&mut sgpr_data, &te.tr.plan, learn, &learned);
     for (k, r) in resources.iter().enumerate() {
         match r {
             Resolved::Image(t) => {
@@ -1444,7 +1479,7 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
 /// for the template and resource specializations, when the translation is the one the full
 /// path finds for that specialization (not a run-time variant standing in for one).
 pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
-    if tkey == 0 || p.tr.spec.resources != spec.resources {
+    if tkey == 0 || p.tr.spec.resources != spec.resources || p.tr.spec.learn != spec.learn {
         return;
     }
     let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(p.code_hash);
@@ -1455,7 +1490,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         return;
     }
     let mut trs = lp.trs.borrow_mut();
-    if trs.iter().any(|e| e.tkey == tkey && e.resources == spec.resources) {
+    if trs.iter().any(|e| e.tkey == tkey && e.resources == spec.resources && e.tr.spec.learn == p.tr.spec.learn) {
         return;
     }
     let loads = {
@@ -1707,6 +1742,35 @@ mod tests {
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
         (want, got, covered(&full.reads), covered(&rd.reads), nodes.len())
+    }
+
+    #[test]
+    fn an_image_tables_arm_is_the_one_the_full_paths_conditions_chose() {
+        use super::super::{table_arm, TableArm};
+        // (The full path's conditions before `table_arm`: picks when listed and no pool, all
+        // offsets if listed whole; else the learned list for a pool or a cut learned table with
+        // learning on; else bound whole when learned.)
+        for bits in 0..64u32 {
+            let [learn, pool, listed, whole, cut, on] = std::array::from_fn(|k| bits >> k & 1 == 1);
+            let lt = on as u64 * 2;
+            let picked = (listed && !pool).then_some(whole);
+            let list = picked.is_none() && (pool || cut && learn && lt > 0);
+            let want = match picked {
+                Some(true) => TableArm::Whole,
+                Some(false) => TableArm::Records,
+                None if list => TableArm::List,
+                None if learn => TableArm::BoundWhole,
+                None => TableArm::Plain,
+            };
+            assert_eq!(table_arm(learn, pool, listed, whole, cut, lt), want, "{bits:06b}");
+        }
+        // (What the lane takes: a learned table cut and unlisted binds the learned list, listed
+        // whole all its offsets, whole and unlisted bound whole; picked by records it is left.)
+        assert_eq!(table_arm(true, false, false, false, true, 2), TableArm::List);
+        assert_eq!(table_arm(true, false, true, true, false, 2), TableArm::Whole);
+        assert_eq!(table_arm(true, false, false, true, false, 2), TableArm::BoundWhole);
+        assert_eq!(table_arm(true, false, true, false, true, 2), TableArm::Records);
+        assert_eq!(table_arm(true, false, false, false, true, 0), TableArm::BoundWhole);
     }
 
     #[test]
