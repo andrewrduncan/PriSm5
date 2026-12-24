@@ -17410,6 +17410,9 @@ struct JoinRun {
     template: Vec<u32>,
     which: usize,
     fe2_want: u32,
+    /// Those of `writes` bound from front end 2's mirror (`Bound::mirror_writes`): every later
+    /// command's are the same, a join refusing another written resource or a moved view.
+    mirror: Vec<(u64, u64)>,
     writes: Vec<(u64, u64)>,
     sized: Vec<(u64, u64)>,
     /// What its buffer bindings read (with its writes: what open CP writes are checked
@@ -28785,7 +28788,8 @@ impl Exec {
         let gens = note_gens();
         let repeat = super::tune::lean_notes() && !j.writes.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized;
         if !repeat && super::images::may_note(&j.writes) {
-            super::images::with(|im| im.note_writes(&j.writes, &j.sized, &[]));
+            let me = self.writer_id();
+            super::images::with(|im| im.note_writes_ordered(&j.writes, &j.sized, &[], Some((me, &j.mirror))));
         }
         if lazy_barriers() {
             self.dispatched = true;
@@ -30165,6 +30169,7 @@ impl Exec {
                                 which,
                                 fe2_want: self.fe2_run_want(),
                                 writes: writes_here.clone(),
+                                mirror: mirror_here.clone(),
                                 sized: sized_here.clone(),
                                 reads: bound.reads.clone(),
                                 regs: gpu_run_regs(cp),
