@@ -902,16 +902,90 @@ fn out_words(at: u64) -> Option<(u32, u64, u64, u64)> {
     (n != 0).then(|| (n, w(8), w(16), w(24)))
 }
 
+/// Lists dumped so far (`note_leaf_lists`), by base.
+static LISTS_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Lists dumped at most (`note_leaf_lists`).
+const LISTS_DUMPED: usize = 5;
+
+/// `DS_BVH_SIZE`: the first lanes far past a leaf list's end (`leaf_out`), up to
+/// [`LISTS_DUMPED`] distinct lists, each once: what its last records and the words after them
+/// hold in guest memory, how many of its records carry the end mark (second dword negative) and
+/// where the last does, the header words the walk took its count from, and who wrote the page of
+/// its last record (the page's state with its last CPU write found, the GPU-written mark, the
+/// homes over it, file reads into it). The record is cleared after each so the next is taken.
+fn note_leaf_lists() {
+    let Some((n, pi, records, base)) = leaf_out().filter(|&(_, pi, ..)| pi != 0) else { return };
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    let mut seen = LISTS_SEEN.lock();
+    if seen.len() >= LISTS_DUMPED {
+        return;
+    }
+    // (Cleared for the next lane's record: index, count and base; the counts stay.)
+    // SAFETY: host-visible words within FEEDBACK_BYTES; a lane racing this only records again.
+    unsafe {
+        for k in 2..8 {
+            std::ptr::write_volatile(t.feedback.add((PT_LEAF_OUT / 4) as usize + k), 0);
+        }
+        std::ptr::write_volatile(t.feedback.add((PT_LEAF_OUT / 4) as usize + 1), 0);
+    }
+    if seen.contains(&base) {
+        return;
+    }
+    seen.push(base);
+    let k = seen.len();
+    drop(seen);
+    crate::warn!("gpu: leaf list {k} of {LISTS_DUMPED} read past its end (DS_BVH_SIZE; {} lanes far past, {n} at or past, flip {}): {}", far_count(PT_LEAF_OUT), super::FRAMES.load(Ordering::Relaxed), leaf_list_dump(base, records, pi >> 32, pi & 0xffff_ffff));
+}
+
+/// [`note_leaf_lists`]' text for the list of `records` 8-byte records at `base`, read past at
+/// `idx` by the instruction at `pc`.
+fn leaf_list_dump(base: u64, records: u64, pc: u64, idx: u64) -> String {
+    let rec = |i: u64| -> Option<(u32, u32)> {
+        let a = base + i * 8;
+        // SAFETY: read only where the guest's memory is mapped readable.
+        super::cp::guest_readable(a, 8).then(|| unsafe { (std::ptr::read_volatile(a as *const u32), std::ptr::read_volatile((a + 4) as *const u32)) })
+    };
+    let show = |i: u64| rec(i).map_or("unmapped".to_string(), |(a, b)| format!("{a:#x}:{b:#x}"));
+    let tail: Vec<String> = (records.saturating_sub(6)..records + 3).map(|i| format!("[{i:#x}] {}", show(i))).collect();
+    // (The whole list, up to 1 Mi records: end marks, zero records, unmapped ones.)
+    let (mut marks, mut last_mark, mut zeros, mut unmapped, mut zero_tail) = (0u64, None, 0u64, 0u64, 0u64);
+    for i in 0..records.min(1 << 20) {
+        match rec(i) {
+            None => unmapped += 1,
+            Some((0, 0)) => {
+                zeros += 1;
+                zero_tail += 1;
+            }
+            Some((_, b)) => {
+                zero_tail = 0;
+                if (b as i32) < 0 {
+                    marks += 1;
+                    last_mark = Some(i);
+                }
+            }
+        }
+    }
+    let word = |a: u64| super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) });
+    let hdr: Vec<String> = (0..4u64).map(|w| word(base + 0x58 + 4 * w).map_or("unmapped".into(), |x| format!("{x:#x}"))).collect();
+    let last = base + records.saturating_sub(1) * 8;
+    let page = last & !(super::resident::PAGE - 1);
+    let reads = crate::platform::file_hooks::read_history(last);
+    format!(
+        "pc {pc:#x} read index {idx:#x}; the list at {base:#x}, {records:#x} records (its header's words +0x58..+0x64 now [{}]); its last records and after: {}; of its records {marks} carry the end mark (the last at {}), {zeros} are zero ({zero_tail} at its end), {unmapped} unmapped; its last record's page {page:#x}: {}, GPU-written {}, homes [{}]; file reads into it: [{}]",
+        hdr.join(", "),
+        tail.join(" "),
+        last_mark.map_or("none".to_string(), |i| format!("{i:#x}")),
+        super::fe2::page_state(last, 0),
+        super::fe2::audit_gpu_page(page),
+        super::homes::describe(last, 8),
+        reads.join("; ")
+    )
+}
+
 /// Says the first box test past its tree's size, and the first leaf list read past its end,
 /// once each (`tree_out`, `leaf_out`).
 fn note_tree_out() {
-    static SAID_LEAF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !SAID_LEAF.load(Ordering::Relaxed) {
-        if let Some((n, pi, records, base)) = leaf_out().filter(|&(_, pi, ..)| pi != 0) {
-            SAID_LEAF.store(true, Ordering::Relaxed);
-            crate::warn!("gpu: a ray walk read a leaf list far past its end (DS_BVH_SIZE; {} lanes far past, {n} at or past, flip {}): pc {:#x}, index {:#x} of {records:#x} records, list at {base:#x}", far_count(PT_LEAF_OUT), super::FRAMES.load(Ordering::Relaxed), pi >> 32, pi & 0xffff_ffff);
-        }
-    }
+    note_leaf_lists();
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.load(Ordering::Relaxed) {
         return;
