@@ -8692,6 +8692,9 @@ struct Bound {
     /// Those of `sized_writes` bound from front end 2's mirror by a shader that marks its
     /// stores: the write-back lists every page they really store to (`fe2::written_watch`).
     marked_writes: Vec<(u64, u64)>,
+    /// Those of `sized_writes` bound from front end 2's mirror, marking stores or not: a fast
+    /// clear they leave pending reads them there (`Images::note_writes_ordered`).
+    mirror_writes: Vec<(u64, u64)>,
     /// Images it samples or stores to.
     images: Vec<hal::Image>,
     /// Those it stores to, and those it samples through an R8_UINT view
@@ -22244,6 +22247,7 @@ impl Exec {
         b.gds = false;
         b.sized_writes.clear();
         b.marked_writes.clear();
+        b.mirror_writes.clear();
         b.images.clear();
         b.stored.clear();
         b.linear_stores.clear();
@@ -22684,7 +22688,8 @@ impl Exec {
             super::images::CLEARS_LEFT[if self.deferred { 0 } else if self.batch_c { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
+        let me = self.writer_id();
+        let Some(list) = super::images::with(|im| im.gated_clears(keys, me)) else { return false };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
         self.resolve_overwrites(&over);
@@ -22747,7 +22752,11 @@ impl Exec {
             }
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             cmd.update_buffer(buf, at + 4 * CLEAR_MASK_AT as u64, &bytes);
-            cmd.copy_buffer(g.counter.0, buf, &[hal::BufferCopy { src_offset: g.counter.1, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]);
+            match g.counter {
+                Some((cb, co)) => cmd.copy_buffer(cb, buf, &[hal::BufferCopy { src_offset: co, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]),
+                // (No counter: taken as moved, `before` 0; the words decide.)
+                None => cmd.update_buffer(buf, at + 4 * CLEAR_COUNTER_AT as u64, &1u32.to_le_bytes()),
+            }
             cmd.copy_buffer(from[i].0, buf, &[hal::BufferCopy { src_offset: from[i].1, dst_offset: at + 4 * CLEAR_WORDS_AT as u64, size: super::images::CLEAR_SAMPLE }]);
         }
         self.barrier();
@@ -22786,6 +22795,15 @@ impl Exec {
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
         super::images::with(|im| im.gated_done(&list));
         true
+    }
+
+    /// This executor as the writer of what it records (`Images::unmarked_writer`): its queue's
+    /// name, never `images::WRITTEN_ELSEWHERE`.
+    fn writer_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.name.hash(&mut h);
+        h.finish().max(1)
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
@@ -27299,6 +27317,9 @@ impl Exec {
                                 }
                                 if matches!(*res_i, Resolved::Buffer(_)) {
                                     bound.sized_writes.push((base, size));
+                                    if from_mirror.is_some() {
+                                        bound.mirror_writes.push((base, size));
+                                    }
                                     if from_mirror.is_some() && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks) {
                                         bound.marked_writes.push((base, size));
                                     }
@@ -29669,6 +29690,7 @@ impl Exec {
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
+        let mirror_here = std::mem::take(&mut bound.mirror_writes);
         let fill = verify::fill_value(&p);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
@@ -29693,7 +29715,7 @@ impl Exec {
                     im.note_overwrites(&sized_here);
                     im.note_meta_fill(base, len, v);
                 }
-                None => im.note_writes(&writes_here, &sized_here, &marked_here),
+                None => im.note_writes_ordered(&writes_here, &sized_here, &marked_here, Some((self.writer_id(), &mirror_here))),
             });
         }
         lap.mark(9);
@@ -30387,6 +30409,7 @@ impl Exec {
         bound.writes = writes_here;
         bound.sized_writes = sized_here;
         bound.marked_writes = marked_here;
+        bound.mirror_writes = mirror_here;
         self.recycle(bound);
         if let Some(mut ch) = verify::check_for(&p, groups, local).filter(|_| indirect.is_none()) {
             // Expected values as recorded, when no GPU work still writes them.

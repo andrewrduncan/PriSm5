@@ -2873,6 +2873,53 @@ pub fn layer_runs(mask: u128, layers: u32) -> Vec<(u32, u32)> {
 }
 
 /// A fast clear pending by marked writes alone, for the GPU to decide (`Images::gated_clears`).
+/// `Images::unmarked_writer` of writes not all recorded by one executor into the mirror.
+pub const WRITTEN_ELSEWHERE: u64 = 0;
+
+/// Fast clears decided in the command stream after writes that mark no stores (`gated_clears`).
+pub static CLEARS_UNMARKED_GATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `DS_CLEAR_GATE_UNMARKED=0`: a fast clear pending by writes that mark no stores is decided by
+/// the processor after a drain, as before (`Images::gated_clears`).
+pub fn clear_gate_unmarked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CLEAR_GATE_UNMARKED").map_or(true, |v| v != "0"))
+}
+
+/// The writer of a pending clear after write `w` of `writes` (`Images::unmarked_writer`): `was`
+/// the writer before (None: the first write since its value was known), `ordered` the executor
+/// that records them and those bound from the mirror. One executor throughout, every binding of
+/// each range from the mirror and no layers of its own, or elsewhere.
+fn next_writer(was: Option<u64>, ordered: Option<(u64, &[(u64, u64)])>, writes: &[(u64, u64)], w: (u64, u64), layers: u128) -> u64 {
+    let writer = match ordered {
+        Some((id, mirrored)) if layers == 0 && mirrored.iter().filter(|&&x| x == w).count() == writes.iter().filter(|&&x| x == w).count() => id,
+        _ => WRITTEN_ELSEWHERE,
+    };
+    match was {
+        Some(v) if v != writer => WRITTEN_ELSEWHERE,
+        _ => writer,
+    }
+}
+
+#[test]
+fn a_clear_is_its_writers_to_gate_only_if_one_executor_wrote_it_all_into_the_mirror() {
+    let (a, b) = ((0x1000, 0x100), (0x2000, 0x100));
+    let both = [a, b];
+    // One executor, from the mirror: its own.
+    assert_eq!(next_writer(None, Some((7, &both)), &both, a, 0), 7);
+    assert_eq!(next_writer(Some(7), Some((7, &both)), &both, a, 0), 7);
+    // A range bound once from the mirror and once to home: elsewhere.
+    let twice = [a, a];
+    assert_eq!(next_writer(None, Some((7, &[a])), &twice, a, 0), WRITTEN_ELSEWHERE);
+    // Not from the mirror, not ordered (CP DMA, native retire, a held executor's), layers.
+    assert_eq!(next_writer(None, Some((7, &[b])), &both, a, 0), WRITTEN_ELSEWHERE);
+    assert_eq!(next_writer(None, None, &both, a, 0), WRITTEN_ELSEWHERE);
+    assert_eq!(next_writer(None, Some((7, &both)), &both, a, 0b10), WRITTEN_ELSEWHERE);
+    // Another executor's earlier write, or one from elsewhere, stays elsewhere.
+    assert_eq!(next_writer(Some(9), Some((7, &both)), &both, a, 0), WRITTEN_ELSEWHERE);
+    assert_eq!(next_writer(Some(WRITTEN_ELSEWHERE), Some((7, &both)), &both, a, 0), WRITTEN_ELSEWHERE);
+}
+
 pub struct GatedClear {
     pub key: ImageKey,
     /// Every level and layer it clears, with the level's width and height.
@@ -2885,8 +2932,9 @@ pub struct GatedClear {
     /// The value of the fill the writes may have replaced.
     pub kept: Option<u32>,
     /// The counter of its metadata's page in the write-back's record (buffer, byte offset) and
-    /// what it was before the writes.
-    pub counter: (hal::Buffer, u64),
+    /// what it was before the writes; None: its writes mark no stores, all of them ordered before
+    /// the gate (`unmarked_writer`), and the gate takes the counter as moved.
+    pub counter: Option<(hal::Buffer, u64)>,
     pub before: u32,
 }
 
@@ -6182,6 +6230,9 @@ pub struct Images {
     /// transient heap: when none of it was stored there, the metadata still holds what it held
     /// (`take_clears`).
     meta_watch: HashMap<ImageKey, super::fe2::WrittenWatch>,
+    /// For a fast clear pending by writes that mark no stores: the executor that recorded them
+    /// all, each into front end 2's mirror (`note_writes_ordered`), else `WRITTEN_ELSEWHERE`.
+    unmarked_writer: HashMap<ImageKey, u64>,
     /// Pending clears such writes made: [dropped, nothing was stored there; a fill's, which stood;
     /// stored there; not told].
     meta_told: [u64; 4],
@@ -11238,7 +11289,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), unmarked_writer: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -13902,6 +13953,13 @@ impl Images {
     /// GPU buffer writes: fast-clear metadata (`note_meta_writes`) and
     /// GPU-owned images overwritten (`note_overwrites`, the sized writes).
     pub fn note_writes(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], marked: &[(u64, u64)]) {
+        self.note_writes_ordered(writes, sized, marked, None);
+    }
+
+    /// `note_writes`, `ordered` naming the executor that recorded them and those of `writes`
+    /// bound from front end 2's mirror: GPU work in its stream, before any fast clear it decides
+    /// later (`gated_clears`).
+    pub fn note_writes_ordered(&mut self, writes: &[(u64, u64)], sized: &[(u64, u64)], marked: &[(u64, u64)], ordered: Option<(u64, &[(u64, u64)])>) {
         #[cfg(target_os = "linux")]
         if native_image_buffer_writes_conflict(writes) || native_image_buffer_writes_conflict(sized) {
             crate::error!("Vulkan buffer write aliases an externally owned image");
@@ -13914,7 +13972,7 @@ impl Images {
                 return;
             }
         }
-        self.note_meta_writes_marked(writes, marked);
+        self.note_meta_writes_marked(writes, marked, ordered);
         self.note_overwrites_marked(sized, marked);
         self.last_note = Some((writes.to_vec(), sized.to_vec(), lookup, self.note_gen));
     }
@@ -13987,12 +14045,12 @@ impl Images {
     }
 
     pub fn note_meta_writes(&mut self, writes: &[(u64, u64)]) {
-        self.note_meta_writes_marked(writes, &[]);
+        self.note_meta_writes_marked(writes, &[], None);
     }
 
     /// `note_meta_writes`, `marked` those of `writes` whose shaders mark their stores (as for
     /// `note_overwrites_marked`): metadata only those reach keeps a watch of its page.
-    fn note_meta_writes_marked(&mut self, writes: &[(u64, u64)], marked: &[(u64, u64)]) {
+    fn note_meta_writes_marked(&mut self, writes: &[(u64, u64)], marked: &[(u64, u64)], ordered: Option<(u64, &[(u64, u64)])>) {
         #[cfg(target_os = "linux")]
         if native_image_buffer_writes_conflict(writes) {
             crate::error!("Vulkan buffer write aliases an externally owned image");
@@ -14026,6 +14084,10 @@ impl Images {
                 } else if first || !is_marked {
                     self.meta_watch.remove(&key);
                 }
+                // Who wrote it: one executor, every binding of this range from the mirror (the
+                // gate reads the mirror's copy), or elsewhere.
+                let was = (!first).then(|| self.unmarked_writer.get(&key).copied().unwrap_or(WRITTEN_ELSEWHERE));
+                self.unmarked_writer.insert(key, next_writer(was, ordered, writes, (b, n), layers));
                 // (A fill's value it replaces is kept for the use: `merge_clear`.)
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
                 self.pending_change += 1;
@@ -14439,7 +14501,11 @@ impl Images {
     /// The fast clears pending for `keys` whose value is not known, as the GPU can decide them in
     /// its command stream; None: not all of them can be (layers or levels of their own, writes
     /// that mark no stores). They stay pending (`gated_done`).
-    pub fn gated_clears(&mut self, keys: &[ImageKey]) -> Option<Vec<GatedClear>> {
+    ///
+    /// `me`: the executor asking; a clear whose writes mark no stores is its to decide when it
+    /// recorded them all into the mirror (`unmarked_writer`): queue order puts them before the
+    /// gate, which then reads what they left, as the drain would (`record_fast_clears`).
+    pub fn gated_clears(&mut self, keys: &[ImageKey], me: u64) -> Option<Vec<GatedClear>> {
         let mut out: Vec<GatedClear> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let Some(&(meta, None, kept, layers)) = self.pending_clears.get(k) else { continue };
@@ -14452,10 +14518,15 @@ impl Images {
             };
             let Some(parts) = gated_parts(k, layers) else { return left(3) };
             let &(_, clear) = self.meta_of.get(&meta)?;
-            let Some((buf, at, n, before)) = self.meta_watch.get(k).and_then(|w| w.counters()) else { return left(4) };
-            if n != 1 {
-                return None;
-            }
+            let (counter, before) = match self.meta_watch.get(k).and_then(|w| w.counters()) {
+                Some((buf, at, 1, before)) => (Some((buf, at)), before),
+                Some(_) => return None,
+                None if clear_gate_unmarked() && me != WRITTEN_ELSEWHERE && self.unmarked_writer.get(k) == Some(&me) => {
+                    CLEARS_UNMARKED_GATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (None, 0)
+                }
+                None => return left(4),
+            };
             let cmask = self.is_cmask(meta);
             for (skip, first, count) in parts {
                 let mut views = Vec::with_capacity((k.levels * count) as usize);
@@ -14464,7 +14535,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter: (buf, at), before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter, before });
             }
         }
         Some(out)
@@ -14475,6 +14546,7 @@ impl Images {
         for g in done {
             self.pending_clears.remove(&g.key);
             self.meta_watch.remove(&g.key);
+            self.unmarked_writer.remove(&g.key);
             // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
             if g.cmask {
                 self.cmask_cleared(g.meta);
@@ -14494,6 +14566,7 @@ impl Images {
         for k in keys {
             let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
             let watch = self.meta_watch.remove(k);
+            self.unmarked_writer.remove(k);
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -18312,7 +18385,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {} ({} after writes marking no stores, `DS_CLEAR_GATE_UNMARKED`), uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_UNMARKED_GATED.load(Relaxed), CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
