@@ -80,7 +80,7 @@ pub fn note(stage: char, shader: u64, seq: u64, resources: &[Resolved]) {
     for (i, r) in resources.iter().enumerate() {
         let (base, len) = match r {
             Resolved::Image(t) => {
-                u.images.push((i, t.base, t.width, t.height, t.format));
+                u.images.push((i, t.base, t.width, t.height, t.format as u32));
                 continue;
             }
             Resolved::Buffer(v) => (v.base, v.stride.max(1) as u64 * v.num_records as u64),
@@ -161,7 +161,8 @@ fn keep(flip: u64) {
     let buf = g.copies[i].0;
     drop(g);
     let (kept, left) = super::images::with(|im| im.keep_floats(buf, COPY_BYTES));
-    let c = &mut STATE.lock().copies[i];
+    let mut g = STATE.lock();
+    let c = &mut g.copies[i];
     (c.1, c.2, c.3) = (flip, kept, left);
 }
 
