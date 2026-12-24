@@ -2032,9 +2032,7 @@ impl Backing {
         self.mems.push(mem);
         self.system.push(b);
         self.free.add_block(b, true);
-        for i in (0..BLOCK / page).rev() {
-            self.free.give_new(b, i * page);
-        }
+        self.free.give_new(b, (0..BLOCK / page).rev().map(|i| i * page));
     }
 
     /// Page `off` of block `b`, unbound: free again.
@@ -2118,10 +2116,14 @@ impl FreePages {
         }
     }
 
-    /// Page `off` of block `b`, never bound, free (a new block in system memory).
-    fn give_new(&mut self, b: usize, off: u64) {
-        self.used[b] += 1;
-        self.give(b, off);
+    /// The pages `offs` of a block `b` just added, never bound, free (one in system memory): filed
+    /// once, under its count of none bound.
+    fn give_new(&mut self, b: usize, offs: impl Iterator<Item = u64>) {
+        debug_assert!(self.used[b] == 0 && self.offs[b].is_empty());
+        self.offs[b].extend(offs);
+        if !self.offs[b].is_empty() {
+            self.file(b);
+        }
     }
 
     /// Page `off` of block `b`, unbound: free.
@@ -5574,6 +5576,34 @@ mod tests {
         // (Block 1 has 3 pages bound, block 0 has 2: the fullest first.)
         assert_eq!(&taken[..3], &[1, 0, 0][..]);
         assert_eq!(&taken[3..], &[2, 2][..]);
+    }
+
+    /// A new block of system memory: each of its pages comes out once, also with another such
+    /// block's pages still free, and they can be given back. (Filed page by page under a count
+    /// raised for each, the second page looked for the block in a bucket it was not in: found in
+    /// review, 2026-12-24.)
+    #[test]
+    fn a_new_system_block_gives_each_page_once() {
+        let mut f = FreePages::default();
+        let pages = |n: u64| (0..n).rev().map(|i| i * 64);
+        f.add_block(0, true);
+        f.give_new(0, pages(8));
+        assert_eq!((f.free_pages(), f.used(0)), ([0, 8], 0));
+        let mut got: Vec<(usize, u64)> = (0..3).map(|_| f.take(true).unwrap()).collect();
+        f.add_block(1, true);
+        f.give_new(1, pages(8));
+        got.extend(std::iter::from_fn(|| f.take(true)));
+        assert!(got[..8].iter().all(|p| p.0 == 0), "the block in use first");
+        got.sort();
+        assert_eq!(got, (0..2).flat_map(|b| (0..8).map(move |i| (b, i * 64))).collect::<Vec<_>>());
+        assert_eq!((f.used(0), f.used(1), f.free_pages()), (8, 8, [0, 0]));
+        for &(b, off) in &got {
+            f.give(b, off);
+        }
+        assert_eq!((f.used(0), f.used(1), f.free_pages()), (0, 0, [0, 16]));
+        f.drop_block(0);
+        assert_eq!(f.free_pages(), [0, 8]);
+        assert!(std::iter::from_fn(|| f.take(true)).all(|p| p.0 == 1));
     }
 
     /// Free pages come from the fullest block that has one, so a thin block runs empty and can be
