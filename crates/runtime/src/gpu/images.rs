@@ -18257,7 +18257,9 @@ impl Images {
                 ONE_CALL[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let stale = live || (found.is_none() && !gpu_alias) || region_moved;
+        // (Nor while a background worker uploads it: a dispatch waits for that, `waits_for`, which a
+        // memo a draw left would pass by.)
+        let stale = live || (found.is_none() && !gpu_alias) || region_moved || self.upload_in_background(r.1);
         let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
@@ -18276,6 +18278,11 @@ impl Images {
     /// recorded yet (`refreshing`).
     fn upload_pending(&self, image: hal::Image) -> bool {
         !self.refreshing.is_empty() && self.refreshing.keys().any(|k| self.map.get(k).is_some_and(|m| m.image == image))
+    }
+
+    /// Whether `image`'s re-upload is with a background worker (`remap_background`), not recorded yet.
+    fn upload_in_background(&self, image: hal::Image) -> bool {
+        self.refreshing.iter().any(|(k, w)| w.background && self.map.get(k).is_some_and(|m| m.image == image))
     }
 
     fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
