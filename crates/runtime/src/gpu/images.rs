@@ -17354,6 +17354,62 @@ impl Images {
         Some(raw)
     }
 
+    /// `history`: the float colour images of 240 texels or more a side and at most 1920x1080 used in
+    /// the last two frames, copied whole into `buf` (at most `cap` bytes): each one's key, last
+    /// writer, write number and offset.
+    pub fn keep_floats(&mut self, buf: hal::Buffer, cap: u64) -> (Vec<(ImageKey, u64, u64, u64)>, usize) {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut keys: Vec<&Image> = self
+            .map
+            .values()
+            .filter(|i| !pinned_image(&i.key) && i.gpu_written && !i.key.ty3d && frame.saturating_sub(i.used.get()) <= 1)
+            .filter(|i| matches!(i.key.format, hal::Format::B10G11R11_UFLOAT_PACK32 | hal::Format::R16G16B16A16_SFLOAT))
+            .filter(|i| i.key.width >= 240 && i.key.height >= 134 && i.key.width <= 1920 && i.key.height <= 1080)
+            .collect();
+        keys.sort_by_key(|i| (std::cmp::Reverse(i.key.width), i.key.base, i.key.format.as_raw()));
+        let (mut at, mut left) = (0u64, 0usize);
+        let mut kept = Vec::new();
+        let mut copies = Vec::new();
+        for i in keys {
+            let size = texel_bytes(i.key.format) as u64 * i.key.width as u64 * i.key.height as u64;
+            if at + size > cap {
+                left += 1;
+                continue;
+            }
+            kept.push((i.key, i.writer, i.write_gen, at));
+            copies.push((i.image, i.key, at));
+            at += size.next_multiple_of(16);
+        }
+        if !copies.is_empty() {
+            self.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                for (image, k, at) in &copies {
+                    let region = hal::BufferImageCopy::default()
+                        .buffer_offset(*at)
+                        .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                        .image_extent(hal::Extent3D { width: k.width, height: k.height, depth: 1 });
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(*image, hal::Layout::General, buf, &[region]);
+                }
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+            });
+        }
+        (kept, left)
+    }
+
+    /// `size` bytes at `offset` of a device buffer (`keep_floats`).
+    pub fn read_kept(&mut self, buf: hal::Buffer, offset: u64, size: u64) -> Option<Vec<u8>> {
+        let (_held, host, ptr) = readback(size).ok()?;
+        self.one_shot(|cmd| {
+            hal::Cmd::raw(cmd).copy_buffer(buf, host, &[hal::BufferCopy { src_offset: offset, dst_offset: 0, size }]);
+            let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
+        });
+        // SAFETY: the host-visible buffer of at least `size` bytes the copy above filled.
+        Some(unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec())
+    }
+
     /// `psdump`: the last writer and write number (they count up over all images) of the images of
     /// at most four texels used lately and of the ones at `base`: what was written before a draw.
     pub fn write_order(&self, base: u64) -> String {
