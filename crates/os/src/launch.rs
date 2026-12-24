@@ -64,6 +64,9 @@ pub fn start(cfg: &Config, paths: &Paths, e: &Entry, home_screen: bool, safe_mod
         // handed it over.)
         setup_core::cachemove::hand_over(&mut cmd, paths);
     }
+    // (The advanced settings, where this game reads them: `config::share_advanced`.)
+    let game = cfg.game_paths(paths, e.stem());
+    crate::config::share_advanced(paths, &game).map_err(|err| format!("{}: {err}", game.advanced_file().display()))?;
     let progress = progress_file(paths, e);
     let _ = std::fs::remove_file(&progress);
     cmd.env("PRISM5_PROGRESS", &progress);
