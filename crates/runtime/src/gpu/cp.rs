@@ -1618,33 +1618,94 @@ fn ts_copy_now() -> bool {
     *ON.get_or_init(|| std::env::var("DS_TS_COPY_NOW").ok().as_deref() != Some("0"))
 }
 
-/// The device's clock (the console's 100 MHz ticks) at a moment of the host's, so that the
-/// title's timestamps and its shaders' `s_memrealtime` are one clock (None: shaders read no
-/// clock, and timestamps count from the start).
-fn device_epoch() -> Option<(u64, Instant)> {
+/// The device's clock (the console's 100 MHz ticks) as a function of the host's, so that the
+/// title's timestamps and its shaders' `s_memrealtime` are one clock.
+///
+/// Taken again each second (`DevClock::AGAIN`). The device's ticks need not run at the host's
+/// 100 MHz (the evo's: 0.998 ticks per 10 ns, counted as 1), and a reading is only known to lie
+/// between the host times before and after it. A new reading therefore sets neither the time nor
+/// the rate at once: the clock goes on from where it stands, at the rate that reaches the
+/// reading's course one second later (`DevClock::calibrated`). It never steps, and never back:
+/// each step back was a title's negative time step (NBA's far hoop stand flung into a black
+/// wedge once a second, #42; the old anchor took the device time at a later host moment).
+#[derive(Clone, Copy, Debug)]
+struct DevClock {
+    /// Device time (100 MHz units) at `host`.
+    dev: f64,
+    host: Instant,
+    /// Device units per host 10 ns, now.
+    rate: f64,
+    /// The last reading (device units, host time at its middle) and the rate measured between
+    /// the last two.
+    read: (f64, Instant),
+    measured: f64,
+}
+
+impl DevClock {
+    const AGAIN: Duration = Duration::from_secs(1);
+
+    fn first(dev: u64, at: Instant) -> Self {
+        DevClock { dev: dev as f64, host: at, rate: 1.0, read: (dev as f64, at), measured: 1.0 }
+    }
+
+    fn at(&self, now: Instant) -> f64 {
+        let ns = now.saturating_duration_since(self.host).as_nanos() as f64;
+        self.dev + ns / 10.0 * self.rate
+    }
+
+    /// A new reading `dev` taken at `at` (host): the clock bends towards it over `AGAIN`.
+    fn calibrated(&mut self, dev: u64, at: Instant) {
+        let (d0, h0) = self.read;
+        let host = at.saturating_duration_since(h0).as_nanos() as f64 / 10.0;
+        // (A reading earlier than the last, or within 1 ms of it, measures no rate.)
+        if host >= 100_000.0 && dev as f64 > d0 {
+            self.measured = ((dev as f64 - d0) / host).clamp(0.5, 2.0);
+        }
+        self.read = (dev as f64, at);
+        let now = self.at(at);
+        let span = Self::AGAIN.as_nanos() as f64 / 10.0;
+        let target = dev as f64 + span * self.measured;
+        // (Between half and twice the measured rate: never stands still, never runs off.)
+        self.rate = ((target - now) / span).clamp(0.5 * self.measured, 2.0 * self.measured);
+        self.dev = now;
+        self.host = at;
+    }
+}
+
+/// The device clock now (None: shaders read no clock, and timestamps count from the start).
+fn device_time() -> Option<u64> {
     let div = rdna::translate::shader_clock_div();
     if div == 0 {
         return None;
     }
-    /// The clocks drift apart by some microseconds a second.
-    const AGAIN: Duration = Duration::from_secs(1);
-    static EPOCH: parking_lot::RwLock<Option<(u64, Instant)>> = parking_lot::RwLock::new(None);
-    let known = *EPOCH.read();
-    if known.is_some_and(|(_, at)| at.elapsed() < AGAIN) {
-        return known;
+    static CLOCK: parking_lot::RwLock<Option<DevClock>> = parking_lot::RwLock::new(None);
+    let known = *CLOCK.read();
+    let now = Instant::now();
+    if let Some(c) = known.filter(|c| now.saturating_duration_since(c.read.1) < DevClock::AGAIN) {
+        return Some(c.at(now) as u64);
     }
-    let Some((ticks, _)) = super::hal::calibrate() else { return known };
-    let new = Some((ticks / div as u64, Instant::now()));
-    *EPOCH.write() = new;
-    new
+    // (The reading lies between the host's times before and after it: taken at their middle.)
+    let before = Instant::now();
+    let Some((ticks, _)) = super::hal::calibrate() else { return known.map(|c| c.at(now) as u64) };
+    let after = Instant::now();
+    let at = before + (after - before) / 2;
+    let mut g = CLOCK.write();
+    match g.as_mut() {
+        // (Another thread took a reading meanwhile: its clock stands.)
+        Some(c) if c.read.1 >= before => {}
+        Some(c) => c.calibrated(ticks / div as u64, at),
+        None => *g = Some(DevClock::first(ticks / div as u64, at)),
+    }
+    let now = Instant::now();
+    g.as_ref().map(|c| c.at(now) as u64)
 }
 
-/// `gpu_clock` without `DS_GPU_TIME_DIV`.
+/// `gpu_clock` without `DS_GPU_TIME_DIV`; never earlier than a value it gave before (threads
+/// that read it at once may hold readings a moment apart).
 fn real_clock() -> u64 {
-    match device_epoch() {
-        Some((ticks, at)) => ticks + (at.elapsed().as_nanos() / 10) as u64,
-        None => (clock_start().elapsed().as_nanos() / 10) as u64,
-    }
+    let v = device_time().unwrap_or_else(|| (clock_start().elapsed().as_nanos() / 10) as u64);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_max(v, Ordering::AcqRel).max(v)
 }
 
 /// GPU timestamp (100 MHz, like the console's GPU clock counter).
@@ -10134,6 +10195,43 @@ enum Flow {
     Skip(u32),
     Chain(u64, u32),
     Stop,
+}
+
+#[cfg(test)]
+mod dev_clock_tests {
+    use super::DevClock;
+    use std::time::{Duration, Instant};
+
+    /// A device at 0.998 of the host's rate, read each second with up to 40 us of error either
+    /// way: the old anchor stepped back ~2 ms a second; this clock never steps back, never
+    /// stands still, and stays within 0.15 ms of the device (a few times the readings' error).
+    #[test]
+    fn a_slow_device_clock_read_with_noise_goes_on_without_steps() {
+        let t0 = Instant::now();
+        let dev_at = |ns: u64| (ns as f64 / 10.0 * 0.998) as u64 + 5_000_000_000;
+        let mut c = DevClock::first(dev_at(0), t0);
+        let mut last = c.at(t0);
+        let mut worst = 0f64;
+        let noise = [37_000i64, -40_000, 12_000, -3_000, 40_000, -25_000];
+        for s in 1..=30u64 {
+            for k in 1..=100u64 {
+                let ns = (s - 1) * 1_000_000_000 + k * 10_000_000;
+                let v = c.at(t0 + Duration::from_nanos(ns));
+                assert!(v > last, "second {s}, step {k}: {v} after {last}");
+                last = v;
+                if s > 3 {
+                    worst = worst.max((v - dev_at(ns) as f64).abs());
+                }
+            }
+            let ns = s * 1_000_000_000;
+            let off = noise[s as usize % noise.len()];
+            c.calibrated(dev_at((ns as i64 + off) as u64), t0 + Duration::from_nanos(ns));
+            assert!(c.at(t0 + Duration::from_nanos(ns)) >= last);
+        }
+        // (Device units are 10 ns: 0.15 ms = 15,000.)
+        assert!(worst < 15_000.0, "worst {worst}");
+        assert!((c.measured - 0.998).abs() < 0.0002, "rate {}", c.measured);
+    }
 }
 
 #[cfg(test)]
