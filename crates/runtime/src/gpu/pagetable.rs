@@ -1150,6 +1150,55 @@ fn a_queued_update_is_found() {
     assert!(!is_queued(&runs, 2, 14) && !is_queued(&runs, 1, 10), "past its end; a clear");
 }
 
+/// Diagnosis (`exec::card_view`): the entries of the guest pages [a, a + n) as the GPU finds them:
+/// the table's inside its span, outside it those of the leaf that the directory's entry on the card
+/// leads to (0 where that isn't the block's leaf).
+pub(super) fn entries_on_card(a: u64, n: u64) -> Result<Vec<u64>, String> {
+    let t = TABLE.get().and_then(|t| t.as_ref()).ok_or("no guest page table")?;
+    let count = n >> PT_PAGE_SHIFT;
+    // (Buffer, offset, first page of the result, pages; for a leaf its block and device address.)
+    let mut from: Vec<(hal::Buffer, u64, u64, u64, Option<(u64, u64)>)> = Vec::new();
+    if let Some((first, pages, lo)) = pages(a.min(PT_END), (a + n).min(PT_END).saturating_sub(a)) {
+        from.push((t.buf, t.at + first * 8, (lo - a) >> PT_PAGE_SHIFT, pages, None));
+    }
+    {
+        let l = LEAVES.lock();
+        for (block, first, pages, at) in blocks(a, n) {
+            if let Some(&leaf) = l.of.get(&block) {
+                let ((buf, va), k) = (l.pools[(leaf / POOL_LEAVES) as usize], leaf % POOL_LEAVES);
+                from.push((buf, (k * LEAF + first) * 8, (at - a) >> PT_PAGE_SHIFT, pages, Some((block, va + k * LEAF * 8))));
+            }
+        }
+    }
+    // (The entries, then one directory entry per part.)
+    let words = count + from.len() as u64;
+    let (hb, hm, hp) = hal::host_buffer(words * 8, hal::BufUsage::TRANSFER_DST)?;
+    // SAFETY: `words` words of host-visible memory no command uses yet.
+    unsafe { std::ptr::write_bytes(hp, 0, words as usize * 8) };
+    let r = super::resident::one_off_now(|cmd| {
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+        for (i, &(buf, at, to, pages, leaf)) in from.iter().enumerate() {
+            hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at, dst_offset: to * 8, size: pages * 8 }]);
+            if let Some((block, _)) = leaf {
+                hal::Cmd::raw(cmd).copy_buffer(t.buf, hb, &[hal::BufferCopy { src_offset: t.at + PT_DIR + block * 8, dst_offset: (count + i as u64) * 8, size: 8 }]);
+            }
+        }
+    });
+    // SAFETY: `words` words, whose copies have ended.
+    let v = r.map(|_| unsafe { std::slice::from_raw_parts(hp as *const u64, words as usize).to_vec() });
+    // SAFETY: nothing uses the buffer any more.
+    unsafe { hal::free_buffer(hb, hm) };
+    let mut v = v?;
+    for (i, f) in from.iter().enumerate() {
+        if f.4.is_some_and(|(_, va)| v[count as usize + i] != va) {
+            v[f.2 as usize..(f.2 + f.3) as usize].fill(0);
+        }
+    }
+    v.truncate(count as usize);
+    Ok(v)
+}
+
 /// Diagnosis (`ptaudit`): the leaves outside the table's span as the GPU sees them, each entry
 /// against the direct memory mapped there now: right, missing, leading elsewhere, left over where
 /// nothing is mapped; the directory's entries against the leaves. (A missing entry whose update is

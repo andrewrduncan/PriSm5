@@ -89,7 +89,7 @@ pub const COMMANDS: &[&str] = &[
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
-    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
+    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardview", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
@@ -790,6 +790,64 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // each entry checked against the live import windows.
                 info!("control: ptaudit at flip {flip}: {}; {}", gpu::exec::pt_audit(), gpu::pagetable::audit_outside());
                 Ok(())
+            }
+            "cardview" => {
+                // Diagnosis: `cardview <hex address> <hex length>`: whole pages of guest memory as the
+                // card reads them through the guest page table (`exec::card_view`), into
+                // view-<address>.bin, and as the CPU reads them before and after that copy, into
+                // cpu1-<address>.bin and cpu2-<address>.bin; and how many of their words differ.
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                let dir = crate::run_dir();
+                match (hex(parts.next()), hex(parts.next()), dir) {
+                    (Some(a), Some(n), Some(dir)) if n > 0 && n <= 32 << 20 => {
+                        // (Page by page, so that one the title unmaps meanwhile is zeros and counted.)
+                        let guest = || {
+                            let (mut v, mut gone) = (vec![0u8; n as usize], 0u64);
+                            for (i, p) in v.chunks_mut(0x1000).enumerate() {
+                                let at = a + i as u64 * 0x1000;
+                                #[cfg(unix)]
+                                let ok = unsafe { crate::platform::sys::read_memory(at, p.as_mut_ptr() as _, p.len()) } == p.len() as isize;
+                                #[cfg(not(unix))]
+                                let ok = gpu::cp::guest_readable(at, p.len() as u64) && {
+                                    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, p.as_mut_ptr(), p.len()) };
+                                    true
+                                };
+                                if !ok {
+                                    p.fill(0);
+                                    gone += 1;
+                                }
+                            }
+                            (v, gone)
+                        };
+                        let (before, gone) = guest();
+                        gpu::exec::card_view(a, n).and_then(|(card, unseen, line)| {
+                            let (after, gone_after) = guest();
+                            let (mut differ, mut moved, mut card_zero, mut cpu_zero, mut first) = (0u64, 0u64, 0u64, 0u64, Vec::new());
+                            for (i, ((b, c), o)) in before.chunks_exact(4).zip(card.chunks_exact(4)).zip(after.chunks_exact(4)).enumerate() {
+                                let at = a + i as u64 * 4;
+                                if unseen.binary_search(&(at & !0xfff)).is_ok() {
+                                    continue;
+                                }
+                                if b != o {
+                                    moved += 1;
+                                } else if c != o {
+                                    differ += 1;
+                                    card_zero += (c == [0; 4]) as u64;
+                                    cpu_zero += (o == [0; 4]) as u64;
+                                    if first.len() < 6 {
+                                        first.push(format!("{at:#x}"));
+                                    }
+                                }
+                            }
+                            info!("control: cardview {a:#x}+{n:#x} at flip {flip}: {line}; {} words, {differ} differ from the CPU's ({card_zero} of them zero for the card, {cpu_zero} zero for the CPU; first: {}), {moved} changed meanwhile, not counted; pages the CPU cannot read: {gone}, {gone_after}", n / 4, first.join(" "));
+                            for (name, v) in [("view", &card), ("cpu1", &before), ("cpu2", &after)] {
+                                std::fs::write(dir.join(format!("{name}-{a:x}.bin")), v).map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
+                        })
+                    }
+                    _ => Err("usage: cardview <hex address> <hex length up to 0x2000000>, whole pages".into()),
+                }
             }
             "cardmem" => {
                 // Diagnosis: `cardmem <hex address> <hex length>`: the card's copy of guest memory

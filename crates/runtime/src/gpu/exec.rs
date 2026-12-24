@@ -3943,6 +3943,98 @@ fn span_cache_put(generation: u64, base: u64, st: u64, e: u64, b: hal::Buffer) {
     }
 }
 
+/// Where the page-table entries of consecutive guest pages lead (`card_view`): the copies
+/// (which of `bufs`, offset in it, offset in the result, bytes), neighbours as one, and per page
+/// with no buffer behind it its number and entry. `bufs`: device address, bytes.
+fn card_view_plan(entries: &[u64], bufs: &[(u64, u64)]) -> (Vec<(usize, u64, u64, u64)>, Vec<(usize, u64)>) {
+    const PAGE: u64 = 1 << rdna::translate::PT_PAGE_SHIFT;
+    let (mut copies, mut none): (Vec<(usize, u64, u64, u64)>, Vec<(usize, u64)>) = Default::default();
+    for (i, &entry) in entries.iter().enumerate() {
+        let (at, to) = (entry & !rdna::translate::PT_FLAGS, i as u64 * PAGE);
+        let Some(k) = bufs.iter().position(|b| at != 0 && b.0 <= at && at + PAGE <= b.0 + b.1) else {
+            none.push((i, entry));
+            continue;
+        };
+        let from = at - bufs[k].0;
+        match copies.last_mut() {
+            Some(c) if c.0 == k && c.1 + c.3 == from && c.2 + c.3 == to => c.3 += PAGE,
+            _ => copies.push((k, from, to, PAGE)),
+        }
+    }
+    (copies, none)
+}
+
+#[cfg(test)]
+#[test]
+fn the_cards_view_follows_each_pages_own_entry() {
+    let flag = rdna::translate::PT_FLAGS & rdna::translate::PT_FLAGS.wrapping_neg();
+    let bufs = [(0x10_0000, 0x4000), (0x20_0000, 0x2000)];
+    // Two neighbours in one buffer, a page elsewhere in it, no entry, one in the other buffer,
+    // one past every buffer; a flag is no part of the address.
+    let entries = [0x10_0000 | flag, 0x10_1000, 0x10_3000, 0, 0x20_1000, 0x20_2000];
+    let (copies, none) = card_view_plan(&entries, &bufs);
+    assert_eq!(copies, [(0, 0, 0, 0x2000), (0, 0x3000, 0x2000, 0x1000), (1, 0x1000, 0x4000, 0x1000)]);
+    assert_eq!(none, [(3, 0), (5, 0x20_2000)]);
+}
+
+/// Diagnosis (`cardview`): the bytes of the guest pages [a, a + n) as a shader reads them through
+/// the guest page table: the entries as the card holds them, then a copy by the card through the
+/// very windows they lead to (dropped ones not freed yet too). With the pages no buffer was found
+/// for (zeros in the bytes) and what the entries lead to, in words.
+pub fn card_view(a: u64, n: u64) -> Result<(Vec<u8>, Vec<u64>, String), String> {
+    use rdna::translate::PT_SPACE;
+    let page = 1u64 << rdna::translate::PT_PAGE_SHIFT;
+    if a % page != 0 || n % page != 0 || n == 0 || a.checked_add(n).is_none_or(|e| e > PT_SPACE) {
+        return Err(format!("{a:#x}+{n:#x}: not whole pages of guest memory"));
+    }
+    let read = |bytes: u64, copies: &[(hal::Buffer, hal::BufferCopy)]| -> Result<Vec<u8>, String> {
+        let (hb, hm, hp) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST)?;
+        unsafe { std::ptr::write_bytes(hp, 0, bytes as usize) };
+        let r = super::resident::one_off_now(|cmd| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            for (from, c) in copies {
+                hal::Cmd::raw(cmd).copy_buffer(*from, hb, std::slice::from_ref(c));
+            }
+        });
+        let out = r.map(|_| unsafe { std::slice::from_raw_parts(hp, bytes as usize) }.to_vec());
+        hal::free_buffer(hb, hm);
+        out
+    };
+    // (Held over both copies: a window is freed only out of the graveyard, `reap_dead_spans`.)
+    let gy = GRAVEYARD.lock();
+    let entries = super::pagetable::entries_on_card(a, n)?;
+    // (Kind, buffer, the guest address its start stands for.)
+    let (mut bufs, mut what): (Vec<(u64, u64)>, Vec<(&str, hal::Buffer, u64)>) = Default::default();
+    for s in spans_read().iter() {
+        bufs.push((hal::buffer_address(s.buffer), s.end - s.start));
+        what.push((if s.valid { "live windows" } else { "invalid windows" }, s.buffer, s.start));
+    }
+    for d in gy.iter() {
+        bufs.push((hal::buffer_address(d.span.buffer), d.span.end - d.span.start));
+        what.push(("dropped windows", d.span.buffer, d.span.start));
+    }
+    if let Some((b, bytes)) = super::resident::mirror_buffer() {
+        bufs.push((hal::buffer_address(b), bytes));
+        what.push(("the mirror", b, 0));
+    }
+    let (copies, none) = card_view_plan(&entries, &bufs);
+    let bytes = read(n, &copies.iter().map(|c| (what[c.0].1, hal::BufferCopy { src_offset: c.1, dst_offset: c.2, size: c.3 })).collect::<Vec<_>>())?;
+    drop(gy);
+    let mut pages: std::collections::BTreeMap<&str, u64> = Default::default();
+    let mut elsewhere = 0;
+    for c in &copies {
+        *pages.entry(what[c.0].0).or_default() += c.3 / page;
+        if what[c.0].2 != 0 && what[c.0].2 + c.1 != a + c.2 {
+            elsewhere += c.3 / page;
+        }
+    }
+    let empty = none.iter().filter(|p| p.1 & !rdna::translate::PT_FLAGS == 0).count();
+    let mut line: Vec<String> = pages.iter().map(|(k, v)| format!("{v} pages in {k}")).collect();
+    line.push(format!("{elsewhere} of them at another guest page's place, {empty} without an entry, {} with an entry to no buffer known", none.len() - empty));
+    Ok((bytes, none.iter().map(|p| a + p.0 as u64 * page).collect(), line.join(", ")))
+}
+
 /// Diagnosis (`ptaudit`): the guest page table read back, every entry
 /// checked against the import windows alive now (listed or in the
 /// graveyard): entries, those in no window (stale: a read through them
