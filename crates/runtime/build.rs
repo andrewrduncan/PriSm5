@@ -51,6 +51,10 @@ fn main() {
     // address range (16 GiB .. 8 TiB) can be reserved at startup. Image ASLR stays on.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/HIGHENTROPYVA:NO");
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // (The same for the GNU-style linkers. Without it 100 of 129 starts of such builds found
+        // stacks and heaps in the guest range, 14 of them below 128 GiB, where titles' memory goes.)
+        println!("cargo:rustc-link-arg-bins=-Wl,--disable-high-entropy-va");
     }
     // macOS: the statically linked SDL3 references the system's Swift libraries by @rpath.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
