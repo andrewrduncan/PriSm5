@@ -71,6 +71,16 @@ struct Tables {
 
 static TABLES: parking_lot::Mutex<Option<Tables>> = parking_lot::Mutex::new(None);
 static NOTES: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
+/// `list`'s calls, those that found the lock taken, and the cycles until they held it.
+static LIST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `list`'s line: calls, waits for the lock, the time to take it.
+pub fn list_line() -> String {
+    let v: Vec<u64> = LIST.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let ns = if v[0] == 0 { 0.0 } else { v[2] as f64 * 1e9 / super::threadcpu::tsc_hz() / v[0] as f64 };
+    format!("learned lists asked {}, of them finding the lock taken {}, {ns:.0} ns to take it", v[0], v[1])
+}
+
 /// Entries learned; notes that could not be used (no T# there, or no room).
 static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -83,7 +93,16 @@ pub fn set_notes(p: *mut u32) {
 /// `room` bytes from there, and the offsets of the entries to bind. `of`: how many
 /// entries the table has, and the offset of the k-th (none: before offset 0).
 pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>)) -> (u32, Vec<u32>) {
-    let mut g = TABLES.lock();
+    let t0 = crate::hostarch::cycles();
+    let mut g = match TABLES.try_lock() {
+        Some(g) => g,
+        None => {
+            LIST[1].fetch_add(1, Ordering::Relaxed);
+            TABLES.lock()
+        }
+    };
+    LIST[0].fetch_add(1, Ordering::Relaxed);
+    LIST[2].fetch_add(crate::hostarch::cycles().wrapping_sub(t0), Ordering::Relaxed);
     let t = g.get_or_insert_with(Tables::default);
     let n = match t.by.get(&id) {
         Some(&n) => n,

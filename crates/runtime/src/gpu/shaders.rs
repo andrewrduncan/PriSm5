@@ -3319,6 +3319,12 @@ fn prep_lap_tables() {
 /// records, and the entries in all.
 static TABLE_LAPS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Preparations with a learned table (`translate::learned_table`, tables or pools) while profiling:
+/// [those, of them with no learned table that the records pick from, of them with no table at
+/// all that the records pick from; learned tables by arm: the learned list (cut), listed whole,
+/// bound whole, picked by records (pools included), cut without learning].
+static LEARN_ARMS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 thread_local! {
     /// (Plan key, table load) -> a hash of the last picks (`TABLE_LAPS`' repeats).
     static LAST_PICKS: std::cell::RefCell<HashMap<(u64, u32), u64>> = std::cell::RefCell::new(HashMap::new());
@@ -3329,8 +3335,17 @@ fn table_laps_line() -> String {
     if v[3] == 0 {
         return String::new();
     }
+    let a: Vec<u64> = LEARN_ARMS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let learned = if a[0] == 0 {
+        String::new()
+    } else {
+        format!(
+            "    preparations with a learned table {}: with no learned table the records pick from {} ({:.1}%), with no table the records pick from {} ({:.1}%); learned tables: the learned list {}, listed whole {}, bound whole {}, picked by records {}, cut without learning {}; {}\n",
+            a[0], a[1], 100.0 * a[1] as f64 / a[0] as f64, a[2], 100.0 * a[2] as f64 / a[0] as f64, a[3], a[4], a[5], a[6], a[7], super::tablelearn::list_line()
+        )
+    };
     let ns = |c: u64| c as f64 * 1e9 / super::threadcpu::tsc_hz() / v[3] as f64;
-    format!("    image tables on the full path ({} tables): base and count {:.0} ns, picks {:.0} ns, entries {:.0} ns each; picks as the last ones of their plan and load {} ({:.1}%), picked by records {}, {:.1} entries a table\n", v[3], ns(v[0]), ns(v[1]), ns(v[2]), v[4], 100.0 * v[4] as f64 / v[3] as f64, v[5], v[6] as f64 / v[3] as f64)
+    format!("    image tables on the full path ({} tables): base and count {:.0} ns, picks {:.0} ns, entries {:.0} ns each; picks as the last ones of their plan and load {} ({:.1}%), picked by records {}, {:.1} entries a table\n{learned}", v[3], ns(v[0]), ns(v[1]), ns(v[2]), v[4], 100.0 * v[4] as f64 / v[3] as f64, v[5], v[6] as f64 / v[3] as f64)
 }
 
 /// Adds the cycles since the last lap to part `part`.
@@ -3394,7 +3409,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(TABLE_LAPS.iter()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(TABLE_LAPS.iter()).chain(LEARN_ARMS.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -8806,6 +8821,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // number; and the offsets of those bound whole, which `Spec::learn` lists too.
     let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
     let mut bound_whole: Vec<usize> = Vec::new();
+    // (`LEARN_ARMS` while profiling: whether the preparation has a learned table, one with record
+    // picks among them, and any table with record picks at all.)
+    let mut arms = [false; 3];
     spec.learn = translate::Learn::No;
     let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
     for (i, res) in plan.resources.iter().enumerate() {
@@ -9082,6 +9100,17 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     },
                 });
                 let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
+                if tl0 != 0 {
+                    let learned_any = learn || translate::learned_table(&plan, i, translate::Learn::Pools);
+                    let by_records = pick.is_some() && !whole;
+                    arms[0] |= learned_any;
+                    arms[1] |= learned_any && by_records;
+                    arms[2] |= by_records;
+                    if learned_any {
+                        let arm = if by_records { 6 } else if cut && learn && super::tune::learn_tables() > 0 { 3 } else if cut { 7 } else if pick.is_some() { 4 } else { 5 };
+                        LEARN_ARMS[arm].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 let mut number = 0;
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
@@ -9134,6 +9163,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
             }
         }
+    }
+    if arms[0] {
+        use std::sync::atomic::Ordering::Relaxed;
+        LEARN_ARMS[0].fetch_add(1, Relaxed);
+        LEARN_ARMS[1].fetch_add(!arms[1] as u64, Relaxed);
+        LEARN_ARMS[2].fetch_add(!arms[2] as u64, Relaxed);
     }
     if spec.learn != translate::Learn::No {
         for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(&plan, *i, spec.learn)) {
