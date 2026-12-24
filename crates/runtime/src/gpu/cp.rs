@@ -7280,7 +7280,7 @@ impl Cp {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
             self.sync_reads(&[(ca, 4)]);
-            let mem = if valid(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
+            let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
         }
@@ -7309,7 +7309,7 @@ impl Cp {
         let (mut drawn, mut outcome) = (0u32, String::new());
         for i in 0..count.min(1 << 16) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
-            if !valid(a, rec) {
+            if !guest_readable(a, rec) {
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
@@ -8248,14 +8248,16 @@ impl Cp {
                         // to the bound shader's instance-offset slot.
                         let (vtx_loc, inst_loc) = (locations.base_vertex, locations.start_instance);
                         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
-                        let args = if !indexed && valid(a, 16) {
+                        // (Mapped now: a title may have unmapped them. The answer is remembered by
+                        // the thread until the mappings change, `mem::readable_span`.)
+                        let args = if !indexed && guest_readable(a, 16) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
                             self.ir_record(a, [w[0], w[1], w[2], w[3], 0]);
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
                             Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu: None }, w[2], w[3]))
-                        } else if let Some(w) = (indexed && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
+                        } else if let Some(w) = (indexed && guest_readable(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             self.ir_record(a, w);
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
@@ -10753,16 +10755,16 @@ mod ir_check_tests {
         assert_eq!(open(&cp), 1);
     }
 
-    /// A DISPATCH_INDIRECT whose arguments lie in the guest's range where nothing is mapped (a title
-    /// unmapped them before this queue came to it) is skipped; read, they end the program.
+    /// An indirect dispatch or draw whose arguments lie in the guest's range where nothing is mapped
+    /// (a title unmapped them before this queue came to it) is skipped; read, they end the program.
     /// (In a child process: it reserves guest memory.)
     #[test]
-    fn an_indirect_dispatch_without_mapped_arguments_is_skipped() {
+    fn indirect_work_without_mapped_arguments_is_skipped() {
         use crate::mem::{self, VmaKind, MEM, PAGE};
         const CHILD: &str = "PRISM5_UNMAPPED_ARGS_TEST";
         if std::env::var_os(CHILD).is_none() {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "gpu::cp::ir_check_tests::an_indirect_dispatch_without_mapped_arguments_is_skipped", "--nocapture"])
+                .args(["--exact", "gpu::cp::ir_check_tests::indirect_work_without_mapped_arguments_is_skipped", "--nocapture"])
                 .env(CHILD, "1")
                 .env("DS_BATCH_CS", "0")
                 .output()
@@ -10784,6 +10786,12 @@ mod ir_check_tests {
         for a in [mapped, hole, mapped] {
             packet(&mut cp, op::DISPATCH_INDIRECT, &[a as u32, (a >> 32) as u32, 1]);
         }
+        let mut gfx = Cp::new("test-args-gfx", false);
+        packet(&mut gfx, op::INDEX_TYPE, &[1]);
+        packet(&mut gfx, op::SET_BASE, &[1, hole as u32, (hole >> 32) as u32]);
+        packet(&mut gfx, op::DRAW_INDIRECT, &[0, 0, 0, 2]);
+        packet(&mut gfx, op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]);
+        packet(&mut gfx, op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0, 0, 0, 2, 0, 0, 20, 0]);
     }
 
     /// The planner's and the walk's state (`Cp::apply_state`) and the scan ahead's are the command
