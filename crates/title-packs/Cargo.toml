@@ -1,7 +1,7 @@
 [package]
 name = "title-packs"
 version = "0.1.0"
-description = "Per-title packs for the Mac side: the translator's CPU patches and the Metal backend's technique patches, one folder per title"
+description = "Per-title packs: settings a title needs at start, and for the Mac side the translator's CPU patches and the Metal backend's technique patches, one folder per title"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

@@ -37,6 +37,7 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std",
 miniz_oxide = "0.8"
 serde_json = "1"
 # libSceFont (hle::libs::font): glyph outlines and coverage rasterizing.
+title-packs = { path = "../title-packs" }
 ab_glyph = "0.2"
 ab_glyph_rasterizer = "0.1"
 mimalloc = { version = "0.1", default-features = false }
