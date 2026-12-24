@@ -559,6 +559,8 @@ pub struct Worker {
 /// commands per chunk..., main command processor's waits for workers (ns),
 /// workers' waits for their chunks' turns (ns).
 pub static RUNS: AtomicU64 = AtomicU64::new(0);
+/// Runs split that opened at a multi-draw packet (`Cp::run_start`): [runs, their commands].
+pub static FROM_MULTI: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 pub static CHUNKS: AtomicU64 = AtomicU64::new(0);
 pub static STOPS: AtomicU64 = AtomicU64::new(0);
 pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
@@ -983,7 +985,7 @@ pub fn reset_stats() {
     {
         *COLLECT_PROFILE.lock() = Default::default();
     }
-    for c in [&RUNS, &CHUNKS, &STOPS, &COMMANDS, &WAIT_NS, &TURN_NS, &CANCELLED, &STARTS, &super::cp::PAR_COSTED, &CUTS[0], &CUTS[1]] {
+    for c in [&RUNS, &CHUNKS, &STOPS, &COMMANDS, &WAIT_NS, &TURN_NS, &CANCELLED, &STARTS, &super::cp::PAR_COSTED, &CUTS[0], &CUTS[1], &FROM_MULTI[0], &FROM_MULTI[1]] {
         c.store(0, Ordering::Relaxed);
     }
     for c in &PHASE_NS {
@@ -1112,8 +1114,8 @@ pub fn status() -> String {
     } else {
         String::new()
     };
-    let whole = format!("    whole-run recording: enabled {}, runs {}, commands {} (first chunk handed to workers; ordered primary batches)\n",
-        whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed));
+    let whole = format!("    whole-run recording: enabled {}, runs {}, commands {} (first chunk handed to workers; ordered primary batches); runs split that opened at a multi-draw packet (`DS_RUN_FROM_MULTI`): {} ({} commands)\n",
+        whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed), FROM_MULTI[0].load(Ordering::Relaxed), FROM_MULTI[1].load(Ordering::Relaxed));
     past + &whole + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled, {} cut where a chunk was dropped before ({} such places noted); main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
