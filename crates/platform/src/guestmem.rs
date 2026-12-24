@@ -35,6 +35,12 @@ impl Vma {
     pub fn end(&self) -> u64 {
         self.start + self.size
     }
+
+    /// Whether this is a window other memory of the process held when the guest range was
+    /// reserved: nothing is ever mapped in it, and unmapping leaves it in the map.
+    pub fn host_hole(&self) -> bool {
+        self.kind == VmaKind::Reserved && self.name == HOST_HOLE_NAME
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -762,7 +768,9 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         bump_with_observer(self.hooks.observer(), start, end);
         self.split_at(start, why);
         self.split_at(end, why);
-        let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
+        // (A window the host kept stays in the map whatever is unmapped over it: without its entry
+        // the next search for room would hand it out.)
+        let keys: Vec<u64> = self.vmas.range(start..end).filter(|(_, v)| !v.host_hole()).map(|(k, _)| *k).collect();
         self.section_spans.take();
         for k in keys {
             let v = self.table.vmas.remove(&k).unwrap();
@@ -794,7 +802,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         let existing = self.overlapping(addr, addr + size);
         // (A window other memory of the process held at the start is never mapped over: its
         // window cannot be made, `mixed_make`; the review of 2026-11-25 night.)
-        if existing.iter().any(|v| v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME) {
+        if existing.iter().any(Vma::host_hole) {
             return Err(MemError::Busy);
         }
         let request = MapRequest { addr, size, kind, prot, phys, mtype, name };
