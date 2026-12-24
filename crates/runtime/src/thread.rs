@@ -391,7 +391,13 @@ pub fn current_stack() -> Option<(u64, u64)> {
         let (mut lo, mut hi) = (0usize, 0usize);
         windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
         let hi = crate::hle::libs::fiber::thread_stack_top().unwrap_or(hi as u64);
+        // (Windows keeps the lowest pages of a stack out of use, a guard page among them; the
+        // console's stacks are readable to their low end, and a title may read its own whole one
+        // for the addresses of its callers. The range starts at the first page it can read. A stack
+        // still growing keeps its reservation's low end: its guard page is far above it.)
         let lo = lo as u64;
+        let low = crate::platform::guestvm::query(hi.saturating_sub(8)).map_or(lo, |r| r.base);
+        let lo = if low > lo && low - lo <= 64 << 10 { low } else { lo };
         if hi > lo { Some((lo, hi - lo)) } else { None }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -436,6 +442,28 @@ mod stack_tests {
         let (lo, size) = stack.expect("a guest thread's stack");
         assert!(lo <= at && at < lo + size, "{at:#x} outside {lo:#x}+{size:#x}");
         assert!(size as usize >= host_stack, "{size:#x} < {host_stack:#x}");
+    }
+
+    /// A guest thread reads its whole stack as it is told of it, from the top to the low end, as a
+    /// title does that collects its callers' addresses: no page of it faults.
+    #[test]
+    fn a_guest_thread_can_read_its_whole_stack() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::spawn_guest(
+            "stack read test",
+            (256 << 10) + (1 << 20),
+            Box::new(move || {
+                let (lo, size) = super::current_stack().expect("a guest thread's stack");
+                let mut sum = 0u64;
+                for at in (lo..lo + size).step_by(8).rev() {
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(at as *const u64) });
+                }
+                std::hint::black_box(sum);
+                let _ = tx.send(size);
+            }),
+        )
+        .unwrap();
+        assert!(rx.recv().expect("the thread read its stack to the end") > 0);
     }
 }
 

@@ -12,7 +12,8 @@ pub fn ops(module: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
     })
 }
 
-/// Variables of a function come first in its first block, and the phis of a block first in it.
+/// Variables of a function come first in its first block, and the phis of a block first in it. The
+/// float minimum and maximum take operands of their own type.
 pub fn check(module: &[u32]) -> Result<(), String> {
     const FUNCTION: u32 = 54;
     const VARIABLE: u32 = 59;
@@ -20,9 +21,22 @@ pub fn check(module: &[u32]) -> Result<(), String> {
     const LABEL: u32 = 248;
     // (OpLine, OpNoLine.)
     const LINES: [u32; 2] = [8, 317];
+    const EXT_INST: u32 = 12;
+    // (GLSL.std.450's FMin, FMax, NMin and NMax.)
+    const FLOAT_MIN_MAX: [u32; 4] = [37, 40, 79, 80];
+    // The types of the constants, the loads and the results of conversions and arithmetic.
+    let mut types = std::collections::HashMap::new();
     // Blocks begun in the function, and whether something else came before in the block.
     let (mut blocks, mut vars_over, mut phis_over) = (0, false, false);
     for (op, w) in ops(module) {
+        if op == EXT_INST && w.len() == 7 && FLOAT_MIN_MAX.contains(&w[4]) {
+            if let Some(a) = w[5..].iter().find(|a| types.get(*a).is_some_and(|t| *t != w[1])) {
+                return Err(format!("SPIR-V: %{} takes %{a}, which is of another type", w[2]));
+            }
+        }
+        if matches!(op, EXT_INST | 43 | 61 | 109..=148) && w.len() > 2 {
+            types.insert(w[2], w[1]);
+        }
         match op {
             FUNCTION => (blocks, vars_over, phis_over) = (0, false, false),
             LABEL => {
@@ -41,6 +55,21 @@ pub fn check(module: &[u32]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_float_minimum_of_an_integer_is_found() {
+    // (Type 1: float, 2: integer; %10 float, %11 integer; import 3; 79: NMin.)
+    let m = |b: u32| {
+        let mut v = vec![0x0723_0203, 0x1_0000, 0, 100, 0];
+        for i in [&[43, 1, 10, 0][..], &[43, 2, 11, 0], &[12, 1, 12, 3, 79, 10, b]] {
+            v.push((i.len() as u32) << 16 | i[0]);
+            v.extend(&i[1..]);
+        }
+        v
+    };
+    assert_eq!(check(&m(10)), Ok(()));
+    assert!(check(&m(11)).is_err());
 }
 
 #[test]

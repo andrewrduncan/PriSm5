@@ -2356,7 +2356,8 @@ pub(crate) struct T<'a> {
     /// Reads of a tree's leaf lists ([`bvh::list_reads`]; empty without [`bvh::list_end`]).
     pub bvh_lists: crate::HashSet<u32>,
     pub page_spans: HashMap<u32, mem::Span>,
-    bitcasts: HashMap<Word, Word>,
+    /// Casts made in this block, by the type asked for and the value ([`T::bitcast_cached`]).
+    bitcasts: HashMap<(Word, Word), Word>,
     /// SPV_AMD_shader_trinary_minmax's import, made at its first use.
     trinary: Option<Word>,
     /// SPV_KHR_fma is declared (`alu::fma`).
@@ -3029,19 +3030,29 @@ impl<'a> T<'a> {
     pub fn to_u(&mut self, v: Word) -> R<Word> {
         self.bitcast_cached(self.t.u32, v)
     }
-    /// A bitcast between f32 and u32; inside a lane guard the value it was
-    /// made from when that is the other half of an earlier pair.
+    /// A bitcast to f32 or u32; inside a lane guard the value it was made from when that is of
+    /// the type asked for. (An i32's u32 was once given back as its float: an operand of a type
+    /// its instruction does not take, invalid SPIR-V.)
     fn bitcast_cached(&mut self, ty: Word, v: Word) -> R<Word> {
         if self.lane_guard && self.vcache_here() {
-            if let Some(&x) = self.bitcasts.get(&v) {
+            if let Some(&x) = self.bitcasts.get(&(ty, v)) {
                 return Ok(x);
             }
+            let from = self.type_in_block(v);
             let x = e(self.b.bitcast(ty, None, v))?;
-            self.bitcasts.insert(v, x);
-            self.bitcasts.insert(x, v);
+            self.bitcasts.insert((ty, v), x);
+            if let Some(from) = from {
+                self.bitcasts.insert((from, x), v);
+            }
             return Ok(x);
         }
         e(self.b.bitcast(ty, None, v))
+    }
+    /// The type of `v` when one of the last instructions of the block being emitted made it.
+    fn type_in_block(&self, v: Word) -> Option<Word> {
+        let (f, b) = self.b.selected_function().zip(self.b.selected_block())?;
+        let made = self.b.module_ref().functions[f].blocks[b].instructions.iter().rev().take(64).find(|i| i.result_id == Some(v))?;
+        made.result_type
     }
     pub fn to_i(&mut self, v: Word) -> R<Word> {
         e(self.b.bitcast(self.t.i32, None, v))
@@ -11989,6 +12000,20 @@ pub(crate) mod tests {
         // (s40 is not read: the move goes up.)
         let (_, run, early, after) = run_of(&[0xbf060000, 0x100046f9, 0x86860621, 0xbea80300, 0x7e020303, 0x4a040300, 0xbf810000]);
         assert_eq!((run, early, after), (vec![1, 3, 4], vec![2], 5));
+    }
+
+    /// The result of an integer maximum read as a float, in a lane guard, is cast: the float
+    /// minimum takes no integer (`wellformed::check` compares the types).
+    #[test]
+    fn an_integer_result_read_as_a_float_is_cast() {
+        // v_max_i32 v1, v0, v2; v_min_f32 v3, v1, v0; v_max_f32 v5, v1, v3; v_add_u32 v4, v3, v1
+        let words = [0x24020500, 0x1e060101, 0x200a0701, 0x4a080303, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code.iter().filter_map(|i| i.name()).collect::<Vec<_>>(), ["v_max_i32", "v_min_f32", "v_max_f32", "v_add_u32", "s_endpgm"]);
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        wellformed::check(&out.spirv).unwrap();
+        spirv_val(&out.spirv).unwrap();
     }
 
     /// The conversions to integers left to the device say they are exact: a driver may otherwise
