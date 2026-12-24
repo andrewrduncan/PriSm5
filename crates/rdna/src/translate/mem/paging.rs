@@ -587,10 +587,10 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
     })
 }
 
-/// An access through a V# in the program's registers (`Resource::runtime`): counts and reports the
-/// guest address it reads, `off` from the V#'s base, where the page table does not map it. The base
-/// alone, as `check_rt_base` looks at, says nothing of a V# over a whole heap. `act`: whether the
-/// lane runs.
+/// An access through a V# read by way of the page table (`gpu_resolved`): counts and reports the
+/// guest address it reads, `off` from the V#'s base, where the page table does not map it. (The
+/// buffer's first byte says nothing of a table of megabytes or a V# over a whole heap.) `act`:
+/// whether the lane runs.
 pub(super) fn check_rt_at(tr: &mut T, v: crate::translate::RtVsharp, off: Word, act: Option<Word>) -> R<()> {
     if tr.spec.pt_linear {
         return Ok(());
@@ -606,23 +606,6 @@ pub(super) fn check_rt_at(tr: &mut T, v: crate::translate::RtVsharp, off: Word, 
         miss = e(tr.b.logical_and(b, None, miss, act))?;
     }
     report_miss(tr, miss, a)
-}
-
-/// A GPU-resolved resource's first byte through the page table: a read of
-/// its range would miss when the table does not map the page (counted).
-pub(super) fn check_rt_base(tr: &mut T, v: crate::translate::RtVsharp) -> R<()> {
-    // (Read from the mirror: no table entry to miss, `Spec::pt_linear`.)
-    if tr.spec.pt_linear {
-        return Ok(());
-    }
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (_, mapped) = pt_translate(tr, v.base, None)?;
-    let z = tr.u(0);
-    let some = e(tr.b.u_greater_than(b, None, v.range, z))?;
-    let not_mapped = e(tr.b.logical_not(b, None, mapped))?;
-    let miss = e(tr.b.logical_and(b, None, some, not_mapped))?;
-    let _ = u;
-    report_miss(tr, miss, v.base)
 }
 
 /// Whether resource `r` is GPU-resolved (`Spec::gpu_res`)
