@@ -2950,8 +2950,9 @@ pub struct GatedClear {
     /// The value of the fill the writes may have replaced.
     pub kept: Option<u32>,
     /// The counter of its metadata's page in the write-back's record (buffer, byte offset) and
-    /// what it was before the writes.
-    pub counter: (hal::Buffer, u64),
+    /// what it was before the writes. None without front end 2 (macOS): no counter is kept, the
+    /// gate takes the metadata's words as written, as the read-back after a drain does.
+    pub counter: Option<(hal::Buffer, u64)>,
     pub before: u32,
 }
 
@@ -14737,10 +14738,13 @@ impl Images {
             };
             let Some(parts) = gated_parts(k, layers) else { return left(3) };
             let &(_, clear) = self.meta_of.get(&meta)?;
-            let Some((buf, at, n, before)) = self.meta_watch.get(k).and_then(|w| w.counters()) else { return left(4) };
-            if n != 1 {
-                return None;
-            }
+            let (counter, before) = match self.meta_watch.get(k).and_then(|w| w.counters()) {
+                Some((buf, at, 1, before)) => (Some((buf, at)), before),
+                Some(_) => return None,
+                // (Without front end 2 no store is counted: the words decide, `GatedClear::counter`.)
+                None if !super::fe2::on() => (None, 0),
+                None => return left(4),
+            };
             let cmask = self.is_cmask(meta);
             for (skip, first, count) in parts {
                 let mut views = Vec::with_capacity((k.levels * count) as usize);
@@ -14749,7 +14753,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter: (buf, at), before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter, before });
             }
         }
         Some(out)

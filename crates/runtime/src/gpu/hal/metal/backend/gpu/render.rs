@@ -952,10 +952,12 @@ fn clear_pipeline(colors: &[MTLPixelFormat], mask: u32, depth: MTLPixelFormat, s
     };
     let src = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n\
-         struct V {{ uint4 c[8]; float depth; }};\n\
+         struct V {{ uint4 c[8]; float depth; uint cond; }};\n\
          struct VOut {{ float4 pos [[position]]; }};\n\
-         vertex VOut clear_vs(uint vid [[vertex_id]], constant V& v [[buffer(1)]]) {{\n\
+         vertex VOut clear_vs(uint vid [[vertex_id]], constant V& v [[buffer(1)]], device const uint* k [[buffer(2)]]) {{\n\
          \x20   float2 p = float2((vid << 1) & 2, vid & 2);\n\
+         \x20   // (A conditional clear: its dword 0, every vertex at one point, nothing drawn.)\n\
+         \x20   if (v.cond != 0 && k[0] == 0) p = float2(0.0);\n\
          \x20   VOut o; o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, v.depth, 1.0); return o;\n}}\n{fragment}"
     );
     let dev = &device().dev;
@@ -1015,6 +1017,9 @@ fn clear_quads(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, cl
         return;
     }
     vals[128..132].copy_from_slice(&depth.unwrap_or(0.0).to_le_bytes());
+    // (Inside `begin_conditional`: the vertex stage reads the deciding dword at index 2.)
+    let cond = r.cond;
+    vals[132..136].copy_from_slice(&((cond != 0) as u32).to_le_bytes());
     let pipeline = match clear_pipeline(&colors, mask, dpf, spf) {
         Ok(p) => p,
         Err(e) => {
@@ -1026,6 +1031,8 @@ fn clear_quads(r: &mut Rec, e: &ProtocolObject<dyn MTL4RenderCommandEncoder>, cl
     unsafe {
         r.vtable.setAddress_atIndex(a.gpu, 1);
         r.ftable.setAddress_atIndex(a.gpu, 1);
+        // (Unconditional: any valid address; the stage does not read it.)
+        r.vtable.setAddress_atIndex(if cond != 0 { cond } else { a.gpu }, 2);
     }
     let face = Face { fail: StencilOp::Replace, pass: StencilOp::Replace, depth_fail: StencilOp::Replace, compare: CompareOp::Always, read_mask: 0xff, write_mask: 0xff };
     let ds = DepthStencil { test: depth.is_some(), write: depth.is_some(), compare: CompareOp::Always, stencil: stencil.is_some(), faces: [face; 2] };
