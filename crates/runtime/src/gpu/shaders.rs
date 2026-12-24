@@ -1434,8 +1434,7 @@ impl<'a> Reader<'a> {
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
         let n = self.record_count(l, user).min(RECORDS);
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
-        // (`tune picks_memo` 0: no key, so neither a check nor an answer kept: the walk every time.)
-        let key = super::tune::picks_memo().then(|| env.same_for_all(l)).flatten().map(|mut k| {
+        let key = env.same_for_all(l).map(|mut k| {
             k.extend([id.0, id.1 as u64, n as u64]);
             k
         });
@@ -8902,7 +8901,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     };
     // All its tables' picks at once (`PickGroup`): asked for at the first table that needs its own.
     let group = match rec.get_mut() {
-        Some(r) if super::tune::group_picks() > 0 && super::tune::picks_memo() && !plan.table_picks.is_empty() => r.group.get_or_insert_with(|| PickGroup::of(&plan).map(std::rc::Rc::new)).clone(),
+        Some(r) if super::tune::group_picks() > 0 && !plan.table_picks.is_empty() => r.group.get_or_insert_with(|| PickGroup::of(&plan).map(std::rc::Rc::new)).clone(),
         _ => None,
     };
     let mut group_key: Option<Option<(Vec<u64>, u64)>> = None;

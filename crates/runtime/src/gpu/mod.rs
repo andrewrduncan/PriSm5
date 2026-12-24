@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 243] = [
+    static ALL: [Tunable; 242] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -294,7 +294,6 @@ pub mod tune {
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "picks_memo", env: "DS_PICKS_MEMO", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -802,7 +801,6 @@ pub mod tune {
     const LEAN_CHAINS: usize = 239;
     const LEAN_TABLES: usize = 240;
     const LEAN_LEARNED: usize = 241;
-    const PICKS_MEMO: usize = 242;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -861,15 +859,6 @@ pub mod tune {
     /// Learned tables the records pick from stay on the full path.
     pub fn lean_learned() -> u64 {
         get(LEAN_LEARNED)
-    }
-
-    /// `tune picks_memo` (#22, default 1): 1 the textures a draw's records name are kept and given
-    /// again while every word they were read from stands (`record_picks`' memo, and the group memo
-    /// of a stage's tables with `group_picks`); 0 the records are walked every time. Wolverine on the
-    /// evo: the memo answered 31.5% of 7.1 M tables, but its check (~3 us a table asked) and keeping
-    /// (~2.3 us a walk) cost more than the walks it saved (~2 us a walk).
-    pub fn picks_memo() -> bool {
-        get(PICKS_MEMO) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1207,7 +1196,6 @@ pub mod tune {
         assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
-        assert_eq!(ALL[PICKS_MEMO].name, "picks_memo");
     }
 
     #[cfg(test)]
