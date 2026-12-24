@@ -26,6 +26,8 @@ pub struct Config {
     pub fullscreen: bool,
     /// The controller buttons that open a game's panel (handed to the game it starts).
     pub panel_button: dsconfig::panel_button::PanelButton,
+    /// Settings shows its Advanced section (`dsconfig::advanced`).
+    pub advanced: bool,
     /// The games last played, most recent first (their file names in the games folder).
     pub recent: Vec<String>,
     /// Updates: the channel followed, whether it is checked by itself, and the build the player
@@ -37,7 +39,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, panel_button: Default::default(), recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
+        Config { games: None, games_once: None, saves: None, saves_before: None, program: None, fullscreen: true, panel_button: Default::default(), advanced: false, recent: Vec::new(), update_channel: Default::default(), update_auto: true, update_later: None }
     }
 }
 
@@ -61,6 +63,7 @@ impl Config {
             program: dir("program"),
             fullscreen: get("fullscreen") != Some("0"),
             panel_button: get("panel_button").and_then(dsconfig::panel_button::PanelButton::from_key).unwrap_or_default(),
+            advanced: get("advanced") == Some("1"),
             recent: get("recent").map(|v| v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default(),
             update_channel: get("update_channel").and_then(crate::update::Channel::from_key).unwrap_or_default(),
             update_auto: get("update_auto") != Some("0"),
@@ -82,14 +85,16 @@ impl Config {
              # saves_before: that folder after \"Stop using per-game folders\"\n\
              # program: the PriSm5 program; empty: the one beside the app\n\
              # panel_button: what opens a game's panel: either (PS / Guide or View + Menu), guide or combo (View + Menu)\n\
+             # advanced: 1 shows Settings' Advanced section (the choices are in advanced.txt)\n\
              # update_channel: dev (Developer) or stable; update_auto: 1 checks by itself; update_later: the build not offered again\n\
-             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\npanel_button = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
+             games = {}\nsaves = {}\nsaves_before = {}\nprogram = {}\nfullscreen = {}\npanel_button = {}\nadvanced = {}\nrecent = {}\nupdate_channel = {}\nupdate_auto = {}\nupdate_later = {}\n",
             p(&self.games),
             p(&self.saves),
             p(&self.saves_before),
             p(&self.program),
             self.fullscreen as u8,
             self.panel_button.key(),
+            self.advanced as u8,
             self.recent.join(" | "),
             self.update_channel.key(),
             self.update_auto as u8,
@@ -153,7 +158,9 @@ impl Config {
             threads: options.threads_for(setup_core::pc::threads()),
             tour: options.tour && setup_core::shaders::tour_offered(game),
         };
-        Ok((self.game_paths(paths, stem), request))
+        let game = self.game_paths(paths, stem);
+        share_advanced(paths, &game).map_err(|e| format!("{}: {e}", game.advanced_file().display()))?;
+        Ok((game, request))
     }
 
     /// The paths a game uses at runtime, including its legacy portable layout.
@@ -170,6 +177,23 @@ impl Config {
             None => paths.clone(),
         }
     }
+}
+
+/// The player's advanced settings (`paths`, the app's folders, where Settings keeps them) put
+/// where the game reads them (`game`, `Config::game_paths`): a game with folders of its own, or
+/// started with another PriSm5 program, reads its own `advanced.txt`. Each setting is written
+/// only where it differs; lines the app doesn't know stay.
+pub fn share_advanced(paths: &Paths, game: &Paths) -> std::io::Result<()> {
+    if game.advanced_file() == paths.advanced_file() {
+        return Ok(());
+    }
+    for s in dsconfig::advanced::CATALOGUE {
+        let chosen = s.chosen(paths);
+        if s.chosen(game) != chosen {
+            s.choose(game, chosen)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `saves` is the games folder or inside it. Games run with that folder read-only
@@ -203,9 +227,31 @@ fn expand(v: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// A game reading its settings from folders of its own gets the player's advanced choices,
+    /// and Automatic again after a reset; the app's own folders are left as they are.
+    #[test]
+    fn advanced_choices_reach_a_game_with_its_own_folders() {
+        use dsconfig::advanced::ADDRESS_RANGE;
+        use dsconfig::paths::Layout;
+        let dir = std::env::temp_dir().join(format!("prism5-os-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |d: &str| Paths { layout: Layout::Portable, exe_dir: dir.clone(), user: dir.join(d), cache: dir.join(d), root: None };
+        let (app, game) = (at("app"), at("game"));
+        super::share_advanced(&app, &game).unwrap();
+        assert!(!game.advanced_file().exists(), "nothing chosen: nothing written");
+        ADDRESS_RANGE.choose(&app, Some("42")).unwrap();
+        super::share_advanced(&app, &game).unwrap();
+        assert_eq!(ADDRESS_RANGE.chosen(&game), Some("42"));
+        ADDRESS_RANGE.choose(&app, None).unwrap();
+        super::share_advanced(&app, &game).unwrap();
+        assert_eq!(ADDRESS_RANGE.chosen(&game), None);
+        super::share_advanced(&app, &app).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn round_trip() {
-        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, panel_button: dsconfig::panel_button::PanelButton::Combo, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
+        let c = Config { games: Some("/g".into()), games_once: None, saves: None, saves_before: Some("/s".into()), program: Some("/p/prism5".into()), fullscreen: false, panel_button: dsconfig::panel_button::PanelButton::Combo, advanced: true, recent: vec!["A.zar".into(), "B".into()], update_channel: crate::update::Channel::Stable, update_auto: false, update_later: Some(812) };
         let kv: Vec<(String, String)> = c.text().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();
         assert_eq!(Config::from_kv(&kv), c);
     }
