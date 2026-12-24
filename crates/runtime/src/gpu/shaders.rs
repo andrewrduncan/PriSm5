@@ -711,6 +711,8 @@ fn program_checked(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> {
 
 /// A pointer chain's structural hash (`Reader::ptrs`).
 fn ptr_hash(p: &Ptr) -> u64 {
+    #[cfg(test)]
+    PTR_HASHES_DONE.with(|c| c.set(c.get() + 1));
     match p {
         Ptr::User(i) => 0x9E37_79B9_7F4A_7C15 ^ *i as u64,
         Ptr::Pair(lo, hi, clear) => 0xC2B2_AE3D_27D4_EB4F ^ ((*clear as u64) << 32 | (*hi as u64) << 16 | *lo as u64),
@@ -755,59 +757,88 @@ mod chain_numbers_tests {
         (0..n as u32).map(|k| Ptr::Words(Shared::new([Prov::Expr(tree(6, k)), Prov::Const(8)]))).collect()
     }
 
-    /// Each chain once per preparation: numbered, its first use there is read directly, without
-    /// the hash of its tree the old way pays every preparation.
-    #[test]
-    fn chain_numbers_read_a_chain_used_once_without_its_hash() {
-        let chains = named_once(300);
+    /// Hash calls on this thread while `f` runs.
+    fn hashes<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = super::PTR_HASHES_DONE.with(|c| c.get());
+        let r = f();
+        (r, super::PTR_HASHES_DONE.with(|c| c.get()) - before)
+    }
+
+    /// 65 preparations of `chains` (a first one, then 64 counted) in `mode`: their values, and
+    /// the hashes and time of the 64.
+    fn prepare(chains: &[Ptr], mode: u64) -> (Vec<Vec<Option<u64>>>, u64, std::time::Duration) {
         let user = [0u32, 0, 3, 0];
-        let resolve = |mode: u64| {
-            assert!(crate::gpu::tune::set("chain_numbers", mode));
-            let mut out = Vec::new();
-            // (A first preparation numbers them; the 64 after it are timed.)
-            let mut rd = super::Reader::new(0);
-            out.push(chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>());
-            let t = std::time::Instant::now();
-            for _ in 0..64 {
-                let mut rd = super::Reader::new(0);
-                out.push(chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>());
-            }
-            (out, t.elapsed())
-        };
-        let (old, slow) = resolve(0);
-        let (new, fast) = resolve(1);
-        let (checked, _) = resolve(2);
+        assert!(crate::gpu::tune::set("chain_numbers", mode));
+        let mut rd = super::Reader::new(0);
+        let mut out = vec![chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>()];
+        let t = std::time::Instant::now();
+        let (more, n) = hashes(|| {
+            (0..64)
+                .map(|_| {
+                    let mut rd = super::Reader::new(0);
+                    chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        let took = t.elapsed();
+        out.extend(more);
+        (out, n, took)
+    }
+
+    /// The benches in turn: they set the one switch.
+    #[test]
+    fn chain_numbers_give_the_same_values_without_hashing_again() {
+        used_once();
+        named_by_many();
         assert!(crate::gpu::tune::set("chain_numbers", 1));
+    }
+
+    /// 300 different chains, each once per preparation (a material program's textures):
+    /// numbered, a first use in a preparation is read directly, no hash; checked (2), read both
+    /// ways and compared, none differing; `chain_stats` counts them all equal to the last time.
+    fn used_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let chains = named_once(300);
+        let (old, old_hashes, slow) = prepare(&chains, 0);
+        let (new, new_hashes, fast) = prepare(&chains, 1);
+        let checks = super::CHAIN_CHECK[0].load(Relaxed);
+        let (checked, _, _) = prepare(&chains, 2);
         assert_eq!(old, new);
         assert_eq!(old, checked);
         assert!(old[0].iter().all(|v| v.is_some()));
-        eprintln!("64 preparations resolving 300 different 64-leaf chains once each: old way {slow:?}, numbered {fast:?}");
-        // (Their trees are still evaluated each preparation: about 3/5 of the old way here.)
-        assert!(fast * 5 < slow * 4, "old {slow:?}, numbered {fast:?}");
+        assert!(old_hashes >= 64 * 300, "old way: {old_hashes} hashes");
+        assert_eq!(new_hashes, 0);
+        assert!(super::CHAIN_CHECK[0].load(Relaxed) - checks >= 65 * 300);
+        assert_eq!(super::CHAIN_CHECK[1].load(Relaxed), 0);
+        // (Nothing changes between the preparations: every first evaluation equals the last.)
+        assert!(crate::gpu::tune::set("chain_stats", 1));
+        let s0 = super::CHAIN_STATS.each_ref().map(|c| c.load(Relaxed));
+        prepare(&chains, 1);
+        let s1 = super::CHAIN_STATS.each_ref().map(|c| c.load(Relaxed));
+        assert!(crate::gpu::tune::set("chain_stats", 0));
+        assert!(s1[0] - s0[0] >= 65 * 300);
+        assert!(s1[1] - s0[1] >= 65 * 300);
+        assert!(s1[3] > s0[3]);
+        assert!(s1[5] - s0[5] >= 64);
+        eprintln!("64 preparations resolving 300 different 64-leaf chains once each: old way {slow:?} ({old_hashes} hashes), numbered {fast:?} ({new_hashes})");
     }
 
-    #[test]
-    fn chain_numbers_give_the_same_values_and_cost_once() {
+    /// One chain named by 300 nodes: numbered, resolved once a preparation and never hashed
+    /// again; and the node table stays bounded.
+    fn named_by_many() {
+        use std::sync::atomic::Ordering::Relaxed;
         let chains = named_again(300);
         let user = [0u32, 0, 3, 0];
-        let resolve = |mode: u64| {
-            assert!(crate::gpu::tune::set("chain_numbers", mode));
-            let t = std::time::Instant::now();
-            let mut out = Vec::new();
-            for _ in 0..64 {
-                let mut rd = super::Reader::new(0);
-                out.push(chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>());
-            }
-            (out, t.elapsed())
-        };
-        let (old, slow) = resolve(0);
-        let (new, fast) = resolve(1);
-        let (checked, _) = resolve(2);
-        assert!(crate::gpu::tune::set("chain_numbers", 1));
+        let (old, old_hashes, slow) = prepare(&chains, 0);
+        let (new, new_hashes, fast) = prepare(&chains, 1);
+        let (checked, _, _) = prepare(&chains, 2);
         assert_eq!(old, new);
         assert_eq!(old, checked);
         assert!(old[0][0].is_some());
-        assert_eq!(super::CHAIN_CHECK[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(old_hashes >= 64, "old way: {old_hashes} hashes");
+        assert_eq!(new_hashes, 0);
+        assert_eq!(super::CHAIN_CHECK[1].load(Relaxed), 0);
+        eprintln!("64 preparations resolving one 64-leaf chain named by 300 nodes: old way {slow:?} ({old_hashes} hashes), numbered {fast:?} ({new_hashes})");
         // (The node table stays bounded: past its cap the numbering starts again.)
         let many = named_again(16);
         assert!(crate::gpu::tune::set("chain_numbers", 1));
@@ -823,9 +854,6 @@ mod chain_numbers_tests {
         assert!(rd.ptr(&many[0], &user).is_some());
         assert!(super::CHAIN_NUMBERS.with(|c| c.borrow().by_node.len()) < super::CHAIN_NODES_KEPT);
         assert!(super::CHAIN_NUMBERS.with(|c| c.borrow().epoch) != epoch);
-        assert!(crate::gpu::tune::set("chain_numbers", 1));
-        eprintln!("64 preparations resolving one 64-leaf chain named by 300 nodes: old way {slow:?}, numbered {fast:?}");
-        assert!(fast * 4 < slow, "old {slow:?}, numbered {fast:?}");
     }
 }
 
@@ -854,6 +882,61 @@ std::thread_local! {
     static CHAIN_VALS: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     static STAMPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
+#[cfg(test)]
+std::thread_local! {
+    /// `ptr_hash` calls on this thread, nested ones included (the benches count them).
+    static PTR_HASHES_DONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `tune chain_stats` (diagnosis): a numbered chain's first evaluation in a preparation against
+/// the value it had in the last preparation that used it. Counts: first evaluations, of them
+/// equal to that value, ns of the timed ones (1 in 64) and how many were timed, preparations with
+/// first evaluations that ended, of them those whose first evaluations were all equal.
+static CHAIN_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+std::thread_local! {
+    /// The preparation being counted (`CHAIN_STATS`): its stamp, whether one of its first
+    /// evaluations differed; and the first evaluations seen, for the 1-in-64 timing.
+    static CHAIN_PREP: std::cell::Cell<(u32, bool, bool)> = const { std::cell::Cell::new((0, false, false)) };
+    static CHAIN_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// One first evaluation for `tune chain_stats`: in the preparation `stamp`, `last` the value
+/// the chain had before (None: none), `now` its value; `ns` when it was timed.
+fn chain_stats_note(stamp: u32, last: Option<u64>, now: u64, ns: Option<u64>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let same = last == Some(now);
+    CHAIN_PREP.with(|c| {
+        let (s, any, changed) = c.get();
+        if s != stamp {
+            if any {
+                CHAIN_STATS[4].fetch_add(1, Relaxed);
+                if !changed {
+                    CHAIN_STATS[5].fetch_add(1, Relaxed);
+                }
+            }
+            c.set((stamp, true, !same));
+        } else {
+            c.set((s, true, changed || !same));
+        }
+    });
+    CHAIN_STATS[0].fetch_add(1, Relaxed);
+    if same {
+        CHAIN_STATS[1].fetch_add(1, Relaxed);
+    }
+    if let Some(ns) = ns {
+        CHAIN_STATS[2].fetch_add(ns, Relaxed);
+        CHAIN_STATS[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// Zeroes `tune chain_stats`'s counts (`profile reset`).
+pub fn chain_stats_reset() {
+    for c in &CHAIN_STATS {
+        c.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// [checked, differing] (`tune chain_numbers` 2).
 static CHAIN_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -915,11 +998,24 @@ fn chain_number(p: &Ptr, epoch: u32) -> Option<u32> {
 
 /// Profile line of `tune chain_numbers` 2 ("" otherwise).
 pub fn chain_numbers_line() -> String {
-    let [n, d] = CHAIN_CHECK.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-    if n == 0 {
-        return String::new();
+    use std::sync::atomic::Ordering::Relaxed;
+    let [n, d] = CHAIN_CHECK.each_ref().map(|c| c.load(Relaxed));
+    let mut s = String::new();
+    if n != 0 {
+        s += &format!("    chain numbers checked (`tune chain_numbers` 2): {n} values, {d} differing\n");
     }
-    format!("    chain numbers checked (`tune chain_numbers` 2): {n} values, {d} differing\n")
+    let [first, same, ns, timed, preps, all_same] = CHAIN_STATS.each_ref().map(|c| c.load(Relaxed));
+    if first != 0 {
+        let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
+        s += &format!(
+            "    chain first evaluations (`tune chain_stats`): {first}, equal to their last value {same} ({:.1} %), ~{:.0} ns each ({timed} timed, ~{:.0} ms in all); preparations with them {preps}, all equal {all_same} ({:.1} %)\n",
+            pct(same, first),
+            ns as f64 / timed.max(1) as f64,
+            ns as f64 / timed.max(1) as f64 * first as f64 / 1e6,
+            pct(all_same, preps)
+        );
+    }
+    s
 }
 
 /// Guest memory reader that records what it read (hazard checks; adjacent
@@ -1208,8 +1304,28 @@ impl<'a> Reader<'a> {
                     return Some(v);
                 }
                 // (Numbered: the number already finds it again within this preparation, so it is
-                // resolved without the reader's own search, which hashes the whole tree.)
-                let v = if mode == 2 { self.ptr_found(p, user)? } else { self.ptr_direct(p, user)? };
+                // resolved without the reader's own search, which hashes the whole tree. Checked,
+                // the old way too, and compared.)
+                let stats = super::tune::chain_stats() != 0;
+                let t = (stats && CHAIN_SEEN.with(|c| {
+                    c.set(c.get() + 1);
+                    c.get() % 64 == 0
+                }))
+                .then(std::time::Instant::now);
+                let v = self.ptr_direct(p, user);
+                let ns = t.map(|t| t.elapsed().as_nanos() as u64);
+                if mode == 2 {
+                    let old = self.ptr_found(p, user);
+                    CHAIN_CHECK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if old != v && CHAIN_CHECK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        crate::warn!("shaders: chain number {id} read directly {v:x?}, the old way {old:x?} (`tune chain_numbers` 2)");
+                    }
+                }
+                let v = v?;
+                if stats {
+                    let last = CHAIN_VALS.with(|c| c.borrow().get(id as usize).filter(|e| e.0 != 0).map(|e| e.1));
+                    chain_stats_note(self.stamp, last, v, ns);
+                }
                 CHAIN_VALS.with(|c| {
                     let mut c = c.borrow_mut();
                     if c.len() <= id as usize {
