@@ -3612,6 +3612,29 @@ struct SupersedeSpan {
     exact: Option<u64>,
 }
 
+/// The bytes certainly an image's own from its base (`superseded_among`'s exact extent): its
+/// T#'s guest size (`guest`); without a T#, its texels packed (width x height x layers x texel
+/// bytes; tiling only adds), for colour images only: not depth (the host's format holds stencil
+/// beside depth, 8 bytes a texel for D32S8, the guest's depth plane 4 and its stencil
+/// elsewhere), nor block-compressed. None: only an upper bound is known.
+fn own_bytes(k: &ImageKey, guest: Option<u64>) -> Option<u64> {
+    let packed = (!is_compressed(k.format) && !is_depth(k.format)).then(|| k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format) as u64);
+    guest.or(packed).filter(|&n| n > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn own_bytes_are_a_lower_bound() {
+    let k = |format, width, height| ImageKey { base: 0x1000_0000, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false };
+    // A table, 360x1 R32: its packed texels.
+    assert_eq!(own_bytes(&k(hal::Format::R32_SFLOAT, 360, 1), None), Some(1440));
+    // R3's D32S8 target, 384x384: no lower bound from the host's 8 bytes (real: 0x90000), so an
+    // image at its real end isn't taken as cut.
+    assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), None), None);
+    // A T#'s guest size wins.
+    assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), Some(0x90000)), Some(0x90000));
+}
+
 /// The GPU-written images (indices into `v`) unused for `age` flips that another image written
 /// after their last use covers: whole (`whole`), their content gone from their memory, so that
 /// dropping them loses nothing; over a part only, the rest is still theirs and only the card holds
@@ -14911,10 +14934,7 @@ impl Images {
         let spans: Vec<SupersedeSpan> = v
             .iter()
             .map(|(b, e, k, i)| {
-                // (Not depth: the host's format holds stencil beside depth (8 bytes a texel for
-                // D32S8), the guest's depth plane 4, its stencil elsewhere; nor block-compressed.)
-                let packed = (!is_compressed(k.format) && !is_depth(k.format)).then(|| k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format) as u64);
-                let own = i.layout.and_then(|t| guest_size(&t)).or(packed).filter(|&n| n > 0);
+                let own = own_bytes(k, i.layout.and_then(|t| guest_size(&t)));
                 // (`end` the larger of the two, so that the sweeps meet every pair.)
                 SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty(), exact: own.map(|n| b + n) }
             })
