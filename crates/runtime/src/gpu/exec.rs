@@ -22798,12 +22798,12 @@ impl Exec {
     }
 
     /// This executor as the writer of what it records (`Images::unmarked_writer`): its queue's
-    /// name, never `images::WRITTEN_ELSEWHERE`.
+    /// name, never `images::WRITTEN_ELSEWHERE` or `WRITTEN_HOME`.
     fn writer_id(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.name.hash(&mut h);
-        h.finish().max(1)
+        h.finish().max(super::images::WRITTEN_HOME + 1)
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
