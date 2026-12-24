@@ -1605,16 +1605,16 @@ fn trace_cs_sizes() -> &'static [(u32, u32)] {
     })
 }
 
-/// The guest bytes of `t` as they stand now, into the run directory (`trace_cs_sizes`); the
+/// The guest bytes of `t` at the traced dispatch `n`, into the run directory (`trace_cs_sizes`); the
 /// file's name, or why there is none.
-fn dump_guest_image(cs: u64, i: usize, t: &super::desc::Tsharp) -> String {
+fn dump_guest_image(cs: u64, n: u32, i: usize, t: &super::desc::Tsharp) -> String {
     let Some(len) = super::images::guest_size(t).filter(|&n| n > 0 && n <= 64 << 20) else { return "size unknown".into() };
     if !guest_readable(t.base, len) {
         return format!("{len} bytes not all mapped");
     }
     let Some(dir) = crate::run_dir() else { return "no run directory".into() };
     let bytes = unsafe { std::slice::from_raw_parts(t.base as *const u8, len as usize) };
-    let name = format!("cs-{cs:x}-img{i}-{:x}-{}x{}-f{}-sw{}.bin", t.base, t.width, t.height, t.format, t.sw_mode);
+    let name = format!("cs-{cs:x}-n{n}-img{i}-{:x}-{}x{}-f{}-sw{}.bin", t.base, t.width, t.height, t.format, t.sw_mode);
     match std::fs::write(dir.join(&name), bytes) {
         Ok(()) => format!("{name} ({len} bytes, {} of them zero)", bytes.iter().filter(|&&b| b == 0).count()),
         Err(e) => format!("{name}: {e}"),
@@ -8644,7 +8644,7 @@ impl Cp {
                             }
                         };
                         // (By size: a map put together from tiles, one dispatch each.)
-                        if n <= if sizes.is_empty() { 8 } else { 1000 } {
+                        if n <= if sizes.is_empty() { 8 } else { 4000 } {
                             let mut lines = Vec::new();
                             if let Ok(p) = super::shaders::prepare_compute(self, true) {
                                 lines.extend(super::shaders::describe_resources(&p));
@@ -8653,7 +8653,7 @@ impl Cp {
                                         lines.push(format!("image {:#x}: {}", t.base, super::images::with(|im| im.describe(t))));
                                     }
                                     if let (false, false, super::shaders::Resolved::Image(t)) = (sizes.is_empty(), sized(r), r) {
-                                        lines.push(format!("guest bytes of image {i}: {}", dump_guest_image(cs, i, t)));
+                                        lines.push(format!("guest bytes of image {i}: {}", dump_guest_image(cs, n, i, t)));
                                     }
                                 }
                             }
