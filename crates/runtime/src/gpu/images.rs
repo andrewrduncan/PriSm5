@@ -3787,6 +3787,35 @@ fn something_newer(o_gpu: bool, o_base: u64, o_end: u64, o_drawn: u64, base: u64
     }
 }
 
+/// The end of another image's memory as `something_newer` weighs it: a GPU-written one by what is
+/// certainly its own (`own`, `own_bytes`), none if only an upper bound is known (no cover can be
+/// shown); a texture from guest memory by its own bytes, else its span `upper` (any overlap
+/// refuses, so the wider the safer for the texture's bytes).
+fn newer_extent(o_gpu: bool, o_base: u64, own: Option<u64>, upper: u64) -> Option<u64> {
+    match (o_gpu, own) {
+        (_, Some(n)) => Some(o_base + n.max(1)),
+        (true, None) => None,
+        (false, None) => Some(o_base + upper.max(1)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_neighbour_is_newer_only_by_its_own_bytes() {
+    // R3's case: a GPU-written target at 0x0 whose packed texels end at 0x1000, its span reaching
+    // 0x3000 over a table at [0x1000, 0x2000) drawn earlier: not newer.
+    let e = newer_extent(true, 0x0, Some(0x1000), 0x3000).unwrap();
+    assert!(!something_newer(true, 0x0, e, 60, 0x1000, 0x2000, 50));
+    // Its own bytes cover the table: newer.
+    let e = newer_extent(true, 0x0, Some(0x2000), 0x3000).unwrap();
+    assert!(something_newer(true, 0x0, e, 60, 0x1000, 0x2000, 50));
+    // Only an upper bound known (depth, blocks without a T#): no cover shown.
+    assert_eq!(newer_extent(true, 0x0, None, 0x3000), None);
+    // A texture without known bytes: its span, any overlap refuses.
+    let e = newer_extent(false, 0x0, None, 0x1800).unwrap();
+    assert!(something_newer(false, 0x0, e, 0, 0x1000, 0x2000, 50));
+}
+
 #[cfg(test)]
 #[test]
 fn a_texture_over_the_memory_keeps_its_bytes() {
@@ -15533,15 +15562,19 @@ impl Images {
     fn write_back_card_content(&mut self, img: &Image) {
         use std::sync::atomic::Ordering::Relaxed;
         let k = img.key;
-        let end = k.base + img.span.max(img.bytes).max(1);
+        // (Its own memory: its bytes as `own_bytes` knows them, else its span.)
+        let end = k.base + own_bytes(&k, img.layout.and_then(|t| guest_size(&t))).unwrap_or(img.span.max(img.bytes)).max(1);
         let mine = img.used.last_drawn().unwrap_or(0);
         // (Newer: a GPU-written image written after it over all of its memory (spans are upper
         // bounds, and over a part the rest is still this image's); or a texture from guest memory
         // over any of it, whose bytes are the CPU's now even where they hash as the baseline did
         // (a title streaming the same texture back into a pool address).)
         let newer = self.map.values().any(|o| {
-            // (Another's extent: its T#'s guest size where known, else an upper bound.)
-            let o_end = o.key.base + o.layout.and_then(|t| guest_size(&t)).unwrap_or(o.span.max(o.bytes)).max(1);
+            // (Another's extent, `newer_extent`: what is certainly its own (`own_bytes`); a
+            // span, an upper bound, covers a neighbour's memory it doesn't hold: a target without
+            // a T# just before a table was taken as written over it, R3 on 27e940eba.)
+            let own = own_bytes(&o.key, o.layout.and_then(|t| guest_size(&t)));
+            let Some(o_end) = newer_extent(o.gpu_written, o.key.base, own, o.span.max(o.bytes)) else { return false };
             something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
         });
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
