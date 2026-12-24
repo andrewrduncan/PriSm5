@@ -69,6 +69,26 @@ pub fn set_adapter_luid(luid: [u8; 8]) {
     *ADAPTER.lock() = Some(tag);
 }
 
+/// What a process holds on the card: its dedicated usage as Windows counts it, at most what is
+/// resident there (its local usage; None where Windows does not give it). The dedicated count of
+/// the desktop's compositor keeps what every session of a game added to it, about 135 MiB each, and
+/// never gives it back: 3.6 GB of it with 0.6 GB on the card and no game running (a 16 GB card,
+/// 2026-12-24), room the image cache then left free for nobody, more with every start until the PC
+/// was restarted.
+fn on_the_card(dedicated: f64, local: Option<f64>) -> f64 {
+    local.map_or(dedicated, |l| dedicated.min(l))
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_holds_no_more_than_is_resident() {
+    assert_eq!(on_the_card(3660.0, Some(579.0)), 579.0, "the compositor's count that only grows");
+    assert_eq!(on_the_card(207.0, Some(207.0)), 207.0);
+    // (Memory shared with the CPU counts as local on an integrated GPU: not dedicated.)
+    assert_eq!(on_the_card(128.0, Some(2048.0)), 128.0);
+    assert_eq!(on_the_card(3660.0, None), 3660.0, "no such counter: as before");
+}
+
 /// Other processes' dedicated video memory at the last sample (once a
 /// second), bytes; None while the sampler is off or has not sampled yet.
 pub fn others_vram() -> Option<u64> {
@@ -238,6 +258,7 @@ fn sampler() {
     };
     let gpu = add("\\GPU Engine(*engtype_3D)\\Utilization Percentage");
     let vram = add("\\GPU Process Memory(*)\\Dedicated Usage");
+    let vram_resident = add("\\GPU Process Memory(*)\\Local Usage");
     let cpu = add("\\Process(*)\\% Processor Time");
     // Rates need two collections.
     unsafe { PdhCollectQueryData(q) };
@@ -281,7 +302,9 @@ fn sampler() {
         }
         if let (Some(c), Some(want)) = (vram, want.as_deref()) {
             let mut vram_by: HashMap<u32, f64> = HashMap::new();
+            let resident: Option<HashMap<String, f64>> = vram_resident.map(|c| unsafe { values(c, PDH_FMT_DOUBLE) }.into_iter().collect());
             for (inst, v) in unsafe { values(c, PDH_FMT_DOUBLE) } {
+                let v = on_the_card(v, resident.as_ref().and_then(|r| r.get(&inst)).copied());
                 // (Only the card in use: `ADAPTER`.)
                 if !inst.to_ascii_uppercase().contains(want) {
                     continue;

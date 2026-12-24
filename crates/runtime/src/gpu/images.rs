@@ -3570,6 +3570,28 @@ fn whole_hash(base: u64, len: u64) -> u64 {
     h
 }
 
+/// `DS_TEST_DROP_SMALL=<flip>` (a test of the write-back at the drop): once, at the first check
+/// on or after that flip, every GPU-written image a drop writes back is dropped while in use, as
+/// eviction under pressure would: a title's tables computed once on the GPU must come back from
+/// guest memory as they were (the picture as before; their addresses among the 'written back'
+/// lines). Off unless set.
+fn test_drop_small(frame: u64) {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at) = *AT.get_or_init(|| std::env::var("DS_TEST_DROP_SMALL").ok().and_then(|v| v.trim().parse().ok())) else { return };
+    if frame < at || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock() else {
+        DONE.store(false, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
+    let out = g.as_mut().map_or(Vec::new(), |im| im.drop_small_written());
+    drop(g);
+    crate::warn!("images: DS_TEST_DROP_SMALL: flip {frame}: {} GPU-written images of {} KiB at most dropped; {}", out.len(), WRITE_BACK_MAX >> 10, card_write_back_line().trim());
+    super::exec::bury_images(out);
+}
+
 /// The status line of `CARD_WRITE_BACKS`.
 pub fn card_write_back_line() -> String {
     let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
@@ -3586,14 +3608,16 @@ pub fn card_write_back_line() -> String {
 /// still hash as when it became the GPU's (else the CPU, or anyone, wrote them since, and they
 /// are newer than its content).
 fn write_back_refused(newer: bool, kind: bool, bytes: u64, same: bool) -> Option<usize> {
-    if newer {
-        Some(2)
-    } else if !same {
-        Some(6)
-    } else if !kind {
+    // (Kind and size first: the other two counts then name only images that could have been
+    // written back.)
+    if !kind {
         Some(3)
     } else if bytes > WRITE_BACK_MAX {
         Some(4)
+    } else if newer {
+        Some(2)
+    } else if !same {
+        Some(6)
     } else {
         None
     }
@@ -3820,6 +3844,8 @@ mod card_write_back_tests {
         assert_eq!(write_back_refused(true, true, 1448, true), Some(2));
         assert_eq!(write_back_refused(false, true, 1448, false), Some(6), "the CPU wrote its bytes since: they stay");
         assert_eq!(write_back_refused(false, false, 1448, true), Some(3));
+        assert_eq!(write_back_refused(true, false, 1448, false), Some(3), "no T#: counted as such, not as newer or changed");
+        assert_eq!(write_back_refused(true, true, WRITE_BACK_MAX + 1, false), Some(4));
         assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX + 1, true), Some(4));
         assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX, true), None);
     }
@@ -4681,6 +4707,7 @@ pub fn maybe_evict() {
         return;
     }
     LAST.store(ms, Relaxed);
+    test_drop_small(frame);
     free_left_targets(frame);
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
@@ -14468,6 +14495,8 @@ impl Images {
                 index.insert(k.base, img.native_overlap_span(), k);
             }
             self.index_owned(k);
+            // (A target made before its T# was known: its baseline now, over its exact range.)
+            self.note_card_bytes(k);
         }
     }
 
@@ -15016,6 +15045,18 @@ impl Images {
 
     /// Drops the large images `superseded_for` `RETIRE_AGE` flips: their memory goes to the
     /// targets the title makes next (`slab::keeping`). At most `RETIRE_MAX` bytes.
+    /// `DS_TEST_DROP_SMALL` (a test): the GPU-written images a drop writes back (a T#, one
+    /// layer, `WRITE_BACK_MAX` at most), dropped all at once as eviction would.
+    fn drop_small_written(&mut self) -> Vec<Evicted> {
+        let keys: Vec<ImageKey> = self
+            .map
+            .iter()
+            .filter(|(k, i)| i.gpu_written && i.layout.is_some() && k.layers == 1 && !k.ty3d && !pinned_image(k) && k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64 <= WRITE_BACK_MAX)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.iter().filter_map(|k| self.drop_image(k)).map(|(e, _, _)| e).collect()
+    }
+
     fn retire(&mut self, frame: u64) -> Vec<Evicted> {
         let (mut out, mut bytes) = (Vec::new(), 0u64);
         let waiting = self.superseded_for(frame, MOVED_AGE, false);
@@ -15226,7 +15267,9 @@ impl Images {
     /// The guest range a GPU-written image's content goes back to (its T#'s guest size, else its
     /// span), when `CARD_HASH_MAX` covers it and it is readable.
     fn card_range(img: &Image) -> Option<(u64, u64)> {
-        let len = img.layout.and_then(|t| guest_size(&t)).unwrap_or(if img.span > 0 { img.span } else { img.bytes });
+        // (Its T#'s guest size only: the memory's allocation size reaches past it into memory
+        // the title writes, which made every such baseline 'changed'.)
+        let len = img.layout.and_then(|t| guest_size(&t)).unwrap_or(0);
         (len > 0 && len <= CARD_HASH_MAX && crate::mem::host_readable(img.key.base, len)).then_some((img.key.base, len))
     }
 
@@ -15258,7 +15301,8 @@ impl Images {
         // over any of it, whose bytes are the CPU's now even where they hash as the baseline did
         // (a title streaming the same texture back into a pool address).)
         let newer = self.map.values().any(|o| {
-            let o_end = o.key.base + o.span.max(o.bytes).max(1);
+            // (Another's extent: its T#'s guest size where known, else an upper bound.)
+            let o_end = o.key.base + o.layout.and_then(|t| guest_size(&t)).unwrap_or(o.span.max(o.bytes)).max(1);
             something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
         });
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
@@ -15270,7 +15314,17 @@ impl Images {
         let range = Self::card_range(img);
         let same = bytes_unchanged(base_line, k.base, range.map(|r| r.1));
         if let Some(why) = write_back_refused(newer, kind, bytes, same) {
-            CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
+            // (The first 8 of each reason that could have been written back but for it, named.)
+            if (why == 2 || why == 6) && CARD_WRITE_BACKS[why].fetch_add(1, Relaxed) < 8 {
+                crate::info!(
+                    "images: {:#x} {}x{} {:?}, written by the GPU, dropped without a write-back: {}{}",
+                    k.base, k.width, k.height, k.format,
+                    if why == 2 { "something newer over it" } else { "its guest bytes changed since it became the GPU's" },
+                    if why == 6 && base_line.is_none() { " (no baseline taken)" } else { "" }
+                );
+            } else if why != 2 && why != 6 {
+                CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
+            }
             return;
         }
         let t = t.unwrap();

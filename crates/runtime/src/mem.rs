@@ -1176,21 +1176,41 @@ use ::platform::guestmem::HOST_HOLE_NAME;
 /// fails the reservation as before (status 10 naming the region) instead of the module's load.
 const MODULE_SPAN: u64 = 256 << 20;
 
-/// `HOLE_OCC`'s type for the windows the host refused (`probe_refused`); their base is 0 and
-/// their size the refused windows' total.
+/// `HOLE_OCC`'s type for the windows the host refused (`claim_by_halves`,
+/// `probe_refused_as`); their base is 0 and their size the refused windows' total.
 const HOST_REFUSED: u64 = 1;
 /// At most this many refused windows (1 TiB of 64 MiB windows): more is not a host reservation
 /// but placeholders not working at all.
 const MAX_REFUSED_WINDOWS: usize = 16384;
 
-/// Whether [s, e) (whole windows) can be reserved; the windows of it that cannot are marked in
-/// `MIXED_HOLES` and counted in `refused`. False: more than `MAX_REFUSED_WINDOWS` refused.
-/// Allocates nothing.
-fn probe_refused(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize) -> bool {
-    probe_refused_as(s, e, win, shift, refused, true)
+/// Claims the windows [s, e) as placeholders and keeps what it gets: a run the host refuses is
+/// claimed by halves, down to the single windows it refuses, which are left out (`MIXED_HOLES`). So
+/// one refused place costs its own window and nothing else. The windows refused. Allocates nothing.
+fn claim_by_halves(s: u64, e: u64) -> usize {
+    let win = mixed_window();
+    by_halves(s, e, win, &mut |s, e| vm::reserve_placeholder(s, e - s).is_ok(), &mut |w| {
+        let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
+        MIXED_HOLES[i / 64].fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Relaxed);
+    })
 }
 
-/// `probe_refused` with placeholders (`placeholder`) or plain reservations.
+/// `claim` tried on [s, e), a run of windows of `win` bytes, a run it refuses by halves;
+/// `left_out` gets each single window refused. How many those were.
+fn by_halves(s: u64, e: u64, win: u64, claim: &mut dyn FnMut(u64, u64) -> bool, left_out: &mut dyn FnMut(u64)) -> usize {
+    if s >= e || claim(s, e) {
+        return 0;
+    }
+    if e - s <= win {
+        left_out(s);
+        return 1;
+    }
+    let mid = s + ((e - s) / win / 2).max(1) * win;
+    by_halves(s, mid, win, claim, left_out) + by_halves(mid, e, win, claim, left_out)
+}
+
+/// Whether [s, e) (whole windows) can be reserved, with placeholders (`placeholder`) or plain; the
+/// windows of it that cannot are marked in `MIXED_HOLES` and counted in `refused`. False: more than
+/// `MAX_REFUSED_WINDOWS` refused. Allocates nothing.
 fn probe_refused_as(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize, placeholder: bool) -> bool {
     if s >= e {
         return true;
@@ -1211,7 +1231,7 @@ fn probe_refused_as(s: u64, e: u64, win: u64, shift: u32, refused: &mut usize, p
 }
 
 /// The guest range reserved in pieces (placeholders or plain reservations) around the spans
-/// the host refuses (`probe_refused`), left out as `reserve_around_holes` leaves out held
+/// the host refuses (`probe_refused_as`), left out as `reserve_around_holes` leaves out held
 /// windows; `note_host_holes` enters them in the guest map. False, nothing kept: nothing
 /// refused (the whole range failed for another reason), too much, the main module's place, or
 /// a piece failed. Allocates nothing.
@@ -1257,11 +1277,13 @@ fn mixed_hole(a: u64) -> bool {
     MIXED_HOLES[w / 64].load(std::sync::atomic::Ordering::Acquire) >> (w % 64) & 1 != 0
 }
 
-/// The mixed range reserved in pieces, one placeholder for each run of windows nothing holds
-/// yet, the windows other memory of the process holds left out (`MIXED_HOLES`). False, nothing
-/// kept: nothing held (the whole range failed for another reason), more than
-/// `MAX_HOLE_WINDOWS` windows held, or a piece failed. Allocates nothing (it may run inside the
-/// heap's first allocation).
+/// The mixed range claimed in pieces, one placeholder for each run of windows nothing holds yet,
+/// the windows other memory of the process holds left out (`MIXED_HOLES`). Memory that lands in the
+/// range between the look and the claim costs its own window too (`claim_by_halves`): until
+/// 2026-12-24 it cost the write watching of the whole range (one start of 115 on a Windows PC, 9
+/// frames a second instead of 55 for the session). False, nothing kept: more than
+/// `MAX_HOLE_WINDOWS` windows held or `MAX_REFUSED_WINDOWS` refused, or the main module's place
+/// taken. Allocates nothing (it may run inside the heap's first allocation).
 fn reserve_around_holes() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let win = mixed_window();
@@ -1301,9 +1323,12 @@ fn reserve_around_holes() -> bool {
         }
         addr = end.max(addr + PAGE);
     }
-    // Spans the host refuses although VirtualQuery calls them free (Wine on macOS: the kernel's
-    // own reservation of 63-448 GiB in every Apple silicon process, which Wine does not know
-    // of), found by trial reservations, halving each refused run down to single windows.
+    // (`DS_SIM_LANDS=1`, a test: 64 KiB that land in the range right here.)
+    if env_is("DS_SIM_LANDS", "1") {
+        let _ = vm::reserve(MMAP_BASE + (5 << 30), 0x1_0000);
+    }
+    // (Refused too, although VirtualQuery calls them free: Wine on macOS, the kernel's own
+    // reservation of 63-448 GiB in every Apple silicon process, which Wine does not know of.)
     let mut refused = 0usize;
     let mut w = GUEST_BASE;
     while w < GUEST_END {
@@ -1315,10 +1340,20 @@ fn reserve_around_holes() -> bool {
         while w < GUEST_END && !mixed_hole(w) {
             w += win;
         }
-        if !probe_refused(s, w, win, shift, &mut refused) {
-            clear();
-            return false;
+        refused += claim_by_halves(s, w);
+    }
+    if refused > MAX_REFUSED_WINDOWS || (0..MODULE_SPAN.div_ceil(win)).any(|k| mixed_hole(MODULE_BASE + k * win)) {
+        // (Every window not left out is ours; each piece starts at one, and a release anywhere else
+        // in a piece is refused.)
+        let mut w = GUEST_BASE;
+        while w < GUEST_END {
+            if !mixed_hole(w) {
+                let _ = vm::release(w);
+            }
+            w += win;
         }
+        clear();
+        return false;
     }
     if refused > 0 && occ < 16 {
         HOLE_OCC[3 * occ].store(0, Relaxed);
@@ -1327,35 +1362,6 @@ fn reserve_around_holes() -> bool {
         occ += 1;
     }
     holes += refused;
-    if holes == 0 {
-        return false;
-    }
-    let mut made = [(0u64, 0u64); MAX_HOLE_WINDOWS + 1];
-    let mut n = 0;
-    let mut w = GUEST_BASE;
-    while w < GUEST_END {
-        if mixed_hole(w) {
-            w += win;
-            continue;
-        }
-        let s = w;
-        while w < GUEST_END && !mixed_hole(w) {
-            w += win;
-        }
-        let p = vm::reserve_placeholder(s, w - s);
-        if p.is_err() || n == made.len() {
-            for &(a, _) in &made[..n] {
-                let _ = vm::release(a);
-            }
-            if p.is_ok() {
-                let _ = vm::release(s);
-            }
-            clear();
-            return false;
-        }
-        made[n] = (s, w - s);
-        n += 1;
-    }
     HOLE_COUNT.store(holes, Relaxed);
     HOLE_OCC_N.store(occ, Relaxed);
     true
@@ -2902,6 +2908,25 @@ pub fn arena_cstr(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_the_host_refuses_costs_its_own_window_and_nothing_else() {
+        const W: u64 = 64 << 20;
+        // (Memory at 5.5 windows, landed after the look; and a run of three.)
+        for held in [vec![(5 * W + W / 2, 0x1_0000)], vec![(0, W), (9 * W, 3 * W)], vec![]] {
+            let (mut kept, mut out) = (Vec::new(), Vec::new());
+            let refuses = |s: u64, e: u64| held.iter().any(|&(a, n)| a < e && s < a + n);
+            let n = super::by_halves(0, 100 * W, W, &mut |s, e| { let ok = !refuses(s, e); if ok { kept.push((s, e)); } ok }, &mut |w| out.push(w));
+            let want: Vec<u64> = (0..100).map(|k| k * W).filter(|&w| refuses(w, w + W)).collect();
+            assert_eq!((n, &out), (want.len(), &want));
+            // What was kept and what was left out cover the range once.
+            kept.extend(out.iter().map(|&w| (w, w + W)));
+            kept.sort();
+            assert_eq!(kept.iter().fold(0, |at, &(s, e)| if s == at { e } else { u64::MAX }), 100 * W);
+        }
+        // Everything refused: every window left out, no end without one.
+        assert_eq!(super::by_halves(0, 7 * W, W, &mut |_, _| false, &mut |_| ()), 7);
+    }
 
     /// Record the actual synchronous observer deliveries for a partial replacement, a
     /// protection change and a failed new mapping after unmapping the old pieces.
