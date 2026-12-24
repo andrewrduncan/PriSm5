@@ -3097,15 +3097,38 @@ pub fn gpu_wrote(lo: u64, hi: u64) {
     while a < hi {
         let e = word_end(a, hi);
         if let Some(c) = chunk(a, false) {
-            let (w, m) = (idx(a) / 64, word_mask(a, e));
-            // (Read first: the same pools are placed over and over, by many threads.)
-            if c.ours[w].load(Ordering::Acquire) & m != m {
-                c.ours[w].fetch_or(m, Ordering::AcqRel);
-                c.changed();
-            }
+            mark_ours(c, idx(a) / 64, word_mask(a, e));
         }
         a = e;
     }
+}
+
+/// Pages `m` of word `w` of chunk `c` marked GPU-written (`gpu_wrote`).
+#[inline]
+fn mark_ours(c: &Chunk, w: usize, m: u64) {
+    // (Read first: the same pools are placed over and over, by many threads.)
+    if c.ours[w].load(Ordering::Acquire) & m != m {
+        c.ours[w].fetch_or(m, Ordering::AcqRel);
+        // (The word's generation too: a memo's answer for a range it only reads, given before this
+        // GPU write was placed, stands no longer, as after a CPU write found: `Exec::fe2_place_memo`,
+        // its answers across batches above all.)
+        c.wgen[w].fetch_add(1, Ordering::AcqRel);
+        c.changed();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_gpu_write_placed_moves_the_word_generation_once() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    let g = |w: usize| c.wgen[w].load(Ordering::Acquire);
+    let (g1, g2) = (g(1), g(2));
+    mark_ours(c, 1, 0x30);
+    assert_eq!((g(1), g(2)), (g1 + 1, g2), "its word, no other");
+    mark_ours(c, 1, 0x10);
+    assert_eq!(g(1), g1 + 1, "pages already GPU-written: no change");
+    mark_ours(c, 1, 0x50);
+    assert_eq!(g(1), g1 + 2, "a page newly GPU-written");
 }
 
 /// `mirror_pages`' takes while profiling: pages valid, of them placed for GPU writes, marked GPU-written, neither; pages found
