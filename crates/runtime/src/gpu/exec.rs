@@ -23432,7 +23432,7 @@ impl Exec {
     fn reload_on_gpu(&mut self, keys: &[super::images::ImageKey]) -> bool {
         // (A parallel recorder's earlier neighbours may still be recording uses of the image: it
         // stops at the drain, and the reload is done in order.)
-        if self.held || self.deferred || super::tune::image_reload_gpu() == 0 || !super::fe2::on() || super::homes::any() {
+        if self.held || self.deferred || super::tune::image_reload_gpu() == 0 || !(super::fe2::on() || cfg!(gpu_metal)) || super::homes::any() {
             return false;
         }
         let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
@@ -23443,9 +23443,19 @@ impl Exec {
         let mut from = Vec::with_capacity(list.len());
         let mut need = [0; 3];
         for r in &list {
-            match self.fe2_place(r.base, r.size, false) {
-                Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
-                _ => return false,
+            if !super::fe2::on() {
+                // (Metal, without front end 2: the bytes where the GPU reads guest memory, its
+                // import, which earlier work's stores reached in place; no home, checked above.
+                // No page counters either, so every reload is unconditional, as after a drain.)
+                match span(r.base, r.size) {
+                    Some((buf, start, end)) if end >= r.base + r.size => from.push((buf, r.base - start)),
+                    _ => return false,
+                }
+            } else {
+                match self.fe2_place(r.base, r.size, false) {
+                    Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
+                    _ => return false,
+                }
             }
             let (t, l) = r.buffer_sizes();
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
