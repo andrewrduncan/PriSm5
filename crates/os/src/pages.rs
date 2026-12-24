@@ -8,7 +8,9 @@ use crate::app::{App, Screen};
 use crate::config::saves_in_games;
 use crate::jobs;
 use crate::menu::{Kind, Page, Row};
+use dsconfig::advanced::{self, Setting};
 use dsconfig::panel_button::PanelButton;
+use dsconfig::paths::Paths;
 use eframe::egui;
 use setup_core::install::{self as inst, Format};
 use setup_core::saves as sv;
@@ -44,6 +46,38 @@ fn screen_size(ctx: &egui::Context) -> Option<(u32, u32)> {
         let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
         (w > 0 && h > 0).then_some((w, h))
     })
+}
+
+/// Settings' Advanced section (`dsconfig::advanced`): the switch that shows it, and while it is
+/// on, a row of choices for each of `settings` (this system's, `advanced::here`; Automatic first,
+/// the one in use chosen) with its sentence under it, when a change takes effect, and Reset all.
+/// Nothing here names a setting: a new one in the catalogue is a new row.
+fn advanced_rows(on: bool, settings: &[&Setting], paths: &Paths) -> Vec<Row> {
+    let mut rows = vec![Row::toggle("advanced", "Show advanced settings", on)];
+    if !on {
+        return rows;
+    }
+    rows.push(Row::heading("Advanced"));
+    if settings.is_empty() {
+        rows.push(Row::info("There are no advanced settings on this system.", ""));
+        return rows;
+    }
+    rows.push(Row::info(advanced::TAKES_EFFECT, ""));
+    for (i, s) in settings.iter().enumerate() {
+        let options = s.options();
+        let chosen = s.chosen(paths);
+        let at = options.iter().position(|(k, _)| *k == chosen).unwrap_or(0);
+        rows.push(Row::choice("advanced-setting", s.name, options.into_iter().map(|(_, l)| l).collect(), at).arg(i));
+        rows.push(Row::info(s.about, ""));
+    }
+    let any = settings.iter().any(|s| s.chosen(paths).is_some());
+    rows.push(Row::action("advanced-reset", "Reset all to Automatic").enabled(any));
+    rows
+}
+
+/// Every advanced setting of `settings` back to Automatic; the ones that could not be, with why.
+fn reset_advanced(settings: &[&Setting], paths: &Paths) -> Vec<String> {
+    settings.iter().filter(|s| s.chosen(paths).is_some()).filter_map(|s| s.choose(paths, None).err().map(|e| format!("{}: {e}", s.name))).collect()
 }
 
 /// The values of a row of choices and the one in use; a value not among them (written elsewhere)
@@ -535,6 +569,7 @@ impl App {
         rows.push(Row::action("open-logs", "Open logs"));
         rows.push(Row::action("rescan", "Look for games again"));
         rows.extend(self.windows_settings_rows());
+        rows.extend(advanced_rows(self.cfg.advanced, &advanced::here().collect::<Vec<_>>(), &self.paths));
         rows.push(Row::action("quit", "Quit PriSm5"));
         Page { title: "Settings".into(), note: Some(format!("PriSm5 {}. Not affiliated with Sony Interactive Entertainment.", crate::VERSION)), rows }
     }
@@ -862,6 +897,10 @@ impl App {
             }
             "computer" => self.go(Screen::Computer),
             "open-logs" => self.open_logs(),
+            "advanced-reset" => {
+                let failed = reset_advanced(&advanced::here().collect::<Vec<_>>(), &self.paths);
+                self.toast(if failed.is_empty() { format!("Advanced settings are Automatic again. {}", advanced::TAKES_EFFECT) } else { format!("Could not reset: {}", failed.join("; ")) });
+            }
             "rescan" => {
                 self.rescan(ctx);
                 self.screen = Screen::Home;
@@ -881,6 +920,14 @@ impl App {
             "update-channel" => self.update_choose_channel(at, ctx),
             // (Steam's overlay and Xbox Game Bar may also take the PS / Guide button: View + Menu
             // only keeps the game's panel off it.)
+            // (The row's `arg`: its setting's place in `advanced::here`, as `advanced_rows` made it.)
+            "advanced-setting" => {
+                let Some(s) = advanced::here().nth(row.arg) else { return };
+                let Some((key, _)) = s.options().get(at).cloned() else { return };
+                if let Err(e) = s.choose(&self.paths, key) {
+                    self.toast(format!("Could not keep the choice for {}: {e}", s.name));
+                }
+            }
             "panel-button" => {
                 self.cfg.panel_button = PanelButton::ALL[at.min(PanelButton::ALL.len() - 1)];
                 self.save_cfg();
@@ -936,6 +983,10 @@ impl App {
             "addons" => self.set_addons(on),
             "fullscreen" => {
                 self.cfg.fullscreen = on;
+                self.save_cfg();
+            }
+            "advanced" => {
+                self.cfg.advanced = on;
                 self.save_cfg();
             }
             "update-auto" => self.update_toggle_auto(on),
@@ -1010,4 +1061,68 @@ pub struct SavesView {
     pub folder: PathBuf,
     pub saves: Vec<sv::Save>,
     pub backups: Vec<sv::Backup>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsconfig::advanced::Choice;
+    use dsconfig::paths::Layout;
+
+    static FIRST: Setting = Setting {
+        id: "first_test",
+        name: "First",
+        about: "The first.",
+        choices: &[Choice { key: "a", label: "A" }, Choice { key: "b", label: "B" }],
+        automatic: "a",
+        systems: &["windows", "linux", "macos"],
+    };
+    static SECOND: Setting = Setting { id: "second_test", name: "Second", about: "The second.", choices: &[Choice { key: "x", label: "X" }], automatic: "x", systems: &["windows", "linux", "macos"] };
+
+    fn folders(name: &str) -> (Paths, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("prism5-os-advanced-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Paths { layout: Layout::Portable, exe_dir: dir.clone(), user: dir.join("user"), cache: dir.join("cache"), root: None }, dir)
+    }
+
+    fn chosen_at(r: &Row) -> (&str, Vec<String>, usize) {
+        match &r.kind {
+            Kind::Choice(o, at) => (r.label.as_str(), o.clone(), *at),
+            k => panic!("{k:?}"),
+        }
+    }
+
+    /// Off: the switch alone. On: every setting given, Automatic first and in use until one is
+    /// chosen, its sentence under it, when changes take effect said once, and Reset all.
+    #[test]
+    fn the_advanced_section_follows_the_settings_list() {
+        let (p, dir) = folders("rows");
+        let list = [&FIRST, &SECOND];
+        assert_eq!(advanced_rows(false, &list, &p), [Row::toggle("advanced", "Show advanced settings", false)]);
+        let rows = advanced_rows(true, &list, &p);
+        assert_eq!(rows.iter().filter(|r| r.label == advanced::TAKES_EFFECT).count(), 1);
+        let settings: Vec<&Row> = rows.iter().filter(|r| r.id == "advanced-setting").collect();
+        assert_eq!(settings.iter().map(|r| r.arg).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(chosen_at(settings[0]), ("First", vec!["Automatic (A)".into(), "A".into(), "B".into()], 0));
+        assert!(rows.iter().any(|r| r.label == "The second."));
+        let reset = |rows: &[Row]| rows.iter().find(|r| r.id == "advanced-reset").unwrap().enabled;
+        assert!(!reset(&rows), "nothing chosen: nothing to reset");
+
+        FIRST.choose(&p, Some("b")).unwrap();
+        let rows = advanced_rows(true, &list, &p);
+        assert_eq!(chosen_at(rows.iter().find(|r| r.id == "advanced-setting").unwrap()).2, 2);
+        assert!(reset(&rows));
+        assert!(reset_advanced(&list, &p).is_empty());
+        assert_eq!(FIRST.chosen(&p), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A system no setting is read on says so instead of an empty section.
+    #[test]
+    fn no_settings_here_is_said() {
+        let (p, _) = folders("none");
+        let rows = advanced_rows(true, &[], &p);
+        assert!(rows.iter().any(|r| r.label.starts_with("There are no advanced settings")));
+        assert!(!rows.iter().any(|r| r.id == "advanced-reset"));
+    }
 }
