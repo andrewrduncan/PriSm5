@@ -289,7 +289,7 @@ pub mod tune {
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -809,6 +809,7 @@ pub mod tune {
     /// Pointer chains numbered by their plan node on each thread and their values kept by number
     /// within a stage preparation (`shaders::chain_number`, #21): 0 off, 1 on, 2 on and every
     /// value taken by number also resolved the old way and compared (checked; diagnosis). Live.
+    /// On by default since NBA's PC check: 0 of 394 M values differed, 2.41 -> 4.59 fps.
     #[inline]
     pub fn chain_numbers() -> u64 {
         get(CHAIN_NUMBERS)

@@ -760,7 +760,7 @@ mod chain_numbers_tests {
         let (old, slow) = resolve(0);
         let (new, fast) = resolve(1);
         let (checked, _) = resolve(2);
-        assert!(crate::gpu::tune::set("chain_numbers", 0));
+        assert!(crate::gpu::tune::set("chain_numbers", 1));
         assert_eq!(old, new);
         assert_eq!(old, checked);
         assert!(old[0][0].is_some());
@@ -780,7 +780,7 @@ mod chain_numbers_tests {
         assert!(rd.ptr(&many[0], &user).is_some());
         assert!(super::CHAIN_NUMBERS.with(|c| c.borrow().by_node.len()) < super::CHAIN_NODES_KEPT);
         assert!(super::CHAIN_NUMBERS.with(|c| c.borrow().epoch) != epoch);
-        assert!(crate::gpu::tune::set("chain_numbers", 0));
+        assert!(crate::gpu::tune::set("chain_numbers", 1));
         eprintln!("64 preparations resolving one 64-leaf chain named by 300 nodes: old way {slow:?}, numbered {fast:?}");
         assert!(fast * 4 < slow, "old {slow:?}, numbered {fast:?}");
     }
