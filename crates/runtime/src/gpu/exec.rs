@@ -12427,13 +12427,61 @@ static INFLIGHT: RangeLog = RangeLog::new(&INFLIGHT_SPAN);
 /// Batch-start copies refused because another queue's unfinished batch writes their range
 /// (`Exec::pre_copy`).
 pub static PRE_INFLIGHT_REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Batch-start copies refused because GPU work writes their pages (`GPU_PAGES`).
-pub static PRE_GPU_PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Batch-start copies refused because a batch not submitted yet writes their range (`OpenWrites`).
+pub static PRE_OPEN_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// The 4 KiB pages of [GPU_PAGES_LO, GPU_PAGES_HI) any queue's GPU work writes, marked when the
-/// write is recorded (`Exec::note_write`), so before its batch is submitted: batch-start copies
-/// (`Exec::pre_copy`) leave them to be read in place, where the GPU's ordering holds. Never
-/// cleared (the title's GPU-written buffers are written again each frame).
+/// Writes recorded and not submitted yet, of every executor: each batch being recorded or closed
+/// (`Exec::open_writes_now`). A batch-start copy (`Exec::pre_copy`) of memory in them would run
+/// before such a write or beside it, whatever the title's order: the buffer is read in place, where
+/// the GPU's ordering holds. From its submission on a write is in `INFLIGHT`, noted there before it
+/// leaves here: who asks both asks here first.
+#[derive(Default)]
+struct OpenWrites {
+    any: std::sync::atomic::AtomicBool,
+    ranges: Mutex<super::ranges::Ranges>,
+}
+static EXEC_OPEN_WRITES: parking_lot::RwLock<Vec<std::sync::Weak<OpenWrites>>> = parking_lot::RwLock::new(Vec::new());
+
+impl OpenWrites {
+    /// One more executor's, asked by all until it is dropped.
+    fn listed() -> std::sync::Arc<OpenWrites> {
+        let o = std::sync::Arc::new(OpenWrites::default());
+        let mut l = EXEC_OPEN_WRITES.write();
+        l.retain(|w| w.strong_count() > 0);
+        l.push(std::sync::Arc::downgrade(&o));
+        o
+    }
+
+    fn add(&self, a: u64, n: u64) {
+        if n != 0 {
+            self.ranges.lock().insert(a, n);
+            self.any.store(true, Ordering::Release);
+        }
+    }
+
+    /// These and no others are open from now on.
+    fn set<'a>(&self, open: impl Iterator<Item = &'a super::ranges::Ranges>) {
+        let mut g = self.ranges.lock();
+        g.clear();
+        for r in open {
+            g.extend(r);
+        }
+        self.any.store(!g.is_empty(), Ordering::Release);
+    }
+
+    fn overlaps(&self, a: u64, n: u64) -> bool {
+        self.any.load(Ordering::Acquire) && self.ranges.lock().overlaps(a, n)
+    }
+}
+
+/// Whether a batch not submitted yet, any executor's, writes [a, a+n).
+fn written_by_open_batch(a: u64, n: u64) -> bool {
+    EXEC_OPEN_WRITES.read().iter().filter_map(|w| w.upgrade()).any(|o| o.overlaps(a, n))
+}
+
+/// The 4 KiB pages of [GPU_PAGES_LO, GPU_PAGES_HI), where guest memory lies on macOS, any queue's
+/// GPU work has written, marked when the write is recorded (`Exec::note_write`) and never cleared
+/// (diagnosis: `gpu_written_pages`; until 2026-12-24 `Exec::pre_copy` asked it, `OpenWrites` now).
 struct GpuPages([AtomicU64; GPU_PAGES_WORDS]);
 const GPU_PAGES_LO: u64 = 0x70_0000_0000;
 const GPU_PAGES_HI: u64 = 0x74_0000_0000;
@@ -12486,13 +12534,34 @@ impl GpuPages {
         let marked = Self::word_masks(p0, p1).map(|(w, m)| (self.0[w].load(Ordering::Acquire) & m).count_ones() as u64).sum();
         (marked, p1 - p0 + 1)
     }
+}
+#[cfg(test)]
+mod open_writes_tests {
+    use super::{written_by_open_batch, OpenWrites};
+    use crate::gpu::ranges::Ranges;
 
-    fn any(&self, a: u64, n: u64) -> bool {
-        let Some((p0, p1)) = Self::pages(a, n) else { return false };
-        if super::record_opts::page_words() {
-            return Self::word_masks(p0, p1).any(|(w, m)| self.0[w].load(Ordering::Acquire) & m != 0);
+    /// A write is seen from its recording to its submission, by every executor and wherever guest
+    /// memory lies; one that a second batch still open makes too stays.
+    #[test]
+    fn a_write_is_open_from_its_recording_to_its_submission() {
+        let (x, y) = (OpenWrites::listed(), OpenWrites::listed());
+        for a in [0x3_1234_0000u64, 0x72_1234_0000, 0x400_1234_0000, 0x801_1234_0000] {
+            assert!(!written_by_open_batch(a, 0x1000), "{a:#x}");
+            x.add(a, 0x100);
+            assert!(written_by_open_batch(a + 0xff, 1) && !written_by_open_batch(a + 0x100, 0x1000), "{a:#x}");
+            let mut second = Ranges::default();
+            second.insert(a, 0x10);
+            x.set([&second].into_iter());
+            assert!(written_by_open_batch(a, 4) && !written_by_open_batch(a + 0x10, 0x100), "{a:#x}");
+            y.add(a, 4);
+            x.set(std::iter::empty());
+            assert!(written_by_open_batch(a, 4), "another executor's, {a:#x}");
+            y.set(std::iter::empty());
+            assert!(!written_by_open_batch(a, 0x1000), "{a:#x}");
         }
-        (p0..=p1).any(|p| self.0[(p >> 6) as usize].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+        y.add(0x801_1234_0000, 4);
+        drop(y);
+        assert!(!written_by_open_batch(0x801_1234_0000, 4), "gone with its executor");
     }
 }
 #[cfg(test)]
@@ -17834,6 +17903,8 @@ pub struct Exec {
     draw_run: Option<draw::DrawRun>,
     /// Race checks of the batch being recorded (`tune race_checks`).
     race_pending: Vec<RaceCheck>,
+    /// Its writes not submitted yet, for the other executors.
+    open_writes: std::sync::Arc<OpenWrites>,
     race_id: u64,
     race_name: std::sync::Arc<str>,
     /// Forwarded copies recorded into the batch being recorded (`gpu::forward`).
@@ -19673,6 +19744,7 @@ impl Exec {
                 last_draw_where: (None, None),
                 draw_run: None,
                 race_pending: Vec::new(),
+                open_writes: OpenWrites::listed(),
                 race_id: RACE_IDS.fetch_add(1, Ordering::Relaxed),
                 race_name: name.into(),
                 forward_ids: Vec::new(),
@@ -20620,6 +20692,7 @@ impl Exec {
             note_race_writes(seq, &writes);
             self.clear_open_writes(None);
         }
+        self.open_writes_now();
         st.mark(8);
         for (a, v, n) in std::mem::take(&mut self.pending_promises) {
             super::cp::promise(seq, a, v, n, false, self.promise_view());
@@ -20684,6 +20757,7 @@ impl Exec {
             self.clear_open_writes(None);
         }
         self.pending.clear();
+        self.open_writes_now();
         self.pending_log.clear();
         self.pending_promises.clear();
         self.shared_pending.clear();
@@ -22798,6 +22872,16 @@ impl Exec {
         if pending || CP_WRITES.latest(&r).is_some() {
             return None;
         }
+        // Nor while any queue's batch writes it that is recorded and not submitted yet: this one may
+        // start before it (the deformers' output was still copied stale for a few seconds after a
+        // load with only the check below). Asked before it: see `OpenWrites`.
+        if written_by_open_batch(base, size) {
+            let k = PRE_OPEN_REFUSED.fetch_add(1, Ordering::Relaxed);
+            if k < 8 {
+                crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: a batch not submitted yet writes it", self.name);
+            }
+            return None;
+        }
         // And while another queue's submitted batch that writes it is unfinished: the copy is
         // made when this batch starts, which can be before that work completes (the title's
         // character deformers run on a compute queue and the graphics queue's copies of their
@@ -22808,16 +22892,6 @@ impl Exec {
             let k = PRE_INFLIGHT_REFUSED.fetch_add(1, Ordering::Relaxed);
             if k < 8 {
                 crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: another queue's unfinished batch writes it", self.name);
-            }
-            return None;
-        }
-        // Nor memory any queue's GPU work writes, recorded or not yet submitted (`GpuPages`):
-        // its batch may not be submitted when this one starts (the deformers' output was still
-        // copied stale for a few seconds after a load with only the check above).
-        if GPU_PAGES.any(base, size) {
-            let k = PRE_GPU_PAGES_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if k < 8 {
-                crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: GPU work writes it", self.name);
             }
             return None;
         }
@@ -25347,6 +25421,7 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        self.open_writes.add(a, n);
         if super::parstale::on() && (self.deferred || self.par_writes.is_some()) && self.stale_writes.len() < 1 << 14 {
             self.stale_writes.push((a, n, self.noting));
         }
@@ -26646,6 +26721,12 @@ impl Exec {
         }
     }
 
+    /// What it has still open is told to the other executors: after a submission, whose writes are
+    /// in `INFLIGHT` by then, and after batches dropped.
+    fn open_writes_now(&self) {
+        self.open_writes.set(self.closed.iter().map(|b| &b.writes).chain(std::iter::once(&self.pending)));
+    }
+
     /// Diagnosis: this executor's writes went to the device (or were dropped).
     fn clear_open_writes(&self, which: Option<&super::ranges::Ranges>) {
         let mut g = OPEN_WRITES.lock();
@@ -27585,6 +27666,7 @@ impl Exec {
             self.last_seq = seq;
             last = Some(seq);
         }
+        self.open_writes_now();
         // (A worker's: its next chunks find none of these open.)
         if self.par_worker && !self.held {
             self.held_promises.clear();
@@ -27627,6 +27709,7 @@ impl Exec {
             s.kept.clear();
             s.seq = 0;
         }
+        self.open_writes_now();
     }
 
     /// Closes the batch being recorded (a deferred executor at the end of
@@ -27656,6 +27739,7 @@ impl Exec {
             s.kept.clear();
             s.seq = 0;
         }
+        self.open_writes_now();
         self.held_promises.clear();
         if !self.recording {
             self.open_gen.none_left();
@@ -29592,6 +29676,7 @@ impl Exec {
                 self.forward_ids.extend(super::forward::claimed(addr, b, n));
                 GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
+                self.open_writes.add(b, n);
                 self.note_since(b, n);
             }
             NOTES_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -31107,6 +31192,7 @@ impl Exec {
                 }
                 GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
+                self.open_writes.add(b, n);
                 self.note_since(b, n);
                 if verify::enabled() {
                     self.pending_log.push((b, n));
