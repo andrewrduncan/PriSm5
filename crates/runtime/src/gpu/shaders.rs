@@ -5051,6 +5051,79 @@ fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, us
 
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    if !ps_cost_on() {
+        return prepare_ps_timed(cp);
+    }
+    let t = std::time::Instant::now();
+    let r = prepare_ps_timed(cp);
+    ps_cost_note(cp, t.elapsed().as_nanos() as u64, r.as_ref().ok());
+    r
+}
+
+/// `DS_PS_COST=1` (diagnosis, #21): pixel stage preparations by program and by the kind of
+/// thread that made them (the graphics command processor `gpu-gfx`, its parallel workers
+/// `gpu-gfx-par*`, others): [count, ns, words read, read ranges, resources, image tables];
+/// the profile report's top programs (`ps_cost_line`).
+static PS_COST: Mutex<Option<HashMap<(u64, u8), [u64; 6]>>> = Mutex::new(None);
+
+fn ps_cost_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PS_COST").ok().as_deref() == Some("1"))
+}
+
+fn ps_cost_note<R: RegRead + ?Sized>(cp: &R, ns: u64, p: Option<&Prepared>) {
+    let kind = CP_KIND.with(|k| {
+        *k.get_or_init(|| {
+            let n = crate::log::thread_name();
+            if n == "gpu-gfx" { 0 } else if n.starts_with("gpu-gfx-par") { 1 } else { 2 }
+        })
+    });
+    let addr = ((cp.sh(PS_PGM_LO) as u64) | ((cp.sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+    let mut g = PS_COST.lock();
+    let e = g.get_or_insert_with(Default::default).entry((addr, kind)).or_default();
+    e[0] += 1;
+    e[1] += ns;
+    if let Some(p) = p {
+        e[2] += p.words.len() as u64;
+        e[3] += p.reads.len() as u64;
+        e[4] += p.resources.len() as u64;
+        e[5] += p.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count() as u64;
+    }
+}
+
+std::thread_local! {
+    static CP_KIND: std::cell::OnceCell<u8> = const { std::cell::OnceCell::new() };
+}
+
+/// Empties `PS_COST` (a profile reset).
+pub fn ps_cost_reset() {
+    *PS_COST.lock() = None;
+}
+
+/// The 16 programs whose pixel preparations took the most time on the graphics command
+/// processor, and the 8 most on its workers, with both kinds' figures for each ("" when off).
+pub fn ps_cost_line() -> String {
+    let g = PS_COST.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    use std::fmt::Write;
+    let mut out = String::new();
+    let all: [u64; 3] = std::array::from_fn(|k| m.iter().filter(|((_, kind), _)| *kind as usize == k).map(|(_, v)| v[1]).sum());
+    let _ = writeln!(out, "    pixel preparations by program (`DS_PS_COST`): ms in all on the graphics CP {}, its workers {}, others {}", all[0] / 1_000_000, all[1] / 1_000_000, all[2] / 1_000_000);
+    let fig = |addr: u64, kind: u8| match m.get(&(addr, kind)) {
+        Some(v) if v[0] != 0 => format!("{} × {:.1} us ({:.0} words in {:.0} ranges, {:.1} resources, {:.1} image tables)", v[0], v[1] as f64 / v[0] as f64 / 1000.0, v[2] as f64 / v[0] as f64, v[3] as f64 / v[0] as f64, v[4] as f64 / v[0] as f64, v[5] as f64 / v[0] as f64),
+        _ => "-".into(),
+    };
+    for (kind, n, name) in [(0u8, 16, "graphics CP"), (1, 8, "workers")] {
+        let mut v: Vec<_> = m.iter().filter(|((_, k), _)| *k == kind).map(|((a, _), v)| (*a, v[1])).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        for (a, ns) in v.into_iter().take(n) {
+            let _ = writeln!(out, "      most on the {name}: ps {a:#x}, {} ms: CP {}; workers {}", ns / 1_000_000, fig(a, 0), fig(a, 1));
+        }
+    }
+    out
+}
+
+fn prepare_ps_timed<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     VERTEX_WORDS_OF.with(|c| c.set(0));
     match prepare_ps_once(cp) {
         // (Its plan was made just now: `vertex_words` knows it from here on.)

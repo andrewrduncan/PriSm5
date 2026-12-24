@@ -4262,6 +4262,7 @@ pub fn start_profiler() {
 /// Clears the samples and dispatch timings (`profile reset` control command).
 pub fn reset_profile() {
     shaders::chain_stats_reset();
+    shaders::ps_cost_reset();
     #[cfg(gpu_metal)]
     exec::draw::reset_draw_cache_stats();
     crate::displayclock::reset_cadence();
@@ -4332,6 +4333,7 @@ pub fn profile_report() -> String {
     s.push_str(&images::tsharp_diff_line());
     s.push_str(&shaders::prep_memo_line());
     s.push_str(&shaders::chain_numbers_line());
+    s.push_str(&shaders::ps_cost_line());
     s.push_str(&fe3_probe::line(exec::profile_flips()));
     s.push_str(&cp::wait_stats());
     s.push_str(&cp::classes_line());
