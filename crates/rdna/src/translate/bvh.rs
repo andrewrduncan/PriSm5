@@ -53,6 +53,17 @@ pub(crate) fn paths() -> u32 {
     *PATHS.get_or_init(|| std::env::var("DS_RT_PATHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
 }
 
+/// The tree's size checked in the arithmetic (`DS_BVH_SIZE`): 1 counts the box tests whose node,
+/// or a child they return, lies past the size the descriptor gives (words 2 and 3, 42 bits of
+/// 64-byte nodes less one), and the first such in the page table's feedback words
+/// (`PT_TREE_OUT`); 2 also answers "nothing hit" for a node past it, as a fetch the hardware bounds
+/// by that size would (RADV gives its own descriptors the whole address space as their size so
+/// that no node lies past it). 0: neither (the default; programs keep their keys).
+pub(crate) fn size_mode() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("DS_BVH_SIZE").ok().and_then(|v| v.trim().parse().ok()).filter(|m| *m <= 2).unwrap_or(0))
+}
+
 /// Whether a leaf entry that is not there ends its list (`DS_BVH_LIST_END=1`). GTA VI's leaves are
 /// lists of 8 bytes an entry, a node pointer and a word whose top bit marks the last. A ray in a
 /// tree that is not mapped, or sent outside its own by a damaged child pointer, onto memory that
@@ -178,14 +189,104 @@ pub(super) fn intersect(tr: &mut T, ins: &Inst) -> R<()> {
     // (A lane that is off asks for a kind that reads nothing; its registers stay as they are.)
     let act = tr.active()?;
     let kind = e(tr.b.select(u, None, act, kind, k7))?;
+    // The tree's size (`size_mode`): the bytes past the base its nodes may lie in.
+    let size = if size_mode() != 0 && !tr.spec.bvh_hw && !tr.spec.pt_linear {
+        let w2 = tr.sreg(sr + 2)?;
+        let k10 = tr.u(10);
+        let hi = e(tr.b.bit_field_u_extract(u, None, w3, z, k10))?;
+        let n = wide_of(tr, w2, hi, 0)?;
+        let one64 = tr.u64c(1);
+        let n = e(tr.b.i_add(u64t, None, n, one64))?;
+        let six = tr.u64c(6);
+        let limit = e(tr.b.shift_left_logical(u64t, None, n, six))?;
+        let past = e(tr.b.u_greater_than_equal(b, None, off, limit))?;
+        Some((limit, past))
+    } else {
+        None
+    };
+    let kind_asked = kind;
+    let kind = match size {
+        Some((_, past)) if size_mode() == 2 => e(tr.b.select(u, None, past, k7, kind))?,
+        _ => kind,
+    };
     let call = Call { addr, kind, extent, origin, dir, inv, sorted, weights };
     let r = if tr.spec.bvh_hw { hardware(tr, &call, w1, w3)? } else { arithmetic(tr, &call)? };
+    if let Some((limit, past)) = size {
+        note_out_of_tree(tr, act, kind_asked, off, past, limit, r, base)?;
+    }
     let vd = ins.vdst() as u32;
     for k in 0..4 {
         let c = e(tr.b.composite_extract(u, None, r, [k]))?;
         tr.set_vreg(vd + k, c)?;
     }
     Ok(())
+}
+
+/// `size_mode`: counts a box test whose node lies past the tree's size (`past`), or that returns a
+/// child past it, and records the first in the page table's feedback words (`PT_TREE_OUT`: a
+/// count; the node's offset in the tree; the child pointer, or the node's own kind for a node
+/// past the size, with bit 63 set; the tree's base).
+#[allow(clippy::too_many_arguments)]
+fn note_out_of_tree(tr: &mut T, act: Word, kind: Word, off: Word, past: Word, limit: Word, r: Word, base: Word) -> R<()> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (k4, k5, miss, m7) = (tr.u(4), tr.u(5), tr.u(MISS), tr.u(!7));
+    let is4 = e(tr.b.i_equal(b, None, kind, k4))?;
+    let is5 = e(tr.b.i_equal(b, None, kind, k5))?;
+    let is_box = e(tr.b.logical_or(b, None, is4, is5))?;
+    // (The first child past the size, in the order returned.)
+    let mut out_child = tr.u64c(0);
+    let mut any = e(tr.b.logical_and(b, None, act, past))?;
+    let three = tr.u64c(3);
+    for k in (0..4).rev() {
+        let c = e(tr.b.composite_extract(u, None, r, [k]))?;
+        let there = e(tr.b.i_not_equal(b, None, c, miss))?;
+        let at = e(tr.b.bitwise_and(u, None, c, m7))?;
+        let at = e(tr.b.u_convert(u64t, None, at))?;
+        let at = e(tr.b.shift_left_logical(u64t, None, at, three))?;
+        let beyond = e(tr.b.u_greater_than_equal(b, None, at, limit))?;
+        let hit = e(tr.b.logical_and(b, None, there, beyond))?;
+        let hit = e(tr.b.logical_and(b, None, hit, is_box))?;
+        let hit = e(tr.b.logical_and(b, None, hit, act))?;
+        let c64 = e(tr.b.u_convert(u64t, None, c))?;
+        out_child = e(tr.b.select(u64t, None, hit, c64, out_child))?;
+        any = e(tr.b.logical_or(b, None, any, hit))?;
+    }
+    // (A node past the size: its own kind, marked.)
+    let k64 = e(tr.b.u_convert(u64t, None, kind))?;
+    let mark = tr.u64c(1 << 63);
+    let own = e(tr.b.bitwise_or(u64t, None, k64, mark))?;
+    let what = e(tr.b.select(u64t, None, past, own, out_child))?;
+    let pt = page_table(tr)?;
+    tr.guarded(any, &mut |tr| {
+        let (u, u64t) = (tr.t.u32, tr.t.u64);
+        let fo = tr.u64c(crate::translate::PT_FEEDBACK);
+        let fa = e(tr.b.i_add(u64t, None, pt, fo))?;
+        let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+        let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        let fp = e(tr.b.convert_u_to_ptr(p64, None, fa))?;
+        let (ma, ops) = aligned(8);
+        let fb = e(tr.b.load(u64t, None, fp, ma, ops))?;
+        let at = |tr: &mut T, k: u64| -> R<Word> {
+            let ko = tr.u64c(crate::translate::PT_TREE_OUT + k);
+            e(tr.b.i_add(tr.t.u64, None, fb, ko))
+        };
+        let ca = at(tr, 0)?;
+        let cp = e(tr.b.convert_u_to_ptr(p32, None, ca))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let (sem, one, zero) = (tr.u(0), tr.u(1), tr.u(0));
+        let was = e(tr.b.atomic_i_add(u, None, cp, scope, sem, one))?;
+        let boolt = tr.t.bool_;
+        let first = e(tr.b.i_equal(boolt, None, was, zero))?;
+        tr.guarded(first, &mut |tr| {
+            for (k, v) in [(8u64, off), (16, what), (24, base)] {
+                let a = at(tr, k)?;
+                let p = e(tr.b.convert_u_to_ptr(p64, None, a))?;
+                let (ma, ops) = aligned(8);
+                ok(tr.b.store(p, v, ma, ops))?;
+            }
+            Ok(())
+        })
+    })
 }
 
 /// One instruction's operands: the node's guest address and kind, the ray, and the descriptor's

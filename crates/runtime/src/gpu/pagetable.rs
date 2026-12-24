@@ -24,7 +24,7 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_TREE_OUT, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -861,6 +861,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
 /// guest address.
 pub fn misses() -> (u32, u64) {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return (0, 0) };
+    note_tree_out();
     // SAFETY: host-visible words the shaders update atomically.
     unsafe {
         let n = std::ptr::read_volatile(t.feedback);
@@ -868,6 +869,29 @@ pub fn misses() -> (u32, u64) {
         let hi = std::ptr::read_volatile(t.feedback.add(3)) as u64;
         (n, lo | hi << 32)
     }
+}
+
+/// Box tests that met a node past their tree's size (`DS_BVH_SIZE`, `PT_TREE_OUT`): the count,
+/// and the first one's node offset in its tree, child pointer (or the node's own kind with bit
+/// 63, a node itself past the size) and tree base.
+pub fn tree_out() -> Option<(u32, u64, u64, u64)> {
+    let t = TABLE.get().and_then(|t| t.as_ref())?;
+    let w = |k: u64| unsafe { std::ptr::read_volatile(t.feedback.add(((PT_TREE_OUT + k) / 4) as usize)) as u64 | (std::ptr::read_volatile(t.feedback.add(((PT_TREE_OUT + k) / 4 + 1) as usize)) as u64) << 32 };
+    // SAFETY: host-visible words the shaders update atomically.
+    let n = unsafe { std::ptr::read_volatile(t.feedback.add((PT_TREE_OUT / 4) as usize)) };
+    (n != 0).then(|| (n, w(8), w(16), w(24)))
+}
+
+/// Says the first box test past its tree's size once (`tree_out`).
+fn note_tree_out() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some((n, off, what, base)) = tree_out() else { return };
+    SAID.store(true, Ordering::Relaxed);
+    let what = if what >> 63 != 0 { format!("the node itself lies past it (kind {})", what & 7) } else { format!("it returned the child {what:#x} (offset {:#x}, kind {})", (what & !7) << 3, what & 7) };
+    crate::warn!("gpu: a ray test met a node past its tree's size (DS_BVH_SIZE; {n} so far, flip {}): tree at {base:#x}, node at offset {off:#x}: {what}", super::FRAMES.load(Ordering::Relaxed));
 }
 
 /// Where a ray tree began whose memory was gone when a ray walked it to `last` (GTA VI): its list
@@ -1242,6 +1266,7 @@ pub fn status() -> String {
     let (n, last) = misses();
     let paged = PAGED_IN.load(Ordering::Relaxed) >> 20;
     let left = READS_LEFT.load(Ordering::Relaxed);
+    let tree = tree_out().map_or(String::new(), |(n, ..)| format!("; ray tests past their tree's size {n}"));
     let why = if n > 0 {
         let e = written_entry(last).map_or("not kept".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));
@@ -1250,7 +1275,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}{tree}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),

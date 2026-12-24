@@ -767,6 +767,9 @@ pub const PT_FEEDBACK: u64 = ((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8;
 /// Byte offset, from the table's address, of the mirror's device address (u64: that of guest
 /// PT_BASE in the buffer that holds the whole span at guest offsets).
 pub const PT_MIRROR: u64 = PT_FEEDBACK + 8;
+/// In the feedback words: box tests that met a node past their tree's size (`DS_BVH_SIZE`), the
+/// first of them (a u32 count, then the node's offset, the child or the marked kind, the base).
+pub const PT_TREE_OUT: u64 = 32;
 /// Set in an entry (a page's address, its low bits free): the mirror holds the page current, for
 /// reads. The write-back stores to the entry's address all the same.
 pub const PT_IN_MIRROR: u64 = 1;
@@ -1371,6 +1374,9 @@ impl Spec {
         }
         if bvh::list_end(self) {
             0x4256_4C45u32.hash(state);
+        }
+        if bvh::size_mode() != 0 {
+            (0x4256_535Au32, bvh::size_mode()).hash(state);
         }
         if self.dom_nest {
             0x444F_4D4Eu32.hash(state);
