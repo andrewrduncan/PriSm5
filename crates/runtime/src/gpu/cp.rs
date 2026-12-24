@@ -8943,6 +8943,8 @@ impl Cp {
                 let vals: Vec<u32> = (0..count).map(|i| p(i)).collect();
                 let (name, at) = (self.name.clone(), self.cur_packet);
                 let len = if no_incr { 4 } else { 4 * count };
+                super::images::cp_wrote_unmarked(a, len as u64);
+                super::images::cp_wrote_meta(a, len as u64);
                 let label = match (count, no_incr) {
                     (1, _) => Some((vals[0] as u64, 4u8)),
                     (2, false) => Some((vals[0] as u64 | (vals[1] as u64) << 32, 8u8)),
@@ -9043,6 +9045,8 @@ impl Cp {
                     crate::error!("gpu[{}]: COPY_DATA to {dst_a:#x} outside guest memory", self.name);
                     return;
                 }
+                super::images::cp_wrote_unmarked(dst_a, if wide { 8 } else { 4 });
+                super::images::cp_wrote_meta(dst_a, if wide { 8 } else { 4 });
                 // A copy of the GPU clock or a performance counter is a timestamp: written now,
                 // by the command processor that meets it, as RELEASE_MEM timestamps are
                 // (`cpu_timestamp`). As a CPU effect after the work before it, every one ended

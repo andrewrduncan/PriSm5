@@ -8693,6 +8693,9 @@ struct Bound {
     /// Those of `sized_writes` bound from front end 2's mirror by a shader that marks its
     /// stores: the write-back lists every page they really store to (`fe2::written_watch`).
     marked_writes: Vec<(u64, u64)>,
+    /// Those of `sized_writes` bound from front end 2's mirror, marking stores or not: a fast
+    /// clear they leave pending reads them there (`Images::note_writes_ordered`).
+    mirror_writes: Vec<(u64, u64)>,
     /// Images it samples or stores to.
     images: Vec<hal::Image>,
     /// Those it stores to, and those it samples through an R8_UINT view
@@ -12581,7 +12584,9 @@ pub fn race_line() -> String {
 pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
     let ranges: Vec<_> = writes.iter().collect();
     if super::images::may_note(&ranges) {
+        super::images::NOTING_NATIVE.with(|c| c.set(true));
         super::images::with(|im| im.note_writes(&ranges, &ranges, &[]));
+        super::images::NOTING_NATIVE.with(|c| c.set(false));
     }
     for &(base, size) in &ranges {
         super::track::gpu_written(base, size);
@@ -17402,12 +17407,22 @@ impl JoinLay {
 /// A batched run's first command as later ones are joined to it (`tune join`): what it
 /// resolved, its SGPR data as bound, its ring, front end 2's view its bindings were checked
 /// for, and what it writes.
+/// Whether a later command's rebound resources keep its run's writes from the mirror
+/// (`JoinRun::mirror`, R2): each written range they bind from the mirror is one of the run's,
+/// and none of the run's is bound by them to home.
+fn join_mirror_holds(j: &JoinRun, later: &Bound) -> bool {
+    later.mirror_writes.iter().all(|w| j.mirror.contains(w)) && later.sized_writes.iter().filter(|w| !later.mirror_writes.contains(w)).all(|w| !j.mirror.contains(w))
+}
+
 struct JoinRun {
     lay: JoinLay,
     found: std::sync::Arc<shaders::Found>,
     template: Vec<u32>,
     which: usize,
     fe2_want: u32,
+    /// Those of `writes` bound from front end 2's mirror (`Bound::mirror_writes`): every later
+    /// command's are the same, a join refusing another written resource or a moved view.
+    mirror: Vec<(u64, u64)>,
     writes: Vec<(u64, u64)>,
     sized: Vec<(u64, u64)>,
     /// What its buffer bindings read (with its writes: what open CP writes are checked
@@ -22245,6 +22260,7 @@ impl Exec {
         b.gds = false;
         b.sized_writes.clear();
         b.marked_writes.clear();
+        b.mirror_writes.clear();
         b.images.clear();
         b.stored.clear();
         b.linear_stores.clear();
@@ -22685,7 +22701,8 @@ impl Exec {
             super::images::CLEARS_LEFT[if self.deferred { 0 } else if self.batch_c { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
+        let me = self.writer_id();
+        let Some(list) = super::images::with(|im| im.gated_clears(keys, me)) else { return false };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
         self.resolve_overwrites(&over);
@@ -22748,7 +22765,11 @@ impl Exec {
             }
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             cmd.update_buffer(buf, at + 4 * CLEAR_MASK_AT as u64, &bytes);
-            cmd.copy_buffer(g.counter.0, buf, &[hal::BufferCopy { src_offset: g.counter.1, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]);
+            match g.counter {
+                Some((cb, co)) => cmd.copy_buffer(cb, buf, &[hal::BufferCopy { src_offset: co, dst_offset: at + 4 * CLEAR_COUNTER_AT as u64, size: 4 }]),
+                // (No counter: taken as moved, `before` 0; the words decide.)
+                None => cmd.update_buffer(buf, at + 4 * CLEAR_COUNTER_AT as u64, &1u32.to_le_bytes()),
+            }
             cmd.copy_buffer(from[i].0, buf, &[hal::BufferCopy { src_offset: from[i].1, dst_offset: at + 4 * CLEAR_WORDS_AT as u64, size: super::images::CLEAR_SAMPLE }]);
         }
         self.barrier();
@@ -22787,6 +22808,15 @@ impl Exec {
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
         super::images::with(|im| im.gated_done(&list));
         true
+    }
+
+    /// This executor as the writer of what it records (`Images::unmarked_writer`): its queue's
+    /// name, never `images::WRITTEN_ELSEWHERE` or `WRITTEN_HOME`.
+    fn writer_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.name.hash(&mut h);
+        h.finish().max(super::images::WRITTEN_HOME + 1)
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
@@ -27300,6 +27330,9 @@ impl Exec {
                                 }
                                 if matches!(*res_i, Resolved::Buffer(_)) {
                                     bound.sized_writes.push((base, size));
+                                    if from_mirror.is_some() {
+                                        bound.mirror_writes.push((base, size));
+                                    }
                                     if from_mirror.is_some() && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| b.kind == BindingKind::Marks), |f| f.marks) {
                                         bound.marked_writes.push((base, size));
                                     }
@@ -28568,6 +28601,7 @@ impl Exec {
         } else {
             self.bound_pool.pop().unwrap_or_default()
         };
+        debug_assert!(join_mirror_holds(j, &bound), "a joined command's writes from the mirror are not its run's");
         if let Some(lb) = lean_block {
             let mut a = self.join_breads.clone();
             let mut b = bound.reads.clone();
@@ -28680,6 +28714,7 @@ impl Exec {
         } else {
             self.bound_pool.pop().unwrap_or_default()
         };
+        debug_assert!(join_mirror_holds(j, &bound), "a joined command's writes from the mirror are not its run's");
         if r.uses != self.cmd_uses.get() {
             self.recycle(bound);
             return refuse(5);
@@ -28765,7 +28800,8 @@ impl Exec {
         let gens = note_gens();
         let repeat = super::tune::lean_notes() && !j.writes.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized;
         if !repeat && super::images::may_note(&j.writes) {
-            super::images::with(|im| im.note_writes(&j.writes, &j.sized, &[]));
+            let me = self.writer_id();
+            super::images::with(|im| im.note_writes_ordered(&j.writes, &j.sized, &[], Some((me, &j.mirror))));
         }
         if lazy_barriers() {
             self.dispatched = true;
@@ -29670,6 +29706,7 @@ impl Exec {
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
         let marked_here = std::mem::take(&mut bound.marked_writes);
+        let mirror_here = std::mem::take(&mut bound.mirror_writes);
         let fill = verify::fill_value(&p);
         // The same writes as this executor's last dispatch, with nothing
         // changed since in the structures they were noted in. The notes
@@ -29694,7 +29731,7 @@ impl Exec {
                     im.note_overwrites(&sized_here);
                     im.note_meta_fill(base, len, v);
                 }
-                None => im.note_writes(&writes_here, &sized_here, &marked_here),
+                None => im.note_writes_ordered(&writes_here, &sized_here, &marked_here, Some((self.writer_id(), &mirror_here))),
             });
         }
         lap.mark(9);
@@ -30144,6 +30181,7 @@ impl Exec {
                                 which,
                                 fe2_want: self.fe2_run_want(),
                                 writes: writes_here.clone(),
+                                mirror: mirror_here.clone(),
                                 sized: sized_here.clone(),
                                 reads: bound.reads.clone(),
                                 regs: gpu_run_regs(cp),
@@ -30388,6 +30426,7 @@ impl Exec {
         bound.writes = writes_here;
         bound.sized_writes = sized_here;
         bound.marked_writes = marked_here;
+        bound.mirror_writes = mirror_here;
         self.recycle(bound);
         if let Some(mut ch) = verify::check_for(&p, groups, local).filter(|_| indirect.is_none()) {
             // Expected values as recorded, when no GPU work still writes them.
