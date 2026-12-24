@@ -71,8 +71,7 @@ pub static VIDEO_MEMORY_LIMIT: Setting = Setting {
         Choice { key: "24", label: "24 GB" },
     ],
     automatic: AT_START,
-    // (The change that makes the runtime keep to it adds the systems.)
-    systems: &[],
+    systems: &["windows", "linux"],
 };
 
 /// Every advanced setting, in the app's order.

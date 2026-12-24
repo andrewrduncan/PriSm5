@@ -10,7 +10,7 @@
 //! A request that would pass its class's line (`Class::line`) is refused with no driver call; the
 //! caller then takes system memory. So nothing of ours passes the limit; what the driver takes for
 //! itself (pipelines' code, the swapchain) can, and `DRIVER_KEEPS` under the limit is left for it.
-//! `DS_VRAM_LIMIT_MIB=<n>` sets a lower limit, 0 none (the driver's budget alone, as before).
+//! The advanced setting 'Video memory limit' sets a lower limit, `DS_VRAM_LIMIT_MIB=<n>` over it, 0 none (the driver's budget alone, as before).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -316,10 +316,21 @@ impl Limit {
 
 static LIMIT: Limit = Limit::new();
 
-/// `DS_VRAM_LIMIT_MIB`: a lower limit than the automatic one; 0: none.
+/// A lower limit than the automatic one, bytes: `DS_VRAM_LIMIT_MIB` (0: no limit), else the
+/// player's (the advanced setting 'Video memory limit', read once a start). None: automatic.
 fn chosen() -> Option<u64> {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| std::env::var("DS_VRAM_LIMIT_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|m| m << 20))
+    *SET.get_or_init(|| {
+        let players = || dsconfig::advanced::VIDEO_MEMORY_LIMIT.chosen(&dsconfig::paths::Paths::current());
+        choice(std::env::var("DS_VRAM_LIMIT_MIB").ok().as_deref(), players)
+    })
+}
+
+/// `chosen` from the switch (MiB) and the setting's key (GB); a switch that is no number counts
+/// as not set.
+fn choice(switch: Option<&str>, players: impl FnOnce() -> Option<&'static str>) -> Option<u64> {
+    let mib = switch.and_then(|v| v.trim().parse::<u64>().ok()).map(|m| m << 20);
+    mib.or_else(|| players()?.parse::<u64>().ok().map(|g| g << 30))
 }
 
 /// Whether there is a limit (`DS_VRAM_LIMIT_MIB=0`: no).
@@ -342,7 +353,7 @@ pub fn settle(now: u64, card: u64, granted: u64, simulated: Option<u64>) -> u64 
     match LIMIT.limit.compare_exchange(0, first, Relaxed, Relaxed) {
         Ok(_) => {
             LIMIT.current.store(first, Relaxed);
-            crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}){}", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB" } else { "" }, if on() { "" } else { "; counted only, DS_VRAM_LIMIT_MIB=0" });
+            crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}){}", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB".to_string() } else { chosen().filter(|&c| c != 0).map_or(String::new(), |c| format!(", {} MiB chosen", c >> 20)) }, if on() { "" } else { "; counted only, DS_VRAM_LIMIT_MIB=0" });
             first
         }
         Err(v) => v,
@@ -375,6 +386,19 @@ mod tests {
         assert_eq!(after(l, m(15_000)), l);
         assert_eq!(after(l, m(10_100)), m(10_100 - 256));
         assert_eq!(after(l, 0), l, "not told");
+    }
+
+    /// Every choice the app offers is a limit; the switch goes before it.
+    #[test]
+    fn the_players_choice_is_the_limit() {
+        for c in dsconfig::advanced::VIDEO_MEMORY_LIMIT.choices {
+            let gb: u64 = c.label.strip_suffix(" GB").unwrap().parse().unwrap();
+            assert_eq!(choice(None, || Some(c.key)), Some(gb << 30), "{}", c.key);
+        }
+        assert_eq!(choice(None, || None), None);
+        assert_eq!(choice(Some("9000"), || Some("8")), Some(m(9000)));
+        assert_eq!(choice(Some("0"), || Some("8")), Some(0));
+        assert_eq!(choice(Some("x"), || Some("8")), Some(8 << 30));
     }
 
     #[test]
