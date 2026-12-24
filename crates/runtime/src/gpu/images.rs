@@ -3607,6 +3607,9 @@ struct SupersedeSpan {
     drawn: u64,
     used: u64,
     parts: bool,
+    /// The end of the image's own guest bytes (its T#'s size), where known; `end` is an upper
+    /// bound.
+    exact: Option<u64>,
 }
 
 /// The GPU-written images (indices into `v`) unused for `age` flips that another image written
@@ -3639,9 +3642,28 @@ fn superseded_among(v: &[SupersedeSpan], frame: u64, age: u64, whole: bool) -> V
         }
         return (0..order.len()).filter(|&n| aged(&v[order[n]]) && later[n] > v[order[n]].used).map(|n| order[n]).collect();
     }
-    // Whole: an image covering this one begins at or before it, so earlier in the order (or at
-    // the same base and end, just after it). Looked for only where the largest end before it
-    // reaches its end: else nobody before can cover it, the usual case.
+    // Whole: written over for real, both extents exact and overlapping (main's rule on real
+    // bytes: the title's own writes went there, and the console's memory holds them now); or
+    // covered whole where an extent is only an upper bound (what reached a title's tables was
+    // such a bound). The real overlaps by the neighbour sweep.
+    let mut cut = vec![false; order.len()];
+    for n in 0..order.len() {
+        let x = v[order[n]];
+        let mut m = n + 1;
+        while m < order.len() && v[order[m]].base < x.end {
+            let y = v[order[m]];
+            if let (Some(xe), Some(ye)) = (x.exact, y.exact) {
+                if y.base < xe && x.base < ye {
+                    cut[n] |= y.drawn > x.used;
+                    cut[m] |= x.drawn > y.used;
+                }
+            }
+            m += 1;
+        }
+    }
+    // An image covering this one begins at or before it, so earlier in the order (or at the same
+    // base and end, just after it). Looked for only where the largest end before it reaches its
+    // end: else nobody before can cover it, the usual case.
     let mut reach = 0u64;
     for (n, &a) in order.iter().enumerate() {
         let x = v[a];
@@ -3655,7 +3677,7 @@ fn superseded_among(v: &[SupersedeSpan], frame: u64, age: u64, whole: bool) -> V
             y.base <= x.base && x.end <= y.end && y.drawn > x.used
         };
         let same = order[n + 1..].iter().take_while(|&&b| v[b].base == x.base && v[b].end == x.end).any(covers);
-        if same || (before >= x.end && order[..n].iter().rev().any(covers)) {
+        if cut[n] || same || (before >= x.end && order[..n].iter().rev().any(covers)) {
             out.push(a);
         }
     }
@@ -3665,7 +3687,17 @@ fn superseded_among(v: &[SupersedeSpan], frame: u64, age: u64, whole: bool) -> V
 #[cfg(test)]
 #[test]
 fn only_images_written_over_whole_are_superseded() {
-    let s = |base: u64, end: u64, drawn: u64, used: u64| SupersedeSpan { base, end, drawn, used, parts: false };
+    let s = |base: u64, end: u64, drawn: u64, used: u64| SupersedeSpan { base, end, drawn, used, parts: false, exact: None };
+    let x = |base: u64, end: u64, drawn: u64, used: u64| SupersedeSpan { exact: Some(end), ..s(base, end, drawn, used) };
+    // R3's pool: a target whose real bytes a newer one overlaps in part goes, as on main.
+    assert_eq!(superseded_among(&[x(0x1000, 0x3000, 10, 10), x(0x2000, 0x5000, 100, 100)], 120, 4, true), vec![0]);
+    // Reached only by an upper bound (either side): kept unless covered whole.
+    assert!(superseded_among(&[x(0x1000, 0x1600, 10, 10), s(0x1400, 0x9000, 100, 100)], 120, 4, true).is_empty());
+    assert!(superseded_among(&[s(0x1000, 0x1600, 10, 10), x(0x1400, 0x9000, 100, 100)], 120, 4, true).is_empty());
+    // An upper bound reaching the newer one, the exact bytes not: kept.
+    assert!(superseded_among(&[SupersedeSpan { exact: Some(0x1600), ..s(0x1000, 0x2000, 10, 10) }, x(0x1800, 0x9000, 100, 100)], 120, 4, true).is_empty());
+    // Exact extents beside each other: no overlap, kept.
+    assert!(superseded_among(&[x(0x1000, 0x1600, 10, 10), x(0x1600, 0x9000, 100, 100)], 120, 4, true).is_empty());
     // A one-row table written once at frame 10, beside a grid written each frame up to 100.
     let v = [s(0x1000, 0x1600, 10, 10), s(0x1400, 0x9000, 100, 100)];
     assert!(superseded_among(&v, 120, 4, true).is_empty(), "the grid's span over the table's tail: the table stays");
@@ -3679,7 +3711,7 @@ fn only_images_written_over_whole_are_superseded() {
     assert!(superseded_among(&[s(0x1000, 0x2000, 10, 50), s(0x800, 0x3000, 40, 40)], 120, 4, true).is_empty());
     assert!(superseded_among(&[s(0x1000, 0x2000, 10, 118), s(0x800, 0x3000, 119, 119)], 120, 4, true).is_empty());
     // Nor one holding blocks written through views.
-    assert!(superseded_among(&[SupersedeSpan { parts: true, ..s(0x1000, 0x2000, 10, 10) }, s(0x800, 0x3000, 100, 100)], 120, 4, true).is_empty());
+    assert!(superseded_among(&[SupersedeSpan { parts: true, exact: Some(0x2000), ..s(0x1000, 0x2000, 10, 10) }, s(0x800, 0x3000, 100, 100)], 120, 4, true).is_empty());
     // Two parts written over by two others, neither whole: stays (only the card holds the joint).
     assert!(superseded_among(&[s(0x1000, 0x3000, 10, 10), s(0x800, 0x2000, 100, 100), s(0x2000, 0x4000, 100, 100)], 120, 4, true).is_empty());
     // The same span, the newer one after it in the order.
@@ -14873,9 +14905,14 @@ impl Images {
         if v.len() < 2 {
             return Vec::new();
         }
+        // (Exact where its T# gives its guest size; the span otherwise, an upper bound.)
         let spans: Vec<SupersedeSpan> = v
             .iter()
-            .map(|(b, e, _, i)| SupersedeSpan { base: *b, end: *e, drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty() })
+            .map(|(b, e, _, i)| {
+                let own = i.layout.and_then(|t| guest_size(&t)).filter(|&n| n > 0);
+                // (`end` the larger of the two, so that the sweeps meet every pair.)
+                SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty(), exact: own.map(|n| b + n) }
+            })
             .collect();
         superseded_among(&spans, frame, age, whole).into_iter().map(|a| (v[a].3.used.get(), *v[a].2)).collect()
     }
