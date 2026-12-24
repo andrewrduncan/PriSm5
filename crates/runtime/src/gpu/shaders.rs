@@ -1062,6 +1062,9 @@ pub struct Reader<'a> {
     /// What the records of this preparation's tables were read from so far (`PickGroup`; None: not
     /// asked for, or a table's answer is not to be kept).
     walked: Option<(Vec<(u64, u64)>, Vec<u32>)>,
+    /// The same words with the pointer each was read through: (its value, the word's address, the
+    /// word) (`MovedShape`; None: not asked for).
+    tagged: Option<Vec<(u64, u64, u32)>>,
 }
 
 thread_local! {
@@ -1106,6 +1109,7 @@ impl<'a> Reader<'a> {
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
+            tagged: None,
         }
     }
 
@@ -1126,6 +1130,7 @@ impl<'a> Reader<'a> {
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
+            tagged: None,
         }
     }
 
@@ -1442,7 +1447,9 @@ impl<'a> Reader<'a> {
             h.finish()
         });
         PICK_STATS[0].fetch_add(1, Relaxed);
-        if let Some(k) = &key {
+        // (While the words' pointers are noted, every word is read: an answer kept has none.)
+        let tagged = env.rd.tagged.is_some();
+        if let Some(k) = key.as_ref().filter(|_| !tagged) {
             let known = picks_get(hash).filter(|m| m.key == *k).and_then(|m| {
                 if !env.rd.picks_unchanged(&m) {
                     PICK_STATS[2].fetch_add(1, Relaxed);
@@ -1495,7 +1502,10 @@ impl<'a> Reader<'a> {
             }
             w => *w = None,
         }
-        if let Some(key) = key.filter(|_| whole) {
+        if !whole {
+            self.tagged = None;
+        }
+        if let Some(key) = key.filter(|_| whole && !tagged) {
             let runs = read_runs(&reads);
             picks_put(hash, RecordPicks { key, reads, words, runs, picks: v.clone() });
         }
@@ -1545,6 +1555,66 @@ impl<'a> Reader<'a> {
         }
         group_note(1);
         Some(m)
+    }
+
+    /// Notes the pointer a record's word was read through (`Reader::tagged`).
+    #[inline(always)]
+    fn tag(&mut self, base: u64, addr: u64, word: Option<u32>) {
+        if let (Some(t), Some(w)) = (&mut self.tagged, word) {
+            t.push((base, addr, w));
+        }
+    }
+
+    /// `group_known` wherever the records lie now (`MovedShape`): the answer kept for the same words
+    /// at the same places behind the same pointers of the plan.
+    fn group_moved(&mut self, key: &MovedKey) -> Option<Arc<GroupPicks>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        MOVED_STATS[0].fetch_add(1, Relaxed);
+        let shapes = MOVED[(key.hash >> 60) as usize].lock().shapes.get(&key.hash).cloned();
+        let Some(shapes) = shapes else {
+            MOVED_STATS[2].fetch_add(1, Relaxed);
+            return None;
+        };
+        for shape in shapes.iter().filter(|s| s.key == key.words) {
+            let Some(words) = self.moved_words(shape, &key.bases) else { continue };
+            let Some(m) = shape.answers.lock().get(&words_hash(&words)).cloned() else { continue };
+            if m.read.words != words {
+                continue;
+            }
+            self.reads.extend(shape.ranges.iter().map(|r| (key.bases[r.leaf as usize] + r.lo as u64, (r.hi - r.lo) as u64)));
+            self.words.extend_from_slice(&words);
+            let frame = super::FRAMES.load(Relaxed) as u32;
+            if m.used.load(Relaxed) != frame {
+                m.used.store(frame, Relaxed);
+            }
+            MOVED_STATS[1].fetch_add(1, Relaxed);
+            return Some(m);
+        }
+        MOVED_STATS[3].fetch_add(1, Relaxed);
+        None
+    }
+
+    /// The words at a shape's places behind `bases`. None: one is not readable, or a copy recorded
+    /// earlier leaves other words there (`gpu::forward`): they are walked then.
+    fn moved_words(&mut self, shape: &MovedShape, bases: &[u64]) -> Option<Vec<u32>> {
+        let clear = |rd: &mut Self, ask: bool| {
+            shape.runs.iter().all(|r| {
+                let b = bases[r.leaf as usize];
+                let (Some(lo), Some(hi)) = (b.checked_add(r.lo as u64), b.checked_add(r.hi as u64)) else { return false };
+                lo % 4 == 0 && (!ask || rd.readable(lo, hi - lo)) && rd.fwd.clear_of(lo, hi)
+            })
+        };
+        if !clear(self, true) {
+            return None;
+        }
+        let mut words = Vec::with_capacity(shape.words);
+        for r in &shape.ranges {
+            let a = bases[r.leaf as usize] + r.lo as u64;
+            // SAFETY: inside a run found readable above.
+            words.extend((0..(r.hi - r.lo) as u64 / 4).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }));
+        }
+        // (A copy recorded meanwhile.)
+        clear(self, false).then_some(words)
     }
 
     /// Whether the words `m` was made from are still the same (`unchanged`), each run of them
@@ -2008,6 +2078,160 @@ fn group_put(key: Vec<u64>, hash: u64, walked: (Vec<(u64, u64)>, Vec<u32>), tabl
     GROUP_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What decides a stage's tables beside the records' words (`Reader::group_key`), its pointers
+/// apart from the rest.
+struct MovedKey {
+    /// The plan, the values that are no pointers, and per pointer the first one equal to it (two
+    /// that lie together now may lie apart in the next frame).
+    words: Vec<u64>,
+    hash: u64,
+    /// The pointers' values, in the group's order.
+    bases: Vec<u64>,
+}
+
+impl MovedKey {
+    /// `key`: `group_key`'s of `g`.
+    fn of(g: &PickGroup, key: &[u64]) -> MovedKey {
+        let is_ptr = |l: &PickLeaf| matches!(l, PickLeaf::Ptr(_));
+        let values = || g.leaves.iter().zip(&key[1..]);
+        let bases: Vec<u64> = values().filter(|(l, _)| is_ptr(l)).map(|(_, &v)| v).collect();
+        let mut words = vec![key[0]];
+        words.extend(values().filter(|(l, _)| !is_ptr(l)).map(|(_, &v)| v));
+        words.extend(bases.iter().map(|b| bases.iter().position(|x| x == b).unwrap() as u64));
+        let mut h = super::fx::FxHasher::default();
+        words.hash(&mut h);
+        MovedKey { hash: h.finish(), words, bases }
+    }
+}
+
+/// Bytes `lo..hi` behind pointer `leaf` of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MovedRange {
+    leaf: u32,
+    lo: u32,
+    hi: u32,
+}
+
+/// Where the words of a stage's records lie behind its pointers, and the answers by those words. A
+/// title that writes the records of its draws at a new place each frame finds nothing by address
+/// (`GroupPicks`: 16 % of the stages in one, which walked 50 records a stage again, 2026-12-24);
+/// the words themselves are the same as in the frame before. They are compared in full.
+struct MovedShape {
+    key: Vec<u64>,
+    /// In rising order, each word once.
+    ranges: Vec<MovedRange>,
+    /// Ranges near each other as one: whether they may be read is asked once.
+    runs: Vec<MovedRange>,
+    /// How many words `ranges` hold.
+    words: usize,
+    /// By `words_hash`.
+    answers: Mutex<std::collections::BTreeMap<u64, Arc<GroupPicks>>>,
+}
+
+fn words_hash(words: &[u32]) -> u64 {
+    let mut h = super::fx::FxHasher::default();
+    words.hash(&mut h);
+    h.finish()
+}
+
+/// A shard of `MOVED` and about the bytes its answers take.
+struct MovedShard {
+    shapes: std::collections::BTreeMap<u64, Vec<Arc<MovedShape>>>,
+    bytes: usize,
+}
+
+static MOVED: [Mutex<MovedShard>; 16] = [const { Mutex::new(MovedShard { shapes: std::collections::BTreeMap::new(), bytes: 0 }) }; 16];
+
+/// [stages asked for, answered, without a shape, with other words, kept, not to be kept].
+static MOVED_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Shapes a key has at most: where the records' words lie follows from the key but for the
+/// branches their values take.
+const MOVED_SHAPES: usize = 4;
+
+/// The places and words of a walk (`Reader::tagged`) behind `bases`. None: a word of no pointer of
+/// these, too far behind it, or read twice and changed in between.
+fn moved_places(tagged: &[(u64, u64, u32)], bases: &[u64]) -> Option<(Vec<MovedRange>, Vec<u32>)> {
+    let mut v: Vec<(u32, u32, u32)> = Vec::with_capacity(tagged.len());
+    for &(base, addr, word) in tagged {
+        let leaf = bases.iter().position(|&b| b == base)? as u32;
+        let at = u32::try_from(addr.checked_sub(base)?).ok().filter(|at| *at < u32::MAX - 4)?;
+        v.push((leaf, at, word));
+    }
+    v.sort_unstable();
+    v.dedup();
+    if v.windows(2).any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)) {
+        return None;
+    }
+    let mut ranges: Vec<MovedRange> = Vec::new();
+    for &(leaf, at, _) in &v {
+        match ranges.last_mut() {
+            Some(r) if r.leaf == leaf && r.hi == at => r.hi += 4,
+            _ => ranges.push(MovedRange { leaf, lo: at, hi: at + 4 }),
+        }
+    }
+    Some((ranges, v.into_iter().map(|x| x.2).collect()))
+}
+
+/// Keeps a stage's tables by their records' words. False: not to be kept so.
+fn moved_put(key: MovedKey, tagged: &[(u64, u64, u32)], tables: &[TablePicks]) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const GAP: u32 = 64 << 10;
+    let Some((ranges, words)) = moved_places(tagged, &key.bases) else {
+        MOVED_STATS[5].fetch_add(1, Relaxed);
+        return false;
+    };
+    let frame = super::FRAMES.load(Relaxed) as u32;
+    let hash = words_hash(&words);
+    let n = words.len();
+    let tables = tables.iter().map(|t| TablePicks { load: t.load, records: t.records, picks: t.picks.clone() }).collect();
+    let m = Arc::new(GroupPicks { read: RecordPicks { key: Vec::new(), reads: Vec::new(), words, runs: Vec::new(), picks: Vec::new() }, tables, used: std::sync::atomic::AtomicU32::new(frame) });
+    let bytes = m.bytes();
+    let mut g = MOVED[(key.hash >> 60) as usize].lock();
+    if g.bytes + bytes > GROUP_SHARD_BYTES {
+        // (As `GroupShard::put`: first what no draw asked for in the last frames.)
+        let mut left = 0;
+        g.shapes.retain(|_, v| {
+            v.retain(|s| {
+                let mut a = s.answers.lock();
+                a.retain(|_, e| frame.wrapping_sub(e.used.load(Relaxed)) <= 3);
+                left += a.values().map(|e| e.bytes()).sum::<usize>();
+                !a.is_empty()
+            });
+            !v.is_empty()
+        });
+        g.bytes = left;
+        if g.bytes + bytes > GROUP_SHARD_BYTES / 2 {
+            g.shapes.clear();
+            g.bytes = 0;
+        }
+    }
+    let shapes = g.shapes.entry(key.hash).or_default();
+    let shape = match shapes.iter().find(|s| s.key == key.words && s.ranges == ranges) {
+        Some(s) => s.clone(),
+        None => {
+            if shapes.len() >= MOVED_SHAPES {
+                shapes.remove(0);
+            }
+            let mut runs: Vec<MovedRange> = Vec::new();
+            for r in &ranges {
+                match runs.last_mut() {
+                    Some(l) if l.leaf == r.leaf && r.lo - l.hi <= GAP => l.hi = r.hi,
+                    _ => runs.push(*r),
+                }
+            }
+            let s = Arc::new(MovedShape { key: key.words, ranges, runs, words: n, answers: Default::default() });
+            shapes.push(s.clone());
+            s
+        }
+    };
+    if shape.answers.lock().insert(hash, m).is_none() {
+        g.bytes += bytes;
+    }
+    MOVED_STATS[4].fetch_add(1, Relaxed);
+    true
+}
+
 /// Ranges of words read, in rising order, each word once. None: a word was read twice and
 /// changed in between.
 fn each_word_once(reads: &[(u64, u64)], words: &[u32]) -> Option<(Vec<(u64, u64)>, Vec<u32>)> {
@@ -2042,7 +2266,13 @@ pub(crate) fn record_picks_line() -> String {
         let g = g.lock();
         (n + g.map.len(), b + g.bytes)
     });
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
+    let [tried, had, shapeless, other, moved_kept, not_kept] = [0, 1, 2, 3, 4, 5].map(|i| MOVED_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let moved_bytes: usize = MOVED.iter().map(|g| g.lock().bytes).sum();
+    let by_words = match tried {
+        0 => String::new(),
+        _ => format!("    the same by the records' words, wherever they lie (`tune group_moved`): {tried} stages, {had} known, {shapeless} new, {other} with other words, {moved_kept} kept, {not_kept} not to be kept so; {} MiB\n", moved_bytes >> 20),
+    };
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n{by_words}", bytes >> 20)
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -2109,11 +2339,9 @@ impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
                 // (Past the last record a read gives 0.)
                 let Some(at) = w.place(self.record, r.word1, r.records, r.from) else { return Some(0) };
                 let a = r.base + at;
-                if a % 4 == 0 && a >= r.span.0 && a + 4 <= r.span.1 {
-                    Some(self.rd.word(a))
-                } else {
-                    self.rd.u32(a)
-                }
+                let v = if a % 4 == 0 && a >= r.span.0 && a + 4 <= r.span.1 { Some(self.rd.word(a)) } else { self.rd.u32(a) };
+                self.rd.tag(r.base, a, v);
+                v
             }
             _ => {
                 if let Some(&(_, v)) = self.leaves.iter().find(|e| std::ptr::eq(e.0, p)) {
@@ -2127,7 +2355,10 @@ impl<'a> rdna::analysis::ExprEnv<'a> for RecordReader<'_, 'a, '_> {
     }
     fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
         let b = self.rd.ptr(ptr, self.user)?;
-        self.rd.u32(b.wrapping_add(offset as u64))
+        let a = b.wrapping_add(offset as u64);
+        let v = self.rd.u32(a);
+        self.rd.tag(b, a, v);
+        v
     }
 }
 
@@ -2214,6 +2445,71 @@ fn a_stages_tables_are_answered_together() {
     assert!(reader().group_known(&key, hash).is_some());
     unsafe { std::ptr::write_volatile(base.add(4 * 7 + 2), 99) };
     assert!(reader().group_known(&key, hash).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_stages_tables_are_known_where_their_records_moved_to() {
+    use rdna::analysis::{BinOp, BufLoad, Expr, RecordWord, Shared};
+    // As above: 50 records of 16 bytes, words 1 and 2 textures' numbers; the same in two places.
+    let first: Vec<u32> = (0..200u32).map(|i| i * 7 % 37).collect();
+    let mut second = first.clone();
+    let user = |m: &[u32]| [m.as_ptr() as u64 as u32, (m.as_ptr() as u64 >> 32) as u32, 16 << 16, 50];
+    let reader = |m: &[u32]| {
+        let mut rd = Reader::new(0);
+        rd.spans[0] = (m.as_ptr() as u64, m.as_ptr() as u64 + 800);
+        rd
+    };
+    let load = |at: u32| {
+        let w = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at, step: 0, from: Prov::Const(0), first: Prov::Const(0) }));
+        BufLoad { base: Ptr::User(0), word1: Prov::Const(32 << 16), records: Prov::Const(40), at: 0, reg: Expr::Bin(BinOp::Shl, Shared::new(Expr::Leaf(w)), Shared::new(Expr::Leaf(Prov::Const(5)))) }
+    };
+    let loads = [load(4), load(8)];
+    let group = PickGroup { leaves: vec![PickLeaf::Word(Prov::User(2)), PickLeaf::Word(Prov::User(3)), PickLeaf::Ptr(Ptr::User(0))] };
+    fn key<'a>(g: &'a PickGroup, rd: &mut Reader<'a>, user: &[u32]) -> MovedKey {
+        let k = rd.group_key(g, 0x9_0002, user).unwrap();
+        MovedKey::of(g, &k)
+    }
+    let mut rd = Reader::new(0);
+    rd.spans[0] = (first.as_ptr() as u64, first.as_ptr() as u64 + 800);
+    let k = key(&group, &mut rd, &user(&first));
+    assert!(rd.group_moved(&k).is_none());
+    rd.walked = Some(Default::default());
+    rd.tagged = Some(Vec::new());
+    let u = user(&first);
+    let picks: Vec<Vec<u32>> = (0..2).map(|i| rd.record_picks((0x9_0002, i as u32), &loads[i], &u)).collect();
+    let tables: Vec<TablePicks> = picks.iter().enumerate().map(|(i, p)| TablePicks { load: i as u32, records: 50, picks: p.clone() }).collect();
+    assert!(moved_put(k, &rd.tagged.take().unwrap(), &tables));
+    // At the other place: the same answer, with that place's reads.
+    let mut there = reader(&second);
+    let k = key(&group, &mut there, &user(&second));
+    let m = there.group_moved(&k).expect("the same words");
+    assert_eq!((0..2).map(|i| m.table(i).unwrap().picks.clone()).collect::<Vec<_>>(), picks);
+    assert_eq!((there.reads.len(), there.words.len()), (50, 100));
+    assert_eq!(there.reads[0], (second.as_ptr() as u64 + 4, 8));
+    // A word no table reads does not matter; one that names a texture does, and so does a record more.
+    unsafe { std::ptr::write_volatile(second.as_mut_ptr().add(4 * 7), 99) };
+    assert!(reader(&second).group_moved(&k).is_some());
+    unsafe { std::ptr::write_volatile(second.as_mut_ptr().add(4 * 7 + 2), 99) };
+    assert!(reader(&second).group_moved(&k).is_none());
+    let mut more = k.words.clone();
+    more[2] += 1;
+    assert!(reader(&first).group_moved(&MovedKey { words: more, hash: k.hash, bases: vec![first.as_ptr() as u64] }).is_none());
+    // Not readable there: walked.
+    let mut nowhere = Reader::new(0);
+    assert!(nowhere.group_moved(&MovedKey { words: k.words.clone(), hash: k.hash, bases: vec![8] }).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_walks_words_lie_behind_their_pointers() {
+    let r = |leaf, lo, hi| MovedRange { leaf, lo, hi };
+    let (ranges, words) = moved_places(&[(0x1000, 0x1008, 3), (0x1000, 0x1004, 2), (0x9000, 0x9000, 7), (0x1000, 0x1008, 3)], &[0x1000, 0x9000]).unwrap();
+    assert_eq!((ranges, words), (vec![r(0, 4, 12), r(1, 0, 4)], vec![2, 3, 7]));
+    // Changed in between, of no known pointer, before its pointer.
+    assert!(moved_places(&[(0x1000, 0x1008, 3), (0x1000, 0x1008, 4)], &[0x1000]).is_none());
+    assert!(moved_places(&[(0x2000, 0x2008, 3)], &[0x1000]).is_none());
+    assert!(moved_places(&[(0x1000, 0xFF0, 3)], &[0x1000]).is_none());
 }
 
 #[cfg(test)]
@@ -8623,6 +8919,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     };
     let mut group_key: Option<Option<(Vec<u64>, u64)>> = None;
     let mut group_had: Option<Arc<GroupPicks>> = None;
+    let mut group_moved: Option<MovedKey> = None;
     let mut group_new: Vec<TablePicks> = Vec::new();
     // (The last table's V#, where it lies: a stage's tables are mostly the same one.)
     let mut table_at: Option<(u64, [u32; 8])> = None;
@@ -8916,8 +9213,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         k.hash(&mut h);
                         (k, h.finish())
                     });
-                    group_had = k.as_ref().and_then(|(k, h)| rd.group_known(k, *h));
+                    let moved = k.as_ref().filter(|_| super::tune::group_moved()).map(|(k, _)| MovedKey::of(g, k));
+                    group_had = moved.as_ref().and_then(|m| rd.group_moved(m)).or_else(|| k.as_ref().and_then(|(k, h)| rd.group_known(k, *h)));
                     rd.walked = (k.is_some() && group_had.is_none()).then(Default::default);
+                    rd.tagged = (moved.is_some() && group_had.is_none()).then(Default::default);
+                    group_moved = moved;
                     group_key = Some(k);
                 }
                 let had = group_had.as_ref().and_then(|g| g.table(load));
@@ -9052,8 +9352,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             e.drain(..from);
         }
     }
+    let tagged = rd.tagged.take();
     if let (Some(Some((key, hash))), Some(walked), false) = (group_key, rd.walked.take(), group_new.is_empty()) {
-        group_put(key, hash, walked, group_new);
+        // (By their words, wherever they lie next; by their addresses where that cannot be.)
+        if !group_moved.zip(tagged).is_some_and(|(m, t)| moved_put(m, &t, &group_new)) {
+            group_put(key, hash, walked, group_new);
+        }
     }
     prep_lap(5);
     let res_reads = rd.reads.len();
