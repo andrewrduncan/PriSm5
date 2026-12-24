@@ -311,8 +311,8 @@ static MOUSE_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::ne
 unsafe fn cursor_over(hwnd: HWND) -> bool {
     let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     let mut r: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetCursorPos(&mut p) != 0 && WindowFromPoint(p) == hwnd && windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p) != 0 && GetClientRect(hwnd, &mut r) != 0 }
-        && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    let found = unsafe { GetCursorPos(&mut p) != 0 && WindowFromPoint(p) == hwnd && windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p) != 0 && GetClientRect(hwnd, &mut r) != 0 };
+    found && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
 /// The pointer over the picture: shown (the arrow) or none.
