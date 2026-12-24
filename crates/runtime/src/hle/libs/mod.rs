@@ -23,6 +23,7 @@ pub mod json2;
 pub mod json2_tree;
 pub mod libc_internal;
 pub mod missing;
+pub mod ngs2;
 pub mod online;
 pub mod ps5svc;
 pub mod random;
@@ -43,6 +44,7 @@ pub fn register(r: &mut Registry) {
     agcdriver::register(r);
     fiber::register(r);
     audio2::register(r);
+    ngs2::register(r);
     ps5svc::register(r);
     app::register(r);
     online::register(r);

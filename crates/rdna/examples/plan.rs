@@ -1,13 +1,17 @@
 //! What a program's analysis finds: `plan <program.bin> <user SGPRs> [their first SGPR]` prints
-//! each resource with its descriptor's words, and the errors and notes.
+//! each resource with its descriptor's words, the errors and notes, the values it wants from the
+//! vertex program (`rdna::flat`), and the upper bits of its own outputs that are the same all over
+//! a draw.
 
-use rdna::analysis;
+use rdna::{analysis, flat};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let words: Vec<u32> = std::fs::read(&a[1]).expect("the program").chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
     let code = rdna::decode_program(&words).expect("a program");
-    let plan = analysis::analyze(&code, a[2].parse().expect("a number"), a.get(3).map_or(0, |b| b.parse().expect("a number")));
+    let users: u16 = a[2].parse().expect("a number");
+    let base: u16 = a.get(3).map_or(0, |b| b.parse().expect("a number"));
+    let plan = analysis::analyze(&code, users, base);
     for (i, r) in plan.resources.iter().enumerate() {
         println!("{i} {:?}{}{}{}{}", r.kind, if r.read { " read" } else { "" }, if r.written { " written" } else { "" }, if r.runtime { " KNOWN ONLY AT RUN TIME" } else { "" }, if r.open { " length known only at run time" } else { "" });
         for d in &r.dwords {
@@ -16,4 +20,11 @@ fn main() {
     }
     plan.errors.iter().for_each(|e| println!("error: {e}"));
     plan.notes.iter().for_each(|n| println!("note: {n}"));
+    plan.flats.iter().enumerate().for_each(|(k, f)| println!("user data {} from the vertex program: {f:?}", users + k as u16));
+    for (param, chan) in (0..32u8).flat_map(|p| (0..4u8).map(move |c| (p, c))) {
+        let field = |shift: u8| flat::exported(&code, users, base, param, flat::FlatField { attr: param, chan, shift, width: 32 - shift }).map(|at| (shift, at));
+        if let Some((shift, at)) = (0..32).find_map(field) {
+            println!("parameter {param}.{chan} from bit {shift} on: {at:?}");
+        }
+    }
 }

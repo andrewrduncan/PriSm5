@@ -81,11 +81,11 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
             // The V# in the base SGPRs, as the instruction reads it.
             let v = rt_vsharp(tr, r, ins.smem_sbase() as u32)?;
             // (A run's lookup reports what it misses itself.)
+            let first = e(tr.b.i_add(u, None, off, v.bias))?;
             if !tr.page_runs.contains_key(&ins.pc) {
-                check_rt_base(tr, v)?;
+                if tr.plan.resources[r].runtime { check_rt_at(tr, v, first, None)? } else { check_rt_base(tr, v)? }
             }
             let (u64t, b) = (tr.t.u64, tr.t.bool_);
-            let first = e(tr.b.i_add(u, None, off, v.bias))?;
             let o64 = e(tr.b.u_convert(u64t, None, first))?;
             let a = e(tr.b.i_add(u64t, None, v.base, o64))?;
             let am = tr.u64c(!3);

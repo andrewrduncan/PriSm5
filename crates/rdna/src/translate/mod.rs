@@ -780,7 +780,21 @@ pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
 /// the feedback words. (64 pages, what front end 2 checks for CPU writes at a time: every page of a
 /// region read once is checked before each such command from then on.)
 pub const PT_REGION_SHIFT: u32 = 18;
-pub const PT_REGIONS: u64 = 64;
+pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
+/// Byte offset into the feedback words of the last guest address read unmapped in each of
+/// [`PT_MISS_SLOTS`] groups of 64 KiB blocks (u64; 0: none since the runtime took it). With the
+/// last address alone, a program that keeps reading where the title has no memory hid every page
+/// the runtime could have imported.
+pub const PT_MISSES: u64 = 64;
+/// (A power of two.)
+pub const PT_MISS_SLOTS: u64 = 64;
+/// `Spec::ps_input_addr` beside the register's bits: SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS, so the
+/// front-face input (bit 12) reads 0xFFFFFFFF for a front face and 0 for a back face, rather than
+/// +1.0 and -1.0. Programs test it as an integer then (`v_cmp_eq_u32 0`: back).
+pub const PS_FRONT_FACE_ALL_BITS: u32 = 1 << 30;
+
+/// What a slot is picked by: the address's 64 KiB block.
+pub const PT_MISS_SHIFT: u32 = 16;
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
@@ -789,10 +803,12 @@ pub const PT_REGIONS: u64 = 64;
 pub const PT_DIR: u64 = PT_FEEDBACK + 256;
 /// Guest memory a directory entry covers (log2).
 pub const PT_DIR_SHIFT: u32 = 21;
-/// The end of the guest addresses the directory covers (its size: 32 MiB). GTA VI maps its
+/// The end of the guest addresses the directory covers (its size: 34 MiB): that of all guest
+/// memory, which the runtime's table checks as it is compiled. GTA VI maps its
 /// streamed memory from 0x400_0000_0000 up: with an end of 1 << 40 no program could read it, each
 /// read gave 0 whatever was imported, and its culling programs left every mesh out (2026-12-18).
-pub const PT_SPACE: u64 = 1 << 43;
+/// NBA 2K27 keeps its heaps in the fixed area of the Memory Manager, 8 to 8.5 TiB.
+pub const PT_SPACE: u64 = 0x880_0000_0000;
 
 /// The block (`gpu::block`): one reservation that holds the mirror, behind it the zero page
 /// ([`block_zero`]) and 2 MiB on the guest page table ([`block_table`]), so that its address alone
@@ -973,6 +989,29 @@ pub fn bary_mesh() -> bool {
     }
     BARY_MESH.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+thread_local! {
+    /// Tests: `vs_first_lane_own` as given, whatever the environment says.
+    static VS_FIRST_LANE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A vertex stage's v_readfirstlane reads the lane's own value (`T::wave_read_first`): what the
+/// console's wave packing gives where the title relies on it making the value uniform per wave.
+/// `DS_VS_FIRST_LANE=subgroup`: the subgroup's first active lane as before (among the translator's
+/// switches, `trcache::TRANSLATOR_ENV`).
+pub fn vs_first_lane_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    VS_FIRST_LANE_TEST.with(|c| c.get()).unwrap_or_else(|| *ON.get_or_init(|| std::env::var("DS_VS_FIRST_LANE").ok().as_deref() != Some("subgroup")))
+}
+
+/// Vertex-stage first-lane reads translated as the lane's own value this run (`vs_first_lane_own`;
+/// translations loaded from the store not counted).
+pub static VS_OWN_LANE_SITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Programs and buffers this run translated with a V# over a whole heap read through the guest
+/// page table (`analysis::address_windows`; translations loaded from the store not counted). The
+/// rule acts in every title: a page not yet imported reads 0 until the next flip (R3).
+pub static HEAP_WINDOWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
 thread_local! {
@@ -3706,6 +3745,20 @@ impl<'a> T<'a> {
     /// combines the two 32-lane halves through workgroup memory; elsewhere a
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
+        // A vertex stage run as a Vulkan vertex shader: the lane's own value. Its subgroups are the
+        // driver's packing, not the console's waves: one may hold vertices of two instances or
+        // parts where the title's packing made the value uniform per wave (a table slot read from
+        // per-vertex data), and the second's lanes took the first's slot: a title's players lost
+        // body parts or vanished (with it 3 launches of 3 whole, without 0 of 2, 2026-12-23). (A
+        // mesh stage's workgroup is the console's wave: exact as it is.) Counted
+        // (`VS_OWN_LANE_SITES`) and named per site; `DS_VS_FIRST_LANE=subgroup`: as before.
+        if self.spec.stage == Stage::Vertex && !self.spec.ngg_mesh && vs_first_lane_own() {
+            VS_OWN_LANE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // (Named per site, program and pc in its translation's warnings: a title that reads
+            // a first lane to share a value it computed differently per lane would read its own.)
+            self.warn(format!("{:#x}: vertex-stage first-lane read: the lane's own value", ins.pc));
+            return Ok(v);
+        }
         let u = self.t.u32;
         let bt = self.t.bool_;
         self.b.capability(Capability::GroupNonUniformBallot);
@@ -4450,7 +4503,7 @@ fn own_lane_exec(tr: &mut T, ins: &Inst) -> R<()> {
     Ok(())
 }
 
-fn writes_sgpr(p: &Inst, s: u16) -> bool {
+pub(crate) fn writes_sgpr(p: &Inst, s: u16) -> bool {
     use crate::{OP_EXEC_LO, OP_VCC_LO};
     let name = p.base_name().unwrap_or("");
     let pair = |d: u16| s == d || s == d + 1;
@@ -5048,7 +5101,12 @@ impl Spec {
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     with_tr_set(spec.set_in_force(), || {
-        let out = translate_as_set(code, plan, spec)?;
+        let mut out = translate_as_set(code, plan, spec)?;
+        if plan.heap_windows > 0 {
+            HEAP_WINDOWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            HEAP_WINDOWS[1].fetch_add(u64::from(plan.heap_windows), std::sync::atomic::Ordering::Relaxed);
+            out.warnings.push(format!("{} buffer(s) over a whole heap read through the guest page table", plan.heap_windows));
+        }
         // (Review C34: a compute program of waves of 64 whose lane reads would stay within
         // subgroups of 32, lane 63 read as lane 31 of the reader's half, is translated again
         // asking for subgroups of 64 where the device has them, `Spec::wave_sg64`: the reads
@@ -9634,6 +9692,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// A vertex stage's v_readfirstlane reads the lane's own value (no subgroup ballot), counted and
+    /// named; with `DS_VS_FIRST_LANE=subgroup` the subgroup's first active lane as before.
+    #[test]
+    fn a_vertex_stages_first_lane_read_can_take_the_lanes_own_value() {
+        // v_readfirstlane_b32 s1, v0; v_mov_b32 v1, s1; exp pos0 v0-v3 done; s_endpgm
+        let words = [0x7E02_0500, 0x7E02_0201, 0xF800_08CF, 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].name(), Some("v_readfirstlane_b32"));
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.wave64 = true;
+        // OpGroupNonUniformBallot (339).
+        let ballots = |w: &[u32]| {
+            let (mut i, mut n) = (5, 0);
+            while i < w.len() {
+                n += (w[i] & 0xFFFF == 339) as usize;
+                i += (w[i] >> 16).max(1) as usize;
+            }
+            n
+        };
+        let with = |own: bool, spec: &Spec| {
+            VS_FIRST_LANE_TEST.with(|c| c.set(Some(own)));
+            let o = translate(&code, &plan, spec);
+            VS_FIRST_LANE_TEST.with(|c| c.set(None));
+            o.unwrap()
+        };
+        let sites = VS_OWN_LANE_SITES.load(std::sync::atomic::Ordering::Relaxed);
+        let own = with(true, &spec);
+        spirv_val(&own.spirv).unwrap();
+        assert_eq!(ballots(&own.spirv), 0, "the lane's own value");
+        assert!(VS_OWN_LANE_SITES.load(std::sync::atomic::Ordering::Relaxed) > sites, "counted");
+        assert!(own.warnings.iter().any(|w| w.contains("own value")), "named");
+        let off = with(false, &spec);
+        assert!(ballots(&off.spirv) > 0, "off: the subgroup's first lane");
+    }
+
     /// LDS written and read back in divergent code (a lane-dependent s_cbranch_execz, several
     /// waves told apart by a v_readfirstlane, so no lockstep): hardware lanes see each other's
     /// completed writes, so the read is ordered after the write by a memory barrier (no
@@ -10090,6 +10187,28 @@ pub(crate) mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
+    }
+
+    /// The front-face input reads +1.0 / -1.0, or all bits / none with SPI_BARYC_CNTL's
+    /// FRONT_FACE_ALL_BITS (`PS_FRONT_FACE_ALL_BITS`): a program testing it against 0 for a back
+    /// face (a light-volume pass marking tiles) sees one then.
+    #[test]
+    fn the_front_face_input_takes_its_form_from_the_register() {
+        // exp mrt0 v2, v2, v2, v2 done; s_endpgm (PERSP_CENTER v0-v1, FRONT_FACE v2)
+        let code = crate::decode_program(&[0xF800_080F, 0x0202_0202, 0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let minus_one = |addr: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Fragment;
+            spec.ps_input_addr = addr;
+            spec.mrt[0] = MrtSpec { export_format: 4, ..Default::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            // OpConstant %float -1.0
+            out.spirv.windows(4).any(|w| w[0] & 0xFFFF == 43 && w[0] >> 16 == 4 && w[3] == 0xBF80_0000)
+        };
+        assert!(minus_one(0x1002));
+        assert!(!minus_one(0x1002 | PS_FRONT_FACE_ALL_BITS));
     }
 
     /// A program of one store each of 1, 2, 3 and 4 dwords, a byte and a short, through s[0:3].
@@ -11316,6 +11435,35 @@ pub(crate) mod tests {
         set_high_addresses(false);
         assert_eq!(short, (0, false));
         assert!(long.0 > 0 && long.1, "{long:?}");
+    }
+
+    /// NBA 2K27's vertex programs read their geometry through a V# they make of a plain address
+    /// with NUM_RECORDS -1: read through the guest page table, no range bound; and what they read
+    /// is reported where the table has no page. Read at a constant offset it stays a range, as
+    /// does a V# with a count of its own.
+    #[test]
+    fn a_window_over_a_heap_is_read_through_the_page_table() {
+        // s_mov_b32 s4, s0; s_and_b32 s5, s1, 0xffff; s_or_b32 s5, s5, 0x10000; s_mov_b32 s6, count;
+        // s_mov_b32 s7, 0x30005004; buffer_load_dword v1, v0, s[4:7], 0 offen
+        let program = |count: u32, load: u32| {
+            let words = [0xbe840300, 0x8705ff01, 0xffff, 0x8805ff05, 0x10000, 0xbe8603ff, count, 0xbe8703ff, 0x30005004, load, 0x80010100, 0xbf810000];
+            crate::decode_program(&words).unwrap()
+        };
+        let (offen, fixed) = (0xe0301000, 0xe0300010);
+        for (count, load, window) in [(u32::MAX, offen, true), (u32::MAX, fixed, false), (0x4000, offen, false)] {
+            let code = program(count, load);
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert_eq!(plan.resources.iter().any(|r| r.runtime), window, "{count:#x} {load:#x}: {:?}", plan.resources);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 2;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert_eq!(out.guest_reads, window);
+            assert_eq!(plan.heap_windows, window as u32, "counted");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("over a whole heap")), window, "named");
+            assert_eq!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(_) | BindingKind::Address(_))), !window, "{:?}", out.bindings);
+        }
     }
 
     /// A buffer whose V# comes from an array of structures (a light probe picked by a

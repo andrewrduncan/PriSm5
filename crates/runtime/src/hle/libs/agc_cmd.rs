@@ -19,6 +19,10 @@
 //! public sources, see docs/PROVENANCE.md); every writer here emits exactly that
 //! many bytes, and returns the address of its first packet (0 on failure).
 
+// (By path: the Linux build includes this file from `linux_libs.rs`.)
+#[path = "agc_cmd/more.rs"]
+mod more;
+
 use super::agc::{alloc_dw, pm4_hdr};
 use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
@@ -872,6 +876,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
+    more::register(r);
     reg!(r, "libSceAgc", [
         sceAgcDcbResetQueue, sceAgcAcbResetQueue, sceAgcDcbStallCommandBufferParser, sceAgcDcbStallCommandBufferParserGetSize,
         sceAgcDcbContextStateOpGetSize,

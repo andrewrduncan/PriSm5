@@ -42,7 +42,11 @@ pub fn alias_slots() -> usize {
         std::env::var("DS_ALIAS_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=ALIAS_SLOTS_MAX).contains(n)).unwrap_or(default)
     })
 }
-const ALIAS_BASE_DELTA: u64 = 0x800_0000_0000;
+const ALIAS_BASE_DELTA: u64 = 0x900_0000_0000;
+// (No slot's aliases reach into the guest range or another slot's, and the last ends below the
+// 47-bit user address space's end.)
+const _: () = assert!(ALIAS_BASE_DELTA >= crate::guestmem::GUEST_END - crate::guestmem::GUEST_BASE
+    && ALIAS_BASE_DELTA * ALIAS_SLOTS_MAX as u64 + crate::guestmem::GUEST_END < 0x7000_0000_0000);
 
 /// The address an alias of guest address `va` has in `slot`.
 pub fn alias_of(va: u64, slot: u8) -> u64 {

@@ -1,5 +1,6 @@
 //! libkernel HLE (threads, synchronization, memory, files, time, events, misc).
 
+pub mod addrsync;
 pub mod aio;
 pub mod equeue;
 pub mod fs;
@@ -98,6 +99,7 @@ pub fn posix_ret(r: i32) -> i32 {
 
 pub fn register(r: &mut Registry) {
     pthread::register(r);
+    addrsync::register(r);
     sync::register(r);
     memory::register(r);
     fs::register(r);
