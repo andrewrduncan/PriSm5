@@ -6242,6 +6242,10 @@ impl Cp {
                 // (A copy by the command processor and its wait for the ones before change no
                 // state the scan keeps.)
                 Op::Sync(IrSync::PfpSyncMe) | Op::Memory(Memory::Dma(_)) if whole => sync = true,
+                // (COPY_DATA the same way, unless it goes to a register. A title that puts one between
+                // its passes ended 17 of 27 scans there in a first start, and the draws behind it
+                // compiled their pipelines one after another.)
+                Op::Memory(Memory::Copy { destination, .. }) if whole && destination != 0 => sync = true,
                 // As the command processor goes: into the buffer, and after a called one back.
                 Op::Control(Control::Buffer { address, words, chain }) if goes_on.is_some() => {
                     match path.enter(address, words, (!chain).then_some((next, end))) {
@@ -10696,6 +10700,17 @@ mod scan_path_tests {
         let (cmds, _, _) = gfx.scan_commands(&f, at(7), end(7, g), Some(&|_, _| false), true);
         let seen: Vec<_> = cmds.iter().map(|c| super::super::shaders::RegRead::ctx(c.stages[0].as_ref().unwrap().regs(), at_reg)).collect();
         assert_eq!(seen, [0x55, default]);
+
+        // COPY_DATA to memory: the draw behind it is found, with the state set before it. One to a
+        // register ends the scan.
+        let copy = |dst: u32| packet(op::COPY_DATA, &[dst << 8 | 5, 1, 0, pairs as u32, (pairs >> 32) as u32]);
+        for (dst, found) in [(5, 2), (2, 2), (0, 1)] {
+            let (g, _) = put(7, &[packet(op::SET_CONTEXT_REG, &[reg, 0x55]), draw(), copy(dst), draw()]);
+            let (cmds, why, _) = gfx.scan_commands(&f, at(7), end(7, g), Some(&|_, _| false), true);
+            let seen: Vec<_> = cmds.iter().map(|c| super::super::shaders::RegRead::ctx(c.stages[0].as_ref().unwrap().regs(), at_reg)).collect();
+            assert_eq!(seen, vec![0x55; found], "destination {dst}");
+            assert_eq!(why == op::COPY_DATA as usize, dst == 0);
+        }
     }
 }
 
