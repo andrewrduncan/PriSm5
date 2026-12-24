@@ -32,6 +32,18 @@ const CLASSES: [Class; 3] = [Class::Frame, Class::Mirror, Class::Texture];
 /// What stays free under the limit for the driver's own share, which it takes without asking.
 const DRIVER_KEEPS: u64 = 256 << 20;
 
+/// What Windows counts for this process on the card and the driver's figure doesn't have: 604 MiB
+/// in one title at any fill of the card and with any program, 370 to 410 in three others
+/// (RX 9070 XT, 19 runs, 2026-12-24), of which `DRIVER_KEEPS` covers a part. A limit of 12,288 MiB
+/// held by the driver's figure stood at 12,446 in Windows' own, which is the one a player sees.
+const UNSEEN: u64 = if cfg!(windows) { 512 << 20 } else { 0 };
+
+/// The limit in the driver's figure for the player's choice `c`, in the system's: less `unseen`.
+/// (The automatic limit has its margin under what the system grants, larger than this.)
+fn in_drivers_count(c: u64, unseen: u64) -> u64 {
+    if c == 0 { 0 } else { c.saturating_sub(unseen).max(1) }
+}
+
 /// What only a frame's needs and the mirror may use, for what they ask while memory freed is still
 /// held by frames in flight: 6 % of the limit, at least 512 MiB.
 fn reserve(limit: u64) -> u64 {
@@ -349,11 +361,11 @@ pub fn settle(now: u64, card: u64, granted: u64, simulated: Option<u64>) -> u64 
     if LIMIT.limit.load(Relaxed) != 0 {
         return LIMIT.reading(now, granted);
     }
-    let first = simulated.unwrap_or_else(|| at_start(card, granted, chosen().filter(|&c| c != 0))).max(1);
+    let first = simulated.unwrap_or_else(|| at_start(card, granted, chosen().filter(|&c| c != 0).map(|c| in_drivers_count(c, UNSEEN)))).max(1);
     match LIMIT.limit.compare_exchange(0, first, Relaxed, Relaxed) {
         Ok(_) => {
             LIMIT.current.store(first, Relaxed);
-            crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}){}", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB".to_string() } else { chosen().filter(|&c| c != 0).map_or(String::new(), |c| format!(", {} MiB chosen", c >> 20)) }, if on() { "" } else { "; counted only, DS_VRAM_LIMIT_MIB=0" });
+            crate::info!("gpu: video memory limit {} MiB (the card {} MiB, granted {} MiB{}){}", first >> 20, card >> 20, granted >> 20, if simulated.is_some() { ", DS_SIM_VRAM_MIB".to_string() } else { chosen().filter(|&c| c != 0).map_or(String::new(), |c| format!(", {} MiB chosen, of which {} are the driver's own that it doesn't report", c >> 20, UNSEEN >> 20)) }, if on() { "" } else { "; counted only, DS_VRAM_LIMIT_MIB=0" });
             first
         }
         Err(v) => v,
@@ -386,6 +398,22 @@ mod tests {
         assert_eq!(after(l, m(15_000)), l);
         assert_eq!(after(l, m(10_100)), m(10_100 - 256));
         assert_eq!(after(l, 0), l, "not told");
+    }
+
+    /// What the system counts beside the driver's figure (606 MiB at most, steady) fits under every
+    /// choice with the lines full; the automatic limit is as it was.
+    #[test]
+    fn a_choice_holds_in_the_systems_count() {
+        for gb in [6, 8, 10, 12] {
+            let choice = gb << 30;
+            let l = at_start(m(16_304), m(15_419), Some(in_drivers_count(choice, m(512))));
+            for class in CLASSES {
+                assert!(class.line(l) + m(606) <= choice, "{gb} GB, {class:?}");
+            }
+            assert!(Class::Frame.line(choice) + m(604) > choice, "without it the limit is passed");
+        }
+        assert_eq!(at_start(m(16_304), m(15_419), None), m(15_419) - m(16_304) / 20);
+        assert_eq!(in_drivers_count(0, m(512)), 0, "no limit stays none");
     }
 
     /// Every choice the app offers is a limit; the switch goes before it.
