@@ -9271,8 +9271,53 @@ static SCRUB_TAKE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static SCRUB_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// DS_STALE_CHECK=1 (diagnosis): beside write-watch scrubbing, compares uploaded textures' guest
+/// bytes with their hashes at the last upload and names each texture whose bytes changed while
+/// nothing marked it: a CPU write the marks missed. It marks nothing itself.
+fn stale_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_STALE_CHECK").ok().as_deref() == Some("1"))
+}
+
+/// How long a changed texture may stay unmarked before `stale_check` names it: the marks of all
+/// textures are taken in turns, so a change is seen here before its marks are.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// One round of `stale_check`: `seen` holds the changed textures not marked yet, by region:
+/// (hash at upload, first seen, named).
+fn stale_round(at: &mut usize, seen: &mut HashMap<u32, (u64, std::time::Instant, bool)>, files: &mut u32) {
+    for (key, region, (b, n), hashes) in with(|im| im.stale_batch(at, 32)) {
+        let now = all_hashes(b, n);
+        let changed = (0..SLICES).filter(|&s| now[s] != hashes[s]).count();
+        if changed == 0 || super::track::is_dirty(region) {
+            seen.remove(&region);
+            continue;
+        }
+        let sum = hashes.iter().fold(0u64, |h, v| h.rotate_left(7) ^ v);
+        let e = seen.entry(region).or_insert((sum, std::time::Instant::now(), false));
+        if e.0 != sum {
+            *e = (sum, std::time::Instant::now(), false);
+        }
+        if e.2 || e.1.elapsed() < STALE_AFTER {
+            continue;
+        }
+        e.2 = true;
+        let mut file = String::new();
+        if let Some(dir) = crate::run_dir().filter(|_| *files < 60 && n <= 8 << 20 && super::cp::guest_readable(b, n)) {
+            *files += 1;
+            let name = format!("stale-{b:x}-{}x{}-{:?}.bin", key.width, key.height, key.format);
+            let bytes = unsafe { std::slice::from_raw_parts(b as *const u8, n as usize) };
+            if std::fs::write(dir.join(&name), bytes).is_ok() {
+                file = format!("; its bytes now: {name}");
+            }
+        }
+        crate::warn!("images: STALE texture {:#x} {}x{}x{} {:?}, guest {b:#x}+{n:#x}: {changed}/{SLICES} slices changed since its upload, unmarked for {} ms at flip {}{file}", key.base, key.width, key.height, key.layers, key.format, e.1.elapsed().as_millis(), super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 fn scrubber() {
     super::profile_this_thread("scrub");
+    let (mut stale_at, mut stale_seen, mut stale_files) = (0, HashMap::default(), 0);
     loop {
         let marks = super::tune::tex_scrub_mode() == 2;
         std::thread::sleep(std::time::Duration::from_millis(if marks { super::tune::scrub_ms() } else { 2 }));
@@ -9304,6 +9349,9 @@ fn scrubber() {
                     }
                     a += len;
                 }
+            }
+            if stale_check() {
+                stale_round(&mut stale_at, &mut stale_seen, &mut stale_files);
             }
             continue;
         }
@@ -16539,6 +16587,26 @@ impl Images {
             }
             if let Some(r) = super::track::range(region) {
                 out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The next `max` uploaded, unmarked textures with hashes from `at` on (`stale_check`; a
+    /// place of its own: `scrub_regions`' turns stay whole).
+    fn stale_batch(&self, at: &mut usize, max: usize) -> Vec<(ImageKey, u32, (u64, u64), [u64; SLICES])> {
+        let n = self.scrub_keys.len();
+        let mut out = Vec::new();
+        for _ in 0..max.min(n) {
+            *at = (*at + 1) % n;
+            let k = self.scrub_keys[*at];
+            if self.refreshing.contains_key(&k) {
+                continue;
+            }
+            let Some(img) = self.map.get(&k) else { continue };
+            let (false, Some(region), Some(hashes)) = (img.gpu_written, img.source, img.hashes) else { continue };
+            if !super::track::is_dirty(region) {
+                out.extend(super::track::range(region).map(|r| (k, region, r, hashes)));
             }
         }
         out
