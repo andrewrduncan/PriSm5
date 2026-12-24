@@ -12428,22 +12428,39 @@ pub static PRE_INFLIGHT_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Batch-start copies refused because GPU work writes their pages (`GPU_PAGES`).
 pub static PRE_GPU_PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// The 4 KiB pages of [GPU_PAGES_LO, GPU_PAGES_HI) any queue's GPU work writes, marked when the
-/// write is recorded (`Exec::note_write`), so before its batch is submitted: batch-start copies
-/// (`Exec::pre_copy`) leave them to be read in place, where the GPU's ordering holds. Never
-/// cleared (the title's GPU-written buffers are written again each frame).
-struct GpuPages([AtomicU64; GPU_PAGES_WORDS]);
-const GPU_PAGES_LO: u64 = 0x70_0000_0000;
-const GPU_PAGES_HI: u64 = 0x74_0000_0000;
-const GPU_PAGES_WORDS: usize = ((GPU_PAGES_HI - GPU_PAGES_LO) >> 12 >> 6) as usize;
-static GPU_PAGES: GpuPages = GpuPages([const { AtomicU64::new(0) }; GPU_PAGES_WORDS]);
+/// The 4 KiB pages any queue's GPU work writes, marked when the write is recorded
+/// (`Exec::note_write`), so before its batch is submitted: batch-start copies (`Exec::pre_copy`)
+/// leave them to be read in place, where the GPU's ordering holds. Never cleared (the title's
+/// GPU-written buffers are written again each frame). All guest addresses: a leaf of bits for each
+/// GiB, made at its first mark. (A fixed window, 0x70_0000_0000 to 0x74_0000_0000, before
+/// 2026-12-24: only macOS places guest memory there, so elsewhere the map saw no write.)
+struct GpuPages([std::sync::OnceLock<Box<GpuPagesLeaf>>; GPU_PAGES_LEAVES]);
+type GpuPagesLeaf = [AtomicU64; GPU_PAGES_LEAF_WORDS];
+/// 47-bit addresses, 1 GiB a leaf.
+const GPU_PAGES_END: u64 = 1 << 47;
+const GPU_PAGES_LEAVES: usize = (GPU_PAGES_END >> 30) as usize;
+const GPU_PAGES_LEAF_WORDS: usize = 1 << (30 - 12 - 6);
+static GPU_PAGES: GpuPages = GpuPages([const { std::sync::OnceLock::new() }; GPU_PAGES_LEAVES]);
 
 impl GpuPages {
-    /// The page range of [a, a+n) inside the map (None: outside it, or empty).
+    /// The page range of [a, a+n) (None: empty, or no guest address).
     fn pages(a: u64, n: u64) -> Option<(u64, u64)> {
-        let lo = a.max(GPU_PAGES_LO);
-        let hi = a.saturating_add(n).min(GPU_PAGES_HI);
-        (n != 0 && lo < hi).then(|| ((lo - GPU_PAGES_LO) >> 12, (hi - 1 - GPU_PAGES_LO) >> 12))
+        let hi = a.saturating_add(n).min(GPU_PAGES_END);
+        (n != 0 && a < hi).then(|| (a >> 12, (hi - 1) >> 12))
+    }
+
+    /// The word `w` (of 64 pages, counted from address 0), if its leaf is there.
+    fn word(&self, w: usize) -> Option<&AtomicU64> {
+        self.0[w / GPU_PAGES_LEAF_WORDS].get().map(|l| &l[w % GPU_PAGES_LEAF_WORDS])
+    }
+
+    /// The same, its leaf made.
+    fn word_made(&self, w: usize) -> &AtomicU64 {
+        let leaf = self.0[w / GPU_PAGES_LEAF_WORDS].get_or_init(|| {
+            let v: Box<[AtomicU64]> = (0..GPU_PAGES_LEAF_WORDS).map(|_| AtomicU64::new(0)).collect();
+            v.try_into().unwrap_or_else(|_| unreachable!("a leaf's length"))
+        });
+        &leaf[w % GPU_PAGES_LEAF_WORDS]
     }
 
     /// Pages p0..=p1 as (word index, mask of its pages in the range).
@@ -12462,7 +12479,7 @@ impl GpuPages {
             // A word of 64 pages at a time (the culls' 112 MiB outputs were 28,672 page steps in
             // every dispatch that wrote them): the same bits set, each changed word with Release.
             for (w, m) in Self::word_masks(p0, p1) {
-                let w = &self.0[w];
+                let w = self.word_made(w);
                 if w.load(Ordering::Relaxed) & m != m {
                     w.fetch_or(m, Ordering::Release);
                 }
@@ -12471,31 +12488,46 @@ impl GpuPages {
         }
         for p in p0..=p1 {
             let bit = 1u64 << (p & 63);
-            let w = &self.0[(p >> 6) as usize];
+            let w = self.word_made((p >> 6) as usize);
             if w.load(Ordering::Relaxed) & bit == 0 {
                 w.fetch_or(bit, Ordering::Release);
             }
         }
     }
 
-    /// Marked pages of [a, a+n) and the pages it spans inside the map.
+    /// Marked pages of [a, a+n) and the pages it spans.
     fn count(&self, a: u64, n: u64) -> (u64, u64) {
         let Some((p0, p1)) = Self::pages(a, n) else { return (0, 0) };
-        let marked = Self::word_masks(p0, p1).map(|(w, m)| (self.0[w].load(Ordering::Acquire) & m).count_ones() as u64).sum();
+        let marked = Self::word_masks(p0, p1).map(|(w, m)| self.word(w).map_or(0, |w| (w.load(Ordering::Acquire) & m).count_ones() as u64)).sum();
         (marked, p1 - p0 + 1)
     }
 
     fn any(&self, a: u64, n: u64) -> bool {
         let Some((p0, p1)) = Self::pages(a, n) else { return false };
         if super::record_opts::page_words() {
-            return Self::word_masks(p0, p1).any(|(w, m)| self.0[w].load(Ordering::Acquire) & m != 0);
+            return Self::word_masks(p0, p1).any(|(w, m)| self.word(w).is_some_and(|w| w.load(Ordering::Acquire) & m != 0));
         }
-        (p0..=p1).any(|p| self.0[(p >> 6) as usize].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+        (p0..=p1).any(|p| self.word((p >> 6) as usize).is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (p & 63)) != 0))
     }
 }
 #[cfg(test)]
 mod gpu_pages_words_tests {
     use super::GpuPages;
+    /// A page is found marked wherever guest memory lies, and its neighbours are not.
+    #[test]
+    fn marked_pages_are_found_at_every_address() {
+        static MAP: GpuPages = GpuPages([const { std::sync::OnceLock::new() }; super::GPU_PAGES_LEAVES]);
+        for a in [0x3_0000_0000u64, 0x10_0000_0000, 0x70_0000_0000, 0x400_0000_0000, 0x801_0000_0000, 0x7fff_f000_0000] {
+            assert!(!MAP.any(a, 0x3000), "{a:#x}");
+            MAP.mark(a + 0x1010, 4);
+            assert!(MAP.any(a + 0x1ffc, 4) && MAP.any(a, 0x3000) && !MAP.any(a, 0x1000) && !MAP.any(a + 0x2000, 0x1000), "{a:#x}");
+            assert_eq!(MAP.count(a, 0x3000), (1, 3));
+        }
+        // Across two leaves.
+        MAP.mark(0x801_7fff_f000, 0x2000);
+        assert_eq!(MAP.count(0x801_7fff_e000, 0x4000), (2, 4));
+        assert!(!MAP.any(u64::MAX - 8, 4) && !MAP.any(0x801_0000_0000, 0));
+    }
     #[test]
     fn word_masks_cover_exactly_the_pages() {
         for (p0, p1) in [(0u64, 0u64), (0, 63), (0, 64), (5, 5), (5, 70), (63, 64), (64, 127), (3, 300), (130, 191)] {
@@ -12516,7 +12548,7 @@ mod gpu_pages_words_tests {
     }
 }
 static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();
-/// Pages of [a, a+n) that recorded GPU work has written (marked, of the pages inside the map;
+/// Pages of [a, a+n) that recorded GPU work has written (marked, of all it spans;
 /// diagnosis: where a first upload's guest bytes came from).
 pub(crate) fn gpu_written_pages(a: u64, n: u64) -> (u64, u64) {
     GPU_PAGES.count(a, n)
