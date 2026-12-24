@@ -3595,28 +3595,34 @@ fn test_drop_small(frame: u64) {
 pub fn card_write_back_line() -> String {
     let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    GPU-written images at their drop: {} written back into guest memory ({} KiB; the longest read-back {} us); not written back: {} with something newer over them, {} whose guest bytes changed since they became the GPU's, {} of a kind not written back (no T#, layers, depth, blocks, unmapped, a clear pending), {} larger than {} KiB, {} read-backs failed\n",
-        v[0], v[1] >> 10, v[7], v[2], v[6], v[3], v[4], WRITE_BACK_MAX >> 10, v[5]
+        "    GPU-written images at their drop: {} written back into guest memory ({} KiB; the longest read-back {} us); not written back: {} with something newer over them, {} whose guest bytes changed since they became the GPU's, {} of a kind not written back (no T#, layers, depth, blocks, unmapped, a clear pending), {} larger than {} KiB, {} read-backs failed; {} searches for something newer, {:.1} ms\n",
+        v[0], v[1] >> 10, v[7], v[2], v[6], v[3], v[4], WRITE_BACK_MAX >> 10, v[5],
+        WRITE_BACK_SEARCHES[0].load(std::sync::atomic::Ordering::Relaxed),
+        WRITE_BACK_SEARCHES[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
     )
 }
 
 /// Why an image the GPU wrote is not written back at its drop, if it isn't (index into
-/// `CARD_WRITE_BACKS`): `newer`, another GPU-written image over all of its memory was written
-/// after it (its bytes are that one's now); `kind`, no T# describes its layout or it is of a kind not
-/// handled (several layers, depth, block-compressed); `bytes`, its size; `same`, its guest bytes
-/// still hash as when it became the GPU's (else the CPU, or anyone, wrote them since, and they
-/// are newer than its content).
-fn write_back_refused(newer: bool, kind: bool, bytes: u64, same: bool) -> Option<usize> {
-    // (Kind and size first: the other two counts then name only images that could have been
-    // written back.)
+/// `CARD_WRITE_BACKS`): `kind`, whether a T# describes its layout and it is of a kind handled (not
+/// several layers, depth, block-compressed); `bytes`, its size; `mapped`, whether its guest memory
+/// is there; `same`, whether its guest bytes still hash as when it became the GPU's (else the CPU,
+/// or anyone, wrote them since, and they are newer than its content); `newer`, whether another
+/// GPU-written image over all of its memory was written after it (its bytes are that one's now).
+/// The last three are asked only for an image of a kind and size that is written back: they look
+/// at its whole memory or at every image of the cache, under the cache's lock, and a title drops
+/// large targets by the dozen a second (3.5 ms each, stalls of 400 ms, 2026-12-24). The counts of
+/// `newer` and `same` then also name only images that could have been written back.
+fn write_back_refused(kind: bool, bytes: u64, mapped: impl FnOnce() -> bool, same: impl FnOnce() -> bool, newer: impl FnOnce() -> bool) -> Option<usize> {
     if !kind {
         Some(3)
     } else if bytes > WRITE_BACK_MAX {
         Some(4)
-    } else if newer {
-        Some(2)
-    } else if !same {
+    } else if !mapped() {
+        Some(3)
+    } else if !same() {
         Some(6)
+    } else if newer() {
+        Some(2)
     } else {
         None
     }
@@ -3631,6 +3637,76 @@ fn something_newer(o_gpu: bool, o_base: u64, o_end: u64, o_drawn: u64, base: u64
     } else {
         o_base < end && base < o_end
     }
+}
+
+/// The bytes certainly an image's own from its base: its
+/// T#'s guest size (`guest`); without a T#, its texels packed (width x height x layers x texel
+/// bytes; tiling only adds), for colour images only: not depth (the host's format holds stencil
+/// beside depth, 8 bytes a texel for D32S8, the guest's depth plane 4 and its stencil
+/// elsewhere), nor block-compressed. None: only an upper bound is known.
+fn own_bytes(k: &ImageKey, guest: Option<u64>) -> Option<u64> {
+    let packed = (!is_compressed(k.format) && !is_depth(k.format)).then(|| k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format) as u64);
+    guest.or(packed).filter(|&n| n > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn own_bytes_are_a_lower_bound() {
+    let k = |format, width, height| ImageKey { base: 0x1000_0000, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false };
+    // A table, 360x1 R32: its packed texels.
+    assert_eq!(own_bytes(&k(hal::Format::R32_SFLOAT, 360, 1), None), Some(1440));
+    // R3's D32S8 target, 384x384: no lower bound from the host's 8 bytes (real: 0x90000), so an
+    // image at its real end isn't taken as cut.
+    assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), None), None);
+    // A block-compressed one without a T#: only the upper bound.
+    assert_eq!(own_bytes(&k(hal::Format::BC1_RGBA_UNORM_BLOCK, 256, 256), None), None);
+    // A T#'s guest size wins.
+    assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), Some(0x90000)), Some(0x90000));
+}
+
+/// Whether `something_newer` can hold of another image at all, before its size is worked out: it
+/// begins before `end`, a GPU-written one was drawn after `mine`, and twice its known extent `upper`
+/// (a T#'s guest size can pass it a little) reaches `base`.
+fn may_be_newer(o_gpu: bool, o_base: u64, upper: u64, o_drawn: u64, base: u64, end: u64, mine: u64) -> bool {
+    o_base < end && (!o_gpu || o_drawn > mine) && o_base.saturating_add(upper.saturating_mul(2).saturating_add(1 << 20)) > base
+}
+
+/// Searches of the cache for something newer (`write_back_card_content`), and their nanoseconds.
+static WRITE_BACK_SEARCHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The end of another image's memory as `something_newer` weighs it: a GPU-written one by what is
+/// certainly its own (`own`, `own_bytes`), none if only an upper bound is known (no cover can be
+/// shown); a texture from guest memory by its own bytes, else its span `upper` (any overlap
+/// refuses, so the wider the safer for the texture's bytes).
+fn newer_extent(o_gpu: bool, o_base: u64, own: Option<u64>, upper: u64) -> Option<u64> {
+    match (o_gpu, own) {
+        (_, Some(n)) => Some(o_base + n.max(1)),
+        (true, None) => None,
+        (false, None) => Some(o_base + upper.max(1)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_neighbour_is_newer_only_by_its_own_bytes() {
+    // A GPU-written target at 0x0 whose packed texels end at 0x1000, its span reaching
+    // 0x3000 over a table at [0x1000, 0x2000) drawn earlier: not newer.
+    let e = newer_extent(true, 0x0, Some(0x1000), 0x3000).unwrap();
+    assert!(!something_newer(true, 0x0, e, 60, 0x1000, 0x2000, 50));
+    // Its own bytes cover the table: newer.
+    let e = newer_extent(true, 0x0, Some(0x2000), 0x3000).unwrap();
+    assert!(something_newer(true, 0x0, e, 60, 0x1000, 0x2000, 50));
+    // Only an upper bound known (depth, blocks without a T#): no cover shown.
+    assert_eq!(newer_extent(true, 0x0, None, 0x3000), None);
+    // Passed over before their size is worked out: one behind the table, one drawn before it, one
+    // ending far before it; the one over it is not.
+    assert!(may_be_newer(true, 0x0, 0x2000, 60, 0x1000, 0x2000, 50));
+    assert!(!may_be_newer(true, 0x2000, 0x2000, 60, 0x1000, 0x2000, 50));
+    assert!(!may_be_newer(true, 0x0, 0x2000, 50, 0x1000, 0x2000, 50));
+    assert!(!may_be_newer(false, 0x0, 0x1000, 0, 0x4000_0000, 0x4000_1000, 50));
+    // A texture without known bytes: its span, any overlap refuses.
+    let e = newer_extent(false, 0x0, None, 0x1800).unwrap();
+    assert!(something_newer(false, 0x0, e, 0, 0x1000, 0x2000, 50));
 }
 
 #[cfg(test)]
@@ -3744,14 +3820,25 @@ mod card_write_back_tests {
     /// handled, or too large.
     #[test]
     fn a_card_only_image_is_written_back_unless_newer_or_unhandled() {
-        assert_eq!(write_back_refused(false, true, 1448, true), None, "a one-row table written once");
-        assert_eq!(write_back_refused(true, true, 1448, true), Some(2));
-        assert_eq!(write_back_refused(false, true, 1448, false), Some(6), "the CPU wrote its bytes since: they stay");
-        assert_eq!(write_back_refused(false, false, 1448, true), Some(3));
-        assert_eq!(write_back_refused(true, false, 1448, false), Some(3), "no T#: counted as such, not as newer or changed");
-        assert_eq!(write_back_refused(true, true, WRITE_BACK_MAX + 1, false), Some(4));
-        assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX + 1, true), Some(4));
-        assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX, true), None);
+        let refused = |newer: bool, kind: bool, bytes: u64, same: bool| write_back_refused(kind, bytes, || true, || same, || newer);
+        assert_eq!(refused(false, true, 1448, true), None, "a one-row table written once");
+        assert_eq!(refused(true, true, 1448, true), Some(2));
+        assert_eq!(refused(false, true, 1448, false), Some(6), "the CPU wrote its bytes since: they stay");
+        assert_eq!(refused(false, false, 1448, true), Some(3));
+        assert_eq!(refused(true, false, 1448, false), Some(3), "no T#: counted as such, not as newer or changed");
+        assert_eq!(refused(true, true, WRITE_BACK_MAX + 1, false), Some(4));
+        assert_eq!(refused(false, true, WRITE_BACK_MAX + 1, true), Some(4));
+        assert_eq!(refused(false, true, WRITE_BACK_MAX, true), None);
+        assert_eq!(write_back_refused(true, 1448, || false, || false, || true), Some(3), "its guest memory is gone");
+    }
+
+    /// Neither the image's memory nor the other images are looked at for one that is never written
+    /// back: a large target, or one of a kind not handled.
+    #[test]
+    fn a_large_target_is_dropped_without_a_search_of_the_cache() {
+        let no = || -> bool { panic!("asked for an image that is not written back whatever the answer") };
+        assert_eq!(write_back_refused(true, WRITE_BACK_MAX + 1, no, no, no), Some(4));
+        assert_eq!(write_back_refused(false, 1448, no, no, no), Some(3));
     }
 }
 
@@ -14990,26 +15077,40 @@ impl Images {
     fn write_back_card_content(&mut self, img: &Image) {
         use std::sync::atomic::Ordering::Relaxed;
         let k = img.key;
-        let end = k.base + img.span.max(img.bytes).max(1);
-        let mine = img.used.last_drawn().unwrap_or(0);
-        // (Newer: a GPU-written image written after it over all of its memory (spans are upper
-        // bounds, and over a part the rest is still this image's); or a texture from guest memory
-        // over any of it, whose bytes are the CPU's now even where they hash as the baseline did
-        // (a title streaming the same texture back into a pool address).)
-        let newer = self.map.values().any(|o| {
-            // (Another's extent: its T#'s guest size where known, else an upper bound.)
-            let o_end = o.key.base + o.layout.and_then(|t| guest_size(&t)).unwrap_or(o.span.max(o.bytes)).max(1);
-            something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
-        });
+        let base_line = self.card_bytes.remove(&k);
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
-        let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && guest_mapped(&k, &t)) && !self.pending_clears.contains_key(&k);
+        let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format)) && !self.pending_clears.contains_key(&k);
         let bytes = k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64;
+        let mapped = || t.is_some_and(|t| guest_mapped(&k, &t));
+        // (Newer: a GPU-written image written after it over all of its memory (over a part the rest
+        // is still this image's); or a texture from guest memory over any of it, whose bytes are
+        // the CPU's now even where they hash as the baseline did (a title streaming the same
+        // texture back into a pool address). Its own memory: its bytes as `own_bytes` knows them,
+        // else its span.)
+        let newer = || {
+            let t0 = std::time::Instant::now();
+            let end = k.base + own_bytes(&k, img.layout.and_then(|t| guest_size(&t))).unwrap_or(img.span.max(img.bytes)).max(1);
+            let mine = img.used.last_drawn().unwrap_or(0);
+            let found = self.map.values().any(|o| {
+                // (By address and time first, no size worked out for the images elsewhere.)
+                if !may_be_newer(o.gpu_written, o.key.base, o.span.max(o.bytes), o.used.last_drawn().unwrap_or(0), k.base, end, mine) {
+                    return false;
+                }
+                // (Another's extent, `newer_extent`: what is certainly its own (`own_bytes`); a
+                // span, an upper bound, covers a neighbour's memory it doesn't hold: a target
+                // without a T# just before a table was taken as written over it.)
+                let own = own_bytes(&o.key, o.layout.and_then(|t| guest_size(&t)));
+                let Some(o_end) = newer_extent(o.gpu_written, o.key.base, own, o.span.max(o.bytes)) else { return false };
+                something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
+            });
+            WRITE_BACK_SEARCHES[0].fetch_add(1, Relaxed);
+            WRITE_BACK_SEARCHES[1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            found
+        };
         // (Its guest bytes as when it became the GPU's: else the CPU, or a write-back of another,
         // put newer bytes there, which stay.)
-        let base_line = self.card_bytes.remove(&k);
-        let range = Self::card_range(img);
-        let same = bytes_unchanged(base_line, k.base, range.map(|r| r.1));
-        if let Some(why) = write_back_refused(newer, kind, bytes, same) {
+        let range = || Self::card_range(img).map(|r| r.1);
+        if let Some(why) = write_back_refused(kind, bytes, mapped, || bytes_unchanged(base_line, k.base, range()), newer) {
             // (The first 8 of each reason that could have been written back but for it, named.)
             if (why == 2 || why == 6) && CARD_WRITE_BACKS[why].fetch_add(1, Relaxed) < 8 {
                 crate::info!(
@@ -15044,7 +15145,7 @@ impl Images {
             }
         };
         CARD_WRITE_BACKS[7].fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
-        let span = span.min(lay.size(1)).min(range.map_or(0, |r| r.1));
+        let span = span.min(lay.size(1)).min(range().unwrap_or(0));
         let _w = super::track::host_write(k.base, span);
         // (The guest bytes of the image's level 0, mapped: `guest_mapped`.)
         let dst = unsafe { std::slice::from_raw_parts_mut(k.base as *mut u8, span as usize) };
