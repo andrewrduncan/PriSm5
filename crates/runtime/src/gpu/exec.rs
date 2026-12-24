@@ -4222,7 +4222,7 @@ pub(super) fn table_windows_line() -> String {
         return String::new();
     }
     format!(
-        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; longest run {} KiB at {:#x}, at most {} KiB in place for one thread at once, {} cut at {} MiB; windows imported again after a remap for such reads alone {}; marks of such reads forgotten with their memory {}\n",
+        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; longest run {} KiB at {:#x}, at most {} KiB in place for one thread at once, {} cut at {} MiB; windows imported again after a remap for such reads alone {}; marks of such reads forgotten with their memory {} ({} looks at up to {} marks, the mappings locked for {} us at most)\n",
         n(&TABLE_WINDOWS[0]),
         n(&TABLE_WINDOWS[1]),
         n(&TABLE_RUNS[0]) >> 10,
@@ -4231,7 +4231,10 @@ pub(super) fn table_windows_line() -> String {
         n(&TABLE_RUNS[3]),
         TABLE_RUN_MAX >> 20,
         n(&TABLE_KEPT),
-        n(&READS_FORGOTTEN)
+        n(&READS_FORGOTTEN),
+        n(&READS_LOOKED[0]),
+        n(&READS_LOOKED[1]),
+        n(&READS_LOOKED[2])
     )
 }
 
@@ -4386,12 +4389,23 @@ fn forget_unmapped_reads() {
         return;
     }
     *last = now;
+    // (The marks listed before the mappings' lock: under it only their lookups. The reaper thread
+    // holds no other lock here that a mapping call waits for.)
+    let (marked, regions_marked) = (table_blocks().noted(), super::pagetable::regions_read());
+    let marks = marked.len() + regions_marked.len();
+    let held;
     let (gone_blocks, gone_regions) = {
         let st = crate::mem::mapping_read();
+        let t = std::time::Instant::now();
         let there = |v: &crate::mem::Vma| v.kind != crate::mem::VmaKind::Reserved;
         let mapped = |a: u64, e: u64| st.find(a).is_some_and(there) || st.starting_in(a, e).any(there);
-        (blocks.look(table_blocks().noted(), mapped), regions.look(super::pagetable::regions_read(), mapped))
+        let gone = (blocks.look(marked, mapped), regions.look(regions_marked, mapped));
+        held = t.elapsed();
+        gone
     };
+    READS_LOOKED[0].fetch_add(1, Ordering::Relaxed);
+    READS_LOOKED[1].fetch_max(marks as u64, Ordering::Relaxed);
+    READS_LOOKED[2].fetch_max(held.as_micros() as u64, Ordering::Relaxed);
     gone_blocks.iter().for_each(|r| table_blocks().forget(r.0));
     super::pagetable::forget_regions(&gone_regions);
     READS_FORGOTTEN.fetch_add((gone_blocks.len() + gone_regions.len()) as u64, Ordering::Relaxed);
@@ -4399,6 +4413,8 @@ fn forget_unmapped_reads() {
 
 /// Marks forgotten so (status line).
 static READS_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+/// The looks for them: how many, the most marks at one, the longest hold of the mappings' lock in us.
+static READS_LOOKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[cfg(test)]
 #[test]
