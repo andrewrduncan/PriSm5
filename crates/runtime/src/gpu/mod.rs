@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 239] = [
+    static ALL: [Tunable; 240] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -291,6 +291,7 @@ pub mod tune {
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "place_across", env: "DS_PLACE_ACROSS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -795,6 +796,7 @@ pub mod tune {
     const FEED_BY: usize = 236;
     const CHAIN_NUMBERS: usize = 237;
     const CHAIN_STATS: usize = 238;
+    const PLACE_ACROSS: usize = 239;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -823,6 +825,17 @@ pub mod tune {
     #[inline]
     pub fn chain_stats() -> u64 {
         get(CHAIN_STATS)
+    }
+
+    /// The placement memo's answer outlives its batch (`Exec::fe2_place_memo`, `memo_across`): a
+    /// read-only range of at most `PAGE_MEMO_RANGE` pages placed by an executor that holds no runs,
+    /// in an earlier batch of its own, answers again while the wanted view, the mappings
+    /// (`MAP_GEN`), its words' invalidation generations and its mirror pages' backing stand. 0 off
+    /// (the memo answers only in its batch), 1 on, 2 on and checked (each such answer placed again
+    /// by the full path and compared, the status line's 'placement answers across batches'). Live.
+    #[inline]
+    pub fn place_across() -> u64 {
+        get(PLACE_ACROSS)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1157,6 +1170,7 @@ pub mod tune {
         assert_eq!(ALL[FEED_BY].name, "feed_by");
         assert_eq!(ALL[CHAIN_NUMBERS].name, "chain_numbers");
         assert_eq!(ALL[CHAIN_STATS].name, "chain_stats");
+        assert_eq!(ALL[PLACE_ACROSS].name, "place_across");
     }
 
     #[cfg(test)]

@@ -7160,6 +7160,7 @@ pub(super) fn push_line() -> String {
         + &place_memo_cycles_line()
         + &super::fe2::work_parts_line()
         + &super::fe2::big_runs_line()
+        + &place_across_line()
         + &format!("    front end 2's placement memo: {} repeats answered, {} by the page memo, {} by the lean check, {} placements made; turned away for an invalidation since: {} repeats, {} page memo answers
 ", PLACE_MEMO[0].load(Ordering::Relaxed), PLACE_MEMO[2].load(Ordering::Relaxed), PLACE_MEMO[3].load(Ordering::Relaxed), PLACE_MEMO[1].load(Ordering::Relaxed), MEMO_GEN_MISS[0].load(Ordering::Relaxed), MEMO_GEN_MISS[1].load(Ordering::Relaxed))
         + &if page_memo_check_on() {
@@ -16108,6 +16109,69 @@ pub static PLACE_MEMO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// since their placement's check (`memo_gens`): [placement memo, page memo].
 pub static MEMO_GEN_MISS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The placement memo's answers across batches (`tune place_across`): [answered, an entry of an
+/// earlier batch turned away because the wanted view differed, the mappings changed, its words were
+/// invalidated since (or it has no generations), its mirror pages are not backed now, the batch it
+/// came from was before a discard; checked (`place_across` 2), of them placed differently].
+pub static PLACE_ACROSS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[cfg(test)]
+#[test]
+fn an_earlier_batch_s_placement_answers_only_while_what_it_was_checked_against_stands() {
+    let m = PlaceMemo { base: 0x1_0000_0040, size: 0x100, batch: 7, ep: 3, want: 3, written: false, map_gen: 11, result: (hal::Buffer::default(), 0x40, 0x100), gens: Some((5, 5)) };
+    // (Batch 7 discarded or before a discard: never.)
+    assert_eq!(across_ok(&m, 3, 11, Some((5, 5)), 7), Err(5));
+    assert_eq!(across_ok(&m, 4, 11, Some((5, 5)), 0), Err(1), "another view");
+    assert_eq!(across_ok(&m, 3, 12, Some((5, 5)), 0), Err(2), "mappings changed");
+    assert_eq!(across_ok(&m, 3, 11, Some((5, 6)), 0), Err(3), "a word invalidated since");
+    assert_eq!(across_ok(&PlaceMemo { gens: None, ..m }, 3, 11, None, 0), Err(3), "no generations kept");
+    // (All of that standing, the mirror's backing decides: there is no mirror in a test.)
+    assert_eq!(across_ok(&m, 3, 11, Some((5, 5)), 0), Err(4));
+}
+
+fn place_across_line() -> String {
+    let c: Vec<u64> = PLACE_ACROSS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if c.iter().all(|&n| n == 0) {
+        return String::new();
+    }
+    format!(
+        "    placement answers across batches (`tune place_across`): {} answered; an earlier batch's entry turned away: view {}, mappings {}, words invalidated or none kept {}, not backed {}, before a discard {}; checked {}, placed differently {}\n",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+    )
+}
+
+/// Whether an entry of an earlier batch may answer now (`tune place_across`), and if not the
+/// `PLACE_ACROSS` counter saying why. What could make it wrong since its batch, and what covers
+/// it: CPU writes the wanted view must see (`want`: an answer checked against the same view saw
+/// every write it needs; a later take finding a page written bumps the page's word generation,
+/// `memo_gens`); GPU writes into the range (read-only ranges only: a written placement marks and
+/// imports per batch); a remap or decommit (`MAP_GEN`); the mirror's pages unbacked or evicted
+/// (`resident::backed_now`, which also stamps them used as the full placement's backing does); the
+/// idle trim and given-back blocks (imports of guest memory, not the mirror a placement binds: no
+/// effect); the uploads its batch's prologue made (that batch submitted before this one: same
+/// executor, none of its batches discarded since, and no runs whose chunks another executor
+/// uploads for, so deferred executors are left out).
+#[inline]
+fn across_ok(m: &PlaceMemo, want: u32, map_gen: u64, gens: Option<(u32, u32)>, floor: u64) -> Result<(), usize> {
+    if m.batch <= floor {
+        return Err(5);
+    }
+    if m.want != want {
+        return Err(1);
+    }
+    if m.map_gen != map_gen {
+        return Err(2);
+    }
+    if m.gens.is_none() || m.gens != gens {
+        return Err(3);
+    }
+    let end = m.base + m.result.2;
+    if !super::resident::backed_now(m.base & !(super::resident::PAGE - 1), end.next_multiple_of(super::resident::PAGE) - (m.base & !(super::resident::PAGE - 1))) {
+        return Err(4);
+    }
+    Ok(())
+}
+
 /// Batch starts' census (`DS_PLACE_CENSUS=1`, diagnosis): placements the memo did not answer,
 /// [the batch's first command, later ones] x [the memo's slot holds the same range, epoch,
 /// wanted state and mappings from an earlier batch of this executor (a memo across batches
@@ -17445,6 +17509,9 @@ pub struct Exec {
     place_memo: Box<[PlaceMemo; PLACE_MEMO_SLOTS]>,
     /// The placement memo's next replaced entry in a full set (`fe2_place_memo`).
     place_memo_next: u8,
+    /// `batch_count` at the last discard of a batch (`discard`, `discard_closed*`): placement
+    /// memo entries of batches up to it never answer across batches (their prologues may not run).
+    across_floor: u64,
     /// Front end 2's page memo (`PageMemo`), the key its entries are made under now (batch,
     /// epoch, wanted state, mappings) and that key's number (`pm_gen_for`).
     page_memo: Box<[PageMemo; PAGE_MEMO_SLOTS]>,
@@ -19506,6 +19573,7 @@ impl Exec {
                 fe2_memo: Default::default(),
                 place_memo: Box::new([PlaceMemo::default(); PLACE_MEMO_SLOTS]),
                 place_memo_next: 0,
+                across_floor: 0,
                 page_memo: Box::new([PageMemo::default(); PAGE_MEMO_SLOTS]),
                 pm_key: (0, 0, 0, 0),
                 pm_gen: 1,
@@ -20661,6 +20729,8 @@ impl Exec {
     /// Drops the recorded batch (process shutdown: label waits were released,
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
+        // (Placement memo entries up to now no longer answer across batches.)
+        self.across_floor = self.batch_count;
         self.label_close();
         self.fixes_queued();
         if self.closed.is_empty() {
@@ -21389,8 +21459,25 @@ impl Exec {
         Some((mbuf, super::resident::mirror_at(base), hi - base))
     }
 
+    /// What an answer from a memo still does in the batch it is given in (one function for every
+    /// memo path): deferred CP writes into the range order the batch, the epoch wanted lowers the
+    /// run's, a written range marks the batch for its write-back again (below), and an answer from
+    /// an earlier batch (`first_here`, `tune place_across`) waits for the range's CPU fallback as
+    /// the full placement does once per batch.
     #[inline]
     fn fe2_memo_answer(&mut self, base: u64, size: u64, written: bool, want: u32) {
+        self.fe2_answer_effects(base, size, written, want, false);
+    }
+
+    #[inline]
+    fn fe2_answer_effects(&mut self, base: u64, size: u64, written: bool, want: u32, first_here: bool) {
+        if first_here {
+            use super::resident::PAGE;
+            let fb = super::fe2::fallback_over(base & !(PAGE - 1), (base + size.max(1)).next_multiple_of(PAGE));
+            if fb != 0 {
+                self.cpu_wait = self.cpu_wait.max(fb);
+            }
+        }
         if let Some(s) = CP_WRITES.latest(&[(base, size)]) {
             self.submit_behind(s);
         }
@@ -21474,6 +21561,36 @@ impl Exec {
                     watch_place(base, size, 0, true, String::new());
                 }
                 return Some(m.result);
+            }
+            // An earlier batch's answer (`tune place_across`, `across_ok`).
+            let across = super::tune::place_across();
+            if across != 0 && !same && !written && !self.deferred && watch_range().is_none() {
+                if let Some(k) = found.filter(|_| m.batch != self.batch_count) {
+                    match across_ok(&m, want, map_gen, memo_gens(base, size), self.across_floor) {
+                        Ok(()) => {
+                            if across >= 2 {
+                                let full = self.fe2_place_timed(base, size, written);
+                                PLACE_ACROSS[6].fetch_add(1, Ordering::Relaxed);
+                                if full != Some(m.result) {
+                                    let n = PLACE_ACROSS[7].fetch_add(1, Ordering::Relaxed);
+                                    if n < 20 {
+                                        crate::info!("gpu[{}]: placement across batches: {base:#x}+{size:#x} answered {:x?} (batch {}), placed {full:x?} (batch {})", self.name, m.result, m.batch, self.batch_count);
+                                    }
+                                }
+                            }
+                            self.fe2_answer_effects(base, size, false, want, true);
+                            PLACE_ACROSS[0].fetch_add(1, Ordering::Relaxed);
+                            place_memo_count(0);
+                            // (Now this batch's, at this epoch: its repeats answer as within a batch.)
+                            self.place_memo[k].batch = self.batch_count;
+                            self.place_memo[k].ep = ep;
+                            return Some(m.result);
+                        }
+                        Err(why) => {
+                            PLACE_ACROSS[why].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
             // (The generations of the range's words before its check, `memo_gens`: read before
             // the page memo too, so that an invalidation between its check and the placement
@@ -27595,6 +27712,8 @@ impl Exec {
     /// Drops the batches this deferred executor closed after the first `keep` (a held run's
     /// chunks not taken: cancelled, failed, or their stretch dropped).
     pub fn discard_closed_tail(&mut self, keep: usize) {
+        // (Placement memo entries up to now no longer answer across batches.)
+        self.across_floor = self.batch_count;
         if keep == 0 {
             self.discard_closed();
             return;
@@ -27626,6 +27745,8 @@ impl Exec {
     /// Drops the batches this deferred executor closed (never submitted):
     /// their slots are reset for reuse.
     pub fn discard_closed(&mut self) {
+        // (Placement memo entries up to now no longer answer across batches.)
+        self.across_floor = self.batch_count;
         if super::tune::race_checks() {
             self.clear_open_writes(None);
         }
