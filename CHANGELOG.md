@@ -39,6 +39,7 @@ Open **Settings > Updates**, choose the **Stable** channel and select **Check no
   a slow disk no longer holds up drawing.
 - On Apple silicon, Astro Bot and Madden NFL 27 can reach gameplay. Madden NFL 27 can still lose the
   graphics device after a few minutes.
+- On Apple silicon, Madden NFL 27's field and players keep their sunlight from every camera.
 
 ### The app
 
@@ -48,8 +49,16 @@ Open **Settings > Updates**, choose the **Stable** channel and select **Check no
 
 ### Known issues
 
-- Windows: a red flash can appear in Galactic Racer's opening flight over the track.
-- Astro Bot can close on the way from the galaxy map into a level.
+- Windows: a red flash can appear in Galactic Racer's opening flight over the track ([#27](https://github.com/andrewrduncan/PriSm5/issues/27)).
+- Astro Bot can close on the way from the galaxy map into a level ([#19](https://github.com/andrewrduncan/PriSm5/issues/19)).
+- The droid is missing in Galactic Racer's main menu ([#26](https://github.com/andrewrduncan/PriSm5/issues/26)).
+- With 12 GB of video memory Galactic Racer runs at about half its speed. Smaller cards are still
+  being tested ([#24](https://github.com/andrewrduncan/PriSm5/issues/24)).
+- Madden NFL 27 still has picture faults. Shaded parts of the stadium are nearly black on every system
+  ([#20](https://github.com/andrewrduncan/PriSm5/issues/20)). On Windows and Linux some colors are also swapped, and
+  single pictures can turn blank or glaring ([#34](https://github.com/andrewrduncan/PriSm5/issues/34)). The Developer
+  channel already has newer Madden fixes.
+- All known issues, sorted by game, are in the [issue list](https://github.com/andrewrduncan/PriSm5/issues).
 
 [Join the PriSm5 Discord](https://discord.gg/f5nU8nqPpE)
 

@@ -3627,6 +3627,12 @@ const RETIRE_FROM: u64 = 8 << 20;
 const RETIRE_MAX: u64 = 4 << 30;
 /// [images retired, their bytes].
 pub static RETIRED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// `Images::retire_dead`: the most images a check (every `EVICT_CHECK_MS`), so that a cut's worth
+/// of them leaves in steps instead of holding the images' lock at once.
+const DEAD_MAX: usize = 64;
+/// The images below `RETIRE_FROM` dropped as dead, their bytes; and at the last check those still
+/// waiting for the next one, and those written over in part only, which stay: number and bytes.
+pub static DEAD: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Images the GPU wrote, at their drop (`Images::write_back_card_content`): [written back into
 /// guest memory, their bytes, not written back because something newer covers them, because of
@@ -3824,6 +3830,75 @@ fn superseded_among(v: &[SupersedeSpan], frame: u64, age: u64, whole: bool) -> V
         }
     }
     out
+}
+
+/// The GPU-written images (indices into `v`) unused for `age` flips whose whole memory another
+/// one certainly holds (`exact`, not an upper bound) and wrote after their last use: dead, on
+/// the console their content no longer exists. Stricter than `superseded_among`, whose upper
+/// bounds are taken only when the card needs the room: this is for every flip.
+/// Taken on trust, as `superseded_among` does: `drawn` is the last draw into the newer image, not
+/// that its draws filled it. A title that draws a corner of a large target over an old one, and
+/// reads the old one's other texels `age` flips later, would lose them.
+fn dead_among(v: &[SupersedeSpan], frame: u64, age: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..v.len()).collect();
+    order.sort_unstable_by_key(|&i| v[i].base);
+    let mut out = Vec::new();
+    // (The farthest certain end so far: past none of them, the usual case, nothing is searched.)
+    let (mut from, mut reach) = (0, 0u64);
+    while from < order.len() {
+        // (Those of one base see each other whatever their order.)
+        let base = v[order[from]].base;
+        let to = from + order[from..].iter().take_while(|&&i| v[i].base == base).count();
+        reach = order[from..to].iter().filter_map(|&i| v[i].exact).fold(reach, u64::max);
+        for &i in &order[from..to] {
+            let x = v[i];
+            if x.end > reach || x.parts || frame.saturating_sub(x.used) < age {
+                continue;
+            }
+            if order[..to].iter().rev().any(|&j| j != i && v[j].drawn > x.used && v[j].exact.is_some_and(|e| e >= x.end)) {
+                out.push(i);
+            }
+        }
+        from = to;
+    }
+    out
+}
+
+/// Whether a draw into the image is into the only surface its memory holds (`dead_among`).
+fn covers_whole(k: &ImageKey) -> bool {
+    k.layers <= 1 && k.levels <= 1 && !k.ty3d && !k.cube
+}
+
+#[cfg(test)]
+#[test]
+fn an_image_of_several_layers_or_levels_covers_nothing_for_certain() {
+    let k = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    assert!(covers_whole(&k));
+    for other in [ImageKey { layers: 4, ..k }, ImageKey { levels: 3, ..k }, ImageKey { ty3d: true, layers: 8, ..k }, ImageKey { cube: true, layers: 6, ..k }] {
+        assert!(!covers_whole(&other));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_images_certainly_written_over_whole_are_dead() {
+    let s = |base: u64, end: u64, exact: Option<u64>, drawn: u64, used: u64| SupersedeSpan { base, end, drawn, used, parts: false, exact };
+    let old = s(0x2000, 0x3000, Some(0x3000), 10, 10);
+    let dead = |v: &[SupersedeSpan]| dead_among(v, 200, 120);
+    // Covered by a newer one from before it, from its own base, and by one of the same extent.
+    assert_eq!(dead(&[old, s(0x1000, 0x4000, Some(0x4000), 100, 100)]), vec![0]);
+    assert_eq!(dead(&[old, s(0x2000, 0x4000, Some(0x4000), 100, 100)]), vec![0]);
+    assert_eq!(dead(&[s(0x2000, 0x3000, Some(0x3000), 100, 100), old]), vec![1]);
+    // Covered by an upper bound only, or in part: the rest may be its own still.
+    assert!(dead(&[old, s(0x1000, 0x4000, None, 100, 100)]).is_empty());
+    assert!(dead(&[old, s(0x1000, 0x4000, Some(0x2800), 100, 100)]).is_empty());
+    assert!(dead(&[old, s(0x2800, 0x4000, Some(0x4000), 100, 100)]).is_empty());
+    // Its own upper bound reaching past the newer one: kept.
+    assert!(dead(&[s(0x2000, 0x3800, Some(0x3000), 10, 10), s(0x1000, 0x3000, Some(0x3000), 100, 100)]).is_empty());
+    // Read since the other was written; used lately; holding blocks written through views.
+    assert!(dead(&[SupersedeSpan { used: 100, ..old }, s(0x1000, 0x4000, Some(0x4000), 100, 100)]).is_empty());
+    assert!(dead(&[SupersedeSpan { used: 90, ..old }, s(0x1000, 0x4000, Some(0x4000), 100, 100)]).is_empty());
+    assert!(dead(&[SupersedeSpan { parts: true, ..old }, s(0x1000, 0x4000, Some(0x4000), 100, 100)]).is_empty());
 }
 
 #[cfg(test)]
@@ -5025,6 +5100,15 @@ pub fn maybe_evict() {
     LAST.store(ms, Relaxed);
     test_drop_small(frame);
     free_left_targets(frame);
+    // (`DS_RETIRE_DEAD=0` keeps them, to compare.)
+    static DEAD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DEAD_ON.get_or_init(|| std::env::var("DS_RETIRE_DEAD").map_or(true, |v| v.trim() != "0")) {
+        if let Some(mut g) = IMAGES.try_lock() {
+            let out = g.as_mut().map_or(Vec::new(), |im| im.retire_dead(frame));
+            drop(g);
+            super::exec::bury_images(out);
+        }
+    }
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
     // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
@@ -15508,17 +15592,131 @@ impl Images {
         format!("large GPU-written images by last use within {}{most}; other large images {} ({} MiB)", parts.join(", "), rest[0], rest[1] >> 20)
     }
 
+    /// Drops the dead images below `RETIRE_FROM` (`dead_among`), the longest unused first, at
+    /// most `DEAD_MAX`. Until 2026-12-24 they stayed until video memory was full: a title whose
+    /// targets move at each cut kept 4,662 images, 7.4 GiB, after five minutes, a 1920x1080
+    /// target of 4 bytes a texel being just under `RETIRE_FROM`.
+    fn retire_dead(&mut self, frame: u64) -> Vec<Evicted> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (keys, mut spans) = self.supersede_spans(true);
+        // (No cover by an image of several layers, slices or levels: its last draw says nothing
+        // about which of them were written. A lone one's whole memory is its own level.)
+        for (s, (_, k)) in spans.iter_mut().zip(&keys) {
+            if !covers_whole(k) {
+                s.exact = None;
+            }
+        }
+        let bytes = |i: &usize| self.map.get(&keys[*i].1).map_or(0, |x| x.bytes);
+        let small = |i: &usize| bytes(i) < RETIRE_FROM;
+        let mut dead: Vec<usize> = dead_among(&spans, frame, EVICT_AGE).into_iter().filter(small).collect();
+        dead.sort_unstable_by_key(|&i| spans[i].used);
+        let gone: std::collections::HashSet<usize> = dead.iter().copied().collect();
+        let part: Vec<usize> = superseded_among(&spans, frame, EVICT_AGE, false).into_iter().filter(|i| small(i) && !gone.contains(i)).collect();
+        let left = dead.split_off(dead.len().min(DEAD_MAX));
+        for (at, v) in [(2, &left), (4, &part)] {
+            DEAD[at].store(v.len() as u64, Relaxed);
+            DEAD[at + 1].store(v.iter().map(bytes).sum(), Relaxed);
+        }
+        let out: Vec<Evicted> = dead.into_iter().filter_map(|i| self.drop_image(&keys[i].1)).map(|(e, _, _)| e).collect();
+        DEAD[0].fetch_add(out.len() as u64, Relaxed);
+        DEAD[1].fetch_add(out.iter().map(|e| e.bytes).sum(), Relaxed);
+        out
+    }
+
+    /// Every GPU-written image kept (they are never evicted, `make_room`), by size and by how
+    /// many flips ago it was last used: per class [images, MiB, written over since, unmapped];
+    /// and the formats and sizes holding the most among those unused 120 flips or more. What a
+    /// title's video memory fills with when it keeps making them (one: 695 to 4,662 of
+    /// them in 10,000 flips, 2.6 to 7.4 GiB, #24/#31).
+    fn kept_line(&self, frame: u64) -> String {
+        const AGES: [u64; 5] = [2, 10, 30, 120, u64::MAX];
+        const SIZES: [u64; 4] = [1 << 20, 4 << 20, RETIRE_FROM, u64::MAX];
+        let over: std::collections::HashSet<ImageKey> = self.superseded_for(frame, 0, false).into_iter().map(|(_, k)| k).collect();
+        let mut t = [[[0u64; 4]; AGES.len()]; SIZES.len()];
+        let mut kinds: HashMap<(hal::Format, u32, u32), [u64; 2]> = HashMap::default();
+        for (k, i) in self.map.iter().filter(|(_, i)| i.gpu_written) {
+            let unused = frame.saturating_sub(i.used.get());
+            let a = AGES.iter().position(|&x| unused <= x).unwrap_or(AGES.len() - 1);
+            let s = SIZES.iter().position(|&x| i.bytes < x).unwrap_or(SIZES.len() - 1);
+            let c = &mut t[s][a];
+            c[0] += 1;
+            c[1] += i.bytes;
+            c[2] += over.contains(k) as u64;
+            if unused > AGES[3] {
+                c[3] += !crate::mem::mapped(k.base, if i.span > 0 { i.span } else { i.bytes }) as u64;
+                let e = kinds.entry((k.format, k.width, k.height)).or_default();
+                e[0] += 1;
+                e[1] += i.bytes;
+            }
+        }
+        let ages = ["2 flips", "10", "30", "120", "longer"];
+        let sizes = ["under 1 MiB", "1-4 MiB", "4-8 MiB", "8 MiB or more"];
+        let parts: Vec<String> = sizes
+            .iter()
+            .zip(t)
+            .map(|(n, row)| format!("{n}: {}", ages.iter().zip(row).filter(|(_, c)| c[0] > 0).map(|(a, c)| format!("{a} {} ({} MiB, {} written over, {} unmapped)", c[0], c[1] >> 20, c[2], c[3])).collect::<Vec<_>>().join(", ")))
+            .collect();
+        let mut kinds: Vec<_> = kinds.into_iter().collect();
+        kinds.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+        let top: Vec<String> = kinds.iter().take(8).map(|((f, w, h), v)| format!("{f:?} {w}x{h} {} ({} MiB)", v[0], v[1] >> 20)).collect();
+        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", "))
+    }
+
+    /// The image cache's long-lived maps by size: one that only grows over a session is a cost
+    /// every lookup or walk pays more of (a title's timer events, a846a3843). A status line.
+    fn maps_line(&self) -> String {
+        let n = [
+            ("images", self.map.len()),
+            ("by base", self.by_base.len()),
+            ("aged", self.aged.len()),
+            ("evicted at", self.evicted_at.len()),
+            ("placed", self.placed.len()),
+            ("copied", self.copied.len()),
+            ("never placed", self.never_placed.len()),
+            ("stencil of", self.stencil_of.len()),
+            ("metadata", self.meta_of.len()),
+            ("native DCC unknown", self.native_dcc_unknown.len()),
+            ("view memo", self.view_memo.len()),
+            ("key memo", self.key_memo.len()),
+            ("pending clears", self.pending_clears.len()),
+            ("shown", self.shown.len()),
+            ("samplers", self.samplers.len()),
+            ("reported", self.reported.len()),
+            ("overwritten", self.overwritten_keys.len()),
+            ("borrowed", self.borrowed.len()),
+            ("card bytes", self.card_bytes.len()),
+            ("marked only", self.marked_only.len()),
+            ("metadata watches", self.meta_watch.len()),
+            ("depth feeds", self.depth_feeds.len()),
+            ("CMASKs", self.cmask_meta.len()),
+            ("CMASKs expanded", self.cmask_expanded.len()),
+            ("zero clears", self.zero_clears.len()),
+            ("loose fills", self.loose_fills.len()),
+            ("refreshing", self.refreshing.len()),
+            ("rewritten", self.rewritten.len()),
+            ("parked", self.parked.len()),
+            ("dummies", self.dummies.len()),
+        ];
+        format!("    the image cache's maps by size (one that only grows is a growing cost): {}\n", n.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
+    }
+
     /// `superseded` by images written since (over all of their memory with `whole`), and unused
     /// for `age` flips (`superseded_among`).
     fn superseded_for(&self, frame: u64, age: u64, whole: bool) -> Vec<(u64, ImageKey)> {
-        let mut v: Vec<(u64, u64, &ImageKey, &Image)> = self
+        let (keys, spans) = self.supersede_spans(whole);
+        superseded_among(&spans, frame, age, whole).into_iter().map(|a| keys[a]).collect()
+    }
+
+    /// The GPU-written images, (last use, key) and `SupersedeSpan`; `exact` only with `whole`.
+    fn supersede_spans(&self, whole: bool) -> (Vec<(u64, ImageKey)>, Vec<SupersedeSpan>) {
+        let v: Vec<(u64, u64, &ImageKey, &Image)> = self
             .map
             .iter()
             .filter(|(k, i)| !pinned_image(k) && i.gpu_written)
             .map(|(k, i)| (k.base, k.base + if i.span > 0 { i.span } else { i.bytes.max(1) }, k, i))
             .collect();
         if v.len() < 2 {
-            return Vec::new();
+            return Default::default();
         }
         // (Its own bytes: its T#'s guest size; without a T#, a lower bound, its texels packed
         // (width x height x layers x texel bytes; tiling only adds), for colour images only.
@@ -15536,7 +15734,7 @@ impl Images {
                 SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts, exact: own.map(|n| b + n) }
             })
             .collect();
-        superseded_among(&spans, frame, age, whole).into_iter().map(|a| (v[a].3.used.get(), *v[a].2)).collect()
+        (v.iter().map(|x| (x.3.used.get(), *x.2)).collect(), spans)
     }
 
     /// Drops textures unused for `age` flips or more, the longest first, until `want` bytes of them
@@ -18312,7 +18510,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &self.maps_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
