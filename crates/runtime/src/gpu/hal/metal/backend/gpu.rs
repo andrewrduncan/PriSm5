@@ -1825,8 +1825,17 @@ impl GpuBackend for Metal {
     fn conditional() -> bool {
         std::env::var("DS_METAL_CONDITIONAL").ok().as_deref() != Some("0")
     }
+    /// (The clear quad reads the dword by its GPU address.)
+    fn conditional_on(buf: Buffer) -> bool {
+        Self::conditional() && buffer_gpu_address(buf) != 0
+    }
     fn begin_conditional(cmd: Cmd, buf: Buffer, offset: u64) {
         let a = buffer_gpu_address(buf);
+        // (Callers ask `conditional_on` first. A buffer without an address here would make the
+        // clears unconditional, `cond` 0 meaning none: reported, and the clears run unconditionally.)
+        if a == 0 {
+            crate::error!("metal: begin_conditional on a buffer without a GPU address: the clears recorded run unconditionally");
+        }
         rec(cmd).cond = if a != 0 { a + offset } else { 0 };
     }
     fn end_conditional(cmd: Cmd) {

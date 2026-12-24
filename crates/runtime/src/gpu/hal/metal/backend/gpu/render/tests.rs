@@ -503,6 +503,9 @@ fn conditional_clears_follow_their_dword() {
     let (off, on) = (target(f, w, h), target(f, w, h));
     let words = host(16);
     put(&words, 0, &[0u32, 1u32]);
+    // (A buffer with a GPU address can carry the condition: `Exec::clear_on_gpu` asks first.)
+    assert_eq!(M::conditional_on(words.buffer), words.address != 0);
+    assert!(M::conditional_on(words.buffer));
     let (mut a, mut b) = (None, None);
     one_shot(|c| {
         for (t, at) in [(&off, 0u64), (&on, 4u64)] {

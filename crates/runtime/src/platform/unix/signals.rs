@@ -985,6 +985,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")] // (`own_words` is Linux's.)
     fn a_hits_stack_stops_at_the_stacks_end_and_comes_a_few_times_a_caller() {
         use super::*;
         unsafe {
