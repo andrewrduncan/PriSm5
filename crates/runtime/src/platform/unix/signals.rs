@@ -186,20 +186,70 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
 /// Hardware write watchpoints (`DS_WATCH=<hex address>[,...]`, 8 bytes each; reads too with
 /// `DS_WATCH_RW=1`): perf breakpoints that every thread created afterwards inherits, raising
 /// SIGTRAP (TRAP_PERF) after the access. Each hit is reported with the value then at the
-/// address, the thread and its frames (the first `DS_WATCH_MAX` hits, default 16).
+/// address, the thread and its frames (the first `DS_WATCH_MAX` hits, default 16). A watch with
+/// more than `DS_WATCH_RATE` hits in a second (default 2000, 0: no limit) goes off by itself:
+/// each hit is a signal, and a flood of them stops the title.
 const TRAP_PERF: i32 = 6;
 static WATCH_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
 static WATCH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The watched address of each slot (0: free). Whoever swaps an address out owns the slot's descriptors.
 static WATCH_ADDR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static WATCH_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2000);
+/// Each slot's hits in its current second, and when that began (ms).
+static WATCH_SECOND: [(AtomicU64, std::sync::atomic::AtomicU32); 4] = [const { (AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0)) }; 4];
+/// Each slot's event descriptors, one a thread, and how many.
+const WATCH_FDS_N: usize = 1024;
+static WATCH_FDS: [[std::sync::atomic::AtomicI32; WATCH_FDS_N]; 4] = [const { [const { std::sync::atomic::AtomicI32::new(-1) }; WATCH_FDS_N] }; 4];
+static WATCH_FDS_USED: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+/// Counts a hit at `now` ms; whether its second now holds more than `limit` (0: never).
+fn over_rate(second: &(AtomicU64, std::sync::atomic::AtomicU32), now: u64, limit: u32) -> bool {
+    if now.saturating_sub(second.0.load(Ordering::Relaxed)) >= 1000 {
+        second.0.store(now, Ordering::Relaxed);
+        second.1.store(0, Ordering::Relaxed);
+    }
+    second.1.fetch_add(1, Ordering::Relaxed) + 1 > limit && limit != 0
+}
+
+/// Takes a slot's watch off every thread (a closed event takes those inherited from it along).
+/// Only calls a signal handler may make. False: it was off already.
+fn watch_slot_off(slot: usize) -> bool {
+    if WATCH_ADDR[slot].swap(0, Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let n = WATCH_FDS_USED[slot].load(Ordering::SeqCst) as usize;
+    for fd in &WATCH_FDS[slot][..n.min(WATCH_FDS_N)] {
+        let fd = fd.swap(-1, Ordering::SeqCst);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
+    WATCH_FDS_USED[slot].store(0, Ordering::SeqCst);
+    true
+}
+
+/// The control command `watch off [<address>]`: how many watches went off.
+pub fn watch_off(addr: Option<u64>) -> usize {
+    (0..WATCH_ADDR.len()).filter(|&i| addr.is_none_or(|a| WATCH_ADDR[i].load(Ordering::SeqCst) == a) && watch_slot_off(i)).count()
+}
+
+/// (Read when a watch is armed, not in the signal handler.)
+#[cfg(target_os = "linux")]
+fn watch_limits() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
+    if let Some(n) = number("DS_WATCH_MAX") {
+        WATCH_MAX.store(n, Ordering::Relaxed);
+    }
+    if let Some(n) = number("DS_WATCH_RATE") {
+        WATCH_RATE.store(n, Ordering::Relaxed);
+    }
+}
 
 /// Arms the watchpoints on the calling thread and the threads it (and they) create. Call it
 /// before any thread that may touch the addresses is started.
 #[cfg(target_os = "linux")]
 pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
-    // (Read here, not in the signal handler.)
-    if let Some(n) = std::env::var("DS_WATCH_MAX").ok().and_then(|v| v.parse::<u32>().ok()) {
-        WATCH_MAX.store(n, Ordering::Relaxed);
-    }
+    watch_limits();
     arm_watch_on(addrs, reads, &[0])
 }
 
@@ -207,6 +257,7 @@ pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
 /// (`/proc/self/task`), and those they start later.
 #[cfg(target_os = "linux")]
 pub fn arm_watch_all(addrs: &[u64], reads: bool) -> Result<usize, String> {
+    watch_limits();
     let tids: Vec<i32> = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
     arm_watch_on(addrs, reads, &tids)
 }
@@ -244,7 +295,10 @@ fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, Strin
     // inherit, exclude_kernel, exclude_hv, inherit_thread, remove_on_exec, sigtrap
     const FLAGS: u64 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 35) | (1 << 36) | (1 << 37);
     let mut n = 0;
-    for (i, &a) in addrs.iter().take(4).enumerate() {
+    for &a in addrs.iter().take(4) {
+        let free = |i: &usize| WATCH_ADDR[*i].load(Ordering::SeqCst) == 0 && WATCH_FDS_USED[*i].load(Ordering::SeqCst) == 0;
+        let slot = (0..WATCH_ADDR.len()).find(free).ok_or("all 4 watches are in use (`watch off [<address>]`)")?;
+        let (mut used, mut refused) = (0, None);
         let attr = PerfEventAttr {
             kind: PERF_TYPE_BREAKPOINT,
             size: std::mem::size_of::<PerfEventAttr>() as u32,
@@ -269,14 +323,22 @@ fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, Strin
             reserved3: 0,
             sig_data: a,
         };
-        for &tid in tids {
+        for &tid in tids.iter().take(WATCH_FDS_N) {
             let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, &attr as *const PerfEventAttr, tid, -1, -1, 8 /* FD_CLOEXEC */) };
             // (A thread that ended meanwhile: the others still armed.)
-            if fd < 0 && tids.len() == 1 {
-                return Err(format!("perf_event_open for {a:#x}: {}", std::io::Error::last_os_error()));
+            if fd < 0 {
+                refused = Some(std::io::Error::last_os_error());
+            } else {
+                WATCH_FDS[slot][used].store(fd as i32, Ordering::SeqCst);
+                used += 1;
             }
         }
-        WATCH_ADDR[i].store(a, Ordering::SeqCst);
+        if used == 0 {
+            return Err(format!("perf_event_open for {a:#x}: {}", refused.map_or("no thread".into(), |e| e.to_string())));
+        }
+        WATCH_FDS_USED[slot].store(used as u32, Ordering::SeqCst);
+        WATCH_SECOND[slot].1.store(0, Ordering::Relaxed);
+        WATCH_ADDR[slot].store(a, Ordering::SeqCst);
         n += 1;
     }
     Ok(n)
@@ -291,6 +353,25 @@ pub fn arm_watch(_addrs: &[u64], _reads: bool) -> Result<usize, String> {
 unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> bool {
     if unsafe { (*info).si_code } != TRAP_PERF {
         return false;
+    }
+    // (`siginfo_t`'s si_perf_data, behind si_addr: the event's sig_data, the watched address.)
+    let watched = unsafe { *info.cast::<u64>().add(3) };
+    let Some(slot) = WATCH_ADDR.iter().position(|a| a.load(Ordering::SeqCst) == watched) else {
+        // Taken off with this hit on its way, or not armed on all threads yet.
+        return true;
+    };
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let now = now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000;
+    if over_rate(&WATCH_SECOND[slot], now, WATCH_RATE.load(Ordering::Relaxed)) {
+        if watch_slot_off(slot) {
+            let mut line = Line { bytes: [0; 2048], used: 0 };
+            line.text(b"WATCH off by itself: more than DS_WATCH_RATE hits in a second on ");
+            line.hex(watched);
+            line.text(b"\n");
+            unsafe { line.write(libc::STDERR_FILENO) };
+        }
+        return true;
     }
     let hit = WATCH_HITS.fetch_add(1, Ordering::Relaxed);
     let uc = context as *const libc::ucontext_t;
@@ -307,6 +388,8 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
             line.hex(rip - base);
         }
     }
+    line.text(b" on ");
+    line.hex(watched);
     for a in WATCH_ADDR.iter().map(|a| a.load(Ordering::SeqCst)).filter(|&a| a != 0) {
         line.text(b"\n [");
         line.hex(a);
@@ -679,6 +762,55 @@ fn install_inner() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_watch_over_its_rate_is_told_apart() {
+        let second = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0));
+        assert!((0..2000).all(|i| !super::over_rate(&second, 5000 + i / 3, 2000)));
+        assert!(super::over_rate(&second, 5999, 2000));
+        // (A new second counts from the start; no limit at 0.)
+        assert!(!super::over_rate(&second, 6000, 2000));
+        assert!((0..10_000).all(|_| !super::over_rate(&second, 6001, 0)));
+    }
+
+    /// The real thing where the kernel lets us (a container may refuse perf events).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flooded_watch_goes_off_and_its_slot_is_free_again() {
+        use super::*;
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        extern "C" fn on_trap(_: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+            SEEN.fetch_add(1, Ordering::Relaxed);
+            let watched = unsafe { *info.cast::<u64>().add(3) };
+            let Some(slot) = WATCH_ADDR.iter().position(|a| a.load(Ordering::SeqCst) == watched) else { return };
+            if over_rate(&WATCH_SECOND[slot], 1, 100) {
+                watch_slot_off(slot);
+            }
+        }
+        let word = AtomicU64::new(0);
+        let at = &word as *const AtomicU64 as u64;
+        let handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) = on_trap;
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = handler as usize;
+            act.sa_flags = libc::SA_SIGINFO;
+            libc::sigaction(libc::SIGTRAP, &act, &mut old);
+        }
+        let tid = unsafe { libc::gettid() };
+        match arm_watch_on(&[at], false, &[tid]) {
+            Err(e) => eprintln!("not tested, no perf events here: {e}"),
+            Ok(n) => {
+                assert_eq!(n, 1);
+                (0..5000).for_each(|i| word.store(i, Ordering::SeqCst));
+                assert_eq!(SEEN.load(Ordering::Relaxed), 101, "off at the first hit over the limit");
+                assert_eq!(watch_off(Some(at)), 0);
+                assert_eq!(arm_watch_on(&[at], false, &[tid]), Ok(1), "the slot is free again");
+                assert_eq!(watch_off(Some(at)), 1);
+            }
+        }
+        unsafe { libc::sigaction(libc::SIGTRAP, &old, std::ptr::null_mut()) };
+    }
+
     // (Linux: fault-based tracking; Rosetta 2 cannot resume an emulated faulting store.)
     #[cfg(target_os = "linux")]
     #[test]
