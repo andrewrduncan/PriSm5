@@ -8500,10 +8500,13 @@ impl Cp {
                     if !gpu {
                         // Arguments may have been written by earlier GPU work.
                         self.sync_reads(&[(a, 12)]);
-                        if !valid(a, 12) {
-                            crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} outside guest memory (dispatch skipped)", self.name);
+                        // (Mapped now, not only in the guest's range: a title unmapped them while a
+                        // capture held this queue back, and the read ended the program.)
+                        let there = guest_readable(a, 12);
+                        if !there {
+                            crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} not mapped (dispatch skipped)", self.name);
                         }
-                        if valid(a, 12) {
+                        if there {
                             let g = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
                             // Group counts no dispatch has (over 2^32 groups in all): words
                             // GPU work had not written when guest memory was read (a writer
@@ -8561,7 +8564,7 @@ impl Cp {
                                 indirect_groups = Some(g);
                                 // Captures: the two dwords after the group counts
                                 // (titles keep item counts there).
-                                if super::capture::capturing() && valid(a + 12, 8) {
+                                if super::capture::capturing() && guest_readable(a + 12, 8) {
                                     indirect_extra = Some(unsafe { [rd32(a + 12), rd32(a + 16)] });
                                 }
                                 // DS_EMU_CHECK: interpret a sample of the groups first
