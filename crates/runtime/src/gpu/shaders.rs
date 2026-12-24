@@ -4643,31 +4643,27 @@ const CB_COLOR0_INFO: u32 = 0x28C70;
 const CB_BLEND0_CONTROL: u32 = 0x28780;
 
 /// Dual-source blending translated (`MrtSpec::apply_dual_source`): the hardware's meaning of a
-/// blend with a SRC1 factor (MRT1 is target 0's second source). On by default on Vulkan, where a
-/// title's haze pass then blends right (its inputs read sane, the scene comes through it); before,
-/// it blended with an undefined value and turned whole frames white. Off by default on Metal,
-/// where the same pass was seen flat grey and isn't checked again yet. `DS_DUAL_SOURCE=0` or `1`
-/// sets it either way. Off, such passes are left out (`exec::draw::source1_untranslated`).
+/// blend with a SRC1 factor (MRT1 is target 0's second source). On by default on every backend:
+/// a title's haze pass then blends right (its inputs read sane, the scene comes through it);
+/// before, it blended with an undefined value and turned whole frames white on Vulkan. Metal's
+/// flat grey with it (Madden 27, 2026-12-23) came while the far views had no sunlight
+/// (`v_pack_b32_f16`, #18); since that fix the haze reads right there too. `DS_DUAL_SOURCE=0` or
+/// `1` sets it either way. Off, such passes are left out (`exec::draw::source1_untranslated`).
 pub(super) fn dual_source_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| dual_source_default(std::env::var("DS_DUAL_SOURCE").ok().as_deref(), cfg!(gpu_metal)))
+    *ON.get_or_init(|| dual_source_default(std::env::var("DS_DUAL_SOURCE").ok().as_deref()))
 }
 
-fn dual_source_default(env: Option<&str>, metal: bool) -> bool {
-    match env {
-        Some("1") => true,
-        Some("0") => false,
-        _ => !metal,
-    }
+fn dual_source_default(env: Option<&str>) -> bool {
+    env != Some("0")
 }
 
 #[cfg(test)]
 #[test]
-fn dual_source_is_on_by_default_on_vulkan() {
-    assert!(dual_source_default(None, false));
-    assert!(!dual_source_default(None, true));
-    assert!(!dual_source_default(Some("0"), false));
-    assert!(dual_source_default(Some("1"), true));
+fn dual_source_is_on_by_default() {
+    assert!(dual_source_default(None));
+    assert!(!dual_source_default(Some("0")));
+    assert!(dual_source_default(Some("1")));
 }
 
 /// Whether the draw's state lets the depth and stencil tests run before a
