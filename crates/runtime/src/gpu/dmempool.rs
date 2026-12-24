@@ -202,6 +202,9 @@ pub(super) fn repoint(a: u64, n: u64, clear: bool, covered: Option<&mut Vec<(u64
 }
 
 pub(crate) fn mapped_event(event: &gpu_backend::MapEvent<'_>) {
+    if matches!(event.kind, gpu_backend::MappingKind::Direct | gpu_backend::MappingKind::Flexible) {
+        super::mapin::note(event.range.start, event.range.size, event.protection);
+    }
     if event.kind == gpu_backend::MappingKind::Direct && event.protection != 0 {
         mapped(event.range.start, event.range.size, event.physical);
     }
