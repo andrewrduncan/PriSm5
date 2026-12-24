@@ -14906,12 +14906,14 @@ impl Images {
             return Vec::new();
         }
         // (Its own bytes: its T#'s guest size; without a T#, a lower bound, its texels packed
-        // (width x height x layers x texel bytes; tiling only adds). Two lower bounds that
-        // overlap overlap for real. The span is an upper bound.)
+        // (width x height x layers x texel bytes; tiling only adds), for colour images only.
+        // Two lower bounds that overlap overlap for real. The span is an upper bound.)
         let spans: Vec<SupersedeSpan> = v
             .iter()
             .map(|(b, e, k, i)| {
-                let packed = (!is_compressed(k.format)).then(|| k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format) as u64);
+                // (Not depth: the host's format holds stencil beside depth (8 bytes a texel for
+                // D32S8), the guest's depth plane 4, its stencil elsewhere; nor block-compressed.)
+                let packed = (!is_compressed(k.format) && !is_depth(k.format)).then(|| k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format) as u64);
                 let own = i.layout.and_then(|t| guest_size(&t)).or(packed).filter(|&n| n > 0);
                 // (`end` the larger of the two, so that the sweeps meet every pair.)
                 SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty(), exact: own.map(|n| b + n) }
