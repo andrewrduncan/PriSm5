@@ -504,6 +504,15 @@ fn note_update(spans: &[(u64, u64)], done: u64) {
     }
 }
 
+/// The entry the table's updates last wrote for `guest` (the CPU's copy, `ENTRIES`; None outside
+/// the span or before the first update). Reads nothing on the device: safe on any thread.
+pub fn written_entry(guest: u64) -> Option<u64> {
+    if !(PT_BASE..PT_END).contains(&guest) {
+        return None;
+    }
+    ENTRIES.lock().get(((guest - PT_BASE) >> PT_PAGE_SHIFT) as usize).copied()
+}
+
 /// The last table update over the 2 MiB block holding `a` (`note_update`).
 pub fn last_update(a: u64) -> String {
     LAST_UPDATE.lock().as_ref().and_then(|m| m.get(&(a >> 21)).copied()).map_or("none".into(), |(no, flip, done)| format!("update {no} at flip {flip} (batches done then {done}; {} updates so far)", UPDATES.load(Ordering::Relaxed)))

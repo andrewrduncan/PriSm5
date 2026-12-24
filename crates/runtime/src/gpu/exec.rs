@@ -13430,10 +13430,12 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
     // and the invalidation generation of its page's word (CPU writes we noticed; 0: none).
     let ra = v.base + (idx.max(0) as u64) * stride;
     let win = window_buffer_of(ra).map_or("none".to_string(), |(s, e, va, _, born)| format!("{s:#x}..{e:#x} imported at flip {born}, its address for the record {:#x}", va + (ra - s)));
-    let entry = super::pagetable::read_entry(ra).map_or("unread".to_string(), |x| format!("{x:#x}"));
+    // (The CPU's copy of the entry: `read_entry` submits a copy of its own, from this thread
+    // beside the submit thread's, and took the driver down, rc-ent2.)
+    let entry = super::pagetable::written_entry(ra).map_or("none".to_string(), |x| format!("{x:#x}"));
     let homes = super::homes::describe(ra, stride);
     out.push_str(&format!(
-        "; the record's table entry now {entry}, its import window {win}, homes [{homes}], its block's last table clear {}, its block's last table update {}, its page's word generation {} (flip now {})",
+        "; the record's table entry as last written {entry}, its import window {win}, homes [{homes}], its block's last table clear {}, its block's last table update {}, its page's word generation {} (flip now {})",
         super::pagetable::last_clear(ra),
         super::pagetable::last_update(ra),
         super::fe2::word_gen(ra & !(super::resident::PAGE - 1)),
