@@ -2758,6 +2758,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spirv-cross2",
+ "title-packs",
  "windows 0.61.3",
  "windows-sys 0.61.2",
 ]

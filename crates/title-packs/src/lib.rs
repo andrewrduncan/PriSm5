@@ -5,8 +5,9 @@
 //! - `cpu.patches`: the translator's patches (`recomp::patches` reads them);
 //! - `gpu.patches`: the Metal backend's technique patches (format designed, nothing reads them
 //!   yet);
-//! - `env.defaults`: `KEY=VALUE` lines, settings the title needs on the Mac, applied at boot
-//!   where the environment doesn't set them (`recomp::patches::env_defaults`);
+//! - `env.defaults`: `KEY=VALUE` lines, settings the title needs, applied at boot where the
+//!   environment doesn't set them (`defaults`): those under `[all]` on every system, those under
+//!   `[mac]` on the Mac alone;
 //! - `README.md`: what the pack does, measured, and why each part can't be generic.
 //!
 //! Built in, so a translation's key covers them. Data only: each reader parses its own files.
@@ -29,8 +30,53 @@ pub fn named(name: &str) -> impl Iterator<Item = &'static File> + '_ {
     FILES.iter().filter(move |f| f.name == name)
 }
 
+/// The settings title `id` needs here (its `env.defaults`): those for every system, and with `mac`
+/// the Mac's own.
+pub fn defaults(id: &str, mac: bool) -> Vec<(&'static str, &'static str)> {
+    named("env.defaults").filter(|f| f.pack == id).flat_map(|f| parse(f.text).expect("the tests read every pack")).filter(|d| mac || !d.0).map(|d| (d.1, d.2)).collect()
+}
+
+/// An `env.defaults`' settings: (the Mac's alone, key, value). `#` starts a comment.
+fn parse(text: &str) -> Result<Vec<(bool, &str, &str)>, String> {
+    let (mut mac, mut out) = (None, Vec::new());
+    for (n, l) in text.lines().enumerate() {
+        match l.split('#').next().unwrap_or("").trim() {
+            "" => {}
+            "[all]" => mac = Some(false),
+            "[mac]" => mac = Some(true),
+            l => match (mac, l.split_once('=')) {
+                (Some(m), Some((k, v))) if !k.trim().is_empty() => out.push((m, k.trim(), v.trim())),
+                (None, _) => return Err(format!("line {}: before [all] or [mac]", n + 1)),
+                _ => return Err(format!("line {}: not KEY=VALUE", n + 1)),
+            },
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn every_packs_defaults_read() {
+        for f in named("env.defaults") {
+            assert!(!parse(f.text).unwrap_or_else(|e| panic!("{}: {e}", f.pack)).is_empty(), "{}: no setting", f.pack);
+        }
+    }
+
+    /// A setting for the Mac's memory layout must not reach Linux or Windows.
+    #[test]
+    fn a_systems_own_defaults_stay_there() {
+        let d = parse("# why\n[all]\nA = 1 # c\n[mac]\nB=2\n").unwrap();
+        assert_eq!(d, [(false, "A", "1"), (true, "B", "2")]);
+        assert!(parse("A=1").is_err() && parse("[all]\nA").is_err() && parse("[linux]\nA=1").is_err());
+        for f in named("env.defaults") {
+            let (here, mac) = (defaults(f.pack, false), defaults(f.pack, true));
+            assert!(here.len() <= mac.len() && here.iter().all(|d| mac.contains(d)), "{}", f.pack);
+        }
+    }
+
     #[test]
     fn packs_are_named_by_a_title_id() {
         assert!(!super::FILES.is_empty());
