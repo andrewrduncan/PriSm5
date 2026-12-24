@@ -1712,6 +1712,17 @@ impl HostLayout {
             w.copy_from_slice(&v.to_le_bytes());
         }
     }
+
+    /// Host texels as the guest holds them: [`HostLayout::to_host`] undone.
+    pub fn to_guest(&self, texels: &mut [u8]) {
+        if self.rotate == 0 {
+            return;
+        }
+        for w in texels.chunks_exact_mut(4) {
+            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]).rotate_left(self.rotate as u32);
+            w.copy_from_slice(&v.to_le_bytes());
+        }
+    }
 }
 
 /// The host layout of a gfx10 image FORMAT.
@@ -3529,6 +3540,194 @@ const RETIRE_FROM: u64 = 8 << 20;
 const RETIRE_MAX: u64 = 4 << 30;
 /// [images retired, their bytes].
 pub static RETIRED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Images the GPU wrote, at their drop (`Images::write_back_card_content`): [written back into
+/// guest memory, their bytes, not written back because something newer covers them, because of
+/// their kind (no T# known, several layers, depth, block-compressed, not mapped, a clear pending),
+/// because of their size (`WRITE_BACK_MAX`), because the read-back failed, because their guest
+/// bytes changed since the image became the GPU's (or weren't recorded), the longest read-back in
+/// microseconds].
+pub static CARD_WRITE_BACKS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// The largest image written back at its drop: what one hash covers whole (`CARD_HASH_MAX`); a
+/// read-back waits for the GPU. Larger ones are counted (`CARD_WRITE_BACKS[4]`).
+const WRITE_BACK_MAX: u64 = CARD_HASH_MAX;
+/// The most guest bytes `Images::note_card_bytes` hashes whole.
+const CARD_HASH_MAX: u64 = 64 << 10;
+
+/// A hash of every byte of [base, base + len) (FNV-1a over 8-byte words): no sampling, so any
+/// write since shows.
+fn whole_hash(base: u64, len: u64) -> u64 {
+    let b = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut words = b.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &x in words.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The status line of `CARD_WRITE_BACKS`.
+pub fn card_write_back_line() -> String {
+    let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!(
+        "    GPU-written images at their drop: {} written back into guest memory ({} KiB; the longest read-back {} us); not written back: {} with something newer over them, {} whose guest bytes changed since they became the GPU's, {} of a kind not written back (no T#, layers, depth, blocks, unmapped, a clear pending), {} larger than {} KiB, {} read-backs failed\n",
+        v[0], v[1] >> 10, v[7], v[2], v[6], v[3], v[4], WRITE_BACK_MAX >> 10, v[5]
+    )
+}
+
+/// Why an image the GPU wrote is not written back at its drop, if it isn't (index into
+/// `CARD_WRITE_BACKS`): `newer`, another GPU-written image over all of its memory was written
+/// after it (its bytes are that one's now); `kind`, no T# describes its layout or it is of a kind not
+/// handled (several layers, depth, block-compressed); `bytes`, its size; `same`, its guest bytes
+/// still hash as when it became the GPU's (else the CPU, or anyone, wrote them since, and they
+/// are newer than its content).
+fn write_back_refused(newer: bool, kind: bool, bytes: u64, same: bool) -> Option<usize> {
+    if newer {
+        Some(2)
+    } else if !same {
+        Some(6)
+    } else if !kind {
+        Some(3)
+    } else if bytes > WRITE_BACK_MAX {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// Whether another image [o_base, o_end) holds what is newer in the memory [base, end) of a
+/// GPU-written image last drawn at `mine`: one the GPU wrote, over all of it and drawn after it;
+/// or a texture from guest memory, over any of it (the CPU's bytes live there now).
+fn something_newer(o_gpu: bool, o_base: u64, o_end: u64, o_drawn: u64, base: u64, end: u64, mine: u64) -> bool {
+    if o_gpu {
+        o_base <= base && end <= o_end && o_drawn > mine
+    } else {
+        o_base < end && base < o_end
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_texture_over_the_memory_keeps_its_bytes() {
+    // R3's case: a CPU-streamed texture back at the pool address of a stale block view.
+    assert!(something_newer(false, 0x1000, 0x11000, 0, 0x1000, 0x2000, 50), "a texture over it: no write-back");
+    assert!(something_newer(false, 0x1800, 0x1900, 0, 0x1000, 0x2000, 50), "over a part");
+    assert!(!something_newer(false, 0x2000, 0x3000, 0, 0x1000, 0x2000, 50), "beside it");
+    assert!(something_newer(true, 0x0, 0x3000, 60, 0x1000, 0x2000, 50), "a GPU image over all of it, drawn after");
+    assert!(!something_newer(true, 0x1800, 0x3000, 60, 0x1000, 0x2000, 50), "a GPU image over a part");
+    assert!(!something_newer(true, 0x0, 0x3000, 40, 0x1000, 0x2000, 50), "drawn before it");
+}
+
+/// Whether the guest bytes at `base` (its write-back range `len`) still hash as `base_line` (their
+/// length and `whole_hash` when the image became the GPU's): no baseline, or a range past it, is
+/// not unchanged.
+fn bytes_unchanged(base_line: Option<(u64, u64)>, base: u64, len: Option<u64>) -> bool {
+    matches!((base_line, len), (Some((n, h)), Some(len)) if len <= n && whole_hash(base, n) == h)
+}
+
+/// Level 0 of one layer, read back as tightly packed host texels (`host`), placed into `dst` (the
+/// image's guest bytes from its base) at the offsets of its tiled layout, each texel as the guest
+/// holds it (`HostLayout::to_guest`): what `detile` and `to_host` read back.
+fn tile_back(lay: &tiling::Layout, host: &[u8], width: u32, height: u32, elem: usize, hl: Option<HostLayout>, dst: &mut [u8]) {
+    let mut texel = vec![0u8; elem];
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y as usize * width as usize + x as usize) * elem;
+            let Some(src) = host.get(i..i + elem) else { return };
+            texel.copy_from_slice(src);
+            if let Some(l) = hl {
+                l.to_guest(&mut texel);
+            }
+            let o = lay.offset(0, 0, x, y) as usize;
+            if let Some(d) = dst.get_mut(o..o + elem) {
+                d.copy_from_slice(&texel);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod card_write_back_tests {
+    use super::*;
+
+    /// What is written back is what the next upload reads: detiled and held as the host holds it,
+    /// the same texels, also for the rotated 11_11_10 layout and a swizzled mode.
+    #[test]
+    fn written_back_texels_upload_as_they_were() {
+        for (fmt, sw) in [(43u16, 27u32), (56, 1), (36, 5), (44, 27)] {
+            let (w, h) = (37u32, 19u32);
+            let el = elem_log2(fmt).unwrap();
+            let elem = 1usize << el;
+            let lay = tiling::layout(sw, el, w, h, 1, false).unwrap();
+            let host: Vec<u8> = (0..w as usize * h as usize * elem).map(|i| (i * 131 + 7) as u8).collect();
+            let mut guest = vec![0u8; lay.size(1) as usize];
+            tile_back(&lay, &host, w, h, elem, img_layout(fmt), &mut guest);
+            let mut back = Vec::new();
+            lay.detile(&guest, 0, 0, &mut back);
+            to_host_bits(fmt, &mut back);
+            assert_eq!(back, host, "format {fmt}, swizzle mode {sw}");
+        }
+    }
+
+    /// R3's case, the bytes side: a stale block view over memory the title then filled with a
+    /// texture's bytes keeps them (not unchanged: no write-back); a table computed once, its guest
+    /// bytes left as they were, gets its content back (unchanged: written back).
+    #[test]
+    fn bytes_the_cpu_wrote_since_are_not_written_over() {
+        let mut g = vec![0u8; 64 << 10];
+        let base = g.as_ptr() as u64;
+        let line = Some((g.len() as u64, whole_hash(base, g.len() as u64)));
+        assert!(bytes_unchanged(line, base, Some(1448)), "the table: guest zeros as they were, its content goes back");
+        g[40000] = 0x5a;
+        assert!(!bytes_unchanged(line, base, Some(1448)), "the CPU wrote the memory since (past the image's own bytes, inside its baseline): kept");
+        g[40000] = 0;
+        assert!(!bytes_unchanged(line, base, Some(1 << 17)), "a range past the baseline");
+        assert!(!bytes_unchanged(None, base, Some(1448)), "no baseline");
+        assert!(!bytes_unchanged(line, base, None), "no range");
+    }
+
+    /// The baseline sees a write of one byte anywhere (here: the last, after the 8-byte words).
+    #[test]
+    fn the_whole_hash_sees_any_byte() {
+        let mut b = vec![7u8; 1451];
+        let base = b.as_ptr() as u64;
+        let h = whole_hash(base, 1451);
+        for i in [0usize, 700, 1447, 1450] {
+            b[i] ^= 1;
+            assert_ne!(whole_hash(base, 1451), h, "byte {i}");
+            b[i] ^= 1;
+        }
+        assert_eq!(whole_hash(base, 1451), h);
+    }
+
+    /// The rotated layouts: a guest word turned to the host's and back is itself.
+    #[test]
+    fn to_guest_undoes_to_host() {
+        for fmt in [43u16, 44, 48] {
+            let l = img_layout(fmt).unwrap();
+            let mut b = 0x8123_4567u32.to_le_bytes().to_vec();
+            l.to_host(&mut b);
+            assert_ne!(b, 0x8123_4567u32.to_le_bytes(), "format {fmt} is rotated");
+            l.to_guest(&mut b);
+            assert_eq!(b, 0x8123_4567u32.to_le_bytes(), "format {fmt}");
+        }
+    }
+
+    /// Written back unless something newer covers it, its guest bytes changed, it is of a kind not
+    /// handled, or too large.
+    #[test]
+    fn a_card_only_image_is_written_back_unless_newer_or_unhandled() {
+        assert_eq!(write_back_refused(false, true, 1448, true), None, "a one-row table written once");
+        assert_eq!(write_back_refused(true, true, 1448, true), Some(2));
+        assert_eq!(write_back_refused(false, true, 1448, false), Some(6), "the CPU wrote its bytes since: they stay");
+        assert_eq!(write_back_refused(false, false, 1448, true), Some(3));
+        assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX + 1, true), Some(4));
+        assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX, true), None);
+    }
+}
 
 /// Render sizes the title left (`note_left_size`, from `dispmode`'s mode pulses): (width, height,
 /// the frame the change began). The title makes its render targets anew at the new size, and the
@@ -5364,6 +5563,10 @@ pub struct Images {
     overwritten_keys: super::fx::Set<ImageKey>,
     /// Textures only read, the GPU's while GPU work writes their memory (`borrow_written`).
     borrowed: HashMap<ImageKey, Borrowed>,
+    /// The guest bytes under a GPU-written image as they were when it became the GPU's (length,
+    /// `whole_hash`), for those `CARD_HASH_MAX` covers: what `write_back_card_content` asks
+    /// before writing its content over them (`note_card_bytes`).
+    card_bytes: HashMap<ImageKey, (u64, u64)>,
     /// Overwritten images whose reload a whole-surface fast clear made unneeded.
     overwrite_superseded: u64,
     /// Overwritten images that only writes through front end 2's mirror by marking shaders
@@ -8117,6 +8320,7 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
                 img.source_gen = None;
                 img.native_source_gen = None;
                 im.keep_borrowed(&storage.key);
+                im.note_card_bytes(storage.key);
             }
             mark_native_written(im, storage.key, backing.id, true)?;
             im.write_seq += 1;
@@ -10432,7 +10636,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -12576,6 +12780,7 @@ impl Images {
                 img.native_source_gen = None;
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed(1);
+                self.note_card_bytes(key);
             }
             _ => return None,
         }
@@ -14714,11 +14919,97 @@ impl Images {
 
     /// Removes an image from the cache and every index naming it: (the
     /// image to destroy, its bytes, whether GPU-written).
+    /// The guest range a GPU-written image's content goes back to (its T#'s guest size, else its
+    /// span), when `CARD_HASH_MAX` covers it and it is readable.
+    fn card_range(img: &Image) -> Option<(u64, u64)> {
+        let len = img.layout.and_then(|t| guest_size(&t)).unwrap_or(if img.span > 0 { img.span } else { img.bytes });
+        (len > 0 && len <= CARD_HASH_MAX && crate::mem::host_readable(img.key.base, len)).then_some((img.key.base, len))
+    }
+
+    /// `key` has just become the GPU's (a target, a storage image, taken over): the guest bytes
+    /// under it, which GPU writes don't change from now on, are hashed whole, so that its drop can
+    /// tell whether anyone wrote them since (`write_back_card_content`). Kept from the first time.
+    fn note_card_bytes(&mut self, key: ImageKey) {
+        if self.card_bytes.contains_key(&key) {
+            return;
+        }
+        let Some((base, len)) = self.map.get(&key).filter(|i| i.gpu_written).and_then(Self::card_range) else { return };
+        self.card_bytes.insert(key, (len, whole_hash(base, len)));
+    }
+
+    /// An image the GPU wrote, being dropped (out of the map already, its memory not yet freed):
+    /// what only the card holds goes into guest memory first, so that whatever is made from those
+    /// bytes later (a texture, the image again) reads what the GPU wrote and not what the CPU last
+    /// left there. A table computed once and read for good otherwise came back as zeros after an
+    /// eviction under memory pressure, and a title's whole picture with it. Not written back where
+    /// another GPU-written image over its memory was written after it (the bytes are that one's)
+    /// or where its layout isn't known; counted in `CARD_WRITE_BACKS`.
+    fn write_back_card_content(&mut self, img: &Image) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let k = img.key;
+        let end = k.base + img.span.max(img.bytes).max(1);
+        let mine = img.used.last_drawn().unwrap_or(0);
+        // (Newer: a GPU-written image written after it over all of its memory (spans are upper
+        // bounds, and over a part the rest is still this image's); or a texture from guest memory
+        // over any of it, whose bytes are the CPU's now even where they hash as the baseline did
+        // (a title streaming the same texture back into a pool address).)
+        let newer = self.map.values().any(|o| {
+            let o_end = o.key.base + o.span.max(o.bytes).max(1);
+            something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
+        });
+        let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
+        let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format) && guest_mapped(&k, &t)) && !self.pending_clears.contains_key(&k);
+        let bytes = k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64;
+        // (Its guest bytes as when it became the GPU's: else the CPU, or a write-back of another,
+        // put newer bytes there, which stay.)
+        let base_line = self.card_bytes.remove(&k);
+        let range = Self::card_range(img);
+        let same = bytes_unchanged(base_line, k.base, range.map(|r| r.1));
+        if let Some(why) = write_back_refused(newer, kind, bytes, same) {
+            CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
+            return;
+        }
+        let t = t.unwrap();
+        let Some(el) = elem_log2(t.format) else {
+            CARD_WRITE_BACKS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let (Some(lay), Some(span)) = (tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, false), guest_size(&t)) else {
+            CARD_WRITE_BACKS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        let host = match self.read_back(img.image, k.format, k.width, k.height) {
+            Ok(h) => h,
+            Err(e) => {
+                CARD_WRITE_BACKS[5].fetch_add(1, Relaxed);
+                if CARD_WRITE_BACKS[5].load(Relaxed) <= 8 {
+                    crate::warn!("images: {:#x} {}x{} {:?}, written by the GPU, dropped without its content in guest memory: read-back failed: {e}", k.base, k.width, k.height, k.format);
+                }
+                return;
+            }
+        };
+        CARD_WRITE_BACKS[7].fetch_max(t0.elapsed().as_micros() as u64, Relaxed);
+        let span = span.min(lay.size(1)).min(range.map_or(0, |r| r.1));
+        let _w = super::track::host_write(k.base, span);
+        // (The guest bytes of the image's level 0, mapped: `guest_mapped`.)
+        let dst = unsafe { std::slice::from_raw_parts_mut(k.base as *mut u8, span as usize) };
+        tile_back(&lay, &host, k.width, k.height, 1 << el, img_layout(t.format), dst);
+        CARD_WRITE_BACKS[0].fetch_add(1, Relaxed);
+        CARD_WRITE_BACKS[1].fetch_add(span, Relaxed);
+        if CARD_WRITE_BACKS[0].load(Relaxed) <= 16 {
+            crate::info!("images: {:#x} {}x{} {:?}, written by the GPU, written back into guest memory at its drop ({} KiB)", k.base, k.width, k.height, k.format, span >> 10);
+        }
+    }
+
     fn drop_image(&mut self, k: &ImageKey) -> Option<(Evicted, u64, bool)> {
         if traced_image(k.base) && self.map.contains_key(k) {
             trace_image_event(k, format_args!("dropped"));
         }
         let img = self.map_remove(k)?;
+        if img.gpu_written {
+            self.write_back_card_content(&img);
+        }
         self.owned.remove(k.base, k);
         self.overwritten_keys.remove(k);
         if img.overwritten {
@@ -15353,6 +15644,7 @@ impl Images {
         if img.gpu_written || self.gpu_bases.contains(&key.base) {
             gpu_images_changed(4);
         }
+        let card = img.gpu_written;
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "linux")]
@@ -15373,6 +15665,11 @@ impl Images {
             }
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        // (A new image at the key: its guest bytes' baseline is taken anew, now, if the GPU's.)
+        self.card_bytes.remove(&key);
+        if card {
+            self.note_card_bytes(key);
+        }
     }
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
@@ -15479,6 +15776,7 @@ impl Images {
         img.gpu_written = true;
         img.unsequenced_write = true;
         self.gpu_bases.insert(k.base);
+        self.note_card_bytes(k);
         // Generations move only on a change (every draw with a depth/stencil
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
@@ -16989,6 +17287,7 @@ impl Images {
                 self.gpu_bases.insert(key.base);
                 self.index_owned(key);
                 self.keep_borrowed(&key);
+                self.note_card_bytes(key);
             }
         }
         let img = self.map.get_mut(&key).unwrap();

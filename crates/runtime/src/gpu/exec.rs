@@ -30422,6 +30422,7 @@ pub fn status() -> String {
             MIP_VIEW_BINDINGS.load(Ordering::Relaxed),
             draw::ATTACHLESS.load(Ordering::Relaxed)
         )
+        + &super::images::card_write_back_line()
         + &super::precache::status()
         + &super::precompile::status()
         + &super::lockstat::status()
