@@ -198,6 +198,15 @@ unsafe fn trap_hit(context: *mut libc::c_void) -> bool {
 /// more than `DS_WATCH_RATE` hits in a second (default 2000, 0: no limit) goes off by itself:
 /// each hit is a signal, and a flood of them stops the title.
 const TRAP_PERF: i32 = 6;
+
+/// What a watch stops on (the kernel's HW_BREAKPOINT_*). `Run`: the instruction at the address,
+/// reported before it executes, with the registers and stack it is about to work on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WatchOn {
+    Write = 2,
+    ReadWrite = 3,
+    Run = 4,
+}
 static WATCH_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16);
 static WATCH_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The watched address of each slot (0: free). Whoever swaps an address out owns the slot's descriptors.
@@ -342,22 +351,22 @@ fn watch_limits() {
 /// Arms the watchpoints on the calling thread and the threads it (and they) create. Call it
 /// before any thread that may touch the addresses is started.
 #[cfg(target_os = "linux")]
-pub fn arm_watch(addrs: &[u64], reads: bool) -> Result<usize, String> {
+pub fn arm_watch(addrs: &[u64], on: WatchOn) -> Result<usize, String> {
     watch_limits();
-    arm_watch_on(addrs, reads, &[0])
+    arm_watch_on(addrs, on, &[0])
 }
 
 /// `arm_watch` on a running process (the control command `watch`): every thread it has now
 /// (`/proc/self/task`), and those they start later.
 #[cfg(target_os = "linux")]
-pub fn arm_watch_all(addrs: &[u64], reads: bool) -> Result<usize, String> {
+pub fn arm_watch_all(addrs: &[u64], on: WatchOn) -> Result<usize, String> {
     watch_limits();
     let tids: Vec<i32> = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
-    arm_watch_on(addrs, reads, &tids)
+    arm_watch_on(addrs, on, &tids)
 }
 
 #[cfg(target_os = "linux")]
-fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, String> {
+fn arm_watch_on(addrs: &[u64], on: WatchOn, tids: &[i32]) -> Result<usize, String> {
     #[repr(C)]
     struct PerfEventAttr {
         kind: u32,
@@ -384,8 +393,6 @@ fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, Strin
         sig_data: u64,
     }
     const PERF_TYPE_BREAKPOINT: u32 = 5;
-    const HW_BREAKPOINT_W: u32 = 2;
-    const HW_BREAKPOINT_RW: u32 = 3;
     // inherit, exclude_kernel, exclude_hv, inherit_thread, remove_on_exec, sigtrap
     const FLAGS: u64 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 35) | (1 << 36) | (1 << 37);
     let mut n = 0;
@@ -402,7 +409,7 @@ fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, Strin
             read_format: 0,
             flags: FLAGS,
             wakeup_events: 1,
-            bp_type: if reads { HW_BREAKPOINT_RW } else { HW_BREAKPOINT_W },
+            bp_type: on as u32,
             bp_addr: a,
             bp_len: 8,
             branch_sample_type: 0,
@@ -439,7 +446,7 @@ fn arm_watch_on(addrs: &[u64], reads: bool, tids: &[i32]) -> Result<usize, Strin
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn arm_watch(_addrs: &[u64], _reads: bool) -> Result<usize, String> {
+pub fn arm_watch(_addrs: &[u64], _on: WatchOn) -> Result<usize, String> {
     Err("watchpoints need Linux perf breakpoints".into())
 }
 
@@ -488,7 +495,7 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
         line.text(b"\n [");
         line.hex(a);
         line.text(b"]=");
-        line.hex(unsafe { std::ptr::read_volatile(a as *const u64) });
+        line.hex(unsafe { std::ptr::read_unaligned(a as *const u64) });
     }
     #[cfg(target_os = "linux")]
     {
@@ -920,15 +927,27 @@ mod tests {
             libc::sigaction(libc::SIGTRAP, &act, &mut old);
         }
         let tid = unsafe { libc::gettid() };
-        match arm_watch_on(&[at], false, &[tid]) {
+        match arm_watch_on(&[at], WatchOn::Write, &[tid]) {
             Err(e) => eprintln!("not tested, no perf events here: {e}"),
             Ok(n) => {
                 assert_eq!(n, 1);
                 (0..5000).for_each(|i| word.store(i, Ordering::SeqCst));
                 assert_eq!(SEEN.load(Ordering::Relaxed), 101, "off at the first hit over the limit");
                 assert_eq!(watch_off(Some(at)), 0);
-                assert_eq!(arm_watch_on(&[at], false, &[tid]), Ok(1), "the slot is free again");
+                assert_eq!(arm_watch_on(&[at], WatchOn::Write, &[tid]), Ok(1), "the slot is free again");
                 assert_eq!(watch_off(Some(at)), 1);
+                // An instruction: once for each time it is reached, and the program goes on.
+                #[inline(never)]
+                extern "C" fn reached(x: u64) -> u64 {
+                    std::hint::black_box(x) + 1
+                }
+                let code = reached as extern "C" fn(u64) -> u64 as usize as u64;
+                SEEN.store(0, Ordering::Relaxed);
+                assert_eq!(arm_watch_on(&[code], WatchOn::Run, &[tid]), Ok(1));
+                assert_eq!((0..5).map(|i| std::hint::black_box(reached)(i)).sum::<u64>(), 15);
+                assert_eq!(watch_off(Some(code)), 1);
+                assert_eq!(reached(1), 2);
+                assert_eq!(SEEN.load(Ordering::Relaxed), 5);
             }
         }
         unsafe { libc::sigaction(libc::SIGTRAP, &old, std::ptr::null_mut()) };
