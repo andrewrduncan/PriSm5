@@ -639,6 +639,9 @@ impl GpuBackend for Vulkan {
     fn idle_image_bytes() -> u64 {
         crate::gpu::slab::idle_bytes()
     }
+    fn image_place_free(bytes: u64) -> bool {
+        crate::gpu::slab::has_room(bytes)
+    }
     fn keeps_image_memory() -> bool {
         crate::gpu::slab::keeping()
     }

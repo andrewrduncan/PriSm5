@@ -23808,7 +23808,7 @@ impl Exec {
         }
     }
 
-    /// Moves one GPU-written image from system memory back to video memory when there is room
+    /// Moves images in use from system memory back to video memory when there is room
     /// (`images::written_to_promote`), after the work that used it; or, for the video memory limit,
     /// some long unused the other way (`images::move_out_written`).
     pub fn promote_written(&mut self) {
@@ -23816,8 +23816,8 @@ impl Exec {
             return;
         }
         let out = super::images::wants_move_out();
-        let key = if out { None } else { super::images::written_to_promote() };
-        if !out && key.is_none() {
+        let keys = if out { Vec::new() } else { super::images::written_to_promote() };
+        if !out && keys.is_empty() {
             return;
         }
         // (Another recorder's batch is open: not worth the wait for our own.)
@@ -23832,9 +23832,19 @@ impl Exec {
         if self.stopped {
             return;
         }
-        let Some(key) = key else { return super::images::move_out_written() };
-        if let Err(e) = super::images::with(|im| im.promote_image(key)) {
-            self.report(format!("images: moving image {:#x} to video memory: {e}", key.base));
+        if out {
+            return super::images::move_out_written();
+        }
+        for key in keys {
+            match super::images::with(|im| im.promote_image(key)) {
+                Ok(true) => {}
+                // (The next look asks again.)
+                Ok(false) => break,
+                Err(e) => {
+                    self.report(format!("images: moving image {:#x} to video memory: {e}", key.base));
+                    break;
+                }
+            }
         }
     }
 

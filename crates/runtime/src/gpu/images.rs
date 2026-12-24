@@ -4421,8 +4421,8 @@ fn left_by<T>(v: &mut Vec<(u64, T)>, frame: u64) -> Vec<T> {
 /// here.)
 pub fn wants_move_out() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    if MOVED_OUT[0].load(Relaxed) != 0 {
-        let gone = left_by(&mut LEAVING.lock(), super::FRAMES.load(Relaxed));
+    let gone = left_by(&mut LEAVING.lock(), super::FRAMES.load(Relaxed));
+    if !gone.is_empty() {
         super::exec::bury_images(gone);
     }
     if MOVE_OUT_WANT.load(Relaxed) == 0 || pressure_clock_ms() < MOVE_OUT_NEXT_MS.load(Relaxed) {
@@ -4547,13 +4547,13 @@ mod move_out_tests {
 /// nowhere else. A 3840x2160 target written and read once a frame there cost 2.2 ms of GPU time a
 /// frame (2026-12-22), in the launches where it happened to be made at such a moment.
 /// Asked once a flip by the graphics command processor; looks every `PROMOTE_EVERY_MS`, and
-/// only while no pressure is on and there is room (`promote_room`).
-pub fn written_to_promote() -> Option<ImageKey> {
+/// only while there is room (`promote_room`); while memory is short, by `may_return`.
+pub fn written_to_promote() -> Vec<ImageKey> {
     use std::sync::atomic::Ordering::Relaxed;
     const PROMOTE_EVERY_MS: u64 = 250;
     let moved_out = MOVED_OUT[0].load(Relaxed) != 0;
     if hal::memory_stats().system_bytes == 0 {
-        return None;
+        return Vec::new();
     }
     let ms = pressure_clock_ms();
     // (What is there and why it stays, every 10 s: which images they are decides what it costs.)
@@ -4564,19 +4564,91 @@ pub fn written_to_promote() -> Option<ImageKey> {
         let (used, budget) = hal::device_budget().unwrap_or_default();
         crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}; moves back: {} put off, {} put off after a flush, {} made, {} without video memory", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, marks(budget).0 >> 20, under_pressure(), PROMOTE_WENT[0].load(Relaxed), PROMOTE_WENT[1].load(Relaxed), PROMOTE_WENT[2].load(Relaxed), PROMOTE_WENT[3].load(Relaxed));
     }
-    if under_pressure() {
-        return None;
-    }
     if ms < PROMOTE_NEXT_MS.load(Relaxed) {
-        return None;
+        return Vec::new();
     }
-    PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
-    let (used, budget) = hal::device_budget()?;
-    // (Under the lower mark for what the limit moved out: not out again at the next look.)
+    let (short, rule) = (under_pressure(), image_return());
+    if short && !rule {
+        return Vec::new();
+    }
+    PROMOTE_NEXT_MS.store(ms + if rule { RETURN_EVERY_MS } else { PROMOTE_EVERY_MS }, Relaxed);
+    let Some((used, budget)) = hal::device_budget() else { return Vec::new() };
+    // (Under the lower mark for what the limit moved out: not out again at the next look. Textures
+    // always: over the upper one new textures go to system memory, `create_texture`.)
     let (high, low) = marks(budget);
-    let room = promote_room(used, hal::idle_image_bytes(), if moved_out { low } else { high });
-    let g = IMAGES.try_lock()?;
-    g.as_ref()?.written_to_promote(super::FRAMES.load(Relaxed), room)
+    let idle = hal::idle_image_bytes();
+    let room = promote_room(used, idle, if moved_out { low } else { high });
+    let for_textures = if rule { promote_room(used, idle, low) } else { 0 };
+    // (A spell of pressure lasts `PRESSURE_HOLD_MS` past its last refusal, and over that time, 10 s
+    // and more after a level's load, every target made during the load was read and written over
+    // the bus, with 1.4 GiB idle in the slabs: 2 to 5 ms of GPU time a frame.)
+    let calm = ms.saturating_sub(PRESSURE_UNTIL_MS.load(Relaxed).saturating_sub(PRESSURE_HOLD_MS));
+    let Some(mut g) = IMAGES.try_lock() else { return Vec::new() };
+    let Some(im) = g.as_mut() else { return Vec::new() };
+    let frame = super::FRAMES.load(Relaxed);
+    let c = im.to_return(frame, room, for_textures, |bytes| !short || may_return(calm, || hal::image_place_free(bytes)));
+    // (Nothing in use fits any more: textures no flip has used for long make room, and come back by
+    // an upload if one does.)
+    let cold = if rule && c.is_empty() && !short {
+        let want = im.to_return(frame, u64::MAX, u64::MAX, |_| true).iter().map(|x| x.2).sum::<u64>();
+        if want == 0 { Vec::new() } else { im.drop_cold(frame, want.min(RETURN_DROP)) }
+    } else {
+        Vec::new()
+    };
+    drop(g);
+    if !cold.is_empty() {
+        // (Their memory is free once the batches that may name them are done.)
+        PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
+        super::exec::bury_images(cold);
+    }
+    if rule { return_pick(c, room, RETURN_STEP, RETURN_COUNT) } else { return_pick(c, room, 0, 1) }
+}
+
+/// Whether every image the last flips used comes back from system memory: the GPU-written ones
+/// first, then textures, the largest first, a few MiB a look, also while a spell of pressure is on
+/// (`may_return`); textures unused for long make room for them (`drop_cold`). `DS_IMAGE_RETURN=0`: as before 2026-12-24, one GPU-written image every 250 ms and
+/// none before the spell ended; a texture in use at every flip never came back.
+fn image_return() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_IMAGE_RETURN").map_or(true, |v| v != "0"))
+}
+
+/// How often images are looked for that come back, how many bytes a look moves (one larger image
+/// goes alone) and how many images.
+const RETURN_EVERY_MS: u64 = 50;
+const RETURN_STEP: u64 = 8 << 20;
+const RETURN_COUNT: usize = 8;
+/// Bytes of textures dropped at a time for images in use to come back, and the flips those textures
+/// were unused.
+const RETURN_DROP: u64 = 64 << 20;
+const RETURN_COLD: u64 = 600;
+
+/// Of images in use as (key, GPU-written, bytes) those to move back now: GPU-written before
+/// textures, the largest first, together at most `room` bytes and, past the first, `step`.
+fn return_pick<K>(mut c: Vec<(K, bool, u64)>, room: u64, step: u64, count: usize) -> Vec<K> {
+    c.sort_by_key(|(_, written, bytes)| std::cmp::Reverse((*written, *bytes)));
+    let (mut out, mut all) = (Vec::new(), 0u64);
+    for (k, _, bytes) in c {
+        if out.len() == count {
+            break;
+        }
+        if all + bytes <= if out.is_empty() { room } else { room.min(step) } {
+            all += bytes;
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// How long nothing was refused before an image that needs new video memory may move back while a
+/// spell of pressure is still on.
+const RETURN_CALM_MS: u64 = 2_000;
+
+/// Whether an image the GPU wrote may move back while a spell of pressure is on: at once into a place
+/// the slabs hold free (`place`: it takes no new video memory), else once nothing was refused for
+/// `RETURN_CALM_MS` (`calm`: ms since the last refusal).
+fn may_return(calm: u64, place: impl FnOnce() -> bool) -> bool {
+    calm >= RETURN_CALM_MS || place()
 }
 
 /// Bytes a GPU-written image may take of video memory as it moves back: what is left under the
@@ -13393,33 +13465,23 @@ impl Images {
     /// contents (layers above stay cleared). The caller has completed the
     /// work that used `old`.
     pub fn grow_layers(&mut self, old: ImageKey, layers: u32) -> Result<ImageKey, String> {
-        self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), false)
+        self.remake(old, layers, big_on_small_card(&ImageKey { layers, ..old }), hal::GuestImageUse::Target, false)
     }
 
-    /// `grow_layers`, the new image's memory system memory first with `system_first`. With `idle`
-    /// nothing in flight uses `old`: its copy goes with the batched uploads ahead of the next batch
-    /// and is not waited for (`LEAVING`).
-    fn remake(&mut self, old: ImageKey, layers: u32, system_first: bool, idle: bool) -> Result<ImageKey, String> {
+    /// `grow_layers`, the new image's memory system memory first with `system_first`. With `ride`
+    /// no batch open names `old`: its copy goes with the batched uploads ahead of the next batch
+    /// and is not waited for (`copy_whole`).
+    fn remake(&mut self, old: ImageKey, layers: u32, system_first: bool, purpose: hal::GuestImageUse, ride: bool) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&old) { return Err("grow involves native image work".into()); }
         let new_key = ImageKey { layers, ..old };
-        let (image, mem, bytes) = self.create_in_mode(new_key, system_first, if idle { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Target })?;
+        let (image, mem, bytes) = self.create_in_mode(new_key, system_first, purpose)?;
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
-        let copy = |cmd: hal::CmdBuffer| {
-            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
-            let regions = whole_copy(&old);
-            hal::Cmd::raw(cmd).copy_image(prev.image, hal::Layout::General, image, hal::Layout::General, &regions);
-            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
-            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
-        };
-        // (Another queue's work may not be ordered after the uploads: waited for there.)
-        let rides = idle && super::tune::upload_batch() && hal::timelines().compute.is_none() && record_batched(None, 0, &copy).is_ok();
-        if !rides {
-            self.one_shot(copy);
-        }
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        let write_gen = prev.write_gen;
+        let gone = Evicted { image: prev.image, mem: prev.mem, views: prev.views.into_values().collect(), bytes: prev.bytes };
+        self.copy_whole(&old, gone, image, ride);
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         // (Its planes are noted again at its next bind as a target.)
         self.planes.drop_image(&old);
         for v in self.stencil_of.values_mut() {
@@ -13447,13 +13509,6 @@ impl Images {
         }
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        // Destroyed once the batches that may name it are done.
-        let gone = Evicted { image: prev.image, mem: prev.mem, views: prev.views.values().copied().collect(), bytes: prev.bytes };
-        if rides {
-            LEAVING.lock().push((super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), gone));
-        } else {
-            super::exec::bury_images(vec![gone]);
-        }
         self.depth_grows += (layers != old.layers) as u64;
         if layers != old.layers && self.depth_grows <= 16 {
             crate::info!("images: array {:#x} {}x{} {:?} grown from {} to {} layers", old.base, old.width, old.height, old.format, old.layers, layers);
@@ -15447,10 +15502,10 @@ impl Images {
         out
     }
 
-    /// The GPU-written image in system memory to move back to video memory next: the largest of at
-    /// most `room` bytes that work used in the last `PROMOTE_USED` flips (`promote_written`), none
-    /// the presenter shows.
-    fn written_to_promote(&self, frame: u64, room: u64) -> Option<ImageKey> {
+    /// The images in system memory that may move back to video memory, as (key, GPU-written, bytes):
+    /// used in the last `PROMOTE_USED` flips, GPU-written ones of at most `room` bytes, textures of
+    /// at most `for_textures`, and `may` (their bytes) lets them go; none the presenter shows.
+    fn to_return(&self, frame: u64, room: u64, for_textures: u64, may: impl Fn(u64) -> bool) -> Vec<(ImageKey, bool, u64)> {
         // (One lent to another owner stays: `lease`.)
         #[cfg(target_os = "linux")]
         let lent = |k: &ImageKey, i: &Image| key_range_reserved(k, i.span);
@@ -15459,11 +15514,34 @@ impl Images {
         self.map
             .iter()
             .filter(|(k, i)| {
-                <hal::B as hal::Backend>::in_system(&i.mem) && i.gpu_written && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
+                <hal::B as hal::Backend>::in_system(&i.mem) && i.bytes <= if i.gpu_written { room } else { for_textures } && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
             })
-            .filter(|(k, i)| !lent(k, i))
-            .max_by_key(|(_, i)| i.bytes)
-            .map(|(k, _)| *k)
+            .filter(|(k, i)| (i.gpu_written || !top_out(k)) && !lent(k, i) && may(i.bytes))
+            .map(|(k, i)| (*k, i.gpu_written, i.bytes))
+            .collect()
+    }
+
+    /// Drops textures in video memory unused for `RETURN_COLD` flips, the longest unused first, up to
+    /// about `want` bytes: only what an upload brings back as it was.
+    fn drop_cold(&mut self, frame: u64, want: u64) -> Vec<Evicted> {
+        let mut c: Vec<(u64, ImageKey)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| !<hal::B as hal::Backend>::in_system(&i.mem) && !i.gpu_written && i.gpu_parts.is_empty() && i.source.is_some() && frame.saturating_sub(i.used.get()) >= RETURN_COLD && !pinned_image(k) && !self.refreshing.contains_key(*k) && !self.shown.contains(*k))
+            .map(|(k, i)| (i.used.get(), *k))
+            .collect();
+        c.sort_unstable_by_key(|x| x.0);
+        let (mut out, mut freed) = (Vec::new(), 0u64);
+        for (_, k) in c {
+            if freed >= want {
+                break;
+            }
+            if let Some((e, bytes, _)) = self.drop_image(&k) {
+                freed += bytes;
+                out.push(e);
+            }
+        }
+        out
     }
 
     /// The GPU-written image in video memory to move to system memory next, unused the longest:
@@ -15499,7 +15577,89 @@ impl Images {
     /// stays. The caller has completed its own work that used it. False: not moved, as no video
     /// memory was had or a batch that may name the image is open or unfinished.
     pub fn promote_image(&mut self, key: ImageKey) -> Result<bool, String> {
-        self.move_image(key, false)
+        if self.map.get(&key).is_some_and(|i| !i.gpu_written) { self.return_texture(key) } else { self.move_image(key, false) }
+    }
+
+    /// Puts texture `key` into video memory, as it is: its texels are copied, and what is known of
+    /// its guest bytes stays. (`promote` drops a texture instead, which is then uploaded anew: only
+    /// for those not in use.) False as for `promote_image`.
+    fn return_texture(&mut self, key: ImageKey) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        let lent = self.map.get(&key).is_some_and(|i| key_range_reserved(&key, i.span));
+        #[cfg(not(target_os = "linux"))]
+        let lent = false;
+        if lent || self.shown.contains(&key) || self.refreshing.contains_key(&key) || top_out(&key) || !self.images_quiet(false) {
+            return Ok(false);
+        }
+        let (image, mem, bytes) = self.create_in(key, false)?;
+        if <hal::B as hal::Backend>::in_system(&mem) {
+            super::exec::bury_images(vec![Evicted { image, mem, views: Vec::new(), bytes }]);
+            PROMOTE_WENT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PROMOTE_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.to_general(image, key.format);
+        let Some(i) = self.map.get_mut(&key) else { return Err("a texture moving back is gone".into()) };
+        let old = Evicted { image: std::mem::replace(&mut i.image, image), mem: std::mem::replace(&mut i.mem, mem), views: std::mem::take(&mut i.views).into_values().collect(), bytes: std::mem::replace(&mut i.bytes, bytes) };
+        IMAGE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        IMAGE_BYTES.fetch_sub(old.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.copy_whole(&key, old, image, true);
+        // (Whoever remembers a lookup of it looks again, as after an image is made: `map_insert`.)
+        base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        gpu_images_changed(3);
+        self.last_note = None;
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        PROMOTE_WENT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        hal::note_promoted(1);
+        Ok(true)
+    }
+
+    /// Copies all of `old`, the image of `key` until now, into `image` and lets `old` go. With
+    /// `ride` the copy goes with the batched uploads ahead of the next batch and is not waited for
+    /// (`LEAVING`); another queue's work may not be ordered after those: waited for there.
+    fn copy_whole(&mut self, key: &ImageKey, old: Evicted, image: hal::Image, ride: bool) {
+        let from = old.image;
+        let copy = |cmd: hal::CmdBuffer| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            hal::Cmd::raw(cmd).copy_image(from, hal::Layout::General, image, hal::Layout::General, &whole_copy(key));
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        };
+        if ride && super::tune::upload_batch() && hal::timelines().compute.is_none() && record_batched(None, 0, &copy).is_ok() {
+            LEAVING.lock().push((super::FRAMES.load(std::sync::atomic::Ordering::Relaxed), old));
+        } else {
+            self.one_shot(copy);
+            super::exec::bury_images(vec![old]);
+        }
+    }
+
+    /// Whether an image may be replaced now; if not, when it is asked for again.
+    fn images_quiet(&self, out: bool) -> bool {
+        // (What every thread remembers of its lookups ends before the check that counts: targets go
+        // by LOOKUP_GEN, sampled and storage views by GPU_IMAGES_GEN, and neither takes this lock.
+        // A batch begun after that check looks the image up again, which waits for the lock and
+        // finds the new one. One open before it may have recorded a write to the old image, lost
+        // after the copy. The first check spares the memos when one is open anyway. On the way out
+        // the batches submitted don't count: the image's last use is `MoveOut::AGE` flips back,
+        // looked at again once the memos have ended.)
+        let quiet = || if out { super::exec::no_batch_open() } else { super::exec::no_batch_names_images() };
+        let free = quiet() && {
+            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gpu_images_changed(3);
+            quiet()
+        };
+        if free {
+            PROMOTE_FLUSHED.store(0, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            PROMOTE_WENT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = PROMOTE_FLUSHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next = if out { &MOVE_OUT_NEXT_MS } else { &PROMOTE_NEXT_MS };
+            next.store(pressure_clock_ms() + promote_retry_ms(n), std::sync::atomic::Ordering::Relaxed);
+        }
+        free
     }
 
     /// `promote_image`, or with `out` the other way: GPU-written image `key` made again in system
@@ -15514,27 +15674,9 @@ impl Images {
         if self.map.get(&key).is_some_and(|i| key_range_reserved(&key, i.span)) {
             return Ok(false);
         }
-        // (What every thread remembers of its lookups ends before the check that counts: targets go
-        // by LOOKUP_GEN, sampled and storage views by GPU_IMAGES_GEN, and neither takes this lock.
-        // A batch begun after that check looks the image up again, which waits for the lock and
-        // finds the new one. One open before it may have recorded a write to the old image, lost
-        // after the copy. The first check spares the memos when one is open anyway. On the way out
-        // the batches submitted don't count: the image's last use is `MoveOut::AGE` flips back,
-        // looked at again once the memos have ended.)
-        let quiet = || if out { super::exec::no_batch_open() } else { super::exec::no_batch_names_images() };
-        let free = quiet() && {
-            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            gpu_images_changed(3);
-            quiet()
-        };
-        if !free {
-            PROMOTE_WENT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let n = PROMOTE_FLUSHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let next = if out { &MOVE_OUT_NEXT_MS } else { &PROMOTE_NEXT_MS };
-            next.store(pressure_clock_ms() + promote_retry_ms(n), std::sync::atomic::Ordering::Relaxed);
+        if !self.images_quiet(out) {
             return Ok(false);
         }
-        PROMOTE_FLUSHED.store(0, std::sync::atomic::Ordering::Relaxed);
         let Some(i) = self.map.get(&key) else { return Ok(false) };
         let (used, drawn) = (i.used.get(), i.used.0.drawn.load(std::sync::atomic::Ordering::Relaxed));
         if out && super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(used) < MoveOut::AGE {
@@ -15553,7 +15695,7 @@ impl Images {
         // card's; a drop would then find them 'unchanged' and write the card's old content over
         // them. Put back as it was, none if none. VULKAN on 2df1e69b8.)
         let base_line = self.card_bytes.get(&key).copied();
-        let made = self.remake(key, key.layers, out || big_on_small_card(&key), out);
+        let made = self.remake(key, key.layers, out || big_on_small_card(&key), if out { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Target }, out || image_return());
         put_alias(&mut self.placed, &mut self.copied, key, alias);
         put_base_line(&mut self.card_bytes, key, base_line);
         made?;
@@ -18881,6 +19023,29 @@ mod promote_tests {
         assert_eq!(used_last_flip(std::iter::empty(), 100), (0, 0));
     }
 
+    /// While memory is short: into a free place at once, else only after a while without a refusal;
+    /// the slabs aren't asked when that has passed.
+    #[test]
+    fn a_free_place_is_taken_at_once_new_memory_after_a_calm_while() {
+        assert!(may_return(0, || true));
+        assert!(!may_return(0, || false));
+        assert!(!may_return(RETURN_CALM_MS - 1, || false));
+        assert!(may_return(RETURN_CALM_MS, || unreachable!()));
+    }
+
+    /// GPU-written before textures, the largest first; past the first no more than the step, none
+    /// over the room, a larger one passed over for a smaller that fits.
+    #[test]
+    fn what_comes_back_first() {
+        let c = || vec![('t', false, 5), ('a', true, 3), ('b', true, 31), ('c', true, 4)];
+        assert_eq!(return_pick(c(), 100, 8, 8), ['b']);
+        assert_eq!(return_pick(c(), 30, 8, 8), ['c', 'a']);
+        assert_eq!(return_pick(c(), 100, 0, 1), ['b']);
+        assert_eq!(return_pick(vec![('t', false, 5), ('a', true, 3)], 100, 8, 8), ['a', 't']);
+        assert_eq!(return_pick(vec![('a', true, 1), ('b', true, 1), ('c', true, 1)], 100, 8, 2), ['a', 'b']);
+        assert!(return_pick(c(), 2, 8, 8).is_empty());
+    }
+
     #[test]
     fn moves_put_off_after_a_flush_are_tried_ever_later() {
         assert_eq!([0, 1, 2, 3, 4, 40].map(promote_retry_ms), [16, 32, 64, 128, 250, 250]);
@@ -18911,7 +19076,7 @@ mod promote_tests {
         im.map.insert(k, Image { image: hal::Image::default(), key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 1, used: UseStamp::new(0) });
         assert!(im.rendered_at(k.base, Some((64, 32))).is_some());
         assert!(im.shown.contains(&k));
-        assert_eq!(im.written_to_promote(0, u64::MAX), None);
+        assert!(im.to_return(0, u64::MAX, u64::MAX, |_| true).is_empty());
         assert_eq!(im.promote_image(k), Ok(false));
     }
 
@@ -18998,7 +19163,7 @@ mod promote_tests {
         }
     }
 
-    /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
+    /// An array and a volume with mips, the GPU's, and a texture, in system memory: none moves while a batch is
     /// open; after it both are in video memory with every texel, the old image is not freed there
     /// and then but buried, and what a thread remembered of lookups has ended.
     #[cfg(gpu_vulkan)]
@@ -19009,7 +19174,7 @@ mod promote_tests {
         crate::hle::kernel::time::init();
         super::super::vk::init().unwrap();
         // (Of 64 MiB and more: a smaller one goes to a slab's free room in video memory first.)
-        for k in [key(0x7000_0000, 8, 3, false), key(0x7100_0000, 8, 3, true)].map(|k| ImageKey { width: 2048, height: 1024, ..k }) {
+        for (k, written) in [(key(0x7000_0000, 8, 3, false), true), (key(0x7100_0000, 8, 3, true), true), (key(0x7200_0000, 8, 3, false), false)].map(|(k, w)| (ImageKey { width: 2048, height: 1024, ..k }, w)) {
             let (mut regions, mut size) = (Vec::new(), 0u64);
             for c in whole_copy(&k) {
                 regions.push(hal::BufferImageCopy { buffer_offset: size, buffer_row_length: 0, buffer_image_height: 0, image_subresource: c.src_subresource, image_offset: c.src_offset, image_extent: c.extent });
@@ -19032,7 +19197,7 @@ mod promote_tests {
                 im.one_shot(|cmd| {
                     hal::Cmd::raw(cmd).copy_buffer_to_image(src, image, hal::Layout::General, &regions);
                 });
-                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, volume_guest_span: size * 4, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: written, source: None, source_gen: None, native_source_gen: None, hashes: Some([11; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: Vec::new(), span: size, volume_guest_span: size * 4, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
                 #[cfg(target_os = "linux")]
                 assert!(indexed_native_buffers_alias_images_locked(im, &[], &[]).is_none());
                 open.store(1, SeqCst);
@@ -19040,13 +19205,15 @@ mod promote_tests {
                 assert!(im.map[&k].image == image);
                 open.store(u64::MAX, SeqCst);
                 let gens = (LOOKUP_GEN.load(SeqCst), GPU_IMAGES_GEN.load(SeqCst));
-                let buried = super::super::exec::buried_images();
+                let gone = || super::super::exec::buried_images() + LEAVING.lock().len();
+                let buried = gone();
                 assert!(im.promote_image(k).unwrap(), "moved");
                 assert!(LOOKUP_GEN.load(SeqCst) > gens.0 && GPU_IMAGES_GEN.load(SeqCst) > gens.1);
-                assert_eq!(super::super::exec::buried_images(), buried + 1, "the old image waits in the grave");
+                assert_eq!(gone(), buried + 1, "the old image is kept for the batches that name it");
                 let i = &im.map[&k];
                 assert!(i.image != image && !<hal::B as hal::Backend>::in_system(&i.mem));
-                assert_eq!((i.write_gen, i.span, i.writer, i.gpu_written), (7, size, 5, true));
+                assert_eq!((i.write_gen, i.span, i.writer, i.gpu_written), (7, size, 5, written));
+                assert!(written || i.hashes == Some([11; SLICES]), "a texture's guest bytes stay known");
                 #[cfg(target_os = "linux")]
                 assert!(im.native_buffer_spans.as_ref().unwrap().find_overlap(k.base + size * 4 - 4, 4, |o| o == k).is_some(), "indexed with its whole span");
                 let new = i.image;

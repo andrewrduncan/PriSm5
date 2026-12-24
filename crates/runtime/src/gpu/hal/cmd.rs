@@ -504,6 +504,9 @@ pub fn device_budget() -> Option<(u64, u64)> {
 pub fn image_bytes() -> Option<u64> {
     G::image_bytes()
 }
+pub fn image_place_free(bytes: u64) -> bool {
+    G::image_place_free(bytes)
+}
 pub fn idle_image_bytes() -> u64 {
     G::idle_image_bytes()
 }

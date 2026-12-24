@@ -646,6 +646,10 @@ pub trait GpuBackend: super::Backend {
     fn image_bytes() -> Option<u64>;
     /// Bytes held for images but used by none (free for new ones).
     fn idle_image_bytes() -> u64;
+    /// Whether an image of `bytes` finds its place in memory already held: no new memory is taken.
+    fn image_place_free(_bytes: u64) -> bool {
+        false
+    }
     /// Whether freed images' memory is kept for new ones (counted in `idle_image_bytes`).
     fn keeps_image_memory() -> bool {
         false
