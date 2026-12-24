@@ -1085,6 +1085,10 @@ pub const DEVICE_PAD: u8 = 2;
 static LAST_DEVICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(DEVICE_NONE);
 
 pub fn note_device(d: u8) {
+    // (The pad in use hides the mouse pointer over the window: `cursor`.)
+    if d == DEVICE_PAD {
+        crate::cursor::pad_used();
+    }
     if LAST_DEVICE.swap(d, Relaxed) != d {
         crate::info!("input: {} in use", if d == DEVICE_PAD { "the pad" } else { "keyboard and mouse" });
     }

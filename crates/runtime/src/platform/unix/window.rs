@@ -15,24 +15,16 @@ pub struct Input {
     pub pad_axes: HashMap<sdl3::gamepad::Axis, i16>,
 }
 
-// The cursor hides over the window while the controller is in use and, in fullscreen, after
-// three seconds without mouse activity. Ignore small stick noise when choosing the last input
-// device, so a resting controller cannot hide a mouse being used in the port's panel.
-struct CursorPolicy { last_mouse: std::time::Instant, pad_last: bool }
-impl CursorPolicy {
-    fn new() -> Self { Self { last_mouse: std::time::Instant::now(), pad_last: false } }
-    fn mouse(&mut self) { self.last_mouse = std::time::Instant::now(); self.pad_last = false; }
-    fn visible(&self, over: bool, focused: bool, fullscreen: bool, idle: std::time::Duration) -> bool {
-        !over || !focused || (!self.pad_last && !(fullscreen && idle >= std::time::Duration::from_secs(3)))
-    }
-}
+// The cursor follows `crate::cursor` (hidden from the start and while the controller is in use;
+// in fullscreen after three seconds without mouse activity). Ignore small stick noise when
+// choosing the last input device, so a resting controller cannot hide a mouse being used in the
+// port's panel.
 fn cursor_pad_axis(old: i16, value: i16) -> bool {
     (value as i32).abs() > 8000 && ((old as i32).abs() <= 8000 || (value as i32 - old as i32).abs() > 512)
 }
 
 struct State {
     hidden: bool,
-    cursor: CursorPolicy,
     cursor_visible: bool,
     focused: bool,
     text_active: bool,
@@ -133,7 +125,6 @@ impl State {
         let (events, gamepads, pads) = input?;
         Ok(Self {
             hidden,
-            cursor: CursorPolicy::new(),
             cursor_visible: true,
             focused: false,
             text_active: false,
@@ -305,11 +296,11 @@ impl State {
                 // The mouse: the cursor shows again, and the port's own panel and save list take
                 // clicks and the wheel. None of it reaches the game.
                 Event::MouseMotion { x, y, xrel, yrel, .. } => {
-                    if xrel != 0.0 || yrel != 0.0 { self.cursor.mouse(); }
+                    if xrel != 0.0 || yrel != 0.0 { crate::cursor::mouse_moved(); }
                     self.input.pointer = (x, y);
                 }
                 Event::MouseButtonDown { mouse_btn, .. } => {
-                    self.cursor.mouse();
+                    crate::cursor::mouse_moved();
                     use sdl3::mouse::MouseButton as B;
                     if !matches!(mouse_btn, B::Left | B::Right) {
                         continue;
@@ -323,9 +314,9 @@ impl State {
                         crate::hle::libs::savedata::list_click(mouse_btn == B::Left);
                     }
                 }
-                Event::MouseButtonUp { .. } => self.cursor.mouse(),
+                Event::MouseButtonUp { .. } => crate::cursor::mouse_moved(),
                 Event::MouseWheel { y, .. } => {
-                    self.cursor.mouse();
+                    crate::cursor::mouse_moved();
                     if crate::panel::active() {
                         crate::panel::wheel((y * 120.0) as i32);
                     } else if crate::hle::libs::savedata::list_active() {
@@ -349,15 +340,15 @@ impl State {
                     self.input.pad_buttons.clear();
                 }
                 Event::GamepadButtonDown { button, .. } => {
-                    self.cursor.pad_last = true;
+                    crate::cursor::pad_used();
                     self.input.pad_buttons.insert(button);
                 }
                 Event::GamepadButtonUp { button, .. } => {
-                    self.cursor.pad_last = true;
+                    crate::cursor::pad_used();
                     self.input.pad_buttons.remove(&button);
                 }
                 Event::GamepadAxisMotion { axis, value, .. } => {
-                    if cursor_pad_axis(*self.input.pad_axes.get(&axis).unwrap_or(&0), value) { self.cursor.pad_last = true; }
+                    if cursor_pad_axis(*self.input.pad_axes.get(&axis).unwrap_or(&0), value) { crate::cursor::pad_used(); }
                     self.input.pad_axes.insert(axis, value);
                 }
                 _ => {}
@@ -377,8 +368,8 @@ impl State {
         if app_menu::REQUESTED.swap(false, Ordering::Relaxed) {
             crate::panel::toggle_settings("app menu Settings…");
         }
-        let visible = self.cursor.visible(self.window.has_mouse_focus(), self.focused,
-            self.window.fullscreen_state() != sdl3::video::FullscreenType::Off, self.cursor.last_mouse.elapsed());
+        let visible = crate::cursor::visible(self.window.has_mouse_focus(), self.focused,
+            self.window.fullscreen_state() != sdl3::video::FullscreenType::Off);
         if visible != self.cursor_visible {
             self._sdl.mouse().show_cursor(visible);
             self.cursor_visible = visible;
@@ -845,17 +836,7 @@ mod hidpi_tests {
 mod cursor_tests {
     use super::*;
     #[test]
-    fn cursor_hides_for_the_controller_and_when_idle_in_fullscreen() {
-        let mut p = CursorPolicy::new();
-        let idle = std::time::Duration::from_secs(4);
-        assert!(!p.visible(true, true, true, idle));
-        assert!(p.visible(true, true, false, idle));
-        p.pad_last = true;
-        assert!(!p.visible(true, true, false, std::time::Duration::ZERO));
-        assert!(p.visible(false, true, true, idle));
-        assert!(p.visible(true, false, true, idle));
-        p.mouse();
-        assert!(p.visible(true, true, true, std::time::Duration::ZERO));
+    fn small_stick_noise_is_no_controller_use() {
         assert!(!cursor_pad_axis(100, 200));
         assert!(!cursor_pad_axis(15000, 15001));
         assert!(cursor_pad_axis(0, 15000));

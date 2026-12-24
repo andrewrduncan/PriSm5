@@ -299,8 +299,64 @@ unsafe fn refit(hwnd: HWND) {
 /// The key that closed the system text box (`ime_dialog`), kept from the game until released.
 static IME_SWALLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The mouse pointer (`crate::cursor`): the timer that applies a change made without the mouse
+/// moving (the pad used, fullscreen at rest), whether it was last shown, and where the mouse was
+/// (screen coordinates; i64::MIN before the first move, which is only the window appearing under
+/// it).
+const CURSOR_TIMER: usize = 0x5043;
+static CURSOR_SHOWN: AtomicBool = AtomicBool::new(true);
+static MOUSE_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Whether the mouse is over `hwnd`'s picture (its client area).
+unsafe fn cursor_over(hwnd: HWND) -> bool {
+    let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    let found = unsafe { GetCursorPos(&mut p) != 0 && WindowFromPoint(p) == hwnd && windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p) != 0 && GetClientRect(hwnd, &mut r) != 0 };
+    found && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+/// The pointer over the picture: shown (the arrow) or none.
+unsafe fn cursor_show(shown: bool) {
+    CURSOR_SHOWN.store(shown, Ordering::Relaxed);
+    unsafe { SetCursor(if shown { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) } else { std::ptr::null_mut() }) };
+}
+
+/// Whether the pointer shows over the picture now (`crate::cursor::visible`).
+fn cursor_wanted() -> bool {
+    crate::cursor::visible(true, FOCUSED.load(Ordering::Relaxed), FULLSCREEN.load(Ordering::Relaxed))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // (A mouse button or the wheel shows the pointer; what they do is handled below as before.)
+    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL) {
+        crate::cursor::mouse_moved();
+    }
     match msg {
+        // The mouse moved: only a change of its place on the screen counts (a window moved or
+        // made fullscreen under a resting mouse sends this too).
+        WM_MOUSEMOVE => {
+            let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            if unsafe { GetCursorPos(&mut p) } != 0 {
+                let at = ((p.x as i64) << 32) | (p.y as u32 as i64);
+                let was = MOUSE_AT.swap(at, Ordering::Relaxed);
+                if was != i64::MIN && was != at {
+                    crate::cursor::mouse_moved();
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // Over the picture the pointer is none while hidden; over the frame, the system's.
+        WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+            unsafe { cursor_show(cursor_wanted()) };
+            1
+        }
+        WM_TIMER if wp == CURSOR_TIMER => {
+            let shown = cursor_wanted();
+            if shown != CURSOR_SHOWN.load(Ordering::Relaxed) && unsafe { cursor_over(hwnd) } {
+                unsafe { cursor_show(shown) };
+            }
+            0
+        }
         WM_CLOSE => {
             CLOSED.store(true, Ordering::SeqCst);
             0
@@ -632,6 +688,8 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
                 center_on_target(hwnd);
             }
             let _ = tx.send(Ok((hwnd as isize, hinst as isize)));
+            // (The pointer's changes without mouse movement: `wndproc`'s WM_TIMER.)
+            SetTimer(hwnd, CURSOR_TIMER, 200, None);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
