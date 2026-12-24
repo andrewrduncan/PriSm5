@@ -3041,6 +3041,102 @@ fn put_alias<K: Eq + std::hash::Hash, P, C>(placed: &mut HashMap<K, P>, copied: 
     }
 }
 
+/// Why an image got no write-back baseline (`card_baseline_range`), kept with what the answer
+/// stands on: the image (one made anew at the key is asked anew) and its T#; a guest size past
+/// `CARD_HASH_MAX` (or none) stays so for those, unreadable memory only while no mapping changed
+/// (`MAP_GEN`, which every map, unmap and protection change moves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardNo<I> {
+    image: I,
+    layout: Tsharp,
+    /// None: the size; Some(the mapping generation): unreadable then.
+    unreadable_at: Option<u64>,
+}
+
+pub static CARD_NO_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `Images::card_range` of a GPU-written image `image` at `key` with T# `t`, its "no" kept in `no`
+/// (`CardNo`), so that the size (`size`: the layout over all levels) is worked out once per image and
+/// T#, and the memory's lock (`readable`) asked again only after a mapping change (`map_gen`, read
+/// before the question, so a change while it is asked is a change).
+fn card_baseline_range<I: Copy + PartialEq>(no: &mut HashMap<ImageKey, CardNo<I>>, key: ImageKey, image: I, t: Tsharp, map_gen: impl Fn() -> u64, size: impl FnOnce(&Tsharp) -> Option<u64>, readable: impl FnOnce(u64, u64) -> bool) -> Option<(u64, u64)> {
+    if no.get(&key).is_some_and(|n| n.image == image && n.layout == t && n.unreadable_at.is_none_or(|g| g == map_gen())) {
+        CARD_NO_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    let len = size(&t).unwrap_or(0);
+    if len == 0 || len > CARD_HASH_MAX {
+        no.insert(key, CardNo { image, layout: t, unreadable_at: None });
+        return None;
+    }
+    let g = map_gen();
+    if !readable(key.base, len) {
+        no.insert(key, CardNo { image, layout: t, unreadable_at: Some(g) });
+        return None;
+    }
+    no.remove(&key);
+    Some((key.base, len))
+}
+
+#[cfg(test)]
+#[test]
+fn a_kept_no_answers_as_card_range_with_the_size_worked_out_once_per_image_and_t_sharp() {
+    use std::cell::Cell;
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let key = |base: u64| ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    // (The T#s: some sizes under the bound, some past it, one with none; images 0..6 at keys 0..4.)
+    let ts: Vec<Tsharp> = (0..5).map(|i| Tsharp { base: 0x10_0000, min_lod: i, ..Tsharp::decode(&[0; 8]) }).collect();
+    let size_of = |t: &Tsharp| [Some(16 << 10), Some(CARD_HASH_MAX), Some(CARD_HASH_MAX + 1), Some(8 << 20), None][t.min_lod as usize];
+    let map_gen = Cell::new(1u64);
+    // (Readable: by the base's page and the mapping generation, as the memory would say.)
+    let readable_at = |base: u64, g: u64| (base >> 12).wrapping_mul(g) % 3 != 0;
+    let mut no: HashMap<ImageKey, CardNo<u64>> = HashMap::default();
+    let mut images: HashMap<ImageKey, (u64, Tsharp)> = HashMap::default();
+    let sizes_asked = Cell::new(0u32);
+    for step in 0..50_000 {
+        let k = key(0x1000 * (1 + next() % 4));
+        match next() % 8 {
+            // A mapping change, a new image at the key, a new T# for it.
+            0 => map_gen.set(map_gen.get() + 1),
+            1 => drop(images.insert(k, (next() % 6, ts[(next() % 5) as usize]))),
+            2 => {
+                if let Some(e) = images.get_mut(&k) {
+                    e.1 = ts[(next() % 5) as usize];
+                }
+            }
+            _ => {
+                let Some(&(image, t)) = images.get(&k) else { continue };
+                let want = Some(size_of(&t).unwrap_or(0)).filter(|&n| n > 0 && n <= CARD_HASH_MAX && readable_at(k.base, map_gen.get())).map(|n| (k.base, n));
+                let before = sizes_asked.get();
+                // (What the kept no stands on still holds: the size is not worked out again.)
+                let kept = no.get(&k).is_some_and(|n| n.image == image && n.layout == t && n.unreadable_at.is_none_or(|g| g == map_gen.get()));
+                let got = card_baseline_range(&mut no, k, image, t, || map_gen.get(), |t| {
+                    sizes_asked.set(sizes_asked.get() + 1);
+                    size_of(t)
+                }, |b, _| readable_at(b, map_gen.get()));
+                assert_eq!(got, want, "step {step}");
+                assert_eq!(sizes_asked.get() - before, (!kept) as u32, "step {step}: kept {kept}");
+                // (A no for the size is kept until the image or its T# changes.)
+                if want.is_none() && size_of(&t).is_none_or(|n| n > CARD_HASH_MAX) {
+                    assert_eq!(no.get(&k).map(|n| (n.image, n.layout, n.unreadable_at)), Some((image, t, None)), "step {step}");
+                }
+                if got.is_some() {
+                    // (Its baseline taken: `card_bytes` answers from now on; a new image at the key
+                    // asks again.)
+                    images.remove(&k);
+                }
+            }
+        }
+    }
+    assert!(CARD_NO_KEPT.load(std::sync::atomic::Ordering::Relaxed) > 1000);
+}
+
 /// The write-back's baseline for `k` set back to `b` (as before a move), none if none.
 fn put_base_line<K: Eq + std::hash::Hash>(card_bytes: &mut HashMap<K, (u64, u64)>, k: K, b: Option<(u64, u64)>) {
     match b {
@@ -3773,10 +3869,11 @@ fn test_drop_small(frame: u64) {
 pub fn card_write_back_line() -> String {
     let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
     format!(
-        "    GPU-written images at their drop: {} written back into guest memory ({} KiB; the longest read-back {} us); not written back: {} with something newer over them, {} whose guest bytes changed since they became the GPU's, {} of a kind not written back (no T#, layers, depth, blocks, unmapped, a clear pending), {} larger than {} KiB, {} read-backs failed; {} searches for something newer, {:.1} ms\n",
+        "    GPU-written images at their drop: {} written back into guest memory ({} KiB; the longest read-back {} us); not written back: {} with something newer over them, {} whose guest bytes changed since they became the GPU's, {} of a kind not written back (no T#, layers, depth, blocks, unmapped, a clear pending), {} larger than {} KiB, {} read-backs failed; {} searches for something newer, {:.1} ms; bindings that found no baseline to take answered from the kept no {}\n",
         v[0], v[1] >> 10, v[7], v[2], v[6], v[3], v[4], WRITE_BACK_MAX >> 10, v[5],
         WRITE_BACK_SEARCHES[0].load(std::sync::atomic::Ordering::Relaxed),
-        WRITE_BACK_SEARCHES[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+        WRITE_BACK_SEARCHES[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+        CARD_NO_KEPT.load(std::sync::atomic::Ordering::Relaxed)
     )
 }
 
@@ -5152,6 +5249,50 @@ fn make_room(frame: u64, ms: u64) {
 /// driver reports here leaves it out (23.4 of the RTX 4090's 24.1 GB while
 /// others held 7.8 GB: textures of four levels, 11.8 GB, were kept and the
 /// GPU's time per frame rose as ours passed 16 GB, FINDINGS.md 2026-11-02).
+/// `maybe_evict`'s steps timed, in order: make_room; retiring; dead images; the budget, trimming
+/// and parking; the over-budget line and marks; age_out; up to evicting; evict. A pass of 10 ms or
+/// more is logged, at most every 10 s (the reaper's stalls, `exec::reap_spans`).
+struct EvictSteps {
+    t0: std::time::Instant,
+    at: std::cell::Cell<[u32; 8]>,
+}
+
+impl EvictSteps {
+    fn new() -> Self {
+        EvictSteps { t0: std::time::Instant::now(), at: std::cell::Cell::new([0; 8]) }
+    }
+    fn mark(&self, i: usize) {
+        let mut a = self.at.get();
+        a[i] = self.t0.elapsed().as_micros() as u32;
+        self.at.set(a);
+    }
+}
+
+impl Drop for EvictSteps {
+    fn drop(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let total = self.t0.elapsed().as_micros() as u64;
+        if total < 10_000 {
+            return;
+        }
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let s = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 10_000;
+        if s < LAST.load(Relaxed) + 10_000 {
+            return;
+        }
+        LAST.store(s, Relaxed);
+        let a = self.at.get();
+        let mut prev = 0u32;
+        let parts: Vec<String> = a.iter().map(|&t| {
+            let d = if t >= prev { t - prev } else { 0 };
+            if t != 0 { prev = t; }
+            format!("{}", d / 1000)
+        }).collect();
+        crate::info!("images: eviction pass {} ms, steps (ms) {}", total / 1000, parts.join("/"));
+    }
+}
+
 pub fn maybe_evict() {
     use std::sync::atomic::Ordering::Relaxed;
     if !super::tune::image_evict() {
@@ -5161,7 +5302,9 @@ pub fn maybe_evict() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + EVICT_CHECK_MS;
     let frame = super::FRAMES.load(Relaxed);
+    let st = EvictSteps::new();
     make_room(frame, ms);
+    st.mark(0);
     static LAST_RETIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ms >= LAST_RETIRE.load(Relaxed) + RETIRE_CHECK_MS && hal::keeps_image_memory() {
         LAST_RETIRE.store(ms, Relaxed);
@@ -5179,6 +5322,7 @@ pub fn maybe_evict() {
             super::exec::bury_images(out);
         }
     }
+    st.mark(1);
     if ms < LAST.load(Relaxed) + EVICT_CHECK_MS {
         return;
     }
@@ -5194,6 +5338,7 @@ pub fn maybe_evict() {
             super::exec::bury_images(out);
         }
     }
+    st.mark(2);
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
     // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
@@ -5212,12 +5357,14 @@ pub fn maybe_evict() {
                 static LAST_PARK_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if ms >= LAST_PARK_LOG.load(Relaxed) + 30_000 {
                     LAST_PARK_LOG.store(ms, Relaxed);
+                    im.note_purged();
                     crate::info!("images: {}", park_line(Some(im.parked.len())));
                 }
             }
         }
     }
     // (Slab memory no image uses is free for new images; purgeable memory the OS takes back.)
+    st.mark(3);
     let used = raw_used.saturating_sub(hal::idle_image_bytes()).saturating_sub(PARKED_BYTES.load(Relaxed));
     if budget > 0 {
         let pm = used.saturating_mul(1000) / budget;
@@ -5267,7 +5414,9 @@ pub fn maybe_evict() {
         }
     }
     OVER_HIGH.store(budget > 0 && used > high, Relaxed);
+    st.mark(4);
     age_out(frame, ms, used > budget / 2);
+    st.mark(5);
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
@@ -5305,7 +5454,9 @@ pub fn maybe_evict() {
     let Some(mut g) = IMAGES.try_lock() else { return };
     let timing = CacheTiming::acquired(requested);
     let Some(im) = g.as_mut() else { return };
+    st.mark(6);
     let out = im.evict(frame, want);
+    st.mark(7);
     if limit_start(0).is_some() {
         MOVE_OUT_WANT.store(want.saturating_sub(out.1), Relaxed);
     }
@@ -6338,6 +6489,10 @@ pub struct Images {
     /// `whole_hash`), for those `CARD_HASH_MAX` covers: what `write_back_card_content` asks
     /// before writing its content over them (`note_card_bytes`).
     card_bytes: HashMap<ImageKey, (u64, u64)>,
+    /// GPU-written images `note_card_bytes` found no baseline for, with what that answer
+    /// stands on (`CardNo`): asked at every storage and target binding, it otherwise worked out
+    /// the guest size (the layout over all levels) and asked the memory's lock again each time.
+    card_no: HashMap<ImageKey, CardNo<hal::Image>>,
     /// Overwritten images whose reload a whole-surface fast clear made unneeded.
     overwrite_superseded: u64,
     /// Overwritten images that only writes through front end 2's mirror by marking shaders
@@ -11481,7 +11636,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -15674,10 +15829,16 @@ impl Images {
         }
         let v = self.parked.values().filter(|p| p.volatile).map(|p| p.img.bytes).sum();
         PARKED_BYTES.store(v, Relaxed);
-        // (Those whose memory the OS took meanwhile, for the log.)
-        let gone: u64 = self.parked.values().filter(|p| p.volatile && <hal::B as hal::Backend>::purged(p.img.image) == Some(true)).map(|p| p.img.bytes).sum();
-        PURGED_NOW.store(gone, Relaxed);
         v
+    }
+
+    /// Notes the bytes of parked textures whose memory the OS took (`PURGED_NOW`, for the log):
+    /// a query of each one's purgeable state, so only when the line is written. Asked at every
+    /// eviction check, under the cache's lock, it took 12-25 ms there with Madden 27's ~7,500
+    /// parked textures on Metal, and the recorders waited for the lock (2026-12-24).
+    fn note_purged(&self) {
+        let gone: u64 = self.parked.values().filter(|p| p.volatile && <hal::B as hal::Backend>::purged(p.img.image) == Some(true)).map(|p| p.img.bytes).sum();
+        PURGED_NOW.store(gone, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Takes `key`'s parked texture back into the cache: false when there is none, or the OS
@@ -16087,7 +16248,11 @@ impl Images {
         if self.card_bytes.contains_key(&key) {
             return;
         }
-        let Some((base, len)) = self.map.get(&key).filter(|i| i.gpu_written).and_then(Self::card_range) else { return };
+        let Some(img) = self.map.get(&key).filter(|i| i.gpu_written) else { return };
+        // (As `card_range`, with its "no" kept.)
+        let Some(t) = img.layout else { return };
+        let map_gen = || crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        let Some((base, len)) = card_baseline_range(&mut self.card_no, key, img.image, t, map_gen, guest_size, crate::mem::host_readable) else { return };
         self.card_bytes.insert(key, (len, whole_hash(base, len)));
     }
 
@@ -16102,6 +16267,7 @@ impl Images {
         use std::sync::atomic::Ordering::Relaxed;
         let k = img.key;
         let base_line = self.card_bytes.remove(&k);
+        self.card_no.remove(&k);
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
         let kind = t.is_some_and(|t| k.layers == 1 && !k.ty3d && !is_depth(k.format) && !is_block(t.format)) && !self.pending_clears.contains_key(&k);
         let bytes = k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64;
