@@ -168,14 +168,12 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     let var = tr.buffers[&r];
     if gpu_resolved(tr, r) {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
-        // (A run's lookup reports what it misses itself.)
-        if !tr.page_runs.contains_key(&ins.pc) && !tr.plan.resources[r].runtime {
-            check_rt_base(tr, v)?;
-        }
         tr.rt_vsharp = Some(v);
     }
     let addr = buffer_addr(tr, ins, r)?;
-    if let Some(v) = tr.rt_vsharp.filter(|_| !tr.page_runs.contains_key(&ins.pc) && tr.plan.resources[r].runtime) {
+    // (The address read, not the buffer's first byte: a page missing further in, or behind a hole in
+    // the title's mappings, was never named, so never imported. A run's lookup reports its own.)
+    if let Some(v) = tr.rt_vsharp.filter(|_| !tr.page_runs.contains_key(&ins.pc)) {
         let act = tr.active()?;
         check_rt_at(tr, v, addr, Some(act))?;
     }

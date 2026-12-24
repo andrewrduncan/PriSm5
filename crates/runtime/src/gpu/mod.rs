@@ -4652,6 +4652,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
+    s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());
     s.push_str(&zk::status_line());
