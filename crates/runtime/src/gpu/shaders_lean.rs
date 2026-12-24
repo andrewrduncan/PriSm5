@@ -375,8 +375,8 @@ fn node_val<'a>(i: usize, lp: &LeanPlan, nodes: &'a [(Ptr, Node)], vals: &mut Va
         // (Kept in the pointer list as the full path keeps it: a computed address that reads
         // this pointer again finds it there, and this node finds one it read.)
         let h = super::ptr_hash(p);
-        match rd.ptrs.iter().find(|e| e.1 == h && e.0 == p) {
-            Some(&(_, _, v)) => v,
+        match rd.ptrs.iter().find(|e| e.1 == h && e.0 == p).map(|e| e.2) {
+            Some(v) => v,
             None => {
                 let v = read_node(n, lp, nodes, vals, rd, user, code_base)?;
                 rd.ptrs.push((p, h, v));
