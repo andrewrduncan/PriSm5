@@ -2934,6 +2934,41 @@ fn ranges_cover_only_without_a_gap() {
     assert!(!covers(&mut [(11, 120)], 10, 100) && !covers(&mut [(0, 99)], 10, 100) && !covers(&mut [], 10, 100));
 }
 
+/// A block view's tie to its texture (`Images::placed`, `Images::copied`), taken out before the
+/// view's image is made again (`map_remove` ends both) and put back after (`put_alias`).
+fn take_alias<K: Eq + std::hash::Hash, P, C>(placed: &mut HashMap<K, P>, copied: &mut HashMap<K, C>, k: &K) -> (Option<P>, Option<C>) {
+    (placed.remove(k), copied.remove(k))
+}
+
+fn put_alias<K: Eq + std::hash::Hash, P, C>(placed: &mut HashMap<K, P>, copied: &mut HashMap<K, C>, k: K, (p, c): (Option<P>, Option<C>)) {
+    match (p, c) {
+        (Some(p), _) => {
+            placed.insert(k, p);
+        }
+        (None, Some(c)) => {
+            copied.insert(k, c);
+        }
+        (None, None) => {}
+    }
+}
+
+#[test]
+fn a_block_view_stays_tied_to_its_texture_across_a_move() {
+    let (mut placed, mut copied): (HashMap<u32, char>, HashMap<u32, char>) = (HashMap::default(), HashMap::default());
+    placed.insert(1, 't');
+    copied.insert(2, 'u');
+    let (a, b) = (take_alias(&mut placed, &mut copied, &1), take_alias(&mut placed, &mut copied, &2));
+    // (What `map_remove` does in between.)
+    placed.remove(&1);
+    copied.remove(&2);
+    put_alias(&mut placed, &mut copied, 1, a);
+    put_alias(&mut placed, &mut copied, 2, b);
+    assert_eq!((placed.get(&1), copied.get(&2)), (Some(&'t'), Some(&'u')));
+    let none = take_alias(&mut placed, &mut copied, &3);
+    put_alias(&mut placed, &mut copied, 3, none);
+    assert!(!placed.contains_key(&3) && !copied.contains_key(&3));
+}
+
 /// Block views made views of their textures, split from them again ([0], [1]), and texture uses
 /// that needed no copy ([2]).
 pub static PLACED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -15169,7 +15204,15 @@ impl Images {
         }
         let (bytes, span, volume, layout, mip_gens, block_gen, overwritten, writer) = (i.bytes, i.span, i.volume_guest_span, i.layout, i.mip_gens.clone(), i.block_gen, i.overwritten, i.writer);
         let (parts, part_gens) = (i.gpu_parts.clone(), i.part_gens.clone());
-        self.remake(key, key.layers, out || big_on_small_card(&key), out)?;
+        // (A block view's tie to its texture survives the move (`map_remove` ends it): placed, its
+        // stores go into the texture and its own image is stale; ended without `unplace`'s copy,
+        // its next store went to that stale image and the block copy after it laid the whole
+        // stale level over the texture's streamed pages: a title's ground in dark squares at a
+        // 12 GB limit, 0.2.0's stopper 3.)
+        let alias = take_alias(&mut self.placed, &mut self.copied, &key);
+        let made = self.remake(key, key.layers, out || big_on_small_card(&key), out);
+        put_alias(&mut self.placed, &mut self.copied, key, alias);
+        made?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.volume_guest_span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, volume, layout, mip_gens, block_gen, overwritten, writer);
         (i.gpu_parts, i.part_gens) = (parts, part_gens);
@@ -15435,7 +15478,11 @@ impl Images {
                 // (Asked for by `whole` alone; without it this runs 20 times a second.)
                 let own = if whole { own_bytes(k, i.layout.and_then(|t| guest_size(&t))) } else { None };
                 // (`end` the larger of the two, so that the sweeps meet every pair.)
-                SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty(), exact: own.map(|n| b + n) }
+                // (`parts`, never superseded: blocks GPU work wrote, or a block view tied to its
+                // texture (`placed`, `copied`): dropped, it is made again from guest memory and
+                // its next store's block copy lays that whole level over the texture.)
+                let parts = !i.gpu_parts.is_empty() || self.placed.contains_key(k) || self.copied.contains_key(k);
+                SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts, exact: own.map(|n| b + n) }
             })
             .collect();
         superseded_among(&spans, frame, age, whole).into_iter().map(|a| (v[a].3.used.get(), *v[a].2)).collect()
