@@ -1625,9 +1625,10 @@ fn ts_copy_now() -> bool {
 /// 100 MHz (the evo's: 0.998 ticks per 10 ns, counted as 1), and a reading is only known to lie
 /// between the host times before and after it. A new reading therefore sets neither the time nor
 /// the rate at once: the clock goes on from where it stands, at the rate that reaches the
-/// reading's course one second later (`DevClock::calibrated`). It never steps, and never back:
-/// each step back was a title's negative time step (NBA's far hoop stand flung into a black
-/// wedge once a second, #42; the old anchor took the device time at a later host moment).
+/// reading's course one second later (`DevClock::calibrated`). It never steps, and never back
+/// (a step back would be a title's negative time step; the old anchor stepped each second, and
+/// took the device time at a later host moment). A reading off by more than `DevClock::FAR`
+/// (sleep and wake, a counter started anew) is taken at once instead: a new anchor.
 #[derive(Clone, Copy, Debug)]
 struct DevClock {
     /// Device time (100 MHz units) at `host`.
@@ -1639,13 +1640,17 @@ struct DevClock {
     /// the last two.
     read: (f64, Instant),
     measured: f64,
+    /// Counts the new anchors (`FAR`): what kept the latest value given knows its clock went.
+    anchors: u32,
 }
 
 impl DevClock {
     const AGAIN: Duration = Duration::from_secs(1);
+    /// A reading further than this from the clock (device units: 0.25 s) is a new anchor.
+    const FAR: f64 = 25_000_000.0;
 
     fn first(dev: u64, at: Instant) -> Self {
-        DevClock { dev: dev as f64, host: at, rate: 1.0, read: (dev as f64, at), measured: 1.0 }
+        DevClock { dev: dev as f64, host: at, rate: 1.0, read: (dev as f64, at), measured: 1.0, anchors: 0 }
     }
 
     fn at(&self, now: Instant) -> f64 {
@@ -1655,6 +1660,11 @@ impl DevClock {
 
     /// A new reading `dev` taken at `at` (host): the clock bends towards it over `AGAIN`.
     fn calibrated(&mut self, dev: u64, at: Instant) {
+        if (dev as f64 - self.at(at)).abs() > Self::FAR {
+            *self = DevClock { anchors: self.anchors + 1, measured: self.measured, ..Self::first(dev, at) };
+            self.rate = self.measured;
+            return;
+        }
         let (d0, h0) = self.read;
         let host = at.saturating_duration_since(h0).as_nanos() as f64 / 10.0;
         // (A reading earlier than the last, or within 1 ms of it, measures no rate.)
@@ -1672,8 +1682,9 @@ impl DevClock {
     }
 }
 
-/// The device clock now (None: shaders read no clock, and timestamps count from the start).
-fn device_time() -> Option<u64> {
+/// The device clock now and its anchor count (None: shaders read no clock, and timestamps count
+/// from the start).
+fn device_time() -> Option<(u64, u32)> {
     let div = rdna::translate::shader_clock_div();
     if div == 0 {
         return None;
@@ -1682,11 +1693,11 @@ fn device_time() -> Option<u64> {
     let known = *CLOCK.read();
     let now = Instant::now();
     if let Some(c) = known.filter(|c| now.saturating_duration_since(c.read.1) < DevClock::AGAIN) {
-        return Some(c.at(now) as u64);
+        return Some((c.at(now) as u64, c.anchors));
     }
     // (The reading lies between the host's times before and after it: taken at their middle.)
     let before = Instant::now();
-    let Some((ticks, _)) = super::hal::calibrate() else { return known.map(|c| c.at(now) as u64) };
+    let Some((ticks, _)) = super::hal::calibrate() else { return known.map(|c| (c.at(now) as u64, c.anchors)) };
     let after = Instant::now();
     let at = before + (after - before) / 2;
     let mut g = CLOCK.write();
@@ -1697,15 +1708,26 @@ fn device_time() -> Option<u64> {
         None => *g = Some(DevClock::first(ticks / div as u64, at)),
     }
     let now = Instant::now();
-    g.as_ref().map(|c| c.at(now) as u64)
+    g.as_ref().map(|c| (c.at(now) as u64, c.anchors))
 }
 
-/// `gpu_clock` without `DS_GPU_TIME_DIV`; never earlier than a value it gave before (threads
-/// that read it at once may hold readings a moment apart).
+/// `gpu_clock` without `DS_GPU_TIME_DIV`; never earlier than a value it gave before on the same
+/// anchor (threads that read it at once may hold readings a moment apart).
 fn real_clock() -> u64 {
-    let v = device_time().unwrap_or_else(|| (clock_start().elapsed().as_nanos() / 10) as u64);
+    let (v, anchors) = device_time().unwrap_or_else(|| ((clock_start().elapsed().as_nanos() / 10) as u64, 0));
     static LAST: AtomicU64 = AtomicU64::new(0);
-    LAST.fetch_max(v, Ordering::AcqRel).max(v)
+    static ANCHORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    not_back(&LAST, &ANCHORS, v, anchors)
+}
+
+/// `v`, or the latest value given before on the same anchor when that is later; a new anchor
+/// (`anchors` changed) starts the latest value anew, earlier or later.
+fn not_back(last: &AtomicU64, seen: &std::sync::atomic::AtomicU32, v: u64, anchors: u32) -> u64 {
+    if seen.swap(anchors, Ordering::AcqRel) != anchors {
+        last.store(v, Ordering::Release);
+        return v;
+    }
+    last.fetch_max(v, Ordering::AcqRel).max(v)
 }
 
 /// GPU timestamp (100 MHz, like the console's GPU clock counter).
@@ -10231,6 +10253,32 @@ mod dev_clock_tests {
         // (Device units are 10 ns: 0.15 ms = 15,000.)
         assert!(worst < 15_000.0, "worst {worst}");
         assert!((c.measured - 0.998).abs() < 0.0002, "rate {}", c.measured);
+    }
+
+    /// A reading 0.25 s or more off, either way (sleep and wake, a counter started anew): a new
+    /// anchor at once, and the latest value given starts anew with it; less than that is bent in.
+    #[test]
+    fn a_reading_far_off_is_a_new_anchor_either_way() {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        let t0 = Instant::now();
+        let mut c = DevClock::first(1_000_000_000, t0);
+        let (last, seen) = (AtomicU64::new(0), AtomicU32::new(0));
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert_eq!(super::not_back(&last, &seen, c.at(at(1)) as u64, c.anchors), 1_100_000_000);
+        // (0.2 s back: bent in, no anchor; the value given does not go back.)
+        c.calibrated(1_100_000_000 - 20_000_000, at(1));
+        assert_eq!(c.anchors, 0);
+        assert_eq!(super::not_back(&last, &seen, c.at(at(1)) as u64, c.anchors), 1_100_000_000);
+        // 30 s back (a counter started anew): taken at once.
+        c.calibrated(5_000, at(2));
+        assert_eq!((c.at(at(2)) as u64, c.anchors), (5_000, 1));
+        assert_eq!(super::not_back(&last, &seen, c.at(at(2)) as u64, c.anchors), 5_000);
+        assert!(super::not_back(&last, &seen, c.at(at(3)) as u64, c.anchors) > 5_000);
+        // An hour ahead (sleep and wake): taken at once too.
+        let woke = 5_000 + 3_600 * 100_000_000;
+        c.calibrated(woke, at(4));
+        assert_eq!((c.at(at(4)) as u64, c.anchors), (woke, 2));
+        assert_eq!(super::not_back(&last, &seen, c.at(at(4)) as u64, c.anchors), woke);
     }
 }
 
