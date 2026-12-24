@@ -2779,15 +2779,19 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
 /// address, buffer, the flip it was imported at), without importing.
 /// Diagnosis (the watchdog peek): two words at `off` of buffer `buf` as the GPU reads them (a
 /// copy into host memory, waited for up to 2 s; past that its objects are left alive).
-fn read_through(buf: hal::Buffer, off: u64) -> Option<[u32; 2]> {
+fn read_through(buf: hal::Buffer, off: u64, invalidate: bool) -> Option<[u32; 2]> {
     unsafe {
         let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
         let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
         let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
         let fence = hal::create_fence(false).ok()?;
         hal::begin(cmd, true).ok();
-        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
-        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+        // (With `invalidate`: every write made visible to the copy first, the host's among them,
+        // the caches before it invalidated; without, the copy reads what the caches hold.)
+        if invalidate {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE | hal::Access::HOST_WRITE, hal::Access::TRANSFER_READ | hal::Access::MEMORY_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL | hal::Stages::HOST, hal::Stages::TRANSFER, &[mb], &[]);
+        }
         hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: off, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
         if !(hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok()) {
@@ -13461,9 +13465,10 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
     // the window's buffer, against guest memory (GPU copies waited for here; past the wait they
     // are left alive, nothing freed).
     let gpu_entry = super::pagetable::read_entry(ra).map_or("unread".to_string(), |x| format!("{x:#x}"));
-    let through = window_buffer_of(ra).and_then(|(s, _, _, buf, _)| read_through(buf, ra - s)).map_or("unread".to_string(), |w| format!("[{:#x}, {:#x}]", w[0], w[1]));
+    let through = |inv: bool| window_buffer_of(ra).and_then(|(s, _, _, buf, _)| read_through(buf, ra - s, inv)).map_or("unread".to_string(), |w| format!("[{:#x}, {:#x}]", w[0], w[1]));
+    let through = format!("{} without an invalidate, {} with one", through(false), through(true));
     let guest = format!("[{}, {}]", word(ra).map_or("unmapped".into(), |x| format!("{x:#x}")), word(ra + 4).map_or("unmapped".into(), |x| format!("{x:#x}")));
-    out.push_str(&format!("; the card's entry {gpu_entry}; the record through the window {through}, in guest memory {guest}"));
+    out.push_str(&format!("; the card's entry {gpu_entry}; the record through the window {through}, in guest memory {guest}; file reads into it: {}", crate::hle::libs::ampr::history::of(ra)));
     let homes = super::homes::describe(ra, stride);
     out.push_str(&format!(
         "; the record's table entry as last written {entry}, its import window {win}, homes [{homes}], its block's last table clear {}, its block's last table update {}, its page's word generation {} (flip now {})",
