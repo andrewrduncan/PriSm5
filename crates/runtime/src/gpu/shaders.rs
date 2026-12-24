@@ -2173,6 +2173,57 @@ fn moved_places(tagged: &[(u64, u64, u32)], bases: &[u64]) -> Option<(Vec<MovedR
     Some((ranges, v.into_iter().map(|x| x.2).collect()))
 }
 
+/// What the answers made anew had beside them (`tune group_moved` 2): [no answer of the same places,
+/// known before and thrown out, the same words in another order, 1 word other than the nearest
+/// answer, up to 4, up to 16, up to 64, more; of all these: the nearest answer named the same
+/// textures, one kept named them].
+static MOVED_MISSED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Counts an answer made anew by what the kept ones of its key lacked (`MOVED_MISSED`).
+fn moved_missed(shapes: &[Arc<MovedShape>], key: &MovedKey, ranges: &[MovedRange], hash: u64, m: &GroupPicks) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+    let mut seen = SEEN.lock();
+    if seen.len() >= 1 << 20 {
+        seen.clear();
+    }
+    let known = !seen.insert(hash ^ key.hash.rotate_left(32));
+    drop(seen);
+    let picks = |a: &GroupPicks| a.tables.iter().map(|t| t.picks.clone()).collect::<Vec<_>>();
+    let mine = picks(m);
+    let Some(shape) = shapes.iter().find(|s| s.key == key.words && s.ranges == ranges) else {
+        MOVED_MISSED[if known { 1 } else { 0 }].fetch_add(1, Relaxed);
+        return;
+    };
+    let answers = shape.answers.lock();
+    let other = |a: &GroupPicks| a.read.words.iter().zip(&m.read.words).filter(|(x, y)| x != y).count();
+    let near = answers.values().min_by_key(|a| other(a));
+    let sorted = |a: &GroupPicks| {
+        let mut w = a.read.words.clone();
+        w.sort_unstable();
+        w
+    };
+    let k = match near {
+        _ if known => 1,
+        None => 0,
+        Some(_) if answers.values().any(|a| sorted(a) == sorted(m)) => 2,
+        Some(a) => match other(a) {
+            0..=1 => 3,
+            2..=4 => 4,
+            5..=16 => 5,
+            17..=64 => 6,
+            _ => 7,
+        },
+    };
+    MOVED_MISSED[k].fetch_add(1, Relaxed);
+    if near.is_some_and(|a| picks(a) == mine) {
+        MOVED_MISSED[8].fetch_add(1, Relaxed);
+    }
+    if answers.values().any(|a| picks(a) == mine) {
+        MOVED_MISSED[9].fetch_add(1, Relaxed);
+    }
+}
+
 /// Keeps a stage's tables by their records' words. False: not to be kept so.
 fn moved_put(key: MovedKey, tagged: &[(u64, u64, u32)], tables: &[TablePicks]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2188,6 +2239,9 @@ fn moved_put(key: MovedKey, tagged: &[(u64, u64, u32)], tables: &[TablePicks]) -
     let m = Arc::new(GroupPicks { read: RecordPicks { key: Vec::new(), reads: Vec::new(), words, runs: Vec::new(), picks: Vec::new() }, tables, used: std::sync::atomic::AtomicU32::new(frame) });
     let bytes = m.bytes();
     let mut g = MOVED[(key.hash >> 60) as usize].lock();
+    if super::tune::group_moved() > 1 {
+        moved_missed(g.shapes.get(&key.hash).map_or(&[], |v| &v[..]), &key, &ranges, hash, &m);
+    }
     if g.bytes + bytes > GROUP_SHARD_BYTES {
         // (As `GroupShard::put`: first what no draw asked for in the last frames.)
         let mut left = 0;
@@ -2270,9 +2324,16 @@ pub(crate) fn record_picks_line() -> String {
     });
     let [tried, had, shapeless, other, moved_kept, not_kept] = [0, 1, 2, 3, 4, 5].map(|i| MOVED_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     let moved_bytes: usize = MOVED.iter().map(|g| g.lock().bytes).sum();
+    let missed = match super::tune::group_moved() {
+        0 | 1 => String::new(),
+        _ => {
+            let [none, thrown, order, one, four, sixteen, more, most, near, any] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| MOVED_MISSED[i].load(std::sync::atomic::Ordering::Relaxed));
+            format!("    of the answers made anew: {none} without one at the same places, {thrown} known before and thrown out, {order} with the same words in another order, {one} with 1 other word than the nearest, {four} up to 4, {sixteen} up to 16, {more} up to 64, {most} more; the nearest named the same textures {near} times, one of the kept {any} times\n")
+        }
+    };
     let by_words = match tried {
         0 => String::new(),
-        _ => format!("    the same by the records' words, wherever they lie (`tune group_moved`): {tried} stages, {had} known, {shapeless} new, {other} with other words, {moved_kept} kept, {not_kept} not to be kept so; {} MiB\n", moved_bytes >> 20),
+        _ => missed + &format!("    the same by the records' words, wherever they lie (`tune group_moved`): {tried} stages, {had} known, {shapeless} new, {other} with other words, {moved_kept} kept, {not_kept} not to be kept so; {} MiB\n", moved_bytes >> 20),
     };
     format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n{by_words}", bytes >> 20)
 }
@@ -9215,7 +9276,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         k.hash(&mut h);
                         (k, h.finish())
                     });
-                    let moved = k.as_ref().filter(|_| super::tune::group_moved()).map(|(k, _)| MovedKey::of(g, k));
+                    let moved = k.as_ref().filter(|_| super::tune::group_moved() != 0).map(|(k, _)| MovedKey::of(g, k));
                     group_had = moved.as_ref().and_then(|m| rd.group_moved(m)).or_else(|| k.as_ref().and_then(|(k, h)| rd.group_known(k, *h)));
                     rd.walked = (k.is_some() && group_had.is_none()).then(Default::default);
                     rd.tagged = (moved.is_some() && group_had.is_none()).then(Default::default);
