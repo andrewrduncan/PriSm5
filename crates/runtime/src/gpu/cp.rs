@@ -4287,11 +4287,14 @@ impl Cp {
     }
 
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
-    /// copy such pages into the mirror, or the CPU read them for it (`par::commit`).
+    /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
+    /// them for it (`par::commit`).
     pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
         if e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
+        } else if e.closed_copies_over(writes) {
+            Some("copies of earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {
                 // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)
@@ -5176,7 +5179,7 @@ impl Cp {
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
         // it from now on.
-        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "CPU reads of earlier writes")) {
+        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "copies of earlier writes" | "CPU reads of earlier writes")) {
             if let Some(&first) = pr.firsts.get(i).filter(|&&c| c > 0) {
                 let frame = super::FRAMES.load(Ordering::Relaxed);
                 if self.run_cuts.len() > 1024 {
