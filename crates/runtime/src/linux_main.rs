@@ -167,7 +167,7 @@ fn main() {
     // and stderr (`DS_WATCH_RW=1`: reads too).
     if let Ok(v) = std::env::var("DS_WATCH") {
         let addrs: Vec<u64> = v.split(',').filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).map(|a| a & !7).collect();
-        match crate::platform::signals::arm_watch(&addrs, std::env::var("DS_WATCH_RW").as_deref() == Ok("1")) {
+        match crate::platform::signals::arm_watch(&addrs, if std::env::var("DS_WATCH_RW").as_deref() == Ok("1") { crate::platform::signals::WatchOn::ReadWrite } else { crate::platform::signals::WatchOn::Write }) {
             Ok(n) => eprintln!("DS_WATCH: {n} watchpoints armed"),
             Err(e) => eprintln!("DS_WATCH: {e}"),
         }
