@@ -12584,7 +12584,9 @@ pub fn race_line() -> String {
 pub(in crate::gpu) fn retire_native_raw_writes(writes: &super::ranges::Ranges) {
     let ranges: Vec<_> = writes.iter().collect();
     if super::images::may_note(&ranges) {
+        super::images::NOTING_NATIVE.with(|c| c.set(true));
         super::images::with(|im| im.note_writes(&ranges, &ranges, &[]));
+        super::images::NOTING_NATIVE.with(|c| c.set(false));
     }
     for &(base, size) in &ranges {
         super::track::gpu_written(base, size);
