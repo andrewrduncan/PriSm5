@@ -316,9 +316,9 @@ mod tests {
                         failures.push(format!("{}: lane reads within subgroups of 32: {:?}", c.name, out.warnings));
                     }
                     if c.waves > 1 && !out.sg_waves && !native_group && !apart && !c.name.starts_with("masks ") && !lane_reads && !c.name.starts_with("a wave of 64 summed")
-                        // (The leaf walk's end test in two waves: lanes keep their own bits there, and the card
+                        // (The leaf walk's cases in two waves: lanes keep their own bits there, and the card
                         // gives the reference's answer in both forms.)
-                        && !c.name.starts_with("leaf walk ends") {
+                        && !c.name.starts_with("leaf walk") {
                         failures.push(format!("{}: waves without whole masks: {:?}", c.name, out.warnings));
                     }
                     // (Its LDS in order without workgroup barriers: the wave is one subgroup.)

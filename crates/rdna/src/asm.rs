@@ -2,8 +2,8 @@
 //!
 //! Each method appends one instruction; opcodes come from the decoder's tables (`tables`), so an
 //! encoded instruction always decodes to the mnemonic it was written with (the tests below check
-//! every encoding by decoding it back). Only the forms conformance tests need are covered: no DPP,
-//! SDWA or image instructions yet.
+//! every encoding by decoding it back). Only the forms conformance tests need are covered: no DPP
+//! or image instructions yet; SDWA for VOP1, VOP2 and VOPC.
 //!
 //! ```
 //! use rdna::asm::{Asm, Src::*};
@@ -71,6 +71,25 @@ pub(crate) fn opcode(t: Table, name: &str) -> u16 {
 pub(crate) fn vop3_opcode(name: &str) -> u16 {
     let is = |x: &str| x == name || x.strip_suffix("_e64") == Some(name);
     (0..1024u16).find(|&op| crate::vop3_name(op).is_some_and(|n| n.split('/').any(is))).unwrap_or_else(|| panic!("asm: no VOP3 opcode {name}"))
+}
+
+/// SDWA operand and destination selects.
+pub mod sel {
+    pub const BYTE_0: u32 = 0;
+    pub const WORD_0: u32 = 4;
+    pub const WORD_1: u32 = 5;
+    pub const DWORD: u32 = 6;
+}
+
+/// An SDWA source: the register field (a VGPR's number, or an SGPR's / inline constant's operand
+/// code) and whether it is scalar (the S0 / S1 bit).
+fn sdwa_operand(s: Src) -> (u32, bool) {
+    match s {
+        Src::V(n) => (n as u32, false),
+        Src::L(_) => panic!("asm: SDWA takes no literal"),
+        Src::I(i) if !(-16..=64).contains(&i) => panic!("asm: SDWA takes no literal"),
+        s => (s.code().0 as u32, true),
+    }
 }
 
 #[derive(Default)]
@@ -142,6 +161,39 @@ impl Asm {
     pub fn vopc(&mut self, name: &str, s0: Src, vsrc1: u16) {
         let op = opcode(tables::VOPC, name) as u32;
         self.push(&[0x7C00_0000 | op << 17 | (vsrc1 as u32) << 9 | s0.code().0 as u32], &[s0]);
+    }
+
+    /// VOP1 with SDWA: `dst_sel` the destination's part (the rest kept as zeros, UNUSED_PAD),
+    /// `src0_sel` the source's.
+    pub fn vop1_sdwa(&mut self, name: &str, vdst: u16, s0: Src, dst_sel: u32, src0_sel: u32) {
+        let op = opcode(tables::VOP1, name) as u32;
+        let (r0, s0s) = sdwa_operand(s0);
+        self.w.push(0x7E00_0000 | (vdst as u32) << 17 | op << 9 | 0xF9);
+        self.w.push(r0 | dst_sel << 8 | src0_sel << 16 | (s0s as u32) << 23 | sel::DWORD << 24);
+    }
+
+    /// VOP2 with SDWA (`src1` a VGPR or, with the S1 bit, an SGPR).
+    pub fn vop2_sdwa(&mut self, name: &str, vdst: u16, s0: Src, s1: Src, dst_sel: u32, src0_sel: u32, src1_sel: u32) {
+        let op = opcode(tables::VOP2, name) as u32;
+        let ((r0, s0s), (r1, s1s)) = (sdwa_operand(s0), sdwa_operand(s1));
+        self.w.push(op << 25 | (vdst as u32) << 17 | r1 << 9 | 0xF9);
+        self.w.push(r0 | dst_sel << 8 | src0_sel << 16 | (s0s as u32) << 23 | src1_sel << 24 | (s1s as u32) << 31);
+    }
+
+    /// A compare with SDWA, into `sdst` (an SGPR pair's first or VCC_HI...; `None`: VCC).
+    pub fn vopc_sdwa(&mut self, name: &str, sdst: Option<u16>, s0: Src, s1: Src, src0_sel: u32, src1_sel: u32) {
+        let op = opcode(tables::VOPC, name) as u32;
+        let ((r0, s0s), (r1, s1s)) = (sdwa_operand(s0), sdwa_operand(s1));
+        let sd = sdst.map_or(0, |d| (d as u32) << 8 | 1 << 15);
+        self.w.push(0x7C00_0000 | op << 17 | r1 << 9 | 0xF9);
+        self.w.push(r0 | sd | src0_sel << 16 | (s0s as u32) << 23 | src1_sel << 24 | (s1s as u32) << 31);
+    }
+
+    /// FLAT access through a 64-bit address in v[`vaddr`:`vaddr`+1] (`data`: the store's VGPR).
+    pub fn flat(&mut self, name: &str, vdst: u16, vaddr: u16, data: u16) {
+        let op = opcode(tables::FLAT, name) as u32;
+        self.w.push(0xDC00_0000 | op << 18);
+        self.w.push((vdst as u32) << 24 | (crate::OP_NULL as u32) << 16 | (data as u32) << 8 | vaddr as u32);
     }
 
     /// VOP3 form; `dst` is the VGPR (or the SGPR of a compare / carry-out form).
