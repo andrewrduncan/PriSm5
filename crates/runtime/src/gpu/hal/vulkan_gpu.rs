@@ -848,6 +848,18 @@ pub(super) fn replay_graphics(b: &GfxBuild, expected: &super::gfx_replay::Contra
     Ok(())
 }
 
+/// `DS_GFX_NOOPT=1` (a diagnosis): graphics pipelines are made with the driver's optimizer off, to
+/// see what its compile costs. With `DS_SPIRV_NONCE=1`, or the driver's own cache may answer with
+/// a pipeline it optimized in an earlier session.
+fn graphics_noopt() -> vk::PipelineCreateFlags {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_GFX_NOOPT").ok().as_deref() == Some("1")) {
+        vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
+    } else {
+        vk::PipelineCreateFlags::empty()
+    }
+}
+
 fn build_graphics_checked(
     b: &GfxBuild,
     #[cfg(unix)] expected: Option<&super::gfx_replay::Contract>,
@@ -995,7 +1007,7 @@ fn build_graphics_checked(
             .color_blend_state(&cb)
             .dynamic_state(&dy)
             .layout(layout)
-            .flags(crate::gpu::pstats::flags())
+            .flags(crate::gpu::pstats::flags() | graphics_noopt())
             .push_next(&mut rinfo);
         // (Through the pipeline store: its cache file, or its binaries, `pcache::create_with`.)
         let _crumb = crate::gpu::pcache::Crumb::set(b.describe, || {
