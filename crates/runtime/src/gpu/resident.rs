@@ -85,6 +85,33 @@ pub const MIRROR_END: u64 = 0x78_0000_0000;
 /// Device memory blocks the mirror's pages are bound from.
 const BLOCK: u64 = 64 << 20;
 
+/// A block's bytes: `BLOCK`, or `DS_MIRROR_BLOCK_MIB` (4 to 64, a power of two; anything else
+/// counts as not set). A block goes back to the driver only once none of its pages is bound. A
+/// title that fills the mirror while it loads and leaves half of it cold kept a few live pages in
+/// nearly every block: 3,520 MiB held for 1,732 bound, no block freed, at a 12 GB limit where a
+/// GiB of images drawn every frame lay in the PC's memory for want of that room (2026-12-24, #24).
+/// Smaller blocks empty sooner, for more memory objects.
+fn block() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| block_bytes(std::env::var("DS_MIRROR_BLOCK_MIB").ok().as_deref()))
+}
+
+fn block_bytes(set: Option<&str>) -> u64 {
+    set.and_then(|v| v.trim().parse::<u64>().ok()).filter(|m| (4..=64).contains(m) && m.is_power_of_two()).map_or(BLOCK, |m| m << 20)
+}
+
+#[test]
+fn a_mirror_block_is_64_mib_unless_a_smaller_one_is_asked_for() {
+    assert_eq!(block_bytes(None), BLOCK);
+    for m in [4u64, 8, 16, 32, 64] {
+        assert_eq!(block_bytes(Some(&m.to_string())), m << 20);
+        assert_eq!(block_bytes(Some(&m.to_string())) % (64 << 10), 0, "whole pages");
+    }
+    for v in ["0", "2", "12", "128", "x", ""] {
+        assert_eq!(block_bytes(Some(v)), BLOCK, "{v:?}");
+    }
+}
+
 /// The mirror holds the page's current contents (no CPU write since).
 pub const ST_VALID: u8 = 1;
 /// Made read-only by us: the CPU's next write faults.
@@ -2032,7 +2059,7 @@ impl Backing {
         self.mems.push(mem);
         self.system.push(b);
         self.free.add_block(b, true);
-        self.free.give_new(b, (0..BLOCK / page).rev().map(|i| i * page));
+        self.free.give_new(b, (0..block() / page).rev().map(|i| i * page));
     }
 
     /// Page `off` of block `b`, unbound: free again.
@@ -2188,7 +2215,7 @@ static PAGES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn past_its_share(g: &Backing, m: &Mirror) -> bool {
     let limit = super::vk::limit::now();
     let held = || (g.mems.iter().enumerate().filter(|(b, x)| **x != PageMem::default() && !g.system.contains(b)).count() + g.spare.is_some() as usize) as u64;
-    limit != 0 && ctx().system_type(m.type_bits).is_some() && super::vk::limit::mirror_full(limit, held() * BLOCK, BLOCK)
+    limit != 0 && ctx().system_type(m.type_bits).is_some() && super::vk::limit::mirror_full(limit, held() * block(), block())
 }
 
 #[cfg(gpu_metal)]
@@ -2215,7 +2242,7 @@ pub fn mirror_bytes() -> Option<u64> {
     let Some(m) = MIRROR.get() else { return Some(0) };
     // (Not waited for: the reaper asks, which must not stand behind a page's allocation.)
     let g = m.blocks.try_lock()?;
-    Some((g.mems.iter().filter(|&&x| x != PageMem::default()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
+    Some((g.mems.iter().filter(|&&x| x != PageMem::default()).count() as u64 + g.spare.is_some() as u64) * block())
 }
 
 /// `take_page`'s answer while another thread makes the spare block under pressure: `back_in` then
@@ -2231,7 +2258,7 @@ const SPARE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 pub fn spare_line() -> String {
     let (taken, made, refused) = (SPARE_STATS[0].load(Ordering::Relaxed), SPARE_STATS[1].load(Ordering::Relaxed), SPARE_STATS[2].load(Ordering::Relaxed));
     let (sys, sys_all) = (SYSTEM_BLOCKS[0].load(Ordering::Relaxed), SYSTEM_BLOCKS[1].load(Ordering::Relaxed));
-    let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all\n", (sys * BLOCK) >> 20, (sys_all * BLOCK) >> 20) };
+    let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all\n", (sys * block()) >> 20, (sys_all * block()) >> 20) };
     let short = match PAGES_REFUSED[0].load(Ordering::Relaxed) {
         0 => String::new(),
         n => format!("    mirror pages refused: {} pages in {n} placements, read as zeros until they are placed again\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
@@ -2261,9 +2288,9 @@ fn refill_spare(m: &Mirror) {
     // (Both as the mirror is asked, its blocks from the floor too: `Ctx::mirror_refused`.)
     // (Nor past the mirror's share of the limit: `take_page` takes system memory then.)
     let full = super::vk::limit::now() != 0 && past_its_share(&m.blocks.lock(), m);
-    if !full && c.mirror_refused(m.mem_type, BLOCK).is_none() {
+    if !full && c.mirror_refused(m.mem_type, block()).is_none() {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(m.mem_type);
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
         let ta = std::time::Instant::now();
         SPARE_ALLOCATING.store(true, Release);
@@ -2273,8 +2300,8 @@ fn refill_spare(m: &Mirror) {
         if let Err(e) = r {
             note_block_refused(c, m.mem_type, e);
         } else if let Ok(mem) = r {
-            super::vk::note_alloc("a spare mirror block", BLOCK, ta);
-            super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
+            super::vk::note_alloc("a spare mirror block", block(), ta);
+            super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), block(), c.is_local(m.mem_type));
             let mut g = m.blocks.lock();
             if g.spare.is_none() {
                 g.spare = Some(mem);
@@ -2345,7 +2372,7 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
     }
     let open = if marks { g.mark_cur } else { g.cur.map(|b| (b, g.next)) };
     let (b, off) = match open {
-        Some((b, off)) if off + m.page <= BLOCK => (b, off),
+        Some((b, off)) if off + m.page <= block() => (b, off),
         _ => {
             // (Past the mirror's share of the video memory limit: from system memory while that
             // has room, and the cold pages go back sooner. The maps' bit pages stay in video memory.)
@@ -2418,7 +2445,7 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
 fn note_block_refused(c: &super::vk::Ctx, ty: u32, e: super::vk::NoMemory) {
     match e {
         super::vk::NoMemory::Limit => super::vk::note_mirror_short(),
-        super::vk::NoMemory::Driver(_) => c.note_alloc_fail(ty, BLOCK),
+        super::vk::NoMemory::Driver(_) => c.note_alloc_fail(ty, block()),
     }
 }
 
@@ -2428,20 +2455,20 @@ fn note_block_refused(c: &super::vk::Ctx, ty: u32, e: super::vk::NoMemory) {
 fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
     let c = ctx();
     let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
+    let ai = vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(m.mem_type);
     let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
     let ta = std::time::Instant::now();
     // (The window after a failure, `DS_SIM_VRAM_MIB`, and past this process's budget and its
     // floor: refused rather than overcommitting the card, issue #27.)
-    if let Some(why) = c.mirror_refused(m.mem_type, BLOCK) {
+    if let Some(why) = c.mirror_refused(m.mem_type, block()) {
         return Err(format!("vkAllocateMemory (mirror block): {} ({why})", super::vk::SIM_OOM));
     }
     let mem = unsafe { crate::gpu::vk::timed_alloc(&c.device, &ai, crate::gpu::vk::limit::Class::Mirror) }.map_err(|e| {
         note_block_refused(c, m.mem_type, e);
         format!("vkAllocateMemory (mirror block): {e}")
     })?;
-    super::vk::note_alloc("a mirror block", BLOCK, ta);
-    super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
+    super::vk::note_alloc("a mirror block", block(), ta);
+    super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), block(), c.is_local(m.mem_type));
     Ok(mem)
 }
 
@@ -2451,11 +2478,11 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
 /// bound (`unback_cold`).
 #[cfg(gpu_vulkan)]
 fn alloc_system_block(m: &Mirror) -> Option<PageMem> {
-    let (mem, _) = ctx().system_alloc(m.type_bits, BLOCK, true)?;
+    let (mem, _) = ctx().system_alloc(m.type_bits, block(), true)?;
     super::vk::SYSTEM_COUNT.fetch_add(1, Ordering::Relaxed);
     SYSTEM_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
     if SYSTEM_BLOCKS[1].fetch_add(1, Ordering::Relaxed) == 0 {
-        crate::info!("resident: video memory refused the mirror a block: taken from system memory ({} MiB)", BLOCK >> 20);
+        crate::info!("resident: video memory refused the mirror a block: taken from system memory ({} MiB)", block() >> 20);
     }
     Some(mem)
 }
@@ -2473,12 +2500,12 @@ fn alloc_block_now(_m: &Mirror) -> Result<PageMem, String> {
     use ash::vk::Handle as _;
     if let Some((used, budget)) = hal::device_budget()
         && budget > 0
-        && used.saturating_add(BLOCK) > budget
+        && used.saturating_add(block()) > budget
     {
         super::images::note_pressure();
         return Err(format!("Metal placement heap (mirror block): refused, past this process's GPU-side budget ({} of {} MiB)", used >> 20, budget >> 20));
     }
-    hal::metal::backend::sparse_block(BLOCK).map(PageMem::from_raw)
+    hal::metal::backend::sparse_block(block()).map(PageMem::from_raw)
 }
 
 /// Frees a block of the mirror's pages (none bound any more).
@@ -3505,7 +3532,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
     UNBACKED[1].fetch_add(pages, Ordering::Relaxed);
     UNBACKED[2].fetch_add(freed, Ordering::Relaxed);
     if first || freed > 0 || t0.elapsed().as_millis() >= 50 {
-        crate::info!("resident: {} cold words of the mirror unbound ({} MiB; {} blocks of {} MiB freed) in {} ms", words.len(), (pages * m.page) >> 20, freed, BLOCK >> 20, t0.elapsed().as_millis());
+        crate::info!("resident: {} cold words of the mirror unbound ({} MiB; {} blocks of {} MiB freed) in {} ms", words.len(), (pages * m.page) >> 20, freed, block() >> 20, t0.elapsed().as_millis());
     }
     r.map(|()| more)
 }
