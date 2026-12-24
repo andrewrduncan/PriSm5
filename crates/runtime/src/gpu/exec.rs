@@ -4207,8 +4207,9 @@ fn reimport_cold_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_REIMPORT_COLD").ok().as_deref() != Some("0"))
 }
 
-/// Buffers read through the guest page table whose memory from the base on was in an import window
-/// as their command was recorded, and those for which there was none (status line).
+/// Buffers read through the guest page table whose memory from the base on was put or found in an
+/// import window before their command, and those for which there was none (status line; asked once
+/// per buffer, thread and flip while nothing changes, `RUNS_KEPT`).
 static TABLE_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Windows imported again right after a remap though no binding had used them lately, for the reads
 /// through the page table that missed there once (`read_through_table`).
@@ -4221,11 +4222,82 @@ pub(super) fn table_windows_line() -> String {
         return String::new();
     }
     format!(
-        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; windows imported again after a remap for such reads alone {}\n",
+        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; longest run {} KiB at {:#x}, at most {} KiB in place for one thread at once, {} cut at {} MiB; windows imported again after a remap for such reads alone {}\n",
         n(&TABLE_WINDOWS[0]),
         n(&TABLE_WINDOWS[1]),
+        n(&TABLE_RUNS[0]) >> 10,
+        n(&TABLE_RUNS[1]),
+        n(&TABLE_RUNS[2]) >> 10,
+        n(&TABLE_RUNS[3]),
+        TABLE_RUN_MAX >> 20,
         n(&TABLE_KEPT)
     )
+}
+
+/// The longest run and its base, the sum of the runs a thread asked for since anything changed (the
+/// most there was), and runs cut at `TABLE_RUN_MAX`.
+static TABLE_RUNS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The most of one buffer read through the page table that a command imports and marks used. A
+/// declared range is gigabytes, and how far a program indexes into it isn't known here: without a
+/// bound a table at the start of a large mapping would keep all of it from ever being unused. What
+/// lies past it comes as what lies behind a hole does, by its missed reads (`import_missed`,
+/// `read_through_table`). (The longest met when this was set: 49 MiB.)
+const TABLE_RUN_MAX: u64 = 64 << 20;
+
+/// What `table_run_in_place`'s answers hold for: the guest's mappings, the imports, the generation
+/// and the flip a use is stamped with. While all stand, asking again would change nothing.
+type RunsFor = ((u64, u64), u64, u64, u64);
+
+thread_local! {
+    /// The buffers (base, size) in place and marked used, for the state they were asked in, and
+    /// the sum of their runs.
+    static RUNS_KEPT: std::cell::RefCell<(RunsFor, HashMap<(u64, u64), ()>, u64)> = std::cell::RefCell::new((((0, 0), 0, 0, 0), HashMap::new(), 0));
+}
+
+/// Imports what the guest has mapped of a buffer read through the page table, from its base to the
+/// first hole (at most `TABLE_RUN_MAX`), and marks it used.
+fn table_run_in_place(base: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    revalidate_spans();
+    // (Read before the imports are looked at: a change meanwhile leaves an answer already past.)
+    let now: RunsFor = (maps_generation(), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire), super::FRAMES.load(Ordering::Relaxed));
+    if RUNS_KEPT.with(|k| {
+        let k = k.borrow();
+        k.0 == now && k.1.contains_key(&(base, size))
+    }) {
+        return;
+    }
+    let end = base.saturating_add(size.min(TABLE_RUN_MAX));
+    let end = mapped_short(base, end).map_or(end, |e| e.unwrap_or(base));
+    if end <= base {
+        return;
+    }
+    let there = span(base, end - base).is_some();
+    TABLE_WINDOWS[!there as usize].fetch_add(1, Ordering::Relaxed);
+    let run = end - base;
+    if TABLE_RUNS[0].fetch_max(run, Ordering::Relaxed) < run {
+        TABLE_RUNS[1].store(base, Ordering::Relaxed);
+    }
+    if run == TABLE_RUN_MAX && size > run {
+        TABLE_RUNS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    if there {
+        RUNS_KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.0 != now || k.1.len() >= 4096 {
+                k.0 = now;
+                k.1.clear();
+                k.2 = 0;
+            }
+            if k.1.insert((base, size), ()).is_none() {
+                k.2 += run;
+            }
+            TABLE_RUNS[2].fetch_max(k.2, Ordering::Relaxed);
+        });
+    }
 }
 
 /// The guest's memory by 2 MiB blocks: those where a program's read through the guest page table
@@ -11977,6 +12049,74 @@ mod span_lookup_tests {
         reads("with a hole");
         assert_ne!(super::super::holes::at(code), 0, "the hole was never noted");
         reads("through the page table");
+        for a in [table, behind, code, out] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
+    /// A buffer that goes on past a hole in the guest's mappings is read through the page table, and
+    /// a command that reads it finds its memory there: also the first one after the title mapped
+    /// that memory anew when nothing had used its window for long, with no missed read brought back.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_buffer_past_a_hole_is_in_place_for_the_first_command_after_a_remap() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 4 * len, PAGE, 3).unwrap();
+        // (Each in windows of its own. The table: a piece, a hole, a piece.)
+        let at = crate::mem::MMAP_BASE + 0x9000_0000;
+        let (table, behind, code, out) = (at, at + 2 * len, at + 0x1000_0000, at + 0x2000_0000);
+        for (k, a) in [table, behind, code, out].into_iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "buffer past a hole test").unwrap();
+        }
+        let (table_w, out_w) = (table as *mut u32, out as *mut u32);
+        // buffer_load_dword v2, off, s[0:3], 0; s_waitcnt 0; buffer_store_dword v2, off, s[4:7], 0; s_endpgm
+        let words = [0xE030_0000u32, 0x8000_0200, 0xBF8C_0000, 0xE070_0000, 0x8001_0200, 0xBF81_0000];
+        for (k, w) in words.into_iter().enumerate() {
+            unsafe { (code as *mut u32).add(k).write_volatile(w) };
+        }
+        let mut cp = super::super::cp::Cp::new("past-a-hole", true);
+        let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        let user: Vec<u32> = raw(table, 3 * len).into_iter().chain(raw(out, len)).collect();
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        for (k, v) in user.into_iter().enumerate() {
+            cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+        }
+        let mut exec = super::Exec::new("past-a-hole").unwrap();
+        // One command by itself: what it stored.
+        let mut read = || {
+            unsafe { out_w.write_volatile(0xDEAD) };
+            exec.begin();
+            exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+            exec.submit_for("past a hole test");
+            exec.wait_own();
+            unsafe { out_w.read_volatile() }
+        };
+        // Until its pipelines are made and the hole is noted.
+        unsafe { table_w.write_volatile(0x1234_5678) };
+        let t0 = std::time::Instant::now();
+        while super::super::holes::at(code) == 0 || read() != 0x1234_5678 {
+            assert!(t0.elapsed().as_secs() < 30, "never read through the page table: noted {:#x}, read {:#x}", super::super::holes::at(code), read());
+            read();
+        }
+        for round in 1..4u32 {
+            // Nothing uses the window for longer than it takes to count as unused; then a remap.
+            super::super::FRAMES.fetch_add(4 * REIMPORT_COLD_FLIPS as u64, Ordering::Relaxed);
+            SPAN_GEN.fetch_add(1, Ordering::AcqRel);
+            MEM.lock().unmap_range(table, table + len);
+            MEM.lock().map(table, len, VmaKind::Direct, prot, phys, 0, "buffer past a hole test").unwrap();
+            unsafe { table_w.write_volatile(0xA0 + round) };
+            assert_eq!(read(), 0xA0 + round, "round {round}: the first command after the remap");
+        }
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
         }
@@ -27518,13 +27658,7 @@ impl Exec {
                                 // (`import_missed`), a table no command binds went at each change of
                                 // the title's mappings and as unused after a minute, and read 0 until a
                                 // flip or more later: people gone or drawn out to the origin.)
-                                if size > 0 {
-                                    let end = v.base.saturating_add(size);
-                                    let end = mapped_short(v.base, end).map_or(end, |e| e.unwrap_or(v.base));
-                                    if end > v.base {
-                                        TABLE_WINDOWS[span(v.base, end - v.base).is_none() as usize].fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
+                                table_run_in_place(v.base, size);
                                 super::holes::mapped_extent(v.base, size, maps_generation())
                             };
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
