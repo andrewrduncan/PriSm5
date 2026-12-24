@@ -1059,7 +1059,7 @@ impl ShotWriters {
             std::thread::Builder::new().name("shot-write".into()).spawn(move || loop {
                 let job = from.lock().recv();
                 let Ok(job) = job else { return };
-                // (One picture's failure is not the next one's.)
+                // (In a build that unwinds, a test: one picture's failure is not the next one's.)
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             })?;
         }
