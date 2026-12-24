@@ -5681,6 +5681,43 @@ fn page_hash(base: u64, size: u64, page: usize) -> u64 {
 /// CMASKs the title wrote over after they were marked drawn: each is a fill more at its next draw.
 pub static CMASK_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Some CMASK is marked drawn (`Images::cmask_expanded` not empty), and the lowest and highest
+/// marked: the command processor's own writes (labels mostly) ask nothing of the images
+/// outside them (`cp_wrote_meta`).
+static CMASK_MARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CMASK_LO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static CMASK_HI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The command processor wrote [base, base+len) itself (WRITE_DATA, COPY_DATA): a CMASK marked
+/// drawn there holds the title's bytes again (`Images::cmask_written_over`), as after a fill, a
+/// shader's store or a DMA copy, which reach it on their own paths. R2 on 88501868c.
+pub fn cp_wrote_meta(base: u64, len: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CMASK_MARKED.load(Relaxed) && base <= CMASK_HI.load(Relaxed) && base.saturating_add(len) > CMASK_LO.load(Relaxed) && super::exec::enabled() {
+        with(|im| im.cmask_written_over(base, len));
+    }
+}
+
+/// The CMASKs in `marked` that [base, base+len) writes over lose their mark.
+fn rearm_written(marked: &mut super::fx::Set<u64>, base: u64, len: u64) {
+    let end = base.saturating_add(len);
+    marked.retain(|&m| !(m >= base && m < end));
+}
+
+#[test]
+fn every_write_over_a_marked_cmask_takes_its_mark() {
+    // The four ways the title's bytes come back (R2): a fill over the CMASK, a shader's store
+    // reaching into it, a DMA or WRITE_DATA/COPY_DATA copy of one word at its start, and the
+    // write beside it that leaves it marked.
+    let base = 0x5000_0000u64;
+    for (from, len, gone) in [(base - 0x100, 0x10000, true), (base + 0x40, 4, false), (base, 4, true), (base + 0x10000, 0x100, false)] {
+        let mut m: super::fx::Set<u64> = Default::default();
+        m.insert(base);
+        rearm_written(&mut m, from, len);
+        assert_eq!(!m.contains(&base), gone, "write at {from:#x}+{len:#x}");
+    }
+}
+
 /// `Images::cmask_written_over` on (`DS_CMASK_REARM=0`: off, each CMASK marked once a clear).
 fn cmask_rearm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -14385,9 +14422,14 @@ impl Images {
         if self.cmask_expanded.is_empty() || !cmask_rearm() {
             return;
         }
-        let end = base.saturating_add(len);
         let before = self.cmask_expanded.len();
-        self.cmask_expanded.retain(|&m| !(m >= base && m < end));
+        rearm_written(&mut self.cmask_expanded, base, len);
+        if self.cmask_expanded.is_empty() {
+            use std::sync::atomic::Ordering::Relaxed;
+            CMASK_MARKED.store(false, Relaxed);
+            CMASK_LO.store(u64::MAX, Relaxed);
+            CMASK_HI.store(0, Relaxed);
+        }
         if self.cmask_expanded.len() != before {
             CMASK_AGAIN.fetch_add((before - self.cmask_expanded.len()) as u64, std::sync::atomic::Ordering::Relaxed);
             static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
@@ -14416,6 +14458,10 @@ impl Images {
     pub fn cmask_to_expand(&mut self, meta: u64) -> bool {
         let first = self.cmask_meta.contains(&meta) && self.cmask_expanded.insert(meta);
         if first {
+            use std::sync::atomic::Ordering::Relaxed;
+            CMASK_LO.fetch_min(meta, Relaxed);
+            CMASK_HI.fetch_max(meta, Relaxed);
+            CMASK_MARKED.store(true, Relaxed);
             self.zero_clears.remove(&meta);
         }
         first
