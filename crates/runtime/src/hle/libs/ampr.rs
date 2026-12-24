@@ -1202,7 +1202,10 @@ pub mod history {
     /// The guest return addresses on the calling thread's guest stack (words pointing into
     /// executable guest mappings, the first 8), as mapping name + offset.
     pub fn caller() -> String {
-        let Some(words) = crate::hle::libs::fiber::guest_stack_words(256) else { return "no guest stack".into() };
+        let words = stack_words();
+        if words.is_empty() {
+            return "no stack read".into();
+        }
         let m = crate::mem::mapping_read();
         let found: Vec<String> = words.iter().filter_map(|&w| {
             let v = m.find(w)?;
@@ -1213,6 +1216,29 @@ pub mod history {
 
     fn on() -> bool {
         traced(0, u64::MAX)
+    }
+
+    /// Up to 32 KiB of this thread's stack from its stack pointer up, read page by page with a
+    /// read that fails instead of faulting (the stack's top is not known here; the title's code
+    /// called us on its own stack, so its frames lie above ours).
+    fn stack_words() -> Vec<u64> {
+        use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
+        let mut at = crate::hostarch::stack_pointer();
+        let end = at + (32 << 10);
+        let mut v: Vec<u64> = Vec::new();
+        while at < end {
+            let next = ((at >> 12) + 1) << 12;
+            let mut buf = vec![0u64; ((next - at) / 8) as usize];
+            let (len, mut n) = (buf.len() * 8, 0usize);
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const core::ffi::c_void, buf.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
+            if !ok || n != len {
+                break;
+            }
+            v.extend(buf);
+            at = next;
+        }
+        v
     }
 
     /// `DS_AMM_TRACE=START-END` (hex, diagnosis, off by default): every operation over that range
