@@ -776,8 +776,8 @@ pub fn reserve_guest_range_early() {
 /// guest range starts at 12 GiB (`GUEST_BASE`: titles map there at fixed addresses), so the window
 /// is [8, 12) GiB, room for exactly one block; the guard holding all of it from the start is what
 /// keeps that block for CUDA (to be checked on an NVIDIA PC with DLSS).
-const CUDA_LO: u64 = 0x2_0000_0000; // 8 GiB
-const CUDA_HI: u64 = GUEST_BASE; // 12 GiB (16 GiB before 2026-12-11: [12, 16) GiB is the title's now)
+pub(crate) const CUDA_LO: u64 = 0x2_0000_0000; // 8 GiB
+pub(crate) const CUDA_HI: u64 = GUEST_BASE; // 12 GiB (16 GiB before 2026-12-11: [12, 16) GiB is the title's now)
 const CUDA_BLOCK: u64 = 0x1_0000_0000; // 4 GiB
 const CUDA_SPARE: u64 = 0x8000_0000; // 2 GiB
 /// The guard's pieces (base, size), kept without allocating: the window's free runs, then the
@@ -815,6 +815,13 @@ fn cuda_guard_make() -> u64 {
         0
     };
     let mut total = 0;
+    // (The window as the starter claimed it, `starters_claim`: one piece, released like the others.)
+    if n == 0 && starters_claim(1, CUDA_LO, CUDA_HI - CUDA_LO) {
+        CUDA_GUARD[0].store(CUDA_LO, Relaxed);
+        CUDA_GUARD[1].store(CUDA_HI - CUDA_LO, Relaxed);
+        n = 1;
+        total = CUDA_HI - CUDA_LO;
+    }
     let mut a = CUDA_LO;
     while a < CUDA_HI {
         let Some((start, end, free)) = query(a) else { break };
@@ -930,6 +937,33 @@ pub fn guest_range_reserved() -> bool {
     RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// What the starter claimed in this process before its first instruction and this process took
+/// over (`starters_claim`): [the guest range, CUDA's window].
+static CLAIM_TAKEN: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Whether [at, at+size) is the reservation the starter made in this process before its first
+/// instruction (`hosted::run_host`, which sets `DS_CLAIMED=1` for its child only when it will try):
+/// exactly one reserved allocation there, nothing committed (`which`: 0 the guest range, 1 CUDA's
+/// window). Anything else (no starter, a claim refused, some other holder) goes the present way.
+/// Allocates nothing.
+fn starters_claim(which: usize, at: u64, size: u64) -> bool {
+    if CLAIM_TAKEN[which].load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let ok = cfg!(windows) && env_is("DS_CLAIMED", "1") && vm::query(at).is_some_and(|i| i.allocation == at && i.base == at && i.size == size && i.state == MEM_RESERVE);
+    if ok {
+        CLAIM_TAKEN[which].store(true, std::sync::atomic::Ordering::Release);
+    }
+    ok
+}
+
+/// The starter's claim, for the log (`hosted::init`): whether this process took over the guest
+/// range and CUDA's window from it.
+pub fn claim_taken() -> (bool, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (CLAIM_TAKEN[0].load(Relaxed), CLAIM_TAKEN[1].load(Relaxed))
+}
+
 /// One attempt at the whole range (`reserve_guest_range_early`).
 fn reserve_guest_range_once() {
     let size = (GUEST_END - GUEST_BASE) as usize;
@@ -959,7 +993,9 @@ fn reserve_guest_range_once() {
         if let Some(s) = env_u32("DS_MIXED_SHIFT").filter(|s| (MIXED_MIN_SHIFT..=30).contains(s)) {
             MIXED_SHIFT.store(s, std::sync::atomic::Ordering::Relaxed);
         }
-        let p = vm::reserve_placeholder(GUEST_BASE, size as u64);
+        // (The range the starter claimed in this process before its first instruction, `hosted`:
+        // taken over as it is, one placeholder; otherwise reserved here.)
+        let p = if starters_claim(0, GUEST_BASE, size as u64) { Ok(()) } else { vm::reserve_placeholder(GUEST_BASE, size as u64) };
         // (Part of the range held already: the rest reserved around the windows it touches.)
         let err = p.err().unwrap_or(0);
         if p.is_ok() || reserve_around_holes() {

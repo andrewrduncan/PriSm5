@@ -143,6 +143,14 @@ struct Shared {
     /// the host adds a line there when the game ends at an exception nothing handled.
     log_path_len: AtomicU32,
     log_path: [std::sync::atomic::AtomicU16; 520],
+    /// The host's claim in the game's process before its first instruction (`claim_in_child`),
+    /// [the guest range, CUDA's window]: 0 not tried, 1 claimed, 2 refused (`claim_err`: why).
+    claim: [AtomicU32; 2],
+    claim_err: [AtomicU32; 2],
+    /// The low placement asked for the game's process (`low_placement`): 0 not asked, 1 the
+    /// process was created with it, 2 refused (`policy_err`: CreateProcess's error; created without).
+    policy: AtomicU32,
+    policy_err: AtomicU32,
 }
 
 /// prism5's view of the mapping (hosted), or null.
@@ -267,6 +275,26 @@ pub fn init() {
         }
     }
     crate::info!("hosted: under the host (write faults on armed guest pages answered there; {name})");
+    if let Some(s) = shared() {
+        let (range, window) = crate::mem::claim_taken();
+        let word = |i: usize, taken: bool| match (s.claim[i].load(Ordering::Acquire), taken) {
+            (1, true) => "claimed and taken over".to_string(),
+            (1, false) => "claimed but not taken over (reserved here instead)".to_string(),
+            (2, _) => format!("refused (error {}): reserved here as before", s.claim_err[i].load(Ordering::Relaxed)),
+            _ => "not tried".to_string(),
+        };
+        let policy = match s.policy.load(Ordering::Acquire) {
+            1 => "asked".to_string(),
+            2 => format!("refused (error {})", s.policy_err.load(Ordering::Relaxed)),
+            _ => "not asked".to_string(),
+        };
+        let (peb, teb, stack) = own_placement();
+        crate::info!(
+            "hosted: the host's claim before the game's first instruction: the guest range {}, CUDA's window {}; low placement {policy} (PEB {peb:#x}, first TEB {teb:#x}, its stack below {stack:#x})",
+            word(0, range),
+            word(1, window)
+        );
+    }
     // The game's libraries see no debugger. The host is one to Windows, so IsDebuggerPresent was
     // true here and code that stops only for a debugger stopped: NVIDIA's 621.40 compiler (the
     // breaks stepped over in `exception`), and a player's every start with DLSS (an RTX 5080 beside
@@ -968,18 +996,39 @@ pub fn run_host() -> ! {
     let held_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(&format!("{name}-held")).as_ptr()) };
     let exe = std::env::current_exe().expect("own path");
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--host").collect();
+    let claim = claim_wanted();
     let cmdline = std::iter::once(format!("\"{}\"", exe.display())).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
     // SAFETY: before any other thread of the host exists.
     unsafe {
         std::env::set_var("DS_HOSTED", &name);
         // A process started by a debugger otherwise gets the checking heap.
         std::env::set_var("_NO_DEBUG_HEAP", "1");
+        // The child takes over the range claimed for it (`claim_in_child`, `mem::starters_claim`).
+        if claim {
+            std::env::set_var("DS_CLAIMED", "1");
+        }
     }
     let mut cmd = wide(&cmdline);
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, DEBUG_ONLY_THIS_PROCESS, std::ptr::null(), std::ptr::null(), &si, &mut pi) };
+    // (With the claim, first with the low placement: `low_placement`; refused, as before.)
+    let mut ok = 0;
+    if claim && !std::env::var("DS_CLAIM_LOW").is_ok_and(|v| v == "0") {
+        match low_placement(&mut cmd, &mut pi) {
+            Ok(()) => {
+                s.policy.store(1, Ordering::Release);
+                ok = 1;
+            }
+            Err(e) => {
+                s.policy_err.store(e, Ordering::Relaxed);
+                s.policy.store(2, Ordering::Release);
+            }
+        }
+    }
+    if ok == 0 {
+        ok = unsafe { CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, DEBUG_ONLY_THIS_PROCESS, std::ptr::null(), std::ptr::null(), &si, &mut pi) };
+    }
     if ok == 0 {
         eprintln!("prism5 --host: CreateProcess: error {}", unsafe { GetLastError() });
         std::process::exit(2);
@@ -1011,6 +1060,10 @@ pub fn run_host() -> ! {
         let mut status = DBG_CONTINUE;
         match ev.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => unsafe {
+                // (The process's first event: none of its code has run yet.)
+                if claim {
+                    claim_in_child(s, pi.hProcess);
+                }
                 let f = ev.u.CreateProcessInfo.hFile;
                 note_module(&mut modules, pi.hProcess, ev.u.CreateProcessInfo.lpBaseOfImage as u64, f);
                 if !f.is_null() {
@@ -1748,6 +1801,85 @@ pub fn wants_host() -> bool {
         return false;
     }
     crate::gpu::fe2::wanted()
+}
+
+/// Whether the host claims the game's address ranges in its process before its first instruction
+/// (`claim_in_child`): whenever the child would reserve the guest range as one placeholder
+/// (`mem::reserve_guest_range_once`'s mixed range: not with `DS_SECTIONS=1`, `DS_MIXED=0`,
+/// `DS_WRITE_WATCH=0` or the test `DS_SIM_OCCUPIED`), unless `DS_CLAIM_FIRST=0`.
+fn claim_wanted() -> bool {
+    let is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
+    !is("DS_CLAIM_FIRST", "0") && !is("DS_SECTIONS", "1") && !is("DS_MIXED", "0") && !is("DS_WRITE_WATCH", "0") && std::env::var_os("DS_SIM_OCCUPIED").is_none()
+}
+
+/// The game's guest range (one placeholder, as the game's own reservation makes it) and CUDA's
+/// window (`mem::CUDA_LO`), reserved in its process at its first debug event, before its first
+/// instruction: nothing of its own (the loader's threads, its libraries' heaps, other programs'
+/// modules, Windows' worker threads) can take part of them first (an address the game asks for
+/// later, held by one of them, ended a start; MAIN 2026-12-24). The game takes them over
+/// (`mem::starters_claim`); a refusal is recorded (`Shared::claim`) and the game reserves them
+/// itself as before. CUDA's window only after the range.
+fn claim_in_child(s: &Shared, process: HANDLE) {
+    use crate::mem::{CUDA_HI, CUDA_LO, GUEST_BASE, GUEST_END};
+    let parts = [(GUEST_BASE, GUEST_END - GUEST_BASE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER), (CUDA_LO, CUDA_HI - CUDA_LO, MEM_RESERVE)];
+    for (i, &(at, size, kind)) in parts.iter().enumerate() {
+        // SAFETY: a reservation in the child's address space, nothing of the host's touched.
+        let p = unsafe { VirtualAlloc2(process, at as *const _, size as usize, kind, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        if p as u64 == at {
+            s.claim[i].store(1, Ordering::Release);
+        } else {
+            s.claim_err[i].store(unsafe { GetLastError() }, Ordering::Relaxed);
+            s.claim[i].store(2, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Creates the game's process (as `run_host` does, its debuggee) with bottom-up and high-entropy
+/// placement off for it alone (`PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`): what Windows places
+/// before the process's first instruction, its PEB, its first thread's TEB and stack, then goes
+/// low (below 4 GiB) instead of anywhere up to 8 TiB, so nothing is in the guest range when the
+/// host claims it (`claim_in_child`). Libraries keep their own randomized placement. The error
+/// when Windows refused (the process then not created).
+fn low_placement(cmd: &mut [u16], pi: &mut PROCESS_INFORMATION) -> Result<(), u32> {
+    // PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_OFF and
+    // PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_OFF.
+    const POLICY: u64 = (2 << 16) | (2 << 20);
+    unsafe {
+        let mut size = 0usize;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        // (u64s: the list wants pointer alignment.)
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let list = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+            return Err(GetLastError());
+        }
+        let policy = POLICY;
+        let r = if UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize, &policy as *const u64 as *const _, 8, std::ptr::null_mut(), std::ptr::null()) == 0 {
+            Err(GetLastError())
+        } else {
+            let mut si: STARTUPINFOEXW = std::mem::zeroed();
+            si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            si.lpAttributeList = list;
+            let flags = DEBUG_ONLY_THIS_PROCESS | EXTENDED_STARTUPINFO_PRESENT;
+            if CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, flags, std::ptr::null(), std::ptr::null(), &si.StartupInfo, pi) == 0 { Err(GetLastError()) } else { Ok(()) }
+        };
+        DeleteProcThreadAttributeList(list);
+        r
+    }
+}
+
+/// Where Windows placed this process's PEB and its first thread's TEB and stack top (the log's
+/// proof of `low_placement`: below 4 GiB with it; called on the main thread).
+fn own_placement() -> (u64, u64, u64) {
+    let (peb, teb, stack): (u64, u64, u64);
+    // SAFETY: reads of this thread's TEB (gs:[0x30] itself, gs:[0x60] the PEB, gs:[0x08] the stack's base).
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+        core::arch::asm!("mov {}, gs:[0x08]", out(reg) stack, options(nostack, readonly, preserves_flags));
+    }
+    (peb, teb, stack)
 }
 
 /// `a` as one argument of a Windows command line, the way the C runtime's
