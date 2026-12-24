@@ -743,6 +743,49 @@ mod chain_numbers_tests {
         (0..n).map(|_| Ptr::Words(Shared::new([Prov::Expr(tree(6)), Prov::Const(8)]))).collect()
     }
 
+    /// `n` different chains (64 leaves each, the leaf constant differs), each named once: a
+    /// material program's many textures, each resolved once per preparation.
+    fn named_once(n: usize) -> Vec<Ptr> {
+        fn tree(depth: u32, k: u32) -> Shared<Expr> {
+            if depth == 0 {
+                return Shared::new(Expr::Bin(BinOp::Add, Shared::new(Expr::Leaf(Prov::User(2))), Shared::new(Expr::Leaf(Prov::Const(k)))));
+            }
+            Shared::new(Expr::Bin(if depth % 2 == 0 { BinOp::Add } else { BinOp::Xor }, tree(depth - 1, k), tree(depth - 1, k)))
+        }
+        (0..n as u32).map(|k| Ptr::Words(Shared::new([Prov::Expr(tree(6, k)), Prov::Const(8)]))).collect()
+    }
+
+    /// Each chain once per preparation: numbered, its first use there is read directly, without
+    /// the hash of its tree the old way pays every preparation.
+    #[test]
+    fn chain_numbers_read_a_chain_used_once_without_its_hash() {
+        let chains = named_once(300);
+        let user = [0u32, 0, 3, 0];
+        let resolve = |mode: u64| {
+            assert!(crate::gpu::tune::set("chain_numbers", mode));
+            let mut out = Vec::new();
+            // (A first preparation numbers them; the 64 after it are timed.)
+            let mut rd = super::Reader::new(0);
+            out.push(chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>());
+            let t = std::time::Instant::now();
+            for _ in 0..64 {
+                let mut rd = super::Reader::new(0);
+                out.push(chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>());
+            }
+            (out, t.elapsed())
+        };
+        let (old, slow) = resolve(0);
+        let (new, fast) = resolve(1);
+        let (checked, _) = resolve(2);
+        assert!(crate::gpu::tune::set("chain_numbers", 1));
+        assert_eq!(old, new);
+        assert_eq!(old, checked);
+        assert!(old[0].iter().all(|v| v.is_some()));
+        eprintln!("64 preparations resolving 300 different 64-leaf chains once each: old way {slow:?}, numbered {fast:?}");
+        // (Their trees are still evaluated each preparation: about 3/5 of the old way here.)
+        assert!(fast * 5 < slow * 4, "old {slow:?}, numbered {fast:?}");
+    }
+
     #[test]
     fn chain_numbers_give_the_same_values_and_cost_once() {
         let chains = named_again(300);
@@ -1164,7 +1207,9 @@ impl<'a> Reader<'a> {
                     }
                     return Some(v);
                 }
-                let v = self.ptr_found(p, user)?;
+                // (Numbered: the number already finds it again within this preparation, so it is
+                // resolved without the reader's own search, which hashes the whole tree.)
+                let v = if mode == 2 { self.ptr_found(p, user)? } else { self.ptr_direct(p, user)? };
                 CHAIN_VALS.with(|c| {
                     let mut c = c.borrow_mut();
                     if c.len() <= id as usize {
@@ -1176,6 +1221,23 @@ impl<'a> Reader<'a> {
             }
         }
         self.ptr_found(p, user)
+    }
+
+    /// A loaded or computed chain's value read anew, its inner chains through `ptr` (a numbered
+    /// chain's first use in a preparation, `ptr`).
+    fn ptr_direct(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
+        match p {
+            Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
+                let base = self.ptr(inner, user)? + *off as u64;
+                let mut v = (self.u32(base)? as u64) | ((self.u32(base + 4)? as u64) << 32);
+                if matches!(p, Ptr::Base(..)) {
+                    v &= 0xFFFF_FFFF_FFFF;
+                }
+                Some(v)
+            }
+            Ptr::Words(w) => Some(self.eval(&w[0], user)? as u64 | (self.eval(&w[1], user)? as u64) << 32),
+            _ => self.ptr_found(p, user),
+        }
     }
 
     /// `ptr` without the chain numbers.
