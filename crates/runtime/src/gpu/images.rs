@@ -6262,7 +6262,9 @@ pub struct Images {
     /// (`take_clears`).
     meta_watch: HashMap<ImageKey, super::fe2::WrittenWatch>,
     /// For a fast clear pending by writes that mark no stores: the executor that recorded them
-    /// all, each into front end 2's mirror (`note_writes_ordered`), else `WRITTEN_ELSEWHERE`.
+    /// all, each into front end 2's mirror (`note_writes_ordered`), else `WRITTEN_ELSEWHERE` or
+    /// `WRITTEN_HOME`. Absent is elsewhere: every other merge of an unknown write and every
+    /// change of `pending_clears` that changes `meta_watch` removes it (R3).
     unmarked_writer: HashMap<ImageKey, u64>,
     /// Pending clears such writes made: [dropped, nothing was stored there; a fill's, which stood;
     /// stored there; not told].
@@ -13279,6 +13281,10 @@ impl Images {
                 Some(w) => self.meta_watch.insert(new_key, w),
                 None => self.meta_watch.remove(&new_key),
             };
+            match self.unmarked_writer.remove(&old) {
+                Some(w) => self.unmarked_writer.insert(new_key, w),
+                None => self.unmarked_writer.remove(&new_key),
+            };
             self.pending_change += 1;
         }
         self.note_gen += 1;
@@ -13554,6 +13560,8 @@ impl Images {
         merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);
         if doubted {
             merge_clear(&mut self.pending_clears, key, meta, None, 0);
+            // (An unknown write from no executor's stream: `unmarked_writer`.)
+            self.unmarked_writer.remove(&key);
             CLEARED_READS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.pending_change += 1;
@@ -14156,6 +14164,8 @@ impl Images {
                     continue;
                 }
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                // (A write beside a fill is no executor's to gate (R3): CP DMA and fill dispatches.)
+                self.unmarked_writer.remove(&key);
                 self.pending_change += 1;
                 if trace_clears() {
                     crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: write {b:#x}+{n:#x} beside a fill covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -14232,6 +14242,7 @@ impl Images {
             self.native_dcc_unknown.remove(&e.0);
             merge_pending(&mut self.pending_clears, *k, e);
             self.meta_watch.remove(k);
+            self.unmarked_writer.remove(k);
             self.pending_change += 1;
         }
         for k in over {
@@ -14271,6 +14282,8 @@ impl Images {
                 merge_pending(&mut self.pending_clears, key, e);
                 self.meta_watch.remove(&o);
                 self.meta_watch.remove(&key);
+                self.unmarked_writer.remove(&o);
+                self.unmarked_writer.remove(&key);
                 META_CLAIMS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if trace_clears() {
                     crate::info!(
@@ -14385,6 +14398,7 @@ impl Images {
         self.zero_clears.remove(&meta);
         self.loose_fills.remove(&meta);
         self.meta_watch.remove(&key);
+        self.unmarked_writer.remove(&key);
         let _ = filled_slot(meta).compare_exchange(meta, 0, AcqRel, Relaxed);
         self.last_note = None;
         self.note_gen += 1;
@@ -16745,6 +16759,7 @@ impl Images {
             merge_clear(&mut self.pending_clears, k, s.meta, Some(f.word), 0);
             if f.doubted {
                 merge_clear(&mut self.pending_clears, k, s.meta, None, 0);
+                self.unmarked_writer.remove(&k);
             }
             self.pending_change += 1;
             if trace_clears() {
@@ -18474,6 +18489,27 @@ fn left_to_fill(mode: u8, key: &ImageKey) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod dry_lookup_tests {
     use super::*;
+
+    #[test]
+    fn an_executors_unknown_clear_stops_being_its_own_after_a_write_from_elsewhere() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let key = ImageKey { base: 0x5000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let meta = 0x5100_0000u64;
+        im.meta_of.insert(meta, (key, [0, 0]));
+        let w = [(meta, 0x100)];
+        im.note_writes_ordered(&w, &[], &[], Some((7, &w)));
+        assert_eq!(im.unmarked_writer.get(&key), Some(&7), "its own, into the mirror");
+        // A CP DMA fill beside it reaching the metadata (R3's row): elsewhere.
+        im.note_meta_writes_but_fill(&w, 0x6000_0000, 0x100);
+        assert_ne!(im.unmarked_writer.get(&key), Some(&7));
+        im.note_writes_ordered(&[(meta, 0x80)], &[], &[], Some((7, &[(meta, 0x80)])));
+        assert_ne!(im.unmarked_writer.get(&key), Some(&7), "elsewhere until its value is known");
+        // Taken: the next clear of the key starts again (R3's other row).
+        im.take_clears(&[key]);
+        assert!(!im.unmarked_writer.contains_key(&key));
+        im.note_writes_ordered(&w, &[], &[], Some((7, &w)));
+        assert_eq!(im.unmarked_writer.get(&key), Some(&7));
+    }
 
     #[test]
     fn dry_lookup_leaves_cache_state_identical() {
