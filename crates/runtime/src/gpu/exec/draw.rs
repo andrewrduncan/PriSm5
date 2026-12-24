@@ -3609,7 +3609,7 @@ impl Exec {
                 return Ok(false);
             }
         }
-        if self.batch_disp.len() < super::BATCH_DISP_MAX {
+        if self.batch_disp.len() < super::batch_disp_max() {
             self.batch_disp.push(super::DispNote {
                 cs: ps_addr(cp),
                 groups: [a.count, a.instances, a.first_instance],
@@ -3618,6 +3618,7 @@ impl Exec {
                 packet: cp.packet_addr(),
                 user: [shaders::ngg_addr(cp) as u32, (shaders::ngg_addr(cp) >> 32) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 draw: true,
+                at: self.batch_shaders.len() as u32,
             });
         }
         // Phase times (DS_PROFILE_GPU only: a clock read costs ~20 ns).

@@ -11271,7 +11271,12 @@ fn hang_guard(r: &Release) {
     crate::log::flush();
     if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
         let next = r.shaders.get(k as usize).copied();
-        crate::error!("gpu[{}]: hang guard: the GPU reached command {k} of {}; next is {}", r.name, r.shaders.len(), next.map_or("none".to_string(), |a| format!("{a:#x}")));
+        // (Crumbs follow dispatches only: the commands before `k` are done, and the one running is
+        // `k` or a draw after it up to the next dispatch.)
+        let end = (k as usize + 1..r.shaders.len()).find(|&i| r.shaders[i] & DRAW_KEY == 0).unwrap_or(r.shaders.len().saturating_sub(1)) as u32;
+        crate::error!("gpu[{}]: hang guard: the GPU reached command {k} of {}; next is {}; the one running is among {k}..={end}", r.name, r.shaders.len(), next.map_or("none".to_string(), |a| format!("{a:#x}")));
+        // (Those commands, and the one before, as noted at recording: sizes, draw counts, packets.)
+        log_batch_disp_in(&r.name, r.seq, k.saturating_sub(1)..=end);
         crate::log::flush();
         if let Some(a) = next {
             log_program(a & 0x0000_FFFF_FFFF_FFFF);
@@ -30679,10 +30684,10 @@ impl Exec {
         if hal::checkpoints_on() {
             hal::checkpoint(self.cmd(), hal::mark::DISPATCH, p.addr);
         }
-        if self.batch_disp.len() < BATCH_DISP_MAX {
+        if self.batch_disp.len() < batch_disp_max() {
             self.batch_disp.push(match indirect {
-                Some(a) => DispNote { cs: p.addr, groups: [0; 3], local, indirect: Some(a), packet: cp.packet_addr(), user: user_words(&p), draw: false },
-                None => DispNote { cs: p.addr, groups, local, indirect: None, packet: cp.packet_addr(), user: user_words(&p), draw: false },
+                Some(a) => DispNote { cs: p.addr, groups: [0; 3], local, indirect: Some(a), packet: cp.packet_addr(), user: user_words(&p), draw: false, at: self.batch_shaders.len() as u32 },
+                None => DispNote { cs: p.addr, groups, local, indirect: None, packet: cp.packet_addr(), user: user_words(&p), draw: false, at: self.batch_shaders.len() as u32 },
             });
         }
         let start = [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)];
@@ -31581,8 +31586,14 @@ pub(super) struct DispNote {
     /// A draw: `cs` its pixel program, `groups` [count, instances, first
     /// instance], `local` [screen scissor TL, BR, viewport X scale bits].
     pub(super) draw: bool,
+    /// Its command's place in the batch (`batch_shaders`, what `DS_CRUMBS` counts).
+    pub(super) at: u32,
 }
-pub(super) const BATCH_DISP_MAX: usize = 64;
+/// The dispatches and draws noted per batch: 64, or 512 with `DS_CRUMBS=1`, whose stuck command
+/// is often past the 64th (Madden 27's 12 s batch: 155 of 198) and is logged with its note.
+pub(super) fn batch_disp_max() -> usize {
+    if crumbs::on() { 512 } else { 64 }
+}
 /// The last batches' dispatches by queue and sequence (a bounded window).
 static BATCH_DISP: Mutex<std::collections::VecDeque<(String, u64, Vec<DispNote>)>> = Mutex::new(std::collections::VecDeque::new());
 
@@ -31609,7 +31620,12 @@ fn note_batch_disp(queue: &str, seq: u64, d: Vec<DispNote>) {
 /// indirect ones the arguments' words as guest memory holds them now (the
 /// GPU may read a newer copy).
 fn log_batch_disp(queue: &str, seq: u64) {
-    let d = BATCH_DISP.lock().iter().find(|e| e.0 == queue && e.1 == seq).map(|e| e.2.clone());
+    log_batch_disp_in(queue, seq, 0..=u32::MAX)
+}
+
+/// `log_batch_disp` of the commands at places `at` only (each line led by its place).
+fn log_batch_disp_in(queue: &str, seq: u64, at: std::ops::RangeInclusive<u32>) {
+    let d = BATCH_DISP.lock().iter().find(|e| e.0 == queue && e.1 == seq).map(|e| e.2.iter().filter(|n| at.contains(&n.at)).copied().collect::<Vec<_>>());
     let Some(d) = d else {
         crate::info!("gpu[{queue}]: batch #{seq}: no dispatches noted");
         return;
@@ -31634,7 +31650,7 @@ fn log_batch_disp(queue: &str, seq: u64) {
                 "unreadable".to_string()
             };
             let user: Vec<String> = n.user.iter().map(|w| format!("{w:#x}")).collect();
-            format!("{l}; packet @{:#x} now [{now}]; user [{}]", n.packet, user.join(" "))
+            format!("{}: {l}; packet @{:#x} now [{now}]; user [{}]", n.at, n.packet, user.join(" "))
         })
         .collect();
     crate::info!("gpu[{queue}]: batch #{seq} dispatches:\n    {}", lines.join("\n    "));
