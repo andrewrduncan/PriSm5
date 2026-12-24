@@ -28631,7 +28631,7 @@ impl Exec {
                         // map (its stores mark the dwords they write), or none.
                         if has_marks {
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
-                            p.sgpr_data[ai + 3] = if placement == Placement::Mirrored && found.tr.plan.resources[i].written { (info.offset / 128) as u32 } else { u32::MAX };
+                            p.sgpr_data[ai + 3] = if placement == Placement::Mirrored && found.tr.plan.resources[i].written { super::resident::mark_word(info.offset) } else { u32::MAX };
                         }
                         if matches!(b.kind, BindingKind::Address(_)) {
                             // The descriptor's range as an address and size (a null

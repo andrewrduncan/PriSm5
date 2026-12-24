@@ -71,14 +71,19 @@ fn guest(len: u64, name: &str) -> Result<u64, String> {
 /// `guest` at an address the guest page table covers, as a title's memory is (the runtime's own lies
 /// above it): for programs that read at addresses they compute.
 fn title_memory(len: u64, name: &str) -> Result<u64, String> {
-    use rdna::translate::{PT_BASE, PT_END};
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PT_BASE);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(rdna::translate::PT_BASE);
+    let at = memory_from(NEXT.load(std::sync::atomic::Ordering::Relaxed), len, name)?;
+    NEXT.store(at + len.next_multiple_of(mem::PAGE), std::sync::atomic::Ordering::Relaxed);
+    Ok(at)
+}
+
+/// The first free guest memory from `from` on that the table's flat part covers.
+fn memory_from(from: u64, len: u64, name: &str) -> Result<u64, String> {
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     let len = len.next_multiple_of(mem::PAGE);
     let mut m = mem::MEM.lock();
-    let at = m.find_free(NEXT.load(std::sync::atomic::Ordering::Relaxed), len, mem::PAGE, PT_END).ok_or_else(|| format!("no guest addresses for {name}"))?;
+    let at = m.find_free(from, len, mem::PAGE, rdna::translate::PT_END).ok_or_else(|| format!("no guest addresses for {name}"))?;
     m.map(at, len, mem::VmaKind::Internal, prot, 0, 0, name).map_err(|e| format!("guest memory for {name}: {e:?}"))?;
-    NEXT.store(at + len, std::sync::atomic::Ordering::Relaxed);
     Ok(at)
 }
 
@@ -127,6 +132,8 @@ pub struct Dispatch {
     /// The program reads the buffers at addresses it computes: they are mapped in the guest page
     /// table first (in a game a page is mapped there once a read of it missed).
     pub computes_addresses: bool,
+    /// The buffers go to the first free guest memory from this address on.
+    pub from: Option<u64>,
 }
 
 /// COMPUTE_PGM_RSRC1 as the titles run (FLOAT_MODE 0xC0, DX10_CLAMP), with VGPR / SGPR blocks for
@@ -179,7 +186,7 @@ impl Dispatch {
             let bytes: Vec<u8> = r.take(len.div_ceil(4))?.iter().flat_map(|w| w.to_le_bytes()).take(len).collect();
             buffers.push((orig, bytes));
         }
-        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, sized: None, lds, code_orig, code, user, buffers, computes_addresses: false })
+        Ok(Dispatch { wave64, rsrc1, rsrc2, threads, groups, sized: None, lds, code_orig, code, user, buffers, computes_addresses: false, from: None })
     }
 
     /// Runs the dispatch on the GPU; the buffers' contents after it.
@@ -190,7 +197,7 @@ impl Dispatch {
         let mut bufs = Vec::with_capacity(self.buffers.len() + 1);
         for (k, (orig, data)) in self.buffers.iter().enumerate() {
             let name = format!("run-dispatch buffer {k}");
-            let at = if self.computes_addresses { title_memory(data.len() as u64, &name)? } else { guest(data.len() as u64, &name)? };
+            let at = if let Some(a) = self.from { memory_from(a, data.len() as u64, &name)? } else if self.computes_addresses { title_memory(data.len() as u64, &name)? } else { guest(data.len() as u64, &name)? };
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
             bufs.push(Buffer { orig: *orig, len: data.len() as u64, at });
         }
@@ -287,6 +294,7 @@ pub fn conformance() -> i32 {
                 (c::OUTPUT_BASE, vec![c::UNWRITTEN; case.expect.len()].iter().flat_map(|w| w.to_le_bytes()).collect()),
             ],
             computes_addresses: false,
+            from: None,
         };
         // (Per case: PASS, or FAIL and each differing instruction with its count and first
         // difference.)
@@ -342,6 +350,7 @@ pub fn bvh_check(rounds: u32) -> i32 {
             user: set.form.user_data(set.tests.len()),
             buffers: vec![(c::INPUT_BASE, bytes(&set.input())), (c::OUTPUT_BASE, bytes(&vec![c::UNWRITTEN; set.tests.len() * rays::OUT_DWORDS])), (rays::TREE_BASE, bytes(&set.tree))],
             computes_addresses: true,
+            from: None,
         };
         Ok(words(&d.run()?[1]).chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect())
     };
@@ -671,4 +680,46 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         per[0][0] as f64 / 1000.0
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// What a program stores into a buffer reaches guest memory from both areas of the small block:
+    /// in the second one a byte's place in the mirror is not its guest offset, and its marks named
+    /// another page, so the write-back left the stores in the mirror.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on() && rdna::translate::block_packed(), "front end 2 with the small block");
+        const AT: u64 = 0x1_0000;
+        for from in [rdna::translate::PT_BASE + (1 << 30), 0x10_0000_0000] {
+            let d = super::Dispatch {
+                wave64: false,
+                rsrc1: super::RSRC1_TITLE,
+                rsrc2: 4 << 1,
+                threads: [64, 1, 1],
+                groups: [1, 1, 1],
+                sized: None,
+                lds: 0,
+                code_orig: 0,
+                // v_lshlrev_b32 v1, 2, v0; buffer_store_dword v0, v1, s[0:3], 0 offen; s_endpgm
+                code: vec![0x34020082, 0xe0701000, 0x80000001, 0xbf810000],
+                user: rdna::conformance::raw_buffer(AT, 256).to_vec(),
+                buffers: vec![(AT, [0xDEADu32; 80].iter().flat_map(|w| w.to_le_bytes()).collect())],
+                computes_addresses: false,
+                from: Some(from),
+            };
+            let got = super::words(&d.run().unwrap()[0]);
+            let want: Vec<u32> = (0..80).map(|i| if i < 64 { i } else { 0xDEAD }).collect();
+            assert_eq!(got, want, "buffer from {from:#x}");
+        }
+    }
 }
