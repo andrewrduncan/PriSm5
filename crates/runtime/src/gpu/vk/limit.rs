@@ -96,6 +96,13 @@ pub fn system_takes(class: Class, held: u64, size: u64, free: u64, most: u64, co
     held.saturating_add(size) <= system_cap(free, most, class) && commit.is_none_or(|c| c >= COMMIT_KEEPS.saturating_add(size))
 }
 
+/// Whether the mirror's blocks, `held` bytes of video memory, have their share of the limit, 30 %,
+/// so that `size` more come from the PC's memory where that is possible: what it takes past that,
+/// the images lack, and one shader reads less through the mirror than from textures.
+pub fn mirror_full(limit: u64, held: u64, size: u64) -> bool {
+    limit != 0 && held.saturating_add(size) > limit / 100 * 30
+}
+
 /// Where the image cache's clean-up starts and where it stops, for a limit (or a budget below it)
 /// of `limit` bytes: a little under the textures' line, so that room is made before a request is
 /// refused, and 4 % (at least 512 MiB) further down, so that it does not start again at once.
@@ -128,15 +135,28 @@ pub struct Ledger {
     over_most: AtomicU64,
     over_ms: AtomicU64,
     read_at: AtomicU64,
+    /// Given back of what was granted (`freed`), so that a reading splits into ours and the
+    /// driver's own; that at the last reading and at most, and the limit then.
+    freed: AtomicU64,
+    own: AtomicU64,
+    own_most: AtomicU64,
+    limit_then: AtomicU64,
+    /// Which `CAUSES` took it past the limit this time (0: it is not past it, else its index + 1),
+    /// and per cause: [times, ms].
+    why: AtomicU64,
+    causes: [[AtomicU64; 2]; CAUSES.len()],
     /// Per class: [requests, bytes asked, bytes refused by the driver, requests past the class's
     /// line, their bytes].
     by: [[AtomicU64; 5]; CLASSES.len()],
 }
 
+/// What can take the process past its limit though every request is held to it.
+const CAUSES: [&str; 3] = ["the limit fell", "the driver's own share grew", "our own memory grew"];
+
 impl Ledger {
     pub const fn new() -> Self {
         const Z: AtomicU64 = AtomicU64::new(0);
-        Ledger { used: Z, granted: Z, counted: Z, asked: Z, peak: Z, over_most: Z, over_ms: Z, read_at: Z, by: [const { [Z; 5] }; CLASSES.len()] }
+        Ledger { used: Z, granted: Z, counted: Z, asked: Z, peak: Z, over_most: Z, over_ms: Z, read_at: Z, freed: Z, own: Z, own_most: Z, limit_then: Z, why: Z, causes: [const { [Z; 2] }; CAUSES.len()], by: [const { [Z; 5] }; CLASSES.len()] }
     }
 
     /// What this process holds of the card as far as known: never less than it does, but for what
@@ -180,6 +200,12 @@ impl Ledger {
         self.asked.fetch_sub(size, Relaxed);
     }
 
+    /// `size` bytes granted earlier were given back to the driver. (The account itself follows at
+    /// the next reading: until then it is too high, never too low.)
+    pub fn freed(&self, size: u64) {
+        self.freed.fetch_add(size, Relaxed);
+    }
+
     /// To be taken before the driver is read (`read`).
     pub fn before_reading(&self) -> u64 {
         self.granted.load(Relaxed)
@@ -192,11 +218,25 @@ impl Ledger {
         self.counted.fetch_max(before, Relaxed);
         self.peak.fetch_max(used, Relaxed);
         let last = self.read_at.swap(now, Relaxed);
-        if limit != 0 && used > limit {
-            self.over_most.fetch_max(used - limit, Relaxed);
-            if last != 0 {
-                self.over_ms.fetch_add(now.saturating_sub(last), Relaxed);
-            }
+        let own = used.saturating_sub(before.saturating_sub(self.freed.load(Relaxed)));
+        let grew = own.saturating_sub(self.own.swap(own, Relaxed));
+        self.own_most.fetch_max(own, Relaxed);
+        let limit_then = self.limit_then.swap(limit, Relaxed);
+        if limit == 0 || used <= limit {
+            self.why.store(0, Relaxed);
+            return;
+        }
+        self.over_most.fetch_max(used - limit, Relaxed);
+        if self.why.load(Relaxed) == 0 {
+            // (Whichever is enough by itself: without it, it would be under the limit still.)
+            let why = if used <= limit_then { 0 } else if used - grew <= limit { 1 } else { 2 };
+            self.why.store(why as u64 + 1, Relaxed);
+            self.causes[why][0].fetch_add(1, Relaxed);
+        }
+        if last != 0 {
+            let ms = now.saturating_sub(last);
+            self.over_ms.fetch_add(ms, Relaxed);
+            self.causes[self.why.load(Relaxed).max(1) as usize - 1][1].fetch_add(ms, Relaxed);
         }
     }
 
@@ -206,13 +246,22 @@ impl Ledger {
             let [n, asked, refused, past, past_bytes] = [0, 1, 2, 3, 4].map(|k| self.by[c as usize][k].load(Relaxed));
             format!("{} {n} ({} MiB; past the line {past}, {} MiB; refused by the driver {} MiB)", c.name(), mib(asked), mib(past_bytes), mib(refused))
         });
+        let causes: Vec<String> = CAUSES
+            .iter()
+            .zip(&self.causes)
+            .filter(|(_, c)| c[0].load(Relaxed) != 0)
+            .map(|(name, c)| format!("{name} {} times, {:.1} s", c[0].load(Relaxed), c[1].load(Relaxed) as f64 / 1000.0))
+            .collect();
         format!(
-            "    video memory limit {} MiB: {} MiB held by the driver's count, at most {}; {:.1} s past the limit, by at most {} MiB; asked for so far: {}\n",
+            "    video memory limit {} MiB: {} MiB held by the driver's count, at most {}; the driver's own share of it {} MiB, at most {}; {:.1} s past the limit, by at most {} MiB{}; asked for so far: {}\n",
             mib(limit),
             mib(self.held()),
             mib(self.peak.load(Relaxed)),
+            mib(self.own.load(Relaxed)),
+            mib(self.own_most.load(Relaxed)),
             self.over_ms.load(Relaxed) as f64 / 1000.0,
             mib(self.over_most.load(Relaxed)),
+            if causes.is_empty() { String::new() } else { format!(" ({})", causes.join(", ")) },
             by.collect::<Vec<_>>().join(", ")
         )
     }
@@ -472,6 +521,41 @@ mod tests {
             }
         });
         assert_eq!(l.held(), 4 * 500 * 3);
+    }
+
+    #[test]
+    fn the_mirror_has_a_share() {
+        let block = m(64);
+        assert!(!mirror_full(m(8192), m(2368), block) && mirror_full(m(8192), m(2432), block));
+        assert!(!mirror_full(m(14_700), m(3_900), block), "what a large title takes on a 16 GB card");
+        assert!(!mirror_full(0, m(90_000), block), "no limit");
+    }
+
+    /// Every way past the limit is told by its cause.
+    #[test]
+    fn past_the_limit_has_a_cause() {
+        let l = Ledger::new();
+        let limit = m(1000);
+        assert!(l.ask(Class::Frame, m(600), 0));
+        l.answered(Class::Frame, m(600), true);
+        let times = |l: &Ledger| [0, 1, 2].map(|c| l.causes[c][0].load(Relaxed));
+        l.read(1, m(900), l.before_reading(), limit);
+        assert_eq!(l.own.load(Relaxed), m(300));
+        l.read(20, m(1100), l.before_reading(), limit);
+        assert_eq!(times(&l), [0, 1, 0], "nothing more of ours: the driver's");
+        l.read(40, m(1150), l.before_reading(), limit);
+        assert_eq!((times(&l), l.causes[1][1].load(Relaxed)), ([0, 1, 0], 39), "still the same time");
+        l.freed(m(300));
+        l.read(60, m(850), l.before_reading(), limit);
+        assert_eq!(l.own.load(Relaxed), m(550));
+        l.read(80, m(850), l.before_reading(), m(800));
+        assert_eq!(times(&l), [1, 1, 0]);
+        l.read(100, m(700), l.before_reading(), m(800));
+        assert!(l.ask(Class::Frame, m(400), 0));
+        l.answered(Class::Frame, m(400), true);
+        l.read(120, m(1100), l.before_reading(), m(800));
+        assert_eq!(times(&l), [1, 1, 1]);
+        assert!(l.line(limit).contains("the driver's own share grew 1 times"));
     }
 
     #[test]

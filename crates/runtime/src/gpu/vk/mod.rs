@@ -2253,6 +2253,9 @@ impl FreeTracked for ash::Device {
         }
         if mem != vk::DeviceMemory::null() {
             let was = TRACKED.lock().as_mut().and_then(|m| m.remove(&vk::Handle::as_raw(mem)));
+            if let Some((_, _, size, true)) = was {
+                limit::LEDGER.freed(size);
+            }
             if let Some((SYSTEM_BUFFERS, _, size, _)) = was {
                 SYSTEM_STATS[0].fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
                 SYSTEM_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

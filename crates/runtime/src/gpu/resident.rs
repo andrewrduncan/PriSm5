@@ -2178,6 +2178,24 @@ impl FreePages {
 /// The mirror's blocks in system memory: [now, made in all] (`alloc_system_block`).
 static SYSTEM_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Placements that found no memory for a mirror page (a shader reads zeros there): [placements,
+/// their pages without memory] (`back_in`).
+static PAGES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the mirror's blocks of video memory have their share of the limit
+/// (`limit::mirror_full`) and the next can come from system memory instead.
+#[cfg(gpu_vulkan)]
+fn past_its_share(g: &Backing, m: &Mirror) -> bool {
+    let limit = super::vk::limit::now();
+    let held = || (g.mems.iter().enumerate().filter(|(b, x)| **x != PageMem::default() && !g.system.contains(b)).count() + g.spare.is_some() as usize) as u64;
+    limit != 0 && ctx().system_type(m.type_bits).is_some() && super::vk::limit::mirror_full(limit, held() * BLOCK, BLOCK)
+}
+
+#[cfg(gpu_metal)]
+fn past_its_share(_g: &Backing, _m: &Mirror) -> bool {
+    false
+}
+
 /// The spare block's state (`Backing::spare`): none there, one thread making one, and the
 /// blocks taken from it and made for it (status).
 static SPARE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -2214,6 +2232,11 @@ pub fn spare_line() -> String {
     let (taken, made, refused) = (SPARE_STATS[0].load(Ordering::Relaxed), SPARE_STATS[1].load(Ordering::Relaxed), SPARE_STATS[2].load(Ordering::Relaxed));
     let (sys, sys_all) = (SYSTEM_BLOCKS[0].load(Ordering::Relaxed), SYSTEM_BLOCKS[1].load(Ordering::Relaxed));
     let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all\n", (sys * BLOCK) >> 20, (sys_all * BLOCK) >> 20) };
+    let short = match PAGES_REFUSED[0].load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("    mirror pages refused: {} pages in {n} placements, read as zeros until they are placed again\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
+    };
+    let system = system + &short;
     if made == 0 && refused == 0 {
         return system;
     }
@@ -2236,7 +2259,9 @@ fn refill_spare(m: &Mirror) {
     // pages not yet backed comes here, and while memory was out each made a failing driver call.)
     // (Nor past this process's budget, `Ctx::past_budget`: issue #27.)
     // (Both as the mirror is asked, its blocks from the floor too: `Ctx::mirror_refused`.)
-    if c.mirror_refused(m.mem_type, BLOCK).is_none() {
+    // (Nor past the mirror's share of the limit: `take_page` takes system memory then.)
+    let full = super::vk::limit::now() != 0 && past_its_share(&m.blocks.lock(), m);
+    if !full && c.mirror_refused(m.mem_type, BLOCK).is_none() {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
@@ -2321,6 +2346,22 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
     let (b, off) = match open {
         Some((b, off)) if off + m.page <= BLOCK => (b, off),
         _ => {
+            // (Past the mirror's share of the video memory limit: from system memory while that
+            // has room, and the cold pages go back sooner. The maps' bit pages stay in video memory.)
+            if !marks && g.spare.is_none() && past_its_share(g, m) {
+                #[cfg(gpu_vulkan)]
+                super::vk::note_mirror_short();
+                let ta = std::time::Instant::now();
+                if g.free.free_pages()[1] == 0
+                    && let Some(mem) = alloc_system_block(m)
+                {
+                    g.add_system(mem, m.page);
+                }
+                *alloc_ns += ta.elapsed().as_nanos() as u64;
+                if let Some(p) = g.take_free(true) {
+                    return Ok(p);
+                }
+            }
             // (The spare block first, made outside this lock: `refill_spare`.)
             let mem = if let Some(mem) = g.spare.take() {
                 SPARE_EMPTY.store(true, Ordering::Release);
@@ -2925,14 +2966,24 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             }
         }
     };
-    claim_on(&mut g, g0, g1)?;
+    let refused = |g: &Backing, e: String| {
+        let without = (first..=last).filter(|&p| g.claimed[(p / 64) as usize] & (1u64 << (p % 64)) == 0).count() as u64;
+        PAGES_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        PAGES_REFUSED[1].fetch_add(without, Ordering::Relaxed);
+        e
+    };
+    if let Err(e) = claim_on(&mut g, g0, g1) {
+        return Err(refused(&g, e));
+    }
     loop {
         if (first..=last).all(backed) {
             break;
         }
         if !g.binding && g.pending.is_empty() {
             // (Pages a failed bind gave up: claimed again.)
-            claim_on(&mut g, first, last)?;
+            if let Err(e) = claim_on(&mut g, first, last) {
+                return Err(refused(&g, e));
+            }
         }
         if g.binding || g.pending.is_empty() {
             m.bound.wait(&mut g);
