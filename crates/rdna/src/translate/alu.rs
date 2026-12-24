@@ -2374,23 +2374,16 @@ fn fout16_as(tr: &mut T, v: &V, x: Word, ty: Word) -> R<()> {
         let h = f_to_half(tr, x)?;
         return out16(tr, v, h);
     }
-    // The half goes into its place in the destination directly (an f32 rounded once first).
+    // (An f32 is rounded once first.) Only the result is a half: the destination's other half is
+    // kept as bits (`out16`). It may be a 16-bit integer, and through the device's half type one
+    // below 1024, an f16 denormal, can come back as zero (`v_pack_b32_f16`).
     let h = f16_ty(tr);
     if ty != h {
         x = e(tr.b.f_convert(h, None, x))?;
     }
-    let h2 = tr.b.type_vector(h, 2);
-    let u = tr.t.u32;
-    let pair = if v.sdwa.is_some() {
-        let z = f16_const(tr, h, 0.0);
-        e(tr.b.composite_construct(h2, None, [x, z]))?
-    } else {
-        let old = tr.vreg(v.dst as u32)?;
-        let old = e(tr.b.bitcast(h2, None, old))?;
-        e(tr.b.composite_insert(h2, None, x, old, [(v.opsel & 8 != 0) as u32]))?
-    };
-    let r = e(tr.b.bitcast(u, None, pair))?;
-    uout(tr, v, r)
+    let z = f16_const(tr, h, 0.0);
+    let r = halves_to_u(tr, h, x, z)?;
+    out16(tr, v, r)
 }
 
 pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
