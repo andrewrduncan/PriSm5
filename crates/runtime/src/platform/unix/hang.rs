@@ -155,6 +155,9 @@ pub fn dump(dir: &std::path::Path, why: &str) -> std::io::Result<()> {
 #[path = "slow_chunk.rs"]
 pub mod slow_chunk;
 
+#[path = "gfx_sample.rs"]
+pub mod gfx_sample;
+
 #[cfg(test)]
 mod tests {
     #[test]

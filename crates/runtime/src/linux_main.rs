@@ -729,6 +729,7 @@ fn run() -> Result<(), String> {
     let mut cpu_window: Option<(std::time::Instant, u64, u32)> = None;
     let mut cpu_draining: Option<(u64, u32)> = None;
     let mut cpu_windows = 0u32;
+    let mut gfx_windows = 0u32;
     // (From here a SIGTERM is the player's quit: `quit::REQUESTED`, looked at below.)
     platform::signals::main_loop_runs();
     while !finished.load(std::sync::atomic::Ordering::Acquire) {
@@ -747,6 +748,17 @@ fn run() -> Result<(), String> {
                     }
                     Err(e) => warn!("cpu profile window: {e}"),
                 }
+            }
+            // (Diagnosis: a sampled profile of one host thread, `platform::hang::gfx_sample`.)
+            let sample = dir.join("gfx-sample-now");
+            if sample.exists() {
+                let text = std::fs::read_to_string(&sample).unwrap_or_default();
+                let _ = std::fs::remove_file(&sample);
+                let mut words = text.split_whitespace();
+                let secs = words.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(20).clamp(1, 120);
+                let name = words.next().unwrap_or("gpu-gfx").to_string();
+                gfx_windows += 1;
+                platform::hang::gfx_sample::start(dir.to_path_buf(), secs, name, gfx_windows);
             }
             if let Some((end, first, n)) = cpu_window {
                 if std::time::Instant::now() >= end {
