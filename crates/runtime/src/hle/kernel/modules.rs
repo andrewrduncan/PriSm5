@@ -41,12 +41,15 @@ fn find_module(path: &str) -> Result<(String, Vec<u8>), i32> {
     Err(ENOENT)
 }
 
-/// Loads, links and patches the module at `path` (once: a module already loaded is returned).
-/// `started`: whether it was loaded before.
-fn load(path: &str) -> Result<(Arc<LoadedModule>, bool), i32> {
+/// Loads, links and patches the module at `path` (once: a module already loaded is returned,
+/// and one that failed to link fails again).
+fn load(path: &str) -> Result<Arc<LoadedModule>, i32> {
     let file = path.rsplit('/').next().unwrap_or(path);
     if let Some(m) = loader::MODULES.read().iter().find(|m| m.file_name.eq_ignore_ascii_case(file)) {
-        return Ok((m.clone(), true));
+        return Ok(m.clone());
+    }
+    if FAILED.lock().iter().any(|f| f.eq_ignore_ascii_case(file)) {
+        return Err(ENOEXEC);
     }
     let (path, bytes) = find_module(path)?;
     let path = path.as_str();
@@ -56,23 +59,31 @@ fn load(path: &str) -> Result<(Arc<LoadedModule>, bool), i32> {
     })?;
     #[cfg(unix)]
     crate::platform::signals::modules(loader::MODULES.read().iter().map(|m| (m.base, m.base + m.size, m.name.clone())).collect());
-    let stats = loader::relocate(&m).map_err(|e| {
-        crate::error!("linking module {path}: {e}");
-        ENOEXEC
-    })?;
-    crate::info!("{}: linked {stats:?}", m.name);
-    let patched = loader::finalize(&m).map_err(|e| {
-        crate::error!("patching module {path}: {e}");
-        ENOEXEC
-    })?;
-    loader::report_patch(&m, &patched);
-    if !patched.fs_unknown.is_empty() {
-        crate::error!("{} has {} unpatched FS instructions", m.name, patched.fs_unknown.len());
+    if let Err(e) = link(&m) {
+        // Not left in the list, where the next load would take it for a loaded one. (Its memory
+        // stays mapped: the failure is remembered, so it is spent once.)
+        crate::error!("loading module {path}: {e}");
+        loader::MODULES.write().retain(|l| l.handle != m.handle);
+        FAILED.lock().push(file.to_string());
+        #[cfg(unix)]
+        crate::platform::signals::modules(loader::MODULES.read().iter().map(|m| (m.base, m.base + m.size, m.name.clone())).collect());
         return Err(ENOEXEC);
     }
     let n = loader::rebind(&m);
     crate::info!("{}: {n} import slots of the running modules now point at it", m.name);
-    Ok((m, false))
+    Ok(m)
+}
+
+/// Links and patches a loaded module.
+fn link(m: &LoadedModule) -> Result<(), String> {
+    let stats = loader::relocate(m).map_err(|e| format!("linking: {e}"))?;
+    crate::info!("{}: linked {stats:?}", m.name);
+    let patched = loader::finalize(m).map_err(|e| format!("patching: {e}"))?;
+    loader::report_patch(m, &patched);
+    if !patched.fs_unknown.is_empty() {
+        return Err(format!("{} has {} unpatched FS instructions", m.name, patched.fs_unknown.len()));
+    }
+    Ok(())
 }
 
 const ENOEXEC: i32 = 8;
@@ -83,13 +94,13 @@ sysv! {
         if path.is_null() { return sce(EFAULT); }
         let p = cstr(path).to_string();
         let _g = LOADING.lock();
-        let (m, before) = match load(&p) { Ok(v) => v, Err(e) => {
+        let m = match load(&p) { Ok(v) => v, Err(e) => {
             crate::warn!("sceKernelLoadStartModule({p}): errno {e}");
             return sce(e);
         } };
         let mut r = 0i32;
-        let first = STARTED.lock().insert(m.handle);
-        if !before && first && let Some(init) = m.init {
+        // (Also a module loaded earlier without a start, by sceKernelLoadModule.)
+        if mark_started(m.handle) && let Some(init) = m.init {
             crate::info!("starting module {} at {}", m.name, loader::describe_addr(init));
             r = crate::hle::call_guest(init, &[argc, argv]) as i32;
             crate::info!("{} start returned {r:#x}", m.name);
@@ -102,13 +113,12 @@ sysv! {
         if path.is_null() { return sce(EFAULT); }
         let p = cstr(path).to_string();
         let _g = LOADING.lock();
-        match load(&p) { Ok((m, _)) => m.handle, Err(e) => sce(e) }
+        match load(&p) { Ok(m) => m.handle, Err(e) => sce(e) }
     }
     fn sceKernelStartModule(handle: i32, argc: u64, argv: u64, flags: u32, opt: u64, res: *mut i32) -> i32 {
         let Some(m) = loader::MODULES.read().iter().find(|m| m.handle == handle).cloned() else { return sce(ESRCH) };
         let mut r = 0i32;
-        let first = STARTED.lock().insert(handle);
-        if first && let Some(init) = m.init {
+        if mark_started(handle) && let Some(init) = m.init {
             r = crate::hle::call_guest(init, &[argc, argv]) as i32;
         }
         if !res.is_null() { *res = r; }
@@ -136,7 +146,22 @@ sysv! {
     }
 }
 
+/// The modules whose start has run or is running, by handle; the boot's too.
 static STARTED: Mutex<std::collections::BTreeSet<i32>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// File names of modules that loaded but did not link.
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Notes the start of module `handle`; true the first time: the caller runs it.
+pub fn mark_started(handle: i32) -> bool {
+    STARTED.lock().insert(handle)
+}
+
+#[test]
+fn a_module_is_started_once() {
+    assert!(mark_started(i32::MAX));
+    assert!(!mark_started(i32::MAX));
+}
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [sceKernelLoadStartModule, sceKernelLoadModule, sceKernelStartModule, sceKernelStopUnloadModule, sceKernelDlsym]);

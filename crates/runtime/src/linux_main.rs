@@ -699,8 +699,9 @@ fn run() -> Result<(), String> {
     let finished = thread::spawn_guest(&name, stack as usize, Box::new(move || {
         thread::enter(guest);
         log::set_thread_name("guest-main");
+        hle::kernel::modules::mark_started(eboot.handle);
         for m in loader::init_order(&eboot, &libs).into_iter().map(|i| &libs[i]) {
-            if let Some(init) = m.init {
+            if hle::kernel::modules::mark_started(m.handle) && let Some(init) = m.init {
                 info!("entering module {} at {}", m.name, loader::describe_addr(init));
                 let result = thread::run_entry(guest, init, 0, 0);
                 info!("{} init returned {result:#x}", m.name);
