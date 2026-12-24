@@ -308,7 +308,7 @@ macro_rules! call_guest_entry {
 #[cfg(all(target_arch = "x86_64", windows))]
 call_guest_entry!(".seh_proc ds_call_guest", ".seh_pushreg rbp\n.seh_endprologue", "", ".seh_endproc");
 #[cfg(all(target_arch = "x86_64", not(windows)))]
-call_guest_entry!("", ".cfi_startproc\n.cfi_def_cfa_offset 16\n.cfi_offset rbp, -16", ".cfi_def_cfa_offset 8", ".cfi_endproc");
+call_guest_entry!("", ".cfi_startproc\n.cfi_def_cfa_offset 16\n.cfi_offset rbp, -16", ".cfi_def_cfa_offset 8\n.cfi_restore rbp", ".cfi_endproc");
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "sysv64" {
@@ -325,6 +325,7 @@ unsafe fn ds_call_guest(_args: *const [u64; 6], _addr: u64) -> u64 {
 mod call_guest_tests {
     // [sysv64] The frame pointer it was entered with * 2, plus its six arguments, each by its place.
     std::arch::global_asm!(
+        ".globl ds_test_callback",
         "ds_test_callback:",
         "lea rax, [rbp*2]",
         "add rax, rdi",
