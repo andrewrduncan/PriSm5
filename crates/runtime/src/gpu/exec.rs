@@ -11856,9 +11856,16 @@ mod span_lookup_tests {
             MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "large table test").unwrap();
         }
         let (table_w, out_w) = (table as *mut u32, out as *mut u32);
-        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; v_mov_b32 v3, s8; buffer_load_dword v2, off, s[0:3], 0;
-        // s_waitcnt 0; buffer_store_dwordx2 v2, off, s[4:7], 0; s_endpgm
-        let words = [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E06_0208, 0xE030_0000, 0x8000_0200, 0xBF8C_0000, 0xE074_0000, 0x8001_0200, 0xBF81_0000];
+        // Four words: the first by a scalar load; by index: the first, the first behind the hole, one
+        // past the last record.
+        // s_buffer_load_dword s8, s[0:3], 0; v_mov_b32 v5, 0; v_mov_b32 v6, behind; v_mov_b32 v7, records;
+        // buffer_load_dword v2, v5, s[0:3], 0 idxen; the same v3, v6 and v4, v7; s_waitcnt 0; v_mov_b32 v1, s8;
+        // buffer_store_dwordx4 v1, off, s[4:7], 0; s_endpgm
+        let words = [
+            0xF420_0200u32, 0xFA00_0000, 0x7E0A_02FF, 0, 0x7E0C_02FF, (2 * len / 32) as u32, 0x7E0E_02FF, 1 << 30,
+            0xE030_2000, 0x8000_0205, 0xE030_2000, 0x8000_0306, 0xE030_2000, 0x8000_0407, 0xBF8C_0000, 0x7E02_0208,
+            0xE078_0000, 0x8001_0100, 0xBF81_0000,
+        ];
         for (k, w) in words.into_iter().enumerate() {
             unsafe { (code as *mut u32).add(k).write_volatile(w) };
         }
@@ -11873,24 +11880,25 @@ mod span_lookup_tests {
             cp.write_reg(Space::Sh, 0x240 + k as u32, v);
         }
         let mut exec = super::Exec::new("large-table").unwrap();
-        unsafe { table_w.write_volatile(0x1234_5678) };
+        unsafe { (table_w.write_volatile(0x1234_5678), (behind as *mut u32).write_volatile(0x9ABC_DEF0)) };
+        let want = [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, 0];
         // One command by itself: what it stored.
         let mut read = || {
-            unsafe { (out_w.write_volatile(0xDEAD), out_w.add(1).write_volatile(0xDEAD)) };
+            (0..4).for_each(|k| unsafe { out_w.add(k).write_volatile(0xDEAD) });
             exec.begin();
             exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
             exec.submit_for("large table test");
             exec.wait_own();
-            unsafe { (out_w.read_volatile(), out_w.add(1).read_volatile()) }
+            [0, 1, 2, 3].map(|k| unsafe { out_w.add(k).read_volatile() })
         };
         // Until its pipelines are made; then some more of each.
         let mut reads = |how: &str| {
             let t0 = std::time::Instant::now();
-            while read() != (0x1234_5678, 0x1234_5678) {
-                assert!(t0.elapsed().as_secs() < 20, "{how}: vector and scalar load {:x?}", read());
+            while read() != want {
+                assert!(t0.elapsed().as_secs() < 20, "{how}: scalar, by index, behind the hole, past the last record: {:x?}", read());
             }
             for _ in 0..8 {
-                assert_eq!(read(), (0x1234_5678, 0x1234_5678), "{how}");
+                assert_eq!(read(), want, "{how}");
             }
         };
         reads("bound");
