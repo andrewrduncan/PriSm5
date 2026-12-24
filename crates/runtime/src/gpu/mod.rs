@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 237] = [
+    static ALL: [Tunable; 238] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -289,6 +289,7 @@ pub mod tune {
         Tunable { name: "odd_copies", env: "DS_ODD_COPIES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "group_moved", env: "DS_GROUP_MOVED", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -529,6 +530,13 @@ pub mod tune {
     #[inline]
     pub fn group_picks() -> u64 {
         get(GROUP_PICKS)
+    }
+
+    /// The textures that all tables of a stage name are known by the words of the draw's records,
+    /// wherever those lie (`shaders::MovedShape`); 0: only at the same addresses.
+    #[inline]
+    pub fn group_moved() -> bool {
+        get(GROUP_MOVED) != 0
     }
 
     /// How many batch slots' system memory (a snapshot segment and a ring, 2.5 MiB a slot) is set
@@ -791,6 +799,7 @@ pub mod tune {
     const ODD_COPIES: usize = 234;
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
+    const GROUP_MOVED: usize = 237;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1120,6 +1129,7 @@ pub mod tune {
         assert_eq!(ALL[SKIP_FREE].name, "skip_free");
         assert_eq!(ALL[EOP_MARKER].name, "eop_marker");
         assert_eq!(ALL[GROUP_PICKS].name, "group_picks");
+        assert_eq!(ALL[GROUP_MOVED].name, "group_moved");
         assert_eq!(ALL[OPEN_GROW].name, "open_grow");
         assert_eq!(ALL[SEG_RESERVE].name, "seg_reserve");
         assert_eq!(ALL[COUNT_CAP].name, "count_cap");
