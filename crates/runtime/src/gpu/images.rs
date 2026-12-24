@@ -1413,7 +1413,12 @@ pub fn target(s: &Surface) -> Result<Target, String> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
     let k = surface_key(s);
     if let Some(t) = tls(|m| m.targets.get(&k).copied()) {
-        t.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        // (Diagnosis, #34: a kept image drawn into again after a while; `note_taken_up`.)
+        if t.used.get() + TAKEN_UP_IDLE <= frame && large_target(&t.key) {
+            with(|im| im.note_taken_up(&t.key, frame));
+        }
+        t.used.stamp(frame);
         return Ok(t);
     }
     let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
@@ -3758,6 +3763,94 @@ fn own_bytes_are_a_lower_bound() {
     assert_eq!(own_bytes(&k(hal::Format::BC1_RGBA_UNORM_BLOCK, 256, 256), None), None);
     // A T#'s guest size wins.
     assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), Some(0x90000)), Some(0x90000));
+}
+
+/// `Images::note_taken_up`: flips since the last use from which a target counts as taken up again
+/// (3: two flips unused between, so targets the title swaps every flip don't count).
+const TAKEN_UP_IDLE: u64 = 3;
+/// Its looks at most in each `TAKEN_UP_WINDOW` flips: a bound for the log and the lock that a late
+/// fault doesn't find used up.
+const TAKEN_UP_LOOKS: u32 = 200;
+const TAKEN_UP_WINDOW: u64 = 2000;
+
+/// A target of the picture's size class, one level and layer (shadow maps up to 1024x1024 and
+/// small ones are left out).
+fn large_target(k: &ImageKey) -> bool {
+    !k.ty3d && k.layers <= 1 && k.levels <= 1 && k.width as u64 * k.height as u64 > 1 << 20
+}
+
+/// Whether another look fits `window` (its number, the looks taken in it), and counts it.
+fn take_look(window: &mut (u64, u32), frame: u64) -> bool {
+    let n = frame / TAKEN_UP_WINDOW;
+    if window.0 != n {
+        *window = (n, 0);
+    }
+    window.1 += 1;
+    window.1 <= TAKEN_UP_LOOKS
+}
+
+/// The bytes an image has at least: its texels packed; of a depth surface its depth plane alone.
+fn least_bytes(k: &ImageKey) -> u64 {
+    let texel = match k.format {
+        hal::Format::D16_UNORM | hal::Format::D16_UNORM_S8_UINT => 2,
+        f if is_depth(f) => 4,
+        f if is_compressed(f) => return 1,
+        f => texel_bytes(f) as u64,
+    };
+    k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel
+}
+
+/// An image's memory for `newest_over`: [base, end) an upper bound, [base, sure) certainly its
+/// own; the flip GPU work last wrote it.
+#[derive(Clone, Copy)]
+struct Extent {
+    base: u64,
+    end: u64,
+    sure: u64,
+    drawn: u64,
+}
+
+/// Of `others`, those over `own`'s memory and written after flip `used`: the one written last (its
+/// index), whether the two certainly share memory, and how many there are.
+fn newest_over(own: &Extent, used: u64, others: impl Iterator<Item = Extent>) -> Option<(usize, bool, usize)> {
+    let mut best: Option<(usize, bool, u64)> = None;
+    let mut count = 0;
+    for (n, o) in others.enumerate() {
+        if o.drawn <= used || o.base >= own.end || own.base >= o.end {
+            continue;
+        }
+        count += 1;
+        let sure = o.base < own.sure && own.base < o.sure;
+        if best.is_none_or(|b| (o.drawn, sure) > (b.2, b.1)) {
+            best = Some((n, sure, o.drawn));
+        }
+    }
+    best.map(|(n, sure, _)| (n, sure, count))
+}
+
+#[cfg(test)]
+#[test]
+fn a_target_taken_up_again_names_the_newest_image_written_over_it() {
+    let x = |base, end, sure, drawn| Extent { base, end, sure, drawn };
+    let own = x(0x1000, 0x3000, 0x2800, 10);
+    let find = |v: &[Extent]| newest_over(&own, 10, v.iter().copied());
+    // Beside it, or written no later than its own last use: nothing.
+    assert_eq!(find(&[x(0x3000, 0x4000, 0x4000, 20), x(0x0, 0x1000, 0x1000, 20), x(0x1000, 0x3000, 0x2800, 10)]), None);
+    // Two over it: the one written last, by its place in the list.
+    assert_eq!(find(&[x(0x2000, 0x4000, 0x4000, 12), x(0x0, 0x9000, 0x9000, 15), x(0x5000, 0x6000, 0x6000, 30)]), Some((1, true, 2)));
+    // They meet in the upper bounds only: not certain.
+    assert_eq!(find(&[x(0x2900, 0x4000, 0x4000, 12)]), Some((0, false, 1)));
+    // Written in the same flip: the certain one.
+    assert_eq!(find(&[x(0x2900, 0x4000, 0x4000, 12), x(0x2000, 0x4000, 0x4000, 12)]), Some((1, true, 2)));
+}
+
+#[cfg(test)]
+#[test]
+fn looks_at_targets_taken_up_again_are_bounded_a_window() {
+    let mut w = (0, 0);
+    assert_eq!((0..500).filter(|_| take_look(&mut w, 100)).count(), TAKEN_UP_LOOKS as usize);
+    // A later window has its own.
+    assert!(take_look(&mut w, 100 + TAKEN_UP_WINDOW));
 }
 
 /// The GPU-written images (indices into `v`) unused for `age` flips that another image written
@@ -16696,6 +16789,54 @@ impl Images {
         (key, existing)
     }
 
+    /// Diagnosis (#34): the kept image `k` is drawn into again after `TAKEN_UP_IDLE` flips or
+    /// more, asked before its use is stamped. Where other GPU work wrote an image over its memory
+    /// since its last use, the console's memory holds that newer content and ours the old picture:
+    /// right only when the title clears it or draws all of it first. One line for each; at most
+    /// `TAKEN_UP_LOOKS` looks a window of flips (each goes over every image under this lock).
+    /// Only reports.
+    fn note_taken_up(&self, k: &ImageKey, frame: u64) {
+        static WINDOW: Mutex<(u64, u32)> = Mutex::new((0, 0));
+        let Some(img) = self.map.get(k).filter(|i| i.gpu_written) else { return };
+        {
+            let mut w = WINDOW.lock();
+            if !take_look(&mut w, frame) {
+                return;
+            }
+        }
+        let extent = |k: &ImageKey, i: &Image| Extent {
+            base: k.base,
+            end: k.base + if i.span > 0 { i.span } else { i.bytes.max(1) },
+            sure: k.base + least_bytes(k),
+            drawn: i.used.last_drawn().unwrap_or(0),
+        };
+        let used = img.used.get();
+        let own = extent(k, img);
+        let others: Vec<(&ImageKey, Extent)> = self.map.iter().filter(|(o, i)| *o != k && i.gpu_written).map(|(o, i)| (o, extent(o, i))).collect();
+        let Some((n, sure, count)) = newest_over(&own, used, others.iter().map(|o| o.1)) else { return };
+        let (o, e) = &others[n];
+        let clear = match self.pending_clears.get(k) {
+            Some(c) => format!("a clear pending on metadata {:#x} ({:x?}, layers {:#x})", c.0, c.1.or(c.2), c.3),
+            None => "no clear pending on its metadata".to_string(),
+        };
+        crate::info!(
+            "images: taken up again: {:#x} {}x{} {:?}, unused {} flips, under {count} image(s) written since; the newest {:#x} {}x{} {:?}, written {} flips ago, {} its memory; {clear}{} at flip {frame} on {}",
+            k.base,
+            k.width,
+            k.height,
+            k.format,
+            frame - used,
+            o.base,
+            o.width,
+            o.height,
+            o.format,
+            frame.saturating_sub(e.drawn),
+            if sure { "surely over" } else { "perhaps over" },
+            if img.overwritten { ", marked overwritten" } else { "" },
+            std::thread::current().name().unwrap_or("?")
+        );
+    }
+
     fn surface_image(&mut self, s: &Surface) -> Result<ImageKey, String> {
         #[cfg(target_os = "linux")]
         if reserved_surface(s) {
@@ -16888,8 +17029,12 @@ impl Images {
             self.unplace(&k, true, "drawn to");
             self.never_placed.insert(k);
         }
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if self.map[&k].used.get() + TAKEN_UP_IDLE <= frame && large_target(&k) {
+            self.note_taken_up(&k, frame);
+        }
         let img = self.map.get_mut(&k).unwrap();
-        img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        img.used.stamp(frame);
         let mip = s.mip.min(img.key.levels - 1);
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
         let view = self.attachment_view(k, s.format, mip, layer)?;
