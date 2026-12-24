@@ -38,6 +38,12 @@ struct Entry {
     ev: Kevent,
     /// When it was triggered, in the queue's own count; None: not since it was last taken.
     triggered: Option<u64>,
+    /// A one-shot timer's event: gone from the queue once taken, as a kqueue drops a one-shot
+    /// event when it is retrieved. A title's timer queue that gives every timer a new id and
+    /// deletes none (Madden 27's EAThread queues: 220,000 events in one by a match's 5th
+    /// minute) otherwise grew its list, which every add and wait walks: the frame rate fell
+    /// from 45 to 33 over the match.
+    once: bool,
 }
 
 #[derive(Default)]
@@ -53,9 +59,13 @@ impl Events {
     /// Titles with an event per request (NBA 2K27's loader) then see them in completion order.
     fn take(&mut self, out: &mut [Kevent]) -> usize {
         for n in 0..out.len() {
-            let Some(x) = self.list.iter_mut().filter(|x| x.triggered.is_some()).min_by_key(|x| x.triggered) else { return n };
+            let Some(i) = self.list.iter().enumerate().filter(|(_, x)| x.triggered.is_some()).min_by_key(|(_, x)| x.triggered).map(|(i, _)| i) else { return n };
+            let x = &mut self.list[i];
             out[n] = x.ev;
             x.triggered = None;
+            if x.once {
+                self.list.swap_remove(i);
+            }
         }
         out.len()
     }
@@ -70,9 +80,16 @@ pub struct Equeue {
 
 impl Equeue {
     pub fn add(&self, ident: u64, filter: i16, flags: u16, udata: u64) {
+        self.add_entry(ident, filter, flags, udata, false);
+    }
+    /// `add` for a one-shot timer's event (`Entry::once`).
+    fn add_once(&self, ident: u64, filter: i16, flags: u16, udata: u64) {
+        self.add_entry(ident, filter, flags, udata, true);
+    }
+    fn add_entry(&self, ident: u64, filter: i16, flags: u16, udata: u64, once: bool) {
         let mut e = self.events.lock();
         e.list.retain(|x| !(x.ev.ident == ident && x.ev.filter == filter));
-        e.list.push(Entry { ev: Kevent { ident, filter, flags, fflags: 0, data: 0, udata }, triggered: None });
+        e.list.push(Entry { ev: Kevent { ident, filter, flags, fflags: 0, data: 0, udata }, triggered: None, once });
     }
     pub fn remove(&self, ident: u64, filter: i16) -> bool {
         let mut e = self.events.lock();
@@ -207,7 +224,7 @@ sysv! {
         let Some(at) = Instant::now().checked_add(Duration::new(s as u64, ns as u32)) else { return sce(EINVAL) };
         let (lock, cv) = &*HR_TIMERS;
         let mut t = lock.lock();
-        q.add(id as u64, EVFILT_HRTIMER, EV_CLEAR, udata);
+        q.add_once(id as u64, EVFILT_HRTIMER, EV_CLEAR, udata);
         t.count += 1;
         let n = t.count;
         t.current.insert((h, id, EVFILT_HRTIMER), n);
@@ -343,6 +360,33 @@ mod tests {
         assert_eq!(taken(&q), [(3, 30), (1, 10)]);
         assert_eq!(taken(&q), [(4, 42)]);
         assert_eq!(taken(&q), []);
+    }
+
+    #[test]
+    fn a_one_shot_timers_event_leaves_the_queue_once_taken_and_others_stay() {
+        let q = Equeue { magic: EQ_MAGIC, name: String::new(), events: Mutex::new(Events::default()), cv: Condvar::new() };
+        q.add(7, EVFILT_TIMER, EV_CLEAR, 0);
+        for id in 0..1000 {
+            q.add_once(id, EVFILT_HRTIMER, EV_CLEAR, id);
+            q.trigger(id, EVFILT_HRTIMER, Some(1), None);
+        }
+        q.add_once(5000, EVFILT_HRTIMER, EV_CLEAR, 0);
+        let mut out = [Kevent::default(); 64];
+        let mut seen = Vec::new();
+        loop {
+            let n = q.wait(&mut out, Some(Instant::now()));
+            if n == 0 {
+                break;
+            }
+            seen.extend(out[..n].iter().map(|e| e.udata));
+        }
+        // Each once, in order; then only the repeating timer and the one not yet fired remain.
+        assert_eq!(seen, (0..1000).collect::<Vec<_>>());
+        assert!(q.has(7, EVFILT_TIMER) && q.has(5000, EVFILT_HRTIMER) && !q.has(3, EVFILT_HRTIMER));
+        assert_eq!(q.events.lock().list.len(), 2);
+        q.trigger(7, EVFILT_TIMER, Some(1), None);
+        assert_eq!(q.wait(&mut out, Some(Instant::now())), 1);
+        assert!(q.has(7, EVFILT_TIMER), "a repeating timer's event stays");
     }
 }
 
