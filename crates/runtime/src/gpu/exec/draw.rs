@@ -4682,6 +4682,20 @@ impl Exec {
             if k == 1 && PS_DUMP_ANY.load(Ordering::Relaxed) {
                 ps_dump(p);
             }
+            if super::super::depthlist::on() {
+                let mut what = String::new();
+                for (i, r) in p.found.resources.iter().enumerate() {
+                    let Resolved::Image(t) = r else { continue };
+                    let w = p.found.tr.plan.resources.get(i).is_some_and(|x| x.written);
+                    if let Some(state) = images::with(|im| im.drawlist_read(t, w)) {
+                        what += &format!(" {} r{i} {:#x} {}x{} fmt {} sw {} [{state}]", if w { "writes" } else { "reads" }, t.base, t.width, t.height, t.format, t.sw_mode);
+                    }
+                }
+                if !what.is_empty() {
+                    let cb0 = (reg(0x28C60) as u64) << 8 | (reg(0x28E40) as u64 & 0xFF) << 40;
+                    super::super::depthlist::note(&self.name, self.last_seq, p.addr, format!("draw {:?} cb0 {cb0:#x}{what}", p.stage));
+                }
+            }
             // (`DS_DECAL_CHECK=<hex image base>`: the read-only buffers of draws whose pixel stage
             // stores to that image, as the CPU holds them now and where they are bound, for
             // `atprobe`'s comparison with what the GPU read.)

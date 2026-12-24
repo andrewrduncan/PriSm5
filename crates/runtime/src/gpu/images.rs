@@ -13802,6 +13802,19 @@ impl Images {
         }
     }
 
+    /// `depthlist`: what a draw's T# resolves to, for an image the GPU wrote or one that is not
+    /// simply the texture uploaded from its own address (None: that, or no image format).
+    pub fn drawlist_read(&self, t: &Tsharp, storage: bool) -> Option<String> {
+        let key = Self::key_of(t)?;
+        let Some((k, how)) = self.lookup(&key, storage) else { return Some("no image".into()) };
+        let i = &self.map[&k];
+        let pending = self.refreshing.contains_key(&k);
+        if how == "exact" && !i.gpu_written && !i.overwritten && !pending && !storage {
+            return None;
+        }
+        Some(format!("{how} {} of {:#x} {}x{} writer {:#x} gen {} upload pending {pending}", self.depthlist_state(&k), k.base, k.width, k.height, i.writer, i.write_gen))
+    }
+
     /// `depthlist`: the depth images of that size at `base`.
     pub fn depthlist_target(&self, base: u64, width: u32, height: u32) -> String {
         let v: Vec<String> = self.by_base.get(&base).into_iter().flatten().filter(|k| is_depth(k.format) && k.width == width && k.height == height).map(|k| self.depthlist_state(k)).collect();

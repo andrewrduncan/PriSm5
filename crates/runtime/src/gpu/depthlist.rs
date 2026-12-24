@@ -1,5 +1,6 @@
-//! Diagnosis (control command `depthlist`): for two frames, which draws use which depth surface
-//! and which depth-sized images each dispatch reads and writes, printed two flips later. Off
+//! Diagnosis (control command `depthlist`): for two frames, which draws use which depth surface,
+//! which images written by the GPU each draw reads (`Images::drawlist_read`) and which depth-sized
+//! images each dispatch reads and writes, printed two flips later. Off
 //! until asked for: one load per draw and dispatch.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -41,7 +42,7 @@ pub fn note(queue: &str, seq: u64, shader: u64, what: String) {
         l.n += 1;
         return;
     }
-    if g.len() < 4000 {
+    if g.len() < 20_000 {
         g.push(Line { flip, queue: queue.into(), seq, what, first: shader, last: shader, n: 1 });
     }
 }
