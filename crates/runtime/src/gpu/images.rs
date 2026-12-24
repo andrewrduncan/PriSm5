@@ -3569,6 +3569,28 @@ fn whole_hash(base: u64, len: u64) -> u64 {
     h
 }
 
+/// `DS_TEST_DROP_SMALL=<flip>` (a test of the write-back at the drop): once, at the first check
+/// on or after that flip, every GPU-written image a drop writes back is dropped while in use, as
+/// eviction under pressure would: a title's tables computed once on the GPU must come back from
+/// guest memory as they were (the picture as before; their addresses among the 'written back'
+/// lines). Off unless set.
+fn test_drop_small(frame: u64) {
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at) = *AT.get_or_init(|| std::env::var("DS_TEST_DROP_SMALL").ok().and_then(|v| v.trim().parse().ok())) else { return };
+    if frame < at || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock() else {
+        DONE.store(false, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
+    let out = g.as_mut().map_or(Vec::new(), |im| im.drop_small_written());
+    drop(g);
+    crate::warn!("images: DS_TEST_DROP_SMALL: flip {frame}: {} GPU-written images of {} KiB at most dropped; {}", out.len(), WRITE_BACK_MAX >> 10, card_write_back_line().trim());
+    super::exec::bury_images(out);
+}
+
 /// The status line of `CARD_WRITE_BACKS`.
 pub fn card_write_back_line() -> String {
     let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
@@ -4436,6 +4458,7 @@ pub fn maybe_evict() {
         return;
     }
     LAST.store(ms, Relaxed);
+    test_drop_small(frame);
     free_left_targets(frame);
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
@@ -14709,6 +14732,18 @@ impl Images {
 
     /// Drops the large images `superseded_for` `RETIRE_AGE` flips: their memory goes to the
     /// targets the title makes next (`slab::keeping`). At most `RETIRE_MAX` bytes.
+    /// `DS_TEST_DROP_SMALL` (a test): the GPU-written images a drop writes back (a T#, one
+    /// layer, `WRITE_BACK_MAX` at most), dropped all at once as eviction would.
+    fn drop_small_written(&mut self) -> Vec<Evicted> {
+        let keys: Vec<ImageKey> = self
+            .map
+            .iter()
+            .filter(|(k, i)| i.gpu_written && i.layout.is_some() && k.layers == 1 && !k.ty3d && !pinned_image(k) && k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64 <= WRITE_BACK_MAX)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.iter().filter_map(|k| self.drop_image(k)).map(|(e, _, _)| e).collect()
+    }
+
     fn retire(&mut self, frame: u64) -> Vec<Evicted> {
         let (mut out, mut bytes) = (Vec::new(), 0u64);
         let waiting = self.superseded_for(frame, MOVED_AGE);
