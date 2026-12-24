@@ -1,6 +1,49 @@
 # Changelog
 
+## 0.2.1
+
+This version mainly fixes Madden NFL 27.
+
+### Updating from 0.2.0
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+### Madden NFL 27
+
+- Starts on Windows. With 0.2.0 it didn't ([#38](https://github.com/andrewrduncan/PriSm5/issues/38)).
+- No longer gets slower the longer a match lasts. In our matches on a Radeon RX 9070 XT it ran at about 43 to 47
+  frames per second ([#31](https://github.com/andrewrduncan/PriSm5/issues/31)).
+- Shaded parts of the stadium are lit instead of nearly black
+  ([#20](https://github.com/andrewrduncan/PriSm5/issues/20)).
+- Pictures no longer turn plain gray when the camera changes
+  ([#34](https://github.com/andrewrduncan/PriSm5/issues/34)).
+- Letters in the score bar no longer go missing
+  ([#36](https://github.com/andrewrduncan/PriSm5/issues/36)).
+- Windows and Linux: red and blue are no longer swapped.
+
+### Other games
+
+- NBA 2K27 reaches a match on Windows and Linux, but it is far too slow to play, and in many starts the players
+  are missing ([#21](https://github.com/andrewrduncan/PriSm5/issues/21),
+  [#35](https://github.com/andrewrduncan/PriSm5/issues/35)).
+- Fixed a rare crash in any game when the graphics card needed more than two seconds for one piece of work.
+
+### Known issues
+
+- Madden NFL 27 can close while a match loads. It is rare; start the match again
+  ([#37](https://github.com/andrewrduncan/PriSm5/issues/37)).
+- In Madden NFL 27, players can glow white for a moment when the camera changes, and small red or green
+  glares can appear ([#34](https://github.com/andrewrduncan/PriSm5/issues/34)).
+- The picture fixes above were tested on Windows and Linux, not yet on a Mac.
+- Ratchet & Clank can run very slowly at the start of a new game, and the character can fall through some
+  floors ([#23](https://github.com/andrewrduncan/PriSm5/issues/23)).
+- The known issues of 0.2.0 with Galactic Racer and Astro Bot are still there.
+- All known issues, sorted by game, are in the [issue list](https://github.com/andrewrduncan/PriSm5/issues).
+
 ## 0.2.0
+
+> On Windows, Madden NFL 27 doesn't start with this version. 0.2.1 fixes it.
 
 ### Updating from 0.1.0
 
