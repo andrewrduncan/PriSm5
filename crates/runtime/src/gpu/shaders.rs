@@ -725,6 +725,74 @@ fn ptr_hash(p: &Ptr) -> u64 {
     }
 }
 
+/// `ptr_hash` of a plan's chain, kept by the chain's address on this thread while `tune
+/// ptr_hash_kept` is on (#21: NBA's material programs hash expression trees of over 64 nodes
+/// anew in every preparation, 45 % of gpu-gfx's time in play on the evo, gs-1). A hash is only
+/// a filter: a chain is taken as found only when it also compares equal (`Reader::ptr`), so a
+/// hash kept for an address that now holds another chain makes a lookup miss, never a wrong
+/// value; the table is emptied past `PTR_HASHES_KEPT` entries.
+fn ptr_hash_kept(p: &Ptr) -> u64 {
+    if super::tune::ptr_hash_kept() == 0 {
+        return ptr_hash(p);
+    }
+    if matches!(p, Ptr::User(_) | Ptr::Pair(..) | Ptr::Pc(_)) {
+        return ptr_hash(p);
+    }
+    PTR_HASHES.with(|m| {
+        let mut m = m.borrow_mut();
+        let k = p as *const Ptr as usize;
+        if let Some(&h) = m.get(&k) {
+            return h;
+        }
+        if m.len() >= PTR_HASHES_KEPT {
+            m.clear();
+        }
+        let h = ptr_hash(p);
+        m.insert(k, h);
+        h
+    })
+}
+
+const PTR_HASHES_KEPT: usize = 1 << 18;
+
+#[cfg(test)]
+mod ptr_hash_kept_tests {
+    use super::{ptr_hash, ptr_hash_kept};
+    use rdna::analysis::{BinOp, Expr, Prov, Ptr, Shared};
+
+    /// A material address computed from a shared expression of `depth` levels (each level uses
+    /// the one below twice, as NBA's material programs do: a tree far larger than its DAG).
+    fn chain(depth: u32) -> Ptr {
+        let mut e = Shared::new(Expr::Leaf(Prov::User(2)));
+        for i in 0..depth {
+            e = Shared::new(Expr::Bin(if i % 2 == 0 { BinOp::Add } else { BinOp::Xor }, e.clone(), e));
+        }
+        Ptr::Words(Shared::new([Prov::Expr(e), Prov::Const(8)]))
+    }
+
+    #[test]
+    fn a_kept_hash_is_the_hash_and_costs_once() {
+        assert!(crate::gpu::tune::set("ptr_hash_kept", 1));
+        let p = chain(14);
+        let t = std::time::Instant::now();
+        let fresh: Vec<u64> = (0..64).map(|_| ptr_hash(&p)).collect();
+        let anew = t.elapsed();
+        let t = std::time::Instant::now();
+        let kept: Vec<u64> = (0..64).map(|_| ptr_hash_kept(&p)).collect();
+        let once = t.elapsed();
+        assert_eq!(fresh, kept);
+        // (Another chain: its own hash, not the first one's.)
+        let q = chain(13);
+        assert_eq!(ptr_hash_kept(&q), ptr_hash(&q));
+        eprintln!("64 hashes of a 2^14-leaf chain: anew {anew:?}, kept {once:?}");
+        assert!(once * 8 < anew, "anew {anew:?}, kept {once:?}");
+        assert!(crate::gpu::tune::set("ptr_hash_kept", 0));
+    }
+}
+std::thread_local! {
+    static PTR_HASHES: std::cell::RefCell<super::fx::Map<usize, u64>> = Default::default();
+}
+
 /// Guest memory reader that records what it read (hazard checks; adjacent
 /// reads merged). It lives within one preparation of a stage whose plan
 /// (`'a`) holds the pointer chains it resolves.
@@ -995,7 +1063,7 @@ impl<'a> Reader<'a> {
                 if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| std::ptr::eq(e.0, p)) {
                     return Some(v);
                 }
-                let h = ptr_hash(p);
+                let h = ptr_hash_kept(p);
                 if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| e.1 == h && e.0 == p) {
                     return Some(v);
                 }
@@ -1014,7 +1082,7 @@ impl<'a> Reader<'a> {
                 if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| std::ptr::eq(e.0, p)) {
                     return Some(v);
                 }
-                let h = ptr_hash(p);
+                let h = ptr_hash_kept(p);
                 if let Some(&(_, _, v)) = self.ptrs.iter().find(|e| e.1 == h && e.0 == p) {
                     return Some(v);
                 }

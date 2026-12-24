@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 238] = [
+    static ALL: [Tunable; 239] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -290,6 +290,7 @@ pub mod tune {
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "ps_memo", env: "DS_PS_MEMO", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ptr_hash_kept", env: "DS_PTR_HASH_KEPT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -793,6 +794,7 @@ pub mod tune {
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
     const PS_MEMO: usize = 237;
+    const PTR_HASH_KEPT: usize = 238;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -812,6 +814,14 @@ pub mod tune {
     #[inline]
     pub fn ps_memo() -> u64 {
         get(PS_MEMO)
+    }
+
+    /// The structural hash of a plan's pointer chain kept by the chain's address per thread,
+    /// instead of hashed anew in every stage preparation (`shaders::ptr_hash_kept`, #21): 0
+    /// off, 1 on. Live.
+    #[inline]
+    pub fn ptr_hash_kept() -> u64 {
+        get(PTR_HASH_KEPT)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1145,6 +1155,7 @@ pub mod tune {
         assert_eq!(ALL[TR_SET].name, "tr_set");
         assert_eq!(ALL[FEED_BY].name, "feed_by");
         assert_eq!(ALL[PS_MEMO].name, "ps_memo");
+        assert_eq!(ALL[PTR_HASH_KEPT].name, "ptr_hash_kept");
     }
 
     #[cfg(test)]
