@@ -13432,7 +13432,8 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
     let win = window_buffer_of(ra).map_or("none".to_string(), |(s, e, _, _, born)| format!("{s:#x}..{e:#x} imported at flip {born}"));
     let homes = super::homes::describe(ra, stride);
     out.push_str(&format!(
-        "; the record's import window {win}, homes [{homes}], its page's word generation {} (flip now {})",
+        "; the record's import window {win}, homes [{homes}], its block's last table clear {}, its page's word generation {} (flip now {})",
+        super::pagetable::last_clear(ra),
         super::fe2::word_gen(ra & !(super::resident::PAGE - 1)),
         super::FRAMES.load(Ordering::Relaxed)
     ));

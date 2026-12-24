@@ -459,11 +459,36 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     STATS[0].fetch_add(n, Ordering::Relaxed);
 }
 
+/// Diagnosis (`DS_WATCHDOG_PEEK`, Ratchet #23): the last clear of each 2 MiB block's entries,
+/// by whom (the caller's place), at which flip, and over what range.
+static LAST_CLEAR: Mutex<Option<std::collections::HashMap<u64, (&'static std::panic::Location<'static>, u64, u64, u64)>>> = Mutex::new(None);
+
+#[track_caller]
+fn note_clear(guest: u64, len: u64) {
+    if std::env::var_os("DS_WATCHDOG_PEEK").is_none() || len == 0 {
+        return;
+    }
+    let at = std::panic::Location::caller();
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = LAST_CLEAR.lock();
+    let m = g.get_or_insert_with(Default::default);
+    for b in (guest >> 21)..=((guest + len - 1) >> 21).min((guest >> 21) + 64) {
+        m.insert(b, (at, flip, guest, len));
+    }
+}
+
+/// The last clear of the 2 MiB block holding `a` (`note_clear`).
+pub fn last_clear(a: u64) -> String {
+    LAST_CLEAR.lock().as_ref().and_then(|m| m.get(&(a >> 21)).copied()).map_or("none".into(), |(at, flip, g, n)| format!("{}:{} at flip {flip} over {g:#x}+{n:#x}", at.file(), at.line()))
+}
+
 /// Guest [guest, guest+len) is no longer mapped from the next batch on.
+#[track_caller]
 pub fn unmap(guest: u64, len: u64) {
     if !made() {
         return;
     }
+    note_clear(guest, len);
     STATS[1].fetch_add(push_outside(guest, len, 0), Ordering::Relaxed);
     let Some((first, n, _)) = pages(guest, len) else { return };
     let mut p = PENDING.lock();
@@ -477,10 +502,12 @@ pub fn unmap(guest: u64, len: u64) {
 /// Clears guest [guest, guest+len) and maps `maps` (guest, bytes, device
 /// address) over it as one update: a batch submitted between a clear and
 /// its maps would read nothing there. (`dmempool::repoint`.)
+#[track_caller]
 pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     if !made() {
         return;
     }
+    note_clear(guest, len);
     // (The parts outside the table's span in the same update. Lock order: the leaves, then the queue.)
     let mut l = LEAVES.lock();
     let mut runs = Vec::new();
