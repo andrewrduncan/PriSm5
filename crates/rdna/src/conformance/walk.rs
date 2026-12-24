@@ -242,7 +242,8 @@ fn trees(threads: u32) -> Trees {
 /// The reference: per lane, (passes, leaf entries visited) of the walk as the program means it.
 fn reference(t: u32, tr: &Trees) -> (u32, u32) {
     let node = |p: u32| tr.nodes[(t * NODES + ((p >> 3) & (NODES - 1))) as usize];
-    let (mut v16, mut v17, mut stack, mut passes, mut visited) = (boxp(0), 0u32, vec![], 0, 0);
+    // (`v39`: the index after the entry last loaded, as 0x13f8 keeps it.)
+    let (mut v16, mut v17, mut v39, mut stack, mut passes, mut visited) = (boxp(0), 0u32, 0u32, vec![], 0, 0);
     loop {
         passes += 1;
         if v16 & 7 > 3 {
@@ -259,7 +260,7 @@ fn reference(t: u32, tr: &Trees) -> (u32, u32) {
             }
         } else {
             visited += 1;
-            v16 = if (v17 as i32) < 0 { MISS } else { listp((v16 >> 3) + 1) };
+            v16 = if (v17 as i32) < 0 { MISS } else { listp(v39) };
         }
         if v16 == MISS {
             match stack.pop() {
@@ -268,8 +269,13 @@ fn reference(t: u32, tr: &Trees) -> (u32, u32) {
             }
         }
         if v16 & 7 <= 3 {
-            let [p, f] = tr.lists[(v16 >> 3) as usize];
-            (v16, v17) = (p, f);
+            let i = v16 >> 3;
+            let [p, f] = tr.lists.get(i as usize).copied().unwrap_or([0, 0]);
+            (v16, v17, v39) = (p, f, i + 1);
+        }
+        // (The program's guard: every lane leaves after PASSES_STACK passes.)
+        if passes >= PASSES_STACK {
+            return (passes, visited);
         }
     }
 }
@@ -290,10 +296,41 @@ fn walk_stack(waves: u32, word3: u32) -> Case {
 /// 16 0x13a0's SDWA compare, 32 0x13a8's SDWA move, 64 0x13d8's SDWA compare, 128 the FLAT store (ds_write),
 /// 256 the strided list load (offen).
 fn walk_stack_with(waves: u32, word3: u32, plain: u32) -> Case {
+    walk_stack_on(waves, word3, plain, trees(32 * waves), "")
+}
+
+/// Trees of real leaf lists: `DS_CONF_WALK_LISTS` names a text file of windows of a game's lists (kept out
+/// of the repository: game data), one per line: the index in the window where a box node's child says the list
+/// starts, then the records as `first:second` in hex. Lane t's root node has that one child, in window t % n.
+fn real_trees(path: &str, threads: u32) -> Result<Trees, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let (mut lists, mut starts) = (vec![], vec![]);
+    for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+        let mut it = line.split_whitespace();
+        let start: u32 = it.next().unwrap().parse().map_err(|e| format!("{path}: {e}"))?;
+        starts.push(lists.len() as u32 + start);
+        for r in it {
+            let (a, b) = r.split_once(':').ok_or(format!("{path}: record {r}"))?;
+            let h = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).map_err(|e| format!("{path}: {e}"));
+            lists.push([h(a)?, h(b)?]);
+        }
+    }
+    if starts.is_empty() {
+        return Err(format!("{path}: no windows"));
+    }
+    let mut nodes = vec![];
+    for t in 0..threads {
+        for n in 0..NODES {
+            nodes.push(if n == 0 { [listp(starts[t as usize % starts.len()]), MISS, MISS, MISS] } else { [MISS; 4] });
+        }
+    }
+    Ok(Trees { nodes, lists })
+}
+
+fn walk_stack_on(waves: u32, word3: u32, plain: u32, tr: Trees, label: &str) -> Case {
     use crate::asm::sel::*;
     let threads = 32 * waves;
     let (exec, vcc, vcc_hi) = (crate::OP_EXEC_LO, crate::OP_VCC_LO, crate::OP_VCC_LO + 1);
-    let tr = trees(threads);
     // Input: the roots' pointers, the nodes (4 dwords each), the lists (2 dwords each).
     let nodes_at = threads;
     let lists_at = nodes_at + 4 * threads * NODES;
@@ -494,7 +531,7 @@ fn walk_stack_with(waves: u32, word3: u32, plain: u32) -> Case {
         expect[(threads + t) as usize] = visited;
     }
     let plain_name = if plain == 0 { String::new() } else { format!(", plain {plain:#x}") };
-    Case { name: format!("leaf walk with its stack (#23), lists' V# word 3 {word3:#x}{plain_name}, wave32 x{waves}"), wave64: false, waves, lds: 0x1000 * waves, code: w, input, expect, slots: vec![] }
+    Case { name: format!("leaf walk with its stack (#23), lists' V# word 3 {word3:#x}{plain_name}{label}, wave32 x{waves}"), wave64: false, waves, lds: 0x1000 * waves, code: w, input, expect, slots: vec![] }
 }
 
 /// 0x13f0 alone: `buffer_load_dwordx2 v[16:17], v0, s[24:27] idxen` through a V# of stride 8 (the lists'),
@@ -535,6 +572,14 @@ pub fn cases() -> Vec<Case> {
     // DST_SEL XYZW: an untyped load ignores the selects.)
     let xyzw = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 22 << 12;
     let mut v = vec![strided_load(0x16204), strided_load(xyzw), walk(1), walk(2), walk_stack(1, 0x16204), walk_stack(2, 0x16204), walk_stack(1, xyzw), walk_stack(2, xyzw)];
+    if let Ok(path) = std::env::var("DS_CONF_WALK_LISTS") {
+        for w in [1, 2] {
+            match real_trees(&path, 32 * w) {
+                Ok(tr) => v.push(walk_stack_on(w, 0x16204, 0, tr, ", a game's lists")),
+                Err(e) => eprintln!("DS_CONF_WALK_LISTS: {e}"),
+            }
+        }
+    }
     // (`DS_CONF_WALK_BISECT=1`: each replaceable instruction plain once, and all of them.)
     if std::env::var("DS_CONF_WALK_BISECT").is_ok_and(|v| v == "1") {
         v.extend((0..9).map(|b| walk_stack_with(1, 0x16204, 1 << b)));
