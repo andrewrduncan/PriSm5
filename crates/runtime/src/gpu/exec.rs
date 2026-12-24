@@ -4378,6 +4378,16 @@ fn window_cold(start: u64, end: u64, flips: u32, oldest_open: u64) -> bool {
     unused && !super::fe2::c4_any_held(start, end)
 }
 
+/// Whether guest [start, end) went unused by GPU work other than through images for `flips`
+/// flips: every import window over it unused so long and by every batch still open
+/// (`window_cold`: bindings, uploads, written ranges), and no read through the guest page table
+/// ever seen in it (`read_through_table`; such reads leave no use behind, NBA's players read so
+/// were dropped while needed every frame, #35/#42). For images the GPU wrote, whose own use
+/// stamp doesn't see programs reading their memory as a buffer.
+pub(super) fn memory_cold(start: u64, end: u64, flips: u32) -> bool {
+    window_cold(start, end, flips, oldest_open_gen()) && !read_through_table(start, end)
+}
+
 /// Flips since the last use of any import window over [start, end) (`WIN_USE`; 0 outside guest
 /// memory): `evict_cold_imports` drops the longest idle first.
 fn window_idle(start: u64, end: u64) -> u32 {

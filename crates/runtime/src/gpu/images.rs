@@ -5152,6 +5152,131 @@ fn make_room(frame: u64, ms: u64) {
 /// driver reports here leaves it out (23.4 of the RTX 4090's 24.1 GB while
 /// others held 7.8 GB: textures of four levels, 11.8 GB, were kept and the
 /// GPU's time per frame rose as ours passed 16 GB, FINDINGS.md 2026-11-02).
+/// Write-back eviction of GPU-written images (`DS_EVICT_WRITTEN`; on by default on Metal, where
+/// moving one to system memory frees nothing): one unused long enough, its memory too, goes into
+/// guest memory and leaves the cache, made again from those bytes at its next use. Only after the
+/// GPU's copy of it is done and nothing used or wrote it meanwhile; any doubt keeps it (reviews of
+/// PR #46: Madden 27 held 3.5 GB of such images unused for 600+ flips on a 9 GB budget).
+fn evict_written_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_EVICT_WRITTEN").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(gpu_metal),
+    })
+}
+
+/// Flips a GPU-written image and its memory go unused before a write-back eviction takes it.
+const EVICT_WRITTEN_AGE: u64 = 600;
+/// The least image a write-back eviction takes: smaller ones free too little for the copy.
+const EVICT_WRITTEN_MIN: u64 = 1 << 20;
+/// Staging bytes of write-back evictions in flight at most.
+const EVICT_WRITTEN_INFLIGHT: u64 = 128 << 20;
+
+/// A write-back eviction under way: the image's copy into `buf` rides with the batched uploads'
+/// command buffer `ticket`; `used` and `drawn` are its stamps when it started.
+struct WrittenBack {
+    key: ImageKey,
+    image: hal::Image,
+    used: u64,
+    drawn: u64,
+    t: Tsharp,
+    el: u32,
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    ptr: usize,
+    staged: u64,
+    ticket: u64,
+}
+
+// (The handles are only used by the thread holding the lock.)
+unsafe impl Send for WrittenBack {}
+
+static WRITTEN_BACK: Mutex<Vec<WrittenBack>> = Mutex::new(Vec::new());
+/// Set while `finish_written_back` drops an image whose content it has put back (`drop_image`
+/// then writes back nothing). Only the image cache's lock holder reads it.
+static WRITTEN_BACK_DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Write-back evictions: [started, done (image dropped), their image bytes, kept: used or written
+/// meanwhile, kept: memory used or something newer over it meanwhile, kept: no layout or gone].
+static WRITTEN_BACK_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+pub fn written_back_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = |i: usize| WRITTEN_BACK_STATS[i].load(Relaxed);
+    format!(
+        "write-back evictions (DS_EVICT_WRITTEN): {} started, {} done ({} MiB), kept: {} used or written meanwhile, {} memory used or newer over it, {} gone; {} in flight",
+        s(0), s(1), s(2) >> 20, s(3), s(4), s(5), WRITTEN_BACK.lock().len()
+    )
+}
+
+/// Write-backs whose copy is done: each tiled into its guest layout off the cache's lock (over a
+/// copy of the guest bytes there, whose padding stays); then under it the image is looked at
+/// again (the same image, both stamps as they were, not written by the CPU, its memory still
+/// unused and nothing newer over it), and only then are the bytes put into guest memory and the
+/// image dropped. Kept otherwise, its staging freed either way.
+fn finish_written_back() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let done: Vec<WrittenBack> = {
+        let mut pend = WRITTEN_BACK.lock();
+        if pend.is_empty() {
+            return;
+        }
+        let (done, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *pend).into_iter().partition(|p| batched_done(p.ticket));
+        *pend = wait;
+        done
+    };
+    for p in done {
+        let k = p.key;
+        let lost = super::exec::DEVICE_LOST.load(Relaxed);
+        let tiled = (!lost).then(|| {
+            let lay = tiling::layout(p.t.sw_mode, p.el, k.width, k.height, k.levels, false)?;
+            let span = guest_size(&p.t)?.min(lay.size(1));
+            if span == 0 || !guest_mapped(&k, &p.t) {
+                return None;
+            }
+            let host = unsafe { std::slice::from_raw_parts(p.ptr as *const u8, p.staged as usize) };
+            let mut out = unsafe { std::slice::from_raw_parts(k.base as *const u8, span as usize) }.to_vec();
+            tile_back(&lay, host, k.width, k.height, 1 << p.el, img_layout(p.t.format), &mut out);
+            Some(out)
+        });
+        hal::free_buffer(p.buf, p.mem);
+        let Some(Some(tiled)) = tiled else {
+            WRITTEN_BACK_STATS[5].fetch_add(1, Relaxed);
+            continue;
+        };
+        let mut g = IMAGES.lock();
+        let Some(im) = g.as_mut() else { return };
+        let Some(i) = im.map.get(&k) else {
+            WRITTEN_BACK_STATS[5].fetch_add(1, Relaxed);
+            continue;
+        };
+        if i.image != p.image || !i.gpu_written || i.overwritten || !i.gpu_parts.is_empty() || i.used.get() != p.used || i.used.0.drawn.load(Relaxed) != p.drawn {
+            WRITTEN_BACK_STATS[3].fetch_add(1, Relaxed);
+            continue;
+        }
+        if !super::exec::memory_cold(k.base, k.base + i.span.max(i.bytes).max(1), EVICT_WRITTEN_AGE as u32) || im.newer_over(i) || !guest_mapped(&k, &p.t) {
+            WRITTEN_BACK_STATS[4].fetch_add(1, Relaxed);
+            continue;
+        }
+        {
+            let _w = super::track::host_write(k.base, tiled.len() as u64);
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), k.base as *mut u8, tiled.len()) };
+        }
+        WRITTEN_BACK_DROP.store(true, Relaxed);
+        let dropped = im.drop_image(&k);
+        WRITTEN_BACK_DROP.store(false, Relaxed);
+        drop(g);
+        if let Some((e, bytes, _)) = dropped {
+            let n = WRITTEN_BACK_STATS[1].fetch_add(1, Relaxed);
+            WRITTEN_BACK_STATS[2].fetch_add(bytes, Relaxed);
+            if n < 16 {
+                crate::info!("images: GPU-written {:#x} {}x{} {:?} ({} MiB) written back into guest memory and evicted: unused {} flips", k.base, k.width, k.height, k.format, bytes >> 20, super::FRAMES.load(Relaxed).saturating_sub(p.used));
+            }
+            super::exec::bury_images(vec![e]);
+        }
+    }
+}
+
 pub fn maybe_evict() {
     use std::sync::atomic::Ordering::Relaxed;
     if !super::tune::image_evict() {
@@ -5183,6 +5308,9 @@ pub fn maybe_evict() {
         return;
     }
     LAST.store(ms, Relaxed);
+    if evict_written_on() {
+        finish_written_back();
+    }
     test_drop_small(frame);
     free_left_targets(frame);
     // (`DS_RETIRE_DEAD=0` keeps them, to compare.)
@@ -5306,6 +5434,11 @@ pub fn maybe_evict() {
     let timing = CacheTiming::acquired(requested);
     let Some(im) = g.as_mut() else { return };
     let out = im.evict(frame, want);
+    // (What the textures could not give: GPU-written images written back and evicted, once their
+    // copies are done, `finish_written_back`.)
+    if evict_written_on() && out.1 < want {
+        im.start_written_back(frame, want - out.1);
+    }
     if limit_start(0).is_some() {
         MOVE_OUT_WANT.store(want.saturating_sub(out.1), Relaxed);
     }
@@ -5314,6 +5447,7 @@ pub fn maybe_evict() {
     if raw_used > budget && ms >= LAST_CENSUS.load(Relaxed) + 10_000 {
         LAST_CENSUS.store(ms, Relaxed);
         let (all, cold) = im.gpu_written_census(frame, 600);
+        crate::info!("images: {}; {}", im.cold_written_line(frame, 600), written_back_line());
         let (vgw, vtex, vtop) = im.video_census(4);
         let (gn, gunion, gover, gover_bytes) = im.gpu_written_overlap();
         let (tex, top) = im.texture_census();
@@ -5507,6 +5641,10 @@ struct Batched {
     /// submission of its own, done when its fence is).
     inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
+    /// Command buffers opened so far: the open one's number (`record_batched_ticket`).
+    opened: u64,
+    /// Those done (or failed: a lost device), in order: in flight they complete as queued.
+    retired: u64,
 }
 
 static BATCHED: Mutex<Option<Batched>> = Mutex::new(None);
@@ -5654,6 +5792,7 @@ impl Batched {
                 free_batched(held);
                 hal::reset(cmd).ok();
                 self.spare.push((cmd, fence));
+                self.retired += 1;
                 BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -5696,6 +5835,7 @@ impl Batched {
                 hal::reset(cmd).ok();
             }
             self.spare.push((cmd, fence));
+            self.retired += 1;
             BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -5704,10 +5844,16 @@ impl Batched {
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory), if it has one, is freed once that completes.
 fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
+    record_batched_ticket(staging, bytes, f).map(|_| ())
+}
+
+/// `record_batched`, returning the number of the command buffer it went into: done when
+/// `batched_done` says so.
+fn record_batched_ticket(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<u64, String> {
     let mut g = BATCHED.lock();
     if g.is_none() {
         let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("batched uploads' pool: {e}"))?;
-        *g = Some(Batched { pool, open: None, inflight: Default::default(), spare: Vec::new() });
+        *g = Some(Batched { pool, open: None, inflight: Default::default(), spare: Vec::new(), opened: 0, retired: 0 });
     }
     let Some(b) = g.as_mut() else { return Err("no batched uploads".into()) };
     b.reap(BATCHED_MAX_BYTES.saturating_sub(bytes));
@@ -5721,6 +5867,7 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
         };
         hal::begin(cmd, true).ok();
         b.open = Some((cmd, fence, Vec::new(), 0));
+        b.opened += 1;
         BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
@@ -5728,10 +5875,20 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
     o.2.extend(staging);
     o.3 += bytes;
     BATCHED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ticket = b.opened;
     if o.3 >= BATCHED_OPEN_BYTES {
         b.submit_open();
     }
-    Ok(())
+    Ok(ticket)
+}
+
+/// Whether the batched uploads' command buffer `ticket` (`record_batched_ticket`) is done: never
+/// waits. (False while it is still open: the next batch's submission takes it.)
+fn batched_done(ticket: u64) -> bool {
+    let mut g = BATCHED.lock();
+    let Some(b) = g.as_mut() else { return false };
+    b.reap(u64::MAX);
+    b.retired >= ticket
 }
 
 /// Whether texture uploads recorded batched go first in the next main-queue batch's submission
@@ -15353,6 +15510,113 @@ impl Images {
         self.map.values().filter(|i| i.gpu_written).fold((0, 0), |(all, cold), i| (all + i.bytes, cold + if frame.saturating_sub(i.used.get()) >= age { i.bytes } else { 0 }))
     }
 
+    /// Starts write-back evictions (`WrittenBack`) for up to `want` bytes of images, with
+    /// `EVICT_WRITTEN_INFLIGHT` staging bytes in flight at most: each one's level 0 copied into a
+    /// staging buffer with the batched uploads, ahead of the next batch. The images stay until
+    /// `finish_written_back`. Candidates: plain 2D colour images of one level the GPU wrote,
+    /// `EVICT_WRITTEN_MIN` bytes or more, unused `EVICT_WRITTEN_AGE` flips by their own stamp and
+    /// their memory unused as long otherwise (`exec::memory_cold`: bindings, uploads, reads through
+    /// the page table), never written by the CPU since (`overwritten`), not shown, pinned,
+    /// refreshing or with a clear pending, in video memory, their guest memory mapped and nothing
+    /// newer over it (`newer_over`); the longest unused first. Returns the image bytes started.
+    fn start_written_back(&mut self, frame: u64, want: u64) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !super::tune::upload_batch() || hal::timelines().compute.is_some() {
+            return 0;
+        }
+        let mut pend = WRITTEN_BACK.lock();
+        let busy: std::collections::HashSet<ImageKey> = pend.iter().map(|p| p.key).collect();
+        let mut inflight: u64 = pend.iter().map(|p| p.staged).sum();
+        let mut cands: Vec<(u64, ImageKey)> = self
+            .map
+            .iter()
+            .filter(|(k, i)| {
+                i.gpu_written
+                    && !busy.contains(*k)
+                    && i.bytes >= EVICT_WRITTEN_MIN
+                    && i.gpu_parts.is_empty()
+                    && !i.overwritten
+                    && frame.saturating_sub(i.used.get()) >= EVICT_WRITTEN_AGE
+                    && k.layers == 1
+                    && k.levels <= 1
+                    && !k.ty3d
+                    && !is_depth(k.format)
+                    && !is_compressed(k.format)
+                    && texel_bytes(k.format) > 0
+                    && i.layout.is_some_and(|t| Self::key_of(&t) == Some(**k) && !is_block(t.format) && elem_log2(t.format).is_some() && guest_mapped(k, &t))
+                    && !pinned_image(k)
+                    && !self.shown.contains(*k)
+                    && !self.refreshing.contains_key(*k)
+                    && !self.pending_clears.contains_key(*k)
+                    && !<hal::B as hal::Backend>::in_system(&i.mem)
+            })
+            .map(|(k, i)| (i.used.get(), *k))
+            .collect();
+        cands.sort_unstable_by_key(|c| c.0);
+        let mut started = 0;
+        for (_, k) in cands {
+            if started >= want || inflight >= EVICT_WRITTEN_INFLIGHT {
+                break;
+            }
+            let Some(i) = self.map.get(&k) else { continue };
+            // (The dearer questions last, for those that got this far.)
+            if !super::exec::memory_cold(k.base, k.base + i.span.max(i.bytes).max(1), EVICT_WRITTEN_AGE as u32) || self.newer_over(i) {
+                continue;
+            }
+            let (Some(t), Some(el)) = (i.layout, i.layout.and_then(|t| elem_log2(t.format))) else { continue };
+            let size = texel_bytes(k.format) as u64 * k.width as u64 * k.height as u64;
+            let Ok((buf, mem, ptr)) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST) else { break };
+            let image = i.image;
+            let copy = |cmd: hal::CmdBuffer| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let region = hal::BufferImageCopy::default()
+                    .image_subresource(hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(hal::Extent3D { width: k.width, height: k.height, depth: 1 });
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &[region]);
+                let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
+            };
+            match record_batched_ticket(None, 0, &copy) {
+                Ok(ticket) => {
+                    pend.push(WrittenBack { key: k, image, used: i.used.get(), drawn: i.used.0.drawn.load(Relaxed), t, el, buf, mem, ptr: ptr as usize, staged: size, ticket });
+                    inflight += size;
+                    started += i.bytes;
+                    WRITTEN_BACK_STATS[0].fetch_add(1, Relaxed);
+                }
+                Err(e) => {
+                    hal::free_buffer(buf, mem);
+                    crate::warn!("images: write-back eviction of {:#x}: {e}", k.base);
+                    break;
+                }
+            }
+        }
+        started
+    }
+
+    /// The GPU-written images unused `age` flips by their own stamp, by what a drop could do with
+    /// them (a line for the over-budget census): MiB [all; of them with their memory also unused
+    /// otherwise (`exec::memory_cold`)] for those a drop writes back now (`WRITE_BACK_MAX`), plain
+    /// 2D colour ones too large for that, depth, the rest (layers, 3D, blocks, GPU-written blocks,
+    /// no T#).
+    fn cold_written_line(&self, frame: u64, age: u64) -> String {
+        let mut t = [[0u64; 2]; 4];
+        for (k, i) in self.map.iter().filter(|(_, i)| i.gpu_written && frame.saturating_sub(i.used.get()) >= age) {
+            let plain = i.gpu_parts.is_empty() && i.layout.is_some_and(|l| Self::key_of(&l) == Some(*k) && k.layers == 1 && !k.ty3d && !is_block(l.format));
+            let c = if !plain { 3 } else if is_depth(k.format) { 2 } else if k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64 <= WRITE_BACK_MAX { 0 } else { 1 };
+            let end = k.base + i.span.max(i.bytes).max(1);
+            t[c][0] += i.bytes;
+            if super::exec::memory_cold(k.base, end, age as u32) {
+                t[c][1] += i.bytes;
+            }
+        }
+        let m = |x: u64| x >> 20;
+        format!(
+            "GPU-written unused {age} flips, MiB (all/memory unused too): written back at a drop {}/{}, 2D colour too large {}/{}, depth {}/{}, other {}/{}",
+            m(t[0][0]), m(t[0][1]), m(t[1][0]), m(t[1][1]), m(t[2][0]), m(t[2][1]), m(t[3][0]), m(t[3][1])
+        )
+    }
+
     /// Images the GPU wrote: (their count, the guest memory their spans cover together (an image
     /// never seen through a T# counted by its own size), the images whose span overlaps another's,
     /// those images' bytes). Many over little guest memory
@@ -16098,6 +16362,32 @@ impl Images {
     /// eviction under memory pressure, and a title's whole picture with it. Not written back where
     /// another GPU-written image over its memory was written after it (the bytes are that one's)
     /// or where its layout isn't known; counted in `CARD_WRITE_BACKS`.
+    /// Whether another image in the map was written after `img` over its memory (over a part the
+    /// rest is still `img`'s), or a texture from guest memory is over any of it: its own bytes are
+    /// then not to go back into guest memory (`write_back_card_content`, `WrittenBack`).
+    fn newer_over(&self, img: &Image) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let k = img.key;
+        let t0 = std::time::Instant::now();
+        let end = k.base + own_bytes(&k, img.layout.and_then(|t| guest_size(&t))).unwrap_or(img.span.max(img.bytes)).max(1);
+        let mine = img.used.last_drawn().unwrap_or(0);
+        let found = self.map.values().any(|o| {
+            // (By address and time first, no size worked out for the images elsewhere.)
+            if !may_be_newer(o.gpu_written, o.key.base, o.span.max(o.bytes), o.used.last_drawn().unwrap_or(0), k.base, end, mine) {
+                return false;
+            }
+            // (Another's extent, `newer_extent`: what is certainly its own (`own_bytes`); a
+            // span, an upper bound, covers a neighbour's memory it doesn't hold: a target
+            // without a T# just before a table was taken as written over it.)
+            let own = own_bytes(&o.key, o.layout.and_then(|t| guest_size(&t)));
+            let Some(o_end) = newer_extent(o.gpu_written, o.key.base, own, o.span.max(o.bytes)) else { return false };
+            something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
+        });
+        WRITE_BACK_SEARCHES[0].fetch_add(1, Relaxed);
+        WRITE_BACK_SEARCHES[1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        found
+    }
+
     fn write_back_card_content(&mut self, img: &Image) {
         use std::sync::atomic::Ordering::Relaxed;
         let k = img.key;
@@ -16111,26 +16401,7 @@ impl Images {
         // the CPU's now even where they hash as the baseline did (a title streaming the same
         // texture back into a pool address). Its own memory: its bytes as `own_bytes` knows them,
         // else its span.)
-        let newer = || {
-            let t0 = std::time::Instant::now();
-            let end = k.base + own_bytes(&k, img.layout.and_then(|t| guest_size(&t))).unwrap_or(img.span.max(img.bytes)).max(1);
-            let mine = img.used.last_drawn().unwrap_or(0);
-            let found = self.map.values().any(|o| {
-                // (By address and time first, no size worked out for the images elsewhere.)
-                if !may_be_newer(o.gpu_written, o.key.base, o.span.max(o.bytes), o.used.last_drawn().unwrap_or(0), k.base, end, mine) {
-                    return false;
-                }
-                // (Another's extent, `newer_extent`: what is certainly its own (`own_bytes`); a
-                // span, an upper bound, covers a neighbour's memory it doesn't hold: a target
-                // without a T# just before a table was taken as written over it.)
-                let own = own_bytes(&o.key, o.layout.and_then(|t| guest_size(&t)));
-                let Some(o_end) = newer_extent(o.gpu_written, o.key.base, own, o.span.max(o.bytes)) else { return false };
-                something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
-            });
-            WRITE_BACK_SEARCHES[0].fetch_add(1, Relaxed);
-            WRITE_BACK_SEARCHES[1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-            found
-        };
+        let newer = || self.newer_over(img);
         // (Its guest bytes as when it became the GPU's: else the CPU, or a write-back of another,
         // put newer bytes there, which stay.)
         let range = || Self::card_range(img).map(|r| r.1);
@@ -16186,7 +16457,8 @@ impl Images {
             trace_image_event(k, format_args!("dropped"));
         }
         let img = self.map_remove(k)?;
-        if img.gpu_written {
+        // (Not one whose content `finish_written_back` has just put into guest memory.)
+        if img.gpu_written && !WRITTEN_BACK_DROP.load(std::sync::atomic::Ordering::Relaxed) {
             self.write_back_card_content(&img);
         }
         self.owned.remove(k.base, k);
