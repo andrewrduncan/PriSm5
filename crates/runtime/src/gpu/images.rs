@@ -2890,10 +2890,22 @@ static UNMARKED_OWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// The command processor wrote [base, base+len) itself (WRITE_DATA, COPY_DATA, which note no
 /// metadata writes): a pending clear whose metadata lies there is no executor's to gate, the
-/// gate's copy of its words may lack those bytes (R2's condition 2).
+/// gate's copy of its words may lack those bytes (R2's condition 2); and metadata it reaches
+/// with no clear pending yet is remembered (`Images::cp_touched`), so the clear an executor's
+/// later write leaves is not its either (R3: whether front end 2's mirror holds such a
+/// write by the gate is not shown, so the drain decides it).
 pub fn cp_wrote_unmarked(base: u64, len: u64) {
-    if UNMARKED_OWN.load(std::sync::atomic::Ordering::Relaxed) && super::exec::enabled() {
-        with(|im| im.written_elsewhere(base, len));
+    if !clear_gate_unmarked() || !super::exec::enabled() {
+        return;
+    }
+    let own = UNMARKED_OWN.load(std::sync::atomic::Ordering::Relaxed);
+    if own || may_note(&[(base, len)]) {
+        with(|im| {
+            if own {
+                im.written_elsewhere(base, len);
+            }
+            im.note_cp_touched(base, len);
+        });
     }
 }
 
@@ -6266,6 +6278,9 @@ pub struct Images {
     /// `WRITTEN_HOME`. Absent is elsewhere: every other merge of an unknown write and every
     /// change of `pending_clears` that changes `meta_watch` removes it (R3).
     unmarked_writer: HashMap<ImageKey, u64>,
+    /// Metadata the command processor wrote itself since its clear was last decided
+    /// (`note_cp_touched`): an executor's first write there afterwards leaves it elsewhere.
+    cp_touched: super::fx::Set<u64>,
     /// Pending clears such writes made: [dropped, nothing was stored there; a fill's, which stood;
     /// stored there; not told].
     meta_told: [u64; 4],
@@ -11322,7 +11337,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), unmarked_writer: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), unmarked_writer: HashMap::default(), cp_touched: Default::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -14125,7 +14140,11 @@ impl Images {
                 }
                 // Who wrote it: one executor, every binding of this range from the mirror (the
                 // gate reads the mirror's copy), or elsewhere.
-                let was = (!first).then(|| self.unmarked_writer.get(&key).copied().unwrap_or(WRITTEN_ELSEWHERE));
+                let was = if self.cp_touched.contains(&meta) {
+                    Some(WRITTEN_ELSEWHERE)
+                } else {
+                    (!first).then(|| self.unmarked_writer.get(&key).copied().unwrap_or(WRITTEN_ELSEWHERE))
+                };
                 let w = next_writer(was, ordered, writes, (b, n), layers);
                 if w > WRITTEN_HOME {
                     UNMARKED_OWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -14547,6 +14566,17 @@ impl Images {
         !self.pending_clears.is_empty() && keys.iter().any(|k| self.pending_clears.contains_key(k))
     }
 
+    /// Metadata [base, base+len) reaches, written by the command processor itself: the next
+    /// clear left there is no executor's (`cp_touched`).
+    pub fn note_cp_touched(&mut self, base: u64, len: u64) {
+        if self.meta_of.is_empty() {
+            return;
+        }
+        for (meta, _, _) in self.meta_reach(base, base.saturating_add(len), false) {
+            self.cp_touched.insert(meta);
+        }
+    }
+
     /// Pending clears whose metadata [base, base+len) reaches are no executor's to gate
     /// (`cp_wrote_unmarked`).
     pub fn written_elsewhere(&mut self, base: u64, len: u64) {
@@ -14622,6 +14652,7 @@ impl Images {
             self.pending_clears.remove(&g.key);
             self.meta_watch.remove(&g.key);
             self.unmarked_writer.remove(&g.key);
+            self.cp_touched.remove(&g.meta);
             // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
             if g.cmask {
                 self.cmask_cleared(g.meta);
@@ -14642,6 +14673,7 @@ impl Images {
             let Some((meta, mut known, kept, layers)) = self.pending_clears.remove(k) else { continue };
             let watch = self.meta_watch.remove(k);
             self.unmarked_writer.remove(k);
+            self.cp_touched.remove(&meta);
             self.pending_change += 1;
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -18511,6 +18543,12 @@ mod dry_lookup_tests {
         assert!(!im.unmarked_writer.contains_key(&key));
         im.note_writes_ordered(&w, &[], &[], Some((7, &w)));
         assert_eq!(im.unmarked_writer.get(&key), Some(&7));
+        im.take_clears(&[key]);
+        // R3: the command processor's own write first, with no clear pending, then the
+        // executor's: still not its own.
+        im.note_cp_touched(meta, 4);
+        im.note_writes_ordered(&w, &[], &[], Some((7, &w)));
+        assert_ne!(im.unmarked_writer.get(&key), Some(&7));
     }
 
     #[test]
