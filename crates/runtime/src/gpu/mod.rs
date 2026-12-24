@@ -3099,6 +3099,7 @@ pub mod present;
 #[cfg(gpu_metal)]
 mod present_metal;
 pub(crate) mod dmempool;
+pub(crate) mod mapin;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod holes;
@@ -4568,6 +4569,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     backend::active().status(&mut s);
     s.push_str(&exec::pool_chain_line());
     s.push_str(&pagetable::status());
+    s.push_str(&mapin::status());
     s.push_str(&dmempool::line());
     // (Start values: their pushes, with the bases and heads alone, `exec::push_translated`;
     // scalar reads by program, `rdna::translate::scalar_reads_line`.)

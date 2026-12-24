@@ -2835,6 +2835,29 @@ pub(super) fn import_missed(a: u64) -> (Missed, u64) {
     if e > s && import_span(s, e - s).is_some() { (Missed::Imported, e - s) } else { (Missed::Failed, 0) }
 }
 
+/// Where the first valid window past `x` begins, at most `e`.
+pub(super) fn next_window(x: u64, e: u64) -> u64 {
+    spans_read().iter().filter(|s| s.valid && s.start > x && s.start < e).map(|s| s.start).min().unwrap_or(e)
+}
+
+/// Imports mapped memory no command has bound yet (`mapin`).
+pub(super) fn import_mapped(a: u64, n: u64) -> bool {
+    import_span(a, n).is_some()
+}
+
+/// Whether the host heap is as full as `evict_cold_imports` lets it get, asked of the driver at
+/// most four times a second.
+pub(super) fn host_heap_short() -> bool {
+    static LAST: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut l = LAST.lock();
+    if let Some((t, short)) = *l && t.elapsed().as_millis() < 250 {
+        return short;
+    }
+    let short = hal::host_budget().is_some_and(|(used, budget)| used.saturating_add(host_margins(budget).1) > budget);
+    *l = Some((std::time::Instant::now(), short));
+    short
+}
+
 /// Maps every import window into the guest page table (when it is made).
 pub(super) fn map_imports_into_table() {
     for s in spans_read().iter().filter(|s| s.valid) {
@@ -2968,6 +2991,8 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             if (!remapped || reimport_cold_on()) && window_cold(r.start, r.end, cold_flips, oldest_open) {
                 if remapped {
                     REIMPORTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    // (Its other pages are still mapped, and programs may read them by address.)
+                    super::mapin::note(r.start, r.end - r.start, 0x30);
                 }
                 continue;
             }
@@ -4210,7 +4235,9 @@ fn import_trim_flips() -> u32 {
     let aged = || if super::vk::hostmem::dmabuf::active() { flips_in(TRIM_SECS).map_or(0, |f| (f as u32).max(EVICT_COLD_FLIPS)) } else { 0 };
     #[cfg(not(all(gpu_vulkan, target_os = "linux")))]
     let aged = || 0;
-    set.unwrap_or_else(aged)
+    // (Windows made as the title maps the memory carry no stamp of the programs that read them by
+    // address: by age they would all go, and read as zeros.)
+    set.unwrap_or_else(|| if super::mapin::on() { 0 } else { aged() })
 }
 
 /// Imports dropped for being unused (`import_trim_flips`): [windows, bytes, passes that dropped
