@@ -65,6 +65,32 @@ pub(super) fn programs_read(start: u64, end: u64) -> bool {
     a < b && ((a - PT_BASE) >> PT_REGION_SHIFT..=(b - 1 - PT_BASE) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0)
 }
 
+/// The regions programs were found to read, as ranges of guest memory.
+pub(super) fn regions_read() -> Vec<(u64, u64)> {
+    let region = |r: u64| (PT_BASE + (r << PT_REGION_SHIFT), PT_BASE + ((r + 1) << PT_REGION_SHIFT));
+    let bits = |(k, w): (usize, &AtomicU64)| {
+        let w = w.load(Ordering::Relaxed);
+        (0..64u64).filter(move |b| w >> b & 1 != 0).map(move |b| region(64 * k as u64 + b))
+    };
+    KNOWN.iter().enumerate().flat_map(bits).collect()
+}
+
+/// Forgets `regions` (`regions_read`'s), which the title has nothing mapped in: their entries are
+/// empty, and those made there later ask `known` again. The feedback word first, or the next flip
+/// would take the old report for a new one (`note_regions`).
+pub(super) fn forget_regions(regions: &[(u64, u64)]) {
+    let table = TABLE.get().and_then(|t| t.as_ref());
+    for &(a, _) in regions {
+        let r = ((a - PT_BASE) >> PT_REGION_SHIFT) as usize;
+        if let Some(t) = table {
+            // SAFETY: the region's host-visible word, as `note_regions` reads it.
+            unsafe { std::ptr::write_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r), 0) };
+        }
+        let _p = PENDING.lock();
+        KNOWN[r / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn a_region_programs_reported_is_read_and_no_other() {
@@ -77,7 +103,9 @@ fn a_region_programs_reported_is_read_and_no_other() {
     assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && programs_read(a + size - 1, a + 4 * size));
     assert!(!programs_read(a + size, a + 2 * size) && !programs_read(a - size, a), "beside it");
     assert!(!programs_read(a, a) && !programs_read(PT_END, PT_END + size) && !programs_read(0, PT_BASE), "empty, or outside the table");
-    KNOWN[r / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
+    assert!(regions_read().contains(&(a, a + size)));
+    forget_regions(&[(a, a + size)]);
+    assert!(!programs_read(a, a + size) && !regions_read().contains(&(a, a + size)), "forgotten");
 }
 
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and

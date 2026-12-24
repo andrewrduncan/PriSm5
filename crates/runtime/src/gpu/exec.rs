@@ -4222,7 +4222,7 @@ pub(super) fn table_windows_line() -> String {
         return String::new();
     }
     format!(
-        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; longest run {} KiB at {:#x}, at most {} KiB in place for one thread at once, {} cut at {} MiB; windows imported again after a remap for such reads alone {}\n",
+        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; longest run {} KiB at {:#x}, at most {} KiB in place for one thread at once, {} cut at {} MiB; windows imported again after a remap for such reads alone {}; marks of such reads forgotten with their memory {}\n",
         n(&TABLE_WINDOWS[0]),
         n(&TABLE_WINDOWS[1]),
         n(&TABLE_RUNS[0]) >> 10,
@@ -4230,7 +4230,8 @@ pub(super) fn table_windows_line() -> String {
         n(&TABLE_RUNS[2]) >> 10,
         n(&TABLE_RUNS[3]),
         TABLE_RUN_MAX >> 20,
-        n(&TABLE_KEPT)
+        n(&TABLE_KEPT),
+        n(&READS_FORGOTTEN)
     )
 }
 
@@ -4319,6 +4320,23 @@ impl TableBlocks {
         }
     }
 
+    /// The noted blocks as ranges of guest memory.
+    fn noted(&self) -> Vec<(u64, u64)> {
+        let block = |b: u64| (b << Self::SHIFT, (b + 1) << Self::SHIFT);
+        let bits = |(k, w): (usize, &AtomicU64)| {
+            let w = w.load(Ordering::Relaxed);
+            (0..64u64).filter(move |b| w >> b & 1 != 0).map(move |b| block(64 * k as u64 + b))
+        };
+        self.0.iter().enumerate().flat_map(bits).collect()
+    }
+
+    fn forget(&self, a: u64) {
+        let b = a >> Self::SHIFT;
+        if let Some(w) = self.0.get((b / 64) as usize) {
+            w.fetch_and(!(1 << (b % 64)), Ordering::Relaxed);
+        }
+    }
+
     /// Whether a block of [start, end) is noted (what lies past the guest's memory isn't).
     fn any(&self, start: u64, end: u64) -> bool {
         let end = end.min((self.0.len() as u64 * 64) << Self::SHIFT);
@@ -4337,6 +4355,70 @@ fn table_blocks() -> &'static TableBlocks {
 /// Clank run of 2026-12-24, against 80 on the line that kept them.)
 fn read_through_table(start: u64, end: u64) -> bool {
     table_blocks().any(start, end) || super::pagetable::programs_read(start, end)
+}
+
+/// The marks of reads through the page table whose memory the title had nothing mapped in at the
+/// last look.
+#[derive(Default)]
+struct Unmapped(HashSet<(u64, u64)>);
+
+impl Unmapped {
+    /// A look at `marks`: those without a mapping now and at the look before, to be forgotten.
+    fn look(&mut self, marks: impl IntoIterator<Item = (u64, u64)>, mapped: impl Fn(u64, u64) -> bool) -> Vec<(u64, u64)> {
+        let now: HashSet<(u64, u64)> = marks.into_iter().filter(|&(a, e)| !mapped(a, e)).collect();
+        let gone: Vec<(u64, u64)> = now.intersection(&self.0).copied().collect();
+        self.0 = now;
+        gone
+    }
+}
+
+/// Forgets which memory programs read through the page table (`read_through_table`) where the title
+/// has had nothing mapped at two looks in a row, `TRIM_SECS` apart. Not at the unmap: a title maps
+/// the same addresses again a moment later, and the mark is what brings the new window in before a
+/// read misses (`reimport_dropped`; #42). (Mapped again between the look and here: its next read
+/// marks it anew.)
+fn forget_unmapped_reads() {
+    static LOOKS: Mutex<Option<(std::time::Instant, Unmapped, Unmapped)>> = Mutex::new(None);
+    let mut g = LOOKS.lock();
+    let now = std::time::Instant::now();
+    let (last, blocks, regions) = g.get_or_insert_with(|| (now, Unmapped::default(), Unmapped::default()));
+    if now.duration_since(*last).as_secs() < TRIM_SECS {
+        return;
+    }
+    *last = now;
+    let (gone_blocks, gone_regions) = {
+        let st = crate::mem::mapping_read();
+        let there = |v: &crate::mem::Vma| v.kind != crate::mem::VmaKind::Reserved;
+        let mapped = |a: u64, e: u64| st.find(a).is_some_and(there) || st.starting_in(a, e).any(there);
+        (blocks.look(table_blocks().noted(), mapped), regions.look(super::pagetable::regions_read(), mapped))
+    };
+    gone_blocks.iter().for_each(|r| table_blocks().forget(r.0));
+    super::pagetable::forget_regions(&gone_regions);
+    READS_FORGOTTEN.fetch_add((gone_blocks.len() + gone_regions.len()) as u64, Ordering::Relaxed);
+}
+
+/// Marks forgotten so (status line).
+static READS_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[test]
+fn a_mark_outlasts_a_remap_and_goes_with_its_memory() {
+    let t = TableBlocks::new();
+    let (kept, gone) = (0x802_d220_0000u64, 0x803_0000_0000u64);
+    let block = |a: u64| (a, a + (1 << TableBlocks::SHIFT));
+    t.note(kept + 0x9500);
+    t.note(gone);
+    assert_eq!(t.noted(), [block(kept), block(gone)]);
+    let mut looks = Unmapped::default();
+    // One look finds both unmapped; at the next one the first is mapped again.
+    assert!(looks.look(t.noted(), |_, _| false).is_empty(), "one look is not enough");
+    let forgotten = looks.look(t.noted(), |a, _| a == kept);
+    assert_eq!(forgotten, [block(gone)]);
+    forgotten.iter().for_each(|r| t.forget(r.0));
+    assert!(t.any(kept, kept + 4) && !t.any(gone, gone + 4));
+    // Unmapped anew: the count starts over.
+    assert!(looks.look(t.noted(), |_, _| false).is_empty());
+    assert_eq!(looks.look(t.noted(), |_, _| false), [block(kept)]);
 }
 
 #[cfg(test)]
@@ -4699,6 +4781,9 @@ fn evict_cold_imports() {
     let (room, target, urgent) = host_margins(budget);
     let short = used.saturating_add(room) > budget;
     let trim = import_trim_flips();
+    if trim != 0 {
+        forget_unmapped_reads();
+    }
     let trimming = !short && over_count == 0 && trim != 0;
     if !short && over_count == 0 && !trimming || !table && !trimming {
         return;
