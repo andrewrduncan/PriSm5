@@ -90,6 +90,33 @@ pub fn misfit(addr: u64, bits: u64) {
     }
 }
 
+/// `DS_HOLES_LOG=1` (diagnosis, off by default): every buffer found past a hole is logged
+/// (`log_note`), not only the first 64.
+pub fn log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_HOLES_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// One buffer found past a hole, in words: the program, its V# (base, size, stride, records),
+/// where the binding's mapped run ends (the hole), the mapping there and the first usable one
+/// behind it (when each was mapped: `Vma::born`), and the title's last calls over both.
+pub fn log_note(addr: u64, hash: u64, stage: &str, r: usize, (base, size, stride, records): (u64, u64, u64, u64), run_end: u64) {
+    use crate::mem::VmaKind;
+    let st = crate::mem::mapping_read();
+    let at = st.find(run_end).map(|v| format!("{:?} {:#x}+{:#x} prot {:#x} born flip {} '{}'", v.kind, v.start, v.size, v.prot, v.born, v.name)).unwrap_or_else(|| "nothing".into());
+    let end = base.saturating_add(size);
+    let behind = st.starting_in(run_end, end).find(|v| v.kind != VmaKind::Reserved && v.prot != 0).map(|v| (v.start, format!("{:?} {:#x}+{:#x} prot {:#x} phys {:#x} born flip {}", v.kind, v.start, v.size, v.prot, v.phys, v.born)));
+    drop(st);
+    let (behind_at, behind) = behind.unwrap_or((0, "nothing".into()));
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    crate::info!(
+        "holes log: flip {flip} {stage} program {addr:#x} (code {hash:#x}) resource {r}: V# {base:#x}+{size:#x} stride {stride} records {records}; run ends {run_end:#x} (+{:#x}); there: {at}; behind: {behind}; calls there: {}; calls behind: {}",
+        run_end - base,
+        crate::hle::libs::ampr::history::of(run_end),
+        if behind_at != 0 { crate::hle::libs::ampr::history::of(behind_at) } else { String::new() }
+    );
+}
+
 /// Notes resource `r` of program `addr` with code `hash` as read through the page table from its
 /// next preparation on: the records of its prepared stages see the bits change and are made
 /// again; other programs' stay. `paged`: the program reads other memory through the page table

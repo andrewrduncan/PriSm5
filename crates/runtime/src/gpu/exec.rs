@@ -27299,6 +27299,10 @@ impl Exec {
                                     // (Also a stage that reads nothing else through the page table: its
                                     // translation then loads the table's address itself. Keeping
                                     // those bound up to the hole left people missing, joint-n2.)
+                                    if super::holes::log_on() {
+                                        let (stride, records) = match res_i { Resolved::Buffer(v) => (v.stride as u64, v.num_records as u64), _ => (0, 0) };
+                                        super::holes::log_note(p.addr, p.code_hash, &format!("{:?}", p.stage), i, (base, size, stride, records), end);
+                                    }
                                     super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
                                 }
                                 if end > base {
