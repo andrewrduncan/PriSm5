@@ -560,15 +560,26 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
         let lp = e(tr.b.convert_u_to_ptr(p64, None, la))?;
         let (ma, ops) = aligned(8);
         ok(tr.b.store(lp, guest, ma, ops))?;
-        // Also in its block's slot (`PT_MISSES`).
+        // Also in its block's slot (`PT_MISSES`), as `miss_slot` says.
+        let ma = tr.u64c(crate::translate::PT_MISS_MIX);
+        let ma = e(tr.b.i_add(u64t, None, fb, ma))?;
+        let mp = e(tr.b.convert_u_to_ptr(p64, None, ma))?;
+        let (al, ops) = aligned(8);
+        let mix = e(tr.b.load(u64t, None, mp, al, ops))?;
         let sh = tr.u64c(crate::translate::PT_MISS_SHIFT as u64);
         let k = e(tr.b.shift_right_logical(u64t, None, guest, sh))?;
-        let m = tr.u64c(crate::translate::PT_MISS_SLOTS - 1);
-        let k = e(tr.b.bitwise_and(u64t, None, k, m))?;
+        let k = e(tr.b.i_mul(u64t, None, k, mix))?;
+        let top = tr.u64c(64 - crate::translate::PT_MISS_SLOTS.trailing_zeros() as u64);
+        let k = e(tr.b.shift_right_logical(u64t, None, k, top))?;
         let three = tr.u64c(3);
         let k = e(tr.b.shift_left_logical(u64t, None, k, three))?;
         let first = tr.u64c(crate::translate::PT_MISSES);
         let k = e(tr.b.i_add(u64t, None, k, first))?;
+        let floor = tr.u64c(crate::translate::PT_MISS_FLOOR);
+        let boolt = tr.t.bool_;
+        let named = e(tr.b.u_greater_than_equal(boolt, None, guest, floor))?;
+        let none = tr.u64c(crate::translate::PT_MISS_NONE);
+        let k = e(tr.b.select(u64t, None, named, k, none))?;
         let sa = e(tr.b.i_add(u64t, None, fb, k))?;
         let sp = e(tr.b.convert_u_to_ptr(p64, None, sa))?;
         let (ma, ops) = aligned(8);

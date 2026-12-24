@@ -788,6 +788,17 @@ pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
 pub const PT_MISSES: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
+/// Byte offset into the feedback words of the odd u64 that deals the blocks out to the slots
+/// ([`miss_slot`]): another one each time the runtime takes the slots. By the address's own bits,
+/// two blocks that met in a slot met there for good, and one read a million times a frame hid the
+/// other: a table of addresses not imported yet reads as zeros, the program then reads at those
+/// zeros, and the table's page was never named.
+pub const PT_MISS_MIX: u64 = 16;
+/// Byte offset into the feedback words of a u64 nobody reads: reads below [`PT_MISS_FLOOR`].
+pub const PT_MISS_NONE: u64 = 24;
+/// No title has memory below: a zero base and a 32-bit offset. Such reads are counted, but take no
+/// slot.
+pub const PT_MISS_FLOOR: u64 = 1 << 32;
 /// `Spec::ps_input_addr` beside the register's bits: SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS, so the
 /// front-face input (bit 12) reads 0xFFFFFFFF for a front face and 0 for a back face, rather than
 /// +1.0 and -1.0. Programs test it as an integer then (`v_cmp_eq_u32 0`: back).
@@ -795,6 +806,12 @@ pub const PS_FRONT_FACE_ALL_BITS: u32 = 1 << 30;
 
 /// What a slot is picked by: the address's 64 KiB block.
 pub const PT_MISS_SHIFT: u32 = 16;
+
+/// The slot of a read at `guest` while the feedback words hold `mix` (what `report_miss` computes);
+/// None below [`PT_MISS_FLOOR`].
+pub fn miss_slot(guest: u64, mix: u64) -> Option<u64> {
+    (guest >= PT_MISS_FLOOR).then(|| (guest >> PT_MISS_SHIFT).wrapping_mul(mix) >> (64 - PT_MISS_SLOTS.trailing_zeros()))
+}
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the
@@ -5385,9 +5402,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if code.is_empty() {
         return Err("empty program".into());
     }
-    if !spec.addresses && (spec.gpu_loads != 0
-        || spec.gpu_res != 0 && (spec.pt_linear || !cfg!(target_os = "macos")))
-    {
+    // (GPU-resolved buffers without addresses take their V# from a draw-time snapshot in the
+    // address block, `mem::paging::rt_vsharp`; not with front end 2's mirror.)
+    if !spec.addresses && (spec.gpu_loads != 0 || spec.gpu_res != 0 && spec.pt_linear) {
         return Err("GPU-resolved chains need device addresses (`Spec::addresses`)".into());
     }
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
@@ -11389,6 +11406,27 @@ pub(crate) mod tests {
         assert_eq!(hooks(&more).1, Vec::<u64>::new());
         // No such access at all.
         assert_eq!(hooks(&[0xbf81_0000]), (false, Vec::new()));
+    }
+
+    /// A GPU-resolved buffer (`Spec::gpu_res`) of a stage without device addresses: a user-data
+    /// V# read through the page table from its draw-time snapshot, with no descriptor (a table
+    /// whose range goes on past a hole in the guest's mappings).
+    #[test]
+    fn a_gpu_resolved_buffer_needs_no_addresses() {
+        // s_buffer_load_dwordx2 s[8:9], s[4:7], 0x10; s_endpgm (the V# in user SGPRs 4-7).
+        let code = crate::decode_program(&[0xf4240202, 0xfa000010, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.resources.len(), 1, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        let bound = translate(&code, &plan, &spec).unwrap();
+        assert!(bound.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(0))));
+        spec.gpu_res = 1;
+        let paged = translate(&code, &plan, &spec).unwrap();
+        assert!(paged.bindings.iter().all(|b| !matches!(b.kind, BindingKind::Buffer(0))), "{:?}", paged.bindings.iter().map(|b| b.kind).collect::<Vec<_>>());
+        spec.pt_linear = true;
+        assert!(translate(&code, &plan, &spec).is_err(), "front end 2's mirror needs addresses");
     }
 
     /// An s_buffer_load through a V# built when the program runs (from a lane's value) gets no
