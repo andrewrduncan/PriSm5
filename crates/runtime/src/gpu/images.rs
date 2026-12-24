@@ -3585,14 +3585,16 @@ pub fn card_write_back_line() -> String {
 /// still hash as when it became the GPU's (else the CPU, or anyone, wrote them since, and they
 /// are newer than its content).
 fn write_back_refused(newer: bool, kind: bool, bytes: u64, same: bool) -> Option<usize> {
-    if newer {
-        Some(2)
-    } else if !same {
-        Some(6)
-    } else if !kind {
+    // (Kind and size first: the other two counts then name only images that could have been
+    // written back.)
+    if !kind {
         Some(3)
     } else if bytes > WRITE_BACK_MAX {
         Some(4)
+    } else if newer {
+        Some(2)
+    } else if !same {
+        Some(6)
     } else {
         None
     }
@@ -3724,6 +3726,8 @@ mod card_write_back_tests {
         assert_eq!(write_back_refused(true, true, 1448, true), Some(2));
         assert_eq!(write_back_refused(false, true, 1448, false), Some(6), "the CPU wrote its bytes since: they stay");
         assert_eq!(write_back_refused(false, false, 1448, true), Some(3));
+        assert_eq!(write_back_refused(true, false, 1448, false), Some(3), "no T#: counted as such, not as newer or changed");
+        assert_eq!(write_back_refused(true, true, WRITE_BACK_MAX + 1, false), Some(4));
         assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX + 1, true), Some(4));
         assert_eq!(write_back_refused(false, true, WRITE_BACK_MAX, true), None);
     }
@@ -14191,6 +14195,8 @@ impl Images {
                 index.insert(k.base, img.native_overlap_span(), k);
             }
             self.index_owned(k);
+            // (A target made before its T# was known: its baseline now, over its exact range.)
+            self.note_card_bytes(k);
         }
     }
 
@@ -14922,7 +14928,9 @@ impl Images {
     /// The guest range a GPU-written image's content goes back to (its T#'s guest size, else its
     /// span), when `CARD_HASH_MAX` covers it and it is readable.
     fn card_range(img: &Image) -> Option<(u64, u64)> {
-        let len = img.layout.and_then(|t| guest_size(&t)).unwrap_or(if img.span > 0 { img.span } else { img.bytes });
+        // (Its T#'s guest size only: the memory's allocation size reaches past it into memory
+        // the title writes, which made every such baseline 'changed'.)
+        let len = img.layout.and_then(|t| guest_size(&t)).unwrap_or(0);
         (len > 0 && len <= CARD_HASH_MAX && crate::mem::host_readable(img.key.base, len)).then_some((img.key.base, len))
     }
 
@@ -14954,7 +14962,8 @@ impl Images {
         // over any of it, whose bytes are the CPU's now even where they hash as the baseline did
         // (a title streaming the same texture back into a pool address).)
         let newer = self.map.values().any(|o| {
-            let o_end = o.key.base + o.span.max(o.bytes).max(1);
+            // (Another's extent: its T#'s guest size where known, else an upper bound.)
+            let o_end = o.key.base + o.layout.and_then(|t| guest_size(&t)).unwrap_or(o.span.max(o.bytes)).max(1);
             something_newer(o.gpu_written, o.key.base, o_end, o.used.last_drawn().unwrap_or(0), k.base, end, mine)
         });
         let t = img.layout.filter(|t| Self::key_of(t) == Some(k));
@@ -14966,7 +14975,17 @@ impl Images {
         let range = Self::card_range(img);
         let same = bytes_unchanged(base_line, k.base, range.map(|r| r.1));
         if let Some(why) = write_back_refused(newer, kind, bytes, same) {
-            CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
+            // (The first 8 of each reason that could have been written back but for it, named.)
+            if (why == 2 || why == 6) && CARD_WRITE_BACKS[why].fetch_add(1, Relaxed) < 8 {
+                crate::info!(
+                    "images: {:#x} {}x{} {:?}, written by the GPU, dropped without a write-back: {}{}",
+                    k.base, k.width, k.height, k.format,
+                    if why == 2 { "something newer over it" } else { "its guest bytes changed since it became the GPU's" },
+                    if why == 6 && base_line.is_none() { " (no baseline taken)" } else { "" }
+                );
+            } else if why != 2 && why != 6 {
+                CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
+            }
             return;
         }
         let t = t.unwrap();
