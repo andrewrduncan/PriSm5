@@ -2426,6 +2426,21 @@ pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// Indirect draws and dispatches left out because their arguments (or a multi-draw's count)
+/// were not mapped when they were read (`args_readable`).
+pub static UNMAPPED_ARGS: AtomicU64 = AtomicU64::new(0);
+
+/// `guest_readable` for the arguments of the indirect command `what`: no is counted
+/// (`UNMAPPED_ARGS`, in the gpu totals) and the first ten are logged, as the command is
+/// left out and nothing else shows it.
+fn args_readable(a: u64, len: u64, what: &str, queue: &str) -> bool {
+    let there = guest_readable(a, len);
+    if !there && UNMAPPED_ARGS.fetch_add(1, Ordering::Relaxed) < 10 {
+        crate::warn!("gpu[{queue}]: {what} at {a:#x} not mapped (left out; the first ten are logged)");
+    }
+    there
+}
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
 /// for drawing no index (`empty_index_args`), of those found to draw at the flip's end
@@ -7280,7 +7295,7 @@ impl Cp {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
             self.sync_reads(&[(ca, 4)]);
-            let mem = if guest_readable(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
+            let mem = if args_readable(ca, 4, "a multi-draw's count", &self.name) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
         }
@@ -7309,7 +7324,7 @@ impl Cp {
         let (mut drawn, mut outcome) = (0u32, String::new());
         for i in 0..count.min(1 << 16) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
-            if !guest_readable(a, rec) {
+            if !args_readable(a, rec, "a multi-draw's arguments", &self.name) {
                 break;
             }
             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), if indexed { rd32(a + 16) } else { 0 }] };
@@ -8255,14 +8270,14 @@ impl Cp {
                         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
                         // (Mapped now: a title may have unmapped them. The answer is remembered by
                         // the thread until the mappings change, `mem::readable_span`.)
-                        let args = if !indexed && guest_readable(a, 16) {
+                        let args = if !indexed && args_readable(a, 16, "DRAW_INDIRECT arguments", &self.name) {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12)] };
                             self.ir_record(a, [w[0], w[1], w[2], w[3], 0]);
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
                             Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu: None }, w[2], w[3]))
-                        } else if let Some(w) = (indexed && guest_readable(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
+                        } else if let Some(w) = (indexed && args_readable(a, 20, "DRAW_INDEX_INDIRECT arguments", &self.name)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             self.ir_record(a, w);
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
@@ -8509,10 +8524,7 @@ impl Cp {
                         self.sync_reads(&[(a, 12)]);
                         // (Mapped now, not only in the guest's range: a title unmapped them while a
                         // capture held this queue back, and the read ended the program.)
-                        let there = guest_readable(a, 12);
-                        if !there {
-                            crate::warn!("gpu[{}]: DISPATCH_INDIRECT arguments at {a:#x} not mapped (dispatch skipped)", self.name);
-                        }
+                        let there = args_readable(a, 12, "DISPATCH_INDIRECT arguments", &self.name);
                         if there {
                             let g = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8)] };
                             // Group counts no dispatch has (over 2^32 groups in all): words

@@ -4531,7 +4531,8 @@ pub fn status_ex(with_stacks: bool) -> String {
         cp::PROMISED.load(Ordering::Relaxed),
         exec::FOREIGN_WAITS.load(Ordering::Relaxed),
         format!(
-            "; {} read-only buffers bound as snapshots of guest memory taken anew ({} of them tiny ones: the copy kernel's inputs, and others nothing else placed){}",
+            "; {} indirect commands left out, their arguments not mapped; {} read-only buffers bound as snapshots of guest memory taken anew ({} of them tiny ones: the copy kernel's inputs, and others nothing else placed){}",
+            cp::UNMAPPED_ARGS.load(Ordering::Relaxed),
             exec::TINY_SNAPS.load(Ordering::Relaxed),
             exec::TINY_BOUND.load(Ordering::Relaxed),
             if exec::UPLOAD_HAZARDS[2].load(Ordering::Relaxed) > 0 || exec::SUBMIT_HAZARDS[0].load(Ordering::Relaxed) > 0 {
