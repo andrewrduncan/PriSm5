@@ -13411,6 +13411,31 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
         first,
         last
     ));
+    // The tree's header is the V#'s base (Ratchet's walk: base = header, count = header +0x60):
+    // its words +0x58..+0x64 as guest memory has them now beside what the program was handed in
+    // s[k:k+3], the record at the index read past the count, and whether an unfinished batch
+    // writes the header or that record now.
+    let word = |a: u64| super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) });
+    let hdr: Vec<String> = (0..4u64).map(|w| word(v.base + 0x58 + 4 * w).map_or("unmapped".into(), |x| format!("{x:#x}"))).collect();
+    let past = if idx >= 0 && idx as u64 >= v.num_records as u64 {
+        let a = v.base + idx as u64 * stride;
+        let r: Vec<String> = (0..stride / 4).map(|w| word(a + 4 * w).map_or("unmapped".into(), |x| format!("{x:#x}"))).collect();
+        format!("[{}]", r.join(", "))
+    } else {
+        "-".into()
+    };
+    let busy = |a: u64, len: u64| INFLIGHT.latest(&[(a, len)]).map_or("none".to_string(), |s| format!("batch {s}"));
+    out.push_str(&format!(
+        "; header +0x58..+0x64 now [{}], handed [{:#x}, {:#x}, {:#x}, {:#x}]; the record at the index past the count now {past}; unfinished writer of the header {}, of that record {} (done {})",
+        hdr.join(", "),
+        sgprs[k],
+        sgprs[k + 1],
+        sgprs[k + 2],
+        sgprs[k + 3],
+        busy(v.base, 0x100),
+        busy(v.base + (idx.max(0) as u64) * stride, stride),
+        done_seq()
+    ));
     Some(out)
 }
 
