@@ -1403,6 +1403,9 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         mbi.base, mbi.size, mbi.state, mbi.protect
                     );
                 }
+                if crate::mem::note_left_out(addr) {
+                    let _ = writeln!(r, "  the address lies in a window left out of the guest range: other memory of this process was there at the start");
+                }
                 match crate::mem::MEM.try_lock() {
                     Some(m) => match m.find(addr) {
                         Some(v) => {

@@ -24,6 +24,12 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
         if let Some(a) = host_held_fixed(st, hint, size, align) {
             return Ok(a);
         }
+        // A window the host kept cannot be given, and the title named the address: refused here,
+        // whatever the kind (a reservation too), with nothing under the range unmapped.
+        if let Some(v) = st.vmas_over(hint, hint + size).find(|v| v.host_hole()) {
+            mem::note_left_out(v.start);
+            return Err(ENOMEM);
+        }
         if flags & MAP_NO_OVERWRITE != 0 {
             let mut a = hint;
             while a < hint + size {
@@ -67,7 +73,7 @@ fn host_held_fixed(st: &MemState, hint: u64, size: u64, align: u64) -> Option<u6
     if !cfg!(target_os = "macos") || !*ON.get_or_init(|| std::env::var("DS_FIXED_MOVE").is_ok_and(|v| v == "1")) {
         return None;
     }
-    let held = st.vmas.range(..hint + size).rev().take_while(|(_, v)| v.end() > hint).any(|(_, v)| v.kind == VmaKind::Reserved && v.name == ::platform::guestmem::HOST_HOLE_NAME);
+    let held = st.vmas.range(..hint + size).rev().take_while(|(_, v)| v.end() > hint).any(|(_, v)| v.host_hole());
     if !held {
         return None;
     }
@@ -481,4 +487,39 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize, mlock, munlock, mlockall, munlockall]);
     r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", kernel_map_flexible_heap as *const () as usize as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window the host kept is never handed out: not by a search, not at a hint, not at a fixed
+    /// address, and not after the title unmapped the range around it.
+    #[test]
+    fn a_left_out_window_is_never_handed_out() {
+        // (Far above what other tests map.)
+        let (hole, size) = (0x6E0_0000_0000u64, 0x400_0000u64);
+        let mut st = MEM.lock();
+        st.vmas.insert(hole, mem::Vma { start: hole, size, kind: VmaKind::Reserved, prot: 0, phys: 0, mtype: 0, name: ::platform::guestmem::HOST_HOLE_NAME.into(), slots: 0, off: 0, born: 0 });
+        let clear = |a: u64, n: u64| a + n <= hole || a >= hole + size;
+        for unmapped in [false, true] {
+            if unmapped {
+                st.unmap_range(hole - PAGE, hole + size + PAGE);
+                st.unmap_range(hole + PAGE, hole + 2 * PAGE);
+            }
+            for kind in [VmaKind::Reserved, VmaKind::Flexible, VmaKind::Direct] {
+                for hint in [hole - PAGE, hole, hole + 0x80_0000, hole + size - PAGE] {
+                    let a = choose_addr(&st, hint, 4 * PAGE, 0, 0, kind).unwrap();
+                    assert!(clear(a, 4 * PAGE), "{kind:?} hint {hint:#x} -> {a:#x}, unmapped {unmapped}");
+                    assert_eq!(choose_addr(&st, hint, 4 * PAGE, 0, MAP_FIXED, kind), Err(ENOMEM), "{kind:?} fixed {hint:#x}, unmapped {unmapped}");
+                    assert!(st.map(hint, 4 * PAGE, kind, 3, 0, 0, "test").is_err());
+                }
+                assert_eq!(choose_addr(&st, hole + size, PAGE, 0, MAP_FIXED, kind), Ok(hole + size));
+            }
+        }
+        let keys: Vec<u64> = st.vmas.range(hole..hole + size).map(|(k, _)| *k).collect();
+        for k in keys {
+            st.vmas.remove(&k);
+        }
+    }
 }

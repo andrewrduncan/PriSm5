@@ -1277,6 +1277,25 @@ fn mixed_hole(a: u64) -> bool {
     MIXED_HOLES[w / 64].load(std::sync::atomic::Ordering::Acquire) >> (w % 64) & 1 != 0
 }
 
+/// The title touched a window left out at the start, or asked for one by address: what the player
+/// is told if the game has to end (`fatal_text`).
+static LEFT_OUT_MISSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that the title needs the left-out window at `a`, if `a` lies in one.
+pub fn note_left_out(a: u64) -> bool {
+    let hole = mixed_hole(a);
+    if hole {
+        LEFT_OUT_MISSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    hole
+}
+
+/// Whether the title needed a window left out at the start (`note_left_out`).
+#[cfg(windows)]
+pub fn left_out_missed() -> bool {
+    LEFT_OUT_MISSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The mixed range claimed in pieces, one placeholder for each run of windows nothing holds yet,
 /// the windows other memory of the process holds left out (`MIXED_HOLES`). Memory that lands in the
 /// range between the look and the claim costs its own window too (`claim_by_halves`): until

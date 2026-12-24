@@ -470,6 +470,7 @@ fn fatal_text(code: u32, reason: &str) -> String {
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
         EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
         EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver: the game needs a Vulkan 1.3 graphics card.{log}"),
+        _ if mem::left_out_missed() => format!("Windows, a driver or another program had put memory where this game needs its own, so the game has to close.\n\nPlease start the game again. If it happens again, close programs that show something over games, and report it with the log.{log}"),
         _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
     }
 }
