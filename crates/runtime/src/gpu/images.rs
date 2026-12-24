@@ -3607,8 +3607,8 @@ struct SupersedeSpan {
     drawn: u64,
     used: u64,
     parts: bool,
-    /// The end of the image's own guest bytes (its T#'s size), where known; `end` is an upper
-    /// bound.
+    /// The end of bytes certainly the image's own (its T#'s guest size, else its packed texels);
+    /// `end` is an upper bound.
     exact: Option<u64>,
 }
 
@@ -14905,11 +14905,14 @@ impl Images {
         if v.len() < 2 {
             return Vec::new();
         }
-        // (Exact where its T# gives its guest size; the span otherwise, an upper bound.)
+        // (Its own bytes: its T#'s guest size; without a T#, a lower bound, its texels packed
+        // (width x height x layers x texel bytes; tiling only adds). Two lower bounds that
+        // overlap overlap for real. The span is an upper bound.)
         let spans: Vec<SupersedeSpan> = v
             .iter()
-            .map(|(b, e, _, i)| {
-                let own = i.layout.and_then(|t| guest_size(&t)).filter(|&n| n > 0);
+            .map(|(b, e, k, i)| {
+                let packed = (!is_compressed(k.format)).then(|| k.width as u64 * k.height as u64 * k.layers.max(1) as u64 * texel_bytes(k.format) as u64);
+                let own = i.layout.and_then(|t| guest_size(&t)).or(packed).filter(|&n| n > 0);
                 // (`end` the larger of the two, so that the sweeps meet every pair.)
                 SupersedeSpan { base: *b, end: (*e).max(own.map_or(0, |n| b + n)), drawn: i.used.last_drawn().unwrap_or(0), used: i.used.get(), parts: !i.gpu_parts.is_empty(), exact: own.map(|n| b + n) }
             })
