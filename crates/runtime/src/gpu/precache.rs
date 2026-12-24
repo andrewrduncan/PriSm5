@@ -353,7 +353,19 @@ pub fn shares(base: u64) -> bool {
 /// the batches after it bind too, and not one that has to be made again and again
 /// (`BigCopies`).
 pub fn big(base: u64, size: u64) -> bool {
-    size <= CHUNK && super::tune::share_outside_big() && shares(base) && BIG.lock().wanted((base, size), super::FRAMES.load(Ordering::Relaxed))
+    fits(base, size) && super::tune::share_outside_big() && shares(base) && BIG.lock().wanted((base, size), super::FRAMES.load(Ordering::Relaxed))
+}
+
+/// Whether [base, base+size) fits a chunk as it is copied: from a 16-byte boundary, in whole
+/// 256-byte blocks (`Cache::alloc`).
+fn fits(base: u64, size: u64) -> bool {
+    size <= CHUNK && ((base & 15) + size).next_multiple_of(256) <= CHUNK
+}
+
+/// No room for the copy of a buffer over `tune pre_max`: read in place for a while, not asked for
+/// by every batch.
+pub fn big_refused(base: u64, size: u64) {
+    BIG.lock().rest((base, size), super::FRAMES.load(Ordering::Relaxed));
 }
 
 /// The copy of a buffer over `tune pre_max` was made (`big`).
@@ -377,15 +389,22 @@ impl BigCopies {
         self.0.get(&k).is_none_or(|e| flip >= e.1)
     }
 
+    fn rest(&mut self, k: (u64, u64), flip: u64) {
+        self.room(k);
+        self.0.insert(k, (flip, flip + Self::REST));
+    }
+
     fn made(&mut self, k: (u64, u64), flip: u64) {
-        if self.0.len() >= Self::MOST && !self.0.contains_key(&k) {
-            self.0.retain(|_, e| flip.saturating_sub(e.0) < Self::REST);
-            if self.0.len() >= Self::MOST {
-                self.0.clear();
-            }
-        }
+        self.room(k);
         let soon = self.0.get(&k).is_some_and(|e| flip.saturating_sub(e.0) < Self::SOON);
         self.0.insert(k, (flip, if soon { flip + Self::REST } else { 0 }));
+    }
+
+    /// Room for one more: the list only saves copies, so a full one starts again.
+    fn room(&mut self, k: (u64, u64)) {
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&k) {
+            self.0.clear();
+        }
     }
 }
 
@@ -403,6 +422,9 @@ fn a_large_copy_made_again_at_once_is_read_in_place_for_a_while() {
     assert!(b.wanted(k, 101 + BigCopies::REST));
     b.made(k, 101 + BigCopies::REST);
     assert!(b.wanted(k, 102 + BigCopies::REST), "at rest since: one more try");
+    b.rest(k, 1000);
+    assert!(!b.wanted(k, 1001) && b.wanted(k, 1000 + BigCopies::REST), "no room: not asked for by every batch");
+    assert!(fits(0x802_0000_0000, CHUNK) && !fits(0x802_0000_0004, CHUNK) && !fits(0x802_0000_0000, CHUNK + 4) && !fits(4, u64::MAX));
     for i in 0..2 * BigCopies::MOST as u64 {
         b.made((i << 25, 9 << 20), 500);
     }
