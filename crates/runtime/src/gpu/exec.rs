@@ -16112,8 +16112,11 @@ pub static MEMO_GEN_MISS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The placement memo's answers across batches (`tune place_across`): [answered, an entry of an
 /// earlier batch turned away because the wanted view differed, the mappings changed, its words were
 /// invalidated since (or it has no generations), its mirror pages are not backed now, the batch it
-/// came from was before a discard; checked (`place_across` 2), of them placed differently].
-pub static PLACE_ACROSS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// came from was before a discard; checked (`place_across` 2), of them placed at another address,
+/// and of them those whose full placement had work the answer would have skipped: takes or uploads
+/// in front end 2's check, uploads (copies) into the batch, a CPU wait raised, the batch ordered
+/// behind a CP write (each must stay 0 for the answers to be right)].
+pub static PLACE_ACROSS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 #[cfg(test)]
 #[test]
@@ -16135,8 +16138,8 @@ fn place_across_line() -> String {
         return String::new();
     }
     format!(
-        "    placement answers across batches (`tune place_across`): {} answered; an earlier batch's entry turned away: view {}, mappings {}, words invalidated or none kept {}, not backed {}, before a discard {}; checked {}, placed differently {}\n",
-        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+        "    placement answers across batches (`tune place_across`): {} answered; an earlier batch's entry turned away: view {}, mappings {}, words invalidated or none kept {}, not backed {}, before a discard {}; checked {}, placed elsewhere {}, with work the answer skipped: check with takes or uploads {}, uploads {}, CPU wait {}, ordered behind a CP write {}\n",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]
     )
 }
 
@@ -21569,12 +21572,25 @@ impl Exec {
                     match across_ok(&m, want, map_gen, memo_gens(base, size), self.across_floor) {
                         Ok(()) => {
                             if across >= 2 {
+                                // (Checked: the full placement as well, with what it did that the
+                                // answer would have skipped: the content, not only the address.)
+                                let (ups, wait, behind) = (self.fe2_up.len(), self.cpu_wait, self.submit_after);
                                 let full = self.fe2_place_timed(base, size, written);
+                                let work = [super::fe2::last_fine() == 2, self.fe2_up.len() > ups, self.cpu_wait > wait, self.submit_after > behind];
                                 PLACE_ACROSS[6].fetch_add(1, Ordering::Relaxed);
-                                if full != Some(m.result) {
-                                    let n = PLACE_ACROSS[7].fetch_add(1, Ordering::Relaxed);
-                                    if n < 20 {
-                                        crate::info!("gpu[{}]: placement across batches: {base:#x}+{size:#x} answered {:x?} (batch {}), placed {full:x?} (batch {})", self.name, m.result, m.batch, self.batch_count);
+                                let elsewhere = full != Some(m.result);
+                                if elsewhere {
+                                    PLACE_ACROSS[7].fetch_add(1, Ordering::Relaxed);
+                                }
+                                for (i, &w) in work.iter().enumerate() {
+                                    if w {
+                                        PLACE_ACROSS[8 + i].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                if elsewhere || work.iter().any(|&w| w) {
+                                    static LOGGED: AtomicU64 = AtomicU64::new(0);
+                                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                                        crate::info!("gpu[{}]: placement across batches: {base:#x}+{size:#x} answered {:x?} (batch {}), placed {full:x?} (batch {}); full placement's work [check, uploads, CPU wait, CP order] {work:?}", self.name, m.result, m.batch, self.batch_count);
                                     }
                                 }
                             }
