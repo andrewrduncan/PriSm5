@@ -1429,6 +1429,8 @@ impl<'a> Reader<'a> {
     /// stands while every word it was made from does (`RecordPicks`).
     fn record_picks(&mut self, id: (u64, u32), l: &'a rdna::analysis::BufLoad, user: &[u32]) -> Vec<u32> {
         use std::sync::atomic::Ordering::Relaxed;
+        let lap = prep_laps_on();
+        let c0 = if lap { crate::hostarch::cycles() } else { 0 };
         let len = rdna::translate::IMAGE_TABLE_LEN as usize;
         let n = self.record_count(l, user).min(RECORDS);
         let mut env = RecordReader { rd: self, user, record: 0, leaves: Vec::new(), records: Vec::new() };
@@ -1442,6 +1444,10 @@ impl<'a> Reader<'a> {
             h.finish()
         });
         PICK_STATS[0].fetch_add(1, Relaxed);
+        let c1 = if lap { crate::hostarch::cycles() } else { 0 };
+        if lap {
+            PICK_LAPS[0].fetch_add(c1.wrapping_sub(c0), Relaxed);
+        }
         if let Some(k) = &key {
             let known = picks_get(hash).filter(|m| m.key == *k).and_then(|m| {
                 if !env.rd.picks_unchanged(&m) {
@@ -1456,11 +1462,15 @@ impl<'a> Reader<'a> {
                 }
                 Some(m.picks.clone())
             });
+            if lap {
+                PICK_LAPS[1].fetch_add(crate::hostarch::cycles().wrapping_sub(c1), Relaxed);
+            }
             if let Some(p) = known {
                 PICK_STATS[1].fetch_add(1, Relaxed);
                 return p;
             }
         }
+        let c2 = if lap { crate::hostarch::cycles() } else { 0 };
         PICK_STATS[3].fetch_add(n as u64, Relaxed);
         if key.is_none() {
             PICK_STATS[4].fetch_add(1, Relaxed);
@@ -1483,9 +1493,16 @@ impl<'a> Reader<'a> {
                 v.insert(i, at);
             }
         }
+        let c3 = if lap { crate::hostarch::cycles() } else { 0 };
+        if lap {
+            PICK_LAPS[2].fetch_add(c3.wrapping_sub(c2), Relaxed);
+        }
         let whole = self.unread.len() == before.2;
         let reads = std::mem::replace(&mut self.reads, before.0);
         let words = std::mem::replace(&mut self.words, before.1);
+        if lap {
+            PICK_LAPS[5].fetch_add(words.len() as u64, Relaxed);
+        }
         self.reads.extend_from_slice(&reads);
         self.words.extend_from_slice(&words);
         match &mut self.walked {
@@ -1498,6 +1515,10 @@ impl<'a> Reader<'a> {
         if let Some(key) = key.filter(|_| whole) {
             let runs = read_runs(&reads);
             picks_put(hash, RecordPicks { key, reads, words, runs, picks: v.clone() });
+        }
+        if lap {
+            PICK_LAPS[3].fetch_add(crate::hostarch::cycles().wrapping_sub(c3), Relaxed);
+            PICK_LAPS[4].fetch_add(1, Relaxed);
         }
         v
     }
@@ -2032,6 +2053,23 @@ fn each_word_once(reads: &[(u64, u64)], words: &[u32]) -> Option<(Vec<(u64, u64)
 static PICK_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Status line of `RecordPicks`.
+/// `record_picks` by part while profiling (cycles): [the count, the key and its hash; the memo's
+/// lookup and check; the walk of the records; keeping the answer], the walks, and the words they read.
+static PICK_LAPS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `PICK_LAPS`' part of the record picks' line.
+fn pick_laps_part(asked: u64, walked_records: u64) -> String {
+    let v: Vec<u64> = PICK_LAPS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    if v[4] == 0 || asked == 0 {
+        return String::new();
+    }
+    let ns = |c: u64, n: u64| c as f64 * 1e9 / super::threadcpu::tsc_hz() / n.max(1) as f64;
+    format!(
+        "; by part (profiling): count and key {:.0} ns a table asked, the memo's check {:.0} ns a table asked, the walk {:.0} ns a walk ({:.0} ns a record), keeping it {:.0} ns a walk; {:.1} words read a record",
+        ns(v[0], asked), ns(v[1], asked), ns(v[2], v[4]), ns(v[2], walked_records), ns(v[3], v[4]), v[5] as f64 / walked_records.max(1) as f64
+    )
+}
+
 pub(crate) fn record_picks_line() -> String {
     let [asked, kept, changed, walked, keyless] = [0, 1, 2, 3, 4].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     if asked == 0 {
@@ -2042,7 +2080,7 @@ pub(crate) fn record_picks_line() -> String {
         let g = g.lock();
         (n + g.map.len(), b + g.bytes)
     });
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer{}\n", bytes >> 20, pick_laps_part(asked, walked))
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
