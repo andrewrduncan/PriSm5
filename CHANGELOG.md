@@ -42,6 +42,7 @@ Open **Settings > Updates**, choose the **Stable** channel and select **Check no
 
 ### The app
 
+- The mouse pointer hides while you play with a controller, and comes back when you move the mouse.
 - A progress bar shows a game starting, up to its first frame.
 - The Xbox Guide button opens the in-game panel on Windows, and you can choose which buttons open it.
 
