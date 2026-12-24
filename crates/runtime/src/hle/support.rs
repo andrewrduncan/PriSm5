@@ -273,6 +273,90 @@ pub fn set_trace_filter(list: &str) {
 // ---------------------------------------------------------------------------
 // Calling guest code from host code
 
+// u64 ds_call_guest(args: *const [u64; 6], addr)  [sysv64]
+// Calls the guest function with the frame pointer 0, as a guest thread's entry has it
+// (`thread::ds_guest_thread_call`): a title's walk over its saved frame pointers ends at the
+// callback's first frame and doesn't go on into the host's, where rbp holds any value. (The
+// unwind data goes by rsp for that reason.)
+#[cfg(target_arch = "x86_64")]
+macro_rules! call_guest_entry {
+    ($start:literal, $pushed:literal, $popped:literal, $end:literal) => {
+        std::arch::global_asm!(
+            ".globl ds_call_guest",
+            $start,
+            "ds_call_guest:",
+            "push rbp",
+            $pushed,
+            "mov r10, rdi",
+            "mov r11, rsi",
+            "mov rdi, [r10]",
+            "mov rsi, [r10+8]",
+            "mov rdx, [r10+16]",
+            "mov rcx, [r10+24]",
+            "mov r8, [r10+32]",
+            "mov r9, [r10+40]",
+            "xor eax, eax",
+            "xor ebp, ebp",
+            "call r11",
+            "pop rbp",
+            $popped,
+            "ret",
+            $end,
+        );
+    };
+}
+#[cfg(all(target_arch = "x86_64", windows))]
+call_guest_entry!(".seh_proc ds_call_guest", ".seh_pushreg rbp\n.seh_endprologue", "", ".seh_endproc");
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+call_guest_entry!("", ".cfi_startproc\n.cfi_def_cfa_offset 16\n.cfi_offset rbp, -16", ".cfi_def_cfa_offset 8", ".cfi_endproc");
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "sysv64" {
+    #[cfg_attr(target_os = "macos", link_name = "\x01ds_call_guest")]
+    fn ds_call_guest(args: *const [u64; 6], addr: u64) -> u64;
+}
+// (No title callbacks without title code.)
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn ds_call_guest(_args: *const [u64; 6], _addr: u64) -> u64 {
+    crate::hostarch::no_title_code("a title callback")
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod call_guest_tests {
+    // [sysv64] The frame pointer it was entered with * 2, plus its six arguments, each by its place.
+    std::arch::global_asm!(
+        "ds_test_callback:",
+        "lea rax, [rbp*2]",
+        "add rax, rdi",
+        "lea rax, [rax+rsi*2]",
+        "lea rax, [rax+rdx*4]",
+        "lea rax, [rax+rcx*8]",
+        "shl r8, 4",
+        "add rax, r8",
+        "shl r9, 5",
+        "add rax, r9",
+        "ret",
+    );
+    unsafe extern "sysv64" {
+        #[cfg_attr(target_os = "macos", link_name = "\x01ds_test_callback")]
+        fn ds_test_callback();
+    }
+
+    /// A callback finds no caller's frame, its six arguments arrive, ours is back afterwards.
+    #[test]
+    fn a_callback_starts_the_chain_of_frames() {
+        fn frame_pointer() -> u64 {
+            let r: u64;
+            unsafe { std::arch::asm!("mov {}, rbp", out(reg) r, options(nomem, nostack)) };
+            r
+        }
+        let before = frame_pointer();
+        let got = unsafe { super::ds_call_guest(&[1; 6], ds_test_callback as *const () as u64) };
+        assert_eq!(got, 63);
+        assert_eq!(frame_pointer(), before);
+    }
+}
+
 /// Calls a guest function with up to 6 integer arguments (System V ABI).
 pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
     // Native arm64: through the translation (fibers' own stacks not yet).
@@ -285,11 +369,12 @@ pub unsafe fn call_guest(addr: u64, args: &[u64]) -> u64 {
     }
     #[allow(unreachable_code)]
     unsafe {
-        type F6 = guest_ty!(unsafe fn(u64, u64, u64, u64, u64, u64) -> u64);
-        let f: F6 = std::mem::transmute(addr as usize);
-        let g = |i: usize| args.get(i).copied().unwrap_or(0);
+        let mut a = [0u64; 6];
+        for (to, from) in a.iter_mut().zip(args) {
+            *to = *from;
+        }
         let depth = crate::hle::kernel::guest_exception::guest_call_begin();
-        let r = libs::fiber::guest_callback(|| f(g(0), g(1), g(2), g(3), g(4), g(5)));
+        let r = libs::fiber::guest_callback(|| ds_call_guest(&a, addr));
         crate::hle::kernel::guest_exception::guest_call_end(depth);
         r
     }
