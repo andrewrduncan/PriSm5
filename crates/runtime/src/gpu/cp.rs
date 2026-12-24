@@ -561,6 +561,19 @@ fn the_main_chunk_takes_its_share_of_the_cost_not_of_the_count() {
     // Not measured, or too short.
     assert_eq!(cost_main(&[f32::NAN; 32], 32, 3, 1.0, 2), None);
     assert_eq!(cost_main(&[1.0; 6], 6, 3, 1.0, 2), None);
+    // R2: costs measured in an earlier frame whose run had its commands in another order (the
+    // dear ones last now): the cut is a worse guess, never an invalid one; every chunk keeps
+    // its minimum and the workers' cuts still fit after it.
+    let mut late = vec![1.0f32; 24];
+    late.extend(std::iter::repeat(100.0).take(8));
+    for costs in [&costs, &late] {
+        let main = cost_main(costs, 32, 3, 1.0, 2).unwrap();
+        assert!((2..=26).contains(&main));
+        let firsts = cost_firsts(costs, main, 32, 3, 2).unwrap();
+        assert_eq!(firsts[0], main);
+        assert!(firsts.windows(2).all(|w| w[1] >= w[0] + 2) && 32 - firsts[2] >= 2);
+    }
+    assert_eq!(cost_main(&late, 32, 3, 1.0, 2), Some(25), "cheap ones first, then one dear one: its share");
 }
 
 fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> Option<Vec<usize>> {
