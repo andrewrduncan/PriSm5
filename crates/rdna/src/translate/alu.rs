@@ -3333,15 +3333,14 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             uout(tr, &v, r)?;
         }
         "v_pack_b32_f16" => {
+            // A bit move, always in integers: the halves are kept as they are (the titles' float
+            // mode keeps f16 denormals; no neg/abs is applied here). Through the device's half
+            // type they were not: titles pack 16-bit integers with it (Madden 27's sun shadow
+            // pass packs a pixel's x and y for an a16 image_load), and below 1024 those are f16
+            // denormals, which Metal (through SPIRV-Cross) flushed to zero. Every pixel then
+            // read the scene depth of row 0, and whole views lost their sunlight.
             let a = usrc(tr, ins, &v, 0)?;
             let b = usrc(tr, ins, &v, 1)?;
-            let h = f16_ty(tr);
-            if h != f {
-                let a = half_as(tr, h, a, v.opsel & 1 != 0)?;
-                let b = half_as(tr, h, b, v.opsel & 2 != 0)?;
-                let r = halves_to_u(tr, h, a, b)?;
-                return uout(tr, &v, r);
-            }
             let k16 = tr.u(16);
             let m = tr.u(0xFFFF);
             let a = if v.opsel & 1 != 0 { e(tr.b.shift_right_logical(u, None, a, k16))? } else { a };
