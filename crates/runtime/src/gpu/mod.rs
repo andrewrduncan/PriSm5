@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 238] = [
+    static ALL: [Tunable; 239] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -290,6 +290,7 @@ pub mod tune {
         Tunable { name: "tr_set", env: "DS_TR_SET", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -793,6 +794,7 @@ pub mod tune {
     const TR_SET: usize = 235;
     const FEED_BY: usize = 236;
     const CHAIN_NUMBERS: usize = 237;
+    const CHAIN_STATS: usize = 238;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -813,6 +815,14 @@ pub mod tune {
     #[inline]
     pub fn chain_numbers() -> u64 {
         get(CHAIN_NUMBERS)
+    }
+
+    /// Diagnosis: a numbered chain's first evaluation in a stage preparation counted against the
+    /// value it had the last time (`shaders::chain_stats_note`; the profile report's chain line):
+    /// how much of that work gives what it gave before. 0 off, 1 on. Live.
+    #[inline]
+    pub fn chain_stats() -> u64 {
+        get(CHAIN_STATS)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1146,6 +1156,7 @@ pub mod tune {
         assert_eq!(ALL[TR_SET].name, "tr_set");
         assert_eq!(ALL[FEED_BY].name, "feed_by");
         assert_eq!(ALL[CHAIN_NUMBERS].name, "chain_numbers");
+        assert_eq!(ALL[CHAIN_STATS].name, "chain_stats");
     }
 
     #[cfg(test)]
@@ -4250,6 +4261,7 @@ pub fn start_profiler() {
 
 /// Clears the samples and dispatch timings (`profile reset` control command).
 pub fn reset_profile() {
+    shaders::chain_stats_reset();
     #[cfg(gpu_metal)]
     exec::draw::reset_draw_cache_stats();
     crate::displayclock::reset_cadence();
