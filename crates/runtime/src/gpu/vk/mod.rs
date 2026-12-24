@@ -3604,6 +3604,7 @@ impl Ctx {
                 self.device.free_tracked(mem, None);
                 return Err(format!("bind imported buffer: {e}"));
             }
+            hostmem::note_bound(buf, mem, 0, size, ht, usage);
             let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
             Ok((buf, mem, va))
         }

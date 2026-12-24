@@ -389,6 +389,7 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
             c.device.destroy_buffer(buf, None);
             return Err(format!("bind a window into its dma-buf chunk: {e}"));
         }
+        super::note_bound(buf, ch.mem, offset, size, vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, usage);
         ch.refs += 1;
         let mem = ch.mem;
         drop(g);
@@ -767,6 +768,7 @@ fn import_dmabuf(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
             c.device.free_tracked(mem, None);
             return Err(format!("bind imported dma-buf: {e}"));
         }
+        super::note_bound(buf, mem, 0, size, ht, usage);
         let va = if c.device_addresses { c.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
         Ok((buf, mem, va))
     }

@@ -67,9 +67,136 @@ pub fn import(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Impo
     c.import_host_pointer(ptr, size, usage)
 }
 
+// --- Pieces of a window ---------------------------------------------------------------------
+//
+// A window whose guest pages changed in part keeps its other pages: they become buffers of their
+// own bound into the window's memory at their offsets (`sub_buffer`), so their GPU addresses, and
+// the guest page table's entries for them, stay what they were. Only the changed pages are
+// imported again (`exec::revalidate_spans`). Each import buffer's binding is recorded here
+// (`note_bound`), and the memory is freed with the last buffer bound into it (`release_shared`).
+
+/// How an import buffer is bound: its memory, the offset into it, its size, the external handle
+/// type and usage it was made with.
+#[derive(Clone, Copy)]
+struct Bound {
+    mem: u64,
+    offset: u64,
+    size: u64,
+    handle: vk::ExternalMemoryHandleTypeFlags,
+    usage: vk::BufferUsageFlags,
+}
+
+static BOUND: parking_lot::Mutex<Option<std::collections::HashMap<u64, Bound>>> = parking_lot::Mutex::new(None);
+
+/// Memory objects with pieces (`sub_buffer`): by memory, the buffers bound into it (the window it
+/// was imported with among them; each holds it, `release_shared`) and its whole size (what
+/// freeing the last of them gives back: `piece_group`).
+static SUB_REFS: parking_lot::Mutex<Option<std::collections::HashMap<u64, Holds>>> = parking_lot::Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Holds {
+    buffers: u64,
+    size: u64,
+}
+
+/// Records how import buffer `buf` is bound (`sub_buffer` reads it).
+pub(crate) fn note_bound(buf: vk::Buffer, mem: vk::DeviceMemory, offset: u64, size: u64, handle: vk::ExternalMemoryHandleTypeFlags, usage: vk::BufferUsageFlags) {
+    let b = Bound { mem: vk::Handle::as_raw(mem), offset, size, handle, usage };
+    BOUND.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(buf), b);
+}
+
+/// Forgets `buf`'s binding (it is being destroyed).
+pub(crate) fn forget_bound(buf: vk::Buffer) {
+    if let Some(m) = BOUND.lock().as_mut() {
+        m.remove(&vk::Handle::as_raw(buf));
+    }
+}
+
+/// [offset, offset+size) of import buffer `parent` as a buffer of its own, bound into the same
+/// memory: the same pages at the same GPU addresses. Its memory is then held until this buffer
+/// too is freed. Refused for a buffer not recorded (`note_bound`: a sparse window, a backend
+/// that does not record), a range outside it, or an offset the device cannot bind at.
+pub fn sub_buffer(c: &Ctx, parent: vk::Buffer, offset: u64, size: u64) -> Imported {
+    let Some(b) = BOUND.lock().as_ref().and_then(|m| m.get(&vk::Handle::as_raw(parent)).copied()) else {
+        return Err("not a recorded import buffer".into());
+    };
+    if size == 0 || offset.checked_add(size).is_none_or(|e| e > b.size) {
+        return Err(format!("{offset:#x}+{size:#x} outside the window's {:#x} bytes", b.size));
+    }
+    let mem: vk::DeviceMemory = vk::Handle::from_raw(b.mem);
+    let at = b.offset + offset;
+    unsafe {
+        let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(b.handle);
+        let bi = c.shared(vk::BufferCreateInfo::default().size(size).usage(b.usage)).push_next(&mut ebi);
+        let buf = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        let req = c.device.get_buffer_memory_requirements(buf);
+        if at % req.alignment.max(1) != 0 || req.size > b.size - offset {
+            c.device.destroy_buffer(buf, None);
+            return Err(format!("offset {at:#x} or size {:#x} not bindable (alignment {:#x})", req.size, req.alignment));
+        }
+        if let Err(e) = c.device.bind_buffer_memory(buf, mem, at) {
+            c.device.destroy_buffer(buf, None);
+            return Err(format!("bind a piece into its window's memory: {e}"));
+        }
+        // (The first piece: the window's own buffer holds it too; its whole size is the window's,
+        // bound at its start.)
+        hold_piece(SUB_REFS.lock().get_or_insert_with(Default::default), b.mem, b.offset + b.size);
+        note_bound(buf, mem, at, size, b.handle, b.usage);
+        let va = if c.device_addresses { c.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
+        Ok((buf, mem, va))
+    }
+}
+
+/// One more buffer bound into `mem` (`sub_buffer`): the first piece makes two holders.
+fn hold_piece(refs: &mut std::collections::HashMap<u64, Holds>, mem: u64, size: u64) {
+    refs.entry(mem).or_insert(Holds { buffers: 1, size }).buffers += 1;
+}
+
+/// A buffer of `mem` freed: true while others still hold the memory (it stays); false for the
+/// last (freed now) or a memory without pieces.
+fn release_piece(refs: &mut std::collections::HashMap<u64, Holds>, mem: u64) -> bool {
+    let Some(h) = refs.get_mut(&mem) else { return false };
+    h.buffers -= 1;
+    if h.buffers > 0 {
+        return true;
+    }
+    refs.remove(&mem);
+    false
+}
+
+/// The memory a window with pieces shares with them, as `shared_memory` names one: (an identity,
+/// the bytes freeing the last of them gives back). None for a memory without pieces. Eviction
+/// sums windows by these (`exec::by_chunk`): a piece alone frees nothing while the others live.
+pub fn piece_group(mem: vk::DeviceMemory) -> Option<(u64, u64)> {
+    let raw = vk::Handle::as_raw(mem);
+    SUB_REFS.lock().as_ref()?.get(&raw).map(|h| (raw, h.size))
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_memory_is_freed_with_its_last_buffer() {
+    let mut refs = std::collections::HashMap::new();
+    // A window of 96 MiB and two pieces of it: three buffers over one memory.
+    hold_piece(&mut refs, 7, 96 << 20);
+    hold_piece(&mut refs, 7, 96 << 20);
+    assert_eq!(refs[&7], Holds { buffers: 3, size: 96 << 20 });
+    assert!(release_piece(&mut refs, 7), "the window freed first leaves two");
+    assert!(release_piece(&mut refs, 7), "then one");
+    assert_eq!(refs[&7], Holds { buffers: 1, size: 96 << 20 }, "the last piece still names the whole memory");
+    assert!(!release_piece(&mut refs, 7), "the last one frees the memory");
+    assert!(!refs.contains_key(&7));
+    assert!(!release_piece(&mut refs, 8), "a memory without pieces is freed at once");
+}
+
 /// Before freeing `mem`: true when it is a memory object other windows still share (the free
 /// is then only theirs to make).
 pub fn release_shared(mem: vk::DeviceMemory) -> bool {
+    // (Pieces first: a window's memory, a dma-buf chunk among them, stays while one is bound.)
+    if let Some(refs) = SUB_REFS.lock().as_mut() {
+        if release_piece(refs, vk::Handle::as_raw(mem)) {
+            return true;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         dmabuf::release_shared(mem)

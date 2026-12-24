@@ -347,6 +347,7 @@ pub fn free_buffer(buffer: vk::Buffer, memory: vk::DeviceMemory) {
     let c = crate::gpu::vk::ctx();
     // (A sparse import window holds more chunks than its memory names: given back after the buffer.)
     let extra = crate::gpu::vk::hostmem::release_sparse(buffer);
+    crate::gpu::vk::hostmem::forget_bound(buffer);
     unsafe {
         c.device.destroy_buffer(buffer, None);
         c.device.free_tracked(memory, None);
@@ -783,6 +784,12 @@ impl super::Backend for Vulkan {
     fn import_guest(ptr: u64, size: u64, usage: super::BufUsage) -> Result<super::OwnedBuffer<Self>, String> {
         let (buffer, memory, address) = crate::gpu::vk::ctx().import_host(ptr, size, buffer_usage(usage))?;
         Ok(super::OwnedBuffer { buffer, memory, ptr: ptr as *mut u8, address, size })
+    }
+
+    fn sub_buffer(buffer: vk::Buffer, memory: vk::DeviceMemory, offset: u64, size: u64) -> Result<super::OwnedBuffer<Self>, String> {
+        let (buffer, mem, address) = crate::gpu::vk::hostmem::sub_buffer(crate::gpu::vk::ctx(), buffer, offset, size)?;
+        debug_assert_eq!(mem, memory);
+        Ok(super::OwnedBuffer { buffer, memory: mem, ptr: std::ptr::null_mut(), address, size })
     }
 
     fn destroy_buffer(b: super::OwnedBuffer<Self>) {

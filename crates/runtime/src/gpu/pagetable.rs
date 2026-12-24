@@ -1250,7 +1250,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -1258,6 +1258,11 @@ pub fn status() -> String {
         STAGING_MADE.load(Ordering::Relaxed),
         super::exec::REIMPORTS.load(Ordering::Relaxed),
         super::exec::REIMPORT_NS.load(Ordering::Relaxed) / 1_000_000,
+        super::exec::PIECES[0].load(Ordering::Relaxed),
+        super::exec::PIECES[1].load(Ordering::Relaxed) >> 20,
+        super::exec::PIECES[2].load(Ordering::Relaxed) >> 20,
+        super::exec::PIECES_JOINED[0].load(Ordering::Relaxed),
+        super::exec::PIECES_JOINED[1].load(Ordering::Relaxed) >> 20,
         super::exec::REIMPORTS_SKIPPED.load(Ordering::Relaxed),
         super::exec::COLD_EVICTED[0].load(Ordering::Relaxed),
         super::exec::COLD_EVICTED[1].load(Ordering::Relaxed) >> 20,
