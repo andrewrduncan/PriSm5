@@ -739,8 +739,12 @@ thread_local! {
 static PIXEL: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 static PIXEL_FLIP: AtomicU64 = AtomicU64::new(0);
 
-/// Notes a pixel-stage preparation's cycles (`k` 0 lean, 1 full path).
+/// Notes a pixel-stage preparation's cycles (`k` 0 lean, 1 full path): only while profiling
+/// (`profile reset` .. `report`, `DS_STEP_LAPS`).
 pub(super) fn pixel(k: usize, cycles: u64) {
+    if !super::prep_laps_on() {
+        return;
+    }
     PIXEL[k][0].fetch_add(cycles, Ordering::Relaxed);
     PIXEL[k][1].fetch_add(1, Ordering::Relaxed);
 }
@@ -811,7 +815,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
         WHY[(lp.why as usize).min(WHY_NAMES.len() - 1)].fetch_add(1, Ordering::Relaxed);
-        for b in 1..WHY_NAMES.len() {
+        for b in (1..WHY_NAMES.len()).filter(|_| super::prep_laps_on()) {
             if lp.whys & (1 << b) != 0 {
                 WHY_ALL[b].fetch_add(1, Ordering::Relaxed);
                 if lp.whys.count_ones() == 1 {

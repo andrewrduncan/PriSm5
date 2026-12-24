@@ -291,8 +291,8 @@ pub mod tune {
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -829,16 +829,23 @@ pub mod tune {
         get(CHAIN_STATS)
     }
 
-    /// `tune lean_chains` (#21, default 0; `shaders::lean`): 1 the lean lane takes plans of up to
-    /// 8,192 pointer chain nodes and pointers made of two computed words (0: 48 nodes, none such);
-    /// 2 as 1, every lean preparation checked against the full path's.
+    /// `tune lean_chains` (#21, default 1; `shaders::lean`): 1 the lean lane takes plans of up to
+    /// 8,192 pointer chain nodes and pointers made of two computed words, an expression's or a
+    /// record's word made by the full path's own evaluator (0: 48 nodes, none such); 2 as 1, every
+    /// lean preparation checked against the full path's. NBA's hall checked: 0 differing in 6.3 M.
     pub fn lean_chains() -> u64 {
         get(LEAN_CHAINS)
     }
 
-    /// `tune lean_tables` (#21, default 0; `shaders::lean`): 1 the lean lane takes read-only image
-    /// tables that are not learned (`shaders::table_entries`, the full path's own loop); 2 as 1,
-    /// every lean preparation checked against the full path's.
+    /// `tune lean_tables` (#21, default 1; `shaders::lean`): 1 the lean lane takes read-only image
+    /// tables (`shaders::table_entries`, the full path's own loop); 2 as 1, every lean preparation
+    /// checked against the full path's. NBA's hall checked: 0 wrong in 3.1 M.
+    ///
+    /// What stays on the full path either way: written image tables; learned or pooled ones
+    /// (`spec.learn`, `tablelearn`); tables whose entries the draw's records pick and that are not
+    /// listed whole (`record_picks`, its group memo); runtime, open and picked buffers; pointers of
+    /// words without a value here (unknown, a table's); plans with errors; a translation the lane's
+    /// table has not met yet; and any preparation whose descriptor or pointer cannot be read.
     pub fn lean_tables() -> u64 {
         get(LEAN_TABLES)
     }
