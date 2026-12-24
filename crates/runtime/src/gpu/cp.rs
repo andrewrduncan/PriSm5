@@ -4287,11 +4287,14 @@ impl Cp {
     }
 
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
-    /// copy such pages into the mirror, or the CPU read them for it (`par::commit`).
+    /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
+    /// them for it (`par::commit`).
     pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
         if e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
+        } else if e.closed_copies_over(writes) {
+            Some("copies of earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {
                 // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)
@@ -5176,7 +5179,7 @@ impl Cp {
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
         // it from now on.
-        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "CPU reads of earlier writes")) {
+        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "copies of earlier writes" | "CPU reads of earlier writes")) {
             if let Some(&first) = pr.firsts.get(i).filter(|&&c| c > 0) {
                 let frame = super::FRAMES.load(Ordering::Relaxed);
                 if self.run_cuts.len() > 1024 {
@@ -6597,6 +6600,11 @@ impl Cp {
     /// path (switch off, nothing outstanding, or earlier CPU-side effects
     /// still pending, which it must not overtake).
     fn gpu_cp_write(&mut self, a: u64, data: &[u32], label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
+        self.gpu_cp_store(a, 4 * data.len() as u64, data[0] as u64, label, end_of_pipe, |e| e.gpu_cp_write(a, data, label, end_of_pipe))
+    }
+
+    /// `gpu_cp_write` of `bytes` bytes that `store` records, the first of them `first` (for the diagnosis).
+    fn gpu_cp_store(&mut self, a: u64, bytes: u64, first: u64, label: Option<(u64, u8)>, end_of_pipe: bool, store: impl FnOnce(&mut super::exec::Exec) -> bool) -> bool {
         // Writes recorded into held batches follow the work before them:
         // always recorded into its batch.
         let held = self.held.is_some();
@@ -6611,14 +6619,14 @@ impl Cp {
             return false;
         }
         if !held {
-            super::replay::note_cp_write(a, 4 * data.len() as u64);
+            super::replay::note_cp_write(a, bytes);
         }
         let needs_prior = end_of_pipe || self.fence_pending;
         let Some(e) = self.exec.as_mut() else { return false };
         // Nothing outstanding to follow: the CPU performs the write now.
         let refused = if !held && !(e.busy() && (needs_prior || e.deferred_pending())) {
             Some(0)
-        } else if !e.gpu_cp_write(a, data, label, end_of_pipe) {
+        } else if !store(e) {
             Some(2)
         } else {
             None
@@ -6645,8 +6653,28 @@ impl Cp {
         if m.len() > 1 << 16 {
             m.clear();
         }
-        m.insert(a & !7, (self.name.clone(), label.map(|l| l.0).unwrap_or(data[0] as u64), self.cur_packet, a));
+        m.insert(a & !7, (self.name.clone(), label.map(|l| l.0).unwrap_or(first), self.cur_packet, a));
         true
+    }
+
+    /// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`, in order with the CP
+    /// writes before it: a title clears a query's counters with a WRITE_DATA right before the first
+    /// dump, and where that is left to the GPU, counters stored at once were cleared after it. Such
+    /// a query read "hidden", and what it stood for was drawn in shadow maps only.
+    fn zpass_dump(&mut self, a: u64) {
+        if !valid(a, ZPASS_BYTES) {
+            return;
+        }
+        let v = next_zpass();
+        if self.gpu_cp_store(a, ZPASS_BYTES, v, None, false, |e| e.gpu_cp_counters(a, v)) {
+            return;
+        }
+        let write = move || {
+            for rb in 0..16u64 {
+                unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
+            }
+        };
+        self.effect(false, Some((a, ZPASS_BYTES)), Box::new(write));
     }
 
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
@@ -7474,9 +7502,11 @@ impl Cp {
     fn pred_value(&self) -> Option<(bool, String)> {
         let pr = self.pred?;
         let (visible, what) = match pr.op {
-            1 | 2 => {
+            // (Not from memory: its counters may still be on their way there, `zpass_dump`.)
+            1 => (true, "zpass: every query reads visible".into()),
+            2 => {
                 if !guest_readable(pr.addr, 16 * 16) {
-                    return Some((true, format!("zpass {:#x} unreadable", pr.addr)));
+                    return Some((true, format!("primitive counts {:#x} unreadable", pr.addr)));
                 }
                 let (mut sum, mut valid) = (0u64, 0);
                 for rb in 0..16u64 {
@@ -7486,7 +7516,7 @@ impl Cp {
                         sum += (e & !(1 << 63)).wrapping_sub(b & !(1 << 63));
                     }
                 }
-                (sum > 0, format!("zpass {sum} ({valid} valid pairs)"))
+                (sum > 0, format!("primitive counts {sum} ({valid} valid pairs)"))
             }
             3 => {
                 let v = if guest_readable(pr.addr, 8) { unsafe { rd64(pr.addr) } } else { 0 };
@@ -8244,7 +8274,7 @@ impl Cp {
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
                         if let Some(a) = counters {
-                            zpass_dump(a);
+                            self.zpass_dump(a);
                         }
                         (event & 0x3F) as u8
                     }
@@ -10214,27 +10244,75 @@ fn trace_set_base() -> bool {
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`: each of 16 render backends' 64-bit counter
-/// (bit 63 valid) at 16-byte steps. The samples drawn are not counted; the counter only grows
-/// (by a large step per dump), so every begin/end pair reads "visible": queries never hide
-/// geometry, and predication on them always draws.
-fn zpass_dump(a: u64) {
+/// The value of the next occlusion-counter dump (bit 63: valid). The samples drawn are not counted;
+/// the counter only grows, by a large step per dump, so every begin/end pair reads "visible":
+/// queries never hide geometry, and predication on them always draws (`Cp::pred_value`).
+fn next_zpass() -> u64 {
     static COUNT: AtomicU64 = AtomicU64::new(1 << 20);
-    if !valid(a, 16 * 16) {
-        return;
-    }
-    let v = COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63;
-    for rb in 0..16u64 {
-        unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
-    }
-    super::replay::note_cp_write(a, 16 * 16);
+    COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63
 }
+
+/// Bytes from an occlusion-counter dump's address to the end of its last counter: 16 render
+/// backends' 64-bit counters at 16-byte steps (the other half of each step is the other dump's of
+/// the pair).
+const ZPASS_BYTES: u64 = 16 * 15 + 8;
 
 enum Flow {
     Next,
     Skip(u32),
     Chain(u64, u32),
     Stop,
+}
+
+#[cfg(all(test, target_os = "linux", gpu_vulkan))]
+mod occlusion_tests {
+    /// A query as titles write it: its counters cleared by a CP write that is left to the GPU, then
+    /// dumped before and after what it counts. Every pair is valid and counted something, and the
+    /// memory behind the counters is as it was.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_query_cleared_by_the_gpu_reads_visible() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let a = crate::mem::MMAP_BASE + 0x9000_0000;
+        MEM.lock().map(a, len, VmaKind::Direct, prot, phys, 0, "occlusion query test").unwrap();
+        let words = a as *mut u32;
+        (0..68).for_each(|k| unsafe { words.add(k).write_volatile(0xDEAD) });
+        let mut cp = super::Cp::new("occlusion-query", true);
+        let mut exec = super::super::exec::Exec::new("occlusion-query").unwrap();
+        exec.begin();
+        cp.exec = Some(Box::new(exec));
+        let mut send = |op: u32, body: &[u32]| {
+            let p = |i: u64| body[i as usize];
+            let h = 3 << 30 | (body.len() as u32 - 1) << 16 | op << 8;
+            let node = super::ir::decode(0, h, body.len() as u64, &p);
+            cp.packet(&node, &p);
+        };
+        let at = |a: u64| [a as u32, (a >> 32) as u32];
+        // (A partial flush: the write after it follows the GPU work before it.)
+        send(super::op::EVENT_WRITE, &[0x407]);
+        let clear: Vec<u32> = [1 << 30 | 1 << 20 | 2 << 8].into_iter().chain(at(a)).chain([0; 64]).collect();
+        send(super::op::WRITE_DATA, &clear);
+        assert_eq!(unsafe { words.read_volatile() }, 0xDEAD, "the clearing was not left to the GPU: nothing tested");
+        for d in [a, a + 8] {
+            send(super::op::EVENT_WRITE, &[super::PIXEL_PIPE_STAT_DUMP, at(d)[0], at(d)[1]]);
+        }
+        let e = cp.exec.as_mut().unwrap();
+        e.submit_for("occlusion query test");
+        e.wait_own();
+        for rb in 0..16u64 {
+            let c = |x: u64| unsafe { ((a + 16 * rb + x) as *const u64).read_volatile() };
+            assert!(c(0) >> 63 == 1 && c(8) >> 63 == 1 && c(8) > c(0), "render backend {rb}: {:#x} {:#x}", c(0), c(8));
+        }
+        (64..68).for_each(|k| assert_eq!(unsafe { words.add(k).read_volatile() }, 0xDEAD, "past the counters"));
+        drop(cp);
+        MEM.lock().unmap_range(a, a + len);
+    }
 }
 
 #[cfg(test)]

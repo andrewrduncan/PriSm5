@@ -12393,6 +12393,8 @@ enum CpData<'a> {
     Copy(u64),
     /// The GDS bytes at this offset (`gds_range`).
     Gds(u64),
+    /// This word at every 16th byte, the 8 bytes after each left as they are (`Exec::gpu_cp_counters`).
+    Counters(u64),
 }
 
 /// The timeline's record of the last deferred CP writes: batch, opcode, range.
@@ -12425,13 +12427,134 @@ static INFLIGHT: RangeLog = RangeLog::new(&INFLIGHT_SPAN);
 /// Batch-start copies refused because another queue's unfinished batch writes their range
 /// (`Exec::pre_copy`).
 pub static PRE_INFLIGHT_REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Batch-start copies refused because GPU work writes their pages (`GPU_PAGES`).
-pub static PRE_GPU_PAGES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Batch-start copies refused because a batch not submitted yet writes their range (`OpenWrites`).
+pub static PRE_OPEN_REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// The 4 KiB pages of [GPU_PAGES_LO, GPU_PAGES_HI) any queue's GPU work writes, marked when the
-/// write is recorded (`Exec::note_write`), so before its batch is submitted: batch-start copies
-/// (`Exec::pre_copy`) leave them to be read in place, where the GPU's ordering holds. Never
-/// cleared (the title's GPU-written buffers are written again each frame).
+/// Writes recorded and not submitted yet, of every executor: each batch being recorded or closed
+/// (`Exec::open_writes_now`). A batch-start copy (`Exec::pre_copy`) of memory in them would run
+/// before such a write or beside it, whatever the title's order: the buffer is read in place, where
+/// the GPU's ordering holds. From its submission on a write is in `INFLIGHT`, noted there before it
+/// leaves here: who asks both asks here first.
+///
+/// Not here: a write of a parallel run's earlier chunk that its worker has not recorded yet. The
+/// chunk that copied such memory is dropped at its turn and recorded again (`closed_copies_over`).
+///
+/// The bindings of a frame ask some ten thousand times and nearly always hear no: that answer comes
+/// from one table of counts (`OPEN_PAGES`), without a lock; the executors' lists are read after it.
+#[derive(Default)]
+struct OpenWrites(Mutex<OpenRanges>);
+
+#[derive(Default)]
+struct OpenRanges {
+    ranges: super::ranges::Ranges,
+    /// What of them is counted in `OPEN_PAGES`, as it was added.
+    counted: Vec<(u64, u64)>,
+}
+static EXEC_OPEN_WRITES: parking_lot::RwLock<Vec<std::sync::Weak<OpenWrites>>> = parking_lot::RwLock::new(Vec::new());
+static OPEN_PAGES: OpenPages = OpenPages {
+    pages: [const { std::sync::atomic::AtomicU32::new(0) }; PAGE_BUCKETS],
+    blocks: [const { std::sync::atomic::AtomicU32::new(0) }; COARSE_BUCKETS],
+    large: [const { std::sync::atomic::AtomicU32::new(0) }; COARSE_BUCKETS],
+};
+
+/// How many open writes lie in each hashed 64 KiB page (those of fewer than `COARSE_FROM` pages)
+/// and each hashed 4 MiB block (`blocks`: all of them; `large`: the others alone).
+struct OpenPages {
+    pages: [std::sync::atomic::AtomicU32; PAGE_BUCKETS],
+    blocks: [std::sync::atomic::AtomicU32; COARSE_BUCKETS],
+    large: [std::sync::atomic::AtomicU32; COARSE_BUCKETS],
+}
+
+impl OpenPages {
+    /// Whether [a, a+n) has fewer than `COARSE_FROM` pages, its pages and its blocks.
+    fn units(a: u64, n: u64) -> (bool, std::ops::RangeInclusive<u64>, std::ops::RangeInclusive<u64>) {
+        let last = a.saturating_add(n - 1);
+        let pages = a >> PAGE_SHIFT..=last >> PAGE_SHIFT;
+        (pages.end() - pages.start() < COARSE_FROM, pages, a >> COARSE_SHIFT..=last >> COARSE_SHIFT)
+    }
+
+    fn count(&self, a: u64, n: u64, add: bool) {
+        let one = |c: &std::sync::atomic::AtomicU32| {
+            if add { c.fetch_add(1, Ordering::AcqRel) } else { c.fetch_sub(1, Ordering::AcqRel) };
+        };
+        let (small, pages, blocks) = Self::units(a, n);
+        if small {
+            pages.for_each(|p| one(&self.pages[page_bucket(p)]));
+        }
+        for b in blocks {
+            one(&self.blocks[coarse_bucket(b)]);
+            if !small {
+                one(&self.large[coarse_bucket(b)]);
+            }
+        }
+    }
+
+    /// False: no open write overlaps [a, a+n).
+    fn may_overlap(&self, a: u64, n: u64) -> bool {
+        let any = |c: &std::sync::atomic::AtomicU32| c.load(Ordering::Acquire) != 0;
+        let (small, mut pages, mut blocks) = Self::units(a, n);
+        if small {
+            return pages.any(|p| any(&self.pages[page_bucket(p)])) || blocks.any(|b| any(&self.large[coarse_bucket(b)]));
+        }
+        blocks.any(|b| any(&self.blocks[coarse_bucket(b)]))
+    }
+}
+
+impl OpenWrites {
+    /// One more executor's, asked by all until it is dropped.
+    fn listed() -> std::sync::Arc<OpenWrites> {
+        let o = std::sync::Arc::new(OpenWrites::default());
+        let mut l = EXEC_OPEN_WRITES.write();
+        l.retain(|w| w.strong_count() > 0);
+        l.push(std::sync::Arc::downgrade(&o));
+        o
+    }
+
+    fn add(&self, a: u64, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut g = self.0.lock();
+        if !g.ranges.contains(a, n) {
+            g.ranges.insert(a, n);
+            g.counted.push((a, n));
+            OPEN_PAGES.count(a, n, true);
+        }
+    }
+
+    /// These and no others are open from now on.
+    fn set<'a>(&self, open: impl Iterator<Item = &'a super::ranges::Ranges>) {
+        let mut g = self.0.lock();
+        let before = std::mem::take(&mut g.counted);
+        g.ranges.clear();
+        // (Counted before the old ones leave: what stays open is never without a count.)
+        for (a, n) in open.flat_map(|r| r.iter()) {
+            g.ranges.insert(a, n);
+            g.counted.push((a, n));
+            OPEN_PAGES.count(a, n, true);
+        }
+        for (a, n) in before {
+            OPEN_PAGES.count(a, n, false);
+        }
+    }
+}
+
+impl Drop for OpenWrites {
+    fn drop(&mut self) {
+        for (a, n) in self.0.get_mut().counted.drain(..) {
+            OPEN_PAGES.count(a, n, false);
+        }
+    }
+}
+
+/// Whether a batch not submitted yet, any executor's, writes [a, a+n).
+fn written_by_open_batch(a: u64, n: u64) -> bool {
+    n != 0 && OPEN_PAGES.may_overlap(a, n) && EXEC_OPEN_WRITES.read().iter().filter_map(|w| w.upgrade()).any(|o| o.0.lock().ranges.overlaps(a, n))
+}
+
+/// The 4 KiB pages of [GPU_PAGES_LO, GPU_PAGES_HI), where guest memory lies on macOS, any queue's
+/// GPU work has written, marked when the write is recorded (`Exec::note_write`) and never cleared
+/// (`Exec::pre_copy` there asks it beside `OpenWrites`; elsewhere diagnosis: `gpu_written_pages`).
 struct GpuPages([AtomicU64; GPU_PAGES_WORDS]);
 const GPU_PAGES_LO: u64 = 0x70_0000_0000;
 const GPU_PAGES_HI: u64 = 0x74_0000_0000;
@@ -12478,19 +12601,75 @@ impl GpuPages {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn any(&self, a: u64, n: u64) -> bool {
+        self.count(a, n).0 != 0
+    }
+
     /// Marked pages of [a, a+n) and the pages it spans inside the map.
     fn count(&self, a: u64, n: u64) -> (u64, u64) {
         let Some((p0, p1)) = Self::pages(a, n) else { return (0, 0) };
         let marked = Self::word_masks(p0, p1).map(|(w, m)| (self.0[w].load(Ordering::Acquire) & m).count_ones() as u64).sum();
         (marked, p1 - p0 + 1)
     }
+}
+#[cfg(test)]
+mod open_writes_tests {
+    use super::{written_by_open_batch, OpenWrites};
+    use crate::gpu::ranges::Ranges;
 
-    fn any(&self, a: u64, n: u64) -> bool {
-        let Some((p0, p1)) = Self::pages(a, n) else { return false };
-        if super::record_opts::page_words() {
-            return Self::word_masks(p0, p1).any(|(w, m)| self.0[w].load(Ordering::Acquire) & m != 0);
+    /// A write is seen from its recording to its submission, by every executor and wherever guest
+    /// memory lies; one that a second batch still open makes too stays.
+    #[test]
+    fn a_write_is_open_from_its_recording_to_its_submission() {
+        let (x, y) = (OpenWrites::listed(), OpenWrites::listed());
+        for a in [0x3_1234_0000u64, 0x72_1234_0000, 0x400_1234_0000, 0x801_1234_0000] {
+            assert!(!written_by_open_batch(a, 0x1000), "{a:#x}");
+            x.add(a, 0x100);
+            assert!(written_by_open_batch(a + 0xff, 1) && !written_by_open_batch(a + 0x100, 0x1000), "{a:#x}");
+            let mut second = Ranges::default();
+            second.insert(a, 0x10);
+            x.set([&second].into_iter());
+            assert!(written_by_open_batch(a, 4) && !written_by_open_batch(a + 0x10, 0x100), "{a:#x}");
+            y.add(a, 4);
+            x.set(std::iter::empty());
+            assert!(written_by_open_batch(a, 4), "another executor's, {a:#x}");
+            y.set(std::iter::empty());
+            assert!(!written_by_open_batch(a, 0x1000), "{a:#x}");
         }
-        (p0..=p1).any(|p| self.0[(p >> 6) as usize].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0)
+        // Large ranges, asked by small ones and by large ones, and small ones asked by large ones.
+        x.add(0x802_0000_0000, 34 << 20);
+        assert!(written_by_open_batch(0x802_0200_0000, 16) && written_by_open_batch(0x802_0010_0000, 8 << 20));
+        x.set(std::iter::empty());
+        assert!(!written_by_open_batch(0x802_0000_0000, 34 << 20));
+        x.add(0x802_0100_0000, 16);
+        assert!(written_by_open_batch(0x802_0000_0000, 34 << 20) && !written_by_open_batch(0x802_0000_0000, 1 << 20));
+        x.set(std::iter::empty());
+        y.add(0x801_1234_0000, 4);
+        drop(y);
+        assert!(!written_by_open_batch(0x801_1234_0000, 4), "gone with its executor");
+    }
+
+    /// What a noted write and a binding's question cost, with 24 executors and 400 open writes
+    /// (printed: `--ignored --nocapture`).
+    #[test]
+    #[ignore = "a measurement"]
+    fn price_of_open_writes() {
+        let all: Vec<_> = (0..24).map(|_| OpenWrites::listed()).collect();
+        let at = |i: u64| 0x801_0000_0000 + (i.wrapping_mul(0x9E37_79B9) % 0x1_0000) * 0x1_1000;
+        for i in 0..400 {
+            all[i as usize % 24].add(at(i), 0x800);
+        }
+        let ns = |n: u64, f: &mut dyn FnMut(u64)| {
+            let t = std::time::Instant::now();
+            (0..n).for_each(|i| f(i));
+            t.elapsed().as_nanos() as f64 / n as f64
+        };
+        let mut hits = 0u64;
+        println!("a question: {:.0} ns", ns(200_000, &mut |i| hits += written_by_open_batch(at(1000 + i % 20_000) + 0x800, 0x800) as u64));
+        println!("a write noted before: {:.0} ns", ns(200_000, &mut |i| all[0].add(at(24 * (i % 16)), 0x800)));
+        println!("a new write: {:.0} ns", ns(4000, &mut |i| all[1].add(at(30_000 + i), 0x800)));
+        println!("a submission that closes 4,000: {:.0} us; {hits} hits", ns(1, &mut |_| all[1].set(std::iter::empty())) / 1e3);
     }
 }
 #[cfg(test)]
@@ -17832,6 +18011,8 @@ pub struct Exec {
     draw_run: Option<draw::DrawRun>,
     /// Race checks of the batch being recorded (`tune race_checks`).
     race_pending: Vec<RaceCheck>,
+    /// Its writes not submitted yet, for the other executors.
+    open_writes: std::sync::Arc<OpenWrites>,
     race_id: u64,
     race_name: std::sync::Arc<str>,
     /// Forwarded copies recorded into the batch being recorded (`gpu::forward`).
@@ -19149,6 +19330,8 @@ struct Closed {
     /// other batches once it is queued, and the imports they read
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
+    /// The buffers it reads from copies made at its start (`Exec::pre_copy`).
+    copied: Vec<(u64, u64)>,
     fe2_spans: Vec<(u64, hal::Buffer)>,
     /// Its commands as lists (`vk::defer`, a worker's batch with `tune
     /// record_defer` 4 or 8): replayed when it is submitted.
@@ -19671,6 +19854,7 @@ impl Exec {
                 last_draw_where: (None, None),
                 draw_run: None,
                 race_pending: Vec::new(),
+                open_writes: OpenWrites::listed(),
                 race_id: RACE_IDS.fetch_add(1, Ordering::Relaxed),
                 race_name: name.into(),
                 forward_ids: Vec::new(),
@@ -19917,7 +20101,7 @@ impl Exec {
         self.slots[self.cur].put_seg(which, seg);
     }
 
-    fn begin(&mut self) {
+    pub(super) fn begin(&mut self) {
         if self.recording {
             return;
         }
@@ -20452,11 +20636,12 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
+                b.copied = self.pres.keys().copied().collect();
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
             self.fe2_mine.clear();
@@ -20618,6 +20803,7 @@ impl Exec {
             note_race_writes(seq, &writes);
             self.clear_open_writes(None);
         }
+        self.open_writes_now();
         st.mark(8);
         for (a, v, n) in std::mem::take(&mut self.pending_promises) {
             super::cp::promise(seq, a, v, n, false, self.promise_view());
@@ -20682,6 +20868,7 @@ impl Exec {
             self.clear_open_writes(None);
         }
         self.pending.clear();
+        self.open_writes_now();
         self.pending_log.clear();
         self.pending_promises.clear();
         self.shared_pending.clear();
@@ -22796,6 +22983,19 @@ impl Exec {
         if pending || CP_WRITES.latest(&r).is_some() {
             return None;
         }
+        // Nor while any queue's batch writes it that is recorded and not submitted yet: this one may
+        // start before it (the deformers' output was still copied stale for a few seconds after a
+        // load with only the check below). Asked before it: see `OpenWrites`.
+        let open = written_by_open_batch(base, size);
+        #[cfg(target_os = "macos")]
+        let open = open || GPU_PAGES.any(base, size);
+        if open {
+            let k = PRE_OPEN_REFUSED.fetch_add(1, Ordering::Relaxed);
+            if k < 8 {
+                crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: a batch not submitted yet writes it", self.name);
+            }
+            return None;
+        }
         // And while another queue's submitted batch that writes it is unfinished: the copy is
         // made when this batch starts, which can be before that work completes (the title's
         // character deformers run on a compute queue and the graphics queue's copies of their
@@ -22806,16 +23006,6 @@ impl Exec {
             let k = PRE_INFLIGHT_REFUSED.fetch_add(1, Ordering::Relaxed);
             if k < 8 {
                 crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: another queue's unfinished batch writes it", self.name);
-            }
-            return None;
-        }
-        // Nor memory any queue's GPU work writes, recorded or not yet submitted (`GpuPages`):
-        // its batch may not be submitted when this one starts (the deformers' output was still
-        // copied stale for a few seconds after a load with only the check above).
-        if GPU_PAGES.any(base, size) {
-            let k = PRE_GPU_PAGES_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if k < 8 {
-                crate::info!("gpu[{}]: batch-start copy of {base:#x}+{size:#x} refused: GPU work writes it", self.name);
             }
             return None;
         }
@@ -22889,6 +23079,11 @@ impl Exec {
         } else {
             let _ = self.open_pre();
             self.pre_copies.push((src, buf, region));
+        }
+        if self.held {
+            // (As a shared one above: checked against the stretch's earlier writes.)
+            self.held_reads.push((base, size));
+            self.note_kinds(0, 1);
         }
         let was_shared = shared.is_some();
         match shared {
@@ -25345,6 +25540,7 @@ impl Exec {
             self.note_open_write(a, n);
         }
         self.pending.insert(a, n);
+        self.open_writes.add(a, n);
         if super::parstale::on() && (self.deferred || self.par_writes.is_some()) && self.stale_writes.len() < 1 << 14 {
             self.stale_writes.push((a, n, self.noting));
         }
@@ -25528,6 +25724,12 @@ impl Exec {
         bytes % 4 == 0 && (super::fe2::on() || cfg!(gpu_metal)) && !self.held && !self.deferred && self.gpu_cp_store(a, bytes, CpData::Fill(v), None, false)
     }
 
+    /// The occlusion counters of a dump (`Cp::zpass_dump`): `v` for each of 16 render backends, 16
+    /// bytes apart from `a` on, as `gpu_cp_write` writes. False: not possible here.
+    pub fn gpu_cp_counters(&mut self, a: u64, v: u64) -> bool {
+        self.gpu_cp_store(a, 16 * 15 + 8, CpData::Counters(v), None, false)
+    }
+
     /// Readers of `a` take `words`, which the GPU has just been recorded to store there
     /// (`gpu_cp_write`), without waiting for it (`forward::add_cp`).
     pub fn forward_cp_write(&mut self, a: u64, words: Vec<u32>) {
@@ -25623,7 +25825,7 @@ impl Exec {
         self.write_late_labels();
         let data = match what {
             CpData::Words(w) => w,
-            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) => &[],
+            CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) => &[],
         };
         // (A written range without an import in the batch: its GPU writes reach guest memory when
         // the CPU stores them at the batch's completion; a label written here by the GPU would
@@ -25665,7 +25867,7 @@ impl Exec {
             return false;
         }
         let from = match what {
-            CpData::Words(_) | CpData::Fill(_) => None,
+            CpData::Words(_) | CpData::Fill(_) | CpData::Counters(_) => None,
             // (Without front end 2, Metal: the source's import, where earlier GPU writes landed;
             // not under a home, whose copy in video memory may be newer.)
             CpData::Copy(src) if !super::fe2::on() => match span(src, bytes).filter(|_| !super::homes::overlaps(src, bytes)) {
@@ -25753,6 +25955,7 @@ impl Exec {
             Some((b, off)) => hal::Cmd::raw(cmd).copy_buffer(b, to, &[hal::BufferCopy { src_offset: off, dst_offset: at, size: bytes }]),
             None => match what {
                 CpData::Fill(v) => hal::Cmd::raw(cmd).fill_buffer(to, at, bytes, v),
+                CpData::Counters(v) => (0..bytes.div_ceil(16)).for_each(|k| hal::Cmd::raw(cmd).update_buffer(to, at + 16 * k, &v.to_le_bytes())),
                 _ => hal::Cmd::raw(cmd).update_buffer(to, at, raw),
             },
         };
@@ -26637,6 +26840,12 @@ impl Exec {
         }
     }
 
+    /// What it has still open is told to the other executors: after a submission, whose writes are
+    /// in `INFLIGHT` by then, and after batches dropped.
+    fn open_writes_now(&self) {
+        self.open_writes.set(self.closed.iter().map(|b| &b.writes).chain(std::iter::once(&self.pending)));
+    }
+
     /// Diagnosis: this executor's writes went to the device (or were dropped).
     fn clear_open_writes(&self, which: Option<&super::ranges::Ranges>) {
         let mut g = OPEN_WRITES.lock();
@@ -27402,6 +27611,15 @@ impl Exec {
         self.chunk_reads.iter().any(|&(a, n)| n > 0 && writes.overlaps(a, n))
     }
 
+    /// Whether a closed batch reads a buffer that `writes` writes from a copy made at its start
+    /// (`pre_copy`). In a parallel run the earlier chunk's write may be recorded after the copy, by
+    /// another worker, so no list has it when the copy is asked for; and batches submitted together
+    /// have all their prologues first (`seamless_replay`): the copy would hold what the buffer held
+    /// before the run.
+    pub fn closed_copies_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.closed.iter().any(|b| b.copied.iter().any(|&(a, n)| writes.overlaps(a, n)))
+    }
+
     /// Whether a closed batch copies pages into the mirror that `writes` writes.
     pub fn closed_uploads_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.closed.iter().any(|b| b.fe2_up.iter().any(|&(a, e)| writes.overlaps(a, e - a)))
@@ -27576,6 +27794,7 @@ impl Exec {
             self.last_seq = seq;
             last = Some(seq);
         }
+        self.open_writes_now();
         // (A worker's: its next chunks find none of these open.)
         if self.par_worker && !self.held {
             self.held_promises.clear();
@@ -27618,6 +27837,7 @@ impl Exec {
             s.kept.clear();
             s.seq = 0;
         }
+        self.open_writes_now();
     }
 
     /// Closes the batch being recorded (a deferred executor at the end of
@@ -27647,6 +27867,7 @@ impl Exec {
             s.kept.clear();
             s.seq = 0;
         }
+        self.open_writes_now();
         self.held_promises.clear();
         if !self.recording {
             self.open_gen.none_left();
@@ -28394,7 +28615,7 @@ impl Exec {
                         // map (its stores mark the dwords they write), or none.
                         if has_marks {
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
-                            p.sgpr_data[ai + 3] = if placement == Placement::Mirrored && found.tr.plan.resources[i].written { (info.offset / 128) as u32 } else { u32::MAX };
+                            p.sgpr_data[ai + 3] = if placement == Placement::Mirrored && found.tr.plan.resources[i].written { super::resident::mark_word(info.offset) } else { u32::MAX };
                         }
                         if matches!(b.kind, BindingKind::Address(_)) {
                             // The descriptor's range as an address and size (a null
@@ -29583,6 +29804,7 @@ impl Exec {
                 self.forward_ids.extend(super::forward::claimed(addr, b, n));
                 GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
+                self.open_writes.add(b, n);
                 self.note_since(b, n);
             }
             NOTES_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -31098,6 +31320,7 @@ impl Exec {
                 }
                 GPU_PAGES.mark(b, n);
                 self.pending.insert(b, n);
+                self.open_writes.add(b, n);
                 self.note_since(b, n);
                 if verify::enabled() {
                     self.pending_log.push((b, n));

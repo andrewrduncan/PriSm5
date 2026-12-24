@@ -1763,6 +1763,13 @@ pub fn guest_at(off: u64) -> u64 {
     MIRROR_BASE + rdna::translate::mirror_rel(off)
 }
 
+/// The word of the written-bit map for the dwords at place `off` of the mirror's buffer. The map goes
+/// by guest pages, as the write-back reads it: in the small block a place is not its guest offset.
+#[inline]
+pub fn mark_word(off: u64) -> u32 {
+    ((guest_at(off) - MIRROR_BASE) / 128) as u32
+}
+
 /// The end of the last guest address the mirror holds.
 pub fn held_end() -> u64 {
     guest_at(rdna::translate::block_zero() - 1) + 1
