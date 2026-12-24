@@ -54,7 +54,15 @@ pub(super) fn costs_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_LEAN_COSTS").ok().as_deref() == Some("1"))
 }
 
-static COSTS: [[AtomicU64; 5]; 512] = [const { [const { AtomicU64::new(0) }; 5] }; 512];
+/// (Then the program's lean shape, `LAST_SHAPE`: resources, image tables, scalar loads, chain
+/// nodes, SGPR data words.)
+static COSTS: [[AtomicU64; 10]; 512] = [const { [const { AtomicU64::new(0) }; 10] }; 512];
+
+thread_local! {
+    /// The last lean preparation's shape (`DS_LEAN_COSTS`): resources, image tables, scalar
+    /// loads, chain nodes, SGPR data words.
+    static LAST_SHAPE: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
+}
 
 /// Notes one preparation of the program at `addr`: `full` 0 lean, 1 full path.
 pub(super) fn cost_note(addr: u64, full: usize, cycles: u64) {
@@ -65,6 +73,11 @@ pub(super) fn cost_note(addr: u64, full: usize, cycles: u64) {
         if a == addr || (a == 0 && e[0].compare_exchange(0, addr, Ordering::Relaxed, Ordering::Relaxed).is_ok()) {
             e[1 + 2 * full].fetch_add(1, Ordering::Relaxed);
             e[2 + 2 * full].fetch_add(cycles, Ordering::Relaxed);
+            if full == 0 {
+                for (k, v) in LAST_SHAPE.with(|c| c.get()).into_iter().enumerate() {
+                    e[5 + k].store(v as u64, Ordering::Relaxed);
+                }
+            }
             return;
         }
         s = (s + 1) & 511;
@@ -77,10 +90,10 @@ fn costs_line() -> String {
         return String::new();
     }
     let hz = super::super::threadcpu::tsc_hz();
-    let mut v: Vec<[u64; 5]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
+    let mut v: Vec<[u64; 10]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
     v.sort_by_key(|e| std::cmp::Reverse(e[2] + e[4]));
     let each = |n: u64, c: u64| if n == 0 { "-".to_string() } else { format!("{n} x {:.1} us", c as f64 * 1e6 / hz / n as f64) };
-    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}\n", e[0], each(e[1], e[2]), each(e[3], e[4]))).collect();
+    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}; lean shape: {} resources ({} image tables), {} scalar loads, {} chain nodes, {} SGPR data words\n", e[0], each(e[1], e[2]), each(e[3], e[4]), e[5], e[6], e[7], e[8], e[9])).collect();
     format!("    preparations by program (`DS_LEAN_COSTS`; `tune lean_chains` {}):\n{}", lean_chains(), rows.concat())
 }
 
@@ -1199,6 +1212,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     mark(2);
     let trs = lp.trs.borrow();
     let te = &trs[ti];
+    if costs_on() {
+        LAST_SHAPE.with(|c| c.set([lp.res.len() as u32, lp.res.iter().filter(|r| r.table.is_some()).count() as u32, te.loads.len() as u32, nodes.len() as u32, te.sgpr_dwords as u32]));
+    }
     let tr = te.tr.clone();
     // Scalar-load data.
     let mut sgpr_data = pool::words(te.sgpr_dwords.max(translate::SGPR_DATA_USER as usize));
