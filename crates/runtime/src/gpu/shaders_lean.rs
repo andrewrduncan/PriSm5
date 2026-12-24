@@ -1220,8 +1220,36 @@ pub(super) fn compare(a: &Prepared, b: &Prepared, second: bool) -> bool {
     }
     if STATS[6 + 2 * second as usize].fetch_add(1, Ordering::Relaxed) < 40 {
         crate::info!("lean check: {:?} {:#x}: the {} lean preparation differs in {}", a.stage, a.addr, if second { "second" } else { "first" }, diffs.join(", "));
+        if second && FIRST_DIFFS.fetch_add(1, Ordering::Relaxed) < 10 {
+            crate::info!("lean check: {:?} {:#x}: {}", a.stage, a.addr, first_difference(a, b));
+        }
     }
     false
+}
+
+/// First-difference lines logged (`first_difference`, at most 10).
+static FIRST_DIFFS: AtomicU64 = AtomicU64::new(0);
+
+/// Where lean preparation `a` first leaves full preparation `b`'s reads and words: the index,
+/// both sides' ranges (address and bytes: 8 a pointer, 4 a word, more a descriptor or a scalar
+/// load) around it, and the counts; with the data loads' places. For a rule that differs every
+/// time (`DS_LEAN_CHECK=1`).
+fn first_difference(a: &Prepared, b: &Prepared) -> String {
+    let fmt = |v: &[(u64, u64)], i: usize| -> String {
+        v[i.saturating_sub(2)..(i + 3).min(v.len())].iter().map(|&(at, n)| format!("{at:#x}+{n}")).collect::<Vec<_>>().join(" ")
+    };
+    let mut out = Vec::new();
+    match a.reads.iter().zip(&b.reads).position(|(x, y)| x != y).or((a.reads.len() != b.reads.len()).then(|| a.reads.len().min(b.reads.len()))) {
+        Some(i) => out.push(format!("reads first differ at {i} of lean {} / full {}: lean [{}] full [{}]", a.reads.len(), b.reads.len(), fmt(&a.reads, i), fmt(&b.reads, i))),
+        None => out.push(format!("reads the same ({})", a.reads.len())),
+    }
+    match a.words.iter().zip(&b.words).position(|(x, y)| x != y).or((a.words.len() != b.words.len()).then(|| a.words.len().min(b.words.len()))) {
+        Some(i) => out.push(format!("words first differ at {i} of lean {} / full {}: lean {:x?} full {:x?}", a.words.len(), b.words.len(), &a.words[i.min(a.words.len())..(i + 4).min(a.words.len())], &b.words[i.min(b.words.len())..(i + 4).min(b.words.len())])),
+        None => out.push(format!("words the same ({})", a.words.len())),
+    }
+    let dl = |v: &[DataLoad]| v.iter().take(6).map(|d| format!("{:#x}+{}@{}", d.addr, d.dwords * 4, d.word)).collect::<Vec<_>>().join(" ");
+    out.push(format!("data loads lean [{}] full [{}]", dl(&a.data_loads), dl(&b.data_loads)));
+    out.join("; ")
 }
 
 /// Of the differences left after the second lean read: [gone when both were made again (the
