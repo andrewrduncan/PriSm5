@@ -10753,6 +10753,39 @@ mod ir_check_tests {
         assert_eq!(open(&cp), 1);
     }
 
+    /// A DISPATCH_INDIRECT whose arguments lie in the guest's range where nothing is mapped (a title
+    /// unmapped them before this queue came to it) is skipped; read, they end the program.
+    /// (In a child process: it reserves guest memory.)
+    #[test]
+    fn an_indirect_dispatch_without_mapped_arguments_is_skipped() {
+        use crate::mem::{self, VmaKind, MEM, PAGE};
+        const CHILD: &str = "PRISM5_UNMAPPED_ARGS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::ir_check_tests::an_indirect_dispatch_without_mapped_arguments_is_skipped", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_BATCH_CS", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let (mapped, hole) = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, 2 * PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "arguments test").unwrap();
+            (va, va + PAGE)
+        };
+        assert!(guest_readable(mapped, 12) && valid(hole, 12) && !guest_readable(hole, 12));
+        (0..5).for_each(|k| unsafe { ((mapped + 4 * k) as *mut u32).write(1) });
+        let mut cp = Cp::new("test-args", true);
+        for a in [mapped, hole, mapped] {
+            packet(&mut cp, op::DISPATCH_INDIRECT, &[a as u32, (a >> 32) as u32, 1]);
+        }
+    }
+
     /// The planner's and the walk's state (`Cp::apply_state`) and the scan ahead's are the command
     /// processor's after every packet of a random stream that only builds state.
     #[test]
