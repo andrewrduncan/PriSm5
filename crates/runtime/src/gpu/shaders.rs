@@ -3217,7 +3217,7 @@ fn mark_now(addr: u64) {
 /// compute, compute of indirect dispatches), then preparations, those the
 /// stage cache served, and the words, read ranges, loaded pointers and
 /// resources of the others (`prep_lap_volume`).
-static PREP_PARTS: [[std::sync::atomic::AtomicU64; PREP_PARTS_N + 6]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; PREP_PARTS_N + 6] }; 4];
+static PREP_PARTS: [[std::sync::atomic::AtomicU64; PREP_PARTS_N + 6]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; PREP_PARTS_N + 6] }; 5];
 const PREP_PARTS_N: usize = 10;
 const PREP_PART_NAMES: [&str; PREP_PARTS_N] = ["registers", "program", "spec", "plan", "cache check", "descriptors", "depth views", "translation", "scalar loads", "result and cache"];
 
@@ -3227,12 +3227,12 @@ struct PrepLaps {
     on: bool,
     kind: usize,
     last: u64,
-    acc: [[u64; PREP_PARTS_N + 6]; 4],
+    acc: [[u64; PREP_PARTS_N + 6]; 5],
     n: u32,
 }
 
 thread_local! {
-    static PREP_LAPS: std::cell::RefCell<PrepLaps> = const { std::cell::RefCell::new(PrepLaps { on: false, kind: 0, last: 0, acc: [[0; PREP_PARTS_N + 6]; 4], n: 0 }) };
+    static PREP_LAPS: std::cell::RefCell<PrepLaps> = const { std::cell::RefCell::new(PrepLaps { on: false, kind: 0, last: 0, acc: [[0; PREP_PARTS_N + 6]; 5], n: 0 }) };
 }
 
 thread_local! {
@@ -3299,6 +3299,40 @@ fn prep_lap_begin(kind: usize) {
     }
 }
 
+/// A pixel preparation whose plan has a read-only image table: its laps from now on go to kind 4
+/// ("pixel with image tables", #21: 2.78 M of NBA's preparations at 23 us; the parts before the
+/// plan stay with kind 1).
+fn prep_lap_tables() {
+    if prep_laps_on() {
+        PREP_LAPS.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.on && l.kind == 1 {
+                l.kind = 4;
+            }
+        });
+    }
+}
+
+/// Image-table resources of the full path by phase (`DS_STEP_LAPS`): cycles of the base and
+/// count, of the picks, of the entries (T# reads, decodes and checks), the tables, and of them those
+/// whose picks equal the last ones of their plan and load on the thread, those picked by the
+/// records, and the entries in all.
+static TABLE_LAPS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+thread_local! {
+    /// (Plan key, table load) -> a hash of the last picks (`TABLE_LAPS`' repeats).
+    static LAST_PICKS: std::cell::RefCell<HashMap<(u64, u32), u64>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn table_laps_line() -> String {
+    let v: Vec<u64> = TABLE_LAPS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    if v[3] == 0 {
+        return String::new();
+    }
+    let ns = |c: u64| c as f64 * 1e9 / super::threadcpu::tsc_hz() / v[3] as f64;
+    format!("    image tables on the full path ({} tables): base and count {:.0} ns, picks {:.0} ns, entries {:.0} ns each; picks as the last ones of their plan and load {} ({:.1}%), picked by records {}, {:.1} entries a table\n", v[3], ns(v[0]), ns(v[1]), ns(v[2]), v[4], 100.0 * v[4] as f64 / v[3] as f64, v[5], v[6] as f64 / v[3] as f64)
+}
+
 /// Adds the cycles since the last lap to part `part`.
 #[inline]
 fn prep_lap(part: usize) {
@@ -3329,7 +3363,7 @@ fn prep_lap_end() {
             l.n += 1;
             if l.n >= 512 {
                 l.n = 0;
-                let acc = std::mem::replace(&mut l.acc, [[0; PREP_PARTS_N + 6]; 4]);
+                let acc = std::mem::replace(&mut l.acc, [[0; PREP_PARTS_N + 6]; 5]);
                 for (g, a) in PREP_PARTS.iter().zip(acc.iter()) {
                     for (c, &x) in g.iter().zip(a.iter()) {
                         c.fetch_add(x, std::sync::atomic::Ordering::Relaxed);
@@ -3360,7 +3394,7 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
 
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
-    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()) {
+    for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()).chain(TABLE_LAPS.iter()) {
         c.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     lean::reset_cycles();
@@ -4012,7 +4046,8 @@ pub fn fmt_census_lines() -> String {
 pub fn prep_parts_line() -> String {
     let hz = super::threadcpu::tsc_hz();
     let mut s = lean::status() + &tmpl_census_line();
-    for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches"].iter().enumerate() {
+    s.push_str(&table_laps_line());
+    for (k, name) in ["vertex", "pixel", "compute", "compute, indirect dispatches", "pixel with image tables (from the plan on)"].iter().enumerate() {
         let v: Vec<u64> = PREP_PARTS[k].iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let n = v[PREP_PARTS_N];
         if n == 0 {
@@ -8615,6 +8650,9 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     if !plan.flats.is_empty() && VERTEX_WORDS_OF.with(|c| c.get()) != plan_key {
         return Err(VERTEX_WORDS_MISSING.into());
     }
+    if spec.stage == Stage::Fragment && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable && !r.written) {
+        prep_lap_tables();
+    }
     prep_lap(3);
     prep_lap(4);
     let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
@@ -8881,6 +8919,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 picks.push((i, at));
             }
             ResKind::ImageTable => {
+                let tl0 = if prep_laps_on() { crate::hostarch::cycles() } else { 0 };
                 // Entries of 32 bytes (T#s) from the table's base: a V#'s
                 // range, or from a pointer (a T#-sized s_load at a run-time
                 // offset) as many as the analysis saw loaded at constant
@@ -8927,6 +8966,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     rd.walked = (k.is_some() && group_had.is_none()).then(Default::default);
                     group_key = Some(k);
                 }
+                let tl1 = if tl0 != 0 { crate::hostarch::cycles() } else { 0 };
                 let had = group_had.as_ref().and_then(|g| g.table(load));
                 // (Of more records than are looked at: those the program was seen to read.)
                 let pool = !whole
@@ -8966,6 +9006,17 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     }
                     p => p,
                 };
+                let tl2 = if tl0 != 0 { crate::hostarch::cycles() } else { 0 };
+                if tl0 != 0 {
+                    let h = picked.as_ref().map_or(0, |p| {
+                        let mut h = super::fx::FxHasher::default();
+                        p.hash(&mut h);
+                        h.finish() | 1
+                    });
+                    let same = LAST_PICKS.with(|m| m.borrow_mut().insert((plan_key, load), h) == Some(h));
+                    TABLE_LAPS[4].fetch_add(same as u64, std::sync::atomic::Ordering::Relaxed);
+                    TABLE_LAPS[5].fetch_add((pick.is_some() && !whole) as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 let n = picked.as_ref().map_or(n, |p| p.len() as u64);
                 if picked.is_some() {
                     tbase = Vsharp::decode(&w).base;
@@ -9034,6 +9085,15 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     (None, None) if null || mixed || picked.is_some() => (inst, rdna::translate::NumClass::Float),
                     (_, None) => return Err(format!("{:?} shader {addr:#x}: image table {i} ({tbase:#x}, {n} entries) has no usable T#", spec.stage)),
                 };
+                if tl0 != 0 {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let tl3 = crate::hostarch::cycles();
+                    TABLE_LAPS[0].fetch_add(tl1.wrapping_sub(tl0), Relaxed);
+                    TABLE_LAPS[1].fetch_add(tl2.wrapping_sub(tl1), Relaxed);
+                    TABLE_LAPS[2].fetch_add(tl3.wrapping_sub(tl2), Relaxed);
+                    TABLE_LAPS[3].fetch_add(1, Relaxed);
+                    TABLE_LAPS[6].fetch_add(entries.len() as u64, Relaxed);
+                }
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
                 match picked {
