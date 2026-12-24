@@ -3029,6 +3029,20 @@ fn take_alias<K: Eq + std::hash::Hash, P, C>(placed: &mut HashMap<K, P>, copied:
     (placed.remove(k), copied.remove(k))
 }
 
+/// Texture `into` has the image `now` in place of `was`: the ties to it name that one. The views tied.
+fn retie(placed: &mut HashMap<ImageKey, (ImageKey, hal::Image)>, copied: &mut HashMap<ImageKey, Copied>, into: &ImageKey, was: hal::Image, now: hal::Image) -> Vec<ImageKey> {
+    let mut views = Vec::new();
+    for (k, p) in placed.iter_mut().filter(|(_, p)| p.0 == *into && p.1 == was) {
+        p.1 = now;
+        views.push(*k);
+    }
+    for (k, c) in copied.iter_mut().filter(|(_, c)| c.into == *into && c.image == was) {
+        c.image = now;
+        views.push(*k);
+    }
+    views
+}
+
 fn put_alias<K: Eq + std::hash::Hash, P, C>(placed: &mut HashMap<K, P>, copied: &mut HashMap<K, C>, k: K, (p, c): (Option<P>, Option<C>)) {
     match (p, c) {
         (Some(p), _) => {
@@ -4596,9 +4610,12 @@ pub fn written_to_promote() -> Vec<ImageKey> {
         Vec::new()
     };
     drop(g);
-    if !cold.is_empty() {
-        // (Their memory is free once the batches that may name them are done.)
+    if c.is_empty() {
+        // (Nothing to do, or no room: no pass over all images every 50 ms. Room made just now is
+        // free once the batches that may name the textures are done.)
         PROMOTE_NEXT_MS.store(ms + PROMOTE_EVERY_MS, Relaxed);
+    }
+    if !cold.is_empty() {
         super::exec::bury_images(cold);
     }
     if rule { return_pick(c, room, RETURN_STEP, RETURN_COUNT) } else { return_pick(c, room, 0, 1) }
@@ -15603,7 +15620,13 @@ impl Images {
         let old = Evicted { image: std::mem::replace(&mut i.image, image), mem: std::mem::replace(&mut i.mem, mem), views: std::mem::take(&mut i.views).into_values().collect(), bytes: std::mem::replace(&mut i.bytes, bytes) };
         IMAGE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         IMAGE_BYTES.fetch_sub(old.bytes, std::sync::atomic::Ordering::Relaxed);
+        let was = old.image;
         self.copy_whole(&key, old, image, true);
+        // (Block views whose blocks are stored in this texture, or were copied into it, go on in its
+        // new image: tied to the old one, their next store would go to a stale image of their own.)
+        for k in retie(&mut self.placed, &mut self.copied, &key, was, image) {
+            self.place_changed(&k);
+        }
         // (Whoever remembers a lookup of it looks again, as after an image is made: `map_insert`.)
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -19297,6 +19320,23 @@ mod promote_tests {
                 assert_eq!(stored_at.iter().zip(dst_at.iter()).filter(|(a, b)| a != b).count(), 0, "words of the texture changed, out {out}");
                 assert!(im.placed.get(&view) == Some(&(pool, texture)), "still tied, out {out}");
             }
+            // The texture itself comes back into video memory (`return_texture`): it has the blocks,
+            // and the view is tied to its new image, not to the one it had.
+            assert!(im.return_texture(pool).unwrap(), "the texture comes back");
+            let back = im.map[&pool].image;
+            assert!(back != texture, "in an image made anew");
+            assert!(im.placed.get(&view) == Some(&(pool, back)), "tied to the new image");
+            assert!(im.place_of(&view, true) == Some((pool, back)), "a store finds it");
+            assert!(im.block_copies(&[pool]).iter().all(|c| c.placed), "no block copy lays the view's own image over it");
+            dst_at.fill(0);
+            im.one_shot(|cmd| {
+                let any = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[any], &[]);
+                hal::Cmd::raw(cmd).copy_image_to_buffer(back, hal::Layout::General, dst, &[whole(&pool)]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+            });
+            assert_eq!(stored_at.iter().zip(dst_at.iter()).filter(|(a, b)| a != b).count(), 0, "words of the texture that came back");
         });
     }
 
