@@ -533,10 +533,11 @@ pub mod tune {
     }
 
     /// The textures that all tables of a stage name are known by the words of the draw's records,
-    /// wherever those lie (`shaders::MovedShape`); 0: only at the same addresses.
+    /// wherever those lie (`shaders::MovedShape`); 0: only at the same addresses, 2: and
+    /// what an answer made anew had beside it is counted (`shaders::MOVED_MISSED`; slow).
     #[inline]
-    pub fn group_moved() -> bool {
-        get(GROUP_MOVED) != 0
+    pub fn group_moved() -> u64 {
+        get(GROUP_MOVED)
     }
 
     /// How many batch slots' system memory (a snapshot segment and a ring, 2.5 MiB a slot) is set
