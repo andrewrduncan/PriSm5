@@ -11344,6 +11344,35 @@ impl RangeLog {
         t & 1 == 0 && self.notes.load(Ordering::Acquire) == t
     }
 
+    /// `latest` of one range, remembered per thread while no note was made (`notes` unchanged and
+    /// settled): a table bound by every draw is looked up once between two notes, not per draw
+    /// (`holes`; MAIN 2026-12-23, nothing looked up over and over).
+    fn latest_kept(&self, range: (u64, u64)) -> Option<u64> {
+        thread_local! {
+            static KEPT: std::cell::RefCell<(u64, HashMap<(u64, u64), Option<u64>>)> = std::cell::RefCell::new((u64::MAX, HashMap::new()));
+        }
+        let t = self.notes.load(Ordering::Acquire);
+        let kept = KEPT.with(|k| {
+            let k = k.borrow();
+            if k.0 == t { k.1.get(&range).copied() } else { None }
+        });
+        // (A batch found then that has completed since writes nothing still to come.)
+        if let Some(r) = kept {
+            return r.filter(|&s| s > done_seq());
+        }
+        let r = self.latest(&[range]);
+        if self.notes_settled(t) {
+            KEPT.with(|k| {
+                let mut k = k.borrow_mut();
+                if k.0 != t || k.1.len() >= 4096 {
+                    *k = (t, HashMap::new());
+                }
+                k.1.insert(range, r);
+            });
+        }
+        r
+    }
+
     /// The latest unfinished batch that writes into `reads`.
     fn latest(&self, reads: &[(u64, u64)]) -> Option<u64> {
         let done = done_seq();
@@ -11631,6 +11660,25 @@ mod range_log_tests {
 
     static SPAN: SpanMarks = SpanMarks::new();
     static LOG: RangeLog = RangeLog::new(&SPAN);
+
+    /// A range's remembered answer gives way to every note made after it, a note of an older
+    /// batch included (`latest_seq` alone would not move for it).
+    #[test]
+    fn a_kept_lookup_sees_every_later_note() {
+        static SPAN2: SpanMarks = SpanMarks::new();
+        static LOG2: RangeLog = RangeLog::new(&SPAN2);
+        // (Far above any batch a test completes.)
+        let (newer, older) = (u64::MAX / 2 + 10, u64::MAX / 2 + 5);
+        let table = (0x87f_0000_0000u64, 0x10a_0000u64);
+        assert_eq!(LOG2.latest_kept(table), None);
+        assert_eq!(LOG2.latest_kept(table), None, "kept");
+        LOG2.note(newer, (0x87f_0100_0000, 0x100));
+        assert_eq!(LOG2.latest_kept(table), Some(newer));
+        assert_eq!(LOG2.latest_kept((0x87f_0000_0000, 0x1000)), None, "kept: nothing written there");
+        LOG2.note(older, (0x87f_0000_0040, 0x40));
+        assert_eq!(LOG2.latest_kept((0x87f_0000_0000, 0x1000)), Some(older), "an older batch's note into a part read alone");
+        assert_eq!(LOG2.latest_kept(table), Some(newer));
+    }
 
     /// The write log's entries never pass a read that overlaps a pending
     /// write, small or large (small reads go by their pages and the large
@@ -26979,17 +27027,23 @@ impl Exec {
                     // 2: in the mirror at guest offsets, its device address in
                     // the resource's address entry, `Spec::pt_linear`).
                     BindingKind::Address(i) if i < 64 && gpu_res & (1u64 << i) != 0 => {
-                        #[cfg(gpu_metal)]
+                        // (Without addresses the program takes its V# from this draw-time snapshot,
+                        // `rdna::translate::mem::paging::rt_vsharp`: on Metal, and for a buffer
+                        // past a hole in the guest's mappings, `holes`.)
                         if !spec.addresses {
                             let Resolved::Buffer(v) = &found.resources[i] else {
                                 return Err("GPU V# binding/resource mismatch".into());
                             };
                             let size = v.extent();
+                            // (The CP-write wait over what the guest has mapped of it, R2: a table's
+                            // declared range is gigabytes, its memory megabytes.)
+                            #[cfg(not(gpu_metal))]
+                            let size = super::holes::mapped_extent(v.base, size, maps_generation());
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
                             let range = (v.base, size);
                             bound.reads.push(range);
-                            if let Some(s) = CP_WRITES.latest(&[range]) {
+                            if let Some(s) = CP_WRITES.latest_kept(range) {
                                 self.submit_behind(s);
                             }
                         }
@@ -27229,6 +27283,20 @@ impl Exec {
                             // (generic sizes on ring allocations): the mapped part
                             // is bound, the rest reads 0.
                             if let Some(Some(end)) = mapped_short(base, base + size) {
+                                // (A read-only buffer the guest has more of behind the hole: its
+                                // program reads it through the page table from its next
+                                // preparation on, `holes`.)
+                                if read_only && end > base && i < 64 && !super::holes::known(p.addr, i)
+                                    && matches!(res_i, Resolved::Buffer(_))
+                                    && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
+                                    && super::pagetable::address() != 0
+                                    && super::holes::guest_mapped_behind(end, base + size)
+                                {
+                                    // (Also a stage that reads nothing else through the page table: its
+                                    // translation then loads the table's address itself. Keeping
+                                    // those bound up to the hole left people missing, joint-n2.)
+                                    super::holes::note(p.addr, i, found.tr.out.guest_reads);
+                                }
                                 if end > base {
                                     size = end - base;
                                     span = self::span(base, size);
