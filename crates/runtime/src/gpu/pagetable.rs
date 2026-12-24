@@ -885,6 +885,14 @@ pub fn leaf_out() -> Option<(u32, u64, u64, u64)> {
     out_words(PT_LEAF_OUT)
 }
 
+/// The u32 after a count at `at` in the feedback words (`PT_LEAF_OUT`: lanes far past a list's
+/// end; `PT_TREE_OUT`: the first's tree size in nodes).
+fn far_count(at: u64) -> u32 {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return 0 };
+    // SAFETY: a host-visible word within FEEDBACK_BYTES.
+    unsafe { std::ptr::read_volatile(t.feedback.add((at / 4 + 1) as usize)) }
+}
+
 /// A count and three u64 at `at` in the feedback words, if the count isn't 0.
 fn out_words(at: u64) -> Option<(u32, u64, u64, u64)> {
     let t = TABLE.get().and_then(|t| t.as_ref())?;
@@ -899,9 +907,9 @@ fn out_words(at: u64) -> Option<(u32, u64, u64, u64)> {
 fn note_tree_out() {
     static SAID_LEAF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !SAID_LEAF.load(Ordering::Relaxed) {
-        if let Some((n, pi, records, base)) = leaf_out() {
+        if let Some((n, pi, records, base)) = leaf_out().filter(|&(_, pi, ..)| pi != 0) {
             SAID_LEAF.store(true, Ordering::Relaxed);
-            crate::warn!("gpu: a ray walk read a leaf list past its end (DS_BVH_SIZE; {n} lanes so far, flip {}): pc {:#x}, index {:#x} of {records:#x} records, list at {base:#x}", super::FRAMES.load(Ordering::Relaxed), pi >> 32, pi & 0xffff_ffff);
+            crate::warn!("gpu: a ray walk read a leaf list far past its end (DS_BVH_SIZE; {} lanes far past, {n} at or past, flip {}): pc {:#x}, index {:#x} of {records:#x} records, list at {base:#x}", far_count(PT_LEAF_OUT), super::FRAMES.load(Ordering::Relaxed), pi >> 32, pi & 0xffff_ffff);
         }
     }
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -911,7 +919,8 @@ fn note_tree_out() {
     let Some((n, off, what, base)) = tree_out() else { return };
     SAID.store(true, Ordering::Relaxed);
     let what = if what >> 63 != 0 { format!("the node itself lies past it (kind {})", what & 7) } else { format!("it returned the child {what:#x} (offset {:#x}, kind {})", (what & !7) << 3, what & 7) };
-    crate::warn!("gpu: a ray test met a box node past its tree's size (DS_BVH_SIZE; {n} so far, flip {}): tree at {base:#x}, node at offset {off:#x}: {what}", super::FRAMES.load(Ordering::Relaxed));
+    let nodes = far_count(PT_TREE_OUT) as u64;
+    crate::warn!("gpu: a ray test met a box node past its tree's size (DS_BVH_SIZE; {n} so far, flip {}): tree at {base:#x}, size {nodes:#x} nodes ({:#x} bytes), node at offset {off:#x}: {what}", super::FRAMES.load(Ordering::Relaxed), nodes << 6);
 }
 
 /// Where a ray tree began whose memory was gone when a ray walked it to `last` (GTA VI): its list
@@ -1286,7 +1295,7 @@ pub fn status() -> String {
     let (n, last) = misses();
     let paged = PAGED_IN.load(Ordering::Relaxed) >> 20;
     let left = READS_LEFT.load(Ordering::Relaxed);
-    let tree = tree_out().map_or(String::new(), |(n, ..)| format!("; box nodes past their tree's size {n}")) + &leaf_out().map_or(String::new(), |(n, ..)| format!("; leaf list reads past their end {n}"));
+    let tree = tree_out().map_or(String::new(), |(n, ..)| format!("; box nodes past their tree's size {n}")) + &leaf_out().map_or(String::new(), |(n, ..)| format!("; leaf list reads past their end {n} ({} far past)", far_count(PT_LEAF_OUT)));
     let why = if n > 0 {
         let e = written_entry(last).map_or("not kept".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));

@@ -306,19 +306,29 @@ fn note_out_of_tree(tr: &mut T, act: Word, kind: Word, off: Word, past: Word, li
                 let (ma, ops) = aligned(8);
                 ok(tr.b.store(p, v, ma, ops))?;
             }
+            // (The size it was checked against, in 64-byte nodes, beside the count.)
+            let six = tr.u64c(6);
+            let nodes = e(tr.b.shift_right_logical(tr.t.u64, None, limit, six))?;
+            let nodes = e(tr.b.u_convert(tr.t.u32, None, nodes))?;
+            let a = at(tr, 4)?;
+            let p = e(tr.b.convert_u_to_ptr(p32, None, a))?;
+            let (ma, ops) = aligned(4);
+            ok(tr.b.store(p, nodes, ma, ops))?;
             Ok(())
         })
     })
 }
 
 /// `size_mode`: counts the lanes of an indexed read in a ray test's loop (`buffer_lists`) whose
-/// index is at or past the V#'s record count, and records the first (`PT_LEAF_OUT`: a count; pc
-/// and index; the record count; the V#'s base, or 0 where the V# is the binding's).
+/// index is at or past the V#'s record count, and apart those far past it (more than the one
+/// entry after the last), recording the first of those (`PT_LEAF_OUT`: the two u32 counts; pc and
+/// index; the record count; the V#'s base, or 0 where the V# is the binding's).
 pub(super) fn note_leaf_out(tr: &mut T, pc: u32, idx: Word, records: Word, base: Word) -> R<()> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let act = tr.active()?;
     let past = e(tr.b.u_greater_than_equal(b, None, idx, records))?;
     let any = e(tr.b.logical_and(b, None, act, past))?;
+    let far = e(tr.b.u_greater_than(b, None, idx, records))?;
     let i64v = e(tr.b.u_convert(u64t, None, idx))?;
     let k32 = tr.u64c(32);
     let pc64 = tr.u64c(pc as u64);
@@ -344,17 +354,26 @@ pub(super) fn note_leaf_out(tr: &mut T, pc: u32, idx: Word, records: Word, base:
         let cp = e(tr.b.convert_u_to_ptr(p32, None, ca))?;
         let scope = tr.u(spirv::Scope::Device as u32);
         let (sem, one, zero) = (tr.u(0), tr.u(1), tr.u(0));
-        let was = e(tr.b.atomic_i_add(u, None, cp, scope, sem, one))?;
-        let boolt = tr.t.bool_;
-        let first = e(tr.b.i_equal(boolt, None, was, zero))?;
-        tr.guarded(first, &mut |tr| {
-            for (k, v) in [(8u64, pi), (16, n64), (24, base)] {
-                let a = at(tr, k)?;
-                let p = e(tr.b.convert_u_to_ptr(p64, None, a))?;
-                let (ma, ops) = aligned(8);
-                ok(tr.b.store(p, v, ma, ops))?;
-            }
-            Ok(())
+        e(tr.b.atomic_i_add(u, None, cp, scope, sem, one))?;
+        let _ = zero;
+        // (Far past it, not just the one entry after the last: counted at +4, the first recorded.)
+        tr.guarded(far, &mut |tr| {
+            let fa = at(tr, 4)?;
+            let fp = e(tr.b.convert_u_to_ptr(p32, None, fa))?;
+            let scope = tr.u(spirv::Scope::Device as u32);
+            let (sem, one, zero) = (tr.u(0), tr.u(1), tr.u(0));
+            let was = e(tr.b.atomic_i_add(tr.t.u32, None, fp, scope, sem, one))?;
+            let boolt = tr.t.bool_;
+            let first = e(tr.b.i_equal(boolt, None, was, zero))?;
+            tr.guarded(first, &mut |tr| {
+                for (k, v) in [(8u64, pi), (16, n64), (24, base)] {
+                    let a = at(tr, k)?;
+                    let p = e(tr.b.convert_u_to_ptr(p64, None, a))?;
+                    let (ma, ops) = aligned(8);
+                    ok(tr.b.store(p, v, ma, ops))?;
+                }
+                Ok(())
+            })
         })
     })
 }
