@@ -583,24 +583,24 @@ fn unregistered_code_size(addr: u64) -> usize {
 /// `code_slice`'s words copied by a read that fails instead of faulting where the title unmaps
 /// them meanwhile (None then, as for memory never mapped). For threads that look at programs
 /// beside the title's own (`gpu::precompile`), which no command orders against its unmaps.
+/// (Known rest: a program without a registered size is measured by `unregistered_code_size`,
+/// which reads the live words, each after a readability check. The pre-compile thread only looks
+/// at programs whose shader object was registered just before, with their size; it gets there
+/// only if that registration is gone by the time it looks.)
 fn code_copy(addr: u64) -> Option<Vec<u32>> {
     let code = code_slice(addr)?;
     copy_words(addr, code)
 }
 
-/// `words` (the slice at `addr`) copied; on unix by a read that fails instead of faulting.
+/// `words` (the slice at `addr`) copied by a read that fails instead of faulting (one call for
+/// every system); None where not all of it could be read.
 fn copy_words(addr: u64, words: &[u32]) -> Option<Vec<u32>> {
+    use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut v = vec![0u32; words.len()];
-    #[cfg(unix)]
-    {
-        let len = v.len() * 4;
-        (unsafe { crate::platform::sys::read_memory(addr, v.as_mut_ptr().cast(), len) } == len as isize).then_some(v)
-    }
-    #[cfg(not(unix))]
-    {
-        v.copy_from_slice(words);
-        Some(v)
-    }
+    let (len, mut n) = (v.len() * 4, 0usize);
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
+    (ok && n == len).then_some(v)
 }
 
 /// Program words at `addr`: the Agc shader object's code size when known,
