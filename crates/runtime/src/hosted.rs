@@ -147,6 +147,10 @@ struct Shared {
     /// [the guest range, CUDA's window]: 0 not tried, 1 claimed, 2 refused (`claim_err`: why).
     claim: [AtomicU32; 2],
     claim_err: [AtomicU32; 2],
+    /// The low placement asked for the game's process (`low_placement`): 0 not asked, 1 the
+    /// process was created with it, 2 refused (`policy_err`: CreateProcess's error; created without).
+    policy: AtomicU32,
+    policy_err: AtomicU32,
 }
 
 /// prism5's view of the mapping (hosted), or null.
@@ -279,7 +283,17 @@ pub fn init() {
             (2, _) => format!("refused (error {}): reserved here as before", s.claim_err[i].load(Ordering::Relaxed)),
             _ => "not tried".to_string(),
         };
-        crate::info!("hosted: the host's claim before the game's first instruction: the guest range {}, CUDA's window {}", word(0, range), word(1, window));
+        let policy = match s.policy.load(Ordering::Acquire) {
+            1 => "asked".to_string(),
+            2 => format!("refused (error {})", s.policy_err.load(Ordering::Relaxed)),
+            _ => "not asked".to_string(),
+        };
+        let (peb, teb, stack) = own_placement();
+        crate::info!(
+            "hosted: the host's claim before the game's first instruction: the guest range {}, CUDA's window {}; low placement {policy} (PEB {peb:#x}, first TEB {teb:#x}, its stack below {stack:#x})",
+            word(0, range),
+            word(1, window)
+        );
     }
     // The game's libraries see no debugger. The host is one to Windows, so IsDebuggerPresent was
     // true here and code that stops only for a debugger stopped: NVIDIA's 621.40 compiler (the
@@ -998,7 +1012,23 @@ pub fn run_host() -> ! {
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, DEBUG_ONLY_THIS_PROCESS, std::ptr::null(), std::ptr::null(), &si, &mut pi) };
+    // (With the claim, first with the low placement: `low_placement`; refused, as before.)
+    let mut ok = 0;
+    if claim && !std::env::var("DS_CLAIM_LOW").is_ok_and(|v| v == "0") {
+        match low_placement(&mut cmd, &mut pi) {
+            Ok(()) => {
+                s.policy.store(1, Ordering::Release);
+                ok = 1;
+            }
+            Err(e) => {
+                s.policy_err.store(e, Ordering::Relaxed);
+                s.policy.store(2, Ordering::Release);
+            }
+        }
+    }
+    if ok == 0 {
+        ok = unsafe { CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, DEBUG_ONLY_THIS_PROCESS, std::ptr::null(), std::ptr::null(), &si, &mut pi) };
+    }
     if ok == 0 {
         eprintln!("prism5 --host: CreateProcess: error {}", unsafe { GetLastError() });
         std::process::exit(2);
@@ -1803,6 +1833,53 @@ fn claim_in_child(s: &Shared, process: HANDLE) {
             return;
         }
     }
+}
+
+/// Creates the game's process (as `run_host` does, its debuggee) with bottom-up and high-entropy
+/// placement off for it alone (`PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`): what Windows places
+/// before the process's first instruction, its PEB, its first thread's TEB and stack, then goes
+/// low (below 4 GiB) instead of anywhere up to 8 TiB, so nothing is in the guest range when the
+/// host claims it (`claim_in_child`). Libraries keep their own randomized placement. The error
+/// when Windows refused (the process then not created).
+fn low_placement(cmd: &mut [u16], pi: &mut PROCESS_INFORMATION) -> Result<(), u32> {
+    // PROCESS_CREATION_MITIGATION_POLICY_BOTTOM_UP_ASLR_ALWAYS_OFF and
+    // PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_OFF.
+    const POLICY: u64 = (2 << 16) | (2 << 20);
+    unsafe {
+        let mut size = 0usize;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        // (u64s: the list wants pointer alignment.)
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let list = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+            return Err(GetLastError());
+        }
+        let policy = POLICY;
+        let r = if UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize, &policy as *const u64 as *const _, 8, std::ptr::null_mut(), std::ptr::null()) == 0 {
+            Err(GetLastError())
+        } else {
+            let mut si: STARTUPINFOEXW = std::mem::zeroed();
+            si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            si.lpAttributeList = list;
+            let flags = DEBUG_ONLY_THIS_PROCESS | EXTENDED_STARTUPINFO_PRESENT;
+            if CreateProcessW(std::ptr::null(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, flags, std::ptr::null(), std::ptr::null(), &si.StartupInfo, pi) == 0 { Err(GetLastError()) } else { Ok(()) }
+        };
+        DeleteProcThreadAttributeList(list);
+        r
+    }
+}
+
+/// Where Windows placed this process's PEB and its first thread's TEB and stack top (the log's
+/// proof of `low_placement`: below 4 GiB with it; called on the main thread).
+fn own_placement() -> (u64, u64, u64) {
+    let (peb, teb, stack): (u64, u64, u64);
+    // SAFETY: reads of this thread's TEB (gs:[0x30] itself, gs:[0x60] the PEB, gs:[0x08] the stack's base).
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+        core::arch::asm!("mov {}, gs:[0x08]", out(reg) stack, options(nostack, readonly, preserves_flags));
+    }
+    (peb, teb, stack)
 }
 
 /// `a` as one argument of a Windows command line, the way the C runtime's
