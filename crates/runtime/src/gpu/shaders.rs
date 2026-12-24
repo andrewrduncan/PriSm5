@@ -725,6 +725,140 @@ fn ptr_hash(p: &Ptr) -> u64 {
     }
 }
 
+#[cfg(test)]
+mod chain_numbers_tests {
+    use rdna::analysis::{BinOp, Expr, Prov, Ptr, Shared};
+
+    /// A tree of `depth` levels without shared nodes (`2^depth` leaves), made anew each call.
+    fn tree(depth: u32) -> Shared<Expr> {
+        if depth == 0 {
+            return Shared::new(Expr::Leaf(Prov::User(2)));
+        }
+        Shared::new(Expr::Bin(if depth % 2 == 0 { BinOp::Add } else { BinOp::Xor }, tree(depth - 1), tree(depth - 1)))
+    }
+
+    /// As a material program's plan names one material address again and again: `n` equal
+    /// chains, each its own nodes.
+    fn named_again(n: usize) -> Vec<Ptr> {
+        (0..n).map(|_| Ptr::Words(Shared::new([Prov::Expr(tree(6)), Prov::Const(8)]))).collect()
+    }
+
+    #[test]
+    fn chain_numbers_give_the_same_values_and_cost_once() {
+        let chains = named_again(300);
+        let user = [0u32, 0, 3, 0];
+        let resolve = |mode: u64| {
+            assert!(crate::gpu::tune::set("chain_numbers", mode));
+            let t = std::time::Instant::now();
+            let mut out = Vec::new();
+            for _ in 0..64 {
+                let mut rd = super::Reader::new(0);
+                out.push(chains.iter().map(|p| rd.ptr(p, &user)).collect::<Vec<_>>());
+            }
+            (out, t.elapsed())
+        };
+        let (old, slow) = resolve(0);
+        let (new, fast) = resolve(1);
+        let (checked, _) = resolve(2);
+        assert!(crate::gpu::tune::set("chain_numbers", 0));
+        assert_eq!(old, new);
+        assert_eq!(old, checked);
+        assert!(old[0][0].is_some());
+        assert_eq!(super::CHAIN_CHECK[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+        eprintln!("64 preparations resolving one 64-leaf chain named by 300 nodes: old way {slow:?}, numbered {fast:?}");
+        assert!(fast * 4 < slow, "old {slow:?}, numbered {fast:?}");
+    }
+}
+
+/// `tune chain_numbers` (#21): every pointer chain a preparation resolves (`Ptr::Mem`, `Base`,
+/// `Words`, nested ones included) gets a number on this thread the first time its node is seen,
+/// by the node's identity (its shared allocation and offset: plan nodes live while their plan
+/// does, and the entry keeps a clone, so an identity is never reused while numbered); equal
+/// chains from other nodes get the same number through one structural hash and comparison then.
+/// A preparation's resolved chains are kept by number (`CHAIN_VALS`, stamped per reader), so a
+/// chain seen again costs one table look-up instead of a hash of its whole tree and a linear
+/// search with deep comparisons over the chains resolved so far (`Reader::ptrs`; 57 % of
+/// gpu-gfx's busy samples in NBA's play, gs-1). Past `CHAIN_NUMBERS_KEPT` numbers the
+/// numbering starts again with a new epoch; readers begun before it use the old way.
+struct ChainNumbers {
+    by_node: super::fx::Map<(u8, usize, u32), (Ptr, u32)>,
+    by_shape: super::fx::Map<u64, Vec<(Ptr, u32)>>,
+    next: u32,
+    epoch: u32,
+}
+
+const CHAIN_NUMBERS_KEPT: u32 = 1 << 18;
+std::thread_local! {
+    static CHAIN_NUMBERS: std::cell::RefCell<ChainNumbers> = std::cell::RefCell::new(ChainNumbers { by_node: Default::default(), by_shape: Default::default(), next: 0, epoch: 0 });
+    static CHAIN_VALS: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STAMPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// [checked, differing] (`tune chain_numbers` 2).
+static CHAIN_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A new reader's stamp (never 0: `CHAIN_VALS` starts with 0).
+fn next_stamp() -> u32 {
+    STAMPS.with(|c| {
+        let v = c.get().wrapping_add(1).max(1);
+        c.set(v);
+        v
+    })
+}
+
+/// The identity of a chain node (None for chains that need no number).
+fn chain_node(p: &Ptr) -> Option<(u8, usize, u32)> {
+    match p {
+        Ptr::Mem(inner, off) => Some((1, &**inner as *const Ptr as usize, *off)),
+        Ptr::Base(inner, off) => Some((2, &**inner as *const Ptr as usize, *off)),
+        Ptr::Words(w) => Some((3, &**w as *const [rdna::analysis::Prov; 2] as usize, 0)),
+        _ => None,
+    }
+}
+
+/// `p`'s number on this thread, numbered now if new; None when the numbering's epoch is no
+/// longer `epoch` (the reader then resolves the old way).
+fn chain_number(p: &Ptr, epoch: u32) -> Option<u32> {
+    let node = chain_node(p)?;
+    CHAIN_NUMBERS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.epoch != epoch {
+            return None;
+        }
+        if let Some(&(_, id)) = c.by_node.get(&node) {
+            return Some(id);
+        }
+        if c.next >= CHAIN_NUMBERS_KEPT {
+            // (Readers of the old epoch see None from here on.)
+            c.by_node.clear();
+            c.by_shape.clear();
+            c.next = 0;
+            c.epoch = c.epoch.wrapping_add(1);
+            return None;
+        }
+        let h = ptr_hash(p);
+        let id = match c.by_shape.get(&h).and_then(|v| v.iter().find(|e| e.0 == *p)).map(|e| e.1) {
+            Some(id) => id,
+            None => {
+                let id = c.next;
+                c.next += 1;
+                c.by_shape.entry(h).or_default().push((p.clone(), id));
+                id
+            }
+        };
+        c.by_node.insert(node, (p.clone(), id));
+        Some(id)
+    })
+}
+
+/// Profile line of `tune chain_numbers` 2 ("" otherwise).
+pub fn chain_numbers_line() -> String {
+    let [n, d] = CHAIN_CHECK.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if n == 0 {
+        return String::new();
+    }
+    format!("    chain numbers checked (`tune chain_numbers` 2): {n} values, {d} differing\n")
+}
+
 /// Guest memory reader that records what it read (hazard checks; adjacent
 /// reads merged). It lives within one preparation of a stage whose plan
 /// (`'a`) holds the pointer chains it resolves.
@@ -757,6 +891,10 @@ pub struct Reader<'a> {
     /// them without hashing or comparing chains (`ptr_hash` was 7.8% of the
     /// compute queues' busy samples, run 20261014-145828).
     chain_vals: Vec<Option<u64>>,
+    /// This reader's stamp in `CHAIN_VALS` and the chain numbering's epoch when it began
+    /// (`tune chain_numbers`).
+    stamp: u32,
+    epoch: u32,
     /// `mem::MAP_GEN` when the spans were loaded (`load_spans`; u64::MAX:
     /// not kept).
     span_gen: u64,
@@ -804,6 +942,8 @@ impl<'a> Reader<'a> {
             ptrs: Vec::with_capacity(sizes[2] as usize),
             code_base,
             chain_vals: pool::addrs(0),
+            stamp: next_stamp(),
+            epoch: CHAIN_NUMBERS.with(|c| c.borrow().epoch),
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
@@ -822,6 +962,8 @@ impl<'a> Reader<'a> {
             ptrs: Vec::new(),
             code_base,
             chain_vals: Vec::new(),
+            stamp: next_stamp(),
+            epoch: CHAIN_NUMBERS.with(|c| c.borrow().epoch),
             span_gen: u64::MAX,
             fwd: super::forward::Memo::new(),
             walked: None,
@@ -987,6 +1129,37 @@ impl<'a> Reader<'a> {
     }
 
     fn ptr(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
+        let mode = super::tune::chain_numbers();
+        if mode != 0 && matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(..)) {
+            if let Some(id) = chain_number(p, self.epoch) {
+                let had = CHAIN_VALS.with(|c| c.borrow().get(id as usize).filter(|e| e.0 == self.stamp).map(|e| e.1));
+                if let Some(v) = had {
+                    if mode == 2 {
+                        // (Checked: the chain resolved again the old way.)
+                        let old = self.ptr_found(p, user);
+                        CHAIN_CHECK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if old != Some(v) && CHAIN_CHECK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            crate::warn!("shaders: chain number {id} gave {v:#x}, the chain itself {old:x?} (`tune chain_numbers` 2)");
+                        }
+                    }
+                    return Some(v);
+                }
+                let v = self.ptr_found(p, user)?;
+                CHAIN_VALS.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.len() <= id as usize {
+                        c.resize(id as usize + 1, (0, 0));
+                    }
+                    c[id as usize] = (self.stamp, v);
+                });
+                return Some(v);
+            }
+        }
+        self.ptr_found(p, user)
+    }
+
+    /// `ptr` without the chain numbers.
+    fn ptr_found(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
         match p {
             Ptr::User(i) => Some((*user.get(*i as usize)? as u64) | ((*user.get(*i as usize + 1)? as u64) << 32)),
             Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
