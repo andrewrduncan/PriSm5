@@ -3635,6 +3635,15 @@ pub static RETIRED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// bytes changed since the image became the GPU's (or weren't recorded), the longest read-back in
 /// microseconds].
 pub static CARD_WRITE_BACKS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// `Images::audit_changed`: [the same in guest memory, other bytes there, not read].
+pub static WRITE_BACK_AUDIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `DS_WRITE_BACK_AUDIT=1` (a diagnosis, off by default: a read-back for each such drop).
+fn write_back_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WRITE_BACK_AUDIT").is_ok_and(|v| v.trim() == "1"))
+}
 /// The largest image written back at its drop: what one hash covers whole (`CARD_HASH_MAX`); a
 /// read-back waits for the GPU. Larger ones are counted (`CARD_WRITE_BACKS[4]`).
 const WRITE_BACK_MAX: u64 = CARD_HASH_MAX;
@@ -3681,7 +3690,13 @@ fn test_drop_small(frame: u64) {
 /// The status line of `CARD_WRITE_BACKS`.
 pub fn card_write_back_line() -> String {
     let v: Vec<u64> = CARD_WRITE_BACKS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-    format!(
+    let audit = if write_back_audit() {
+        let a: Vec<u64> = WRITE_BACK_AUDIT.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        format!("    write-back audit of those whose guest bytes changed: {} already in guest memory, {} lost with their drop, {} not read\n", a[0], a[1], a[2])
+    } else {
+        String::new()
+    };
+    audit + &format!(
         "    GPU-written images at their drop: {} written back into guest memory ({} KiB; the longest read-back {} us); not written back: {} with something newer over them, {} whose guest bytes changed since they became the GPU's, {} of a kind not written back (no T#, layers, depth, blocks, unmapped, a clear pending), {} larger than {} KiB, {} read-backs failed; {} searches for something newer, {:.1} ms\n",
         v[0], v[1] >> 10, v[7], v[2], v[6], v[3], v[4], WRITE_BACK_MAX >> 10, v[5],
         WRITE_BACK_SEARCHES[0].load(std::sync::atomic::Ordering::Relaxed),
@@ -15744,6 +15759,9 @@ impl Images {
             } else if why != 2 && why != 6 {
                 CARD_WRITE_BACKS[why].fetch_add(1, Relaxed);
             }
+            if why == 6 && write_back_audit() {
+                self.audit_changed(img, base_line.is_none());
+            }
             return;
         }
         let t = t.unwrap();
@@ -15776,6 +15794,41 @@ impl Images {
         CARD_WRITE_BACKS[1].fetch_add(span, Relaxed);
         if CARD_WRITE_BACKS[0].load(Relaxed) <= 16 {
             crate::info!("images: {:#x} {}x{} {:?}, written by the GPU, written back into guest memory at its drop ({} KiB)", k.base, k.width, k.height, k.format, span >> 10);
+        }
+    }
+
+    /// `DS_WRITE_BACK_AUDIT=1`: a GPU-written image refused its write-back because its guest
+    /// bytes changed since it became the GPU's is read back and compared with those bytes as an
+    /// upload would read them: the same (guest memory already holds what the card did: nothing is
+    /// lost) or different (what only the card held is lost with it, the white picture's way).
+    /// Counted in `WRITE_BACK_AUDIT`, the first 16 of each named.
+    fn audit_changed(&mut self, img: &Image, no_base_line: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let k = img.key;
+        let Some(t) = img.layout else { return };
+        let (Some(el), Some(span)) = (elem_log2(t.format), guest_size(&t)) else { return };
+        let Some(lay) = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, false) else { return };
+        let Ok(host) = self.read_back(img.image, k.format, k.width, k.height) else {
+            WRITE_BACK_AUDIT[2].fetch_add(1, Relaxed);
+            return;
+        };
+        let span = span.min(lay.size(1));
+        if !crate::mem::host_readable(k.base, span) {
+            WRITE_BACK_AUDIT[2].fetch_add(1, Relaxed);
+            return;
+        }
+        let guest = unsafe { std::slice::from_raw_parts(k.base as *const u8, span as usize) };
+        let mut back = Vec::new();
+        lay.detile(guest, 0, 0, &mut back);
+        to_host_bits(t.format, &mut back);
+        back.truncate(host.len());
+        let same = back == host;
+        let n = WRITE_BACK_AUDIT[if same { 0 } else { 1 }].fetch_add(1, Relaxed);
+        if n < 16 {
+            crate::info!(
+                "images: write-back audit: {:#x} {}x{} {:?} (T# format {} swizzle mode {}), guest bytes changed{}: guest memory holds {} the card's",
+                k.base, k.width, k.height, k.format, t.format, t.sw_mode, if no_base_line { ", no baseline taken" } else { "" }, if same { "the same as" } else { "OTHER bytes than" }
+            );
         }
     }
 
