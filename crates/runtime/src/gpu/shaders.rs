@@ -820,6 +820,9 @@ mod chain_numbers_tests {
         assert!(s1[1] - s0[1] >= 65 * 300);
         assert!(s1[3] > s0[3]);
         assert!(s1[5] - s0[5] >= 64);
+        // (Frame to frame: the same chains with the same user words, the same values.)
+        assert!(s1[6] - s0[6] >= 64 * 300);
+        assert_eq!(s1[7], s0[7]);
         eprintln!("64 preparations resolving 300 different 64-leaf chains once each: old way {slow:?} ({old_hashes} hashes), numbered {fast:?} ({new_hashes})");
     }
 
@@ -892,7 +895,113 @@ std::thread_local! {
 /// the value it had in the last preparation that used it. Counts: first evaluations, of them
 /// equal to that value, ns of the timed ones (1 in 64) and how many were timed, preparations with
 /// first evaluations that ended, of them those whose first evaluations were all equal.
-static CHAIN_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static CHAIN_STATS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+std::thread_local! {
+    /// `tune chain_stats`, frame to frame: (chain number, the user words it reads) -> its value,
+    /// and (chain number, its inner pointer's value) -> its value; each emptied past
+    /// `CHAIN_FRAME_KEPT` entries. And the user words each number reads, by epoch.
+    static CHAIN_FRAME: std::cell::RefCell<(super::fx::Map<u64, u64>, super::fx::Map<u64, u64>)> = std::cell::RefCell::new(Default::default());
+    static CHAIN_USERS: std::cell::RefCell<(u32, Vec<Option<Vec<u16>>>)> = std::cell::RefCell::new(Default::default());
+}
+
+const CHAIN_FRAME_KEPT: usize = 1 << 21;
+
+/// The user words a chain reads (None: one it can't name, then all of them count).
+fn chain_users(p: &Ptr, out: &mut Vec<u16>) -> Option<()> {
+    match p {
+        Ptr::User(i) => out.extend([*i, *i + 1]),
+        Ptr::Pair(lo, hi, _) => out.extend([*lo, *hi]),
+        Ptr::Mem(inner, _) | Ptr::Base(inner, _) => chain_users(inner, out)?,
+        Ptr::Words(w) => {
+            for x in w.iter() {
+                prov_users(x, out)?;
+            }
+        }
+        Ptr::Pc(_) => {}
+    }
+    Some(())
+}
+
+fn prov_users(p: &Prov, out: &mut Vec<u16>) -> Option<()> {
+    match p {
+        Prov::User(i) => out.push(*i),
+        Prov::Const(_) => {}
+        Prov::Mem(q, _) | Prov::PtrLo(q, _) | Prov::PtrHi(q, _) => chain_users(q, out)?,
+        Prov::Expr(e) => {
+            let mut ok = true;
+            e.visit(&mut |leaf, ptr| {
+                if let Some(l) = leaf {
+                    ok &= !matches!(l, Prov::Expr(_)) && prov_users(l, out).is_some();
+                }
+                if let Some(q) = ptr {
+                    ok &= chain_users(q, out).is_some();
+                }
+            });
+            ok.then_some(())?
+        }
+        _ => None?,
+    }
+    Some(())
+}
+
+/// One first evaluation, frame to frame (`tune chain_stats`): was the chain met before with the
+/// same user words, and was its value the same then; for a loaded chain, the same by its inner
+/// pointer's value (a per-draw table that moves each frame shows as new there).
+fn chain_frame_note(id: u32, epoch: u32, p: &Ptr, user: &[u32], inner: Option<u64>, v: u64) {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering::Relaxed;
+    let users = CHAIN_USERS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != epoch {
+            *c = (epoch, Vec::new());
+        }
+        if c.1.len() <= id as usize {
+            c.1.resize(id as usize + 1, None);
+        }
+        c.1[id as usize]
+            .get_or_insert_with(|| {
+                let mut out = Vec::new();
+                match chain_users(p, &mut out) {
+                    Some(()) => {
+                        out.sort_unstable();
+                        out.dedup();
+                        out
+                    }
+                    None => (0..user.len() as u16).collect(),
+                }
+            })
+            .clone()
+    });
+    let mut h = std::hash::DefaultHasher::new();
+    (epoch, id).hash(&mut h);
+    for &i in &users {
+        user.get(i as usize).hash(&mut h);
+    }
+    let by_user = h.finish();
+    let by_inner = inner.map(|x| {
+        let mut h = std::hash::DefaultHasher::new();
+        (epoch, id, x, 1u8).hash(&mut h);
+        h.finish()
+    });
+    let seen = |m: &mut super::fx::Map<u64, u64>, k: u64| {
+        if m.len() >= CHAIN_FRAME_KEPT {
+            m.clear();
+        }
+        match m.insert(k, v) {
+            Some(old) if old == v => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    };
+    CHAIN_FRAME.with(|f| {
+        let (a, b) = &mut *f.borrow_mut();
+        CHAIN_STATS[6 + seen(a, by_user)].fetch_add(1, Relaxed);
+        if let Some(k) = by_inner {
+            CHAIN_STATS[9 + seen(b, k)].fetch_add(1, Relaxed);
+        }
+    });
+}
 
 std::thread_local! {
     /// The preparation being counted (`CHAIN_STATS`): its stamp, whether one of its first
@@ -1004,7 +1113,7 @@ pub fn chain_numbers_line() -> String {
     if n != 0 {
         s += &format!("    chain numbers checked (`tune chain_numbers` 2): {n} values, {d} differing\n");
     }
-    let [first, same, ns, timed, preps, all_same] = CHAIN_STATS.each_ref().map(|c| c.load(Relaxed));
+    let [first, same, ns, timed, preps, all_same, u_eq, u_ne, u_new, i_eq, i_ne, i_new] = CHAIN_STATS.each_ref().map(|c| c.load(Relaxed));
     if first != 0 {
         let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
         s += &format!(
@@ -1013,6 +1122,16 @@ pub fn chain_numbers_line() -> String {
             ns as f64 / timed.max(1) as f64,
             ns as f64 / timed.max(1) as f64 * first as f64 / 1e6,
             pct(all_same, preps)
+        );
+        let inner = i_eq + i_ne + i_new;
+        s += &format!(
+            "    chain first evaluations frame to frame: by (number, user words it reads) met before with the same value {u_eq} ({:.1} %), another value {u_ne} ({:.1} %), new {u_new} ({:.1} %); loaded chains ({inner}) by (number, inner pointer): same value {i_eq} ({:.1} %), another {i_ne} ({:.1} %), new pointer {i_new} ({:.1} %)\n",
+            pct(u_eq, first),
+            pct(u_ne, first),
+            pct(u_new, first),
+            pct(i_eq, inner),
+            pct(i_ne, inner),
+            pct(i_new, inner)
         );
     }
     s
@@ -1325,6 +1444,11 @@ impl<'a> Reader<'a> {
                 if stats {
                     let last = CHAIN_VALS.with(|c| c.borrow().get(id as usize).filter(|e| e.0 != 0).map(|e| e.1));
                     chain_stats_note(self.stamp, last, v, ns);
+                    let inner = match p {
+                        Ptr::Mem(inner, _) | Ptr::Base(inner, _) => self.ptr(inner, user),
+                        _ => None,
+                    };
+                    chain_frame_note(id, self.epoch, p, user, inner, v);
                 }
                 CHAIN_VALS.with(|c| {
                     let mut c = c.borrow_mut();
