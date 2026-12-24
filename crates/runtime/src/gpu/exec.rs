@@ -17962,6 +17962,8 @@ pub struct Exec {
     pub(crate) stopped: bool,
     /// Why (statistics), and the reason a caller gives a flush that follows.
     pub(crate) stop_why: &'static str,
+    /// The image whose overwrite stopped it (`tune cp_classes`: the stops' places, `cp`).
+    pub(crate) stop_image: u64,
     flush_why: &'static str,
     /// What it is for (profile, `FLUSH_FOR`): a packet's opcode, or 0 and the guest range read.
     pub(super) flush_what: (u64, u64, u64),
@@ -19827,6 +19829,7 @@ impl Exec {
                 held_base: 0,
                 stopped: false,
                 stop_why: "",
+                stop_image: 0,
                 flush_why: "",
                 flush_what: (0, 0, 0),
                 recent_writes: Default::default(),
@@ -24153,6 +24156,9 @@ impl Exec {
                 }
             }
         }
+        if self.stop_image == 0 && super::tune::cp_classes() {
+            self.stop_image = keys.iter().find(|k| super::images::with(|im| im.overwrites_pending(std::slice::from_ref(k)))).map_or(keys[0].base, |k| k.base);
+        }
         self.flush_for("overwritten image");
         if self.stopped {
             return;
@@ -27208,6 +27214,7 @@ impl Exec {
         // (The stretch settles: its stop is behind it.)
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         // The batch being recorded ends the stretch's work (closed after it).
         self.close_held();
         // (Copies of its own: no claim of the stretch's share decides them.)
@@ -27256,6 +27263,7 @@ impl Exec {
         self.past_grow = false;
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
@@ -27305,6 +27313,7 @@ impl Exec {
         self.past_grow = false;
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
@@ -27323,6 +27332,7 @@ impl Exec {
     pub fn held_reset(&mut self) {
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         self.held_reads.clear();
         self.held_kinds.clear();
         self.cp_written.clear();

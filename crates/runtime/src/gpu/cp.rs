@@ -457,6 +457,9 @@ pub struct Cp {
     /// The stretch `handshake_census` scanned last: its buffer's end and
     /// its end.
     hs_until: (u64, u64),
+    /// The rest of a chunk of a run its worker stopped, which this command processor records
+    /// (`tune cp_classes`: `DRAW_ORIGIN`).
+    stop_rest: (u64, u64),
     /// Per-command recording costs of the parallel runs seen, by run
     /// signature (`tune par_cost`).
     run_costs: HashMap<u64, RunCost>,
@@ -795,6 +798,8 @@ struct ParRun {
     /// The signature of the whole run it is, or is the first part of (`tune par_cut`; 0: its
     /// dropped chunks are not noted).
     cut_sig: u64,
+    /// Its first command (`tune cp_classes`: the stops' places).
+    from: u64,
 }
 
 /// How many frames a run's cut is kept (`Cp::run_cuts`).
@@ -2767,6 +2772,28 @@ static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// (`Cp::handshake_census`): stretches scanned, their commands, commands in
 /// stretches long enough to split, the ends met (other packets, buffer ends).
 static HS_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The graphics command processor's own draws (`tune cp_classes`) by where they come from: [a
+/// run's first chunk, the rest of a chunk its worker stopped, a run too short to split, other].
+static DRAW_ORIGIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Where the graphics queue's runs' chunks stopped (`tune cp_classes`): (run's signature, chunk,
+/// bytes from the run's first command, why, image) -> [stops, last frame, frames seen].
+type StopPlace = (u64, usize, u64, &'static str, u64);
+static STOP_PLACES: parking_lot::Mutex<Option<HashMap<StopPlace, [u64; 3]>>> = parking_lot::Mutex::new(None);
+
+fn note_stop_place(k: StopPlace) {
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let mut m = STOP_PLACES.lock();
+    let m = m.get_or_insert_with(HashMap::new);
+    if m.len() > 4096 && !m.contains_key(&k) {
+        return;
+    }
+    let e = m.entry(k).or_insert([0, u64::MAX, 0]);
+    e[0] += 1;
+    if e[1] != frame {
+        e[1] = frame;
+        e[2] += 1;
+    }
+}
 /// The graphics CP's serial runs (`tune cp_classes`): [runs planned and left
 /// serial, commands executed in them, of those with the epoch unchanged since
 /// the run was planned, ns from planning to each command summed].
@@ -2990,7 +3017,8 @@ pub fn reset_classes() {
         c.store(0, Ordering::Relaxed);
     }
     OP_REFUSED.lock().clear();
-    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
+    *STOP_PLACES.lock() = None;
+    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(DRAW_ORIGIN.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     CP_CLASSES_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3089,6 +3117,15 @@ pub fn classes_line() -> String {
     let mut s = format!("    graphics command processor per flip by packet class (waits apart; {:.2} ms in all): {}\n", total as f64 / flips / 1e6, parts.join("; "));
     let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
     s.push_str(&format!("    its serial commands per flip by why they were not in a parallel run: {}\n", why.join(", ")));
+    let d: Vec<f64> = DRAW_ORIGIN.iter().map(|c| c.load(Ordering::Relaxed) as f64 / flips).collect();
+    let mut places: Vec<(StopPlace, [u64; 3])> = STOP_PLACES.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
+    let stops: u64 = places.iter().map(|p| p.1[0]).sum();
+    places.sort_by_key(|p| std::cmp::Reverse(p.1[0]));
+    let top: Vec<String> = places.iter().take(10).map(|((sig, i, off, why, img), v)| format!("run {sig:#x} chunk {i} +{off:#x} {why} image {img:#x}: {:.2} a flip, in {} flips", v[0] as f64 / flips, v[2])).collect();
+    s.push_str(&format!(
+        "    its draws per flip by origin: a run's first chunk {:.1}, the rest of a chunk its worker stopped {:.1}, runs too short to split {:.1}, other {:.1}; chunks stopped {:.1} a flip at {} places, the most: {}\n",
+        d[0], d[1], d[2], d[3], stops as f64 / flips, places.len(), top.join("; ")
+    ));
     let re: Vec<u64> = RUN_EPOCHS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     s.push_str(&format!(
         "    its serial runs planned: {:.1} a flip, {:.1} commands a flip run in them, {:.1}% of those at the epoch their run was planned in, {:.0} us after planning on average\n",
@@ -3476,6 +3513,7 @@ impl Cp {
             chunk_costs: None,
             chunk_waits: std::sync::Arc::from(Vec::new()),
             hs_until: (0, 0),
+            stop_rest: (0, 0),
             run_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
             run_cuts: HashMap::new(),
@@ -4095,6 +4133,11 @@ impl Cp {
     /// Why this worker's chunk stopped.
     pub fn worker_stop_why(&self) -> &'static str {
         self.exec.as_ref().map_or("", |e| e.stop_why)
+    }
+
+    /// The image whose overwrite stopped this worker's chunk (`tune cp_classes`; else 0).
+    pub fn worker_stop_image(&self) -> u64 {
+        self.exec.as_ref().map_or(0, |e| e.stop_image)
     }
 
     /// After a label wait of the graphics queue: the CPU may have written
@@ -5139,7 +5182,7 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -5175,6 +5218,11 @@ impl Cp {
         }
         run.grant(i);
         let (done, waited) = run.collect(i, &self.name, || "wait: parallel chunk".into());
+        self.stop_rest = (0, 0);
+        if let (Some(s), Some(pr), true) = (done.stopped, self.par.as_ref(), self.main_gfx && super::tune::cp_classes()) {
+            note_stop_place((pr.sig, i, s.wrapping_sub(pr.from), done.why, done.image));
+            self.stop_rest = (s, to);
+        }
         // (Before the run ends below.)
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
@@ -7949,6 +7997,18 @@ impl Cp {
                 SERIAL_WHY[k].fetch_add(1, Ordering::Relaxed);
             }
             let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
+            if classes && command && !dispatch && self.main_gfx {
+                let k = if self.stop_rest.0 <= cur && cur < self.stop_rest.1 {
+                    1
+                } else if self.par.is_some() {
+                    0
+                } else if self.par_skip.0 == end && cur < self.par_skip.1 {
+                    2
+                } else {
+                    3
+                };
+                DRAW_ORIGIN[k].fetch_add(1, Ordering::Relaxed);
+            }
             let class = if command {
                 (if self.par.is_some() { 0 } else { 2 }) + dispatch as usize
             } else if is_state(opcode) {

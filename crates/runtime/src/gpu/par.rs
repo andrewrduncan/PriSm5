@@ -151,6 +151,8 @@ pub struct Done {
     pub last: Option<u64>,
     /// Why it stopped ("" when it ran to its end).
     pub why: &'static str,
+    /// The image whose overwrite stopped it (`tune cp_classes`; else 0).
+    pub image: u64,
     /// TSC cycles each command recorded took, in order (`tune par_cost`;
     /// the first one with the chunk's setup).
     pub costs: Vec<u32>,
@@ -884,9 +886,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         return;
     }
     let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else if let Some(why) = stale {
-        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else {
         run.writes.lock().extend(&cp.worker_writes());
         if super::parstale::on() {
@@ -896,7 +898,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         let last = cp.worker_submit();
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
-        Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
+        Done { stopped, state, last, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
     };
     drop(cp);
     let ended = done.stopped.is_none();
@@ -939,11 +941,11 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
         }
     }
     let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker }
+        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker }
     } else {
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
-        Done { stopped, state, last: None, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker }
+        Done { stopped, state, last: None, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker }
     };
     drop(cp);
     run.post_result(i, done);
