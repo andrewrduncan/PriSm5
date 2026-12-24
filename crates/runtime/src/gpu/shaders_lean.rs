@@ -1358,7 +1358,7 @@ pub(super) fn settled(b: &Prepared, agreed: bool) {
 fn check_line() -> String {
     let [made, first, _, second] = [5, 6, 7, 8].map(|k: usize| STATS[k].load(Ordering::Relaxed));
     let [gone, every] = SETTLED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time")
+    format!("lean check: {made} preparations made both ways, {first} differing, {second} still at a second lean read; made again: {gone} the same (the title was writing), {every} differing every time; data loads the same but at other places in the words read {}", ORDER_ONLY.load(Ordering::Relaxed))
 }
 
 /// Whether the two preparations are the same.
@@ -1380,6 +1380,23 @@ fn covered(r: &[(u64, u64)]) -> Vec<(u64, u64)> {
     }
     out
 }
+
+/// The same scalar loads into the same SGPRs from the same addresses with the same words, wherever
+/// in its preparation's words each one's are (`DataLoad::word` is a place in them: another read
+/// order moves it). Counted (`ORDER_ONLY`) when that alone told them apart.
+fn same_data_loads(a: &Prepared, b: &Prepared) -> bool {
+    let words = |p: &Prepared, l: &super::DataLoad| p.words.get(l.word as usize..(l.word + l.dwords) as usize).map(|w| w.to_vec());
+    let same = a.data_loads.len() == b.data_loads.len()
+        && a.data_loads.iter().zip(&b.data_loads).all(|(x, y)| (x.sgpr, x.addr, x.dwords) == (y.sgpr, y.addr, y.dwords) && words(a, x) == words(b, y));
+    if same {
+        ORDER_ONLY.fetch_add(1, Ordering::Relaxed);
+    }
+    same
+}
+
+/// Checked preparations whose read ranges, words or data loads' places in the words differed
+/// only by the order of the reads (the same bytes, words and loads).
+static ORDER_ONLY: AtomicU64 = AtomicU64::new(0);
 
 /// The words read by address (in `reads`' order; a word read twice: its last value).
 fn by_addr(reads: &[(u64, u64)], words: &[u32]) -> std::collections::BTreeMap<u64, u32> {
@@ -1404,7 +1421,7 @@ fn differences(a: &Prepared, b: &Prepared) -> Vec<&'static str> {
         (a.reads != b.reads && covered(&a.reads) != covered(&b.reads), "reads"),
         (a.words != b.words && by_addr(&a.reads, &a.words) != by_addr(&b.reads, &b.words), "words"),
         (a.unread != b.unread, "unread"),
-        (a.data_loads != b.data_loads, "data loads"),
+        (a.data_loads != b.data_loads && !same_data_loads(a, b), "data loads"),
         (a.sgpr_data != b.sgpr_data, "sgpr data"),
         (a.cmp_images != b.cmp_images || a.cmp_depth != b.cmp_depth, "compared images"),
         (a.user != b.user, "user data"),
