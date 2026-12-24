@@ -590,7 +590,10 @@ mod handle_tests {
         assert_eq!(read_back(0x7c9a1e0), Some(7));
         // (The whole range the handles come from starts with a digit.)
         assert!(read_back(crate::mem::INTERNAL_BASE).is_some() && read_back(crate::mem::GUEST_END - 1).is_some());
-        assert_eq!(crate::mem::INTERNAL_BASE >> 40, (crate::mem::GUEST_END - 1) >> 40);
+        // (Between the two ends the first hex digit, bits 40 to 43, only grows: a digit at both ends is
+        // one everywhere.)
+        let (lo, hi) = (crate::mem::INTERNAL_BASE >> 40, (crate::mem::GUEST_END - 1) >> 40);
+        assert!(1 <= lo && lo <= hi && hi <= 9, "{lo:x}..{hi:x}");
 
         const CHILD: &str = "PRISM5_THREAD_HANDLE_CHILD";
         if std::env::var_os(CHILD).is_none() {
