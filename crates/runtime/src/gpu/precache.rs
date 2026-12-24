@@ -349,6 +349,66 @@ pub fn shares(base: u64) -> bool {
     enabled() || super::tune::share_outside() && !super::resident::holds(base) && super::fe2::on() && crate::mem::write_watched()
 }
 
+/// Whether a buffer over `tune pre_max` at `base` may be copied: only into a shared copy, which
+/// the batches after it bind too, and not one that has to be made again and again
+/// (`BigCopies`).
+pub fn big(base: u64, size: u64) -> bool {
+    size <= CHUNK && super::tune::share_outside_big() && shares(base) && BIG.lock().wanted((base, size), super::FRAMES.load(Ordering::Relaxed))
+}
+
+/// The copy of a buffer over `tune pre_max` was made (`big`).
+pub fn big_made(base: u64, size: u64) {
+    BIG.lock().made((base, size), super::FRAMES.load(Ordering::Relaxed));
+}
+
+static BIG: Mutex<BigCopies> = Mutex::new(BigCopies(BTreeMap::new()));
+
+/// When the copy of each large buffer was made last, and until when it is read in place. A copy
+/// made again within `SOON` flips was for nothing: the title or the card writes the buffer all the
+/// time, or video memory is too short to keep it.
+struct BigCopies(BTreeMap<(u64, u64), (u64, u64)>);
+
+impl BigCopies {
+    const SOON: u64 = 8;
+    const REST: u64 = 240;
+    const MOST: usize = 1024;
+
+    fn wanted(&self, k: (u64, u64), flip: u64) -> bool {
+        self.0.get(&k).is_none_or(|e| flip >= e.1)
+    }
+
+    fn made(&mut self, k: (u64, u64), flip: u64) {
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&k) {
+            self.0.retain(|_, e| flip.saturating_sub(e.0) < Self::REST);
+            if self.0.len() >= Self::MOST {
+                self.0.clear();
+            }
+        }
+        let soon = self.0.get(&k).is_some_and(|e| flip.saturating_sub(e.0) < Self::SOON);
+        self.0.insert(k, (flip, if soon { flip + Self::REST } else { 0 }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_large_copy_made_again_at_once_is_read_in_place_for_a_while() {
+    let mut b = BigCopies(BTreeMap::new());
+    let k = (0x802_0000_0000, 17 << 20);
+    assert!(b.wanted(k, 100));
+    b.made(k, 100);
+    assert!(b.wanted(k, 101), "changed once: copied again");
+    b.made(k, 101);
+    assert!(!b.wanted(k, 102) && !b.wanted(k, 101 + BigCopies::REST - 1), "written all the time: in place");
+    assert!(b.wanted((k.0, 9 << 20), 102), "another binding is another buffer");
+    assert!(b.wanted(k, 101 + BigCopies::REST));
+    b.made(k, 101 + BigCopies::REST);
+    assert!(b.wanted(k, 102 + BigCopies::REST), "at rest since: one more try");
+    for i in 0..2 * BigCopies::MOST as u64 {
+        b.made((i << 25, 9 << 20), 500);
+    }
+    assert!(b.0.len() <= BigCopies::MOST);
+}
+
 /// Whether a binding of `size` bytes is worth sharing (`tune pre_share_min`;
 /// smaller copies cost less than their checks).
 pub fn worth(size: u64) -> bool {
