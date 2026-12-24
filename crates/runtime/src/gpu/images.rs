@@ -3578,6 +3578,33 @@ fn test_drop_small(frame: u64) {
     static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(at) = *AT.get_or_init(|| std::env::var("DS_TEST_DROP_SMALL").ok().and_then(|v| v.trim().parse().ok())) else { return };
+    // (60 flips after the drop: each image written back, as made again from guest memory,
+    // read back and compared with what the GPU held.)
+    if frame >= at + 60 && DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        let watch: Vec<(ImageKey, u64, [u32; 8])> = std::mem::take(&mut *TEST_WATCH.lock());
+        if !watch.is_empty() {
+            if let Some(mut g) = IMAGES.try_lock() {
+                if let Some(im) = g.as_mut() {
+                    for (k, sum, first) in watch {
+                        let Some((image, gpu, src)) = im.map.get(&k).map(|i| (i.image, i.gpu_written, i.source.is_some())) else {
+                            crate::warn!("images: DS_TEST_DROP_SMALL: {:#x} {}x{} {:?}: not made again in 60 flips", k.base, k.width, k.height, k.format);
+                            continue;
+                        };
+                        match im.read_back(image, k.format, k.width, k.height) {
+                            Ok(h) => crate::warn!(
+                                "images: DS_TEST_DROP_SMALL: {:#x} {}x{} {:?} after its upload (GPU-written {gpu}, from guest memory {src}): checksum {:016x} {} the GPU's {:016x}; first 8 {:08x?} (the GPU's {:08x?})",
+                                k.base, k.width, k.height, k.format, bytes_sum(&h), if bytes_sum(&h) == sum { "SAME as" } else { "DIFFERS from" }, sum, first8(&h), first
+                            ),
+                            Err(e) => crate::warn!("images: DS_TEST_DROP_SMALL: {:#x}: read-back after upload failed: {e}", k.base),
+                        }
+                    }
+                }
+            } else {
+                *TEST_WATCH.lock() = watch;
+            }
+        }
+        return;
+    }
     if frame < at || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -3585,10 +3612,60 @@ fn test_drop_small(frame: u64) {
         DONE.store(false, std::sync::atomic::Ordering::Relaxed);
         return;
     };
-    let out = g.as_mut().map_or(Vec::new(), |im| im.drop_small_written());
+    let out = g.as_mut().map_or(Vec::new(), |im| im.drop_small_written(frame));
     drop(g);
     crate::warn!("images: DS_TEST_DROP_SMALL: flip {frame}: {} GPU-written images of {} KiB at most dropped; {}", out.len(), WRITE_BACK_MAX >> 10, card_write_back_line().trim());
     super::exec::bury_images(out);
+}
+
+/// `DS_TEST_DROP_SMALL`'s images written back: (key, checksum and first 8 words of what the GPU
+/// held), compared 60 flips later with the image made again.
+static TEST_WATCH: Mutex<Vec<(ImageKey, u64, [u32; 8])>> = Mutex::new(Vec::new());
+
+/// `DS_TEST_DROP_ONLY`: which of the images `DS_TEST_DROP_SMALL` drops. 0 (unset): all it may;
+/// 1 (`tables`): thin 32-bit float images only, a title's tables computed once (R32_SFLOAT, one
+/// side 4 or less, the other 64 or more); 2 (`aged`): those unused as long as eviction under
+/// pressure asks (`SUPERSEDED_AGE_PRESSURE` flips), so none in use each frame.
+fn test_drop_which() -> u8 {
+    static W: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *W.get_or_init(|| match std::env::var("DS_TEST_DROP_ONLY").ok().as_deref().map(str::trim) {
+        Some("tables") => 1,
+        Some("aged") => 2,
+        _ => 0,
+    })
+}
+
+fn test_drop_takes(which: u8, k: &ImageKey, unused: u64) -> bool {
+    match which {
+        1 => k.format == hal::Format::R32_SFLOAT && k.width.min(k.height) <= 4 && k.width.max(k.height) >= 64,
+        2 => unused >= SUPERSEDED_AGE_PRESSURE,
+        _ => true,
+    }
+}
+
+/// FNV-1a of `b` (the test's checksums).
+fn bytes_sum(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// The first 8 little-endian words of `b` (zeros past its end).
+fn first8(b: &[u8]) -> [u32; 8] {
+    std::array::from_fn(|i| b.get(i * 4..i * 4 + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+}
+
+#[cfg(test)]
+#[test]
+fn the_test_drop_takes_the_tables_only_when_asked() {
+    let k = |format, width, height| ImageKey { base: 0x1000, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false };
+    for (w, h) in [(360, 1), (362, 1), (3, 362)] {
+        assert!(test_drop_takes(1, &k(hal::Format::R32_SFLOAT, w, h), 0), "{w}x{h}");
+    }
+    assert!(!test_drop_takes(1, &k(hal::Format::R32_SFLOAT, 1, 1), 100), "a 1x1 exposure value");
+    assert!(!test_drop_takes(1, &k(hal::Format::R16G16B16A16_SFLOAT, 360, 1), 100));
+    assert!(!test_drop_takes(2, &k(hal::Format::R32_SFLOAT, 1, 1), 1), "used last flip");
+    assert!(test_drop_takes(2, &k(hal::Format::R32_SFLOAT, 1, 1), 4));
+    assert!(test_drop_takes(0, &k(hal::Format::R32_SFLOAT, 1, 1), 0));
+    assert_eq!(first8(&[1, 0, 0, 0, 2, 0, 0, 0]), [1, 2, 0, 0, 0, 0, 0, 0]);
 }
 
 /// The status line of `CARD_WRITE_BACKS`.
@@ -14734,11 +14811,13 @@ impl Images {
     /// targets the title makes next (`slab::keeping`). At most `RETIRE_MAX` bytes.
     /// `DS_TEST_DROP_SMALL` (a test): the GPU-written images a drop writes back (a T#, one
     /// layer, `WRITE_BACK_MAX` at most), dropped all at once as eviction would.
-    fn drop_small_written(&mut self) -> Vec<Evicted> {
+    fn drop_small_written(&mut self, frame: u64) -> Vec<Evicted> {
+        let which = test_drop_which();
         let keys: Vec<ImageKey> = self
             .map
             .iter()
             .filter(|(k, i)| i.gpu_written && i.layout.is_some() && k.layers == 1 && !k.ty3d && !pinned_image(k) && k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64 <= WRITE_BACK_MAX)
+            .filter(|(k, i)| test_drop_takes(which, k, frame.saturating_sub(i.used.get())))
             .map(|(k, _)| *k)
             .collect();
         keys.iter().filter_map(|k| self.drop_image(k)).map(|(e, _, _)| e).collect()
@@ -15049,6 +15128,19 @@ impl Images {
         // (The guest bytes of the image's level 0, mapped: `guest_mapped`.)
         let dst = unsafe { std::slice::from_raw_parts_mut(k.base as *mut u8, span as usize) };
         tile_back(&lay, &host, k.width, k.height, 1 << el, img_layout(t.format), dst);
+        // (`DS_TEST_DROP_SMALL`: what the GPU held, and the guest bytes as written, detiled the
+        // way an upload reads them, by checksum and first words; compared again after upload.)
+        if std::env::var_os("DS_TEST_DROP_SMALL").is_some() {
+            let mut back = Vec::new();
+            lay.detile(&*dst, 0, 0, &mut back);
+            to_host_bits(t.format, &mut back);
+            back.truncate(host.len());
+            crate::warn!(
+                "images: DS_TEST_DROP_SMALL: {:#x} {}x{} {:?} (T# format {} swizzle mode {}): the GPU's checksum {:016x}, first 8 {:08x?}; in guest memory, detiled: {:016x} {}, first 8 {:08x?}",
+                k.base, k.width, k.height, k.format, t.format, t.sw_mode, bytes_sum(&host), first8(&host), bytes_sum(&back), if back == host { "SAME" } else { "DIFFERS" }, first8(&back)
+            );
+            TEST_WATCH.lock().push((k, bytes_sum(&host), first8(&host)));
+        }
         CARD_WRITE_BACKS[0].fetch_add(1, Relaxed);
         CARD_WRITE_BACKS[1].fetch_add(span, Relaxed);
         if CARD_WRITE_BACKS[0].load(Relaxed) <= 16 {
