@@ -1,23 +1,58 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
-- Cards with little video memory (8 GB): Demon's Souls could draw a ruined picture in 0.3.0, as images
-  were left out for want of memory. Video memory and the system memory the card uses now each keep a
-  reserve of their own, and what has not been used for a while is given back first.
-- Linux: the GPU is set up at the game's first GPU work again, not at the start, which took more
-  video memory.
+### Updating from 0.1.0
 
-### macOS (Metal)
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. If you are on
+**Developer**, you get the same changes there. Settings and saves stay where they are.
 
-- Clip and cull distances, as on Vulkan since 0.3.0 (Metal has no cull distance: those clip).
-- Indirect draws of rect lists and triangle fans are drawn (they were skipped); clip distances in
-  rect lists.
-- A texture's MIN_LOD (where its mips' streaming stops the sampling) clamps its samplers.
-- Big shader compiles a few at a time (`DS_BIG_COMPILES`, `DS_COMPILE_WORKERS`), and the mirror
-  (`DS_RESIDENT=2`) kept within the GPU-side memory budget, as on Vulkan.
+### Windows on AMD
 
-## 0.3.0
+- The graphics card is asked for one 84 GB range of addresses, and the driver chooses where it lies.
+  PriSm5 no longer depends on a fixed place, on any system. The range is address space, not memory.
+- If a driver refuses or crashes on the request, a separate check finds out first and the game takes
+  a slower way instead of ending. The check is repeated, so one failed try is not remembered.
+- A game's own address range is claimed before anything else in its process can take part of it. When
+  Windows had put something there, a game could run very slowly for the whole session.
+- Fixed a start of STAR WARS Galactic Racer that could end at once.
+
+### Video memory
+
+- A limit on the video memory a game uses. It follows the card and what the driver grants.
+- Images that only the graphics card has written keep their contents when they are removed to make
+  room. Galactic Racer's picture could turn white and stay that way.
+- Memory used by other programs is counted correctly on Windows.
+
+### Advanced settings
+
+- **Settings > Show advanced settings** shows settings most players never need: the graphics address
+  range and the video memory limit. Each is automatic until you choose a value, and
+  **Reset all to Automatic** takes your choices back.
+
+### Games
+
+- Astro Bot saves progress again, and waits less for the CPU.
+- Fixed a loading stall in Ratchet & Clank caused by running out of open files, and an audio crash
+  in Marvel's Wolverine.
+- Fewer long pauses while shaders compile: PriSm5 looks further ahead for the ones a game needs, and
+  a slow disk no longer holds up drawing.
+- On Apple silicon, Astro Bot and Madden NFL 27 can reach gameplay. Madden NFL 27 can still lose the
+  graphics device after a few minutes.
+
+### The app
+
+- A progress bar shows a game starting, up to its first frame.
+- The Xbox Guide button opens the in-game panel on Windows, and you can choose which buttons open it.
+
+### Known issues
+
+- Windows: a red flash can appear in Galactic Racer's opening flight over the track.
+- Astro Bot can close on the way from the galaxy map into a level.
+
+[Join the PriSm5 Discord](https://discord.gg/f5nU8nqPpE)
+
+## Development notes before 0.1.0 (numbered 0.3.0 then, never published)
 
 ### One app
 
@@ -89,7 +124,7 @@
 - Packages read in order are read ahead fully, for several files at once; a damaged package with
   a huge block count is refused instead of stopping a debug build.
 
-## 0.2.0
+## Development notes before 0.1.0 (numbered 0.2.0 then, never published)
 
 ### PriSm5 OS
 
