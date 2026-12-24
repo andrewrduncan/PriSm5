@@ -4827,6 +4827,9 @@ fn ps_cost_note<R: RegRead + ?Sized>(cp: &R, ns: u64, p: Option<&Prepared>) {
     e[0] += 1;
     e[1] += ns;
     if let Some(p) = p {
+        if kind == 0 || kind == 1 {
+            ps_read_probe(p, kind);
+        }
         e[2] += p.words.len() as u64;
         e[3] += p.reads.len() as u64;
         e[4] += p.resources.len() as u64;
@@ -4838,9 +4841,57 @@ std::thread_local! {
     static CP_KIND: std::cell::OnceCell<u8> = const { std::cell::OnceCell::new() };
 }
 
+/// `DS_PS_COST=1`, every 64th pixel preparation of a graphics CP or worker thread: the words it
+/// read read again twice in a row (volatile, timed apart), and the memory the system says they
+/// are in (Windows `VirtualQuery`: protection, type, state); per thread kind [preparations
+/// probed, words, ns of the first read, ns of the second], and the (protect, type) seen.
+static PS_READ_PROBE: Mutex<([[u64; 4]; 2], Vec<((u32, u32, u32), u64)>)> = Mutex::new(([[0; 4]; 2], Vec::new()));
+
+fn ps_read_probe(p: &Prepared, kind: u8) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 != 0 || p.reads.is_empty() {
+        return;
+    }
+    let pass = || {
+        let t = std::time::Instant::now();
+        let mut x = 0u32;
+        for &(a, n) in p.reads.iter() {
+            for j in 0..n / 4 {
+                x ^= unsafe { std::ptr::read_volatile((a + 4 * j) as *const u32) };
+            }
+        }
+        std::hint::black_box(x);
+        t.elapsed().as_nanos() as u64
+    };
+    let (first, second) = (pass(), pass());
+    let words: u64 = p.reads.iter().map(|&(_, n)| n / 4).sum();
+    #[cfg(windows)]
+    let seen = {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(p.reads[0].0 as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        (n != 0).then(|| (m.Protect, m.Type, m.State))
+    };
+    #[cfg(not(windows))]
+    let seen: Option<(u32, u32, u32)> = None;
+    let mut g = PS_READ_PROBE.lock();
+    let k = &mut g.0[kind as usize];
+    k[0] += 1;
+    k[1] += words;
+    k[2] += first;
+    k[3] += second;
+    if let Some(v) = seen {
+        match g.1.iter_mut().find(|(s, _)| *s == v) {
+            Some(e) => e.1 += 1,
+            None => g.1.push((v, 1)),
+        }
+    }
+}
+
 /// Empties `PS_COST` (a profile reset).
 pub fn ps_cost_reset() {
     *PS_COST.lock() = None;
+    *PS_READ_PROBE.lock() = ([[0; 4]; 2], Vec::new());
 }
 
 /// The 16 programs whose pixel preparations took the most time on the graphics command
@@ -4856,6 +4907,18 @@ pub fn ps_cost_line() -> String {
         Some(v) if v[0] != 0 => format!("{} × {:.1} us ({:.0} words in {:.0} ranges, {:.1} resources, {:.1} image tables)", v[0], v[1] as f64 / v[0] as f64 / 1000.0, v[2] as f64 / v[0] as f64, v[3] as f64 / v[0] as f64, v[4] as f64 / v[0] as f64, v[5] as f64 / v[0] as f64),
         _ => "-".into(),
     };
+    {
+        let r = PS_READ_PROBE.lock();
+        for (k, name) in [(0, "graphics CP"), (1, "workers")] {
+            let v = r.0[k];
+            if v[0] != 0 {
+                let _ = writeln!(out, "      its words read again twice ({name}): {} preparations, {:.0} words each; ns per word first {:.1}, second {:.1}", v[0], v[1] as f64 / v[0] as f64, v[2] as f64 / v[1].max(1) as f64, v[3] as f64 / v[1].max(1) as f64);
+            }
+        }
+        if !r.1.is_empty() {
+            let _ = writeln!(out, "      their memory (VirtualQuery protect/type/state: count): {}", r.1.iter().map(|((p, t, s), c)| format!("{p:#x}/{t:#x}/{s:#x}: {c}")).collect::<Vec<_>>().join(", "));
+        }
+    }
     for (kind, n, name) in [(0u8, 16, "graphics CP"), (1, 8, "workers")] {
         let mut v: Vec<_> = m.iter().filter(|((_, k), _)| *k == kind).map(|((a, _), v)| (*a, v[1])).collect();
         v.sort_by(|a, b| b.1.cmp(&a.1));
