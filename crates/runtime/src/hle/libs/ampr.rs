@@ -1160,11 +1160,27 @@ pub mod history {
 
     pub(super) fn note(what: &'static str, va: u64, size: u64, other: u64) {
         let batches = (crate::gpu::exec::submitted_seq(), crate::gpu::exec::completed_seq());
+        if traced(va, size) || (other != 0 && traced(other, size)) {
+            crate::info!("amm trace: flip {} {what} {va:#x}+{size:#x}{} (batch {} submitted, {} completed)", crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), if other == 0 { String::new() } else { format!(" with {other:#x}") }, batches.0, batches.1);
+        }
         let mut g = OPS.lock();
         if g.len() >= KEPT {
             g.pop_front();
         }
         g.push_back(Op { what, va, size, other, at: Instant::now(), batches });
+    }
+
+    /// `DS_AMM_TRACE=START-END` (hex, diagnosis, off by default): every operation over that range
+    /// is logged as it is made (`note`).
+    fn traced(va: u64, size: u64) -> bool {
+        static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        let r = RANGE.get_or_init(|| {
+            let v = std::env::var("DS_AMM_TRACE").ok()?;
+            let (a, b) = v.trim().split_once('-')?;
+            let h = |x: &str| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
+            Some((h(a)?, h(b)?))
+        });
+        r.is_some_and(|(a, b)| va < b && va.saturating_add(size) > a)
     }
 
     /// The last four operations over `addr`, the newest first, in words.
