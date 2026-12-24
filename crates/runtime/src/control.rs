@@ -91,7 +91,7 @@ pub const COMMANDS: &[&str] = &[
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
-    "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
+    "imgprobe", "depthlist", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
 ];
 
@@ -1154,6 +1154,10 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     }
                     _ => Err("usage: imgpng <hex address> <name>".into()),
                 }
+            }
+            "depthlist" => {
+                gpu::depthlist::ask();
+                Ok(())
             }
             "imgprobe" => {
                 // Diagnosis: `imgprobe <flips> <u> <v>`: at each of the next flips, a 4x4 block's

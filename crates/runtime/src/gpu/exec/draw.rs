@@ -4293,6 +4293,11 @@ impl Exec {
                 }
                 let clear_z = has_z && db_render & 1 != 0;
                 let clear_s = has_s && db_render & 2 != 0;
+                if has_z && super::super::depthlist::on() {
+                    let s = dsurf.as_ref().unwrap();
+                    let info = images::with(|im| im.depthlist_target(s.base, s.width, s.height));
+                    super::super::depthlist::note(&self.name, self.last_seq, ps.as_ref().map_or(0, |p| p.addr), format!("draw depth {:#x} {}x{} test {z_test} write {z_write} clear {clear_z} cb0 {:#x} {info}", s.base, s.width, s.height, (reg(0x28C60) as u64) << 8 | (reg(0x28E40) as u64 & 0xFF) << 40));
+                }
                 if z_test || s_test || clear_z || clear_s {
                     // A view of a later slice than the depth image has: grow it
                     // (after the work that used it) instead of a separate image.

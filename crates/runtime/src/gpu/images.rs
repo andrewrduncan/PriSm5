@@ -13793,6 +13793,26 @@ impl Images {
         }
     }
 
+    /// `depthlist`: the image a T# resolves to now, without changing anything.
+    pub fn depthlist_read(&self, t: &Tsharp, storage: bool) -> String {
+        let Some(key) = Self::key_of(t) else { return "no key".into() };
+        match self.lookup(&key, storage) {
+            Some((k, how)) => format!("{how} {}", self.depthlist_state(&k)),
+            None => "no image yet".into(),
+        }
+    }
+
+    /// `depthlist`: the depth images of that size at `base`.
+    pub fn depthlist_target(&self, base: u64, width: u32, height: u32) -> String {
+        let v: Vec<String> = self.by_base.get(&base).into_iter().flatten().filter(|k| is_depth(k.format) && k.width == width && k.height == height).map(|k| self.depthlist_state(k)).collect();
+        if v.is_empty() { "(no image yet)".into() } else { v.join(" + ") }
+    }
+
+    fn depthlist_state(&self, k: &ImageKey) -> String {
+        let i = &self.map[k];
+        format!("{:?} {:?} gpu_written {} overwritten {} clear pending {}", k.format, i.image, i.gpu_written, i.overwritten, self.pending_clears.contains_key(k))
+    }
+
     /// The depth image reads of color view `key` of a depth plane take: the one that has the
     /// view's last writes copied in (`block_gen`), since its clears and draws after them are only
     /// there. The view itself kept what was stored last: Star Wars Galactic Racer's depth pyramid

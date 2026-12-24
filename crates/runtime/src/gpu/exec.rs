@@ -29532,6 +29532,20 @@ impl Exec {
         if !self.stopped {
             self.sync_depth_feeds(&p);
         }
+        if !self.stopped && super::depthlist::on() {
+            let mut what = String::new();
+            for (i, r) in p.resources.iter().enumerate() {
+                let Resolved::Image(t) = r else { continue };
+                if t.width < 900 || !matches!(t.format, 13 | 20 | 22) {
+                    continue;
+                }
+                let w = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+                what += &format!(" {} {:#x} {}x{} fmt {} sw {} [{}]", if w { "writes" } else { "reads" }, t.base, t.width, t.height, t.format, t.sw_mode, super::images::with(|im| im.depthlist_read(t, w)));
+            }
+            if !what.is_empty() {
+                super::depthlist::note(&self.name, self.last_seq, p.addr, format!("dispatch{what}"));
+            }
+        }
         self.keys_scratch = keys;
         if self.stopped {
             return Err(STOPPED.into());
