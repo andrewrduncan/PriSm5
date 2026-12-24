@@ -1594,14 +1594,14 @@ fn trace_cs_list() -> &'static [u64] {
     L.get_or_init(|| std::env::var("DS_TRACE_CS").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
 }
 
-/// `DS_TRACE_CS_SIZE=<w>x<h>[,...]`: `DS_TRACE_CS` traces only the dispatches that bind an image
+/// `DS_TRACE_CS_SIZE=<w>x<h>[/...]`: `DS_TRACE_CS` traces only the dispatches that bind an image
 /// of one of these sizes, and writes those images' guest bytes to the run directory (diagnosis:
 /// what a copy made once while a title loads reads, without capturing its whole frame).
 fn trace_cs_sizes() -> &'static [(u32, u32)] {
     static L: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         let v = std::env::var("DS_TRACE_CS_SIZE").unwrap_or_default();
-        v.split(',').filter_map(|x| x.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).collect()
+        v.split([',', '/']).filter_map(|x| x.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).collect()
     })
 }
 
