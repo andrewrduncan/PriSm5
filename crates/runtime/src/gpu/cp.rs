@@ -1446,6 +1446,26 @@ fn is_command(op: u32) -> bool {
     matches!(op, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
 }
 
+/// `DS_RUN_FROM_MULTI` (default on): a parallel run may start at a multi-draw packet
+/// (`Cp::run_start`).
+fn run_from_multi() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RUN_FROM_MULTI").ok().as_deref() != Some("0"))
+}
+
+#[test]
+fn a_run_may_start_at_a_multi_draw_on_the_main_graphics_queue_only() {
+    let (gfx, other, compute) = (Cp::new("gpu-gfx", false), Cp::new("test-gfx", false), Cp::new("gpu-acb0x20", true));
+    for opc in [op::DRAW_INDEX_INDIRECT_MULTI, op::DRAW_INDIRECT_MULTI] {
+        assert!(gfx.run_start(opc));
+        assert!(!other.run_start(opc) && !compute.run_start(opc));
+    }
+    for opc in [op::DRAW_INDEX_2, op::DISPATCH_DIRECT] {
+        assert!(gfx.run_start(opc) && other.run_start(opc));
+    }
+    assert!(!gfx.run_start(op::WRITE_DATA) && !gfx.run_start(op::SET_CONTEXT_REG));
+}
+
 /// Whether the label wait `w` is for the value its run wrote last to that
 /// label (`labels`: address, value, bytes; `gfx_handshakes`).
 fn own_label_wait(w: &ir::Wait, labels: &[(u64, u64, u8)]) -> bool {
@@ -3854,6 +3874,15 @@ impl Cp {
     /// such writes).
     fn run_multi(&self, opc: u32) -> bool {
         !self.compute && self.main_gfx && matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)
+    }
+
+    /// Whether a parallel run may start at a packet of `opc`: a draw or dispatch, or on the main
+    /// graphics command processor a multi-draw packet, which runs already hold (`run_multi`).
+    /// Starting only at the others left a stretch that opens with multi-draws to this command
+    /// processor up to the next plain draw: a title's passes drawn through multi-draw packets
+    /// stayed on the graphics thread. (`DS_RUN_FROM_MULTI=0`: only the others, as before.)
+    fn run_start(&self, opc: u32) -> bool {
+        is_command(opc) || (run_from_multi() && self.run_multi(opc))
     }
 
     /// `run_pass` without preparing the label's read (the scan ahead).
@@ -7711,7 +7740,7 @@ impl Cp {
                 break;
             }
             let skip = self.par_skip.0 == end && cur < self.par_skip.1;
-            if self.past.is_some() && self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
+            if self.past.is_some() && self.par.is_none() && !skip && self.run_start(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
                 // The next parallel run: planned once this one is collected.
                 self.held_stop("next run", cur);
                 match self.past_settle() {
@@ -7722,7 +7751,7 @@ impl Cp {
                     None => break,
                 }
             }
-            if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
+            if self.par.is_none() && !skip && self.run_start(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
                 let t = class_start(classes);
                 self.par_plan(&f, cur, end);
                 class_end(7, t);
