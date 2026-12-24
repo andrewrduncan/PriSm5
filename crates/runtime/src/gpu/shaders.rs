@@ -1349,6 +1349,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self, addr: u64) -> Option<u32> {
+        node_note(3, addr);
         if addr % 4 != 0 {
             return None;
         }
@@ -1407,6 +1408,7 @@ impl<'a> Reader<'a> {
     }
 
     fn ptr(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
+        node_seen(p);
         let mode = super::tune::chain_numbers();
         if mode != 0 && matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(..)) {
             if let Some(id) = chain_number(p, self.epoch) {
@@ -1521,6 +1523,7 @@ impl<'a> Reader<'a> {
     }
 
     fn eval(&mut self, p: &'a Prov, user: &[u32]) -> Option<u32> {
+        node_seen(p);
         match p {
             Prov::User(i) => user.get(*i as usize).copied(),
             Prov::Const(c) => Some(*c),
@@ -5178,10 +5181,77 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     if !ps_cost_on() {
         return prepare_ps_timed(cp);
     }
+    let sample = NODE_TICK.with(|c| {
+        c.set(c.get().wrapping_add(1));
+        c.get() % 256 == 1
+    });
+    if sample {
+        NODES.with(|n| *n.borrow_mut() = Some(Default::default()));
+    }
     let t = std::time::Instant::now();
     let r = prepare_ps_timed(cp);
-    ps_cost_note(cp, t.elapsed().as_nanos() as u64, r.as_ref().ok());
+    let ns = t.elapsed().as_nanos() as u64;
+    if sample {
+        let n = NODES.with(|n| n.borrow_mut().take()).unwrap_or_default();
+        let addr = ((cp.sh(PS_PGM_LO) as u64) | ((cp.sh(PS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+        let mut g = NODE_COST.lock();
+        let e = g.get_or_insert_with(Default::default).entry(addr).or_default();
+        let v = [1, n.visits, n.by_place.len() as u64, n.by_shape.len() as u64, n.reads, n.read_at.len() as u64];
+        for (x, y) in e.iter_mut().zip(v) {
+            *x += y;
+        }
+    }
+    ps_cost_note(cp, ns, r.as_ref().ok());
     r
+}
+
+/// `DS_PS_COST=1`, 1 in 256 pixel preparations of a thread (diagnosis, #21, for compiling a
+/// stage's chains into one flat list): the chain nodes the reader evaluated (`Reader::ptr`
+/// and `Reader::eval` calls), how many distinct ones by place in the plan and by shape (equal
+/// trees, wherever they sit), and the guest words read and at how many distinct addresses.
+#[derive(Default)]
+struct NodeCount {
+    visits: u64,
+    by_place: std::collections::HashSet<usize>,
+    by_shape: std::collections::HashSet<u64>,
+    reads: u64,
+    read_at: std::collections::HashSet<u64>,
+}
+
+std::thread_local! {
+    static NODES: std::cell::RefCell<Option<NodeCount>> = const { std::cell::RefCell::new(None) };
+    static NODE_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// By program: [sampled preparations, visits, by place, by shape, reads, read addresses].
+static NODE_COST: Mutex<Option<HashMap<u64, [u64; 6]>>> = Mutex::new(None);
+
+fn node_seen<T: std::hash::Hash>(p: &T) {
+    if !ps_cost_on() {
+        return;
+    }
+    NODES.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut() {
+            use std::hash::{Hash, Hasher};
+            n.visits += 1;
+            n.by_place.insert(p as *const T as usize);
+            let mut h = std::hash::DefaultHasher::new();
+            p.hash(&mut h);
+            n.by_shape.insert(h.finish());
+        }
+    });
+}
+
+fn node_note(_: u8, addr: u64) {
+    if !ps_cost_on() {
+        return;
+    }
+    NODES.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut() {
+            n.reads += 1;
+            n.read_at.insert(addr);
+        }
+    });
 }
 
 /// `DS_PS_COST=1` (diagnosis, #21): pixel stage preparations by program and by the kind of
@@ -5222,6 +5292,7 @@ std::thread_local! {
 /// Empties `PS_COST` (a profile reset).
 pub fn ps_cost_reset() {
     *PS_COST.lock() = None;
+    *NODE_COST.lock() = None;
 }
 
 /// The 16 programs whose pixel preparations took the most time on the graphics command
@@ -5242,6 +5313,10 @@ pub fn ps_cost_line() -> String {
         v.sort_by(|a, b| b.1.cmp(&a.1));
         for (a, ns) in v.into_iter().take(n) {
             let _ = writeln!(out, "      most on the {name}: ps {a:#x}, {} ms: CP {}; workers {}", ns / 1_000_000, fig(a, 0), fig(a, 1));
+            if let Some(c) = NODE_COST.lock().as_ref().and_then(|m| m.get(&a)).filter(|c| c[0] != 0) {
+                let per = |i: usize| c[i] as f64 / c[0] as f64;
+                let _ = writeln!(out, "        chain nodes a preparation ({} sampled): evaluated {:.0}, distinct by place {:.0}, by shape {:.0}; guest words read {:.0} at {:.0} addresses", c[0], per(1), per(2), per(3), per(4), per(5));
+            }
         }
     }
     out
