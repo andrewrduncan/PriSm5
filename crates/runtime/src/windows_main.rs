@@ -63,6 +63,8 @@ pub struct Config {
     pub prepare_deadline: Option<u64>,
     pub trace: bool,
     pub lenient: bool,
+    /// The settings the title's pack gave (`game::apply_pack_defaults`), for the log.
+    pack: Vec<(&'static str, &'static str)>,
     pub debug: bool,
     pub headless: bool,
 }
@@ -278,9 +280,12 @@ fn parse_args() -> Config {
     // checked as the launcher checks it (`dsconfig::game`).
     // (`DS_GAME=<folder, .zar or .pkg>`: another copy for a development run, the archive A/Bs' arm.)
     let chosen = app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game());
+    let mut pack = Vec::new();
     let (app, code, source, code_dir, modules, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
         Some(Ok(g)) => {
             crate::game::set_profile(g.profile);
+            // SAFETY: still the only thread (parse_args runs before any is started).
+            pack = unsafe { crate::game::apply_pack_defaults(&g.id) };
             (g.app, g.code, g.source, g.code_dir, g.modules, None)
         }
         Some(Err(e)) => {
@@ -305,7 +310,9 @@ fn parse_args() -> Config {
         game_unset,
         seconds,
         trace,
-        lenient,
+        // (As on Linux: the environment's, which the title's pack may have set.)
+        lenient: lenient || std::env::var("DS_LENIENT_IMPORTS").is_ok_and(|v| v == "1"),
+        pack,
         debug,
         // The launcher's translation check and shader preparation (and the compile bench) run
         // no game: no window (each showed an empty one until 2026-11-14) and no message boxes.
@@ -901,6 +908,9 @@ This happens when other software takes that range. Restart the PC and try again.
     info!("PriSm5 {} (build {}) | run dir {} | TLS slot {} | host heap: {} | guest write watch: {}", env!("PRISM5_VERSION"), build_id(), cfg.run_dir.display(), slot, heap::name(), mem::write_watch_state());
     for note in dsconfig::paths::migrations() { info!("data folder: {note}"); }
     info!("start: {}", system_line());
+    for (k, v) in &cfg.pack {
+        info!("{k}={v} (title pack)");
+    }
     // (Windows of the guest range other memory of the process held at its reservation, issue #15.)
     mem::note_host_holes();
     mem::note_address_space();

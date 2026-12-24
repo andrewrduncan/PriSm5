@@ -32,6 +32,20 @@ pub fn is_demons_souls() -> bool {
     profile().map(|p| p.key) == Some(dsconfig::game::DEMONS_SOULS.key)
 }
 
+/// Sets what title `id`'s pack asks for on this system (`title_packs::defaults`) and returns it for
+/// the log; what the environment already gives stays. Every system's start calls this one.
+///
+/// # Safety
+/// Only at start, while no other thread may read or set the environment.
+pub unsafe fn apply_pack_defaults(id: &str) -> Vec<(&'static str, &'static str)> {
+    let mut set = title_packs::defaults(id, cfg!(all(target_os = "macos", target_arch = "aarch64")));
+    set.retain(|(k, _)| std::env::var_os(k).is_none());
+    for (k, v) in &set {
+        unsafe { std::env::set_var(k, v) };
+    }
+    set
+}
+
 /// The game's files from now on (the first call's).
 pub fn set(s: Source) {
     let _ = SOURCE.set(s);

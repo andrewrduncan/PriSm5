@@ -363,12 +363,9 @@ fn run() -> Result<(), String> {
     info!("game: {} {} {}", game.id, game.version, game.name.as_deref().unwrap_or("(no name in param.json)"));
     // The title pack's settings (`env.defaults`), where the environment doesn't give them: before
     // anything reads them (guest memory's placement reads `DS_SHARED_TAIL` at its first map).
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    for (k, v) in recomp::patches::env_defaults(&game.id) {
-        if std::env::var_os(&k).is_none() {
-            info!("{}: {k}={v} (title pack)", game.id);
-            unsafe { std::env::set_var(&k, &v) };
-        }
+    // SAFETY: as the settings below, at start, before the threads that read them.
+    for (k, v) in unsafe { game::apply_pack_defaults(&game.id) } {
+        info!("{}: {k}={v} (title pack)", game.id);
     }
     game::set_profile(game.profile);
     crate::startprogress::start();
