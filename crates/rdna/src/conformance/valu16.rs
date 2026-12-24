@@ -3,8 +3,8 @@
 //! VOPC compares, and packed (VOP3P) with op_sel / op_sel_hi and negation.
 //!
 //! Each input dword holds two 16-bit grid values. A 16-bit result is compared in the low half
-//! (the program masks or shifts it there, so whether the other half is kept or zeroed is not
-//! part of these cases). The f16 rules are the titles' float mode (FLOAT_MODE 0xC0: f16
+//! (the program masks or shifts it there); the "kept half" cases compare the whole dword, the
+//! half the instruction doesn't write as it was, 16-bit integers (f16 denormals) among them. The f16 rules are the titles' float mode (FLOAT_MODE 0xC0: f16
 //! denormals kept; IEEE_MODE off: min / max return the other operand for a NaN), rounding to
 //! nearest even; models compute in f64 and round once to f16 (exact for add, multiply and
 //! the multiply-add's product).
@@ -100,6 +100,8 @@ type Model = fn(u32, u32, u32) -> u32;
 enum Form {
     /// VOP3 with `n` sources and op_sel (bits 0-2: source halves, bit 3: the result's).
     Vop3(usize, u32),
+    /// The same with two sources, over the third operand: the half not written is compared too.
+    Keep(u32),
     /// VOPC (e32, low halves): the lane's bit (0 / 1).
     Cmp,
     /// v_pack_b32_f16: two halves into a dword (op_sel picks the sources' halves).
@@ -212,6 +214,10 @@ fn result(form: Form, o: &Op, x: [u32; 3]) -> u32 {
     let m = o.model;
     match form {
         Form::Vop3(_, s) => m(half(x[0], s & 1 != 0), half(x[1], s & 2 != 0), half(x[2], s & 4 != 0)),
+        Form::Keep(s) => {
+            let r = m(half(x[0], s & 1 != 0), half(x[1], s & 2 != 0), 0);
+            if s & 8 != 0 { x[2] & 0xFFFF | r << 16 } else { x[2] & 0xFFFF_0000 | r }
+        }
         Form::Cmp => m(x[0] & 0xFFFF, x[1] & 0xFFFF, 0),
         Form::Pack(s) => half(x[0], s & 1 != 0) | half(x[1], s & 2 != 0) << 16,
         Form::Packed(_, s, sh, nl, nh) => {
@@ -236,6 +242,10 @@ fn emit(a: &mut Asm, form: Form, o: &Op, v: [u16; 3]) {
                 a.vop2("v_and_b32", 5, L(0xFFFF), 5);
             }
         }
+        Form::Keep(s) => {
+            a.vop1("v_mov_b32", 5, V(v[2]));
+            a.vop3(o.name, 5, &[V(v[0]), V(v[1])], Mods { opsel: s, ..Mods::default() });
+        }
         Form::Cmp => {
             a.vopc(o.name, V(v[0]), v[1]);
             a.vop2("v_cndmask_b32", 5, I(0), 6);
@@ -248,6 +258,7 @@ fn emit(a: &mut Asm, form: Form, o: &Op, v: [u16; 3]) {
 fn label(form: Form, name: &str) -> String {
     match form {
         Form::Vop3(_, s) => format!("{name} op_sel:{s:#x}"),
+        Form::Keep(s) => format!("{name} kept half op_sel:{s:#x}"),
         Form::Cmp => name.to_string(),
         Form::Pack(s) => format!("{name} op_sel:{s:#x}"),
         Form::Packed(_, s, sh, nl, nh) => format!("{name} op_sel:{s} op_sel_hi:{sh} neg_lo:{nl} neg_hi:{nh}"),
@@ -308,6 +319,10 @@ pub fn cases() -> Vec<Case> {
     let pack = f("v_pack_b32_f16", |_, _, _| 0);
     for s in [0, 1, 2, 3] {
         items.push((Form::Pack(s), &pack));
+    }
+    for (o, _) in scalar.iter().filter(|(o, n)| *n == 2 && o.float) {
+        items.push((Form::Keep(0), o));
+        items.push((Form::Keep(8), o));
     }
     let cmps = cmp_ops();
     let cmp_items: Vec<(Form, &Op)> = cmps.iter().map(|o| (Form::Cmp, o)).collect();
