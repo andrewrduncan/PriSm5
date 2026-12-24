@@ -21,8 +21,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Pointer chain nodes a compiled plan holds at most (plans with more take the full path).
-const MAX_NODES: usize = 48;
+/// Pointer chain nodes a compiled plan holds at most (plans with more take the full path; 64:
+/// the bits of `Vals::have`; 48 until 2026-12-24).
+const MAX_NODES: usize = 64;
 
 /// Where a pointer or word comes from: a user-data pair, a chain node's value, a
 /// program-relative address, or two user-data words with bits cleared (`Ptr::Pair`).
@@ -41,6 +42,10 @@ struct Node {
     off: u32,
     /// The pointer's bits kept (48 of a V#'s address, `Ptr::Base`).
     mask: u64,
+    /// An address the program computes from words known at the draw (`Ptr::Words`,
+    /// `DS_LEAN_WORDS=1`): not a read at `off` from `from`, but the full path's own evaluation of
+    /// the node's pointer (`Reader::ptr`).
+    words: bool,
 }
 
 /// How a descriptor dword is made (`Reader::eval`).
@@ -125,6 +130,10 @@ pub(super) struct LeanPlan {
     single: RefCell<Vec<Option<(u32, u64, bool)>>>,
     /// The analysis plan, for the words resolved by the full path's rules (`Res::delegate`).
     plan: Arc<Plan>,
+    /// Some node is a computed address (`Node::words`): every node's value is then kept in the
+    /// reader's pointer list too, as the full path keeps it, so that a pointer read by a node and
+    /// again inside a computed address is read once, the full path's reads exactly.
+    has_words: bool,
 }
 
 // The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
@@ -148,6 +157,16 @@ fn lean_pair() -> bool {
     *ON.get_or_init(|| std::env::var("DS_LEAN_PAIR").ok().as_deref() != Some("0"))
 }
 
+/// `DS_LEAN_WORDS=1` (off by default): pointers whose two words the program computes from words
+/// known at the draw (`Ptr::Words`: a material's address picked by a number in the draw's data,
+/// NBA 2K27) are nodes of the lean path's chains, evaluated by the full path's rules; off: their
+/// plans take the full path ("pointer chain"). NBA 2K27: 1.5M of 1.7M preparations left to the
+/// full path a minute, ~130 us each against ~1.4 us here (rig run 2026-12-24 04:57Z).
+fn lean_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LEAN_WORDS").ok().as_deref() == Some("1"))
+}
+
 /// `DS_LEAN_RUNTIME` (on by default; `=0` off): read-only buffers whose descriptor the program
 /// holds in its registers at run time take the lean path; off: their plans take the full path.
 fn lean_runtime() -> bool {
@@ -162,9 +181,10 @@ static FAIL_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const FAIL_NAMES: [&str; 5] = ["descriptor pointer", "descriptor word", "image dimension", "image table", "scalar load pointer"];
 
 /// Preparations left to the full path by the plan's reason: [-, plan errors, image table, runtime
-/// resource, open resource, pointer chain too deep, scalar loads not compiled, buffer picked from records].
-static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-const WHY_NAMES: [&str; 8] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer"];
+/// resource, open resource, pointer chain (a computed address without `DS_LEAN_WORDS=1`), scalar
+/// loads not compiled, buffer picked from records, pointer chain of more than `MAX_NODES` nodes].
+static WHY: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+const WHY_NAMES: [&str; 9] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer", "chain over 64 nodes"];
 
 /// Translations kept per plan (round robin).
 const TRS_PER_PLAN: usize = 16;
@@ -200,6 +220,16 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
         Ptr::Pc(o) => Some(Root::Pc(*o)),
         // (`DS_LEAN_PAIR=1`: the low and high halves from two user-data words, as `Reader::ptr`.)
         Ptr::Pair(lo, hi, clear) if lean_pair() => Some(Root::Pair(*lo, *hi, *clear)),
+        Ptr::Words(_) if lean_words() => {
+            if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
+                return Some(Root::Node(i as u16));
+            }
+            if nodes.len() >= MAX_NODES {
+                return None;
+            }
+            nodes.push((p.clone(), Node { from: Root::Pc(0), off: 0, mask: u64::MAX, words: true }));
+            Some(Root::Node((nodes.len() - 1) as u16))
+        }
         Ptr::Pair(..) | Ptr::Words(_) => None,
         Ptr::Mem(inner, off) | Ptr::Base(inner, off) => {
             if let Some(i) = nodes.iter().position(|(q, _)| q == p) {
@@ -209,7 +239,7 @@ fn root_of(p: &Ptr, nodes: &mut Vec<(Ptr, Node)>) -> Option<Root> {
             if nodes.len() >= MAX_NODES {
                 return None;
             }
-            nodes.push((p.clone(), Node { from, off: *off, mask: if matches!(p, Ptr::Base(..)) { 0xFFFF_FFFF_FFFF } else { u64::MAX } }));
+            nodes.push((p.clone(), Node { from, off: *off, mask: if matches!(p, Ptr::Base(..)) { 0xFFFF_FFFF_FFFF } else { u64::MAX }, words: false }));
             Some(Root::Node((nodes.len() - 1) as u16))
         }
     }
@@ -263,7 +293,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
                 Some(rt) => Some((rt, *off)),
                 None => {
                     if ok {
-                        why = 5;
+                        why = if nodes.len() >= MAX_NODES { 8 } else { 5 };
                     }
                     ok = false;
                     None
@@ -295,6 +325,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     let dim2 = if any_image { super::LOCAL_DIM2.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| super::d2_resources(insts, &plan))) } else { (0, 0) };
     let cmp = if any_image { super::compare_images(key, insts, &plan) } else { 0 };
     let n = plan.resources.len();
+    let has_words = nodes.iter().any(|(_, nd)| nd.words);
     let lp = Rc::new(LeanPlan {
         key,
         nodes: RefCell::new(nodes),
@@ -311,6 +342,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
         plan,
+        has_words,
     });
     PLANS.with(|t| {
         let mut t = t.borrow_mut();
@@ -330,12 +362,37 @@ struct Vals {
     have: u64,
 }
 
-fn node_val(i: usize, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, user: &[u32], code_base: u64) -> Option<u64> {
+fn node_val<'a>(i: usize, lp: &LeanPlan, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     if vals.have & (1 << i) != 0 {
         // SAFETY: bit i of `have` is set only once entry i was written.
         return Some(unsafe { vals.v[i].assume_init() });
     }
-    let n = nodes[i].1;
+    let (p, n) = (&nodes[i].0, nodes[i].1);
+    let v = if n.words {
+        // (A computed address: the full path's evaluation, its reads and its pointer list.)
+        rd.ptr(p, user)?
+    } else if lp.has_words {
+        // (Kept in the pointer list as the full path keeps it: a computed address that reads
+        // this pointer again finds it there, and this node finds one it read.)
+        let h = super::ptr_hash(p);
+        match rd.ptrs.iter().find(|e| e.1 == h && e.0 == p) {
+            Some(&(_, _, v)) => v,
+            None => {
+                let v = read_node(n, lp, nodes, vals, rd, user, code_base)?;
+                rd.ptrs.push((p, h, v));
+                v
+            }
+        }
+    } else {
+        read_node(n, lp, nodes, vals, rd, user, code_base)?
+    };
+    vals.v[i].write(v);
+    vals.have |= 1 << i;
+    Some(v)
+}
+
+/// A node's pointer read from memory: its two words at `off` from its root.
+fn read_node<'a>(n: Node, lp: &LeanPlan, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     let base = root_val(n.from, lp, nodes, vals, rd, user, code_base)? + n.off as u64;
     // (The pointer's two words in one read: the full path's two reads of consecutive words make
     // the same range and words.)
@@ -343,13 +400,10 @@ fn node_val(i: usize, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd:
     if base % 4 != 0 || !rd.read_into(base, &mut w) {
         return None;
     }
-    let v = (w[0] as u64 | (w[1] as u64) << 32) & n.mask;
-    vals.v[i].write(v);
-    vals.have |= 1 << i;
-    Some(v)
+    Some((w[0] as u64 | (w[1] as u64) << 32) & n.mask)
 }
 
-fn root_val(r: Root, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, user: &[u32], code_base: u64) -> Option<u64> {
+fn root_val<'a>(r: Root, lp: &LeanPlan, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     match r {
         Root::User(k) => Some((*user.get(k as usize)? as u64) | ((*user.get(k as usize + 1)? as u64) << 32)),
         Root::Pc(o) => Some(code_base + o),
@@ -358,7 +412,7 @@ fn root_val(r: Root, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: 
     }
 }
 
-fn eval_word(w: Word, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd: &mut Reader, user: &[u32], code_base: u64) -> Option<u32> {
+fn eval_word<'a>(w: Word, lp: &LeanPlan, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u32> {
     match w {
         Word::User(k) => user.get(k as usize).copied(),
         Word::Const(c) => Some(c),
@@ -536,15 +590,15 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let lp = plan_for(plan_key, insts, stage)?;
     if !lp.ok {
         STATS[1].fetch_add(1, Ordering::Relaxed);
-        WHY[lp.why as usize & 7].fetch_add(1, Ordering::Relaxed);
+        WHY[(lp.why as usize).min(8)].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
     let images_gen = super::super::images::GPU_IMAGES_GEN.load(Ordering::Acquire);
-    let mut rd = Reader::lean(addr, lp.hints.get());
-    rd.load_spans();
     let nodes_ref = lp.nodes.borrow();
     let nodes: &[(Ptr, Node)] = &nodes_ref;
+    let mut rd = Reader::lean(addr, lp.hints.get());
+    rd.load_spans();
     // (Not zeroed: `have` says which entries hold values.)
     let mut vals = Vals { v: [std::mem::MaybeUninit::uninit(); MAX_NODES], have: 0 };
     let code_base = addr;
@@ -865,6 +919,9 @@ fn jnode(i: usize, nodes: &[(Ptr, Node)], s: &mut JNodes, rd: &mut Reader, code_
         return Some(s.same & (1 << i) != 0);
     }
     let n = nodes[i].1;
+    if n.words {
+        return None;
+    }
     let (base, parent_same) = jroot(n.from, nodes, s, rd, code_base)?;
     let first_has = s.first.have & (1 << i) != 0;
     if parent_same {
@@ -960,7 +1017,8 @@ pub(in crate::gpu) fn join_content() -> u64 {
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
-    if !lp.ok {
+    // (Computed addresses: not compared node by node here; the full preparation.)
+    if !lp.ok || lp.has_words {
         return None;
     }
     let trs = lp.trs.borrow();
@@ -1250,7 +1308,7 @@ pub fn status() -> String {
     if s.iter().all(|&x| x == 0) {
         return timing;
     }
-    let why: Vec<String> = (1..8).map(|k| format!("{} {}", WHY_NAMES[k], WHY[k].load(Ordering::Relaxed))).collect();
+    let why: Vec<String> = (1..9).map(|k| format!("{} {}", WHY_NAMES[k], WHY[k].load(Ordering::Relaxed))).collect();
     format!(
         "    lean stage preparations (`tune lean`; unsupported by reason: {}): {} made here, left to the full path: {} unsupported plans, {} translations not in the table, {} unreadable or unevaluable ({}), {} diagnoses; checked {}, differing {} (equal at a second lean read {}, still differing {})\n",
         why.join(", "),
