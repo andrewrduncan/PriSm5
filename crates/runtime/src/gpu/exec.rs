@@ -22156,6 +22156,9 @@ impl Exec {
             }
         }
         PreClock::set(&mut clk, 5);
+        if big && !super::precache::big_wanted(base, size) {
+            return None;
+        }
         let off = self.pre_used.next_multiple_of(self.ring_align);
         let Some((src, start, _)) = span(al, n) else { return None };
         // (Profiling: why no shared copy served it; left out of the clock.)
@@ -22173,7 +22176,6 @@ impl Exec {
         let shared = if share { super::precache::insert(base, size, n) } else { None };
         if big {
             if shared.is_none() {
-                super::precache::big_refused(base, size);
                 return None;
             }
             super::precache::big_made(base, size);
