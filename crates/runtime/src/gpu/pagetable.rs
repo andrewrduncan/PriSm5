@@ -57,6 +57,29 @@ fn known(page: u64) -> bool {
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
 }
 
+/// Whether programs were found to read any region of guest [start, end) through the table
+/// (`KNOWN`, from the feedback words). No binding names such memory, so no use of it stamps its
+/// import window (`exec::read_through_table` asks here as well as after misses).
+pub(super) fn programs_read(start: u64, end: u64) -> bool {
+    let (a, b) = (start.max(PT_BASE), end.min(PT_END));
+    a < b && ((a - PT_BASE) >> PT_REGION_SHIFT..=(b - 1 - PT_BASE) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn a_region_programs_reported_is_read_and_no_other() {
+    // (A region near the span's end, which no other test uses.)
+    let size = 1u64 << PT_REGION_SHIFT;
+    let a = PT_END - 3 * size;
+    let r = ((a - PT_BASE) >> PT_REGION_SHIFT) as usize;
+    assert!(!programs_read(a, a + size));
+    KNOWN[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
+    assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && programs_read(a + size - 1, a + 4 * size));
+    assert!(!programs_read(a + size, a + 2 * size) && !programs_read(a - size, a), "beside it");
+    assert!(!programs_read(a, a) && !programs_read(PT_END, PT_END + size) && !programs_read(0, PT_BASE), "empty, or outside the table");
+    KNOWN[r / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
+}
+
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and
 /// their pages are checked and read in the mirror (`point_at_mirror`).
 pub fn note_regions() {

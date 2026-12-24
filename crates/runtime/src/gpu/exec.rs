@@ -4331,9 +4331,12 @@ fn table_blocks() -> &'static TableBlocks {
     B.get_or_init(TableBlocks::new)
 }
 
-/// Whether programs read [start, end) through the guest page table, as far as it was ever missed.
+/// Whether programs read [start, end) through the guest page table: a read there missed once, or
+/// programs reported reading its region (`pagetable::programs_read`). (Misses alone left windows
+/// read through the table without a miss to the idle trim: 425 dropped, 4.9 GiB, in a Ratchet &
+/// Clank run of 2026-12-24, against 80 on the line that kept them.)
 fn read_through_table(start: u64, end: u64) -> bool {
-    table_blocks().any(start, end)
+    table_blocks().any(start, end) || super::pagetable::programs_read(start, end)
 }
 
 #[cfg(test)]
