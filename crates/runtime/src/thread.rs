@@ -391,13 +391,11 @@ pub fn current_stack() -> Option<(u64, u64)> {
         let (mut lo, mut hi) = (0usize, 0usize);
         windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
         let hi = crate::hle::libs::fiber::thread_stack_top().unwrap_or(hi as u64);
-        // (Windows keeps the lowest pages of a stack out of use, a guard page among them; the
-        // console's stacks are readable to their low end, and a title may read its own whole one
-        // for the addresses of its callers. The range starts at the first page it can read. A stack
-        // still growing keeps its reservation's low end: its guard page is far above it.)
-        let lo = lo as u64;
-        let low = crate::platform::guestvm::query(hi.saturating_sub(8)).map_or(lo, |r| r.base);
-        let lo = if low > lo && low - lo <= 64 << 10 { low } else { lo };
+        // (The range starts at the first page in use, not at the reservation's low end: Windows
+        // rounds a reservation up to whole MiB and keeps a guard page below the pages in use, while
+        // the console's stacks are readable to their low end, and a title may read its own whole one
+        // for the addresses of its callers. `spawn_host` puts all it was asked for in use at once.)
+        let lo = crate::platform::guestvm::query(hi.saturating_sub(8)).map_or(lo as u64, |r| r.base.max(lo as u64));
         if hi > lo { Some((lo, hi - lo)) } else { None }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
