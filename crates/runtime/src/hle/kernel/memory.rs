@@ -248,11 +248,23 @@ struct VirtualQueryInfo {
     name: [u8; 32],
 }
 
+/// `DS_MEMQ_LOG=1` (diagnosis, off by default): the title's memory-size questions and direct
+/// memory allocations with our answers, the flip and the asking code (#35: a title that sizes
+/// a pool from them lays its memory out differently from start to start).
+fn memq(text: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("DS_MEMQ_LOG").is_ok_and(|v| v.trim() == "1")) {
+        crate::info!("memq: flip {} {}; thread {}: {}", crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), text(), std::thread::current().name().unwrap_or("?"), crate::hle::libs::ampr::history::caller());
+    }
+}
+
 sysv! {
     fn sceKernelGetDirectMemorySize() -> u64 { mem::DMEM_SIZE }
     fn sceKernelAllocateDirectMemory(start: i64, end: i64, len: u64, align: u64, mtype: i32, out: *mut i64) -> i32 {
         if out.is_null() || len == 0 || len % PAGE != 0 || (align != 0 && !align.is_power_of_two()) { return sce(EINVAL); }
-        match MEM.lock().dmem_allocate(start.max(0) as u64, end.max(0) as u64, len, align, mtype) {
+        let got = MEM.lock().dmem_allocate(start.max(0) as u64, end.max(0) as u64, len, align, mtype);
+        memq(|| format!("AllocateDirectMemory [{start:#x}, {end:#x}) {len:#x} align {align:#x} type {mtype}: {}", got.map_or("none".into(), |p| format!("{p:#x}"))));
+        match got {
             Some(p) => {
                 *out = p as i64;
                 crate::debug!("dmem alloc {:#x}+{:#x} align {:#x} type {}", p, len, align, mtype);
@@ -282,6 +294,7 @@ sysv! {
         let n2 = n.saturating_sub(s2 - s);
         if !out_start.is_null() { *out_start = s2 as i64; }
         if !out_size.is_null() { *out_size = n2; }
+        memq(|| format!("AvailableDirectMemorySize [{start:#x}, {end:#x}) align {align:#x}: {s2:#x}+{n2:#x}"));
         if n2 == 0 { sce(ENOMEM) } else { 0 }
     }
     fn sceKernelGetDirectMemoryType(start: i64, mtype: *mut i32, out_start: *mut i64, out_end: *mut i64) -> i32 {
@@ -331,6 +344,7 @@ sysv! {
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
         if out.is_null() { return sce(EINVAL); }
         *out = FLEXIBLE_TOTAL.saturating_sub(MEM.lock().flexible_used);
+        memq(|| format!("AvailableFlexibleMemorySize: {:#x}", *out));
         0
     }
     /// The flexible memory the process was given (what `sceKernelAvailableFlexibleMemorySize`

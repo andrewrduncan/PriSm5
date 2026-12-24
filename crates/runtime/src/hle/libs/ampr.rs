@@ -480,7 +480,7 @@ fn worker(n: usize, q: &'static Queue) {
             }
         };
         let begun = std::time::Instant::now();
-        let (res, err_off) = execute(&mut s, pipeline::enabled());
+        let (res, err_off) = history::run_as(s.id, || execute(&mut s, pipeline::enabled()));
         if s.file {
             crate::hle::iostat::apr_worker(n, begun.duration_since(s.at), begun.elapsed());
         }
@@ -1161,7 +1161,8 @@ pub mod history {
     pub(super) fn note(what: &'static str, va: u64, size: u64, other: u64) {
         let batches = (crate::gpu::exec::submitted_seq(), crate::gpu::exec::completed_seq());
         if traced(va, size) || (other != 0 && traced(other, size)) {
-            crate::info!("amm trace: flip {} {what} {va:#x}+{size:#x}{} (batch {} submitted, {} completed)", crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), if other == 0 { String::new() } else { format!(" with {other:#x}") }, batches.0, batches.1);
+            let by = CURRENT.with(|c| c.get()).and_then(|id| CALLERS.lock().get(&id).cloned()).unwrap_or_else(|| format!("thread {}: {}", std::thread::current().name().unwrap_or("?"), caller()));
+            crate::info!("amm trace: flip {} {what} {va:#x}+{size:#x}{} (batch {} submitted, {} completed); submitted by {by}", crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed), if other == 0 { String::new() } else { format!(" with {other:#x}") }, batches.0, batches.1);
         }
         let mut g = OPS.lock();
         if g.len() >= KEPT {
@@ -1170,8 +1171,52 @@ pub mod history {
         g.push_back(Op { what, va, size, other, at: Instant::now(), batches });
     }
 
+    std::thread_local! {
+        /// The submission the AMPR worker runs (`run_as`).
+        static CURRENT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+    /// Who submitted each AMM submission, while the trace is on (`submitted`); the newest 4096.
+    static CALLERS: Mutex<std::collections::BTreeMap<u32, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+    /// Notes the submitting thread and its guest return addresses for submission `id` (trace on).
+    pub(super) fn submitted(id: u32) {
+        if !on() {
+            return;
+        }
+        let who = format!("thread {}: {}", std::thread::current().name().unwrap_or("?"), caller());
+        let mut g = CALLERS.lock();
+        g.insert(id, who);
+        while g.len() > 4096 {
+            g.pop_first();
+        }
+    }
+
+    /// Runs `f` as submission `id`'s work (the trace names its submitter).
+    pub(super) fn run_as<R>(id: u32, f: impl FnOnce() -> R) -> R {
+        CURRENT.with(|c| c.set(Some(id)));
+        let r = f();
+        CURRENT.with(|c| c.set(None));
+        r
+    }
+
+    /// The guest return addresses on the calling thread's guest stack (words pointing into
+    /// executable guest mappings, the first 8), as mapping name + offset.
+    pub fn caller() -> String {
+        let Some(words) = crate::hle::libs::fiber::guest_stack_words(256) else { return "no guest stack".into() };
+        let m = crate::mem::mapping_read();
+        let found: Vec<String> = words.iter().filter_map(|&w| {
+            let v = m.find(w)?;
+            (v.prot & crate::mem::PROT_CPU_EXEC != 0).then(|| format!("{}+{:#x}", v.name, w - v.start))
+        }).take(8).collect();
+        if found.is_empty() { "no return address found".into() } else { found.join(" <- ") }
+    }
+
+    fn on() -> bool {
+        traced(0, u64::MAX)
+    }
+
     /// `DS_AMM_TRACE=START-END` (hex, diagnosis, off by default): every operation over that range
-    /// is logged as it is made (`note`).
+    /// is logged as it is made (`note`), with who submitted it.
     fn traced(va: u64, size: u64) -> bool {
         static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
         let r = RANGE.get_or_init(|| {
@@ -1631,6 +1676,7 @@ fn amm_submit(data: u64, bytes: u32, prio: u32, result: u64) -> Result<u32, i32>
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let q = queue(AMM_QUEUE + prio);
+    history::submitted(id);
     enqueue(q, Submission { id, cb: data, records, result, at: std::time::Instant::now(), file: false, crosses: false, prepared: Default::default() });
     Ok(id)
 }
