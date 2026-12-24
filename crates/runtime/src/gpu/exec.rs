@@ -16954,6 +16954,9 @@ pub struct Exec {
     /// culls write the same two buffers ~2,700 times per frame and each note
     /// took a global lock (5.3 us per dispatch profiled, run 20261013-021047).
     last_notes: (Vec<(u64, u64)>, Vec<(u64, u64)>, [u64; 4]),
+    /// The mirror ranges of `last_notes`' writes: a repeat is one only with the same, since who
+    /// wrote an unknown clear's metadata depends on them (`images::next_writer`).
+    last_notes_mirror: Vec<(u64, u64)>,
     /// A draw's stage bindings (the vector reused).
     draw_bounds: Vec<Bound>,
     /// Descriptor pool usage of the recording slot (see POOL_LIMITS).
@@ -18911,6 +18914,7 @@ impl Exec {
                 dirty_reads: Vec::new(),
                 sync_t: 0,
                 last_notes: (Vec::new(), Vec::new(), [u64::MAX; 4]),
+                last_notes_mirror: Vec::new(),
                 draw_bounds: Vec::new(),
                 pool_use: [0; 6],
                 shadow_used: 0,
@@ -28798,7 +28802,7 @@ impl Exec {
         // The run's writes (this command's written resources are its first command's), as
         // `dispatch_inner` notes them for a command it appends.
         let gens = note_gens();
-        let repeat = super::tune::lean_notes() && !j.writes.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized;
+        let repeat = super::tune::lean_notes() && !j.writes.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == j.writes && self.last_notes.1 == j.sized && self.last_notes_mirror == j.mirror;
         if !repeat && super::images::may_note(&j.writes) {
             let me = self.writer_id();
             super::images::with(|im| im.note_writes_ordered(&j.writes, &j.sized, &[], Some((me, &j.mirror))));
@@ -28826,6 +28830,7 @@ impl Exec {
                 self.last_notes.0.clone_from(&j.writes);
                 self.last_notes.1.clone_from(&j.sized);
                 self.last_notes.2 = gens;
+                self.last_notes_mirror.clone_from(&j.mirror);
             }
         }
         self.join_ts[6] = t4;
@@ -29713,7 +29718,7 @@ impl Exec {
         // themselves move none of these generations: read before them, a
         // change by another thread while they run makes the next one note.
         let gens = note_gens();
-        let repeat = super::tune::lean_notes() && fill.is_none() && !writes_here.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == writes_here && self.last_notes.1 == sized_here;
+        let repeat = super::tune::lean_notes() && fill.is_none() && !writes_here.is_empty() && self.last_notes.2 == gens && self.last_notes.0 == writes_here && self.last_notes.1 == sized_here && self.last_notes_mirror == mirror_here;
         // Writes on no page of a GPU-owned image or fast-clear metadata have
         // nothing to note there (`images::may_note`). A held executor notes
         // them for itself (the image cache must not see writes that work
@@ -30349,6 +30354,7 @@ impl Exec {
                 self.last_notes.0.clone_from(&writes_here);
                 self.last_notes.1.clone_from(&sized_here);
                 self.last_notes.2 = gens;
+                self.last_notes_mirror.clone_from(&mirror_here);
             }
         }
         lap.mark(15);

@@ -6252,7 +6252,10 @@ pub struct Images {
     /// then: the per-item culls report the same two ranges thousands of
     /// times per frame, and noting them again changes nothing until a
     /// pending clear or overwrite is taken or the images change.
-    last_note: Option<(Vec<(u64, u64)>, Vec<(u64, u64)>, u64, u64)>,
+    /// The last writes noted, with the generations they depend on and who wrote them (the
+    /// executor and its mirror ranges; None: no queue order): the same writes by another
+    /// writer are a new note (`unmarked_writer`).
+    last_note: Option<(Vec<(u64, u64)>, Vec<(u64, u64)>, u64, u64, Option<(u64, Vec<(u64, u64)>)>)>,
     note_gen: u64,
     /// Sampled views by T#: (frame, LOOKUP_GEN, track::GEN, view, image).
     /// Within a frame, while no image was created, removed or re-aliased and
@@ -14075,14 +14078,19 @@ impl Images {
             return;
         }
         let lookup = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
-        if let Some((w, s, g, n)) = &self.last_note {
-            if *g == lookup && *n == self.note_gen && w == writes && s == sized {
+        if let Some((w, s, g, n, o)) = &self.last_note {
+            let same_writer = match (o, ordered) {
+                (None, None) => true,
+                (Some((a, am)), Some((b, bm))) => *a == b && am.as_slice() == bm,
+                _ => false,
+            };
+            if *g == lookup && *n == self.note_gen && w == writes && s == sized && same_writer {
                 return;
             }
         }
         self.note_meta_writes_marked(writes, marked, ordered);
         self.note_overwrites_marked(sized, marked);
-        self.last_note = Some((writes.to_vec(), sized.to_vec(), lookup, self.note_gen));
+        self.last_note = Some((writes.to_vec(), sized.to_vec(), lookup, self.note_gen, ordered.map(|(id, m)| (id, m.to_vec()))));
     }
 
     /// The fast-clear metadata a write (`fill`: a fill, which must cover a block's first dword)
