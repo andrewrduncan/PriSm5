@@ -15937,6 +15937,7 @@ impl Images {
         }
         self.marked_only.remove(k);
         self.pending_clears.remove(k);
+        self.unmarked_writer.remove(k);
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
         self.planes.drop_image(k);
@@ -16950,6 +16951,7 @@ impl Images {
         self.native_dcc_unknown.remove(&meta);
         if self.pending_clears.get(&k).is_some_and(|c| c.0 == meta) {
             self.pending_clears.remove(&k);
+            self.unmarked_writer.remove(&k);
         }
         self.pending_change += 1;
         self.note_gen += 1;
