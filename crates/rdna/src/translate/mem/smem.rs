@@ -83,7 +83,7 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
             // (A run's lookup reports what it misses itself.)
             let first = e(tr.b.i_add(u, None, off, v.bias))?;
             if !tr.page_runs.contains_key(&ins.pc) {
-                if tr.plan.resources[r].runtime { check_rt_at(tr, v, first, None)? } else { check_rt_base(tr, v)? }
+                check_rt_at(tr, v, first, None)?;
             }
             let (u64t, b) = (tr.t.u64, tr.t.bool_);
             let o64 = e(tr.b.u_convert(u64t, None, first))?;
