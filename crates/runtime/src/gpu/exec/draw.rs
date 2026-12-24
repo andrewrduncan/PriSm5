@@ -3802,6 +3802,10 @@ impl Exec {
                 None => match pre_ps.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
                     Some(p) => Some(p),
                     None if memo => Some(shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Pixel, cp.packet_addr(), cp, memo_extra), || shaders::prepare_ps(cp))?),
+                    // (#21: a material's data read once while it stays unchanged, `tune ps_memo`.)
+                    None if super::super::tune::ps_memo() != 0 && !fg_composite && !super::super::fe2::on() && super::super::tune::buffer_delta() != 2 => {
+                        Some(shaders::ps_memo(cp, |regs| shaders::prepare_ps(regs))?)
+                    }
                     None => Some(shaders::prepare_ps(cp)?),
                 },
             }

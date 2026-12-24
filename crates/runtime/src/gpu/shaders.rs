@@ -2212,13 +2212,11 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
 }
 
 /// Register writes that invalidate a cached vertex or pixel preparation.
-#[cfg(gpu_metal)]
 pub(super) struct DrawStageRegMasks {
     sh: [u8; super::cp::SH_DWORDS],
     ctx: [u8; super::cp::CTX_DWORDS],
 }
 
-#[cfg(gpu_metal)]
 impl DrawStageRegMasks {
     pub(super) fn get() -> &'static Self {
         static MASKS: std::sync::OnceLock<DrawStageRegMasks> = std::sync::OnceLock::new();
@@ -2294,7 +2292,6 @@ pub(super) fn use_vsharp_translation(p: &mut Prepared, mask: u64) -> bool {
 
 /// Read live register values and disqualify a preparation if it uses a register
 /// outside the list tracked by the command processor.
-#[cfg(gpu_metal)]
 pub(super) struct DrawStageRegs<'a> {
     cp: &'a Cp,
     masks: &'static DrawStageRegMasks,
@@ -2302,14 +2299,12 @@ pub(super) struct DrawStageRegs<'a> {
     pub missed: std::cell::Cell<bool>,
 }
 
-#[cfg(gpu_metal)]
 impl<'a> DrawStageRegs<'a> {
     pub(super) fn new(cp: &'a Cp, kind: StageKind) -> Self {
         Self { cp, masks: DrawStageRegMasks::get(), bit: 1 << kind as u8, missed: std::cell::Cell::new(false) }
     }
 }
 
-#[cfg(gpu_metal)]
 impl RegRead for DrawStageRegs<'_> {
     fn sh(&self, i: u32) -> u32 {
         if self.masks.mask(Space::Sh, i) & self.bit == 0 {
@@ -2326,7 +2321,6 @@ impl RegRead for DrawStageRegs<'_> {
     }
 }
 
-#[cfg(gpu_metal)]
 pub(super) fn draw_cache_gens(vs: u64) -> Option<[u64; 3]> {
     static PROBE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *PROBE_ENV.get_or_init(|| std::env::var_os("DS_PROBE").is_some())
@@ -2350,7 +2344,6 @@ pub(super) fn draw_cache_gens(vs: u64) -> Option<[u64; 3]> {
     ])
 }
 
-#[cfg(gpu_metal)]
 pub(super) fn cacheable_draw_program(p: &Prepared) -> bool {
     // Registered code is immutable for one registration. Check that preparation
     // kept the registered instructions, including when the full path links calls.
@@ -3576,6 +3569,127 @@ pub fn prep_memo(key: u64, f: impl FnOnce() -> Result<Prepared, String>) -> Resu
     shard.lock().get_or_insert_with(Default::default).insert(key, p.clone());
     PREP_MEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
     Ok(p)
+}
+
+/// The pixel stage preparations of this thread's recent draws by the registers they read
+/// (`ps_memo`), at most `PS_MEMO_KEPT`, with the order they were kept in.
+const PS_MEMO_KEPT: usize = 1024;
+std::thread_local! {
+    static PS_MEMO_KEEP: std::cell::RefCell<Kept<Prepared>> = std::cell::RefCell::new(Kept::new(PS_MEMO_KEPT));
+}
+
+/// At most `cap` values by key; the oldest kept goes first.
+struct Kept<T> {
+    cap: usize,
+    map: super::fx::Map<u64, T>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl<T: Clone> Kept<T> {
+    fn new(cap: usize) -> Self {
+        Kept { cap, map: Default::default(), order: Default::default() }
+    }
+
+    fn get(&self, k: u64) -> Option<T> {
+        self.map.get(&k).cloned()
+    }
+
+    fn remove(&mut self, k: u64) {
+        if self.map.remove(&k).is_some() {
+            self.order.retain(|&o| o != k);
+        }
+    }
+
+    fn put(&mut self, k: u64, v: T) {
+        if self.map.insert(k, v).is_none() {
+            self.order.push_back(k);
+        }
+        while self.order.len() > self.cap {
+            if let Some(o) = self.order.pop_front() {
+                self.map.remove(&o);
+            }
+        }
+    }
+}
+/// [preparations asked, served, words changed, mappings changed, kept, refused as not
+/// keepable, refused for image tables].
+static PS_MEMO_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// `tune ps_memo` (#21): the pixel stage bound on `cp` as prepared at an earlier draw of this
+/// thread with the same values in every register the preparation reads (`reg_lists`, the
+/// program's hole bits and the generations of `draw_cache_gens`), if every guest word it read
+/// still holds what it read then and what it could not read still cannot be read
+/// (`words_unchanged`): a title's material data read once while it stays as it is, and read
+/// again from the first draw after it is written. Else prepared (`prepare`) and kept when its
+/// preparation read no register outside the lists, read nothing unreadable, and depends on no
+/// state but those (no probe, no LOD rotation, a registered program; image tables only with
+/// `ps_memo` 2).
+pub(super) fn ps_memo(cp: &Cp, prepare: impl FnOnce(&DrawStageRegs<'_>) -> Result<Prepared, String>) -> Result<Prepared, String> {
+    use std::sync::atomic::Ordering;
+    let level = super::tune::ps_memo();
+    let regs = DrawStageRegs::new(cp, StageKind::Pixel);
+    let Some(gens) = draw_cache_gens(ngg_addr(cp)) else { return prepare(&regs) };
+    PS_MEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let key = prep_memo_key(StageKind::Pixel, 0, cp, gens[0]) ^ gens[1].rotate_left(17) ^ gens[2].rotate_left(41);
+    let had = PS_MEMO_KEEP.with(|m| m.borrow().get(key));
+    if let Some(p) = had {
+        if p.map_gen != crate::mem::MAP_GEN.load(Ordering::Acquire) {
+            PS_MEMO_STATS[3].fetch_add(1, Ordering::Relaxed);
+        } else if !depth_views_hold(&p) || !words_unchanged(&p) {
+            PS_MEMO_STATS[2].fetch_add(1, Ordering::Relaxed);
+        } else {
+            PS_MEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
+            for r in &p.resources {
+                if let Resolved::Image(t) = r {
+                    crate::gpu::lodstats::note(&t.raw);
+                }
+            }
+            return Ok(p);
+        }
+        PS_MEMO_KEEP.with(|m| m.borrow_mut().remove(key));
+    }
+    let p = prepare(&regs)?;
+    let tables = p.resources.iter().any(|r| matches!(r, Resolved::ImageTable(_)));
+    if regs.missed.get() || !p.unread.is_empty() || p.tr.spec.probe.is_some() || lod_rotated(&p) || !cacheable_draw_program(&p)
+        || draw_cache_gens(ngg_addr(cp)) != Some(gens)
+    {
+        PS_MEMO_STATS[5].fetch_add(1, Ordering::Relaxed);
+    } else if tables && level < 2 {
+        PS_MEMO_STATS[6].fetch_add(1, Ordering::Relaxed);
+    } else {
+        PS_MEMO_STATS[4].fetch_add(1, Ordering::Relaxed);
+        PS_MEMO_KEEP.with(|m| m.borrow_mut().put(key, p.clone()));
+    }
+    Ok(p)
+}
+
+#[cfg(test)]
+mod ps_memo_tests {
+    use super::Kept;
+
+    #[test]
+    fn kept_drops_the_oldest_past_its_cap_and_what_is_removed() {
+        let mut k = Kept::new(2);
+        k.put(1, 'a');
+        k.put(2, 'b');
+        // (Replacing a value keeps its place.)
+        k.put(1, 'c');
+        k.put(3, 'd');
+        assert_eq!((k.get(1), k.get(2), k.get(3)), (None, Some('b'), Some('d')));
+        k.remove(2);
+        k.put(4, 'e');
+        assert_eq!((k.get(2), k.get(3), k.get(4)), (None, Some('d'), Some('e')));
+        assert_eq!(k.order.len(), 2);
+    }
+}
+
+/// Profile line of `ps_memo` ("" when unused).
+pub fn ps_memo_line() -> String {
+    let v: Vec<u64> = PS_MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    format!("    pixel stage memo (`tune ps_memo`): {} asked, {} served, made again for changed words {} / mappings {}; kept {}, not keepable {}, image tables {}\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6])
 }
 
 /// Profile line of the memo ("" when unused).
@@ -8621,7 +8735,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     null &= ok && d == [0; 8];
                     let t = Tsharp::decode(&d);
                     if ok {
-                        super::lodstats::note(&t.raw);
+                        crate::gpu::lodstats::note(&t.raw);
                     }
                     let dim = ImageDim::from_type(t.ty, t.depth);
                     let fits = match keyed {
