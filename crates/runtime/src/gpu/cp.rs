@@ -1595,7 +1595,7 @@ fn trace_cs_list() -> &'static [u64] {
 }
 
 /// `DS_TRACE_CS_SIZE=<w>x<h>[/...]`: `DS_TRACE_CS` traces only the dispatches that bind an image
-/// of one of these sizes, and writes those images' guest bytes to the run directory (diagnosis:
+/// of one of these sizes, and writes their other images' guest bytes to the run directory (diagnosis:
 /// what a copy made once while a title loads reads, without capturing its whole frame).
 fn trace_cs_sizes() -> &'static [(u32, u32)] {
     static L: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
@@ -8643,7 +8643,8 @@ impl Cp {
                                 }
                             }
                         };
-                        if n <= 8 {
+                        // (By size: a map put together from tiles, one dispatch each.)
+                        if n <= if sizes.is_empty() { 8 } else { 1000 } {
                             let mut lines = Vec::new();
                             if let Ok(p) = super::shaders::prepare_compute(self, true) {
                                 lines.extend(super::shaders::describe_resources(&p));
@@ -8651,7 +8652,7 @@ impl Cp {
                                     if let super::shaders::Resolved::Image(t) = r {
                                         lines.push(format!("image {:#x}: {}", t.base, super::images::with(|im| im.describe(t))));
                                     }
-                                    if let (true, super::shaders::Resolved::Image(t)) = (sized(r), r) {
+                                    if let (false, false, super::shaders::Resolved::Image(t)) = (sizes.is_empty(), sized(r), r) {
                                         lines.push(format!("guest bytes of image {i}: {}", dump_guest_image(cs, i, t)));
                                     }
                                 }

@@ -9284,21 +9284,23 @@ fn stale_check() -> bool {
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// One round of `stale_check`: `seen` holds the changed textures not marked yet, by region:
-/// (hash at upload, first seen, named).
-fn stale_round(at: &mut usize, seen: &mut HashMap<u32, (u64, std::time::Instant, bool)>, files: &mut u32) {
-    for (key, region, (b, n), hashes) in with(|im| im.stale_batch(at, 32)) {
+/// (hash at upload, first seen, named, the frame of its last use then). Only a texture still used
+/// since is named: streaming reuses the memory of textures that are never drawn again. A GPU
+/// write not taken yet is known, not missed.
+fn stale_round(at: &mut usize, seen: &mut HashMap<u32, (u64, std::time::Instant, bool, u64)>, files: &mut u32) {
+    for (key, region, (b, n), hashes, used) in with(|im| im.stale_batch(at, 32)) {
         let now = all_hashes(b, n);
         let changed = (0..SLICES).filter(|&s| now[s] != hashes[s]).count();
-        if changed == 0 || super::track::is_dirty(region) {
+        if changed == 0 || super::track::is_dirty(region) || super::track::gpu_write_pending(region) {
             seen.remove(&region);
             continue;
         }
         let sum = hashes.iter().fold(0u64, |h, v| h.rotate_left(7) ^ v);
-        let e = seen.entry(region).or_insert((sum, std::time::Instant::now(), false));
+        let e = seen.entry(region).or_insert((sum, std::time::Instant::now(), false, used));
         if e.0 != sum {
-            *e = (sum, std::time::Instant::now(), false);
+            *e = (sum, std::time::Instant::now(), false, used);
         }
-        if e.2 || e.1.elapsed() < STALE_AFTER {
+        if e.2 || e.1.elapsed() < STALE_AFTER || used < e.3 + 60 {
             continue;
         }
         e.2 = true;
@@ -16594,7 +16596,7 @@ impl Images {
 
     /// The next `max` uploaded, unmarked textures with hashes from `at` on (`stale_check`; a
     /// place of its own: `scrub_regions`' turns stay whole).
-    fn stale_batch(&self, at: &mut usize, max: usize) -> Vec<(ImageKey, u32, (u64, u64), [u64; SLICES])> {
+    fn stale_batch(&self, at: &mut usize, max: usize) -> Vec<(ImageKey, u32, (u64, u64), [u64; SLICES], u64)> {
         let n = self.scrub_keys.len();
         let mut out = Vec::new();
         for _ in 0..max.min(n) {
@@ -16606,7 +16608,7 @@ impl Images {
             let Some(img) = self.map.get(&k) else { continue };
             let (false, Some(region), Some(hashes)) = (img.gpu_written, img.source, img.hashes) else { continue };
             if !super::track::is_dirty(region) {
-                out.extend(super::track::range(region).map(|r| (k, region, r, hashes)));
+                out.extend(super::track::range(region).map(|r| (k, region, r, hashes, img.used.get())));
             }
         }
         out

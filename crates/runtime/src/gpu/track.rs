@@ -643,6 +643,12 @@ pub fn range(id: u32) -> Option<(u64, u64)> {
     g.as_ref()?.regions.get(id as usize)?.as_ref().map(|r| (r.base, r.size))
 }
 
+/// Whether GPU work wrote the region since the last `take_gpu_written` (looked at only).
+pub fn gpu_write_pending(id: u32) -> bool {
+    let g = TRACK.lock();
+    g.as_ref().and_then(|t| t.regions.get(id as usize)).and_then(|r| r.as_ref()).is_some_and(|r| r.gpu)
+}
+
 /// Whether GPU work wrote the region since the last call.
 pub fn take_gpu_written(id: u32) -> bool {
     let mut g = TRACK.lock();
