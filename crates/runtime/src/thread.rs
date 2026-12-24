@@ -22,6 +22,9 @@ std::arch::global_asm!(
     "mov rax, rdi",
     "mov rdi, rsi",
     "mov rsi, rdx",
+    // (A thread's first frame has no caller, as on the console: a title that follows its saved frame
+    // pointers for a backtrace stops at the zero. Ours comes back from the stack below.)
+    "xor ebp, ebp",
     "call rax",
     "ds_guest_thread_resume:",
     "add rsp, 8",
@@ -435,6 +438,24 @@ pub fn title_stack() -> Option<(u64, u64)> {
         SAID.call_once(|| crate::warn!("a title asking its thread's stack gets none: a garbage collector would scan no stacks"));
     }
     s
+}
+
+#[cfg(all(test, target_arch = "x86_64", not(target_os = "macos")))]
+mod entry_tests {
+    // u64 ds_test_frame_pointer()  [sysv64]: the frame pointer it was entered with.
+    std::arch::global_asm!(".globl ds_test_frame_pointer", "ds_test_frame_pointer:", "mov rax, rbp", "ret");
+    unsafe extern "sysv64" {
+        fn ds_test_frame_pointer() -> u64;
+    }
+
+    /// A thread's entry finds no caller's frame: a title's walk over saved frame pointers ends there.
+    #[test]
+    fn a_threads_entry_starts_the_chain_of_frames() {
+        let mut saved = 0u64;
+        let got = unsafe { super::ds_guest_thread_call(ds_test_frame_pointer as *const () as u64, 0, 0, &mut saved) };
+        assert_eq!(got, 0);
+        assert_ne!(saved, 0);
+    }
 }
 
 #[cfg(test)]
