@@ -3579,7 +3579,9 @@ impl Exec {
             hal::Cmd::raw(cmd).blit_image(s.image, hal::Layout::General, d.image, hal::Layout::General, &[region], hal::Filter::Nearest);
         }
         self.barrier();
-        d.used.stamp_drawn(super::super::FRAMES.load(Ordering::Relaxed));
+        if d.used.stamp_drawn(super::super::FRAMES.load(Ordering::Relaxed)) {
+            images::drawn_again(&d.key);
+        }
         MSAA_RESOLVES.fetch_add(1, Ordering::Relaxed);
         static SEEN: std::sync::Once = std::sync::Once::new();
         SEEN.call_once(|| crate::info!("MSAA resolve: {:#x} into {:#x} ({w}x{h}, copied: targets render single-sampled)", src.base, dst.base));
@@ -4139,11 +4141,15 @@ impl Exec {
                 }
                 // (And the frames they were drawn into, `async_gfx`.)
                 for t in f.colors.iter().flatten() {
-                    t.used.stamp_drawn(frame);
+                    if t.used.stamp_drawn(frame) {
+                        images::drawn_again(&t.key);
+                    }
                 }
                 if f.z_write || f.s_write || f.clear_z || f.clear_s {
                     if let Some(d) = &f.depth {
-                        d.used.stamp_drawn(frame);
+                        if d.used.stamp_drawn(frame) {
+                            images::drawn_again(&d.key);
+                        }
                     }
                 }
                 for k in 5..9 {
@@ -4486,11 +4492,15 @@ impl Exec {
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).
                 for t in colors.iter().flatten() {
-                    t.used.stamp_drawn(frame);
+                    if t.used.stamp_drawn(frame) {
+                        images::drawn_again(&t.key);
+                    }
                 }
                 if z_write || s_write || clear_z || clear_s {
                     if let Some(d) = &depth {
-                        d.used.stamp_drawn(frame);
+                        if d.used.stamp_drawn(frame) {
+                            images::drawn_again(&d.key);
+                        }
                     }
                 }
                 let t_pipe = since(t0);
