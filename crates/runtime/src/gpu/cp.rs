@@ -1594,6 +1594,33 @@ fn trace_cs_list() -> &'static [u64] {
     L.get_or_init(|| std::env::var("DS_TRACE_CS").map(|v| v.split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default())
 }
 
+/// `DS_TRACE_CS_SIZE=<w>x<h>[,...]`: `DS_TRACE_CS` traces only the dispatches that bind an image
+/// of one of these sizes, and writes those images' guest bytes to the run directory (diagnosis:
+/// what a copy made once while a title loads reads, without capturing its whole frame).
+fn trace_cs_sizes() -> &'static [(u32, u32)] {
+    static L: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let v = std::env::var("DS_TRACE_CS_SIZE").unwrap_or_default();
+        v.split(',').filter_map(|x| x.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).collect()
+    })
+}
+
+/// The guest bytes of `t` as they stand now, into the run directory (`trace_cs_sizes`); the
+/// file's name, or why there is none.
+fn dump_guest_image(cs: u64, i: usize, t: &super::desc::Tsharp) -> String {
+    let Some(len) = super::images::guest_size(t).filter(|&n| n > 0 && n <= 64 << 20) else { return "size unknown".into() };
+    if !guest_readable(t.base, len) {
+        return format!("{len} bytes not all mapped");
+    }
+    let Some(dir) = crate::run_dir() else { return "no run directory".into() };
+    let bytes = unsafe { std::slice::from_raw_parts(t.base as *const u8, len as usize) };
+    let name = format!("cs-{cs:x}-img{i}-{:x}-{}x{}-f{}-sw{}.bin", t.base, t.width, t.height, t.format, t.sw_mode);
+    match std::fs::write(dir.join(&name), bytes) {
+        Ok(()) => format!("{name} ({len} bytes, {} of them zero)", bytes.iter().filter(|&&b| b == 0).count()),
+        Err(e) => format!("{name}: {e}"),
+    }
+}
+
 /// The title's timestamp at `a` written now by the CPU (its page never
 /// held by front end 4; the store is a CPU write front end 2's takes find).
 /// Returns the value written; `Exec::title_stamp` has it replaced by the GPU's time.
@@ -8599,7 +8626,9 @@ impl Cp {
                 // the image cache holds for each image (diagnostics).
                 if !trace_cs_list().is_empty() {
                     let cs = ((self.reg(Space::Sh, 0x20C) as u64) | ((self.reg(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
-                    if trace_cs_list().contains(&cs) {
+                    let sizes = trace_cs_sizes();
+                    let sized = |r: &super::shaders::Resolved| matches!(r, super::shaders::Resolved::Image(t) if sizes.contains(&(t.width, t.height)));
+                    if trace_cs_list().contains(&cs) && (sizes.is_empty() || super::shaders::prepare_compute(self, true).is_ok_and(|p| p.resources.iter().any(sized))) {
                         static SEEN: parking_lot::Mutex<Vec<(u64, u32)>> = parking_lot::Mutex::new(Vec::new());
                         let n = {
                             let mut g = SEEN.lock();
@@ -8618,9 +8647,12 @@ impl Cp {
                             let mut lines = Vec::new();
                             if let Ok(p) = super::shaders::prepare_compute(self, true) {
                                 lines.extend(super::shaders::describe_resources(&p));
-                                for r in &p.resources {
+                                for (i, r) in p.resources.iter().enumerate() {
                                     if let super::shaders::Resolved::Image(t) = r {
                                         lines.push(format!("image {:#x}: {}", t.base, super::images::with(|im| im.describe(t))));
+                                    }
+                                    if let (true, super::shaders::Resolved::Image(t)) = (sized(r), r) {
+                                        lines.push(format!("guest bytes of image {i}: {}", dump_guest_image(cs, i, t)));
                                     }
                                 }
                             }
