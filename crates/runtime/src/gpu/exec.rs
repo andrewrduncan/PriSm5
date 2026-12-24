@@ -1037,6 +1037,7 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
 /// memory manager's lock only try them: `import_span` holds them while it
 /// takes that lock).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
+    let Some(drops) = drops_at_rest() else { return true };
     let end = base.saturating_add(len);
     // (Imports in progress too: the driver pins their pages before they are
     // listed.)
@@ -1057,13 +1058,14 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     }
     drop(gy);
     let Some(f) = FREEING.try_lock() else { return true };
-    f.iter().any(|&(s, e)| s < end && base < e)
+    f.iter().any(|&(s, e)| s < end && base < e) || drops_at_rest() != Some(drops)
 }
 
 /// `imports_may_cover` for the imports made through alias slot `slot` alone (a mapping made
 /// again over the range takes another slot, and its import holds that one: Madden 27's
 /// transient heap, mapped again at each scene change, held every slot so).
 pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
+    let Some(drops) = drops_at_rest() else { return true };
     let end = base.saturating_add(len);
     let alias = crate::sections::alias_of(0, slot);
     // (Imports in progress and those being freed: their slot is not kept, any counts.)
@@ -1084,7 +1086,45 @@ pub(crate) fn imports_may_cover_in(base: u64, len: u64, slot: u8) -> bool {
     }
     drop(gy);
     let Some(f) = FREEING.try_lock() else { return true };
-    f.iter().any(|&(s, e)| s < end && base < e)
+    f.iter().any(|&(s, e)| s < end && base < e) || drops_at_rest() != Some(drops)
+}
+
+/// Drops of imports begun and ended: between leaving `SPANS` and entering `GRAVEYARD` an import
+/// is in neither list, though its pages are pinned. (Not one lock inside the other: the lists'
+/// other readers take the graveyard first.)
+static DROPS_BEGUN: AtomicU64 = AtomicU64::new(0);
+static DROPS_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Held from before an import leaves `SPANS` until it is in `GRAVEYARD`.
+struct DropUnderWay;
+
+impl DropUnderWay {
+    fn begin() -> Self {
+        DROPS_BEGUN.fetch_add(1, Ordering::SeqCst);
+        DropUnderWay
+    }
+}
+
+impl Drop for DropUnderWay {
+    fn drop(&mut self) {
+        DROPS_ENDED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The drops so far, when none is under way. A look at both lists counts only with the same
+/// answer before and after it.
+fn drops_at_rest() -> Option<u64> {
+    // (The ended ones first: a drop that begins in between shows as under way.)
+    let ended = DROPS_ENDED.load(Ordering::SeqCst);
+    (DROPS_BEGUN.load(Ordering::SeqCst) == ended).then_some(ended)
+}
+
+#[test]
+fn a_drop_under_way_counts_as_covering() {
+    let d = DropUnderWay::begin();
+    assert!(imports_may_cover(0x1000, 0x1000));
+    assert!(imports_may_cover_in(0x1000, 0x1000, 0));
+    drop(d);
 }
 
 /// Dropped imports being freed outside the graveyard's lock (`reap_dead_spans`):
@@ -2825,6 +2865,7 @@ fn revalidate_spans() {
         return;
     }
     let mut g = SPANS.write();
+    let under_way = DropUnderWay::begin();
     let mut dead = Vec::new();
     let mut i = 0;
     while i < g.len() {
@@ -2872,6 +2913,7 @@ fn revalidate_spans() {
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
+    drop(under_way);
     if ranges_dead.is_empty() {
         SPAN_GEN.fetch_add(1, Ordering::AcqRel);
         return;
@@ -4343,6 +4385,7 @@ fn evict_cold_imports() {
     chosen.sort_unstable_by(|a, b| b.cmp(a));
     // (A sparse window is in the group of each of its chunks.)
     chosen.dedup();
+    let under_way = DropUnderWay::begin();
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     if dead.is_empty() {
         return;
@@ -4388,6 +4431,7 @@ fn evict_cold_imports() {
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
+    drop(under_way);
     // (Cold, they are all left to their next use there; one used meanwhile is imported again.)
     reimport_dropped(ranges_dead, flips, false);
 }
@@ -4864,6 +4908,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         return;
     }
     chosen.sort_unstable_by(|a, b| b.cmp(a));
+    let under_way = DropUnderWay::begin();
     let dead: Vec<Span> = chosen.into_iter().map(|i| g.swap_remove(i)).collect();
     // The windows still listed over a dropped one's pages (the new one among them) map them.
     let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
@@ -4895,6 +4940,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
+    drop(under_way);
     reimport_dropped(ranges_dead, REIMPORT_COLD_FLIPS, false);
 }
 
