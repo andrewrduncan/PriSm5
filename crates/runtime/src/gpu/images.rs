@@ -3836,6 +3836,9 @@ fn superseded_among(v: &[SupersedeSpan], frame: u64, age: u64, whole: bool) -> V
 /// one certainly holds (`exact`, not an upper bound) and wrote after their last use: dead, on
 /// the console their content no longer exists. Stricter than `superseded_among`, whose upper
 /// bounds are taken only when the card needs the room: this is for every flip.
+/// Taken on trust, as `superseded_among` does: `drawn` is the last draw into the newer image, not
+/// that its draws filled it. A title that draws a corner of a large target over an old one, and
+/// reads the old one's other texels `age` flips later, would lose them.
 fn dead_among(v: &[SupersedeSpan], frame: u64, age: u64) -> Vec<usize> {
     let mut order: Vec<usize> = (0..v.len()).collect();
     order.sort_unstable_by_key(|&i| v[i].base);
