@@ -18543,6 +18543,78 @@ mod promote_tests {
         }
     }
 
+    /// A block view whose stores go into its texture (`placed`) is moved out of video memory and
+    /// back: the texture keeps the blocks stored there. The view's own image is older than they
+    /// are; a move that ended the tie had the next block copy lay all of it over the texture.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_moved_block_view_leaves_its_textures_blocks_alone() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const BLOCKS: u32 = 512;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let now = super::super::FRAMES.fetch_max(1000, SeqCst).max(1000);
+        let old = now - MoveOut::AGE;
+        let pool = ImageKey { width: BLOCKS * 4, height: BLOCKS * 4, format: hal::Format::BC3_UNORM_BLOCK, ..key(0x7700_0000, 1, 1, false) };
+        let view = ImageKey { width: BLOCKS, height: BLOCKS, format: hal::Format::R32G32B32A32_UINT, ..pool };
+        if !block_viewable(&pool) {
+            return;
+        }
+        let n = (BLOCKS * BLOCKS * 4) as usize;
+        let size = n as u64 * 4;
+        let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let (stale, _s, stale_at) = hal::host_buffer(size, usage).unwrap();
+        let (stored, _t, stored_at) = hal::host_buffer(size, usage).unwrap();
+        let (dst, _d, dst_at) = hal::host_buffer(size, usage).unwrap();
+        let [stale_at, stored_at, dst_at] = [stale_at, stored_at, dst_at].map(|p| unsafe { std::slice::from_raw_parts_mut(p as *mut u32, n) });
+        stale_at.fill(0x1111_1111);
+        for (i, x) in stored_at.iter_mut().enumerate() {
+            *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
+        }
+        let whole = |k: &ImageKey| hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: whole_copy(k)[0].src_subresource, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: k.width, height: k.height, depth: 1 } };
+        with(|im| {
+            // The texture with the blocks stored since the placing, its generation the one before
+            // them; the view's own image as it was at the placing.
+            for (k, from, write_gen, block_gen) in [(pool, stored, 0, 7), (view, stale, 9, 0)] {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                im.to_general(image, k.format);
+                im.one_shot(|cmd| {
+                    hal::Cmd::raw(cmd).copy_buffer_to_image(from, image, hal::Layout::General, &[whole(&k)]);
+                });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: k == view, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen, unsequenced_write: false, block_gen, gpu_parts: Vec::new(), part_gens: Vec::new(), mip_gens: vec![write_gen], span: size, volume_guest_span: 0, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(old) });
+            }
+            im.gpu_bases.insert(view.base);
+            let texture = im.map[&pool].image;
+            im.placed.insert(view, (pool, texture));
+            for out in [true, false] {
+                let before = im.map[&view].image;
+                im.map[&view].used.0.used.store(old, SeqCst);
+                assert!(im.move_image(view, out).unwrap(), "moved, out {out}");
+                assert!(im.map[&view].image != before, "an image of its own made anew, out {out}");
+                // The block copies the texture's next use records.
+                for c in im.block_copies(&[pool]) {
+                    if !c.placed {
+                        im.one_shot(|cmd| {
+                            let sub = whole(&view).image_subresource;
+                            let region = hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: c.width, height: c.height, depth: 1 } };
+                            hal::Cmd::raw(cmd).copy_image(c.src, hal::Layout::General, c.dst, hal::Layout::General, &[region]);
+                        });
+                    }
+                }
+                im.one_shot(|cmd| {
+                    let any = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[any], &[]);
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(texture, hal::Layout::General, dst, &[whole(&pool)]);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+                assert_eq!(stored_at.iter().zip(dst_at.iter()).filter(|(a, b)| a != b).count(), 0, "words of the texture changed, out {out}");
+                assert!(im.placed.get(&view) == Some(&(pool, texture)), "still tied, out {out}");
+            }
+        });
+    }
+
     /// The other way, for the video memory limit: an array and a volume small enough for a slab's
     /// free room, which is video memory, are in system memory after it with every texel, their
     /// blocks written through views and their age as they were; one used lately stays.
