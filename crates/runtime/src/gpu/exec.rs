@@ -925,10 +925,11 @@ pub fn import_diag(guest: u64) -> String {
         .filter(|d| d.span.start <= page && page < d.span.end)
         .map(|d| format!("{:#x}..{:#x} born flip {} held {} dev {:#x}", d.span.start, d.span.end, d.span.born, d.held, hal::buffer_address(d.span.buffer) + (page - d.span.start)))
         .collect();
-    let entry = super::pagetable::read_entry(page);
+    // (The entry as last written: in play, a copy from the GPU waits behind its batches.)
+    let entry = super::pagetable::written_entry(page);
     format!(
-        "page {page:#x}: page-table entry {}; live imports [{}]; dropped imports [{}]; GPU-written mark {}; span generation {}",
-        entry.map_or("unread".to_string(), |e| format!("{e:#x}")),
+        "page {page:#x}: page-table entry as last written {}; live imports [{}]; dropped imports [{}]; GPU-written mark {}; span generation {}",
+        entry.map_or("not kept".to_string(), |e| format!("{e:#x}")),
         live.join("; "),
         dead.join("; "),
         super::fe2::gpu_pages(page, page + super::resident::PAGE),

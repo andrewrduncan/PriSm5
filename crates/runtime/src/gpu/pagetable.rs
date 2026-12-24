@@ -888,6 +888,21 @@ fn a_lost_tree_begins_512_kib_before_its_last_read() {
     assert_eq!((lost_tree(0), lost_tree(0xc0)), (None, None));
 }
 
+/// The CPU's copy answers for pages of the span by page, and nothing outside it (`written_entry`:
+/// in play no entry is copied from the GPU, whose copy can wait behind a batch of seconds).
+#[test]
+fn written_entries_by_page_within_the_span() {
+    let mut entries = vec![0u64; 4];
+    entries[2] = 0xabc0_0003;
+    let page = 1u64 << PT_PAGE_SHIFT;
+    assert_eq!(entry_of(&entries, PT_BASE + 2 * page), Some(0xabc0_0003));
+    assert_eq!(entry_of(&entries, PT_BASE + 2 * page + page - 1), Some(0xabc0_0003));
+    assert_eq!(entry_of(&entries, PT_BASE + page), Some(0));
+    assert_eq!(entry_of(&entries, PT_BASE + 9 * page), None, "past the copy kept so far");
+    assert_eq!(entry_of(&entries, PT_BASE.wrapping_sub(page)), None, "below the span");
+    assert_eq!(entry_of(&entries, PT_END), None, "above the span");
+}
+
 /// What happened to the memory of `lost_tree`, and what is there now.
 fn lost_tree_line(last: u64) -> String {
     let Some(t) = lost_tree(last) else { return String::new() };
@@ -895,8 +910,8 @@ fn lost_tree_line(last: u64) -> String {
     // (Its first words tell a tree from memory the title gave something else; the entry, whether
     // the GPU reads that same memory.)
     let words = peek_words(t).map_or("not readable".into(), |w| w.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" "));
-    let entry = read_entry(t).map_or("none".into(), |e| format!("{e:#x}"));
-    format!("; a tree may have begun at {t:#x} (now {now}, its entry {entry}, its words {words}): {}", crate::hle::libs::ampr::history::of(t))
+    let entry = written_entry(t).map_or("not kept".into(), |e| format!("{e:#x}"));
+    format!("; a tree may have begun at {t:#x} (now {now}, its entry as last written {entry}, its words {words}): {}", crate::hle::libs::ampr::history::of(t))
 }
 
 /// The 16 dwords at `a`, None where it cannot be read (no fault: the title may unmap it now).
@@ -1048,7 +1063,7 @@ fn page_in(addresses: Vec<u64>) {
         PAGED_IN.fetch_add(bytes, Ordering::Relaxed);
         static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
         if LOGGED[what as usize].fetch_add(1, Ordering::Relaxed) < 16 {
-            let entry = if what == super::exec::Missed::Window { read_entry(at) } else { None };
+            let entry = if what == super::exec::Missed::Window { written_entry(at) } else { None };
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
     }
@@ -1078,13 +1093,48 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
         hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at + page * 8, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
-        let ok = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
+        if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_err() {
+            hal::destroy_fence(fence);
+            hal::destroy_cmd_pool(pool);
+            hal::free_buffer(hb, hm);
+            return None;
+        }
+        // (Past the wait's limit the copy may still be queued behind a long batch: its command
+        // buffer, fence and buffer stay alive, left, and are never touched again. Destroyed then,
+        // the queue's submit thread met them freed and the driver took the process down: a batch
+        // of 2,091 ms against a limit of 2,000, Ratchet & Clank, 2026-12-24.)
+        if hal::wait_fence_done(fence, 2_000_000_000).is_err() {
+            if READS_LEFT.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::warn!("gpu: guest page table: a read of an entry did not complete in 2 s (a long batch ahead of it): its command buffer, fence and buffer are left alive (counted in the status line)");
+            }
+            return None;
+        }
         let v = std::ptr::read_volatile(hp as *const u64);
         hal::destroy_fence(fence);
         hal::destroy_cmd_pool(pool);
         hal::free_buffer(hb, hm);
-        ok.then_some(v)
+        Some(v)
     }
+}
+
+/// Reads of an entry (`read_entry`) whose copy did not complete within the wait: their objects
+/// are left alive.
+static READS_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// The table's entry for guest page `guest` as the runtime last wrote it (its copy on the CPU,
+/// `ENTRIES`, kept for the table's span; None outside it, or before the first update). Reads
+/// nothing on the GPU: for log lines in play, where `read_entry`'s synchronous copy waits behind
+/// the GPU's batches.
+pub fn written_entry(guest: u64) -> Option<u64> {
+    entry_of(&ENTRIES.lock(), guest)
+}
+
+/// Entry `guest` of `entries` (the CPU's copy of the span's entries).
+fn entry_of(entries: &[u64], guest: u64) -> Option<u64> {
+    if !(PT_BASE..PT_END).contains(&guest) {
+        return None;
+    }
+    entries.get(((guest - PT_BASE) >> PT_PAGE_SHIFT) as usize).copied()
 }
 
 /// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
@@ -1191,15 +1241,16 @@ pub fn status() -> String {
     }
     let (n, last) = misses();
     let paged = PAGED_IN.load(Ordering::Relaxed) >> 20;
+    let left = READS_LEFT.load(Ordering::Relaxed);
     let why = if n > 0 {
-        let e = read_entry(last).map_or("unread".to_string(), |v| format!("{v:#x}"));
+        let e = written_entry(last).map_or("not kept".to_string(), |v| format!("{v:#x}"));
         let w = super::exec::window_of(last).map_or("none".to_string(), |(a, b, va)| format!("{a:#x}..{b:#x} at {va:#x}"));
-        format!(" (its entry now {e}, import window {w})")
+        format!(" (its entry as last written {e}, import window {w})")
     } else {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
