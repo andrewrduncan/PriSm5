@@ -2829,6 +2829,7 @@ fn a_missed_page_says_why_it_cannot_be_imported() {
 pub(super) fn import_missed(a: u64) -> (Missed, u64) {
     const STEP: u64 = 2 << 20;
     if window_of(a).is_some() {
+        table_blocks().note(a);
         return (Missed::Window, 0);
     }
     let Some(why) = crate::mem::mapping_read().find(a).map(|v| missed_unusable(v.kind, v.prot)) else { return (Missed::Unmapped, 0) };
@@ -2837,6 +2838,7 @@ pub(super) fn import_missed(a: u64) -> (Missed, u64) {
     }
     let lo = a & !(STEP - 1);
     let Some((s, e, _)) = mapping_run(a, lo, lo + STEP) else { return (Missed::Unmapped, 0) };
+    table_blocks().note(a);
     if e > s && import_span(s, e - s).is_some() { (Missed::Imported, e - s) } else { (Missed::Failed, 0) }
 }
 
@@ -3191,7 +3193,12 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
             // use, as after a failed re-import. Until 2026-11-22 every dropped window was imported
             // again at once, the old and the new pinned together at a level load: ~12 GB here for
             // a moment, more than a 16 GB PC's graphics share of memory.)
-            if (!remapped || reimport_cold_on()) && window_cold(r.start, r.end, cold_flips, oldest_open) {
+            // (Not one that programs read through the table: no use of theirs is seen, and until a read
+            // had missed and its window was back they read 0. The eviction drops it all the same.)
+            let cold = (!remapped || reimport_cold_on()) && window_cold(r.start, r.end, cold_flips, oldest_open);
+            if cold && remapped && read_through_table(r.start, r.end) {
+                TABLE_KEPT.fetch_add(1, Ordering::Relaxed);
+            } else if cold {
                 if remapped {
                     REIMPORTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4200,6 +4207,75 @@ fn reimport_cold_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_REIMPORT_COLD").ok().as_deref() != Some("0"))
 }
 
+/// Buffers read through the guest page table whose memory from the base on was in an import window
+/// as their command was recorded, and those for which there was none (status line).
+static TABLE_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Windows imported again right after a remap though no binding had used them lately, for the reads
+/// through the page table that missed there once (`read_through_table`).
+static TABLE_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Status line of both.
+pub(super) fn table_windows_line() -> String {
+    let n = |x: &AtomicU64| x.load(Ordering::Relaxed);
+    if n(&TABLE_WINDOWS[0]) + n(&TABLE_WINDOWS[1]) + n(&TABLE_KEPT) == 0 {
+        return String::new();
+    }
+    format!(
+        "    buffers read through the page table: {} recorded with their memory in an import window, {} without one; windows imported again after a remap for such reads alone {}\n",
+        n(&TABLE_WINDOWS[0]),
+        n(&TABLE_WINDOWS[1]),
+        n(&TABLE_KEPT)
+    )
+}
+
+/// The guest's memory by 2 MiB blocks: those where a program's read through the guest page table
+/// missed. Such reads leave no use behind (`WIN_USE` has the bindings'), so without this a window
+/// only they go to always looks unused.
+struct TableBlocks(Box<[AtomicU64]>);
+
+impl TableBlocks {
+    const SHIFT: u32 = 21;
+
+    fn new() -> TableBlocks {
+        TableBlocks((0..(crate::mem::GUEST_END >> Self::SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    }
+
+    fn note(&self, a: u64) {
+        let b = a >> Self::SHIFT;
+        if let Some(w) = self.0.get((b / 64) as usize) {
+            w.fetch_or(1 << (b % 64), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a block of [start, end) is noted.
+    fn any(&self, start: u64, end: u64) -> bool {
+        end > start && (start >> Self::SHIFT..=(end - 1) >> Self::SHIFT).any(|b| self.0.get((b / 64) as usize).is_some_and(|w| w.load(Ordering::Relaxed) >> (b % 64) & 1 != 0))
+    }
+}
+
+fn table_blocks() -> &'static TableBlocks {
+    static B: std::sync::OnceLock<TableBlocks> = std::sync::OnceLock::new();
+    B.get_or_init(TableBlocks::new)
+}
+
+/// Whether programs read [start, end) through the guest page table, as far as it was ever missed.
+fn read_through_table(start: u64, end: u64) -> bool {
+    table_blocks().any(start, end)
+}
+
+#[cfg(test)]
+#[test]
+fn a_missed_read_marks_its_block_and_no_other() {
+    let t = TableBlocks::new();
+    t.note(0x802_d22a_9500);
+    assert!(t.any(0x802_d200_0000, 0x802_d240_0000) && t.any(0x802_d22a_0000, 0x802_d22b_0000));
+    assert!(t.any(0x802_d200_0000, 0x802_d220_0001), "its block's first byte");
+    assert!(!t.any(0x802_d200_0000, 0x802_d220_0000) && !t.any(0x802_d240_0000, 0x802_d280_0000), "beside it");
+    assert!(!t.any(0x802_d22a_9500, 0x802_d22a_9500), "an empty range");
+    t.note(u64::MAX);
+    assert!(!t.any(crate::mem::GUEST_END, u64::MAX), "outside the guest's memory nothing is kept");
+}
+
 /// Whether every import window over [start, end) went unused for `flips` flips (`WIN_USE`) and
 /// by every batch still open: its last use's SPAN_GEN (`WIN_GEN`) older than the oldest open
 /// batch's beginning (`oldest_open`, `oldest_open_gen`): flips alone missed a batch held open
@@ -4566,7 +4642,9 @@ fn evict_cold_imports() {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
-    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
+    // (Age alone does not drop what programs read through the page table; want of memory does.)
+    let read = |s: &Span| trimming && read_through_table(s.start, s.end);
+    let droppable = |s: &Span, flips: u32| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !read(s) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b);
     // By what dropping frees (`chunks_to_drop`). When the coldest (`flips`) free less than wanted,
     // the less cold go too, down to `EVICT_MIN_FLIPS`; ageing takes `TRIM_PASS` a pass.
     let by_chunk = |g: &[Span], chunks: &HashMap<(u64, hal::Buffer), Vec<(u64, u64)>>| {
@@ -27362,7 +27440,21 @@ impl Exec {
                             // (The CP-write wait over what the guest has mapped of it, R2: a table's
                             // declared range is gigabytes, its memory megabytes.)
                             #[cfg(not(gpu_metal))]
-                            let size = super::holes::mapped_extent(v.base, size, maps_generation());
+                            let size = {
+                                // (Its memory from the base to the first hole, as a binding of it has:
+                                // imported before this command, and in use. Left to the reads that miss
+                                // (`import_missed`), a table no command binds went at each change of
+                                // the title's mappings and as unused after a minute, and read 0 until a
+                                // flip or more later: people gone or drawn out to the origin.)
+                                if size > 0 {
+                                    let end = v.base.saturating_add(size);
+                                    let end = mapped_short(v.base, end).map_or(end, |e| e.unwrap_or(v.base));
+                                    if end > v.base {
+                                        TABLE_WINDOWS[span(v.base, end - v.base).is_none() as usize].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                super::holes::mapped_extent(v.base, size, maps_generation())
+                            };
                             let ai = addr_at + (rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS * i as u32) as usize;
                             p.sgpr_data[ai..ai + 4].copy_from_slice(&v.raw);
                             let range = (v.base, size);
