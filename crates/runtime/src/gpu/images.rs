@@ -5934,7 +5934,7 @@ fn refresh_causes() -> String {
         .filter(|(_, c)| c[0].load(Relaxed) > 0)
         .map(|(n, c)| format!("{n} {} ({} for nothing, {} ms)", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed) / 1_000_000))
         .collect();
-    format!("; re-uploads after the lock by cause: {}", v.join(", "))
+    format!("; re-uploads after the lock by cause: {}", v.join(", ")) + &remap_sizes()
 }
 
 /// `DS_ZERO_CENSUS=1` (diagnosis): re-uploaded (mip, layer)s by cause (0 none,
@@ -10832,20 +10832,55 @@ struct RefreshJob {
 struct RefreshWait {
     done: Mutex<bool>,
     cv: parking_lot::Condvar,
-    /// Run by a background worker (`remap_async`): bindings meanwhile use
-    /// the image as it is, without waiting.
+    /// Run by a background worker (`remap_background`): draws meanwhile use
+    /// the image as it is, without waiting; dispatches wait (`waits_for`).
     background: bool,
 }
 
-/// Re-uploads after mapping changes (the title's texture streaming
-/// committing or decommitting pages under a texture) prepared and recorded
-/// by background workers, bindings meanwhile sampling the image as it was
-/// (`DS_REMAP_ASYNC=0`: by the binding thread after its lock, as other
-/// re-uploads, the bindings waiting for them). Their number grows with the
-/// title's mapping fragmentation over a session.
-fn remap_async() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_REMAP_ASYNC").ok().as_deref() != Some("0"))
+/// Whether the re-upload of a texture of `n` guest bytes after a mapping change (the title's
+/// texture streaming committing or decommitting pages under it) is left to a background worker,
+/// draws meanwhile sampling the image as it was. That image holds what lay at the address before,
+/// another texture as often as not, and what is made from it once stays wrong (a letter copied
+/// into an atlas). So only large ones are, and dispatches wait for those too (`waits_for`); all
+/// others are uploaded before the work that binds them, as after CPU writes.
+/// `DS_REMAP_ASYNC=0`: none in the background, `1`: all, and nothing waits (to compare).
+fn remap_background(n: u64) -> bool {
+    match remap_async() {
+        Some(all) => all,
+        None => n > REMAP_IN_ORDER && !REFRESH_KEEPS.with(|k| k.get()),
+    }
+}
+
+const REMAP_IN_ORDER: u64 = 4 << 20;
+
+fn remap_async() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_REMAP_ASYNC").ok().map(|v| v != "0"))
+}
+
+/// Re-uploads after mapping changes by guest size (up to 64 KiB, 256 KiB, 1, 4, 16 MiB, more):
+/// [count, bytes, ns, longest ns].
+static REMAP_SIZES: [[std::sync::atomic::AtomicU64; 4]; 6] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 6];
+
+fn remap_size_class(n: u64) -> usize {
+    [64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20].iter().position(|&m| n <= m).unwrap_or(5)
+}
+
+fn note_remap_size(n: u64, ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = &REMAP_SIZES[remap_size_class(n)];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(n, Relaxed);
+    c[2].fetch_add(ns, Relaxed);
+    c[3].fetch_max(ns, Relaxed);
+}
+
+fn remap_sizes() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let names = ["to 64 KiB", "to 256 KiB", "to 1 MiB", "to 4 MiB", "to 16 MiB", "larger"];
+    let v: Vec<String> = names.iter().zip(&REMAP_SIZES).filter(|(_, c)| c[0].load(Relaxed) > 0)
+        .map(|(n, c)| format!("{n} {} ({} KiB, {} us, longest {} us)", c[0].load(Relaxed), c[1].load(Relaxed) >> 10, c[2].load(Relaxed) / 1000, c[3].load(Relaxed) / 1000)).collect();
+    if v.is_empty() { String::new() } else { format!("; re-uploads after mapping changes by size: {}", v.join(", ")) }
 }
 
 fn remap_supersede() -> bool {
@@ -10863,6 +10898,29 @@ fn merge_remap_parts(older: &mut Option<Vec<(u64, u64)>>, newer: Option<Vec<(u64
         (Some(old), Some(new)) => old.extend(new),
         _ => *older = None,
     }
+}
+
+#[test]
+fn small_textures_are_uploaded_in_order_after_a_mapping_change() {
+    if remap_async().is_some() {
+        return;
+    }
+    let bg = |keeps: bool, n: u64| {
+        REFRESH_KEEPS.with(|k| k.set(keeps));
+        let b = remap_background(n);
+        REFRESH_KEEPS.with(|k| k.set(false));
+        b
+    };
+    assert!(!bg(false, 4096) && !bg(false, REMAP_IN_ORDER) && bg(false, REMAP_IN_ORDER + 1));
+    assert!(!bg(true, REMAP_IN_ORDER + 1), "a dispatch");
+    let (own, back) = (RefreshWait::default(), RefreshWait { background: true, ..Default::default() });
+    assert!(!waits_for(&own) && !waits_for(&back), "outside a stage's binding");
+    defer_refreshes(false);
+    assert!(waits_for(&own) && !waits_for(&back), "a draw");
+    defer_refreshes(true);
+    assert!(waits_for(&own) && waits_for(&back), "a dispatch");
+    finish_refreshes().unwrap();
+    assert!(!waits_for(&own));
 }
 
 #[test]
@@ -10993,6 +11051,8 @@ thread_local! {
     /// This thread's refreshes may leave their re-uploads to
     /// `finish_refreshes` (`Exec::bind_stage`).
     static REFRESH_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread binds for a dispatch (`background_waits`).
+    static REFRESH_KEEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Re-uploads this thread left for after the lock.
     static REFRESH_JOBS: std::cell::RefCell<Vec<RefreshJob>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Deferred re-uploads (another thread's, or its own) of textures this
@@ -11028,8 +11088,18 @@ fn reupload_on_cpu(key: &ImageKey, t: &Tsharp) -> bool {
 /// Lets this thread's texture refreshes leave their re-uploads to
 /// `finish_refreshes` (`Exec::bind_stage`, around its lock for a stage's
 /// images).
-pub fn defer_refreshes() {
+///
+/// `keeps`: the stage is a dispatch, whose results may stay for good (a title copies a new small
+/// texture into an atlas once): it waits for the background's re-uploads too (`remap_background`).
+pub fn defer_refreshes(keeps: bool) {
     REFRESH_DEFER.with(|d| d.set(true));
+    REFRESH_KEEPS.with(|d| d.set(keeps));
+}
+
+/// Whether a binding on this thread waits for the re-upload `w` another left for after the lock:
+/// a draw does not for one in the background (`remap_background`), a dispatch does.
+fn waits_for(w: &RefreshWait) -> bool {
+    REFRESH_DEFER.with(|d| d.get()) && (!w.background || REFRESH_KEEPS.with(|k| k.get()) && remap_async() != Some(true))
 }
 
 /// After the lock: this thread's deferred re-uploads (chosen and detiled
@@ -11039,6 +11109,7 @@ pub fn defer_refreshes() {
 pub fn finish_refreshes() -> Result<(), String> {
     use std::sync::atomic::Ordering::Relaxed;
     REFRESH_DEFER.with(|d| d.set(false));
+    REFRESH_KEEPS.with(|d| d.set(false));
     let jobs = REFRESH_JOBS.with(|j| std::mem::take(&mut *j.borrow_mut()));
     let mut err = None;
     for job in jobs {
@@ -11203,6 +11274,9 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
         c[0].fetch_add(1, Relaxed);
         c[1].fetch_add(prepared.as_ref().is_ok_and(|p| p.copy.is_none()) as u64, Relaxed);
         c[2].fetch_add(ns, Relaxed);
+        if job.remap.is_some() {
+            note_remap_size(job.range.1, ns);
+        }
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
     let r = with(|im| {
@@ -14832,7 +14906,7 @@ impl Images {
                 let ts = timed();
                 self.refresh(key, t, frame)?;
                 note_step(0, ts);
-            } else if let Some(w) = wait.filter(|w| !w.background && REFRESH_DEFER.with(|d| d.get())) {
+            } else if let Some(w) = wait.filter(|w| waits_for(w)) {
                 // (Another view of an image whose upload a thread left for
                 // after the lock: waited for as `refresh` does.)
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16414,7 +16488,7 @@ impl Images {
         // A re-upload of it left for after the lock (`RefreshJob`): waited
         // for there; its marks are not taken again meanwhile.
         if let Some(w) = self.refreshing.get(&key) {
-            if !w.background && REFRESH_DEFER.with(|d| d.get()) {
+            if waits_for(w) {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
@@ -16543,7 +16617,7 @@ impl Images {
                     super::track::Why::Remap(rb, rl, op) => Some((rb, rl, op)),
                     _ => None,
                 };
-                let background = remap.is_some() && remap_async();
+                let background = remap.is_some() && remap_background(n);
                 let wait = std::sync::Arc::new(RefreshWait { background, ..Default::default() });
                 self.refreshing.insert(key, wait.clone());
                 REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

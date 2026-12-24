@@ -27851,7 +27851,7 @@ impl Exec {
                 }
             }
         }
-        super::images::defer_refreshes();
+        super::images::defer_refreshes(p.stage == rdna::translate::Stage::Compute);
         let r: Result<(), String> = super::images::with(|im| {
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
