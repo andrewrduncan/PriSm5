@@ -1038,12 +1038,15 @@ fn one_pass_at_a_time() {
 /// Imports what lies at the guest addresses shaders missed.
 fn page_in(addresses: Vec<u64>) {
     let mut room = PAGE_IN_MAX;
+    let mut met = Vec::with_capacity(addresses.len());
     for at in addresses {
         // (What is left is read again, and reported again.)
         if room == 0 {
-            break;
+            met.push((at, None));
+            continue;
         }
         let (what, bytes) = super::exec::import_missed(at);
+        met.push((at, Some((what, bytes))));
         room = room.saturating_sub(bytes);
         PAGED_IN.fetch_add(bytes, Ordering::Relaxed);
         static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -1052,6 +1055,52 @@ fn page_in(addresses: Vec<u64>) {
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
     }
+    note_answers(met);
+}
+
+/// What a slot's address was answered: what became of it and the bytes imported, None where the
+/// flip's room was used up.
+type Answer = Option<(super::exec::Missed, u64)>;
+
+/// The last pass's slots (status), and the answers of all passes: by `Missed`, then those left
+/// for want of room, then the passes.
+static LAST_PASS: parking_lot::Mutex<Vec<(u64, Answer)>> = parking_lot::Mutex::new(Vec::new());
+static ANSWERS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn note_answers(met: Vec<(u64, Answer)>) {
+    for (_, a) in &met {
+        ANSWERS[a.map_or(6, |(what, _)| what as usize)].fetch_add(1, Ordering::Relaxed);
+    }
+    ANSWERS[7].fetch_add(1, Ordering::Relaxed);
+    *LAST_PASS.lock() = met;
+}
+
+/// `note_answers` for the status: every slot of the last pass, by address.
+fn answers_line(mut last: Vec<(u64, Answer)>, n: [u64; 8]) -> String {
+    last.sort_unstable_by_key(|x| x.0);
+    let slots: Vec<String> = last
+        .iter()
+        .map(|(at, a)| match a {
+            Some((what, 0)) => format!("{at:#x} {what:?}"),
+            Some((what, b)) => format!("{at:#x} {what:?} {} KiB", b >> 10),
+            None => format!("{at:#x} left, no room"),
+        })
+        .collect();
+    format!(
+        "    pages read unmapped, answers in {} passes: imported {}, in a window already {}, not mapped {}, reserved {}, no access {}, import failed {}, left for want of room {}; the last pass's {} slots: {}\n",
+        n[7], n[0], n[1], n[2], n[3], n[4], n[5], n[6], last.len(), slots.join(", ")
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn the_status_names_every_slot_of_the_last_pass() {
+    use super::exec::Missed;
+    let l = answers_line(vec![(0x801_0000_2000, None), (0x800_0000_0000, Some((Missed::Reserved, 0))), (0x801_0000_0000, Some((Missed::Imported, 2 << 20)))], [1, 0, 0, 1, 0, 0, 1, 1]);
+    assert!(l.contains("in 1 passes: imported 1,") && l.contains("reserved 1,") && l.contains("want of room 1;"), "{l}");
+    assert!(l.contains("3 slots: 0x80000000000 Reserved, 0x80100000000 Imported 2048 KiB, 0x80100002000 left, no room\n"), "{l}");
+    // (`ANSWERS` counts by the enum's own order.)
+    assert_eq!([Missed::Imported, Missed::Window, Missed::Unmapped, Missed::Reserved, Missed::NoAccess, Missed::Failed].map(|m| m as usize), [0, 1, 2, 3, 4, 5]);
 }
 
 /// Bytes imported for reads that missed (status).
@@ -1233,7 +1282,7 @@ pub fn status() -> String {
         super::fe2::SHARED_CHECKS[0].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
-    )
+    ) + &answers_line(LAST_PASS.lock().clone(), std::array::from_fn(|i| ANSWERS[i].load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]
