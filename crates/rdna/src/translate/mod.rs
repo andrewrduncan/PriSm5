@@ -788,6 +788,17 @@ pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
 pub const PT_MISSES: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
+/// Byte offset into the feedback words of the odd u64 that deals the blocks out to the slots
+/// ([`miss_slot`]): another one each time the runtime takes the slots. By the address's own bits,
+/// two blocks that met in a slot met there for good, and one read a million times a frame hid the
+/// other: a table of addresses not imported yet reads as zeros, the program then reads at those
+/// zeros, and the table's page was never named.
+pub const PT_MISS_MIX: u64 = 16;
+/// Byte offset into the feedback words of a u64 nobody reads: reads below [`PT_MISS_FLOOR`].
+pub const PT_MISS_NONE: u64 = 24;
+/// No title has memory below: a zero base and a 32-bit offset. Such reads are counted, but take no
+/// slot.
+pub const PT_MISS_FLOOR: u64 = 1 << 32;
 /// `Spec::ps_input_addr` beside the register's bits: SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS, so the
 /// front-face input (bit 12) reads 0xFFFFFFFF for a front face and 0 for a back face, rather than
 /// +1.0 and -1.0. Programs test it as an integer then (`v_cmp_eq_u32 0`: back).
@@ -795,6 +806,12 @@ pub const PS_FRONT_FACE_ALL_BITS: u32 = 1 << 30;
 
 /// What a slot is picked by: the address's 64 KiB block.
 pub const PT_MISS_SHIFT: u32 = 16;
+
+/// The slot of a read at `guest` while the feedback words hold `mix` (what `report_miss` computes);
+/// None below [`PT_MISS_FLOOR`].
+pub fn miss_slot(guest: u64, mix: u64) -> Option<u64> {
+    (guest >= PT_MISS_FLOOR).then(|| (guest >> PT_MISS_SHIFT).wrapping_mul(mix) >> (64 - PT_MISS_SLOTS.trailing_zeros()))
+}
 /// Byte offset, from the table's address, of the directory of the guest addresses outside
 /// [PT_BASE, PT_END): per 2 MiB below `PT_SPACE` a u64, the device address of a leaf (512
 /// entries, one per 4 KiB page, as the table's) or 0. Where a title's memory lands is the

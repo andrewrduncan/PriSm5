@@ -24,7 +24,7 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -378,6 +378,8 @@ fn table() -> Option<&'static Table> {
                 }
             };
             unsafe { std::ptr::write_bytes(fptr, 0, FEEDBACK_BYTES as usize) };
+            // SAFETY: host-visible, 8-byte aligned; no shader has the buffer's address yet.
+            unsafe { AtomicU64::from_ptr(fptr.add(PT_MISS_MIX as usize) as *mut u64) }.store(miss_mix(0), Ordering::Relaxed);
             let fva = hal::buffer_address(_fbuf);
             // Cleared once (no page mapped).
             {
@@ -914,9 +916,47 @@ fn words_are_peeked_without_a_fault() {
     assert_eq!(peek_words(0x10), None);
 }
 
+const _: () = assert!(PT_MISS_FLOOR <= crate::mem::GUEST_BASE);
+
+/// How the slots are dealt out after `takes` takes (`PT_MISS_MIX`): odd, its bits spread.
+fn miss_mix(takes: u64) -> u64 {
+    let x = takes.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ x >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ x >> 31) | 1
+}
+
+#[cfg(test)]
+#[test]
+fn no_block_hides_another_ones_missing_page_for_long() {
+    use rdna::translate::miss_slot;
+    // A table of addresses whose page is not imported reads as zeros: reads at zero and an offset
+    // take no slot; those the title only reserved do, and by the address's low bits the table's
+    // first block met them in slot 0 every time.
+    let (table, reserved) = (0x87f_0000_0000u64, 0x800_0000_0000u64);
+    assert_eq!((table >> 16) & 63, (reserved >> 16) & 63);
+    for g in [0, 4, 0x1f_ffe0, 0xffff_ffff] {
+        assert_eq!(miss_slot(g, miss_mix(0)), None, "{g:#x}");
+    }
+    for block in [table, table + 0x1e_0000, table + 0x40_0000, table + 0x7e_2200] {
+        let met = (0..256).filter(|&n| miss_slot(block, miss_mix(n)) == miss_slot(reserved, miss_mix(n))).count();
+        assert!(met < 16, "{block:#x} met in {met} of 256");
+        let run = (0..256u64).fold((0, 0), |(most, now), n| if miss_slot(block, miss_mix(n)) == miss_slot(reserved, miss_mix(n)) { (most.max(now + 1), now + 1) } else { (most, 0) }).0;
+        assert!(run <= 2, "{block:#x} hidden {run} takes on end");
+    }
+    // Every slot is one, and a lone table of 64 blocks fills most of them.
+    let used: std::collections::BTreeSet<u64> = (0..64).filter_map(|b| miss_slot(table + (b << 16), miss_mix(3))).collect();
+    assert!(used.iter().all(|&k| k < PT_MISS_SLOTS) && used.len() > 24, "{}", used.len());
+}
+
 /// The guest addresses read unmapped since the last call, at most one a slot (`PT_MISSES`).
 fn take_misses() -> Vec<u64> {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return Vec::new() };
+    // Dealt out anew for the reads to come (one still running may take a slot of the old deal:
+    // the slots hold whole addresses, so that is as good).
+    static TAKES: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: as below; the shaders only read it.
+    unsafe { AtomicU64::from_ptr(t.feedback.add(PT_MISS_MIX as usize / 4) as *mut u64) }.store(miss_mix(TAKES.fetch_add(1, Ordering::Relaxed) + 1), Ordering::Relaxed);
     (0..PT_MISS_SLOTS as usize)
         .filter_map(|k| {
             // SAFETY: host-visible, 8-byte aligned words the shaders store addresses into.
