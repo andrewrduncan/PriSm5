@@ -516,6 +516,53 @@ struct RunCost {
 /// Splits commands [main_n, n) into `m` chunks of about equal summed cost
 /// (`costs` per command), each of at least `min` commands: the first command
 /// of each chunk. None without costs for all of them.
+/// The main command processor's chunk at its share of a measured run's recording cost
+/// (`weight` times a worker's, as `recording_split` gives it by count): the commands before the
+/// point where that share of the cost is reached, within the counts every chunk needs. None: not
+/// measured. A run whose dear commands come first gave the main command processor all of
+/// them by count while the workers' equal-cost cuts split the rest (NBA 2K27: its pixel
+/// preparations at ~130 us, the workers' at ~11, 2026-12-24).
+/// `DS_PAR_MAIN_COST=0`: the main command processor's chunk of a measured run by command count
+/// again, as before (`cost_main`).
+fn par_main_cost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAR_MAIN_COST").map_or(true, |v| v != "0"))
+}
+
+fn cost_main(costs: &[f32], n: usize, workers: usize, weight: f64, min: usize) -> Option<usize> {
+    let region = costs.get(..n)?;
+    if workers == 0 || region.iter().any(|c| !c.is_finite()) || n < (workers + 1) * min {
+        return None;
+    }
+    let total: f64 = region.iter().map(|&c| c as f64).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let share = total * weight / (weight + workers as f64);
+    let mut acc = 0.0;
+    let mut k = 0;
+    while k < n && acc + region[k] as f64 <= share {
+        acc += region[k] as f64;
+        k += 1;
+    }
+    Some(k.clamp(min, n - workers * min))
+}
+
+#[test]
+fn the_main_chunk_takes_its_share_of_the_cost_not_of_the_count() {
+    // Eight dear commands first, then cheap ones: by count the main chunk (weight 1, 3 workers)
+    // would take 8 of 32, all dear; by cost it takes what a worker's share costs.
+    let mut costs = vec![100.0f32; 8];
+    costs.extend(std::iter::repeat(1.0).take(24));
+    let main = cost_main(&costs, 32, 3, 1.0, 2).unwrap();
+    assert_eq!(main, 2, "two of the dear ones, at the floor of a chunk");
+    // Even costs: the same as by count.
+    assert_eq!(cost_main(&[1.0; 32], 32, 3, 1.0, 2), Some(8));
+    // Not measured, or too short.
+    assert_eq!(cost_main(&[f32::NAN; 32], 32, 3, 1.0, 2), None);
+    assert_eq!(cost_main(&[1.0; 6], 6, 3, 1.0, 2), None);
+}
+
 fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> Option<Vec<usize>> {
     let region = costs.get(main_n..n)?;
     if m < 2 || region.iter().any(|c| !c.is_finite()) || n - main_n < m * min {
@@ -4598,6 +4645,8 @@ impl Cp {
             let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], seen: frame });
             rc.seen = frame;
             if rc.costs.len() == n {
+                // (The main chunk by cost too, unless the run goes whole to the workers.)
+                let main_n = if main_n == 0 || !par_main_cost() { main_n } else { cost_main(&rc.costs, n, m, super::par::main_weight(), chunk_min).unwrap_or(main_n) };
                 cost_firsts(&rc.costs, main_n, n, m, chunk_min)
             } else {
                 None
@@ -4607,6 +4656,8 @@ impl Cp {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
         let firsts: Vec<usize> = costed.unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
+        // (The main chunk ends where the first worker's begins: by cost when measured.)
+        let main_n = firsts.first().copied().unwrap_or(main_n);
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
         // The state at each chunk's start.
         let mut st = self.chunk_state();
