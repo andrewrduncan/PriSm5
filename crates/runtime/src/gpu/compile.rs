@@ -293,7 +293,10 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
         let r = s.regs();
         let p = match r.kind {
             StageKind::Vertex => shaders::prepare_ngg(r),
-            StageKind::Pixel => shaders::prepare_ps(r),
+            // (With the vertex stage's registers beside its own: without them no pixel program that
+            // takes values from its vertex program was made ahead, and the four largest of a match's
+            // load, 18 to 23 s each, were built one after another on the graphics thread, 2026-12-24.)
+            StageKind::Pixel => shaders::prepare_ps(&shaders::WithVertex { ps: r, vs: vs.regs() }),
             StageKind::Compute => return None,
         };
         // (`DS_COMPILE_TRACE=1`: the first stages not prepared and why.)
@@ -307,7 +310,7 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
                 crate::info!("compile ahead: a scanned draw's {:?} stage not prepared: {why}", r.kind);
             }
         }
-        p.ok().filter(|_| !r.missed.load(Ordering::Relaxed))
+        p.ok().filter(|_| !r.missed.load(Ordering::Relaxed) && !vs.regs().missed.load(Ordering::Relaxed))
     };
     let vertex = || match g.base_inst() {
         Some(slot) => shaders::with_base_instance(slot, || prep(vs)),
