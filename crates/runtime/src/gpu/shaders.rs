@@ -613,6 +613,29 @@ fn unregistered_code_size(addr: u64) -> usize {
     n
 }
 
+/// `code_slice`'s words copied by a read that fails instead of faulting where the title unmaps
+/// them meanwhile (None then, as for memory never mapped). For threads that look at programs
+/// beside the title's own (`gpu::precompile`), which no command orders against its unmaps.
+/// (Known rest: a program without a registered size is measured by `unregistered_code_size`,
+/// which reads the live words, each after a readability check. The pre-compile thread only looks
+/// at programs whose shader object was registered just before, with their size; it gets there
+/// only if that registration is gone by the time it looks.)
+fn code_copy(addr: u64) -> Option<Vec<u32>> {
+    let code = code_slice(addr)?;
+    copy_words(addr, code)
+}
+
+/// `words` (the slice at `addr`) copied by a read that fails instead of faulting (one call for
+/// every system); None where not all of it could be read.
+fn copy_words(addr: u64, words: &[u32]) -> Option<Vec<u32>> {
+    use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
+    let mut v = vec![0u32; words.len()];
+    let (len, mut n) = (v.len() * 4, 0usize);
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
+    (ok && n == len).then_some(v)
+}
+
 /// Program words at `addr`: the Agc shader object's code size when known,
 /// else `unregistered_code_size`'s.
 fn code_slice(addr: u64) -> Option<&'static [u32]> {
@@ -7326,15 +7349,16 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
 /// looks at every shader object the title creates, ~40,000 in a session,
 /// and makes pipelines for few).
 pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
+    // (A copy, not the live words: the pre-compile thread hashes programs the title has only just
+    // created, and a title may unmap them meanwhile. Read through the slice, that unmap ended the
+    // session (NBA 2K27, cap-nba2: gpu-precompile6 at the unmapped page, 2026-12-24).)
+    let code = code_copy(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
     if let Some(p) = PROGRAMS.lock().as_ref().and_then(|m| m.get(&addr).map(|p| (p.words, p.hash))) {
-        if let Some(code) = code_slice(addr) {
-            if p.0 <= code.len() && hash_words(&code[..p.0]) == p.1 {
-                return Ok(p.1);
-            }
+        if p.0 <= code.len() && hash_words(&code[..p.0]) == p.1 {
+            return Ok(p.1);
         }
     }
-    let code = code_slice(addr).ok_or_else(|| format!("shader {addr:#x} not mapped"))?;
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
+    let insts = rdna::decode_program(&code).map_err(|e| format!("decode {addr:#x}: {}", e.0))?;
     let last = insts.last().ok_or("empty program")?;
     let words = (last.pc / 4 + last.len as u32) as usize;
     Ok(hash_words(&code[..words.min(code.len())]))
@@ -9019,5 +9043,21 @@ mod front_face_tests {
         assert!(marked(0x1702, 1 << 24));
         assert!(!marked(0x1702, 0));
         assert!(!marked(0x0702, 1 << 24), "the input isn't read");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod code_copy_tests {
+    /// Program words unmapped between the look and the copy: the copy fails, the thread lives.
+    #[test]
+    fn words_unmapped_before_their_copy_are_refused_not_faulted_on() {
+        let page = 4096usize;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED);
+        let words: &'static [u32] = unsafe { std::slice::from_raw_parts_mut(p.cast::<u32>(), 16) };
+        unsafe { std::ptr::copy_nonoverlapping([0xBF81_0000u32; 16].as_ptr(), p.cast::<u32>(), 16) };
+        assert_eq!(super::copy_words(p as u64, words).as_deref(), Some(&[0xBF81_0000u32; 16][..]));
+        assert_eq!(unsafe { libc::munmap(p, page) }, 0);
+        assert_eq!(super::copy_words(p as u64, words), None);
     }
 }
