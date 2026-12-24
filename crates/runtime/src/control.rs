@@ -88,7 +88,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "progs", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -591,6 +591,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 {
                     Err("gpucapture is Metal-only".into())
                 }
+            }
+            "progs" => {
+                // Diagnosis (`DS_PROG_CENSUS=1`): `progs` logs every program that issued a command
+                // since `progs reset`, by code hash (`gpu::proglist`).
+                match parts.next() {
+                    Some("reset") => gpu::proglist::reset(),
+                    _ => info!("programs at flip {flip}: {}", gpu::proglist::report()),
+                }
+                Ok(())
             }
             "vslist" => {
                 // Diagnosis: `vslist [seconds]`: the vertex shaders drawn over the next seconds

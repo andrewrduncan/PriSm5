@@ -15290,6 +15290,7 @@ fn pass_census_lines() -> String {
 
 /// A command of program key (a, b) by class `class` took `ns`.
 pub(super) fn prog_note(class: u8, a: u64, b: u64, ns: u64) {
+    super::proglist::note(a, b);
     let epoch = PROG_GEN.load(Ordering::Relaxed);
     PROG_LOCAL.with(|l| {
         let mut l = l.borrow_mut();

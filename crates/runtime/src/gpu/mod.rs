@@ -3099,6 +3099,7 @@ pub mod present;
 #[cfg(gpu_metal)]
 mod present_metal;
 pub(crate) mod dmempool;
+pub(crate) mod proglist;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod drawcensus;
