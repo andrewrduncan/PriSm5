@@ -184,6 +184,9 @@ pub struct Shot {
 }
 
 pub struct App {
+    /// The mouse pointer is hidden: the controller was used since the mouse last moved
+    /// (`pointer_hidden`).
+    pointer_hidden: bool,
     pub(crate) paths: Paths,
     pub(crate) cfg: Config,
     pub(crate) games: Vec<Game>,
@@ -285,6 +288,7 @@ impl App {
             list_top: 0,
             return_row: None,
             fade_from: None,
+            pointer_hidden: false,
             fade_since: Instant::now(),
             pad,
             running: None,
@@ -792,6 +796,12 @@ impl App {
     }
 }
 
+/// Whether the mouse pointer is hidden after a frame: `was` before it, the controller `pad` used
+/// in it, the `mouse` moved, clicked or scrolled in it (the mouse wins: it is in the hand).
+fn pointer_hidden(was: bool, pad: bool, mouse: bool) -> bool {
+    !mouse && (was || pad)
+}
+
 impl eframe::App for App {
     /// A conversion under way is stopped and waited for, so its partial `.zar` is removed rather
     /// than left in the games folder; an install is cancelled (and removed); a preparation is asked
@@ -844,6 +854,13 @@ impl eframe::App for App {
         self.focused |= focused;
         if self.focused && !focused {
             actions.clear();
+        }
+        // The controller hides the mouse pointer; the mouse moving (or clicking, or scrolling)
+        // brings it back.
+        let mouse = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed() || i.smooth_scroll_delta != egui::Vec2::ZERO);
+        self.pointer_hidden = pointer_hidden(self.pointer_hidden, !actions.is_empty(), mouse);
+        if self.pointer_hidden {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         actions.extend(self.keyboard(&ctx));
         for a in actions {
@@ -1490,4 +1507,18 @@ fn come_forward(ctx: &egui::Context) {
         }
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::pointer_hidden;
+
+    #[test]
+    fn the_controller_hides_the_pointer_until_the_mouse_moves() {
+        assert!(!pointer_hidden(false, false, false), "shown at the start");
+        assert!(pointer_hidden(false, true, false), "a controller press hides it");
+        assert!(pointer_hidden(true, false, false), "and it stays hidden");
+        assert!(!pointer_hidden(true, false, true), "the mouse brings it back");
+        assert!(!pointer_hidden(false, true, true), "both in one frame: the mouse wins");
+    }
 }

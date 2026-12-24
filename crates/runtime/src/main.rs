@@ -15,6 +15,7 @@ mod log;
 mod runs;
 mod ehframe;
 mod control;
+mod cursor;
 mod achievements;
 mod audio;
 mod moviesync;
