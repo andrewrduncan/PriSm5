@@ -7766,9 +7766,43 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// lists that were not pure, by reason [mid-batch write-backs, CP writes,
 /// waited CP writes, timestamps, shadow copies in, shadow merges, fills,
 /// fast clears, home write-backs, completion actions, promises, mirror
-/// mode's work, held, past a wait or segment stamps], then [parts checked,
-/// pure parts].
-pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// mode's work, held, past a wait or segment stamps, a flush of the title's
+/// still wanted at the close], then [parts checked, pure parts].
+pub static SEAM_BLOCK: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// What keeps a parallel run's part, recorded into lists, from being pure (`SEAM_BLOCK`'s
+/// index): `o` its batch's ops, `scatters_before` mid-batch write-backs, `rest` [completion
+/// actions or a fallback, promises, mirror mode's work, held / past a wait / segment stamps],
+/// `barrier_wanted` a partial flush or cache action of the title met after the part's last
+/// command (the barrier it asks for is the next part's leading one, which a seam between pure
+/// parts cuts: with `tune gfx_handshakes` a graphics run holds the title's flushes).
+fn part_blocks(o: &[u64; OPS], scatters_before: u64, rest: [bool; 4], barrier_wanted: bool) -> [bool; 14] {
+    [
+        scatters_before != 0,
+        o[OP_CP_WRITES] != 0,
+        o[OP_CP_WRITES_WAITED] != 0,
+        o[OP_TIMESTAMPS] != 0,
+        o[OP_SHADOWS_IN] != 0,
+        o[OP_MERGES] != 0,
+        o[OP_FILLS] != 0,
+        o[OP_FAST_CLEARS] != 0,
+        o[OP_WRITE_BACK_BYTES] != 0,
+        rest[0],
+        rest[1],
+        rest[2],
+        rest[3],
+        barrier_wanted,
+    ]
+}
+
+#[test]
+fn a_part_ending_on_a_title_flush_is_not_pure() {
+    let quiet = [0u64; OPS];
+    assert!(!part_blocks(&quiet, 0, [false; 4], false).iter().any(|&b| b), "a quiet part is pure");
+    let b = part_blocks(&quiet, 0, [false; 4], true);
+    assert!(b.iter().any(|&b| b), "the next part's leading barrier is the flush's: it may not be cut");
+    assert!(b[13]);
+}
 /// Consecutive parts of one run in a fused group left apart (`seamless_replay`):
 /// [the earlier impure, the later impure, the later's leading barrier not
 /// marked, the earlier keeps its write-back (no later one in the group)].
@@ -7922,9 +7956,10 @@ pub(crate) mod replay_completion {
 
 /// Whether a batch's first barrier may be marked for cutting at a seam. Not where it also stands
 /// for one the title asked for (`barrier_wanted`): a compute queue's run holds the title's flushes,
-/// and one between two of its chunks is the first thing in the later chunk (`cp`'s `par_event`; it
-/// ends a run on the graphics queue, where what sets `barrier_wanted` inside one, the title's
-/// timestamps, orders nothing). An indirect dispatch and its clamp rely on it (`clamp_place`).
+/// and one between two of its chunks is the first thing in the later chunk (`cp`'s `par_event`). On
+/// the graphics queue (with `tune gfx_handshakes`, which holds the title's flushes in its runs) a
+/// part whose last packets set `barrier_wanted` is not pure (`part_blocks`), so no seam cuts the
+/// next part's leading barrier there. An indirect dispatch and its clamp rely on it (`clamp_place`).
 /// Compute workers record into lists only with `DS_RECORD_DEFER`'s bit 8, off by default.
 fn lead_may_be_cut(compute_queue: bool, wanted: bool) -> bool {
     !(compute_queue && wanted)
@@ -20526,30 +20561,21 @@ impl Exec {
         if self.batch_lists && self.fe2_run.0 != 0 {
             let o = &self.ops;
             // (What keeps it from being pure, by `SEAM_BLOCK`'s index.)
-            let block = [
-                scatters_before != 0,
-                o[OP_CP_WRITES] != 0,
-                o[OP_CP_WRITES_WAITED] != 0,
-                o[OP_TIMESTAMPS] != 0,
-                o[OP_SHADOWS_IN] != 0,
-                o[OP_MERGES] != 0,
-                o[OP_FILLS] != 0,
-                o[OP_FAST_CLEARS] != 0,
-                o[OP_WRITE_BACK_BYTES] != 0,
-                !self.actions.is_empty() || self.fallback.is_some(),
-                !self.pending_promises.is_empty(),
-                !self.mm_cp.is_empty() || !self.owned.is_empty(),
-                self.held || self.past || seg_stamps(),
-            ];
+            let block = part_blocks(
+                o,
+                scatters_before,
+                [!self.actions.is_empty() || self.fallback.is_some(), !self.pending_promises.is_empty(), !self.mm_cp.is_empty() || !self.owned.is_empty(), self.held || self.past || seg_stamps()],
+                self.barrier_wanted,
+            );
             let pure = !block.iter().any(|&b| b);
-            SEAM_BLOCK[13].fetch_add(1, Ordering::Relaxed);
+            SEAM_BLOCK[14].fetch_add(1, Ordering::Relaxed);
             for (k, &b) in block.iter().enumerate() {
                 if b {
                     SEAM_BLOCK[k].fetch_add(1, Ordering::Relaxed);
                 }
             }
             if pure {
-                SEAM_BLOCK[14].fetch_add(1, Ordering::Relaxed);
+                SEAM_BLOCK[15].fetch_add(1, Ordering::Relaxed);
             }
             super::defer::set_part(self.fe2_run.0, pure);
         }
@@ -31646,7 +31672,7 @@ pub fn status() -> String {
             RUN_HOLDS[1].load(Ordering::Relaxed) / 1000
         )
         + &format!(
-            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
+            "    seamless chunks: {} fused groups replayed so, {} prologues moved first, {} seams between a run's pure parts, {} write-backs left to a later batch, {} pure batches, {} seams across submissions, {} host barriers of pure parts without a write-back cut outside groups; merged prologues: {} pairs, {} groups' first batches without their leading barrier; held batches waiting on the GPU for an earlier batch's CPU effects: {}; run parts {} checked, {} pure, not pure by (mid-batch write-backs, CP writes, waited CP writes, timestamps, shadows in, merges, fills, fast clears, home write-backs, actions, promises, mirror mode, held/past/stamps, a flush wanted at the close) {:?}; consecutive parts in a fused group left apart by (earlier impure, later impure, later's barrier unmarked, earlier's write-back kept) {:?}; consecutive main-queue parts of one run in one submission {}, in different ones {} (both pure {}, the earlier without a write-back {})\n",
             SEAMS[0].load(Ordering::Relaxed),
             SEAMS[1].load(Ordering::Relaxed),
             SEAMS[2].load(Ordering::Relaxed),
@@ -31657,9 +31683,9 @@ pub fn status() -> String {
             SEAMS[7].load(Ordering::Relaxed),
             SEAMS[8].load(Ordering::Relaxed),
             HELD_CPU_WAITS.load(Ordering::Relaxed),
-            SEAM_BLOCK[13].load(Ordering::Relaxed),
             SEAM_BLOCK[14].load(Ordering::Relaxed),
-            SEAM_BLOCK[..13].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
+            SEAM_BLOCK[15].load(Ordering::Relaxed),
+            SEAM_BLOCK[..14].iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
             SEAM_APART.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
             SEAM_ORDER[0].load(Ordering::Relaxed),
             SEAM_ORDER[1].load(Ordering::Relaxed),
