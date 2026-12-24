@@ -6392,7 +6392,7 @@ pub struct Images {
     loose_fills: super::fx::Map<u64, LooseFill>,
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
-    refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
+    refreshing: Refreshing,
     /// Textures the CPU wrote anew (`Rewrites`).
     rewritten: HashMap<ImageKey, Rewrites>,
     /// Cold uploaded textures out of the cache, their memory purgeable (`DS_PURGEABLE`).
@@ -10838,6 +10838,101 @@ struct RefreshWait {
     background: bool,
 }
 
+/// The uploads left for after the image cache's lock (`Images::refreshing`), with the number of them
+/// a background worker has (`RefreshWait::background`, fixed when one is made): every view lookup
+/// asks whether its image is in a worker's hands (`Images::upload_in_background`), and with none
+/// there the answer is no without a look at each upload (a scan with a hash lookup each, under the
+/// lock, on every lookup: Galactic Racer's dispatches, 2026-12-24).
+#[derive(Default)]
+struct Refreshing {
+    map: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
+    background: usize,
+}
+
+impl Refreshing {
+    #[inline]
+    fn contains_key(&self, k: &ImageKey) -> bool {
+        self.map.contains_key(k)
+    }
+
+    #[inline]
+    fn get(&self, k: &ImageKey) -> Option<&std::sync::Arc<RefreshWait>> {
+        self.map.get(k)
+    }
+
+    fn insert(&mut self, k: ImageKey, w: std::sync::Arc<RefreshWait>) -> Option<std::sync::Arc<RefreshWait>> {
+        self.background += w.background as usize;
+        let old = self.map.insert(k, w);
+        if let Some(o) = &old {
+            self.background -= o.background as usize;
+        }
+        old
+    }
+
+    fn remove(&mut self, k: &ImageKey) -> Option<std::sync::Arc<RefreshWait>> {
+        let old = self.map.remove(k);
+        if let Some(o) = &old {
+            self.background -= o.background as usize;
+        }
+        old
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &ImageKey> {
+        self.map.keys()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&ImageKey, &std::sync::Arc<RefreshWait>)> {
+        self.map.iter()
+    }
+
+    /// How many a background worker has.
+    #[inline]
+    fn in_background(&self) -> usize {
+        self.background
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_kept_count_answers_as_the_scan_of_every_upload() {
+    use std::sync::Arc;
+    let key = |base: u64| ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    // (Keys 0x1000.. stand for images 0..8: the scan's `self.map` lookup.)
+    let image_of = |k: &ImageKey| (k.base >> 12) % 8;
+    let scan = |r: &Refreshing, image: u64| r.iter().any(|(k, w)| w.background && image_of(k) == image);
+    let mut r = Refreshing::default();
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for step in 0..20_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let k = key(0x1000 * (1 + x % 24));
+        match (x >> 8) % 3 {
+            0 => drop(r.remove(&k)),
+            b => drop(r.insert(k, Arc::new(RefreshWait { background: b == 2, ..Default::default() }))),
+        }
+        assert_eq!(r.in_background(), r.iter().filter(|(_, w)| w.background).count(), "step {step}");
+        for image in 0..8 {
+            assert_eq!(r.in_background() != 0 && scan(&r, image), scan(&r, image), "step {step}, image {image}");
+        }
+    }
+    // (All removed: none in the background.)
+    for b in 1..=24 {
+        r.remove(&key(0x1000 * b));
+    }
+    assert_eq!((r.len(), r.in_background(), r.is_empty()), (0, 0, true));
+}
+
 /// Whether the re-upload of a texture of `n` guest bytes after a mapping change (the title's
 /// texture streaming committing or decommitting pages under it) is left to a background worker,
 /// draws meanwhile sampling the image as it was. That image holds what lay at the address before,
@@ -11481,7 +11576,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: Refreshing::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -18286,7 +18381,8 @@ impl Images {
 
     /// Whether `image`'s re-upload is with a background worker (`remap_background`), not recorded yet.
     fn upload_in_background(&self, image: hal::Image) -> bool {
-        self.refreshing.iter().any(|(k, w)| w.background && self.map.get(k).is_some_and(|m| m.image == image))
+        // (None with a worker: no, without looking at each upload.)
+        self.refreshing.in_background() != 0 && self.refreshing.iter().any(|(k, w)| w.background && self.map.get(k).is_some_and(|m| m.image == image))
     }
 
     fn view_full(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
