@@ -15173,7 +15173,8 @@ fn pre_steps_of(steps: &[AtomicU64; 12], what: &str) -> String {
 /// per (executor class, program key) the commands and their time from entry to return,
 /// collected per thread and added every PROG_FLUSH commands; `profile reset` clears it.
 /// Classes: 0 the graphics CP, 1 its parallel workers, 2 queue 0x50, 3 the other compute
-/// queues, 4 queue 0x50's workers, 5 the other compute queues' workers. Keys: a draw's
+/// queues, 4 queue 0x50's workers, 5 the other compute queues' workers, 6 the graphics CP's
+/// draws in its own chunks of parallel runs (0: its serial ones). Keys: a draw's
 /// vertex and pixel programs, a dispatch's program (and 1: indirect).
 static PROG_CENSUS: Mutex<Option<HashMap<(u8, u64, u64), [u64; 2]>>> = Mutex::new(None);
 const PROG_FLUSH: u32 = 256;
@@ -15774,7 +15775,7 @@ fn prog_census_lines() -> String {
     let Some(m) = g.as_ref() else { return String::new() };
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(PROG_FROM.load(Ordering::Relaxed)).max(1) as f64;
     let mut out = String::new();
-    for (c, name) in ["graphics CP", "the graphics CP's workers", "queue 0x50", "other compute queues", "queue 0x50's workers", "other compute queues' workers"].iter().enumerate() {
+    for (c, name) in ["graphics CP (serial; its dispatches all)", "the graphics CP's workers", "queue 0x50", "other compute queues", "queue 0x50's workers", "other compute queues' workers", "graphics CP, draws in its own chunks"].iter().enumerate() {
         let mut v: Vec<(&(u8, u64, u64), &[u64; 2])> = m.iter().filter(|(k, _)| k.0 == c as u8).collect();
         if v.is_empty() {
             continue;

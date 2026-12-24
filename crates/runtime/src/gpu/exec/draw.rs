@@ -2980,7 +2980,12 @@ impl Exec {
         if let Some(t) = t_prog {
             let ps = ((cp.reg(Space::Sh, 0x08) as u64) | ((cp.reg(Space::Sh, 0x09) as u64 & 0xFF) << 32)) << 8;
             let ns = t.elapsed().as_nanos() as u64;
-            super::prog_note(self.prog_class(), shaders::ngg_addr(cp), ps.max(2), ns);
+            // (The graphics CP's own chunks of parallel runs apart from its serial draws: 6.)
+            let class = match self.prog_class() {
+                0 if cp.in_parallel_run() => 6,
+                c => c,
+            };
+            super::prog_note(class, shaders::ngg_addr(cp), ps.max(2), ns);
             let (depth, key) = pass_key(cp);
             super::pass_note(self.prog_class(), depth, key, self.census_kind, ns);
         }
