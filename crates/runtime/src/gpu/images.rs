@@ -221,13 +221,33 @@ static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// thread (`trace clears` lines).
 pub(crate) static CLEAR_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// DS_TRACE_IMAGE=<hex base> (diagnosis): the base whose host images' making,
-/// copies into, overwrites, reloads and drops are logged.
+/// copies into, overwrites, reloads and drops are logged. `w<width>` instead traces every
+/// image of that width (addresses move from run to run; Madden 27's 8000-wide static shadow
+/// map is found as `w8000`).
 fn traced_image(base: u64) -> bool {
-    static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let w = *WATCH.get_or_init(|| std::env::var("DS_TRACE_IMAGE").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    let w = trace_image_watch();
     // `DS_TRACE_IMAGE=overwritten`: the first image uploaded again after a buffer write covered
     // it (addresses move from run to run).
-    w != 0 && base == w || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
+    w != 0 && w & 1 << 63 == 0 && base == w || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
+}
+
+/// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
+fn traced_key(base: u64, width: u32) -> bool {
+    let w = trace_image_watch();
+    traced_image(base) || w & 1 << 63 != 0 && w & 0xffff_ffff == width as u64
+}
+
+/// `DS_TRACE_IMAGE` parsed: a base, or 1 << 63 | width for `w<width>`; 0 off.
+fn trace_image_watch() -> u64 {
+    static WATCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WATCH.get_or_init(|| {
+        let v = std::env::var("DS_TRACE_IMAGE").unwrap_or_default();
+        let v = v.trim();
+        match v.strip_prefix('w') {
+            Some(n) => n.parse::<u64>().map_or(0, |n| 1 << 63 | n),
+            None => u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0),
+        }
+    })
 }
 
 /// `traced_image`'s base under `DS_TRACE_IMAGE=overwritten` (0: none yet).
@@ -398,6 +418,9 @@ impl LooseFill {
 /// same metadata is kept aside in the entry for its use.
 pub fn merge_clear<S: std::hash::BuildHasher>(map: &mut std::collections::HashMap<ImageKey, PendingClear, S>, key: ImageKey, meta: u64, v: Option<u32>, layers: u128) {
     let prev = map.get(&key).copied();
+    if traced_key(key.base, key.width) {
+        trace_image_event(&key, format_args!("fast clear pending: metadata {meta:#x}, value {v:08x?}, layers {layers:#x}"));
+    }
     // (Layers that meet: either clear is the whole image's (0), or their masks overlap. A fill
     // kept aside answers only for the layers it filled: one layer's value must not clear another
     // layer an unknown write reached, the release review of 2026-11-19.)
@@ -12733,7 +12756,7 @@ impl Images {
             if let Some(f) = c.from.filter(|f| !self.meta_now.contains_key(f) && !c.placed && c.scale == 1 && c.tail.is_none() && c.mips == [0] && block_viewable(&c.key) && f.levels == 1 && f.layers == 1 && !self.never_placed.contains(f)) {
                 self.copied.insert(f, Copied { into: c.key, image: c.dst, seq: c.seq, thread: std::thread::current().id(), ticket: super::exec::quiet_ticket() });
             }
-            if traced_image(c.key.base) {
+            if traced_key(c.key.base, c.key.width) {
                 trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
             }
             if let Some(i) = self.map.get_mut(&c.key) {
@@ -12959,7 +12982,7 @@ impl Images {
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst])) { return Vec::new(); }
         for c in &out {
-            if traced_image(c.key.base) {
+            if traced_key(c.key.base, c.key.width) {
                 trace_image_event(&c.key, format_args!("depth copy into it"));
             }
             if let Some(i) = self.map.get_mut(&c.key) {
@@ -13704,7 +13727,7 @@ impl Images {
                     _ => self.meta_told[3] += 1,
                 }
             }
-            if traced_image(k.base) {
+            if traced_key(k.base, k.width) {
                 trace_image_event(k, format_args!("fast clear from metadata {meta:#x} to {clear:08x?}"));
             }
             out.push(FastClear { key: *k, image: img.image, meta, clear, known, kept, layers });
@@ -14055,7 +14078,7 @@ impl Images {
             for &k in &keys {
                 let Some(img) = self.map.get_mut(&k).filter(|i| i.gpu_written) else { continue };
                 let span = img.span;
-                if traced_image(k.base) {
+                if traced_key(k.base, k.width) {
                     trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
                 }
                 // (Every binding of this range a marked one.)
@@ -14715,7 +14738,7 @@ impl Images {
     /// Removes an image from the cache and every index naming it: (the
     /// image to destroy, its bytes, whether GPU-written).
     fn drop_image(&mut self, k: &ImageKey) -> Option<(Evicted, u64, bool)> {
-        if traced_image(k.base) && self.map.contains_key(k) {
+        if traced_key(k.base, k.width) && self.map.contains_key(k) {
             trace_image_event(k, format_args!("dropped"));
         }
         let img = self.map_remove(k)?;
@@ -14815,7 +14838,7 @@ impl Images {
         if !img.overwritten {
             return;
         }
-        if traced_image(k.base) {
+        if traced_key(k.base, k.width) {
             trace_image_event(k, format_args!("overwrite superseded by a whole-surface fast clear"));
         }
         img.overwritten = false;
@@ -14893,7 +14916,7 @@ impl Images {
                 let c = by.entry((k.base, k.width, k.height, format!("{:?}", k.format), site, self.marked_only.contains_key(k))).or_default();
                 *c = [c[0] + 1, img.span];
             }
-            if traced_image(k.base) {
+            if traced_key(k.base, k.width) {
                 trace_image_event(k, format_args!("reloaded in the command stream (overwritten)"));
             }
             self.overwritten_keys.remove(k);
@@ -14938,7 +14961,7 @@ impl Images {
                 }
                 None => false,
             };
-            if traced_image(k.base) {
+            if traced_key(k.base, k.width) {
                 trace_image_event(k, format_args!("{} (overwritten)", if unwritten { "kept: the write-back stored none of its pages" } else { "reloaded from guest memory" }));
             }
             img.overwritten = false;
@@ -15337,7 +15360,7 @@ impl Images {
         // DS_TRACE_IMAGE=<hex base> (diagnosis): each host image made at that base, how
         // (GPU-written target or texture from guest memory) and by which program's binding.
         {
-            if traced_image(key.base) {
+            if traced_key(key.base, key.width) {
                 crate::info!(
                     "images: trace {:#x}: made {}x{}x{} {:?} levels {} ({}, from guest memory {}) at frame {} binding program {:#x} [{}]",
                     key.base, key.width, key.height, key.layers, key.format, key.levels,
@@ -15364,7 +15387,7 @@ impl Images {
             Some(old) => {
                 self.placed.remove(&key);
                 self.copied.remove(&key);
-                if traced_image(key.base) {
+                if traced_key(key.base, key.width) {
                     trace_image_event(&key, format_args!("replaced (the previous image is buried)"));
                 }
                 // Replaced: destroyed once no batch can name it.
@@ -15459,7 +15482,7 @@ impl Images {
             }
             key
         };
-        if traced_image(k.base) {
+        if traced_key(k.base, k.width) {
             // (Once a frame: the frames it is drawn into.)
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
             let f = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
