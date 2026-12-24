@@ -15637,6 +15637,44 @@ impl Images {
         format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", "))
     }
 
+    /// The image cache's long-lived maps by size: one that only grows over a session is a cost
+    /// every lookup or walk pays more of (a title's timer events, a846a3843). A status line.
+    fn maps_line(&self) -> String {
+        let n = [
+            ("images", self.map.len()),
+            ("by base", self.by_base.len()),
+            ("aged", self.aged.len()),
+            ("evicted at", self.evicted_at.len()),
+            ("placed", self.placed.len()),
+            ("copied", self.copied.len()),
+            ("never placed", self.never_placed.len()),
+            ("stencil of", self.stencil_of.len()),
+            ("metadata", self.meta_of.len()),
+            ("native DCC unknown", self.native_dcc_unknown.len()),
+            ("view memo", self.view_memo.len()),
+            ("key memo", self.key_memo.len()),
+            ("pending clears", self.pending_clears.len()),
+            ("shown", self.shown.len()),
+            ("samplers", self.samplers.len()),
+            ("reported", self.reported.len()),
+            ("overwritten", self.overwritten_keys.len()),
+            ("borrowed", self.borrowed.len()),
+            ("card bytes", self.card_bytes.len()),
+            ("marked only", self.marked_only.len()),
+            ("metadata watches", self.meta_watch.len()),
+            ("depth feeds", self.depth_feeds.len()),
+            ("CMASKs", self.cmask_meta.len()),
+            ("CMASKs expanded", self.cmask_expanded.len()),
+            ("zero clears", self.zero_clears.len()),
+            ("loose fills", self.loose_fills.len()),
+            ("refreshing", self.refreshing.len()),
+            ("rewritten", self.rewritten.len()),
+            ("parked", self.parked.len()),
+            ("dummies", self.dummies.len()),
+        ];
+        format!("    the image cache's maps by size (one that only grows is a growing cost): {}\n", n.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "))
+    }
+
     /// `superseded` by images written since (over all of their memory with `whole`), and unused
     /// for `age` flips (`superseded_among`).
     fn superseded_for(&self, frame: u64, age: u64, whole: bool) -> Vec<(u64, ImageKey)> {
@@ -18447,7 +18485,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &self.maps_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
