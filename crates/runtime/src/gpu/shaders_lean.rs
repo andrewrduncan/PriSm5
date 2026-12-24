@@ -772,7 +772,42 @@ pub(super) fn time(k: usize, cycles: u64) {
 }
 
 /// `profile reset`: the cycle sums emptied.
+/// Pixel-stage translations any thread's lane has learned (plan key, template key, resources'
+/// hash), kept only while profiling: a translation missing from one thread's table is told
+/// apart from one no thread has learned yet (the plans and their translations are per thread).
+static KNOWN: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64, u64)>>> = std::sync::Mutex::new(None);
+
+/// Pixel stages, while profiling: [not in this thread's table but learned on another, not
+/// learned on any; learning: taken, no plan on this thread, the plan refused, resources moved
+/// during the preparation, loads that don't compile, already there].
+static MISSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn res_hash(r: &[ResSpec]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    r.hash(&mut h);
+    h.finish()
+}
+
+fn miss_note(k: usize) {
+    MISSES[k].fetch_add(1, Ordering::Relaxed);
+}
+
+fn misses_line() -> String {
+    let m: Vec<u64> = MISSES.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if m.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!(
+        "    pixel translations not in the lane's table (while profiling): learned on another thread {}, on none {}; learning: taken {}, no plan on this thread {}, plan refused {}, resources moved {}, loads not compiled {}, already there {}\n",
+        m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]
+    )
+}
+
 pub fn reset_cycles() {
+    for c in &MISSES {
+        c.store(0, Ordering::Relaxed);
+    }
     for k in &CYCLES {
         for c in k {
             c.store(0, Ordering::Relaxed);
@@ -1040,6 +1075,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         trs.iter().position(|e| e.tkey == tkey && e.resources == *specs)
     };
     let Some(ti) = found_tr else {
+        if stage == Stage::Fragment && super::prep_laps_on() {
+            let k = (plan_key, tkey, res_hash(specs));
+            let known = KNOWN.lock().unwrap().as_ref().is_some_and(|s| s.contains(&k));
+            miss_note(if known { 0 } else { 1 });
+        }
         fail(resources, res_addrs);
         STATS[3].fetch_sub(1, Ordering::Relaxed);
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -1444,27 +1484,40 @@ fn join_items_in(addr: u64, lp: &LeanPlan, nodes: &[(Ptr, Node)], te: &TrEntry, 
 /// for the template and resource specializations, when the translation is the one the full
 /// path finds for that specialization (not a run-time variant standing in for one).
 pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
-    if tkey == 0 || p.tr.spec.resources != spec.resources {
+    let count = spec.stage == Stage::Fragment && super::prep_laps_on();
+    let note = |k: usize| {
+        if count {
+            miss_note(k);
+        }
+    };
+    if tkey == 0 {
         return;
+    }
+    if p.tr.spec.resources != spec.resources {
+        return note(5);
     }
     let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(p.code_hash);
     let s = slot(plan_key);
     let wide_mode = lane_mode();
-    let Some(lp) = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|q| q.key == plan_key && q.wide_mode == wide_mode).cloned())) else { return };
+    let Some(lp) = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|q| q.key == plan_key && q.wide_mode == wide_mode).cloned())) else { return note(3) };
     if !lp.ok {
-        return;
+        return note(4);
     }
     let mut trs = lp.trs.borrow_mut();
     if trs.iter().any(|e| e.tkey == tkey && e.resources == spec.resources) {
-        return;
+        return note(7);
     }
     let loads = {
         let mut nodes = lp.nodes.borrow_mut();
         match compile_loads(&p.tr.plan, &mut nodes) {
             Some(l) => l,
-            None => return,
+            None => return note(6),
         }
     };
+    if count {
+        note(2);
+        KNOWN.lock().unwrap().get_or_insert_with(Default::default).insert((plan_key, tkey, res_hash(&spec.resources)));
+    }
     let e = TrEntry {
         tkey,
         resources: spec.resources.clone(),
@@ -1635,7 +1688,7 @@ pub fn status() -> String {
                 p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
-    let timing = pixel_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
+    let timing = pixel_line() + &misses_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
     if s.iter().all(|&x| x == 0) {
         return timing;
