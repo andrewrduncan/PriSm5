@@ -3618,8 +3618,7 @@ static PS_MEMO_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::at
 /// `tune ps_memo` (#21): the pixel stage bound on `cp` as prepared at an earlier draw of this
 /// thread with the same values in every register the preparation reads (`reg_lists`, the
 /// program's hole bits and the generations of `draw_cache_gens`), if every guest word it read
-/// still holds what it read then and what it could not read still cannot be read
-/// (`words_unchanged`): a title's material data read once while it stays as it is, and read
+/// still holds what it read then (`words_unchanged`, forwarded GPU writes included): a title's material data read once while it stays as it is, and read
 /// again from the first draw after it is written. Else prepared (`prepare`) and kept when its
 /// preparation read no register outside the lists, read nothing unreadable, and depends on no
 /// state but those (no probe, no LOD rotation, a registered program; image tables only with
@@ -3650,7 +3649,8 @@ pub(super) fn ps_memo(cp: &Cp, prepare: impl FnOnce(&DrawStageRegs<'_>) -> Resul
     }
     let p = prepare(&regs)?;
     let tables = p.resources.iter().any(|r| matches!(r, Resolved::ImageTable(_)));
-    if regs.missed.get() || !p.unread.is_empty() || p.tr.spec.probe.is_some() || lod_rotated(&p) || !cacheable_draw_program(&p)
+    // (Flat inputs also depend on the vertex program and its user words: `prep_memo`.)
+    if regs.missed.get() || !p.tr.plan.flats.is_empty() || !p.unread.is_empty() || p.tr.spec.probe.is_some() || lod_rotated(&p) || !cacheable_draw_program(&p)
         || draw_cache_gens(ngg_addr(cp)) != Some(gens)
     {
         PS_MEMO_STATS[5].fetch_add(1, Ordering::Relaxed);
