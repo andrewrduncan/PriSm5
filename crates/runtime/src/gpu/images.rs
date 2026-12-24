@@ -3656,6 +3656,8 @@ fn own_bytes_are_a_lower_bound() {
     // R3's D32S8 target, 384x384: no lower bound from the host's 8 bytes (real: 0x90000), so an
     // image at its real end isn't taken as cut.
     assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), None), None);
+    // A block-compressed one without a T#: only the upper bound.
+    assert_eq!(own_bytes(&k(hal::Format::BC1_RGBA_UNORM_BLOCK, 256, 256), None), None);
     // A T#'s guest size wins.
     assert_eq!(own_bytes(&k(hal::Format::D32_SFLOAT_S8_UINT, 384, 384), Some(0x90000)), Some(0x90000));
 }
