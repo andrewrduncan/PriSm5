@@ -477,6 +477,38 @@ fn note_clear(guest: u64, len: u64) {
     }
 }
 
+/// Diagnosis (`DS_WATCHDOG_PEEK`): the last table update that wrote each 2 MiB block's entries:
+/// its number, the flip, and the last batch completed when it was recorded (it goes out on the
+/// main queue before the next batch, `submit_pending`).
+static LAST_UPDATE: Mutex<Option<std::collections::HashMap<u64, (u64, u64, u64)>>> = Mutex::new(None);
+static UPDATES: AtomicU64 = AtomicU64::new(0);
+
+fn note_update(spans: &[(u64, u64)], done: u64) {
+    if std::env::var_os("DS_WATCHDOG_PEEK").is_none() {
+        return;
+    }
+    let no = UPDATES.fetch_add(1, Ordering::Relaxed) + 1;
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = LAST_UPDATE.lock();
+    let m = g.get_or_insert_with(Default::default);
+    let mut left = 4096;
+    for &(a, b) in spans {
+        let (lo, hi) = (PT_BASE + (a << PT_PAGE_SHIFT), PT_BASE + (b << PT_PAGE_SHIFT));
+        for blk in (lo >> 21)..=((hi - 1) >> 21) {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            m.insert(blk, (no, flip, done));
+        }
+    }
+}
+
+/// The last table update over the 2 MiB block holding `a` (`note_update`).
+pub fn last_update(a: u64) -> String {
+    LAST_UPDATE.lock().as_ref().and_then(|m| m.get(&(a >> 21)).copied()).map_or("none".into(), |(no, flip, done)| format!("update {no} at flip {flip} (batches done then {done}; {} updates so far)", UPDATES.load(Ordering::Relaxed)))
+}
+
 /// The last clear of the 2 MiB block holding `a` (`note_clear`).
 pub fn last_clear(a: u64) -> String {
     LAST_CLEAR.lock().as_ref().and_then(|m| m.get(&(a >> 21)).copied()).map_or("none".into(), |(at, flip, g, n)| format!("{}:{} at flip {flip} over {g:#x}+{n:#x}", at.file(), at.line()))
@@ -816,6 +848,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
             _ => merged.push((a, b)),
         }
     }
+    note_update(&merged, batches);
     let total: u64 = merged.iter().map(|&(a, b)| b - a).sum::<u64>() + others.iter().map(|r| r.n).sum::<u64>();
     let bytes = (total * 8).max(8);
     let from = match staging_fit(spare.iter().map(|s| s.size), bytes) {

@@ -13433,8 +13433,9 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
     let entry = super::pagetable::read_entry(ra).map_or("unread".to_string(), |x| format!("{x:#x}"));
     let homes = super::homes::describe(ra, stride);
     out.push_str(&format!(
-        "; the record's table entry now {entry}, its import window {win}, homes [{homes}], its block's last table clear {}, its page's word generation {} (flip now {})",
+        "; the record's table entry now {entry}, its import window {win}, homes [{homes}], its block's last table clear {}, its block's last table update {}, its page's word generation {} (flip now {})",
         super::pagetable::last_clear(ra),
+        super::pagetable::last_update(ra),
         super::fe2::word_gen(ra & !(super::resident::PAGE - 1)),
         super::FRAMES.load(Ordering::Relaxed)
     ));
