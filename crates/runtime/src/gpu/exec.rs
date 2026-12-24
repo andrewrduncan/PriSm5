@@ -11151,6 +11151,11 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         return (true, String::new());
     }
     if let Ok(false) = first {
+        // (With the hang guard the process ends now: no time for the whole batch's programs, whose
+        // disassembly took 18 s of a hung GPU in Madden 27, `hang_guard`.)
+        if hang_guard_on() {
+            hang_guard(r);
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
@@ -11164,7 +11169,6 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
                 log_program(a & 0x0000_FFFF_FFFF_FFFF);
             }
         }
-        hang_guard(r);
     }
     loop {
         let before = progress();
@@ -11235,8 +11239,9 @@ fn swap_use_is_read_on_macos() {
 }
 
 /// A batch still running after 2 s (`wait_release_done`): with the guard on, the process exits
-/// now, after a report of the batch and of the machine's memory, instead of waiting for the
-/// kernel's GPU timeout (~10 s more) and the device loss after it.
+/// now, after a report of the batch and of the machine's memory (with `DS_CRUMBS=1`, how far the
+/// GPU got and the program it is in), instead of waiting for the kernel's GPU timeout (~10 s
+/// more) and the device loss after it.
 ///
 /// Why: on a Mac the GPU and memory are the whole machine's. Madden 27's 12 s batches, each
 /// followed by device loss with video memory over budget, froze the Mac after a few runs and it
@@ -11261,6 +11266,17 @@ fn hang_guard(r: &Release) {
         list.join(" "),
         ops_line(&r.ops)
     );
+    // How far the GPU got (`DS_CRUMBS=1`), and only the program it is stuck in, disassembled
+    // after the line above is out.
+    crate::log::flush();
+    if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
+        let next = r.shaders.get(k as usize).copied();
+        crate::error!("gpu[{}]: hang guard: the GPU reached command {k} of {}; next is {}", r.name, r.shaders.len(), next.map_or("none".to_string(), |a| format!("{a:#x}")));
+        crate::log::flush();
+        if let Some(a) = next {
+            log_program(a & 0x0000_FFFF_FFFF_FFFF);
+        }
+    }
     crate::log::flush();
     // (Not `process::exit`: other threads hold locks and wait on the GPU; nothing more is to run.)
     unsafe { libc::_exit(0x48) }
