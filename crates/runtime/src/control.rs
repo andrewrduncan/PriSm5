@@ -483,18 +483,25 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             }
             #[cfg(target_os = "linux")]
             "watch" => {
-                // Debug: `watch <hex address>[,<hex address>...] [rw]` (up to 4): perf breakpoints
+                // Debug: `watch <hex address>[,<hex address>...] [rw] [stack=<n>]` (up to 4): perf breakpoints
                 // on every thread, writes (rw: reads too); hits go to stderr and the crash report
-                // (`WATCH hit by`). `watch off [<hex address>]` takes them, or that one, off.
+                // (`WATCH hit by`; stack=: with n words from rsp for each caller's first hits, read
+                // by the hit thread itself). `watch off [<hex address>]` takes them, or that one, off.
                 let first = parts.next().unwrap_or("");
                 let hex = |a: &str| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok().map(|a| a & !7);
                 let addrs: Vec<u64> = first.split(',').filter_map(hex).collect();
-                let second = parts.next();
+                let mut second = None;
+                for arg in parts.by_ref() {
+                    match arg.strip_prefix("stack=") {
+                        Some(n) => crate::platform::signals::watch_stack(n.parse().unwrap_or(0)),
+                        None => second = Some(arg),
+                    }
+                }
                 if first == "off" {
                     info!("control: watch: {} watchpoint(s) off", crate::platform::signals::watch_off(second.and_then(hex)));
                     Ok(())
                 } else if addrs.is_empty() {
-                    Err("usage: watch <hex address>[,...] [rw] | watch off [<hex address>]".into())
+                    Err("usage: watch <hex address>[,...] [rw] [stack=<n>] | watch off [<hex address>]".into())
                 } else {
                     crate::platform::signals::arm_watch_all(&addrs, second == Some("rw")).map(|n| info!("control: watch: {n} watchpoint(s) armed on every thread"))
                 }
