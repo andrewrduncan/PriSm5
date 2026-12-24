@@ -31732,6 +31732,7 @@ pub fn status() -> String {
         )
         + &super::images::card_write_back_line()
         + &super::precache::status()
+        + &super::cp::zpass_status()
         + &super::precompile::status()
         + &super::lockstat::status()
         + &super::defer::status()
