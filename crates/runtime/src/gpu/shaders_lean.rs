@@ -288,7 +288,105 @@ fn slot(key: u64) -> usize {
 /// `DS_LEAN_CHECK=1`: every stage prepared both ways and compared (`compare`).
 pub(super) fn check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2
+    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2 || super::super::tune::lean_shared() == 2
+}
+
+/// A translation some thread's lane learned (`tune lean_shared`): a `TrEntry` without the scalar
+/// loads, which a taking thread compiles against its own plan's nodes.
+struct SharedTr {
+    tkey: u64,
+    resources: Vec<ResSpec>,
+    tr: Arc<Translated>,
+    sgpr_dwords: usize,
+    code_base: usize,
+    res_info: usize,
+    nres: usize,
+}
+
+/// The process-wide store of learned translations by plan key and lane mode (`tune lean_shared`):
+/// written where a thread learns one, read only where a thread's own table misses. Content-keyed
+/// like the threads' tables (the plan key holds the code hash), so nothing invalidates it.
+static SHARED: std::sync::RwLock<Option<std::collections::HashMap<u64, Vec<SharedTr>>>> = std::sync::RwLock::new(None);
+
+/// At most this many plans in `SHARED` (cleared whole past it; `SHARED_STATS[3]`).
+const SHARED_PLANS: usize = 65_536;
+
+/// `tune lean_shared`: [entries stored, taken by a thread whose table missed, misses not found
+/// there, store cleared when full].
+static SHARED_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn shared_key(plan_key: u64, wide_mode: u8) -> u64 {
+    plan_key ^ (wide_mode as u64).rotate_right(8)
+}
+
+fn shared_put(key: u64, e: &TrEntry) {
+    let mut g = SHARED.write().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() >= SHARED_PLANS && !m.contains_key(&key) {
+        m.clear();
+        SHARED_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    let v = m.entry(key).or_default();
+    if v.iter().any(|s| s.tkey == e.tkey && s.resources == e.resources) {
+        return;
+    }
+    let s = SharedTr { tkey: e.tkey, resources: e.resources.clone(), tr: e.tr.0.clone(), sgpr_dwords: e.sgpr_dwords, code_base: e.code_base, res_info: e.res_info, nres: e.nres };
+    if v.len() >= TRS_PER_PLAN {
+        v.remove(0);
+    }
+    v.push(s);
+    SHARED_STATS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A translation another thread learned for this plan, template and resources (a copy of the
+/// store's entry); None when the store has none.
+fn shared_find(lp: &LeanPlan, tkey: u64, specs: &[ResSpec]) -> Option<SharedTr> {
+    let g = SHARED.read().unwrap();
+    let found = g.as_ref().and_then(|m| m.get(&shared_key(lp.key, lp.wide_mode))).and_then(|v| v.iter().find(|s| s.tkey == tkey && s.resources == specs));
+    let Some(s) = found else {
+        SHARED_STATS[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    Some(SharedTr { tkey, resources: s.resources.clone(), tr: s.tr.clone(), sgpr_dwords: s.sgpr_dwords, code_base: s.code_base, res_info: s.res_info, nres: s.nres })
+}
+
+thread_local! {
+    /// A shared translation found where this thread's table missed, for `prepare` to take in
+    /// once the preparation has let go of the plan's nodes (its loads add nodes).
+    static PARKED: RefCell<Option<(Rc<LeanPlan>, SharedTr)>> = const { RefCell::new(None) };
+}
+
+/// Takes a parked shared translation into its plan's table, its loads compiled on this thread's
+/// nodes; false when there was none or its loads don't compile here.
+fn adopt_parked() -> bool {
+    let Some((lp, s)) = PARKED.with(|p| p.borrow_mut().take()) else { return false };
+    let Some(loads) = compile_loads(&s.tr.plan, &mut lp.nodes.borrow_mut()) else { return false };
+    let mut trs = lp.trs.borrow_mut();
+    if !trs.iter().any(|e| e.tkey == s.tkey && e.resources == s.resources) {
+        let e = TrEntry { tkey: s.tkey, resources: s.resources, tr: Arc::new(super::Local(s.tr)), loads, sgpr_dwords: s.sgpr_dwords, code_base: s.code_base, res_info: s.res_info, nres: s.nres };
+        trs_put(&lp, &mut trs, e);
+    }
+    SHARED_STATS[1].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn shared_line() -> String {
+    let s: Vec<u64> = SHARED_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if s.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    lean translations shared between threads (`tune lean_shared`): {} stored, {} taken by a thread whose table missed, {} misses not there either, store cleared {} times\n", s[0], s[1], s[2], s[3])
+}
+
+/// Puts an entry into a plan's table (the oldest replaced when full).
+fn trs_put(lp: &LeanPlan, trs: &mut Vec<TrEntry>, e: TrEntry) {
+    if trs.len() < TRS_PER_PLAN {
+        trs.push(e);
+    } else {
+        let k = lp.next.get() % TRS_PER_PLAN;
+        lp.next.set(k + 1);
+        trs[k] = e;
+    }
 }
 
 /// The root a pointer comes from, adding its chain's nodes (inner first).
@@ -625,10 +723,17 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
         return None;
     }
     let t0 = crate::hostarch::cycles();
-    let r = RES_SPECS.with(|r| {
+    let mut r = RES_SPECS.with(|r| {
         let mut specs = r.borrow_mut();
         prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs)
     });
+    if r.is_none() && adopt_parked() {
+        // Another thread's translation taken in: once more, now from this thread's table.
+        r = RES_SPECS.with(|r| {
+            let mut specs = r.borrow_mut();
+            prepare_with(addr, insts, code_hash, user, stage, user_sgprs, user_base, tkey, &mut specs)
+        });
+    }
     if r.is_some() {
         let c = crate::hostarch::cycles().wrapping_sub(t0);
         time(0, c);
@@ -1075,6 +1180,15 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         trs.iter().position(|e| e.tkey == tkey && e.resources == *specs)
     };
     let Some(ti) = found_tr else {
+        if super::super::tune::lean_shared() != 0 {
+            if let Some(sh) = shared_find(&lp, tkey, specs) {
+                // Taken in by `prepare`, which then prepares again (this one's borrows let go).
+                PARKED.with(|p| *p.borrow_mut() = Some((lp.clone(), sh)));
+                fail(resources, res_addrs);
+                STATS[3].fetch_sub(1, Ordering::Relaxed);
+                return None;
+            }
+        }
         if stage == Stage::Fragment && super::prep_laps_on() {
             let k = (plan_key, tkey, res_hash(specs));
             let known = KNOWN.lock().unwrap().as_ref().is_some_and(|s| s.contains(&k));
@@ -1528,13 +1642,10 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         res_info: translate::res_info_offset(&p.tr.plan) as usize,
         nres: p.tr.plan.resources.len(),
     };
-    if trs.len() < TRS_PER_PLAN {
-        trs.push(e);
-    } else {
-        let k = lp.next.get() % TRS_PER_PLAN;
-        lp.next.set(k + 1);
-        trs[k] = e;
+    if super::super::tune::lean_shared() != 0 {
+        shared_put(shared_key(lp.key, lp.wide_mode), &e);
     }
+    trs_put(&lp, &mut trs, e);
 }
 
 /// `DS_LEAN_CHECK=1`: the lean preparation against the full path's; false (logged, the first
@@ -1688,7 +1799,7 @@ pub fn status() -> String {
                 p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
-    let timing = pixel_line() + &misses_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
+    let timing = pixel_line() + &misses_line() + &shared_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
     if s.iter().all(|&x| x == 0) {
         return timing;
@@ -1760,6 +1871,72 @@ mod tests {
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
         (want, got, covered(&full.reads), covered(&rd.reads), nodes.len())
+    }
+
+    /// A thread's own compiled plan for `plan`, as `plan_for` makes it, with an empty table.
+    fn test_plan(key: u64, plan: &Arc<Plan>) -> Rc<LeanPlan> {
+        Rc::new(LeanPlan {
+            key,
+            wide_mode: lane_mode(),
+            wide: false,
+            nodes: RefCell::new(Build::default()),
+            res: Vec::new(),
+            fmt_mask: 0,
+            dim3: 0,
+            dim2: (0, 0),
+            cmp: 0,
+            ok: true,
+            why: 0,
+            whys: 0,
+            hints: Cell::new([0; 3]),
+            trs: RefCell::new(Vec::new()),
+            next: Cell::new(0),
+            last: RefCell::new((Vec::new(), Vec::new(), 0)),
+            single: RefCell::new(Vec::new()),
+            plan: plan.clone(),
+        })
+    }
+
+    /// `tune lean_shared`: a translation one thread learned is found by another thread's plan for
+    /// the same template and resources, taken into that thread's table with the same translation
+    /// and its loads compiled on that thread's nodes; other resources are not found.
+    #[test]
+    fn a_translation_learned_on_one_thread_is_taken_by_another() {
+        use rdna::analysis::analyze;
+        // `buffer_load_dword` of a V# in user data.
+        let insts = rdna::decode_program(&[0xe030_2000u32, 0x8000_0000, 0xbf81_0000]).unwrap();
+        let plan = Arc::new(analyze(&insts, 8, 0));
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = Spec::compute([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }];
+        let out = translate::translate(&insts, &plan, &spec).unwrap();
+        let tr = Arc::new(super::super::translated(&insts, out, &plan, 0x5ead_0001, 1, spec));
+        // (A plan key no program has in the tests.)
+        const KEY: u64 = 0x5ead_0000_0000_0001;
+        let (tkey, specs) = (0x77u64, vec![ResSpec::Buffer { format: 0, dst_sel: 0 }]);
+        let (tr2, specs2, plan2) = (tr.clone(), specs.clone(), plan.clone());
+        std::thread::spawn(move || {
+            let lp = test_plan(KEY, &plan2);
+            let loads = compile_loads(&plan2, &mut lp.nodes.borrow_mut()).unwrap();
+            let e = TrEntry { tkey, resources: specs2, tr: Arc::new(super::Local(tr2)), loads, sgpr_dwords: 0, code_base: 0, res_info: 0, nres: 1 };
+            shared_put(shared_key(lp.key, lp.wide_mode), &e);
+        })
+        .join()
+        .unwrap();
+        let lp = test_plan(KEY, &plan);
+        assert!(shared_find(&lp, tkey, &[ResSpec::Buffer { format: 4, dst_sel: 0 }]).is_none(), "other resources");
+        assert!(shared_find(&lp, tkey + 1, &specs).is_none(), "another template");
+        let sh = shared_find(&lp, tkey, &specs).expect("learned on the other thread");
+        PARKED.with(|p| *p.borrow_mut() = Some((lp.clone(), sh)));
+        assert!(adopt_parked());
+        assert!(PARKED.with(|p| p.borrow().is_none()));
+        let trs = lp.trs.borrow();
+        assert_eq!(trs.len(), 1);
+        assert!(Arc::ptr_eq(&trs[0].tr.0, &tr), "the same translation");
+        let mine = compile_loads(&plan, &mut Build::default()).unwrap();
+        assert_eq!(trs[0].loads.len(), mine.len());
+        assert!(trs[0].loads.iter().zip(&mine).all(|(a, b)| a.off == b.off && a.dwords == b.dwords && a.data == b.data));
     }
 
     #[test]
