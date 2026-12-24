@@ -486,22 +486,30 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Debug: `watch <hex address>[,<hex address>...] [rw|x] [stack=<n>]` (up to 4): perf breakpoints
                 // on every thread, writes (rw: reads too; x: the instruction there, before it runs); hits go to stderr and the crash report
                 // (`WATCH hit by`; stack=: with n words from rsp for each caller's first hits, read
-                // by the hit thread itself). `watch off [<hex address>]` takes them, or that one, off.
+                // by the hit thread itself; keep=[*]<register>:<bytes>, up to 4: with every hit
+                // the memory the register points at, *: that the pointer there points at;
+                // if=<register>:<hex value>: only hits with that value there count). `watch off [<hex address>]` takes them, or that one, off.
                 let first = parts.next().unwrap_or("");
                 let hex = |a: &str| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok();
                 let addrs: Vec<u64> = first.split(',').filter_map(hex).collect();
-                let mut second = None;
+                let (mut second, mut keep, mut only) = (None, Vec::new(), None);
                 for arg in parts.by_ref() {
-                    match arg.strip_prefix("stack=") {
-                        Some(n) => crate::platform::signals::watch_stack(n.parse().unwrap_or(0)),
-                        None => second = Some(arg),
+                    match arg.split_once('=') {
+                        Some(("stack", n)) => crate::platform::signals::watch_stack(n.parse().unwrap_or(0)),
+                        Some(("keep", k)) => keep.push(k),
+                        Some(("if", v)) => only = Some(v),
+                        _ => second = Some(arg),
                     }
+                }
+                if first != "off" {
+                    crate::platform::signals::watch_keep(&keep)?;
+                    crate::platform::signals::watch_if(only)?;
                 }
                 if first == "off" {
                     info!("control: watch: {} watchpoint(s) off", crate::platform::signals::watch_off(second.and_then(hex)));
                     Ok(())
                 } else if addrs.is_empty() {
-                    Err("usage: watch <hex address>[,...] [rw|x] [stack=<n>] | watch off [<hex address>]".into())
+                    Err("usage: watch <hex address>[,...] [rw|x] [stack=<n>] [keep=[*]<reg>:<bytes>] [if=<reg>:<hex>] | watch off [<hex address>]".into())
                 } else {
                     use crate::platform::signals::WatchOn;
                     let on = match second {

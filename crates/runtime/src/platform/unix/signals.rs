@@ -266,9 +266,9 @@ fn own_words(at: u64, out: &mut [u64]) -> usize {
     n
 }
 
-/// The hit's stack from rsp on, eight words a line (` stack 0x<address>: ...`), to stderr.
+/// `words` words from `rsp` on, eight a line (` <what> 0x<address>: ...`), to stderr.
 #[cfg(target_os = "linux")]
-fn write_stack(rsp: u64, words: usize) {
+fn write_words(what: &[u8], rsp: u64, words: usize) {
     let mut done = 0;
     while done < words {
         let mut row = [0u64; 64];
@@ -276,7 +276,9 @@ fn write_stack(rsp: u64, words: usize) {
         let got = own_words(rsp + 8 * done as u64, &mut row[..want]);
         let mut line = Line { bytes: [0; 2048], used: 0 };
         for (i, eight) in row[..got].chunks(8).enumerate() {
-            line.text(b" stack ");
+            line.text(b" ");
+            line.text(what);
+            line.text(b" ");
             line.hex(rsp + 8 * (done + 8 * i) as u64);
             line.text(b":");
             for &w in eight {
@@ -291,6 +293,82 @@ fn write_stack(rsp: u64, words: usize) {
             break;
         }
     }
+}
+
+/// Memory every reported hit is written out with: what a register points at, or what the pointer
+/// there points at, copied by the hit thread itself before the program can use it again
+/// (`watch <address> keep=<reg>:<bytes>` / `keep=*<reg>:<bytes>`; up to 4). 0: none; else
+/// words << 32 | from the pointer << 8 | the register's place in `KEEP_REGS`.
+static WATCH_KEEP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const KEEP_REGS: [(&str, usize); 15] = {
+    use crate::platform::sys::*;
+    [
+        ("rax", REG_RAX as usize),
+        ("rbx", REG_RBX as usize),
+        ("rcx", REG_RCX as usize),
+        ("rdx", REG_RDX as usize),
+        ("rsi", REG_RSI as usize),
+        ("rdi", REG_RDI as usize),
+        ("rbp", REG_RBP as usize),
+        ("r8", REG_R8 as usize),
+        ("r9", REG_R9 as usize),
+        ("r10", REG_R10 as usize),
+        ("r11", REG_R11 as usize),
+        ("r12", REG_R12 as usize),
+        ("r13", REG_R13 as usize),
+        ("r14", REG_R14 as usize),
+        ("r15", REG_R15 as usize),
+    ]
+};
+
+fn keep_of(ask: &str) -> Option<u64> {
+    let (reg, bytes) = ask.split_once(':')?;
+    let (reg, through) = reg.strip_prefix('*').map_or((reg, 0), |r| (r, 1));
+    let words = bytes.parse::<u64>().ok()?.div_ceil(8).min(WATCH_STACK_MOST as u64);
+    let reg = KEEP_REGS.iter().position(|r| r.0 == reg)? as u64;
+    (words != 0).then_some(words << 32 | through << 8 | reg)
+}
+
+/// The one hit in many that is wanted: only hits with this value in this register count and are
+/// reported (`watch <address> if=<reg>:<hex value>`). The register: its place in `KEEP_REGS` + 1.
+static WATCH_IF: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+fn if_of(ask: &str) -> Option<(u64, u64)> {
+    let (reg, value) = ask.split_once(':')?;
+    let reg = KEEP_REGS.iter().position(|r| r.0 == reg)? as u64 + 1;
+    Some((reg, u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()?))
+}
+
+fn wanted(g: &[i64]) -> bool {
+    let reg = WATCH_IF.0.load(Ordering::SeqCst) as usize;
+    reg == 0 || g[KEEP_REGS[reg - 1].1] as u64 == WATCH_IF.1.load(Ordering::SeqCst)
+}
+
+/// Which hits count from now on: `<reg>:<hex value>`, or all.
+pub fn watch_if(ask: Option<&str>) -> Result<(), String> {
+    let (reg, value) = match ask {
+        Some(a) => if_of(a).ok_or_else(|| format!("bad if={a}: <register>:<hex value>"))?,
+        None => (0, 0),
+    };
+    WATCH_IF.0.store(0, Ordering::SeqCst);
+    WATCH_IF.1.store(value, Ordering::SeqCst);
+    WATCH_IF.0.store(reg, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The memory each reported hit is written out with from now on.
+pub fn watch_keep(asks: &[&str]) -> Result<(), String> {
+    let mut kept = [0; 4];
+    if asks.len() > kept.len() {
+        return Err("at most 4 keep=".into());
+    }
+    for (k, ask) in kept.iter_mut().zip(asks) {
+        *k = keep_of(ask).ok_or_else(|| format!("bad keep={ask}: [*]<register>:<bytes>"))?;
+    }
+    for (to, k) in WATCH_KEEP.iter().zip(kept) {
+        to.store(k, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// The words of stack each caller's first hits are reported with from now on.
@@ -461,6 +539,10 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
         // Taken off with this hit on its way, or not armed on all threads yet.
         return true;
     };
+    let g = unsafe { crate::platform::sys::gregs(context as *const libc::ucontext_t) };
+    if !wanted(g) {
+        return true;
+    }
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     let now = now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000;
@@ -475,8 +557,6 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
         return true;
     }
     let hit = WATCH_HITS.fetch_add(1, Ordering::Relaxed);
-    let uc = context as *const libc::ucontext_t;
-    let g = unsafe { crate::platform::sys::gregs(uc) };
     let rip = g[crate::platform::sys::REG_RIP] as u64;
     let mut line = Line { bytes: [0; 2048], used: 0 };
     line.text(b"WATCH hit by ");
@@ -524,9 +604,15 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
         }
         #[cfg(target_os = "linux")]
         {
+            for k in WATCH_KEEP.iter().map(|k| k.load(Ordering::Relaxed)).filter(|&k| k != 0) {
+                let mut at = [g[KEEP_REGS[(k & 0xFF) as usize].1] as u64];
+                if k >> 8 & 1 == 0 || own_words(at[0], &mut at) == 1 {
+                    write_words(b"keep", at[0], (k >> 32) as usize);
+                }
+            }
             let words = WATCH_STACK.load(Ordering::Relaxed);
             if words != 0 && first_of_caller(&WATCH_CALLERS, caller_key(rip, g)) {
-                write_stack(g[crate::platform::sys::REG_RSP] as u64, words as usize);
+                write_words(b"stack", g[crate::platform::sys::REG_RSP] as u64, words as usize);
             }
         }
     }
@@ -883,6 +969,22 @@ mod tests {
     /// A hit's stack ends where the memory ends, and each caller gets its first few only.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg(target_os = "linux")]
+    fn what_a_hit_keeps_is_read_as_asked() {
+        use super::*;
+        let place = |r: &str| KEEP_REGS.iter().position(|k| k.0 == r).unwrap() as u64;
+        assert_eq!(keep_of("r12:16"), Some(2 << 32 | place("r12")));
+        assert_eq!(keep_of("*rdi:1020"), Some(128 << 32 | 1 << 8 | place("rdi")));
+        for bad in ["r12", "r16:8", "r12:0", "*:8", "r12:x"] {
+            assert_eq!(keep_of(bad), None, "{bad}");
+        }
+        assert_eq!(if_of("rax:0x10"), Some((place("rax") + 1, 16)));
+        assert_eq!((if_of("rax"), if_of("eax:1"), if_of("rax:zz")), (None, None, None));
+        assert!(watch_keep(&["r12:8", "nonsense"]).is_err());
+        assert!(WATCH_KEEP.iter().all(|k| k.load(Ordering::Relaxed) == 0), "a refused list changes nothing");
+    }
+
+    #[test]
     fn a_hits_stack_stops_at_the_stacks_end_and_comes_a_few_times_a_caller() {
         use super::*;
         unsafe {
@@ -908,7 +1010,10 @@ mod tests {
     fn a_flooded_watch_goes_off_and_its_slot_is_free_again() {
         use super::*;
         static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        extern "C" fn on_trap(_: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        extern "C" fn on_trap(_: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+            if !wanted(unsafe { crate::platform::sys::gregs(context as *const libc::ucontext_t) }) {
+                return;
+            }
             SEEN.fetch_add(1, Ordering::Relaxed);
             let watched = unsafe { *info.cast::<u64>().add(3) };
             let Some(slot) = WATCH_ADDR.iter().position(|a| a.load(Ordering::SeqCst) == watched) else { return };
@@ -948,6 +1053,14 @@ mod tests {
                 assert_eq!(watch_off(Some(code)), 1);
                 assert_eq!(reached(1), 2);
                 assert_eq!(SEEN.load(Ordering::Relaxed), 5);
+                // Only the calls handed this one value count.
+                SEEN.store(0, Ordering::Relaxed);
+                watch_if(Some("rdi:3")).unwrap();
+                assert_eq!(arm_watch_on(&[code], WatchOn::Run, &[tid]), Ok(1));
+                assert_eq!((0..5).map(|i| std::hint::black_box(reached)(i)).sum::<u64>(), 15);
+                assert_eq!(watch_off(Some(code)), 1);
+                watch_if(None).unwrap();
+                assert_eq!(SEEN.load(Ordering::Relaxed), 1);
             }
         }
         unsafe { libc::sigaction(libc::SIGTRAP, &old, std::ptr::null_mut()) };
