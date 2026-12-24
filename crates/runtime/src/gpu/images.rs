@@ -5444,6 +5444,11 @@ pub fn maybe_evict() {
     if (budget == 0 || used <= high) && !pressed {
         return;
     }
+    // (The shared batch-start copies first: any batch can make one again.)
+    let used = used.saturating_sub(super::precache::give_way());
+    if used <= high && !pressed {
+        return;
+    }
     let want = match limit_to_free(used, (high, low), pressed) {
         Some(0) => return,
         Some(n) => n,

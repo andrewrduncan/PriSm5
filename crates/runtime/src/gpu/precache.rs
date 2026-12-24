@@ -72,9 +72,28 @@ impl Drop for Chunk {
 }
 
 const CHUNK: u64 = 32 << 20;
-/// Chunks kept while video memory is short (`Cache::give_back`): 256 MiB. GTA VI held 30 for 500
-/// to 900 entries to the end of a run whose textures found no room (v159a, 2026-12-19).
-const SHORT_CHUNKS: usize = 8;
+/// Until when no copy is shared because video memory ran short (`give_way`), in ms of `clock_ms`.
+static AWAY_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+const AWAY_MS: u64 = 10_000;
+
+fn clock_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Video memory is short: the shared copies go before any texture does (they can be made again at
+/// any time), and none is made for `AWAY_MS` from now. Chunks a batch still binds go at a later
+/// call. Bytes given back. (Until 2026-12-24 eight chunks, 256 MiB, stayed.)
+pub fn give_way() -> u64 {
+    AWAY_UNTIL_MS.store(clock_ms() + AWAY_MS, Ordering::Relaxed);
+    let mut gone = Vec::new();
+    if let Some(c) = lock().as_mut() {
+        c.give_back(&mut gone);
+        c.bounds_changed();
+    }
+    // (Freed without the cache's lock: the recording threads wait for it.)
+    gone.iter().map(|s| s.cap).sum()
+}
 /// Chunks given back.
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
@@ -120,6 +139,22 @@ struct Entry {
     made: std::time::Instant,
     /// The flip it was made in (`hostcensus`).
     born: u64,
+    /// `DS_SHARE_CHECK`: the content's hash when it was made.
+    hash: u64,
+}
+
+/// `DS_SHARE_CHECK=1` (diagnosis): at the first reuse of a copy in each synchronization epoch, once
+/// a flip, guest memory's hash is compared with that of the copy's making. [compared, differing with
+/// the write seen by a second look (it came meanwhile), differing with no write seen: stale].
+static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn checks_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SHARE_CHECK").is_ok_and(|v| v == "1"))
+}
+
+fn content(base: u64, size: u64) -> u64 {
+    if super::cp::guest_readable(base, size) { super::images::hash_bytes(base, size as usize) } else { 0 }
 }
 
 struct Slot {
@@ -345,8 +380,25 @@ pub fn enabled() -> bool {
 /// models into 288 GiB of addresses at 0x400_0000_0000, and each batch copied what it bound of them
 /// again, 160 MB a frame and 12% of the GPU's time, none of it changed since the copy before
 /// (2026-12-18). With `tune share_outside` those copies are shared.
+///
+/// Never again once a program was recorded that computes the addresses it stores to
+/// (`unlisted_write`): no list says what it wrote, so nothing could drop the copies of it.
 pub fn shares(base: u64) -> bool {
-    enabled() || super::tune::share_outside() && !super::resident::holds(base) && super::fe2::on() && crate::mem::write_watched()
+    enabled() || super::tune::share_outside() && !UNLISTED.load(Ordering::Acquire) && !super::resident::holds(base) && super::fe2::on() && crate::mem::write_watched()
+}
+
+static UNLISTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A program is recorded that may write guest memory no binding of it lists
+/// (`shaders::Translated::writes_unbound`): the copies there are go, and memory outside the mirror
+/// is shared no more (`shares`).
+pub fn unlisted_write(program: u64) {
+    // (Noted with sharing off too: it may be switched on while such a write is still to run.)
+    if UNLISTED.load(Ordering::Relaxed) || UNLISTED.swap(true, Ordering::AcqRel) || !super::tune::share_outside() {
+        return;
+    }
+    crate::info!("gpu: program {program:#x} stores to addresses it computes: buffers outside the mirror are copied by every batch, not shared");
+    drop_overlapping(0, u64::MAX, true);
 }
 
 /// Whether a buffer over `tune pre_max` at `base` may be copied: only into a shared copy, which
@@ -625,27 +677,20 @@ impl Cache {
         Arc::strong_count(&self.chunks[k].chunk) == 1
     }
 
-    /// While video memory is short: a chunk past `SHORT_CHUNKS` that no batch binds goes back,
-    /// the one filled longest ago, with its entries (copied again at their next use). One a call:
-    /// the recording threads wait for the cache's lock meanwhile.
-    fn give_back(&mut self) {
-        if self.chunks.len() <= SHORT_CHUNKS {
-            return;
+    /// Every entry goes, and each chunk that no batch binds, into `gone` (`give_way`).
+    fn give_back(&mut self, gone: &mut Vec<Slot>) {
+        self.current = None;
+        for k in (0..self.chunks.len()).rev() {
+            if !self.evict(k) {
+                continue;
+            }
+            let n = self.chunks.len();
+            gone.push(self.chunks.swap_remove(k));
+            for e in self.entries.values_mut() {
+                e.slot = slot_after(e.slot, k, n);
+            }
+            GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
         }
-        let cur = self.current.map(|c| c.0);
-        let Some(k) = (0..self.chunks.len()).filter(|&k| Some(k) != cur && self.unbound(k)).min_by_key(|&k| self.chunks[k].filled) else { return };
-        if !self.evict(k) {
-            return;
-        }
-        let n = self.chunks.len();
-        self.chunks.swap_remove(k);
-        for e in self.entries.values_mut() {
-            e.slot = slot_after(e.slot, k, n);
-        }
-        if let Some(c) = &mut self.current {
-            c.0 = slot_after(c.0, k, n);
-        }
-        GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Space for `n` bytes (256-byte aligned) in the chunk being filled, a
@@ -656,9 +701,8 @@ impl Cache {
         if n > CHUNK {
             return None;
         }
-        let short = super::images::under_pressure();
-        if short {
-            self.give_back();
+        if clock_ms() < AWAY_UNTIL_MS.load(Ordering::Relaxed) || super::images::under_pressure() {
+            return None;
         }
         if let Some((k, used)) = &mut self.current {
             if *used + n <= CHUNK {
@@ -672,7 +716,7 @@ impl Cache {
         // one; 1 GiB left a quarter of the vista's shareable copies without
         // space, FINDINGS.md 2026-10-27).
         let mib = crate::gpu::hal::budget_share(16, super::tune::pre_share_mib() as u64 * (1 << 20));
-        let max = ((mib / CHUNK).max(2) as usize).min(if short { SHORT_CHUNKS } else { usize::MAX });
+        let max = (mib / CHUNK).max(2) as usize;
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
             Some(k) => k,
@@ -851,10 +895,43 @@ pub fn lookup(base: u64, size: u64) -> Option<(Arc<Chunk>, u64, u64)> {
     let flip = super::FRAMES.load(Ordering::Relaxed);
     let c = g.as_mut()?;
     let e = c.entries.get_mut(&(base, size)).filter(|e| e.id == id)?;
+    let again = checks_reuse() && e.clean_flip != flip;
     e.checked = epoch;
     e.clean_flip = flip;
+    if again {
+        let (hash, born) = (e.hash, e.born);
+        drop(g);
+        if !check_reuse(base, size, hash, born) {
+            return None;
+        }
+        g = lock();
+        let e = g.as_mut()?.entries.get(&(base, size)).filter(|e| e.id == id)?;
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        return Some((e.chunk.clone(), e.offset, if e.on_copy { e.seq } else { 0 }));
+    }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     Some((e.chunk.clone(), e.offset, if e.on_copy { e.seq } else { 0 }))
+}
+
+/// `DS_SHARE_CHECK`: whether [base, base+size) still holds what it held when its copy was made.
+fn check_reuse(base: u64, size: u64, hash: u64, born: u64) -> bool {
+    CHECKED[0].fetch_add(1, Ordering::Relaxed);
+    if content(base, size) == hash {
+        return true;
+    }
+    let mut pages = Vec::new();
+    let r = take_written_for(base, size, &mut pages, None, 0);
+    let seen = r.is_none() || !pages.is_empty();
+    let n = CHECKED[2 - seen as usize].fetch_add(1, Ordering::Relaxed);
+    if n < 40 {
+        crate::info!(
+            "gpu: shared copy of {base:#x}+{size:#x} (made at flip {born}, now {}): content changed, {}",
+            super::FRAMES.load(Ordering::Relaxed),
+            if seen { "its write was seen now" } else { "NO WRITE SEEN: the copy was stale" }
+        );
+    }
+    drop_overlapping(base, size, false);
+    false
 }
 
 /// Why the range has no usable copy (`GONE_NAMES` index; diagnostics).
@@ -917,13 +994,14 @@ pub fn insert(base: u64, size: u64, n: u64) -> Option<(Arc<Chunk>, u64, u64)> {
         return None;
     };
     c.chunks[slot].keys.push((base, size));
+    let hash = if checks_reuse() { content(base, size) } else { 0 };
     STATS[1].fetch_add(1, Ordering::Relaxed);
     c.why = 6;
     c.remove((base, size));
     c.chunks[slot].live += 1;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let flip = super::FRAMES.load(Ordering::Relaxed);
-    c.entries.insert((base, size), Entry { chunk: chunk.clone(), offset, id, seq: 0, on_copy: false, checked: ep, clean_flip: flip, slot, made: std::time::Instant::now(), born: flip });
+    c.entries.insert((base, size), Entry { chunk: chunk.clone(), offset, id, seq: 0, on_copy: false, checked: ep, clean_flip: flip, slot, made: std::time::Instant::now(), born: flip, hash });
     INSERT_GEN.fetch_add(1, Ordering::Release);
     cover(base, size, true);
     c.by_base.entry(base).or_default().push(size);
@@ -1130,7 +1208,12 @@ pub fn status() -> String {
         ENDS[1].load(Ordering::Relaxed),
         ENDS[2].load(Ordering::Relaxed),
         super::cp::EPOCH_GPU_WAITS.load(Ordering::Relaxed)
-    )
+    ) + &if checks_reuse() {
+        let c: [u64; 3] = std::array::from_fn(|k| CHECKED[k].load(Ordering::Relaxed));
+        format!("    shared copies' content (DS_SHARE_CHECK): {} compared at a reuse, {} changed with the write seen, {} STALE\n", c[0], c[1], c[2])
+    } else {
+        String::new()
+    }
 }
 
 /// `DS_FAILED_TAKE_MARKS=1` (diagnosis): without write watching too, a failed take marks the
