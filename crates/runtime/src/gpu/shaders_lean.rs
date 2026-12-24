@@ -132,8 +132,10 @@ pub(super) struct LeanPlan {
     plan: Arc<Plan>,
     /// Some node is a computed address (`Node::words`): every node's value is then kept in the
     /// reader's pointer list too, as the full path keeps it, so that a pointer read by a node and
-    /// again inside a computed address is read once, the full path's reads exactly.
-    has_words: bool,
+    /// again inside a computed address is read once, the full path's reads exactly. (Set again
+    /// when a translation's scalar loads add nodes, `learn`: a computed address first met there
+    /// made 2fd49eb25's four differing pixel programs in NBA 2K27.)
+    has_words: Cell<bool>,
 }
 
 // The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
@@ -342,7 +344,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
         plan,
-        has_words,
+        has_words: Cell::new(has_words),
     });
     PLANS.with(|t| {
         let mut t = t.borrow_mut();
@@ -371,7 +373,7 @@ fn node_val<'a>(i: usize, lp: &LeanPlan, nodes: &'a [(Ptr, Node)], vals: &mut Va
     let v = if n.words {
         // (A computed address: the full path's evaluation, its reads and its pointer list.)
         rd.ptr(p, user)?
-    } else if lp.has_words {
+    } else if lp.has_words.get() {
         // (Kept in the pointer list as the full path keeps it: a computed address that reads
         // this pointer again finds it there, and this node finds one it read.)
         let h = super::ptr_hash(p);
@@ -1018,7 +1020,7 @@ pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], us
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
     let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
     // (Computed addresses: not compared node by node here; the full preparation.)
-    if !lp.ok || lp.has_words {
+    if !lp.ok || lp.has_words.get() {
         return None;
     }
     let trs = lp.trs.borrow();
@@ -1174,10 +1176,14 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
     }
     let loads = {
         let mut nodes = lp.nodes.borrow_mut();
-        match compile_loads(&p.tr.plan, &mut nodes) {
+        let l = match compile_loads(&p.tr.plan, &mut nodes) {
             Some(l) => l,
             None => return,
+        };
+        if nodes.iter().any(|(_, nd)| nd.words) {
+            lp.has_words.set(true);
         }
+        l
     };
     let e = TrEntry {
         tkey,
