@@ -824,6 +824,22 @@ mod ptr_hash_kept_tests {
         assert_eq!(old, checked);
         assert!(old[0][0].is_some());
         assert_eq!(super::CHAIN_CHECK[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+        // (The node table stays bounded: past its cap the numbering starts again.)
+        let many = named_again(16);
+        assert!(crate::gpu::tune::set("chain_numbers", 1));
+        let epoch = super::CHAIN_NUMBERS.with(|c| c.borrow().epoch);
+        let small = || Ptr::Words(Shared::new([Prov::User(2), Prov::Const(8)]));
+        let mut rd = super::Reader::new(0);
+        let want = rd.ptr(&small(), &user);
+        for _ in 0..super::CHAIN_NODES_KEPT + 2 {
+            let mut rd = super::Reader::new(0);
+            assert_eq!(rd.ptr(&small(), &user), want);
+        }
+        let mut rd = super::Reader::new(0);
+        assert!(rd.ptr(&many[0], &user).is_some());
+        assert!(super::CHAIN_NUMBERS.with(|c| c.borrow().by_node.len()) < super::CHAIN_NODES_KEPT);
+        assert!(super::CHAIN_NUMBERS.with(|c| c.borrow().epoch) != epoch);
+        assert!(crate::gpu::tune::set("chain_numbers", 0));
         eprintln!("64 preparations resolving one 64-leaf chain named by 300 nodes: old way {slow:?}, numbered {fast:?}");
         assert!(fast * 4 < slow, "old {slow:?}, numbered {fast:?}");
     }
@@ -840,8 +856,8 @@ std::thread_local! {
 /// A preparation's resolved chains are kept by number (`CHAIN_VALS`, stamped per reader), so a
 /// chain seen again costs one table look-up instead of a hash of its whole tree and a linear
 /// search with deep comparisons over the chains resolved so far (`Reader::ptrs`; 57 % of
-/// gpu-gfx's busy samples in NBA's play, gs-1). Past `CHAIN_NUMBERS_KEPT` numbers the
-/// numbering starts again with a new epoch; readers begun before it use the old way.
+/// gpu-gfx's busy samples in NBA's play, gs-1). Past `CHAIN_NUMBERS_KEPT` numbers or
+/// `CHAIN_NODES_KEPT` nodes the numbering starts again with a new epoch; readers begun before it use the old way.
 struct ChainNumbers {
     by_node: super::fx::Map<(u8, usize, u32), (Ptr, u32)>,
     by_shape: super::fx::Map<u64, Vec<(Ptr, u32)>>,
@@ -850,6 +866,8 @@ struct ChainNumbers {
 }
 
 const CHAIN_NUMBERS_KEPT: u32 = 1 << 18;
+/// The most nodes numbered (`ChainNumbers::by_node`) before the numbering starts again.
+const CHAIN_NODES_KEPT: usize = 1 << 18;
 std::thread_local! {
     static CHAIN_NUMBERS: std::cell::RefCell<ChainNumbers> = std::cell::RefCell::new(ChainNumbers { by_node: Default::default(), by_shape: Default::default(), next: 0, epoch: 0 });
     static CHAIN_VALS: std::cell::RefCell<Vec<(u32, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -889,7 +907,9 @@ fn chain_number(p: &Ptr, epoch: u32) -> Option<u32> {
         if let Some(&(_, id)) = c.by_node.get(&node) {
             return Some(id);
         }
-        if c.next >= CHAIN_NUMBERS_KEPT {
+        // (Nodes too: equal chains of new nodes take no new number, and each entry keeps its
+        // node's plan parts alive.)
+        if c.next >= CHAIN_NUMBERS_KEPT || c.by_node.len() >= CHAIN_NODES_KEPT {
             // (Readers of the old epoch see None from here on.)
             c.by_node.clear();
             c.by_shape.clear();
