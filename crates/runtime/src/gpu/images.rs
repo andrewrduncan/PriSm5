@@ -3861,6 +3861,21 @@ fn dead_among(v: &[SupersedeSpan], frame: u64, age: u64) -> Vec<usize> {
     out
 }
 
+/// Whether a draw into the image is into the only surface its memory holds (`dead_among`).
+fn covers_whole(k: &ImageKey) -> bool {
+    k.layers <= 1 && k.levels <= 1 && !k.ty3d && !k.cube
+}
+
+#[cfg(test)]
+#[test]
+fn an_image_of_several_layers_or_levels_covers_nothing_for_certain() {
+    let k = ImageKey { base: 0x1000_0000, format: hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    assert!(covers_whole(&k));
+    for other in [ImageKey { layers: 4, ..k }, ImageKey { levels: 3, ..k }, ImageKey { ty3d: true, layers: 8, ..k }, ImageKey { cube: true, layers: 6, ..k }] {
+        assert!(!covers_whole(&other));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn only_images_certainly_written_over_whole_are_dead() {
@@ -15580,7 +15595,14 @@ impl Images {
     /// target of 4 bytes a texel being just under `RETIRE_FROM`.
     fn retire_dead(&mut self, frame: u64) -> Vec<Evicted> {
         use std::sync::atomic::Ordering::Relaxed;
-        let (keys, spans) = self.supersede_spans(true);
+        let (keys, mut spans) = self.supersede_spans(true);
+        // (No cover by an image of several layers, slices or levels: its last draw says nothing
+        // about which of them were written. A lone one's whole memory is its own level.)
+        for (s, (_, k)) in spans.iter_mut().zip(&keys) {
+            if !covers_whole(k) {
+                s.exact = None;
+            }
+        }
         let bytes = |i: &usize| self.map.get(&keys[*i].1).map_or(0, |x| x.bytes);
         let small = |i: &usize| bytes(i) < RETIRE_FROM;
         let mut dead: Vec<usize> = dead_among(&spans, frame, EVICT_AGE).into_iter().filter(small).collect();
