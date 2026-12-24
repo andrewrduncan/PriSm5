@@ -1148,6 +1148,10 @@ pub fn read_entry(guest: u64) -> Option<u64> {
         hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at + page * 8, dst_offset: 0, size: 8 }]);
         hal::end(cmd).ok();
         let ok = hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok();
+        // (Past the wait the queue may still hold them: left alive, as ea3849155 on main.)
+        if !ok {
+            return None;
+        }
         let v = std::ptr::read_volatile(hp as *const u64);
         hal::destroy_fence(fence);
         hal::destroy_cmd_pool(pool);

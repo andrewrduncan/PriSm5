@@ -2777,6 +2777,30 @@ fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
 
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
+/// Diagnosis (the watchdog peek): two words at `off` of buffer `buf` as the GPU reads them (a
+/// copy into host memory, waited for up to 2 s; past that its objects are left alive).
+fn read_through(buf: hal::Buffer, off: u64) -> Option<[u32; 2]> {
+    unsafe {
+        let (hb, hm, hp) = hal::host_buffer(8, hal::BufUsage::TRANSFER_DST).ok()?;
+        let pool = hal::create_cmd_pool(hal::Queue::Main, false).ok()?;
+        let cmd = hal::allocate_cmds(pool, 1).ok()?[0];
+        let fence = hal::create_fence(false).ok()?;
+        hal::begin(cmd, true).ok();
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+        hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: off, dst_offset: 0, size: 8 }]);
+        hal::end(cmd).ok();
+        if !(hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() && hal::wait_fence_done(fence, 2_000_000_000).is_ok()) {
+            return None;
+        }
+        let w = [std::ptr::read_volatile(hp as *const u32), std::ptr::read_volatile((hp as *const u32).add(1))];
+        hal::destroy_fence(fence);
+        hal::destroy_cmd_pool(pool);
+        hal::free_buffer(hb, hm);
+        Some(w)
+    }
+}
+
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, hal::Buffer, u64)> {
     spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer), s.buffer, s.born))
 }
@@ -13433,6 +13457,13 @@ fn watchdog_peek(at: u32, sgprs: &[u32], vgprs: &[u32]) -> Option<String> {
     // (The CPU's copy of the entry: `read_entry` submits a copy of its own, from this thread
     // beside the submit thread's, and took the driver down, rc-ent2.)
     let entry = super::pagetable::written_entry(ra).map_or("none".to_string(), |x| format!("{x:#x}"));
+    // The card's own copy of the entry, and the record's 8 bytes as the card reads them through
+    // the window's buffer, against guest memory (GPU copies waited for here; past the wait they
+    // are left alive, nothing freed).
+    let gpu_entry = super::pagetable::read_entry(ra).map_or("unread".to_string(), |x| format!("{x:#x}"));
+    let through = window_buffer_of(ra).and_then(|(s, _, _, buf, _)| read_through(buf, ra - s)).map_or("unread".to_string(), |w| format!("[{:#x}, {:#x}]", w[0], w[1]));
+    let guest = format!("[{}, {}]", word(ra).map_or("unmapped".into(), |x| format!("{x:#x}")), word(ra + 4).map_or("unmapped".into(), |x| format!("{x:#x}")));
+    out.push_str(&format!("; the card's entry {gpu_entry}; the record through the window {through}, in guest memory {guest}"));
     let homes = super::homes::describe(ra, stride);
     out.push_str(&format!(
         "; the record's table entry as last written {entry}, its import window {win}, homes [{homes}], its block's last table clear {}, its block's last table update {}, its page's word generation {} (flip now {})",
