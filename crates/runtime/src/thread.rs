@@ -455,7 +455,7 @@ mod stack_tests {
             Box::new(move || {
                 let (lo, size) = super::current_stack().expect("a guest thread's stack");
                 let mut sum = 0u64;
-                for at in (lo..lo + size).step_by(8).rev() {
+                for at in (0..size / 8).rev().map(|k| lo + k * 8) {
                     sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(at as *const u64) });
                 }
                 std::hint::black_box(sum);
