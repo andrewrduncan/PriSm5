@@ -435,6 +435,12 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
 }
 
+/// Memory for an image that is to leave video memory: `alloc` with `system_first` still takes a
+/// slab's free room first.
+pub fn system_only(req: vk::MemoryRequirements) -> Result<Mem, String> {
+    system(req).ok_or_else(|| format!("no system memory for {} KiB", req.size >> 10))
+}
+
 /// The largest image a slab takes, bytes (None: no slabs).
 pub fn largest() -> Option<u64> {
     on().then(|| slab_size() / 8)

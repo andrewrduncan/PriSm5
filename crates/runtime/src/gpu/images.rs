@@ -11294,6 +11294,10 @@ impl Images {
 
     fn create_in_mode(&mut self, key: ImageKey, system_first: bool, purpose: hal::GuestImageUse) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_inner(key, system_first, purpose);
+        // (One not moved out is as it was: nothing of the title's was refused.)
+        if r.is_err() && purpose == hal::GuestImageUse::MovedOut {
+            return r;
+        }
         if let Err(e) = &r {
             if IMAGE_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 crate::warn!("images: creating an image failed: {e}");
@@ -12957,7 +12961,7 @@ impl Images {
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&old) { return Err("grow involves native image work".into()); }
         let new_key = ImageKey { layers, ..old };
-        let (image, mem, bytes) = self.create_in(new_key, system_first)?;
+        let (image, mem, bytes) = self.create_in_mode(new_key, system_first, if idle { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Target })?;
         self.to_general(image, new_key.format);
         let Some(prev) = self.map_remove(&old) else { return Err("grow_layers: image gone".into()) };
         let copy = |cmd: hal::CmdBuffer| {
@@ -18344,6 +18348,62 @@ mod promote_tests {
                 assert_eq!((i.write_gen, i.span, i.writer, i.gpu_written), (7, size, 5, true));
                 #[cfg(target_os = "linux")]
                 assert!(im.native_buffer_spans.as_ref().unwrap().find_overlap(k.base + size * 4 - 4, 4, |o| o == k).is_some(), "indexed with its whole span");
+                let new = i.image;
+                im.one_shot(|cmd| {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(new, hal::Layout::General, dst, &regions);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+            });
+            let wrong = from.iter().zip(to.iter()).filter(|(a, b)| a != b).count();
+            assert_eq!(wrong, 0, "of {n} texels, volume {}", k.ty3d);
+        }
+    }
+
+    /// The other way, for the video memory limit: an array and a volume small enough for a slab's
+    /// free room, which is video memory, are in system memory after it with every texel, their
+    /// blocks written through views and their age as they were; one used lately stays.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn small_images_leave_video_memory_with_every_texel() {
+        use std::sync::atomic::Ordering::SeqCst;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let now = super::super::FRAMES.fetch_max(1000, SeqCst).max(1000);
+        for k in [key(0x7500_0000, 6, 3, false), key(0x7600_0000, 8, 3, true)].map(|k| ImageKey { width: 256, height: 128, ..k }) {
+            let (mut regions, mut size) = (Vec::new(), 0u64);
+            for c in whole_copy(&k) {
+                regions.push(hal::BufferImageCopy { buffer_offset: size, buffer_row_length: 0, buffer_image_height: 0, image_subresource: c.src_subresource, image_offset: c.src_offset, image_extent: c.extent });
+                size += (c.extent.width * c.extent.height * c.extent.depth * c.src_subresource.layer_count) as u64 * 4;
+            }
+            let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+            let (src, _m, from) = hal::host_buffer(size, usage).unwrap();
+            let (dst, _n, to) = hal::host_buffer(size, usage).unwrap();
+            let n = size as usize / 4;
+            let (from, to) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u32, n), std::slice::from_raw_parts_mut(to as *mut u32, n)) };
+            for (i, x) in from.iter_mut().enumerate() {
+                *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
+            }
+            to.fill(0);
+            with(|im| {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                assert!(!<hal::B as hal::Backend>::in_system(&mem) && MoveOut { written: true, bytes, unused: MoveOut::AGE }.may());
+                im.to_general(image, k.format);
+                im.one_shot(|cmd| {
+                    hal::Cmd::raw(cmd).copy_buffer_to_image(src, image, hal::Layout::General, &regions);
+                });
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 3, gpu_parts: vec![(4, 8, 5)], part_gens: vec![(4, 8, 2)], mip_gens: Vec::new(), span: size, volume_guest_span: size * 4, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(now) });
+                assert!(!im.move_image(k, true).unwrap(), "used in this flip");
+                let old = now - MoveOut::AGE;
+                im.map[&k].used.0.used.store(old, SeqCst);
+                im.map[&k].used.0.drawn.store(old << 16 | 1, SeqCst);
+                assert!(im.move_image(k, true).unwrap(), "moved out");
+                let i = &im.map[&k];
+                assert!(i.image != image && <hal::B as hal::Backend>::in_system(&i.mem), "in system memory, not a slab's free room");
+                assert_eq!((i.write_gen, i.span, i.volume_guest_span, i.writer, i.block_gen), (7, size, size * 4, 5, 3));
+                assert_eq!((&i.gpu_parts, &i.part_gens), (&vec![(4, 8, 5)], &vec![(4, 8, 2)]));
+                assert_eq!((i.used.get(), i.used.0.drawn.load(SeqCst)), (old, old << 16 | 1));
                 let new = i.image;
                 im.one_shot(|cmd| {
                     hal::Cmd::raw(cmd).copy_image_to_buffer(new, hal::Layout::General, dst, &regions);
