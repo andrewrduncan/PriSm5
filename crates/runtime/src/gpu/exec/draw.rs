@@ -4844,7 +4844,17 @@ impl Exec {
                     *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
                 }
             }
-            if !same || feedback {
+            // (`drawlook`, diagnosis: a table as the card holds it right here.)
+            let looks = if super::super::drawlook::on() { super::super::drawlook::wants(&vs.user, crate::gpu::FRAMES.load(Ordering::Relaxed)) } else { Vec::new() };
+            if !same || feedback || !looks.is_empty() {
+                if !looks.is_empty() {
+                    self.end_rendering();
+                    for (name, at, n) in looks {
+                        if let Some(done) = super::super::drawlook::record(self.cmd(), name, at, n) {
+                            self.after_batch(done);
+                        }
+                    }
+                }
                 if feedback {
                     self.end_rendering();
                 } else {

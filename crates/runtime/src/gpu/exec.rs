@@ -22142,11 +22142,33 @@ impl Exec {
             }
         });
         if self.deferred {
-            self.eager_action = Some(action);
+            // (A `drawlook` of this chunk after it.)
+            let look = self.eager_action.take();
+            self.eager_action = Some(match look {
+                None => action,
+                Some(l) => Box::new(move || {
+                    action();
+                    l();
+                }),
+            });
         } else {
             self.actions.insert(0, action);
         }
         Ok(())
+    }
+
+    /// Diagnosis (`drawlook`): `f` once the batch being recorded has ended, a parallel worker's too.
+    fn after_batch(&mut self, f: Action) {
+        if !self.deferred {
+            return self.actions.push(f);
+        }
+        self.eager_action = Some(match self.eager_action.take() {
+            None => f,
+            Some(g) => Box::new(move || {
+                g();
+                f();
+            }),
+        });
     }
 
     /// Indirect dispatch arguments at `off` of `buf` (guest address `a`) copied to a slot of

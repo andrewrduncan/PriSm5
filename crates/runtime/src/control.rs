@@ -89,7 +89,7 @@ pub const COMMANDS: &[&str] = &[
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
-    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardview", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
+    "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardview", "drawlook", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "quit",
@@ -847,6 +847,20 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         })
                     }
                     _ => Err("usage: cardview <hex address> <hex length up to 0x2000000>, whole pages".into()),
+                }
+            }
+            "drawlook" => {
+                // Diagnosis: `drawlook <hex base> <hex bytes> <hex stride> <copies> <frames>`: a table
+                // (`copies` of `bytes`, `stride` apart) as the card holds it at each frame's first draw
+                // that reads it and after its last, and as the CPU reads it (`gpu::drawlook`).
+                let hex = |s: Option<&str>| s.and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                let (base, bytes, stride) = (hex(parts.next()), hex(parts.next()), hex(parts.next()));
+                let mut num = || parts.next().and_then(|v| v.parse::<u32>().ok());
+                match (base, bytes, stride, num(), num()) {
+                    (Some(base), Some(bytes), Some(stride), Some(count), Some(frames)) => {
+                        gpu::drawlook::start(gpu::drawlook::Tables { base, bytes, stride, count: count as u64 }, frames).inspect(|_| info!("control: drawlook from flip {flip} on"))
+                    }
+                    _ => Err("usage: drawlook <hex base> <hex bytes> <hex stride> <copies> <frames>".into()),
                 }
             }
             "cardmem" => {

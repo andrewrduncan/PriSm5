@@ -3126,6 +3126,7 @@ pub(crate) mod markers;
 pub mod gpures;
 pub mod holes;
 pub mod drawcensus;
+pub mod drawlook;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;
 pub mod itemcensus;
