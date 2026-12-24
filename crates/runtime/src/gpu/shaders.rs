@@ -1862,8 +1862,9 @@ impl GroupShard {
 static GROUP_PICKS: [Mutex<GroupShard>; 16] = [const { Mutex::new(GroupShard { map: std::collections::BTreeMap::new(), bytes: 0 }) }; 16];
 
 /// [stages asked for, answered as before, not for a changed word, kept, tables that differed from
-/// their own answer (`tune group_picks` 2)].
-static GROUP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// their own answer (`tune group_picks` 2), and of those the ones that agree when put together once
+/// more: the guest changed a word between the two reads].
+static GROUP_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// One more for `GROUP_STATS[k]` (0 or 1), added by the thread in sixty-fours: all recording
 /// threads count here, a few thousand times a frame.
@@ -2131,17 +2132,17 @@ pub(crate) fn record_picks_line() -> String {
     if asked == 0 {
         return String::new();
     }
-    let [stages, whole, moved, put, differ] = [0, 1, 2, 3, 4].map(|i| GROUP_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let [stages, whole, moved, put, differ, passing] = [0, 1, 2, 3, 4, 5].map(|i| GROUP_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     let (held, bytes) = GROUP_PICKS.iter().fold((0, 0), |(n, b), g| {
         let g = g.lock();
         (n + g.map.len(), b + g.bytes)
     });
     let [tried, had, shapeless, other, moved_kept, not_kept] = [0, 1, 2, 3, 4, 5].map(|i| MOVED_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     let moved_bytes: usize = MOVED.iter().map(|g| g.lock().bytes).sum();
-    let [stages, whole, asked, known, other] = [0, 1, 2, 3, 4].map(|i| RECORD_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
-    let by_record = match stages {
+    let [put_together, answered, records, known, renamed] = [0, 1, 2, 3, 4].map(|i| RECORD_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let by_record = match put_together {
         0 => String::new(),
-        _ => format!("    the same put together from the draw's records (`tune record_names`): {stages} stages, {whole} answered so; {asked} records, {known} known, {other} with another word behind a pointer\n"),
+        _ => format!("    the same put together from the draw's records (`tune record_names`): {put_together} stages, {answered} answered so; {records} records, {known} known, {renamed} with another word behind a pointer\n"),
     };
     let missed = by_record + &match super::tune::group_moved() {
         0 | 1 => String::new(),
@@ -2154,7 +2155,7 @@ pub(crate) fn record_picks_line() -> String {
         0 => missed,
         _ => missed + &format!("    the same by the records' words, wherever they lie (`tune group_moved`): {tried} stages, {had} known, {shapeless} new, {other} with other words, {moved_kept} kept, {not_kept} not to be kept so; {} MiB\n", moved_bytes >> 20),
     };
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n{by_words}", bytes >> 20)
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer, {passing} of them only until read again\n{by_words}", bytes >> 20)
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -9239,6 +9240,13 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                             let p = rd.record_picks((plan_key, load), l, user);
                             if had.is_some_and(|t| t.picks != p) {
                                 GROUP_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let again = match (&group, &group_key) {
+                                    (Some(g), Some(Some((k, _)))) if super::tune::record_names() => rd.group_by_records(g, k, &plan.table_picks, user),
+                                    _ => None,
+                                };
+                                if again.is_some_and(|g| g.table(load).is_some_and(|t| t.picks == p)) {
+                                    GROUP_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                             if rd.walked.is_some() && !group_new.iter().any(|t| t.load == load) {
                                 group_new.push(TablePicks { load, records: rd.record_count(l, user), picks: p.clone() });
