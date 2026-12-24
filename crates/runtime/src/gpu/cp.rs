@@ -2767,6 +2767,29 @@ static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// (`Cp::handshake_census`): stretches scanned, their commands, commands in
 /// stretches long enough to split, the ends met (other packets, buffer ends).
 static HS_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The same census for the graphics command processor (`tune cp_classes`): [stretches, their
+/// commands, commands in stretches long enough to split (`par::graphics_min`), -], its stretches
+/// by length (as `par::note_run`: <32, <64, <192, <512, <2048, more; [stretches, commands]), what
+/// ended them (opcode, 0x200 + event type, 0x130 the buffer end: [stretches, commands]).
+/// A stretch's end as the runs' status line names it (`par`).
+fn hs_end_name(w: usize) -> String {
+    match w {
+        0x130 => "buffer end".to_string(),
+        0x133 => "predicated".to_string(),
+        0x134 => "a bad header".to_string(),
+        w if w >= 0x200 => format!("event {:#x}", w - 0x200),
+        w if w >= 0x100 => format!("private {:#x}", w - 0x100),
+        w => op_name(w as u32).to_string(),
+    }
+}
+static GFX_HS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GFX_HS_LEN: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+static GFX_HS_END: parking_lot::Mutex<Vec<(usize, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+/// The graphics stretches' WRITE_DATA (census): [packets, to memory (dst_sel 5), to registers
+/// (0), elsewhere, 1 data word, 2, more (not held: the census ends the stretch there), polled by
+/// a wait later in the same stretch, write confirm asked, its address written again later in the
+/// stretch].
+static GFX_WD: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// The graphics CP's serial runs (`tune cp_classes`): [runs planned and left
 /// serial, commands executed in them, of those with the epoch unchanged since
 /// the run was planned, ns from planning to each command summed].
@@ -2990,7 +3013,8 @@ pub fn reset_classes() {
         c.store(0, Ordering::Relaxed);
     }
     OP_REFUSED.lock().clear();
-    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
+    GFX_HS_END.lock().clear();
+    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(GFX_HS.iter()).chain(GFX_HS_LEN.iter().flatten()).chain(GFX_WD.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     CP_CLASSES_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3148,6 +3172,19 @@ pub fn classes_line() -> String {
         s.push_str(&format!("    its commands per flip by why they were not in a parallel run: {}\n", why.join(", ")));
         let h: Vec<u64> = HS_CENSUS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         s.push_str(&format!("    its stretches through label writes, label waits and flushes (census): {:.1} a flip, {:.1} commands a flip in them, {:.1} of those in stretches long enough to split\n", h[0] as f64 / flips, h[1] as f64 / flips, h[2] as f64 / flips));
+    }
+    let g: Vec<u64> = GFX_HS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if g[0] != 0 {
+        let len: Vec<String> = ["<32", "<64", "<192", "<512", "<2048", ">=2048"].iter().zip(&GFX_HS_LEN).map(|(k, c)| format!("{k} {:.1}/{:.1}", c[0].load(Ordering::Relaxed) as f64 / flips, c[1].load(Ordering::Relaxed) as f64 / flips)).collect();
+        let mut ends = GFX_HS_END.lock().clone();
+        ends.sort_by_key(|e| std::cmp::Reverse(e.2));
+        let ends: Vec<String> = ends.iter().take(8).map(|&(w, n, c)| format!("{} {:.1}/{:.1}", hs_end_name(w), n as f64 / flips, c as f64 / flips)).collect();
+        let w: Vec<u64> = GFX_WD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        s.push_str(&format!(
+            "    graphics stretches through WRITE_DATA, label waits and flushes (census): {:.1} a flip, {:.1} commands a flip in them, {:.1} of those in stretches long enough to split; by length (stretches/commands a flip) {}; ended by {}; their WRITE_DATA a flip: {:.1} (to memory {:.1}, registers {:.1}, elsewhere {:.1}; 1 word {:.1}, 2 {:.1}, more {:.1}; polled later in the stretch {:.1}, write confirm {:.1}, address written again in the stretch {:.1})\n",
+            g[0] as f64 / flips, g[1] as f64 / flips, g[2] as f64 / flips, len.join(", "), ends.join(", "),
+            w[0] as f64 / flips, w[1] as f64 / flips, w[2] as f64 / flips, w[3] as f64 / flips, w[4] as f64 / flips, w[5] as f64 / flips, w[6] as f64 / flips, w[7] as f64 / flips, w[8] as f64 / flips, w[9] as f64 / flips
+        ));
     }
     let mut ops: Vec<(usize, u64, u64, u64)> = STRETCH_OPS
         .iter()
@@ -4438,8 +4475,15 @@ impl Cp {
         if self.hs_until.0 == end && from < self.hs_until.1 {
             return;
         }
+        let gfx = !self.compute;
         let mut c = from;
         let mut n = 0u64;
+        // (Graphics: the end, and the stretch's WRITE_DATA addresses for `GFX_WD`.)
+        let mut why = 0x130usize;
+        let mut written: Vec<u64> = Vec::new();
+        let wd = |k: usize| {
+            GFX_WD[k].fetch_add(1, Ordering::Relaxed);
+        };
         while c < end && valid(c, 4) {
             let h = f.rd(c);
             let header = Header::new(h);
@@ -4449,9 +4493,13 @@ impl Cp {
                     c += 4;
                     continue;
                 }
-                _ => break,
+                _ => {
+                    why = 0x134;
+                    break;
+                }
             };
             if header.predicated() {
+                why = 0x133;
                 break;
             }
             let opc = header.opcode();
@@ -4459,18 +4507,74 @@ impl Cp {
             if next > end || !valid(c, 4 * (len + 1)) {
                 break;
             }
+            let p = |i: u64| f.rd(c + 4 * (1 + i));
+            if gfx && opc == op::WRITE_DATA {
+                let (ctl, a) = (p(0), (p(1) as u64 | (p(2) as u64) << 32) & !3);
+                let words = len.saturating_sub(2);
+                wd(0);
+                wd(match (ctl >> 8) & 0xF {
+                    5 => 1,
+                    0 => 2,
+                    _ => 3,
+                });
+                wd(match words {
+                    0 | 1 => 4,
+                    2 => 5,
+                    _ => 6,
+                });
+                if ctl & (1 << 20) != 0 {
+                    wd(8);
+                }
+                if written.contains(&a) {
+                    wd(9);
+                } else {
+                    written.push(a);
+                }
+            }
+            if gfx && matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && p(0) & 0x10 != 0 && written.contains(&((p(1) as u64 | (p(2) as u64) << 32) & !3)) {
+                wd(7);
+            }
             if is_command(opc) {
                 n += 1;
             } else if opc == op::NOP {
                 if !matches!(ir::decode(c, h, len, &|i: u64| f.rd(c + 4 * (1 + i))).op, Op::Nop | Op::Marker(_)) {
+                    why = opc as usize;
                     break;
                 }
             } else if !(opc == op::SET_BASE || is_state(opc) || matches!(opc, op::EVENT_WRITE | op::ACQUIRE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) || (opc == op::WRITE_DATA && len <= 4)) {
+                why = if opc == op::EVENT_WRITE { 0x200 + (p(0) & 0x3F) as usize } else { opc as usize };
                 break;
             }
             c = next;
         }
         self.hs_until = (end, c);
+        if gfx {
+            let par_min = super::par::graphics_min() as u64;
+            GFX_HS[0].fetch_add(1, Ordering::Relaxed);
+            GFX_HS[1].fetch_add(n, Ordering::Relaxed);
+            if n >= par_min {
+                GFX_HS[2].fetch_add(n, Ordering::Relaxed);
+            }
+            let b = match n {
+                0..32 => 0,
+                32..64 => 1,
+                64..192 => 2,
+                192..512 => 3,
+                512..2048 => 4,
+                _ => 5,
+            };
+            GFX_HS_LEN[b][0].fetch_add(1, Ordering::Relaxed);
+            GFX_HS_LEN[b][1].fetch_add(n, Ordering::Relaxed);
+            let mut e = GFX_HS_END.lock();
+            match e.iter_mut().find(|x| x.0 == why) {
+                Some(x) => {
+                    x.1 += 1;
+                    x.2 += n;
+                }
+                None => e.push((why, 1, n)),
+            }
+            return;
+        }
         let par_min = (super::tune::par_min_compute() as usize).max(super::par::floor()) as u64;
         HS_CENSUS[0].fetch_add(1, Ordering::Relaxed);
         HS_CENSUS[1].fetch_add(n, Ordering::Relaxed);
@@ -4833,6 +4937,9 @@ impl Cp {
     /// others go to the workers' queue now (`gpu::par`).
     fn par_plan(&mut self, f: &Fetched, from: u64, end: u64) {
         if self.compute && super::tune::cp_classes() && self.name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()) == Some(super::tune::cp_classes_acb()) {
+            self.handshake_census(f, from, end);
+        }
+        if !self.compute && self.main_gfx && super::tune::cp_classes() {
             self.handshake_census(f, from, end);
         }
         // (Profile: `tune cp_classes`, `PLAN_PHASES`.)
