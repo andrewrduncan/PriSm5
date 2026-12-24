@@ -11164,6 +11164,7 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
                 log_program(a & 0x0000_FFFF_FFFF_FFFF);
             }
         }
+        hang_guard(r);
     }
     loop {
         let before = progress();
@@ -11199,6 +11200,70 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             Err(e) => return (false, format!("{e}")),
         }
     }
+}
+
+/// `DS_HANG_GUARD`: a batch still running after 2 s ends the process (`hang_guard`). On by
+/// default with Metal, off elsewhere (`1` turns it on, `0` off).
+fn hang_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_HANG_GUARD").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(gpu_metal),
+    })
+}
+
+/// Swap in use and in all, bytes (macOS: `vm.swapusage`; `physical_memory` counts swap as free
+/// memory there). None elsewhere.
+fn swap_used() -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut x: libc::xsw_usage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::xsw_usage>();
+        if unsafe { libc::sysctlbyname(c"vm.swapusage".as_ptr(), (&mut x as *mut libc::xsw_usage).cast(), &mut len, std::ptr::null_mut(), 0) } == 0 {
+            return Some((x.xsu_used, x.xsu_total));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swap_use_is_read_on_macos() {
+    let (used, total) = swap_used().expect("vm.swapusage");
+    assert!(used <= total);
+}
+
+/// A batch still running after 2 s (`wait_release_done`): with the guard on, the process exits
+/// now, after a report of the batch and of the machine's memory, instead of waiting for the
+/// kernel's GPU timeout (~10 s more) and the device loss after it.
+///
+/// Why: on a Mac the GPU and memory are the whole machine's. Madden 27's 12 s batches, each
+/// followed by device loss with video memory over budget, froze the Mac after a few runs and it
+/// had to be restarted (2026-12-24). In 40 runs, every batch still running after 2 s ended so
+/// (11 of 11) and no run that completed one survived it. A running Metal command buffer can't be
+/// cancelled: exiting stops new work and gives the memory back at once.
+fn hang_guard(r: &Release) {
+    if !hang_guard_on() {
+        return;
+    }
+    let mib = |b: u64| b >> 20;
+    let mem = crate::platform::sys::physical_memory().map_or("memory unknown".to_string(), |(total, free, _, _)| format!("memory {} MiB free of {} MiB", mib(free), mib(total)));
+    let swap = swap_used().map_or(String::new(), |(used, total)| format!(", swap {} MiB used of {} MiB", mib(used), mib(total)));
+    let mem = mem + &swap;
+    let vram = hal::device_budget().map_or(String::new(), |(used, budget)| format!("; GPU side {} of {} MiB budget", mib(used), mib(budget)));
+    let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
+    crate::error!(
+        "gpu[{}]: hang guard: batch #{} of {} command(s) still running after 2 s, exiting (DS_HANG_GUARD=0 waits for the device loss); {mem}{vram}; shaders {}; {}",
+        r.name,
+        r.seq,
+        r.shaders.len(),
+        list.join(" "),
+        ops_line(&r.ops)
+    );
+    crate::log::flush();
+    // (Not `process::exit`: other threads hold locks and wait on the GPU; nothing more is to run.)
+    unsafe { libc::_exit(0x48) }
 }
 
 /// Batches waited for past 10 s while other GPU work completed (`wait_release_done`).
