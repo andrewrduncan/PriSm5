@@ -133,16 +133,24 @@ unsafe fn report_context(line: &mut Line, g: &[i64]) {
         line.text(name);
         line.hex(g[reg as usize] as u64);
     }
-    let rsp = g[r::REG_RSP] as u64;
     line.text(b"\n frames:");
+    unsafe { each_frame(g, 12, |ret| {
+        line.text(b" ");
+        line.hex(ret);
+    }) };
+}
+
+/// The return addresses of a context's frame-pointer chain, innermost first.
+unsafe fn each_frame(g: &[i64], most: usize, mut each: impl FnMut(u64)) {
+    use crate::platform::sys as r;
+    let rsp = g[r::REG_RSP] as u64;
     let mut fp = g[r::REG_RBP] as u64;
-    for _ in 0..12 {
+    for _ in 0..most {
         if fp < rsp || fp >= rsp + (8 << 20) || fp % 8 != 0 {
             break;
         }
         let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
-        line.text(b" ");
-        line.hex(ret);
+        each(ret);
         if next <= fp {
             break;
         }
@@ -202,6 +210,89 @@ const WATCH_FDS_N: usize = 1024;
 static WATCH_FDS: [[std::sync::atomic::AtomicI32; WATCH_FDS_N]; 4] = [const { [const { std::sync::atomic::AtomicI32::new(-1) }; WATCH_FDS_N] }; 4];
 static WATCH_FDS_USED: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
 
+/// Stack words from rsp a hit is reported with (`DS_WATCH_STACK`, `watch <address> stack=<n>`;
+/// 0: none), for the first `STACKS_A_CALLER` hits of each caller: read by the thread itself in
+/// the handler, so no other thread can have moved them on.
+static WATCH_STACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const WATCH_STACK_MOST: u32 = 4096;
+const STACKS_A_CALLER: u32 = 4;
+/// (The caller, as `caller_key` has it, and its stacks so far. Full: no stacks for new callers.)
+type Callers = [(AtomicU64, std::sync::atomic::AtomicU32); 64];
+static WATCH_CALLERS: Callers = [const { (AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0)) }; 64];
+
+/// A hit's caller: the instruction and the four return addresses above it (one instruction may
+/// be reached on several ways). Never 0.
+fn caller_key(rip: u64, g: &[i64]) -> u64 {
+    let mut key = rip;
+    unsafe { each_frame(g, 4, |ret| key = key.wrapping_mul(0x100_0000_01b3) ^ ret) };
+    key.max(1)
+}
+
+/// Whether this caller is still owed a stack; counts it.
+fn first_of_caller(callers: &Callers, key: u64) -> bool {
+    for (k, n) in callers {
+        if matches!(k.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed), Ok(_)) || k.load(Ordering::Relaxed) == key {
+            return n.fetch_add(1, Ordering::Relaxed) < STACKS_A_CALLER;
+        }
+    }
+    false
+}
+
+/// Reads words from `at` on into `out`, as far as the memory goes; how many. (By the kernel:
+/// past the stack's end it stops where a plain read would fault. A handler may call it.)
+#[cfg(target_os = "linux")]
+fn own_words(at: u64, out: &mut [u64]) -> usize {
+    let mut n = 0;
+    // (Page by page: one piece that isn't there loses the whole call.)
+    while n < out.len() {
+        let from = at + 8 * n as u64;
+        let take = (out.len() - n).min(((0x1000 - (from & 0xFFF)) as usize / 8).max(1));
+        let to = libc::iovec { iov_base: out[n..].as_mut_ptr().cast(), iov_len: take * 8 };
+        let src = libc::iovec { iov_base: from as *mut _, iov_len: take * 8 };
+        if unsafe { libc::process_vm_readv(libc::getpid(), &to, 1, &src, 1, 0) } != (take * 8) as isize {
+            break;
+        }
+        n += take;
+    }
+    n
+}
+
+/// The hit's stack from rsp on, eight words a line (` stack 0x<address>: ...`), to stderr.
+#[cfg(target_os = "linux")]
+fn write_stack(rsp: u64, words: usize) {
+    let mut done = 0;
+    while done < words {
+        let mut row = [0u64; 64];
+        let want = (words - done).min(row.len());
+        let got = own_words(rsp + 8 * done as u64, &mut row[..want]);
+        let mut line = Line { bytes: [0; 2048], used: 0 };
+        for (i, eight) in row[..got].chunks(8).enumerate() {
+            line.text(b" stack ");
+            line.hex(rsp + 8 * (done + 8 * i) as u64);
+            line.text(b":");
+            for &w in eight {
+                line.text(b" ");
+                line.hex(w);
+            }
+            line.text(b"\n");
+        }
+        unsafe { line.write(libc::STDERR_FILENO) };
+        done += got;
+        if got < want {
+            break;
+        }
+    }
+}
+
+/// The words of stack each caller's first hits are reported with from now on.
+pub fn watch_stack(words: u32) {
+    WATCH_STACK.store(words.min(WATCH_STACK_MOST), Ordering::Relaxed);
+    for (k, n) in &WATCH_CALLERS {
+        k.store(0, Ordering::Relaxed);
+        n.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Counts a hit at `now` ms; whether its second now holds more than `limit` (0: never).
 fn over_rate(second: &(AtomicU64, std::sync::atomic::AtomicU32), now: u64, limit: u32) -> bool {
     if now.saturating_sub(second.0.load(Ordering::Relaxed)) >= 1000 {
@@ -242,6 +333,9 @@ fn watch_limits() {
     }
     if let Some(n) = number("DS_WATCH_RATE") {
         WATCH_RATE.store(n, Ordering::Relaxed);
+    }
+    if let Some(n) = number("DS_WATCH_STACK") {
+        watch_stack(n);
     }
 }
 
@@ -419,6 +513,13 @@ unsafe fn watch_hit(info: *mut libc::siginfo_t, context: *mut libc::c_void) -> b
             let fd = REPORT_FD.load(Ordering::Relaxed);
             if fd >= 0 {
                 line.write(fd);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let words = WATCH_STACK.load(Ordering::Relaxed);
+            if words != 0 && first_of_caller(&WATCH_CALLERS, caller_key(rip, g)) {
+                write_stack(g[crate::platform::sys::REG_RSP] as u64, words as usize);
             }
         }
     }
@@ -770,6 +871,28 @@ mod tests {
         // (A new second counts from the start; no limit at 0.)
         assert!(!super::over_rate(&second, 6000, 2000));
         assert!((0..10_000).all(|_| !super::over_rate(&second, 6001, 0)));
+    }
+
+    /// A hit's stack ends where the memory ends, and each caller gets its first few only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hits_stack_stops_at_the_stacks_end_and_comes_a_few_times_a_caller() {
+        use super::*;
+        unsafe {
+            let at = libc::mmap(std::ptr::null_mut(), 0x3000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as u64;
+            assert_eq!(libc::munmap((at + 0x2000) as *mut _, 0x1000), 0);
+            (0..0x400u64).for_each(|i| *((at + 8 * i) as *mut u64) = i);
+            let mut out = [u64::MAX; 0x300];
+            assert_eq!(own_words(at + 0xFC0, &mut out), 0x208, "over a page's end, up to the last word there is");
+            assert!(out[..0x208].iter().enumerate().all(|(i, &w)| w == 0x1F8 + i as u64));
+            assert_eq!(own_words(at + 0x2000, &mut out), 0);
+            libc::munmap(at as *mut _, 0x2000);
+        }
+        let callers: Callers = [const { (AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0)) }; 64];
+        for key in 1..=64 {
+            assert_eq!((0..9).filter(|_| first_of_caller(&callers, key)).count(), STACKS_A_CALLER as usize);
+        }
+        assert!(!first_of_caller(&callers, 65), "the table is full");
     }
 
     /// The real thing where the kernel lets us (a container may refuse perf events).
