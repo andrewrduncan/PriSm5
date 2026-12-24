@@ -391,6 +391,11 @@ mod hr_timer_tests {
             assert_eq!(sceKernelDeleteTimerEvent(h, 7), 0);
             assert_eq!(sceKernelDeleteTimerEvent(h, 7), sce(ENOENT));
             assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(20))), 0);
+            // Deleted while an event it triggered waits untaken: that event goes with it.
+            assert_eq!(sceKernelAddTimerEvent(h, 9, 1000, 6), 0);
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(sceKernelDeleteTimerEvent(h, 9), 0);
+            assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(20))), 0, "an event of a deleted timer");
         }
     }
 }
