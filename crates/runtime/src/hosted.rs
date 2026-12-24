@@ -143,6 +143,10 @@ struct Shared {
     /// the host adds a line there when the game ends at an exception nothing handled.
     log_path_len: AtomicU32,
     log_path: [std::sync::atomic::AtomicU16; 520],
+    /// The host's claim in the game's process before its first instruction (`claim_in_child`),
+    /// [the guest range, CUDA's window]: 0 not tried, 1 claimed, 2 refused (`claim_err`: why).
+    claim: [AtomicU32; 2],
+    claim_err: [AtomicU32; 2],
 }
 
 /// prism5's view of the mapping (hosted), or null.
@@ -267,6 +271,16 @@ pub fn init() {
         }
     }
     crate::info!("hosted: under the host (write faults on armed guest pages answered there; {name})");
+    if let Some(s) = shared() {
+        let (range, window) = crate::mem::claim_taken();
+        let word = |i: usize, taken: bool| match (s.claim[i].load(Ordering::Acquire), taken) {
+            (1, true) => "claimed and taken over".to_string(),
+            (1, false) => "claimed but not taken over (reserved here instead)".to_string(),
+            (2, _) => format!("refused (error {}): reserved here as before", s.claim_err[i].load(Ordering::Relaxed)),
+            _ => "not tried".to_string(),
+        };
+        crate::info!("hosted: the host's claim before the game's first instruction: the guest range {}, CUDA's window {}", word(0, range), word(1, window));
+    }
     // The game's libraries see no debugger. The host is one to Windows, so IsDebuggerPresent was
     // true here and code that stops only for a debugger stopped: NVIDIA's 621.40 compiler (the
     // breaks stepped over in `exception`), and a player's every start with DLSS (an RTX 5080 beside
@@ -968,12 +982,17 @@ pub fn run_host() -> ! {
     let held_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(&format!("{name}-held")).as_ptr()) };
     let exe = std::env::current_exe().expect("own path");
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--host").collect();
+    let claim = claim_wanted();
     let cmdline = std::iter::once(format!("\"{}\"", exe.display())).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
     // SAFETY: before any other thread of the host exists.
     unsafe {
         std::env::set_var("DS_HOSTED", &name);
         // A process started by a debugger otherwise gets the checking heap.
         std::env::set_var("_NO_DEBUG_HEAP", "1");
+        // The child takes over the range claimed for it (`claim_in_child`, `mem::starters_claim`).
+        if claim {
+            std::env::set_var("DS_CLAIMED", "1");
+        }
     }
     let mut cmd = wide(&cmdline);
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -1011,6 +1030,10 @@ pub fn run_host() -> ! {
         let mut status = DBG_CONTINUE;
         match ev.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => unsafe {
+                // (The process's first event: none of its code has run yet.)
+                if claim {
+                    claim_in_child(s, pi.hProcess);
+                }
                 let f = ev.u.CreateProcessInfo.hFile;
                 note_module(&mut modules, pi.hProcess, ev.u.CreateProcessInfo.lpBaseOfImage as u64, f);
                 if !f.is_null() {
@@ -1748,6 +1771,38 @@ pub fn wants_host() -> bool {
         return false;
     }
     crate::gpu::fe2::wanted()
+}
+
+/// Whether the host claims the game's address ranges in its process before its first instruction
+/// (`claim_in_child`): whenever the child would reserve the guest range as one placeholder
+/// (`mem::reserve_guest_range_once`'s mixed range: not with `DS_SECTIONS=1`, `DS_MIXED=0`,
+/// `DS_WRITE_WATCH=0` or the test `DS_SIM_OCCUPIED`), unless `DS_CLAIM_FIRST=0`.
+fn claim_wanted() -> bool {
+    let is = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x == v);
+    !is("DS_CLAIM_FIRST", "0") && !is("DS_SECTIONS", "1") && !is("DS_MIXED", "0") && !is("DS_WRITE_WATCH", "0") && std::env::var_os("DS_SIM_OCCUPIED").is_none()
+}
+
+/// The game's guest range (one placeholder, as the game's own reservation makes it) and CUDA's
+/// window (`mem::CUDA_LO`), reserved in its process at its first debug event, before its first
+/// instruction: nothing of its own (the loader's threads, its libraries' heaps, other programs'
+/// modules, Windows' worker threads) can take part of them first (an address the game asks for
+/// later, held by one of them, ended a start; MAIN 2026-12-24). The game takes them over
+/// (`mem::starters_claim`); a refusal is recorded (`Shared::claim`) and the game reserves them
+/// itself as before. CUDA's window only after the range.
+fn claim_in_child(s: &Shared, process: HANDLE) {
+    use crate::mem::{CUDA_HI, CUDA_LO, GUEST_BASE, GUEST_END};
+    let parts = [(GUEST_BASE, GUEST_END - GUEST_BASE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER), (CUDA_LO, CUDA_HI - CUDA_LO, MEM_RESERVE)];
+    for (i, &(at, size, kind)) in parts.iter().enumerate() {
+        // SAFETY: a reservation in the child's address space, nothing of the host's touched.
+        let p = unsafe { VirtualAlloc2(process, at as *const _, size as usize, kind, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        if p as u64 == at {
+            s.claim[i].store(1, Ordering::Release);
+        } else {
+            s.claim_err[i].store(unsafe { GetLastError() }, Ordering::Relaxed);
+            s.claim[i].store(2, Ordering::Release);
+            return;
+        }
+    }
 }
 
 /// `a` as one argument of a Windows command line, the way the C runtime's
