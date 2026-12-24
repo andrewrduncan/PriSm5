@@ -398,4 +398,28 @@ mod hr_timer_tests {
             assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(20))), 0, "an event of a deleted timer");
         }
     }
+
+    #[test]
+    fn timers_fire_in_the_order_they_fall_due_and_one_deleted_before_due_never() {
+        unsafe {
+            let mut h = 0u64;
+            assert_eq!(sceKernelCreateEqueue(&mut h, c"t".as_ptr() as _), 0);
+            let q = from_handle(h).unwrap();
+            let mut ev = [Kevent::default(); 4];
+            // Added latest first: they come by when they fall due, not by when they were added.
+            assert_eq!(sceKernelAddHRTimerEvent(h, 3, &[0, 90_000_000], 30), 0);
+            assert_eq!(sceKernelAddHRTimerEvent(h, 2, &[0, 60_000_000], 20), 0);
+            assert_eq!(sceKernelAddHRTimerEvent(h, 1, &[0, 30_000_000], 10), 0);
+            // A repeating timer deleted before its first period: no event ever.
+            assert_eq!(sceKernelAddTimerEvent(h, 4, 45_000, 40), 0);
+            assert_eq!(sceKernelDeleteTimerEvent(h, 4), 0);
+            let mut got = Vec::new();
+            while got.len() < 3 {
+                assert_eq!(q.wait(&mut ev[..1], Some(Instant::now() + Duration::from_secs(5))), 1, "a timer never fired");
+                got.push(ev[0].udata);
+            }
+            assert_eq!(got, [10, 20, 30]);
+            assert_eq!(q.wait(&mut ev, Some(Instant::now() + Duration::from_millis(80))), 0, "the deleted timer fired");
+        }
+    }
 }
