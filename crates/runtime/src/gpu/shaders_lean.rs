@@ -61,17 +61,56 @@ pub(super) fn costs_on() -> bool {
 }
 
 /// (Then the program's lean shape, `LAST_SHAPE`: resources, image tables, scalar loads, chain
-/// nodes, SGPR data words.)
-static COSTS: [[AtomicU64; 10]; 512] = [const { [const { AtomicU64::new(0) }; 10] }; 512];
+/// nodes, SGPR data words; then, of its lean preparations, the words read, those at an address
+/// the program's last preparation on the thread read too, and the preparations whose ranges were
+/// all its last one's, `note_same`.)
+static COSTS: [[AtomicU64; 13]; 512] = [const { [const { AtomicU64::new(0) }; 13] }; 512];
 
 thread_local! {
     /// The last lean preparation's shape (`DS_LEAN_COSTS`): resources, image tables, scalar
     /// loads, chain nodes, SGPR data words.
     static LAST_SHAPE: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
+    /// The ranges each program's last lean preparation on the thread read (`note_same`), sorted.
+    static LAST_READS: std::cell::RefCell<super::super::fx::Map<u64, Vec<(u64, u64)>>> = std::cell::RefCell::new(Default::default());
 }
 
-/// Notes one preparation of the program at `addr`: `full` 0 lean, 1 full path.
-pub(super) fn cost_note(addr: u64, full: usize, cycles: u64) {
+/// Words in ranges `a` (sorted, as `(address, bytes)`) that ranges `b` (sorted) also cover.
+fn covered_words(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let (mut j, mut n) = (0, 0u64);
+    for &(s, len) in a {
+        let e = s + len;
+        while j < b.len() && b[j].0 + b[j].1 <= s {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 < e {
+            n += (e.min(b[k].0 + b[k].1) - s.max(b[k].0)) / 4;
+            k += 1;
+        }
+    }
+    n
+}
+
+/// Of a lean preparation of the program at `addr` that read `reads` (`DS_LEAN_COSTS`): its
+/// words, those at an address the program's last one on this thread read too, and whether its
+/// ranges were all that one's.
+fn note_same(addr: u64, reads: &[(u64, u64)]) -> [u64; 3] {
+    let mut now = reads.to_vec();
+    now.sort_unstable();
+    let words = now.iter().map(|r| r.1 / 4).sum::<u64>();
+    LAST_READS.with(|m| {
+        let mut m = m.borrow_mut();
+        let last = m.entry(addr).or_default();
+        let same = covered_words(&now, last);
+        let all = (!last.is_empty() && *last == now) as u64;
+        *last = now;
+        [words, same, all]
+    })
+}
+
+/// Notes one preparation of the program at `addr`: `full` 0 lean, 1 full path; `same`: a lean
+/// one's `note_same`.
+pub(super) fn cost_note(addr: u64, full: usize, cycles: u64, same: [u64; 3]) {
     let mut s = ((addr >> 8) ^ (addr >> 17)) as usize & 511;
     for _ in 0..8 {
         let e = &COSTS[s];
@@ -82,6 +121,9 @@ pub(super) fn cost_note(addr: u64, full: usize, cycles: u64) {
             if full == 0 {
                 for (k, v) in LAST_SHAPE.with(|c| c.get()).into_iter().enumerate() {
                     e[5 + k].store(v as u64, Ordering::Relaxed);
+                }
+                for (k, v) in same.into_iter().enumerate() {
+                    e[10 + k].fetch_add(v, Ordering::Relaxed);
                 }
             }
             return;
@@ -96,10 +138,10 @@ fn costs_line() -> String {
         return String::new();
     }
     let hz = super::super::threadcpu::tsc_hz();
-    let mut v: Vec<[u64; 10]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
+    let mut v: Vec<[u64; 13]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
     v.sort_by_key(|e| std::cmp::Reverse(e[2] + e[4]));
     let each = |n: u64, c: u64| if n == 0 { "-".to_string() } else { format!("{n} x {:.1} us", c as f64 * 1e6 / hz / n as f64) };
-    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}; lean shape: {} resources ({} image tables), {} scalar loads, {} chain nodes, {} SGPR data words\n", e[0], each(e[1], e[2]), each(e[3], e[4]), e[5], e[6], e[7], e[8], e[9])).collect();
+    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}; lean shape: {} resources ({} image tables), {} scalar loads, {} chain nodes, {} SGPR data words; words read {:.0} a preparation, at the last one's addresses {:.1}%, all its ranges again {:.1}%\n", e[0], each(e[1], e[2]), each(e[3], e[4]), e[5], e[6], e[7], e[8], e[9], e[10] as f64 / e[1].max(1) as f64, 100.0 * e[11] as f64 / e[10].max(1) as f64, 100.0 * e[12] as f64 / e[1].max(1) as f64)).collect();
     format!("    preparations by program (`DS_LEAN_COSTS`; `tune lean_chains` {}):\n{}", lean_chains(), rows.concat())
 }
 
@@ -655,7 +697,11 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
             pixel(0, c);
         }
         if costs_on() {
-            cost_note(addr, 0, c);
+            let same = match &r {
+                Some(Ok(p)) => note_same(addr, &p.reads),
+                _ => [0; 3],
+            };
+            cost_note(addr, 0, c, same);
         }
         if twice_on() {
             // The same preparation again on warm caches: what it costs without its misses.
@@ -1754,6 +1800,17 @@ mod tests {
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
         (want, got, covered(&full.reads), covered(&rd.reads), nodes.len())
+    }
+
+    #[test]
+    fn words_at_the_last_preparations_addresses_are_counted_once_each() {
+        use super::covered_words;
+        // (Ranges as (address, bytes), sorted; partial overlaps count the shared words only.)
+        assert_eq!(covered_words(&[(0x1000, 16)], &[(0x1000, 16)]), 4);
+        assert_eq!(covered_words(&[(0x1000, 16)], &[(0x1008, 16)]), 2);
+        assert_eq!(covered_words(&[(0x1000, 16), (0x2000, 8)], &[(0x0ff0, 0x20), (0x2004, 4), (0x3000, 4)]), 5);
+        assert_eq!(covered_words(&[(0x1000, 16)], &[]), 0);
+        assert_eq!(covered_words(&[(0x1000, 4), (0x1010, 4)], &[(0x1000, 0x20)]), 2);
     }
 
     #[test]

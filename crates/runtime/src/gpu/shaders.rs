@@ -3558,7 +3558,7 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         lean::pixel(1, c);
     }
     if lean::costs_on() {
-        lean::cost_note(addr, 1, c);
+        lean::cost_note(addr, 1, c, [0; 3]);
     }
     if let Ok(p) = &r {
         lean::learn(p, spec, tkey);
