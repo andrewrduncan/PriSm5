@@ -854,8 +854,8 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let used = [rd.reads.len() as u32, rd.words.len() as u32, 0];
     lp.hints.set(used);
     rd.save_spans();
-    drop(nodes_ref);
     let Reader { reads, words, unread, chain_vals, .. } = rd;
+    drop(nodes_ref);
     pool::put_addrs(chain_vals);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
