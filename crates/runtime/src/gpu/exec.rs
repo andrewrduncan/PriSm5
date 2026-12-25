@@ -33395,6 +33395,7 @@ pub fn status() -> String {
         + &super::pcache::status()
         + &super::trcache::status()
         + &unpublished_line()
+        + &super::trcache::load_split_line()
         + &super::images::scrub_status()
         + &super::images::stream_status()
         + &super::shaders::lean_memo_line()

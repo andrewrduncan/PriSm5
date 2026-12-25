@@ -7489,7 +7489,9 @@ fn a_slot_without_a_texture_keeps_its_shape() {
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
 fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: &Spec, key_spec: Spec) -> Result<Arc<Translated>, String> {
+    let t0 = std::time::Instant::now();
     note_shapes(plan_key, insts, plan, spec);
+    super::trcache::LOAD_SPLIT[6].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
     let out = match super::trcache::load(plan_key, spec_hash) {
@@ -7501,8 +7503,11 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
                 }
             }
             let mut o = o;
+            let ta = std::time::Instant::now();
             (o.sampler_images, o.lod_free) = translate::sampled_images(insts, plan);
             o.hook_loads = if o.guest_reads { translate::hook_loads(insts, plan) } else { Vec::new() };
+            super::trcache::LOAD_SPLIT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::trcache::LOAD_SPLIT[5].fetch_add(ta.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             o
         }
         None => {
