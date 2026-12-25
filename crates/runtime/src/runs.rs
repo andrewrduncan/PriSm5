@@ -52,6 +52,18 @@ pub fn prune_shots(runs: &Path, budget: u64) {
     }
 }
 
+/// The seconds between two interval screenshots, or none: they are taken only where they are asked
+/// for, with `DS_LINUX_INTERVAL_SHOTS=1` (every 5 s) or `DS_LINUX_SHOT_SECONDS=<n>`; `=0` of the first
+/// keeps them off whatever the second says. They were on by default until 2026-12-25: each is a 4K
+/// picture read back, packed and written, and in play the thread that does it used 40 to 100 % of a core.
+pub fn interval_seconds(shots: Option<&str>, seconds: Option<&str>) -> Option<u64> {
+    if shots == Some("0") {
+        return None;
+    }
+    let every = seconds.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0);
+    every.or(shots.filter(|v| !v.is_empty()).map(|_| 5))
+}
+
 /// Whether `name` is an interval screenshot's file name (`elapsed-0315s.png`).
 pub fn is_interval_shot(name: &str) -> bool {
     name.strip_prefix("elapsed-").and_then(|n| n.strip_suffix("s.png")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -69,6 +81,17 @@ pub const SHOTS_PER_RUN: u64 = 60;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interval_shots_are_taken_only_where_asked_for() {
+        assert_eq!(interval_seconds(None, None), None);
+        assert_eq!(interval_seconds(Some("1"), None), Some(5));
+        assert_eq!(interval_seconds(None, Some("2")), Some(2));
+        assert_eq!(interval_seconds(Some("1"), Some("30")), Some(30));
+        assert_eq!(interval_seconds(Some("0"), Some("2")), None);
+        assert_eq!(interval_seconds(Some("1"), Some("0")), Some(5));
+        assert_eq!(interval_seconds(Some(""), Some("no")), None);
+    }
 
     #[test]
     fn interval_shot_names() {

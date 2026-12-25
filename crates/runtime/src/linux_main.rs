@@ -796,8 +796,7 @@ fn run() -> Result<(), String> {
                 info!("Linux adaptive: {seconds}s fg_packets={fg_packets} fg_real_shown={fg_real_shown} fg_generated_shown={fg_generated_shown} fg_repeats={fg_repeats} fg_drops={fg_drops} fg_copy_ns={fg_copy_ns} fg_age_ns={fg_age_ns}");
                 info!("Linux play: {seconds}s {}", play_counters().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
             }
-            // (Every `DS_LINUX_SHOT_SECONDS`, 5 by default: short-lived artifacts show in more of
-            // them. ~18 MB each at 4K; the run directory's screenshots are diagnosis, cleaned up.)
+            // (Interval screenshots, only where asked for: `runs::interval_seconds`. ~18 MB each at 4K; the run directory's screenshots are diagnosis, cleaned up.)
             // (The vertex outlier census drains at presents; offscreen runs have none.)
             if offscreen && gpu::shaders::vs_outlier().is_some() {
                 gpu::exec::outlier_note(crate::log::elapsed_ms(), gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
@@ -807,9 +806,12 @@ fn run() -> Result<(), String> {
             if CENSUS_AT.get_or_init(|| std::env::var("DS_NAN_CENSUS_SECONDS").map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()).contains(&seconds) {
                 gpu::images::request_nan_census();
             }
-            static SHOT_SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-            let every = *SHOT_SECONDS.get_or_init(|| std::env::var("DS_LINUX_SHOT_SECONDS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(5));
-            if !headless && seconds % every == 0 && std::env::var("DS_LINUX_INTERVAL_SHOTS").ok().as_deref() != Some("0") {
+            static SHOT_SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let every = SHOT_SECONDS.get_or_init(|| {
+                let var = |name| std::env::var(name).ok();
+                crate::runs::interval_seconds(var("DS_LINUX_INTERVAL_SHOTS").as_deref(), var("DS_LINUX_SHOT_SECONDS").as_deref())
+            });
+            if let Some(every) = every.filter(|n| !headless && seconds % n == 0) {
                 session_step(1);
                 let mut shot = hle::libs::videoout::SHOT_REQUEST.lock();
                 if shot.is_none() { *shot = Some(format!("elapsed-{seconds:04}s")); }
