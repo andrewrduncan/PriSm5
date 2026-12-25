@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 243] = [
+    static ALL: [Tunable; 244] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -295,6 +295,7 @@ pub mod tune {
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_check", env: "DS_RELOAD_CHECK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -806,6 +807,7 @@ pub mod tune {
     const LEAN_TABLES: usize = 240;
     const STORE_ARRAYS: usize = 241;
     const RELOAD_CHECK: usize = 242;
+    const RELOAD_LOG: usize = 243;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -873,6 +875,14 @@ pub mod tune {
     /// `cp_classes` lines). 0: off.
     pub fn reload_check() -> bool {
         get(RELOAD_CHECK) != 0
+    }
+
+    /// Diagnosis (#21): every reload of an image that buffer writes covered is logged (flip,
+    /// queue, batch, image, path: on the GPU from the import or the mirror, on the CPU), and
+    /// after it each new reader of that image (program, thread, the attachments it draws to).
+    /// 0: off.
+    pub fn reload_log() -> bool {
+        get(RELOAD_LOG) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1211,6 +1221,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[RELOAD_CHECK].name, "reload_check");
+        assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
     }
 
     #[cfg(test)]

@@ -14058,6 +14058,48 @@ fn completion_thread() {
 /// copy pending, under one image-cache lock (a lock per texture and per
 /// query took ~0.9 us per draw, run 20261011-135122).
 pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
+    let extra = v.len();
+    let r = image_hazards_inner(stages, v);
+    if super::tune::reload_log() {
+        reload_log_uses(stages, v, extra);
+    }
+    r
+}
+
+/// `tune reload_log`: images reloaded after buffer writes covered them, by base: (flip of the
+/// reload, the readers logged since: program, thread).
+static RELOADED: parking_lot::Mutex<Option<HashMap<u64, (u64, Vec<(u64, String)>)>>> = parking_lot::Mutex::new(None);
+
+/// `tune reload_log`: a reload of `keys` (`how`: the path) on this executor, logged and watched.
+fn reload_log(keys: &[(super::images::ImageKey, u64)], how: &str, queue: &str, batch: u64) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = RELOADED.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    for (k, size) in keys {
+        crate::info!("reload log: flip {flip} {queue} batch {batch}: image {:#x} {}x{} {:?} ({:#x} bytes) reloaded {how}", k.base, k.width, k.height, k.format, size);
+        m.insert(k.base, (flip, Vec::new()));
+    }
+}
+
+/// `tune reload_log`: a command's sampled images (`v[extra..]`) that were reloaded: each new
+/// reader (program, thread) after a reload is logged with its attachments.
+fn reload_log_uses(stages: &[&Prepared], v: &[super::images::ImageKey], extra: usize) {
+    let mut g = RELOADED.lock();
+    let Some(m) = g.as_mut() else { return };
+    let thread = std::thread::current().name().unwrap_or("?").to_string();
+    let prog = stages.last().map_or(0, |p| p.addr);
+    for k in v.get(extra..).unwrap_or(&[]) {
+        let Some((at, seen)) = m.get_mut(&k.base) else { continue };
+        if seen.len() >= 8 || seen.iter().any(|s| s.0 == prog && s.1 == thread) {
+            continue;
+        }
+        seen.push((prog, thread.clone()));
+        let att: Vec<String> = v[..extra.min(v.len())].iter().map(|a| format!("{:#x} {}x{} {:?}", a.base, a.width, a.height, a.format)).collect();
+        crate::info!("reload log: flip {} {thread}: image {:#x} (reloaded at flip {at}) sampled by program {prog:#x} (stages {}), drawing to [{}]", super::FRAMES.load(Ordering::Relaxed), k.base, stages.len(), att.join(", "));
+    }
+}
+
+fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     // This thread's memos first (no lock); the cache's lock only on a miss
     // or when a fast clear or overwrite is pending somewhere. `v` holds the
     // attachments' keys (kept); the stages' images are added.
@@ -24257,6 +24299,11 @@ impl Exec {
         }
         RELOAD_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
         RELOAD_GPU_NO[12].fetch_add(outside, Ordering::Relaxed);
+        if super::tune::reload_log() {
+            let ks: Vec<(super::images::ImageKey, u64)> = keys.iter().filter_map(|k| list.iter().find(|r| r.base == k.base).map(|r| (*k, r.size))).collect();
+            let how = if outside > 0 { "on the GPU from the import" } else { "on the GPU from the mirror" };
+            reload_log(&ks, how, &self.name, self.batch_count);
+        }
         // Another queue's command processor uses the images as they are once their marks are gone:
         // what it submits then must follow this reload.
         match super::tune::image_reload_gpu() {
@@ -24366,6 +24413,10 @@ impl Exec {
         } else {
             Vec::new()
         };
+        if super::tune::reload_log() {
+            let ks: Vec<(super::images::ImageKey, u64)> = super::images::with(|im| im.overwritten_spans(keys)).into_iter().filter_map(|(b, n)| keys.iter().find(|k| k.base == b).map(|k| (*k, n))).collect();
+            reload_log(&ks, "on the CPU after a drain", &self.name, self.batch_count);
+        }
         let t = std::time::Instant::now();
         super::images::with(|im| im.reload_overwritten(keys));
         RELOAD_CPU[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
