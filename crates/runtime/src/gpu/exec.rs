@@ -15916,6 +15916,101 @@ pub(super) fn stamp_worth(work: Option<u64>, big: u64) -> bool {
 /// [fills, bytes left out under GPU-written images, bytes stored].
 pub static FILL_PARTIAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// A single-colour fast clear's pass seen (`verify::block_origin_fill`), kept for the diagnosis
+/// of its image's readers (`note_block_pass_reads`): the range it stores into, its element, the
+/// program, the flip, and whether a render target was bound over its range since.
+struct BlockPass {
+    base: u64,
+    bytes: u64,
+    element: Vec<u8>,
+    program: u64,
+    flip: u64,
+    drawn: bool,
+}
+
+static BLOCK_PASSES: Mutex<Vec<BlockPass>> = Mutex::new(Vec::new());
+/// `BLOCK_PASSES`' length, looked at without the lock.
+static BLOCK_PASS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes a block-origin pass (diagnosis: once per program and range, logged).
+fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec<u8>) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = BLOCK_PASSES.lock();
+    let new = match g.iter_mut().find(|b| b.base == base) {
+        Some(b) => {
+            let new = b.program != program || b.bytes != bytes;
+            *b = BlockPass { base, bytes, element: element.clone(), program, flip, drawn: false };
+            new
+        }
+        None if g.len() < 16 => {
+            g.push(BlockPass { base, bytes, element: element.clone(), program, flip, drawn: false });
+            true
+        }
+        None => false,
+    };
+    BLOCK_PASS_N.store(g.len(), Ordering::Relaxed);
+    drop(g);
+    if new {
+        crate::info!("gpu[{name}]: block-origin pass cs {program:#x}: element {element:02x?} at the start of every {}-byte block of {base:#x}+{bytes:#x} (flip {flip})", verify::DCC_BLOCK_BYTES);
+    }
+}
+
+/// A render target bound over a block-origin pass's range (diagnosis, `Images::bind_target`).
+pub(crate) fn note_block_pass_target(base: u64, width: u32, height: u32, format: hal::Format) {
+    if BLOCK_PASS_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut g = BLOCK_PASSES.lock();
+    let Some(b) = g.iter_mut().find(|b| b.base <= base && base < b.base + b.bytes && !b.drawn) else { return };
+    b.drawn = true;
+    let (pb, prog) = (b.base, b.program);
+    drop(g);
+    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let mut s = SEEN.lock();
+    if s.len() < 32 && !s.contains(&(pb, base)) {
+        s.push((pb, base));
+        drop(s);
+        crate::info!("gpu: block-origin image {pb:#x} (pass cs {prog:#x}) drawn over: render target {base:#x} {width}x{height} {format:?} after the pass (flip {})", super::FRAMES.load(Ordering::Relaxed));
+    }
+}
+
+/// Diagnosis of a block-origin pass's readers: once per reading program and T#, its T# with its
+/// DCC metadata (`Tsharp::metadata`), the word a fill left there (`Images::loose_fill_at`) and
+/// whether a render target was bound over the image between the pass and the read.
+fn note_block_pass_reads(name: &str, who: &str, program: u64, textures: &[((u64, u64), super::desc::Tsharp)]) {
+    if BLOCK_PASS_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let hits: Vec<(super::desc::Tsharp, u64, u64, Vec<u8>, u64, u64, bool)> = {
+        let g = BLOCK_PASSES.lock();
+        textures.iter().filter_map(|(_, t)| g.iter().find(|b| b.base <= t.base && t.base < b.base + b.bytes).map(|b| (*t, b.base, b.bytes, b.element.clone(), b.program, b.flip, b.drawn))).collect()
+    };
+    if hits.is_empty() {
+        return;
+    }
+    static SEEN: Mutex<Vec<(u64, [u32; 8])>> = Mutex::new(Vec::new());
+    for (t, base, bytes, element, pass, flip, drawn) in hits {
+        {
+            let mut s = SEEN.lock();
+            if s.len() >= 64 || s.contains(&(program, t.raw)) {
+                continue;
+            }
+            s.push((program, t.raw));
+        }
+        let meta = t.metadata();
+        let fill = meta.and_then(|m| super::images::with(|im| im.loose_fill_at(m)));
+        let place = match meta {
+            None => "none",
+            Some(m) if m == base + bytes => "right after the pass's range",
+            Some(_) => "elsewhere",
+        };
+        crate::info!(
+            "gpu[{name}]: block-origin image {base:#x} (pass cs {pass:#x} flip {flip}, element {element:02x?}) read by {who} {program:#x} at flip {}: T# base {:#x} {}x{} format {} type {}, DCC metadata {meta:#x?} ({place}), a fill there {fill:#x?}; a render target over it since the pass: {drawn} (raw {:08x?})",
+            super::FRAMES.load(Ordering::Relaxed), t.base, t.width, t.height, t.format, t.ty, t.raw
+        );
+    }
+}
+
 /// The status line of `tune fill_partial` ("" before any).
 fn fill_partial_line() -> String {
     let v: Vec<u64> = FILL_PARTIAL.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -31997,6 +32092,7 @@ impl Exec {
         textures.clear();
         texture_ranges_into(&p, &mut textures);
         self.adopt_stored_textures(&p);
+        note_block_pass_reads(&self.name, "dispatch cs", p.addr, &textures);
         self.sync_textures(&textures, SYNC_CS_TEXTURES);
         self.tex_scratch = textures;
         if self.stopped {
@@ -32079,6 +32175,9 @@ impl Exec {
         if !plain && super::tune::fill_dma() && verify::fill_value(&p).is_some() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("gpu[{}]: fill kernel cs {:#x} stays a dispatch: indirect {}, COMPUTE_NUM_THREAD_X {:#x}, start {:?}", self.name, p.addr, indirect.is_some(), cp.reg(Space::Sh, 0x207), [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)]));
+        }
+        if let Some((base, bytes, element)) = verify::block_origin_fill(&p, groups, local, threads_x) {
+            note_block_pass(&self.name, p.addr, base, bytes, element);
         }
         if let Some(why) = verify::fill_refused(&p) {
             // Once per program and reason: a fill kernel whose value is not taken (so its
@@ -32202,8 +32301,10 @@ impl Exec {
                     }
                     EXECUTED.fetch_add(1, Ordering::Relaxed);
                     FILLS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
-                    // `DS_GPU_VERIFY=1` compares the result as for the kernel.
-                    if let Some(mut ch) = verify::check_for(&p, groups, local) {
+                    // `DS_GPU_VERIFY=1` compares the result as for the kernel. (Not a fill stored in
+                    // part, `tune fill_partial`: the bytes under GPU-written images keep what they
+                    // held, those images cleared instead; 326 false failures in one NBA start.)
+                    if let Some(mut ch) = verify::check_for(&p, groups, local).filter(|_| parts.is_none()) {
                         ch.writes_mark = self.pending_log.len();
                         self.checks.push(ch);
                     }
