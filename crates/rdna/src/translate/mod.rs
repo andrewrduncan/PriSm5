@@ -2182,7 +2182,10 @@ fn learned_table_of(plan: &Plan, r: usize, learn: Learn) -> bool {
         let w = x.table.and_then(|pc| plan.table_picks.get(&pc)).and_then(|l| l.reg.record());
         w.is_some_and(|w| w.from == crate::analysis::Prov::Const(0) && w.first == crate::analysis::Prov::Const(0))
     };
-    table && (!picked_table(plan, x) || learn == Learn::Pools && pool())
+    // (A table picked by a branch-bounded record, `BufLoad::by_branch`: its picks fill the list
+    // when they can be read, and learning does when not, as before.)
+    let by_branch = || x.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch());
+    table && (!picked_table(plan, x) || learn == Learn::Tables && by_branch() || learn == Learn::Pools && pool())
 }
 
 /// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
