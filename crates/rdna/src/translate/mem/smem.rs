@@ -15,13 +15,44 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     // (glc loads: coherent across workgroups, `T::volatile_loads`.)
     tr.volatile_loads = ins.glc();
     tr.scalar_load = !ins.glc() && !tr.drops_scalar_cache;
-    let r = smem_inner(tr, ins);
+    // (A load at a record's offset that a comparison bounds, `Plan::load_bounds`: decided before
+    // the load, which may overwrite the bound's register; past the bound it reads 0.)
+    let within = match tr.plan.load_bounds.get(&ins.pc).copied() {
+        Some(b) if ins.smem_soffset() != crate::OP_NULL => Some(load_within(tr, ins, b)),
+        _ => None,
+    }
+    .transpose();
+    let r = within.and_then(|w| {
+        smem_inner(tr, ins, w)?;
+        let Some(w) = w else { return Ok(()) };
+        let (u, z) = (tr.t.u32, tr.u(0));
+        for j in 0..smem_dwords(ins.name().unwrap_or("")) {
+            let d = ins.sdst() as u32 + j;
+            let v = tr.sreg(d)?;
+            let v = e(tr.b.select(u, None, w, v, z))?;
+            tr.set_sreg(d, v)?;
+        }
+        Ok(())
+    });
     tr.volatile_loads = false;
     tr.scalar_load = false;
     r
 }
 
-pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
+/// Whether the offset register of load `ins` lies inside `Plan::load_bounds`' bound
+/// `(register, scale k, <=)`: offset / k < (or <=) the register.
+fn load_within(tr: &mut T, ins: &Inst, (reg, k, le): (u16, u32, bool)) -> R<Word> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let so = tr.operand(ins, ins.smem_soffset())?;
+    let kk = tr.u(k);
+    let q = e(tr.b.u_div(u, None, so, kk))?;
+    let n = tr.sreg(reg as u32)?;
+    e(if le { tr.b.u_less_than_equal(b, None, q, n) } else { tr.b.u_less_than(b, None, q, n) })
+}
+
+/// `within`: `load_within`'s decision for a bounded load; past the bound its offset register
+/// counts as 0, before any address is made of it.
+pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let d = ins.sdst() as u32;
@@ -56,6 +87,13 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
         let mut dynamic = None;
         if ins.smem_soffset() != crate::OP_NULL {
             let so = tr.operand(ins, ins.smem_soffset())?;
+            let so = match within {
+                Some(w) => {
+                    let z = tr.u(0);
+                    e(tr.b.select(u, None, w, so, z))?
+                }
+                None => so,
+            };
             dynamic = Some(so);
             off = e(tr.b.i_add(u, None, off, so))?;
         }

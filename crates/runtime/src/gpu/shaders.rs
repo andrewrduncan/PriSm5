@@ -2032,6 +2032,40 @@ fn each_word_once(reads: &[(u64, u64)], words: &[u32]) -> Option<(Vec<(u64, u64)
 static PICK_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Status line of `RecordPicks`.
+/// Of tables picked by a branch-bounded record (`base_picks`): bound by their picks, and learned
+/// instead because they named none, more than a list holds, or words a batch not finished writes.
+static BASE_PICKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The picks of table `i` of program `addr`, picked by a branch-bounded record
+/// (`BufLoad::by_branch`), if they stand; `reads`: what they were read from. None (learned as
+/// before, counted, named once per program and reason): none named; more than the list holds
+/// beside its empty last entry; or a batch not finished writes a word they were read from (the
+/// card writes the records, and the values read are old). (A batch still being recorded may write
+/// them too: nothing tells that here.)
+fn base_picks(addr: u64, i: usize, p: Vec<u32>, reads: &[(u64, u64)]) -> Option<Vec<u32>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let busy = || reads.iter().find_map(|&(a, n)| super::exec::pending_writes(a, n));
+    let why = if p.is_empty() {
+        Some((1, "its records name no entry".to_string()))
+    } else if p.len() >= rdna::translate::IMAGE_TABLE_LEN as usize {
+        Some((2, format!("its records name {} entries, more than {} beside the empty one", p.len(), rdna::translate::IMAGE_TABLE_LEN - 1)))
+    } else {
+        busy().map(|b| (3, format!("batch {b}, not finished, writes a word they were read from")))
+    };
+    let Some((k, why)) = why else {
+        BASE_PICKS[0].fetch_add(1, Relaxed);
+        return Some(p);
+    };
+    BASE_PICKS[k].fetch_add(1, Relaxed);
+    static TOLD: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+    let mut told = TOLD.lock();
+    if !told.contains(&(addr, i, k)) && told.len() < 256 {
+        told.push((addr, i, k));
+        crate::info!("shaders: program {addr:#x} table {i}: entries picked by a bounded record learned instead: {why}");
+    }
+    None
+}
+
 pub(crate) fn record_picks_line() -> String {
     let [asked, kept, changed, walked, keyless] = [0, 1, 2, 3, 4].map(|i| PICK_STATS[i].load(std::sync::atomic::Ordering::Relaxed));
     if asked == 0 {
@@ -2042,7 +2076,8 @@ pub(crate) fn record_picks_line() -> String {
         let g = g.lock();
         (n + g.map.len(), b + g.bytes)
     });
-    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer\n", bytes >> 20)
+    let [bound, none, many, busy] = [0, 1, 2, 3].map(|i| BASE_PICKS[i].load(std::sync::atomic::Ordering::Relaxed));
+    format!("    textures named by a draw's records: {asked} tables, {kept} as the last time, {changed} with a changed word, {keyless} not to be kept; {walked} records walked; all tables of a stage at once (`tune group_picks`): {stages} stages, {whole} as the last time, {moved} with a changed word, {put} kept, {held} of them now ({} MiB), {differ} tables different from their own answer; bounded by a branch (`tune pick_base`): {bound} bound, learned instead: {none} naming none, {many} too many, {busy} still written\n", bytes >> 20)
 }
 
 impl<'a> RecordReader<'_, 'a, '_> {
@@ -2172,6 +2207,54 @@ fn records_name_their_textures_as_read_one_by_one() {
         unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(4 * k + 1), 3) };
     }
     assert_eq!(reader().record_picks((1, 2), &l, &user), [3 * 32]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_ring_base_and_bounded_records_name_their_textures() {
+    use rdna::analysis::{BinOp, BufLoad, CmpOp, Expr, RecordWord, Shared};
+    // 8 records of 16 bytes, word 0 an index << 22 (0..5, of which 4 and 5 are past the count);
+    // at word 64 a list: its count (4) at +0x10, the ring's base (1000) at +0x18, entry i's word
+    // (10 + i) at +0x28 + 0x60 i: what `rdna::analysis` makes of such a program (its test
+    // `a_branch_bounded_record_and_a_base_pick_textures`).
+    let mut mem: Vec<u32> = vec![0; 64 + 0x200];
+    for r in 0..8 {
+        mem[4 * r] = ((r % 6) as u32) << 22;
+    }
+    mem[64 + 4] = 4;
+    mem[64 + 6] = 1000;
+    for i in 0..6 {
+        mem[64 + (0x28 + 0x60 * i) / 4] = 10 + i as u32;
+    }
+    let base = mem.as_ptr() as u64;
+    let list = base + 256;
+    let user = [base as u32, (base >> 32) as u32, 16 << 16, 8, list as u32, (list >> 32) as u32];
+    let record = Expr::Leaf(Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 0, step: 0, from: Prov::Const(0), first: Prov::Const(0) })));
+    let k = |v: u32| Shared::new(Expr::Leaf(Prov::Const(v)));
+    let x = Shared::new(Expr::Bin(BinOp::Shr, Shared::new(record), k(22)));
+    let n = Shared::new(Expr::Leaf(Prov::Mem(Ptr::User(4), 0x10)));
+    let load = Expr::Load(Ptr::User(4), 0x28, Shared::new(Expr::Bin(BinOp::Mul, x.clone(), k(0x60))));
+    let inner = Expr::When(CmpOp::Lt, x.clone(), n.clone(), Shared::new(load), None);
+    let chosen = Expr::When(CmpOp::Ge, x, n, k(0), Some(Shared::new(inner)));
+    let sum = Expr::Bin(BinOp::Add, Shared::new(chosen), Shared::new(Expr::Leaf(Prov::Mem(Ptr::User(4), 0x18))));
+    let l = BufLoad { base: Ptr::User(0), word1: Prov::Const(32 << 16), records: Prov::Const(1 << 20), at: 0, reg: Expr::Bin(BinOp::Shl, Shared::new(sum), k(5)) };
+    assert!(l.by_branch());
+    let end = base + 4 * mem.len() as u64;
+    let reader = || {
+        let mut rd = Reader::new(0);
+        rd.spans[0] = (base, end);
+        rd
+    };
+    let want = |b: u32| -> Vec<u32> { [b, b + 10, b + 11, b + 12, b + 13].iter().map(|v| v * 32).collect() };
+    let mut rd = reader();
+    assert_eq!(rd.record_picks((3, 0), &l, &user), want(1000));
+    // The ring moves: so do the entries.
+    unsafe { std::ptr::write_volatile(mem.as_mut_ptr().add(64 + 6), 1255) };
+    assert_eq!(reader().record_picks((3, 0), &l, &user), want(1255));
+    // They stand only as a list beside its empty entry can hold them, and not when none.
+    assert_eq!(base_picks(0x100, 0, want(1255), &[]), Some(want(1255)));
+    assert_eq!(base_picks(0x100, 0, Vec::new(), &[]), None);
+    assert_eq!(base_picks(0x100, 0, (0..rdna::translate::IMAGE_TABLE_LEN).map(|i| 32 * i).collect(), &[]), None);
 }
 
 #[cfg(test)]
@@ -6275,6 +6358,33 @@ pub fn describe_read_owners(p: &Prepared) -> String {
     format!("reads by owner: {}", by.iter().map(|(t, n)| format!("{t} {n}")).collect::<Vec<_>>().join(", "))
 }
 
+/// How image table `i` of a prepared stage was bound, and the offsets its entries lie at (as the
+/// program's loads have them) where a list says: listed whole, picked by the draw's records,
+/// picked by records a branch bounds plus a base (`BufLoad::by_branch`), learned from what the
+/// program was seen to read, or in order from the table's start.
+fn table_kind(p: &Prepared, i: usize) -> String {
+    let plan = &p.tr.plan;
+    let by_branch = plan.resources[i].table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch());
+    let offsets = |at: u32| -> Vec<String> { p.sgpr_data.get(at as usize..).unwrap_or(&[]).iter().take(translate::IMAGE_TABLE_LEN as usize).take_while(|&&o| o != u32::MAX).map(|o| format!("{o:#x}")).collect() };
+    // (The learning a list was written for: by the data's length, `learn_dwords`.)
+    let base = translate::sgpr_data_dwords(plan) as usize;
+    let learn = [translate::Learn::Tables, translate::Learn::Pools].into_iter().find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
+    if let Some(at) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| translate::learn_info_offset(plan, i, l)) {
+        let number = p.sgpr_data.get((at + translate::IMAGE_TABLE_LEN) as usize).copied().unwrap_or(0);
+        let kind = match number {
+            _ if by_branch && super::tablelearn::is_watched(number) => "picked by bounded records and a base",
+            0 => "listed whole",
+            _ => "learned",
+        };
+        return format!("{kind} (exact) at [{}]", offsets(at).join(" "));
+    }
+    match translate::pick_info_offset(plan, i).filter(|_| plan.resources[i].table.is_some_and(|pc| plan.table_picks.contains_key(&pc))) {
+        Some(at) => format!("picked by records at [{}]", offsets(at).join(" ")),
+        None if by_branch => "bounded records not picked (tune pick_base 0, or learning off): in order".to_string(),
+        None => "in order".to_string(),
+    }
+}
+
 pub fn describe_resources(p: &Prepared) -> Vec<String> {
     p.resources
         .iter()
@@ -6291,7 +6401,7 @@ pub fn describe_resources(p: &Prepared) -> Vec<String> {
                 Resolved::Global(a, n) => format!("{i}: global {a:#x}{} {rw}", n.map(|n| format!("+{n:#x}")).unwrap_or_default()),
                 Resolved::ImageTable(e) => {
                     let list: Vec<String> = e.iter().enumerate().filter_map(|(k, t)| t.map(|t| format!("{k}:{:#x} {}x{}x{} f{}", t.base, t.width, t.height, t.depth, t.format))).collect();
-                    format!("{i}: image table of {} entries {rw} [{}]", e.len(), list.join(", "))
+                    format!("{i}: image table of {} entries {rw}, {} [{}]", e.len(), table_kind(p, i), list.join(", "))
                 }
                 Resolved::Image(t) => format!(
                     "{i}: T# {:#x} format {} {}x{}x{} type {} sw_mode {} levels {}..{} base_array {} dst_sel {:#x} {rw} [{}]",
@@ -9114,6 +9224,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // Entries that a draw's records name, wherever they lie in the table (a title's
                 // thousands of textures).
                 let pick = res.table.and_then(|pc| plan.table_picks.get(&pc));
+                // A pick a branch bounds (`BufLoad::by_branch`, a ring of descriptors): learned as
+                // before under `tune pick_base` 0.
+                let by_branch = pick.is_some_and(|l| l.by_branch());
+                let pick = pick.filter(|_| !by_branch || super::tune::pick_base() != 0);
                 // (The offset of entry `k` as the program's load has it; none: before any of its.)
                 let l = &res.layout;
                 let offset = |k: u64| u32::try_from(l.start as i64 + l.stride as i64 * k as i64 - l.first() as i32 as i64).ok();
@@ -9134,10 +9248,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let tl1 = if tl0 != 0 { crate::hostarch::cycles() } else { 0 };
                 let had = group_had.as_ref().and_then(|g| g.table(load));
                 // (Of more records than are looked at: those the program was seen to read.)
-                let pool = !whole
+                let pool = !by_branch
+                    && !whole
                     && super::tune::learn_tables() > 1
                     && translate::learned_table(&plan, i, translate::Learn::Pools)
                     && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
+                let read_from = rd.reads.len();
                 let picked = pick.filter(|_| !pool).map(|l| match whole {
                     true => (0..n).filter_map(offset).collect(),
                     false => match had {
@@ -9154,6 +9270,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                         }
                     },
                 });
+                let picked = match picked {
+                    Some(p) if by_branch => base_picks(addr, i, p, &rd.reads[read_from.min(rd.reads.len())..]),
+                    p => p,
+                };
+                // (Its list is a learned one's: an offset not in it reads the empty last entry.)
+                if by_branch && picked.is_some() && spec.learn == translate::Learn::No {
+                    spec.learn = translate::Learn::Tables;
+                }
                 let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
                 let mut number = 0;
                 let picked = match picked {
@@ -9199,6 +9323,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
+                // (Of a pick a branch bounds, misses are counted: `tablelearn::watch`.)
+                if by_branch && number == 0 && picked.is_some() {
+                    number = super::tablelearn::watch((plan_key, i as u32), addr);
+                }
                 match picked {
                     Some(p) if learn || pool => learned.push((i, p, number)),
                     Some(p) => picks.push((i, p)),

@@ -194,6 +194,90 @@ impl RecordWord {
     }
 }
 
+/// Whether a value is a load only one side of a branch makes (`Expr::When` without the other).
+fn guarded_load(p: &Prov) -> bool {
+    let Prov::Expr(e) = p else { return false };
+    let mut found = false;
+    fn walk(e: &Expr, found: &mut bool) {
+        match e {
+            Expr::When(_, a, b, t, f) => {
+                *found |= f.is_none();
+                walk(a, found);
+                walk(b, found);
+                walk(t, found);
+                if let Some(f) = f {
+                    walk(f, found);
+                }
+            }
+            Expr::Bin(_, a, b) | Expr::Bfe(a, b) => {
+                walk(a, found);
+                walk(b, found);
+            }
+            Expr::Bfe64(a, b, c, _) | Expr::Select(_, a, _, b, c) => {
+                walk(a, found);
+                walk(b, found);
+                walk(c, found);
+            }
+            Expr::Load(_, _, a) => walk(a, found),
+            Expr::Buf(l) => walk(&l.reg, found),
+            Expr::Leaf(_) => {}
+        }
+    }
+    walk(e, &mut found);
+    found
+}
+
+/// The tag (`State::tags`) an SALU instruction's result takes: its source's, where it copies that
+/// register or scales it by a constant (`s_mov_b32`, `s_mul_i32`, `s_lshl_b32`, `s_mulk_i32`).
+fn scaled_tag(st: &State, ins: &Inst) -> Option<u32> {
+    let constant = |r: u16| matches!(r, 128..=208 | 240..=248 | 255);
+    let of = |r: u16| st.tags.iter().find(|t| t.0 == r).map(|t| t.1);
+    match (ins.enc, ins.name()?) {
+        (Enc::Sop1, "s_mov_b32") => of(ins.ssrc0()),
+        (Enc::Sop2, "s_mul_i32") => match (ins.ssrc0(), ins.ssrc1()) {
+            (a, b) if constant(b) => of(a),
+            (a, b) if constant(a) => of(b),
+            _ => None,
+        },
+        (Enc::Sop2, "s_lshl_b32") if constant(ins.ssrc1()) => of(ins.ssrc0()),
+        (Enc::Sopk, "s_mulk_i32") => of(ins.sdst()),
+        _ => None,
+    }
+}
+
+/// Whether offset `e` is `x` itself scaled by constants (`x * k`, `x << k`, nested): each value
+/// below the bound names one record, no other. Anything else made of `x` (`x + 1`: the index
+/// changed after the comparison) may name one past the end.
+/// The factor `k` of `e = x * k` (`scaled`), when it fits 32 bits.
+fn scale_of(e: &Expr, x: &Expr) -> Option<u32> {
+    if e == x {
+        return Some(1);
+    }
+    let c = |k: &Expr| match k {
+        Expr::Leaf(Prov::Const(k)) => Some(*k as u64),
+        _ => None,
+    };
+    let (a, f) = match e {
+        Expr::Bin(BinOp::Mul, a, k) if c(k).is_some() => (a, c(k)?),
+        Expr::Bin(BinOp::Mul, k, a) if c(k).is_some() => (a, c(k)?),
+        Expr::Bin(BinOp::Shl, a, k) if c(k).is_some_and(|k| k < 32) => (a, 1u64 << c(k)?),
+        _ => return None,
+    };
+    let k = scale_of(a, x)? as u64 * f;
+    u32::try_from(k).ok().filter(|&k| k > 0)
+}
+
+fn scaled(e: &Expr, x: &Expr) -> bool {
+    if e == x {
+        return true;
+    }
+    match e {
+        Expr::Bin(BinOp::Mul | BinOp::Shl, a, k) if matches!(&**k, Expr::Leaf(Prov::Const(_))) => scaled(a, x),
+        Expr::Bin(BinOp::Mul, k, a) if matches!(&**k, Expr::Leaf(Prov::Const(_))) => scaled(a, x),
+        _ => false,
+    }
+}
+
 /// Whether a value depends on a record only a lane knows.
 fn of_record(p: &Prov) -> bool {
     match p {
@@ -207,6 +291,43 @@ fn of_record(p: &Prov) -> bool {
 /// values stay unknown.
 pub const EXPR_MAX_DEPTH: usize = 10;
 pub const EXPR_MAX_NODES: usize = 64;
+
+impl CmpOp {
+    /// Whether `x op y` holds (unsigned).
+    pub fn holds(self, x: u32, y: u32) -> bool {
+        match self {
+            CmpOp::Eq => x == y,
+            CmpOp::Ne => x != y,
+            CmpOp::Lt => x < y,
+            CmpOp::Le => x <= y,
+            CmpOp::Gt => x > y,
+            CmpOp::Ge => x >= y,
+        }
+    }
+
+    /// The comparison that holds exactly when this one does not.
+    pub fn not(self) -> CmpOp {
+        match self {
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Ge => CmpOp::Lt,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+        }
+    }
+
+    /// The same comparison with its operands swapped.
+    pub fn mirror(self) -> CmpOp {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Ge => CmpOp::Le,
+            o => o,
+        }
+    }
+}
 
 /// Binary operations of draw-time scalar expressions (the SALU semantics:
 /// shift counts take their low 5 bits, arithmetic wraps).
@@ -260,6 +381,10 @@ pub enum Expr {
     Load(Ptr, u32, Shared<Expr>),
     /// A dword an s_buffer_load reads at a run-time offset.
     Buf(Shared<BufLoad>),
+    /// `.3` when `.1 op .2` holds, else `.4`; with no `.4`, no value (the program does not get
+    /// there): a branch on the comparison of two values known when the draw is prepared, and a
+    /// load only its one side makes (`State::facts`). Only the side taken is evaluated.
+    When(CmpOp, Shared<Expr>, Shared<Expr>, Shared<Expr>, Option<Shared<Expr>>),
 }
 
 /// The dword at `at` plus `reg` bytes in the buffer of a V# the analysis knows: its address, and
@@ -274,6 +399,32 @@ pub struct BufLoad {
 }
 
 impl BufLoad {
+    /// Whether its offset passes a branch on two values known when the draw is prepared
+    /// (`Expr::When`): a record's word bounded by a count, plus a base word. Its picks are the
+    /// entries the program can reach, and it reaches no other (`translate::learned_table`).
+    pub fn by_branch(&self) -> bool {
+        let mut found = false;
+        fn walk(e: &Expr, found: &mut bool) {
+            match e {
+                Expr::When(..) => *found = true,
+                Expr::Bin(_, a, b) | Expr::Bfe(a, b) => {
+                    walk(a, found);
+                    walk(b, found);
+                }
+                Expr::Bfe64(a, b, c, _) | Expr::Select(_, a, _, b, c) => {
+                    walk(a, found);
+                    walk(b, found);
+                    walk(c, found);
+                }
+                Expr::Load(_, _, a) => walk(a, found),
+                Expr::Buf(l) => walk(&l.reg, found),
+                Expr::Leaf(_) => {}
+            }
+        }
+        walk(&self.reg, &mut found);
+        found
+    }
+
     /// Where `n` bytes from the load's offset lie behind `base`; `Some(None)` when they do not
     /// lie inside the buffer, None when a word of it cannot be read.
     pub fn place<'a>(&'a self, n: u32, env: &mut dyn ExprEnv<'a>) -> Option<Option<u32>> {
@@ -299,6 +450,7 @@ impl Expr {
             Expr::Select(_, a, _, b, c) => 1 + a.depth().max(b.depth()).max(c.depth()),
             Expr::Load(_, _, a) => 1 + a.depth(),
             Expr::Buf(l) => 1 + l.reg.depth(),
+            Expr::When(_, a, b, t, f) => 1 + a.depth().max(b.depth()).max(t.depth()).max(f.as_ref().map_or(0, |f| f.depth())),
         }
     }
 
@@ -310,6 +462,7 @@ impl Expr {
             Expr::Select(_, a, _, b, c) => 1 + a.nodes() + b.nodes() + c.nodes(),
             Expr::Load(_, _, a) => 1 + a.nodes(),
             Expr::Buf(l) => 1 + l.reg.nodes(),
+            Expr::When(_, a, b, t, f) => 1 + a.nodes() + b.nodes() + t.nodes() + f.as_ref().map_or(0, |f| f.nodes()),
         }
     }
 
@@ -334,6 +487,14 @@ impl Expr {
                 f(Some(&l.word1), Some(&l.base));
                 f(Some(&l.records), None);
                 l.reg.visit(f);
+            }
+            Expr::When(_, a, b, t, e) => {
+                a.visit(f);
+                b.visit(f);
+                t.visit(f);
+                if let Some(e) = e {
+                    e.visit(f);
+                }
             }
         }
     }
@@ -378,16 +539,14 @@ impl Expr {
                 if *high { (r >> 32) as u32 } else { r as u32 }
             }
             Expr::Select(op, a, c, t, f) => {
-                let x = a.eval(env)?;
-                let holds = match op {
-                    CmpOp::Eq => x == *c,
-                    CmpOp::Ne => x != *c,
-                    CmpOp::Lt => x < *c,
-                    CmpOp::Le => x <= *c,
-                    CmpOp::Gt => x > *c,
-                    CmpOp::Ge => x >= *c,
-                };
-                if holds { t.eval(env)? } else { f.eval(env)? }
+                if op.holds(a.eval(env)?, *c) { t.eval(env)? } else { f.eval(env)? }
+            }
+            Expr::When(op, a, b, t, f) => {
+                if op.holds(a.eval(env)?, b.eval(env)?) {
+                    t.eval(env)?
+                } else {
+                    f.as_ref()?.eval(env)?
+                }
             }
             Expr::Load(p, bias, off) => {
                 let o = off.eval(env)?;
@@ -654,6 +813,13 @@ pub struct Plan {
     /// Made by the last of the analysis's runs (`analyze_opts`): pointers may be `Ptr::Words`, and
     /// user data past the program's own may stand for `flats`.
     pub words: bool,
+    /// An s_buffer_load read through a V# the program puts together from computed words, which
+    /// only a run with `words` reads (`buffer_base`): what makes that run worth it for a table.
+    pub made_vsharp: bool,
+    /// An s_load at a record's offset that a comparison bounds (`State::bound_by`): the SGPR that
+    /// still holds the bound there, the offset's scale and whether the bound itself is allowed
+    /// (`<=`). The translation reads 0 for an offset past it (`translate::mem::smem`).
+    pub load_bounds: HashMap<u32, (u16, u32, bool)>,
     /// Parts of the vertex program's outputs that are the same all over a draw (`crate::flat`), as
     /// further user data: `Prov::User(user_sgprs + i)` is `flats[i]`. Whoever resolves the plan
     /// gets their values from the vertex program and its user data, or leaves them out.
@@ -721,6 +887,19 @@ struct State {
     /// SCC as the comparison of an expression with a constant (`s_cmp_*`), for
     /// `s_cselect_b32`; None when unknown.
     scc: Option<(CmpOp, Expr, u32)>,
+    /// SCC as the comparison of two values known when the draw is prepared, neither a constant
+    /// (an index against a count read from memory); kept and lost as `scc`.
+    scc_e: Option<(CmpOp, Expr, Expr, u32)>,
+    /// Comparisons that hold on every path here: those of the conditional branches passed, taken
+    /// or not (`edge_facts`), as long as all paths agree. A value is an `Expr`, not a register:
+    /// a register written again holds another value, which no fact names. With each, the pc of
+    /// its comparison: the tag (`tags`) of the registers that hold the very value compared.
+    facts: Vec<(CmpOp, Expr, Expr, u32)>,
+    /// SGPRs holding the value a comparison (by its pc) read, or that value scaled by a constant
+    /// (`s_mov`, `s_mul`, `s_lshl`), until written again. Two records' words can be the same
+    /// expression (any record's word is `Prov::Record`): a fact bounds a load only through the
+    /// register that holds what was compared, never an equal expression made anew.
+    tags: Vec<(u16, u32)>,
     /// SCC as the carry out of an `s_add_u32` of these words, for the `s_addc_u32` taking it
     /// into a 64-bit sum's high half; None when SCC holds anything else.
     carry: Option<(Expr, Expr)>,
@@ -1075,6 +1254,16 @@ impl State {
             self.scc = None;
             changed = true;
         }
+        if self.scc_e.is_some() && self.scc_e != o.scc_e {
+            self.scc_e = None;
+            changed = true;
+        }
+        let facts = self.facts.len();
+        self.facts.retain(|x| o.facts.contains(x));
+        changed |= self.facts.len() != facts;
+        let tags = self.tags.len();
+        self.tags.retain(|x| o.tags.contains(x));
+        changed |= self.tags.len() != tags;
         let sums = self.sums.len();
         self.sums.retain(|v| o.sums.contains(v));
         changed |= self.sums.len() != sums;
@@ -1155,6 +1344,33 @@ impl State {
         }
         j
     }
+    /// What bounds the record's word that offset `e` is made from, here (`facts`): a comparison
+    /// `x < n` or `x <= n` (as `(op, x, n)`) with `n` known when the draw is prepared and no
+    /// record's, and `e` that same value `x` scaled (`scaled`). None: nothing does.
+    fn bound_by(&self, e: &Expr, tag: Option<u32>) -> Option<(CmpOp, Expr, Expr)> {
+        let tag = tag?;
+        self.facts.iter().filter(|f| f.3 == tag).find_map(|(c, a, b, _)| {
+            let (c, x, n) = match c {
+                CmpOp::Lt | CmpOp::Le => (*c, a, b),
+                CmpOp::Gt | CmpOp::Ge => (c.mirror(), b, a),
+                _ => return None,
+            };
+            (x.record().is_some() && n.record().is_none() && scaled(e, x)).then(|| (c, x.clone(), n.clone()))
+        })
+    }
+    /// `join` for a comparison of two values neither of which is a constant (`scc_e`).
+    fn join_e(cond: &(CmpOp, Expr, Expr, u32), t: &State, f: &State) -> State {
+        let mut j = t.clone();
+        j.merge(f);
+        for ((a, b), x) in t.s.iter().zip(&f.s).zip(j.s.iter_mut()) {
+            if a != b {
+                if let (Some(a), Some(b)) = (as_expr(a), as_expr(b)) {
+                    *x = expr_within(Expr::When(cond.0, Shared::new(cond.1.clone()), Shared::new(cond.2.clone()), Shared::new(a), Some(Shared::new(b))), true);
+                }
+            }
+        }
+        j
+    }
     /// Gives the name of a mask made before to the one `name`d now.
     fn rename(&mut self, name: u32) {
         self.exec.forget(name);
@@ -1200,6 +1416,9 @@ impl State {
             }
             if !self.mult.is_empty() {
                 self.mult.retain(|m| m.0 != r);
+            }
+            if !self.tags.is_empty() {
+                self.tags.retain(|t| t.0 != r);
             }
             if !self.sums.is_empty() {
                 self.sums.retain(|m| m.0 != r);
@@ -1293,6 +1512,24 @@ fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u3
         }
         _ => None,
     }
+}
+
+/// What holds on the edge from a block ending in `last` to the block at `to`: the comparison
+/// in SCC (`State::scc_e`) where `last` branches on it, as it is or negated by the way taken.
+/// None where the branch's two ways lead to the same block, or SCC is no such comparison.
+fn edge_fact(last: &Inst, to: u32, st: &State) -> Option<(CmpOp, Expr, Expr, u32)> {
+    let on = match last.name()? {
+        "s_cbranch_scc1" => true,
+        "s_cbranch_scc0" => false,
+        _ => return None,
+    };
+    let target = last.branch_target()?;
+    if target == last.pc + 4 * last.len as u32 {
+        return None;
+    }
+    let (c, a, b, tag) = st.scc_e.clone()?;
+    let taken = to == target;
+    Some((if taken == on { c } else { c.not() }, a, b, tag))
 }
 
 /// Where the two sides of branches join: a block with two predecessors, each reached only
@@ -1418,17 +1655,29 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
     let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
+    // (Whether a run that follows values met a V# put together from computed words, kept or not.)
+    let mut made_vsharp = plan.made_vsharp;
     // (Or with a descriptor still not resolved: a T# that both sides of a branch load from a list.)
     if tables(&plan) > 0 || written(&plan) > 0 || !plan.errors.is_empty() {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, false);
+        made_vsharp |= p.made_vsharp;
         if (tables(&p) < tables(&plan) || written(&p) < written(&plan) || p.errors.len() < plan.errors.len()) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
             (plan, thorough, follow) = (p, true, true);
         }
     }
+    // Again for one whose table's offset is read through a V# the program puts together from
+    // computed words (its address from user data, its stride set in place: `s_pack_ll_b32_b16`,
+    // `s_or_b32`): read only with `words`. Kept as `follow` is.
+    let mut words = false;
+    if tables(&plan) > 0 && made_vsharp {
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, true);
+        if tables(&p) < tables(&plan) && unresolved(&p) <= unresolved(&plan) && p.errors.len() <= plan.errors.len() {
+            (plan, thorough, follow, words) = (p, true, true, true);
+        }
+    }
     // Last, for a program that would be refused: pointers made of computed words, and what the
     // vertex program hands over for a whole draw.
-    let mut words = false;
-    if !plan.errors.is_empty() {
+    if !plan.errors.is_empty() && !words {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, true);
         if p.errors.is_empty() && unresolved(&p) < unresolved(&plan) {
             (plan, thorough, follow, words) = (p, true, true, true);
@@ -1662,7 +1911,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -1783,6 +2032,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                     match (&h.scc, on) {
                         (Some(c), Some(true)) => Some(State::join(c, t, f)),
                         (Some(c), Some(false)) => Some(State::join(c, f, t)),
+                        (None, Some(on)) if h.scc_e.is_some() => {
+                            let c = h.scc_e.as_ref().unwrap();
+                            Some(if on { State::join_e(c, t, f) } else { State::join_e(c, f, t) })
+                        }
                         _ => {
                             let mut m = t.clone();
                             m.merge(f);
@@ -1801,10 +2054,22 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 }
                 (Some(old), None) if visits[sb] >= REVISITS => old.merge(left[b].as_ref().unwrap()),
                 (old, None) => {
-                    let mut states = preds[sb].iter().filter_map(|&p| left[p].as_ref()).chain((sb == 0).then_some(&init));
-                    let mut now = states.next().unwrap().clone();
+                    // (Each with what its edge says, `edge_fact`: cloned only where it says something.)
+                    let leave = |p: usize| -> Option<std::borrow::Cow<State>> {
+                        let s = left[p].as_ref()?;
+                        Some(match edge_fact(&code[end(p) - 1], code[starts[sb]].pc, s) {
+                            Some(f) if !s.facts.contains(&f) => {
+                                let mut s = s.clone();
+                                s.facts.push(f);
+                                std::borrow::Cow::Owned(s)
+                            }
+                            _ => std::borrow::Cow::Borrowed(s),
+                        })
+                    };
+                    let mut states = preds[sb].iter().filter_map(|&p| leave(p)).chain((sb == 0).then_some(std::borrow::Cow::Borrowed(&init)));
+                    let mut now = states.next().unwrap().into_owned();
                     for o in states {
-                        now.merge(o);
+                        now.merge(&o);
                     }
                     let changed = old.as_ref() != Some(&now);
                     *old = Some(now);
@@ -1953,6 +2218,7 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
+    let tag = scaled_tag(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
     let shared = if st.thorough { step_same(st, ins, writes) } else { None };
     let record = if st.follow {
@@ -2013,6 +2279,10 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     }
     if let Some(v) = shared {
         st.set(ins.vdst(), v);
+    }
+    if let Some(t) = tag {
+        st.tags.retain(|x| x.0 != ins.sdst());
+        st.tags.push((ins.sdst(), t));
     }
     if multiple > 1 && !matches!(st.get(ins.sdst()), Prov::Const(_)) {
         st.mult.push((ins.sdst(), multiple));
@@ -2297,8 +2567,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
     let scc = if matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc) {
         let keep = keeps_scc(name, thorough);
         let prev = st.scc.take();
+        let prev_e = st.scc_e.take();
         if keep {
             st.scc = prev.clone();
+            st.scc_e = prev_e;
         }
         prev
     } else {
@@ -2342,6 +2614,19 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 (Some(c), Prov::Const(k), _) => as_expr(&b).map(|e| (mirror(c), e, *k)),
                 _ => None,
             };
+            // Two values, neither a constant (only unsigned, or equality: a signed comparison of
+            // values not known here may differ).
+            st.scc_e = match (cmp, &a, &b) {
+                (Some(c), x, y) if st.scc.is_none() && !matches!(x, Prov::Const(_)) && !matches!(y, Prov::Const(_)) && (!signed || matches!(c, CmpOp::Eq | CmpOp::Ne)) => as_expr(x).zip(as_expr(y)).map(|(x, y)| (c, x, y, ins.pc)),
+                _ => None,
+            };
+            // (The registers compared now hold this comparison's values: `tags`.)
+            if st.scc_e.is_some() {
+                for r in [ins.ssrc0(), ins.ssrc1()].into_iter().filter(|&r| r < 128 && r != crate::OP_NULL) {
+                    st.tags.retain(|t| t.0 != r);
+                    st.tags.push((r, ins.pc));
+                }
+            }
             // A signed comparison agrees with the unsigned one only for a non-negative constant
             // (equality always does).
             if signed && st.scc.as_ref().is_some_and(|(c, _, k)| !matches!(c, CmpOp::Eq | CmpOp::Ne) && (*k as i32) < 0) {
@@ -2607,6 +2892,10 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             // A run-time offset the analysis computes (draw-time expression): what the load
             // reads is known when the draw is prepared.
             let off_expr = if off.is_none() && soff != crate::OP_NULL { as_expr(&st.get(soff)) } else { None };
+            // An s_load at an offset made from a record's word, on the side of a branch where that
+            // word is below a value known when the draw is prepared (`bound_by`): what it reads is
+            // known for each record that gets here.
+            let guarded = off_expr.as_ref().filter(|e| name.starts_with("s_load") && e.record().is_some() && !force.contains(&ins.pc)).and_then(|e| st.bound_by(e, st.tags.iter().find(|t| t.0 == soff).map(|t| t.1)).map(|g| (g, e.clone())));
             let off_expr = off_expr.filter(|e| name.starts_with("s_buffer") || e.record().is_none());
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
@@ -2629,7 +2918,19 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         let extent = off.map(|o| o.saturating_add(4 * n));
                         let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false });
                         plan.inst_res.insert(ins.pc, (r, None));
-                        if n == 8 && off.is_none() {
+                        if let Some(((c, x, limit), e)) = guarded {
+                            // (The bound in the translation too: a register that holds the limit
+                            // here, and the offset register's scale of the record's word.)
+                            let reg = (0..108u16).find(|&r| as_expr(&st.get(r)).is_some_and(|v| v == limit));
+                            if let (Some(reg), Some(k)) = (reg, scale_of(&e, &x)) {
+                                plan.load_bounds.insert(ins.pc, (reg, k, c == CmpOp::Le));
+                            }
+                            let at = bias.wrapping_add(ins.smem_offset() as u32);
+                            for k in 0..n {
+                                let load = Expr::Load(p.clone(), at.wrapping_add(4 * k), Shared::new(e.clone()));
+                                st.set(d + k as u16, expr_within(Expr::When(c, Shared::new(x.clone()), Shared::new(limit.clone()), Shared::new(load), None), true));
+                            }
+                        } else if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
                             // waterfall loops over a material's textures): an
                             // entry of a table from the base plus the immediate
@@ -2672,6 +2973,9 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     Some(s) => plan.table_sums.insert(ins.pc, (s.1.clone(), s.2)),
                     None => plan.table_sums.remove(&ins.pc),
                 };
+                if st.words.is_none() && !plan.made_vsharp && buffer_base(&dwords, false).is_none() && buffer_base(&dwords, true).is_some() {
+                    plan.made_vsharp = true;
+                }
                 match buffer_words(&dwords, off, ins.smem_offset() as u32, off_expr, n, st.words.is_some()) {
                     Some(w) => plan.buffer_words.insert(ins.pc, w),
                     None => plan.buffer_words.remove(&ins.pc),
@@ -2719,6 +3023,11 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                 plan.table_picks.remove(&pc);
             } else if of_record(&dwords[0]) {
                 let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && **w == dwords).map(|(&pc, _)| pc).min();
+                // (A T# an s_load read where a branch bounds a record's word, `State::bound_by`:
+                // no table to bind it from. Refused, and the run that made it with it.)
+                if load.is_none() && dwords.iter().any(guarded_load) {
+                    plan.errors.push(format!("{:#x}: T# loaded through a pointer at a record's offset", ins.pc));
+                }
                 if let (Some(pc), Prov::Expr(e)) = (load, &dwords[0]) {
                     if let Expr::Buf(l) = &**e {
                         plan.table_picks.insert(pc, (**l).clone());
@@ -3786,4 +4095,199 @@ mod tests {
         // No room for the number behind the user data: refused, as before.
         assert!(!analyze(&code, 32, 0).errors.is_empty());
     }
+
+    /// An s_load at a record's offset behind `s_cmp_ge_u32 index, count; s_cbranch_scc1`, with the
+    /// count's register and the scale in `Plan::load_bounds`: the offset past the bound is 0
+    /// before the load's address is made of it, through a buffer binding and through a raw
+    /// address alike; the load's destination is the count's own register.
+    #[test]
+    fn a_branch_bounded_record_load_reads_zero_past_the_count() {
+        let sopp = |name: &str, imm: u32| 0xbf80_0000 | op_of(crate::tables::SOPP, name) << 16 | imm;
+        let mut w = vec![0xe030_2000, 0x8000_080e]; // buffer_load_dword v8, v14, s[0:3], 0 idxen
+        w.push(0x7e18_0508); // v_readfirstlane_b32 s12, v8
+        w.push(sop2("s_lshr_b32", 12, 12, 128 + 22)); // the record's index (the program's rec >> 22)
+        w.extend(smem("s_load_dword", 13, 4, None, 0x10)); // the count
+        w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+        w.push(sopc("s_cmp_ge_u32", 12, 13));
+        w.push(sopp("s_cbranch_scc1", 4));
+        w.extend([sop2("s_mul_i32", 16, 12, LIT), 0x60]);
+        // s_load_dword s13, s[4:5], s16 + 0x28: the count's own register as destination.
+        w.extend(smem("s_load_dword", 13, 4, Some(16), 0x28));
+        w.push(0xbf81_0000);
+        let code = crate::decode_program(&w).unwrap();
+        let mut plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        // (The analysis names the bound where the load's word picks a table:
+        // `a_branch_bounded_record_and_a_base_pick_textures`. Here it is given.)
+        let load = code.iter().find(|i| i.name() == Some("s_load_dword") && i.smem_soffset() != crate::OP_NULL).unwrap().pc;
+        assert!(plan.inst_res.contains_key(&load) && !plan.inst_load.contains_key(&load));
+        plan.load_bounds.insert(load, (13, 0x60, false));
+        // Whether a select decided by the bound's compare (of an OpUDiv) reaches an address: an
+        // access chain, a load or a pointer made of an integer, through values only.
+        let bounded_address = |plan: &Plan, addresses: bool| {
+            let mut spec = crate::translate::Spec::compute([64, 1, 1]);
+            spec.addresses = addresses;
+            let out = crate::translate::translate(&code, plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            // (Opcodes with a result type and id: loads, access chains, conversions, arithmetic,
+            // compares, selects.)
+            const VALUE: [u32; 20] = [61, 65, 66, 67, 113, 114, 120, 124, 128, 130, 132, 134, 169, 170, 176, 178, 194, 196, 197, 199];
+            let mut ops: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+            let mut i = 5;
+            while i < out.spirv.len() {
+                let (op, n) = (out.spirv[i] & 0xFFFF, ((out.spirv[i] >> 16) as usize).max(1));
+                if VALUE.contains(&op) && n >= 3 {
+                    ops.push((op, out.spirv[i + 2], out.spirv[i + 3..i + n].to_vec()));
+                }
+                i += n;
+            }
+            let def = |id: u32| ops.iter().find(|o| o.1 == id).map(|o| o.0);
+            let cmps: Vec<u32> = ops.iter().filter(|o| matches!(o.0, 176 | 178) && o.2.iter().any(|&a| def(a) == Some(134))).map(|o| o.1).collect();
+            let mut reach: Vec<u32> = ops.iter().filter(|o| o.0 == 169 && cmps.contains(&o.2[0])).map(|o| o.1).collect();
+            let mut k = 0;
+            while k < reach.len() {
+                let id = reach[k];
+                for o in ops.iter().filter(|o| o.2.contains(&id)) {
+                    if matches!(o.0, 61 | 65 | 66 | 67 | 120) {
+                        return true;
+                    }
+                    if !reach.contains(&o.1) {
+                        reach.push(o.1);
+                    }
+                }
+                k += 1;
+            }
+            false
+        };
+        let mut unbounded = plan.clone();
+        unbounded.load_bounds.clear();
+        // Through a buffer binding and through a raw address (`Spec::addresses`).
+        for addresses in [false, true] {
+            assert!(bounded_address(&plan, addresses), "addresses {addresses}");
+            assert!(!bounded_address(&unbounded, addresses), "addresses {addresses}");
+        }
+    }
+
+    /// A ring of descriptors that moves each frame: the T#'s offset is a word of a record that
+    /// only the pixel knows (an index into a list of records behind a pointer, used where a
+    /// branch has it below their count), plus a base word; both lists behind the draw's pointer.
+    /// The table is picked by its records, the default where the branch skips the load included.
+    #[test]
+    fn a_branch_bounded_record_and_a_base_pick_textures() {
+        let sopp = |name: &str, imm: u32| 0xbf80_0000 | op_of(crate::tables::SOPP, name) << 16 | imm;
+        let program = |between: &[u32], branch: bool, index: u32| {
+            let mut w = vec![0xe030_2000, 0x8000_080e]; // buffer_load_dword v8, v14, s[0:3], 0 idxen
+            w.push(0x7e18_0508); // v_readfirstlane_b32 s12, v8
+            w.push(sop2("s_lshr_b32", 12, 12, 128 + 22));
+            w.extend(smem("s_load_dword", 13, 4, None, 0x10)); // the count
+            w.extend(smem("s_load_dword", 14, 4, None, 0x18)); // the base
+            w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+            w.push(sopc("s_cmp_ge_u32", 12, 13));
+            w.push(sop1("s_mov_b32", 15, 128));
+            let skip = 4 + between.len() as u32;
+            w.push(if branch { sopp("s_cbranch_scc1", skip) } else { sopp("s_nop", 0) });
+            w.extend(between);
+            w.extend([sop2("s_mul_i32", 16, index, LIT), 0x60]);
+            w.extend(smem("s_load_dword", 15, 4, Some(16), 0x28)); // the record's word
+            w.push(sop2("s_add_i32", 15, 15, 14));
+            w.push(sop2("s_lshl_b32", 15, 15, 128 + 5));
+            w.extend(smem("s_buffer_load_dwordx8", 20, 8, Some(15), 0));
+            w.extend([0xf000_0708, 0x0005_1e26]); // image_load v30, [v38], s[20:27]
+            w.push(0xbf81_0000);
+            analyze(&crate::decode_program(&w).unwrap(), 12, 0)
+        };
+        let plan = program(&[], true, 12);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(plan.table_picks.len(), 1, "{:?}", plan.resources);
+        let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+        let pick = &plan.table_picks[&plan.resources[r].table.unwrap()];
+        assert!(pick.by_branch(), "{:?}", pick.reg);
+        assert!(crate::translate::learned_table(&plan, r, crate::translate::Learn::Tables));
+        // The translation reads 0 past the count: s13 holds it at the load, offset = index * 0x60.
+        assert_eq!(plan.load_bounds.values().collect::<Vec<_>>(), [&(13, 0x60, false)]);
+        // Once the count's register holds something else, no register stands for the bound.
+        let moved = program(&[sop1("s_mov_b32", 13, 128)], true, 12);
+        assert!(moved.load_bounds.is_empty(), "{:?}", moved.load_bounds);
+        // The pointer at 0x10000: 4 records, base 1000, record i's word 10 + i at 0x28 + 0x60 i.
+        let user = [0, 0, 0, 0, 0x10000, 0, 0, 0, 0, 0, 0, 0];
+        let mut mem: HashMap<u64, u32> = [(0x10010, 4), (0x10018, 1000)].into_iter().collect();
+        for i in 0..6u64 {
+            mem.insert(0x10028 + 0x60 * i, 10 + i as u32);
+        }
+        struct Rec<'m> {
+            m: Mem<'m>,
+            word: u32,
+            loads: u32,
+        }
+        impl<'a> ExprEnv<'a> for Rec<'_> {
+            fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+                match p {
+                    Prov::Record(_) => Some(self.word),
+                    Prov::Expr(e) => e.eval(self),
+                    p => self.m.leaf(p),
+                }
+            }
+            fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
+                self.loads += 1;
+                self.m.load(ptr, offset)
+            }
+        }
+        let at = |idx: u32| {
+            let mut env = Rec { m: Mem { user: &user, mem: &mem }, word: idx << 22, loads: 0 };
+            (pick.reg.eval(&mut env), env.loads)
+        };
+        // Below the count: the record's word plus the base; at or past it, the default (0) plus
+        // the base, and the record past the end is not read.
+        assert_eq!(at(2), (Some((12 + 1000) << 5), 1));
+        assert_eq!(at(4), (Some(1000 << 5), 0));
+        assert_eq!(at(5), (Some(1000 << 5), 0));
+        // Without the branch: no pick (no count bounds the record read).
+        assert!(program(&[], false, 12).table_picks.is_empty());
+        // The index changed after the comparison (s_add_i32 s12, s12, 1): no pick.
+        let changed = program(&[sop2("s_add_i32", 12, 12, 129)], true, 12);
+        assert!(changed.table_picks.is_empty(), "{:?}", changed.table_picks);
+        // The same word read anew into another register (v_readfirstlane_b32 s17, v8; s_lshr_b32
+        // s17, s17, 22): the same expression, but not the value compared (another lane's record,
+        // where the lanes differ): no pick.
+        let anew = program(&[0x7e22_0508, sop2("s_lshr_b32", 17, 17, 128 + 22)], true, 17);
+        assert!(anew.table_picks.is_empty(), "{:?}", anew.table_picks);
+        // A copy of the value compared (s_mov_b32 s17, s12): picked.
+        assert_eq!(program(&[sop1("s_mov_b32", 17, 12)], true, 17).table_picks.len(), 1);
+    }
+
+
+    /// A table's offset read from a small buffer whose V# the program puts together (its address
+    /// from user data, its stride set in place, as the club boxes' light map of NBA 2K27 does):
+    /// the offset is known when the draw is prepared, and the plan holds the one T# it names, read
+    /// at that entry, in place of a table (learned, before: a ring of descriptors moved on).
+    #[test]
+    fn a_table_offset_read_through_a_made_vsharp_names_one_texture() {
+        let mut w = Vec::new();
+        w.push(sop1("s_mov_b32", 24, 12));
+        w.push(sop2("s_pack_ll_b32_b16", 16, 13, 128));
+        w.extend([sop2("s_or_b32", 25, 16, LIT), 0x10000]);
+        w.push(sop1("s_mov_b32", 26, 193)); // -1
+        w.extend([sop1("s_mov_b32", 27, LIT), 0x3000_5004]);
+        w.extend(smem("s_buffer_load_dword", 21, 24, None, 4));
+        w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+        w.push(sop2("s_lshl_b32", 22, 21, 128 + 5));
+        w.extend(smem("s_buffer_load_dwordx8", 28, 0, Some(22), 0));
+        w.push(0xbf8c_c07f);
+        w.extend([0xf000_0708, 0x0007_1e26]); // image_load v30, [v38], s[28:35]
+        w.push(0xbf81_0000);
+        let plan = analyze(&crate::decode_program(&w).unwrap(), 14, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.resources.iter().all(|r| r.kind != ResKind::ImageTable), "{:?}", plan.resources);
+        let r = plan.resources.iter().find(|r| r.kind == ResKind::Image).expect("the image");
+        // The heap at 0x20000 (32-byte records, a ring of 2^30); the small buffer at 0x10000 says
+        // entry 7; entry 7's words are 0xa0 + k.
+        let user = [0x20000, 32 << 16, 1 << 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10000, 0];
+        let mut mem: HashMap<u64, u32> = [(0x10004, 7)].into_iter().collect();
+        for k in 0..8u64 {
+            mem.insert(0x20000 + 7 * 32 + 4 * k, 0xa0 + k as u32);
+        }
+        let words: Vec<Option<u32>> = r.dwords.iter().map(|d| Mem { user: &user, mem: &mem }.leaf(d)).collect();
+        assert_eq!(words, (0..8).map(|k| Some(0xa0 + k)).collect::<Vec<_>>());
+    }
+
 }

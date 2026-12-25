@@ -32,6 +32,9 @@ struct Table {
     /// Entries given up since `turn`.
     given: u32,
     turn: Instant,
+    /// A table whose entries the draw's records name (`watch`): the address of its program,
+    /// whose misses are counted, never learned. 0: learned.
+    watched: u64,
 }
 
 impl Table {
@@ -71,8 +74,12 @@ struct Tables {
 
 static TABLES: parking_lot::Mutex<Option<Tables>> = parking_lot::Mutex::new(None);
 static NOTES: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
-/// Entries learned; notes that could not be used (no T# there, or no room).
-static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Entries learned; notes that could not be used (no T# there, or no room); misses of watched
+/// tables (`watch`).
+static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Programs whose watched tables missed (the first few).
+static MISSED_BY: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+const MISSED_BY_KEPT: usize = 8;
 
 /// The binding's memory, zeroed (MISSED_DWORDS).
 pub fn set_notes(p: *mut u32) {
@@ -88,7 +95,7 @@ pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Opti
     let n = match t.by.get(&id) {
         Some(&n) => n,
         None => {
-            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), given: 0, turn: Instant::now() });
+            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), given: 0, turn: Instant::now(), watched: 0 });
             let n = t.all.len() as u32;
             t.by.insert(id, n);
             n
@@ -97,6 +104,28 @@ pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Opti
     let e = &mut t.all[n as usize - 1];
     (e.base, e.room) = (base, room);
     (n, e.at.iter().map(|x| x.0).collect())
+}
+
+/// The number of table `id` (plan, resource) of program `program`, whose entries the draw's
+/// records name (`rdna::analysis::BufLoad::by_branch`), all of them bound: a lane that misses its
+/// entry should not exist, and its note is counted (`line`) with the program, not learned.
+pub fn watch(id: (u64, u32), program: u64) -> u32 {
+    // (Its own number: the same table, learned when its picks do not stand, has another.)
+    let id = (id.0, id.1 | 1 << 31);
+    let mut g = TABLES.lock();
+    let t = g.get_or_insert_with(Tables::default);
+    if let Some(&n) = t.by.get(&id) {
+        return n;
+    }
+    t.all.push(Table { base: 0, room: 0, at: Vec::new(), given: 0, turn: Instant::now(), watched: program.max(1) });
+    let n = t.all.len() as u32;
+    t.by.insert(id, n);
+    n
+}
+
+/// Whether table number `n` is one `watch` gave.
+pub fn is_watched(n: u32) -> bool {
+    TABLES.lock().as_ref().and_then(|t| t.all.get((n as usize).checked_sub(1)?)).is_some_and(|e| e.watched != 0)
 }
 
 /// The entries a table of `entries` starts with, the k-th at offset `at(k)`.
@@ -134,6 +163,17 @@ pub fn collect() {
         }
         // (Halves of two notes: the next lane that misses its entry writes it again.)
         let whole = n as usize <= t.all.len() && missed_slot(n, off) == s;
+        if whole && t.all[n as usize - 1].watched != 0 {
+            let program = t.all[n as usize - 1].watched;
+            word(2 + 2 * s).store(0, Ordering::Release);
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+            let mut by = MISSED_BY.lock();
+            if !by.contains(&program) && by.len() < MISSED_BY_KEPT {
+                by.push(program);
+                crate::info!("gpu: program {program:#x} read a texture its records did not name, offset {off:#x} (a table picked by records a branch bounds: should not happen; the entry read is empty)");
+            }
+            continue;
+        }
         let learned = whole && {
             let e = &mut t.all[n as usize - 1];
             off as u64 + 32 <= e.room && names_texture(e.base + off as u64) && e.add(off, now)
@@ -169,8 +209,17 @@ pub fn line() -> String {
     let Some(t) = g.as_ref() else { return String::new() };
     let full = t.all.iter().filter(|e| e.at.len() >= KEPT).count();
     let held: usize = t.all.iter().map(|e| e.at.len()).sum();
-    let v = [0, 1].map(|k| STATS[k].load(Ordering::Relaxed));
-    format!("    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {full} tables full; {} entries learned, {} notes without use\n", t.all.len(), v[0], v[1])
+    let watched = t.all.iter().filter(|e| e.watched != 0).count();
+    let v = [0, 1, 2].map(|k| STATS[k].load(Ordering::Relaxed));
+    let by: Vec<String> = MISSED_BY.lock().iter().map(|p| format!("{p:#x}")).collect();
+    format!(
+        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {full} tables full; {} entries learned, {} notes without use; picked by records a branch bounds: {watched} tables, {} misses{}\n",
+        t.all.len() - watched,
+        v[0],
+        v[1],
+        v[2],
+        if by.is_empty() { String::new() } else { format!(" (programs {})", by.join(" ")) }
+    )
 }
 
 /// Bytes of the binding.
@@ -185,7 +234,7 @@ mod tests {
     #[test]
     fn a_full_table_turns_over_slowly() {
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), given: 0, turn: t0 };
+        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), given: 0, turn: t0, watched: 0 };
         for k in (0..KEPT as u32).rev() {
             assert!(t.add(k * 32, t0 + Duration::from_millis((KEPT as u32 - k) as u64)));
         }
@@ -206,7 +255,7 @@ mod tests {
         assert!(seeds(1 << 20, SEEDED + 1, at).is_empty());
         assert_eq!(seeds(100, 200, at).iter().map(|e| e.0).collect::<Vec<_>>(), [0, 32, 64]);
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), given: 0, turn: t0 };
+        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), given: 0, turn: t0, watched: 0 };
         assert!(t.at.len() == KEPT && t.add(32, t0) && t.at[1].1.is_none());
         // (More than `TURN` of them, with no wait.)
         assert!((100..120).all(|k| t.add(k * 32, t0)));
@@ -215,7 +264,36 @@ mod tests {
         assert!((100..120).all(|k| t.at.iter().any(|e| e.0 == k * 32)));
     }
 
-    /// Every slot lies in the binding.
+    /// A table picked by records a branch bounds has a number of its own, beside the one its
+    /// table is learned under when the picks do not stand; a lane's note of a miss on it is
+    /// counted, with its program, and taken away, never learned.
+    #[test]
+    fn a_watched_tables_miss_is_counted_not_learned() {
+        let id = (0x5eed_0000_1234, 7);
+        let w = watch(id, 0x8011_9013_d00);
+        assert_eq!(watch(id, 0x8011_9013_d00), w);
+        let (l, _) = list(id, 0x1000, 1 << 20, (0, |_| None));
+        assert!(l != w && is_watched(w) && !is_watched(l));
+        let mut notes = vec![0u32; MISSED_DWORDS as usize];
+        set_notes(notes.as_mut_ptr());
+        let off = 0x4520;
+        let slot = missed_slot(w, off) as usize;
+        let before = STATS[2].load(Ordering::Relaxed);
+        notes[2 + 2 * slot] = w;
+        notes[3 + 2 * slot] = off;
+        notes[0] = 1;
+        collect();
+        set_notes(std::ptr::null_mut());
+        assert!(STATS[2].load(Ordering::Relaxed) > before);
+        assert_eq!(notes[2 + 2 * slot], 0);
+        assert!(MISSED_BY.lock().contains(&0x8011_9013_d00));
+        let g = TABLES.lock();
+        assert!(g.as_ref().unwrap().all[w as usize - 1].at.is_empty());
+        drop(g);
+        assert!(line().contains("0x80119013d00"), "{}", line());
+    }
+
+        /// Every slot lies in the binding.
     #[test]
     fn slots_are_in_range() {
         assert!((0..50_000u32).all(|k| missed_slot(k % 700 + 1, k * 32) < MISSED_SLOTS));
