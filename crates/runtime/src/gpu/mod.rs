@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 276] = [
+    static ALL: [Tunable; 277] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -329,6 +329,7 @@ pub mod tune {
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_ahead", env: "DS_STORE_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_keep", env: "DS_HOLE_KEEP", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -630,6 +631,15 @@ pub mod tune {
     #[inline]
     pub fn store_ahead() -> u64 {
         get(STORE_AHEAD)
+    }
+
+    /// Buffers past a hole in the guest's mappings kept across starts (`holes::keep_in`): a
+    /// program's resources an earlier start read through the page table are read so from its
+    /// first preparation on, instead of it being made again when a draw meets the hole. 0: not
+    /// (as before), 1: kept, in the translation store's folder.
+    #[inline]
+    pub fn hole_keep() -> u64 {
+        get(HOLE_KEEP)
     }
 
     /// Texture uploads' census (`images::tex_census_line`): per step of an upload (as the hitch
@@ -998,6 +1008,7 @@ pub mod tune {
     }
 
     const EMPTY_VIEWS: usize = 274;
+    const HOLE_KEEP: usize = 276;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1626,6 +1637,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[STORE_AHEAD].name, "store_ahead");
+        assert_eq!(ALL[HOLE_KEEP].name, "hole_keep");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
