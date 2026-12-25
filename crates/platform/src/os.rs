@@ -350,6 +350,20 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
         return 1;
     }
     if flags & MEM_DECOMMIT != 0 {
+        // (A later commit reads zeros, as on Windows: macOS's `MADV_DONTNEED` keeps the pages'
+        // contents, `reservation::zero_kept_pages`. Writable first: committed pages may be
+        // read-only or watched, and the rest are never touched.)
+        #[cfg(target_os = "macos")]
+        if {
+            maps.split(a);
+            maps.split(end);
+            maps.regions.range(a..end).any(|(_, r)| r.committed && r.backing.is_none())
+        } {
+            if unsafe { libc::mprotect(address, end - a, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                return 0;
+            }
+            unsafe { crate::reservation::zero_kept_pages(address, end - a) };
+        }
         if unsafe { libc::mprotect(address, end - a, 0) } != 0 {
             return 0;
         }

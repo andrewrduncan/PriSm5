@@ -61,11 +61,55 @@ impl Reservation {
     /// zeros; no other thread may access this range concurrently with decommit.
     pub fn decommit(&self, offset: usize, size: usize) -> io::Result<()> {
         let p = self.range(offset, size)?;
+        self.protect(offset, size, READ | WRITE)?;
+        unsafe { zero_kept_pages(p, size) };
         self.protect(offset, size, NONE)?;
         if unsafe { libc::madvise(p, size, libc::MADV_DONTNEED) } != 0 { return Err(io::Error::last_os_error()); }
         Ok(())
     }
 }
+
+/// Zeroes the pages of [p, p+len) that hold data, before their decommit: there
+/// `madvise(MADV_DONTNEED)` keeps a private page's contents on macOS (it only marks the page as
+/// not needed soon), where on Linux, as decommit on Windows and the console's release of memory,
+/// the next commit reads zeros. A title that releases a pool and commits it again may count on
+/// that (Madden 27 decommits and recommits 8 MiB blocks of a GPU pool hundreds of times a run;
+/// on macOS they came back holding a depth target's 1.0s and older records, 12-25). Pages
+/// never touched (`mincore` 0) are left alone, so
+/// a decommit doesn't fault in memory it never used. [p, p+len) must be readable and writable.
+/// Elsewhere nothing: the host's decommit already reads zeros afterwards.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn zero_kept_pages(p: *mut libc::c_void, len: usize) {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    if len == 0 || page == 0 {
+        return;
+    }
+    let pages = len.div_ceil(page);
+    let mut v = vec![0 as libc::c_char; pages];
+    if unsafe { libc::mincore(p, len, v.as_mut_ptr()) } != 0 {
+        // (Not known which pages hold data: all of them zeroed.)
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, len) };
+        return;
+    }
+    // (Runs of pages that hold data (resident, or paged out or compressed), zeroed at once.)
+    let mut k = 0;
+    while k < pages {
+        if v[k] == 0 {
+            k += 1;
+            continue;
+        }
+        let s = k;
+        while k < pages && v[k] != 0 {
+            k += 1;
+        }
+        let end = (k * page).min(len);
+        unsafe { std::ptr::write_bytes((p as *mut u8).add(s * page), 0, end - s * page) };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub(crate) unsafe fn zero_kept_pages(_p: *mut libc::c_void, _len: usize) {}
 
 impl Drop for Reservation {
     fn drop(&mut self) { unsafe { libc::munmap(self.base as *mut _, self.size) }; }
