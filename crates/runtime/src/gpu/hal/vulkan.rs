@@ -695,6 +695,11 @@ impl super::Backend for Vulkan {
 
     fn caps() -> super::Caps {
         use crate::gpu::vk;
+        // (A bench over recorded draws runs without a device: its translations then ask for nothing special.)
+        #[cfg(test)]
+        if vk::try_ctx().is_none() {
+            return super::Caps { robust_null: true, barycentric: true, max_uniform_range: 65536, max_workgroup_bytes: 32768, min_storage_align: 4, min_uniform_align: 4, ..Default::default() };
+        }
         let c = vk::ctx();
         super::Caps {
             device_addresses: c.device_addresses,
