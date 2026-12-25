@@ -35,6 +35,7 @@ pub fn note_flip(n: u64, us: u64) {
     super::pagetable::page_in_misses();
     super::pagetable::retry_leaves();
     super::pagetable::note_regions();
+    super::pagetable::count_lookups();
     crate::hle::libs::missing::flip_events(n);
 }
 

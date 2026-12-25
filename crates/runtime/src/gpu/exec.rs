@@ -2883,6 +2883,109 @@ fn a_missed_page_says_why_it_cannot_be_imported() {
     assert_eq!(missed_unusable(VmaKind::Direct, 0x33), None);
 }
 
+/// The part of a written binding [base, base+size) slots are thrown out for, before the command
+/// is placed: what its write list will hold (cut at the end of its mappings, `mapped_short`, and to
+/// what the program stores, `stored_range`).
+fn slot_write_range(plan: &rdna::analysis::Plan, i: usize, r: &Resolved, base: u64, size: u64) -> (u64, u64) {
+    let size = match mapped_short(base, base.saturating_add(size)) {
+        None => size,
+        Some(Some(end)) if end > base => end - base,
+        Some(_) => 0,
+    };
+    if size == 0 {
+        return (base, 0);
+    }
+    stored_range(plan, i, r, base, size)
+}
+
+#[cfg(test)]
+#[test]
+fn a_written_binding_throws_slots_out_only_up_to_its_mappings_end() {
+    let plan = rdna::analysis::Plan::default();
+    let r = Resolved::Global(0, None);
+    // (Guest memory no test maps, far up: the mappings' answer planted as `mapped_short` keeps it.)
+    let base = 0x87f_0000_0000u64;
+    let end = base + (4 << 30);
+    let w = window_bytes();
+    let asked = (base & !(w - 1), end.next_multiple_of(w));
+    UNMAPPABLE.with(|u| u.borrow_mut().put(maps_generation(), base, end, asked, Some(base + (3 << 20))));
+    assert_eq!(slot_write_range(&plan, 0, &r, base, 4 << 30), (base, 3 << 20), "cut where its mapping ends");
+    let b2 = base + (1 << 30);
+    let e2 = b2 + 0x1000;
+    UNMAPPABLE.with(|u| u.borrow_mut().put(maps_generation(), b2, e2, (b2 & !(w - 1), e2.next_multiple_of(w)), None));
+    assert_eq!(slot_write_range(&plan, 0, &r, b2, 0x1000).1, 0, "nothing mapped: nothing written");
+}
+
+thread_local! {
+    /// Windows a slot placement imported or used this flip (`fe2_place`): (start, end, flip,
+    /// `CACHE_GEN`, `SPAN_GEN`), by the window's 2 MiB blocks. A use keeps a window from being
+    /// dropped only while no batch begun after it is open (`window_cold` reads the use's
+    /// `SPAN_GEN`): a new generation stamps it again. The page table's entries are there from
+    /// its import on.
+    static WINDOWS_KEPT: std::cell::Cell<[(u64, u64, u64, u64, u64); 32]> = const { std::cell::Cell::new([(0, 0, u64::MAX, 0, 0); 32]) };
+}
+
+/// (flip, `CACHE_GEN`, `SPAN_GEN`) now, as `WINDOWS_KEPT` keys them.
+fn window_gens() -> (u64, u64, u64) {
+    (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire))
+}
+
+/// Whether a window holding guest [base, base+size) was used this flip by a slot placement on
+/// this thread, with nothing remapped since.
+fn window_kept(base: u64, size: u64) -> bool {
+    let (flip, cgen, sgen) = window_gens();
+    let k = ((base >> 21) % 32) as usize;
+    WINDOWS_KEPT.with(|w| {
+        let (st, e, f, g, sg) = w.get()[k];
+        f == flip && g == cgen && sg == sgen && st <= base && base + size <= e
+    })
+}
+
+/// Notes window [start, end) as used at `gens` (`window_gens`, taken before the use was stamped).
+fn window_keep(start: u64, end: u64, (flip, cgen, sgen): (u64, u64, u64)) {
+    WINDOWS_KEPT.with(|w| {
+        let mut v = w.get();
+        for b in (start >> 21..=(end - 1) >> 21).take(32) {
+            v[(b % 32) as usize] = (start, end, flip, cgen, sgen);
+        }
+        w.set(v);
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_is_asked_once_a_flip() {
+    let (a, n) = (0x87e_0000_0000u64, 0x1000);
+    assert!(!window_kept(a, n));
+    window_keep(a - (1 << 20), a + (4 << 20), window_gens());
+    assert!(window_kept(a, n) && window_kept(a + (3 << 20), n), "inside it, this flip");
+    assert!(!window_kept(a + (4 << 20), n), "beyond it");
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    assert!(!window_kept(a, n), "remapped since");
+    window_keep(a - (1 << 20), a + (4 << 20), window_gens());
+    SPAN_GEN.fetch_add(1, Ordering::AcqRel);
+    assert!(!window_kept(a, n), "a batch begun since: its use stamped again");
+    // (Generations taken before a use raised in between: the note is the older one, asked again.)
+    let before = window_gens();
+    SPAN_GEN.fetch_add(1, Ordering::AcqRel);
+    window_keep(a - (1 << 20), a + (4 << 20), before);
+    assert!(!window_kept(a, n));
+}
+
+/// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
+/// imported as well, for the guest page table, and a parallel chunk notes the read.
+fn outside_span_placed(placed: bool, in_span: bool) -> bool {
+    placed && !in_span
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_placement_keeps_its_window_for_the_page_table() {
+    assert!(outside_span_placed(true, false));
+    assert!(!outside_span_placed(true, true), "the span's pages are flagged into the mirror instead");
+    assert!(!outside_span_placed(false, false));
+}
+
 /// Imports the guest memory around `a` (a page shaders read through the guest page table
 /// without a mapping, `pagetable::page_in_misses`), so that later commands find it mapped:
 /// the 2 MiB block around it, within what the title has mapped. Also the bytes imported.
@@ -16686,6 +16789,14 @@ pub(super) fn prog_note(class: u8, a: u64, b: u64, ns: u64) {
 const PLACE_MEMO_SLOTS: usize = 256;
 const PLACE_MEMO_WAYS: usize = 4;
 
+/// What the placement memos' answers are kept under besides the batch, epoch and view: guest
+/// memory's mappings (`mem::MAP_GEN`) and the slots thrown out (`resident::slots_out`: a slot's
+/// answer is not given again once anyone wrote its chunk).
+#[inline]
+fn place_gen() -> u64 {
+    crate::mem::MAP_GEN.load(Ordering::Acquire) ^ super::resident::slots_out() << 40 ^ (super::tune::slots_read() as u64) << 63
+}
+
 /// A placement of the executor's batch (`Exec::fe2_place`).
 #[derive(Clone, Copy)]
 struct PlaceMemo {
@@ -18407,6 +18518,10 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// A parallel worker's executor: the ranges its chunk's commands read from slots (chunk table
+    /// step 3), checked at the chunk's turn against the earlier chunks' writes: a write recorded
+    /// later by another worker throws the slot out only for what is placed after it.
+    pub chunk_slot_reads: Vec<(u64, u64)>,
     /// Diagnosis (`gpu::parstale`): the same by program, and what a run's part wrote.
     pub stale_reads: Vec<super::parstale::Read>,
     pub stale_writes: Vec<super::parstale::Write>,
@@ -20306,6 +20421,7 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
                 past_stale: Vec::new(),
@@ -21298,6 +21414,12 @@ impl Exec {
             self.job_census(seq, &writes);
         }
         INFLIGHT.note_ranges(seq, &writes);
+        // (What the batch writes throws slots out, whoever noted it: chunk table step 3.)
+        if super::resident::slots_on() {
+            for (a, n) in writes.iter() {
+                super::resident::slots_written(a, n);
+            }
+        }
         crate::cullread::note_submitted(seq, &writes);
         note_track_writes(seq, writes.iter());
         drop(note_gate);
@@ -21946,6 +22068,30 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        let r = self.fe2_place_now(base, size, written);
+        // (A parallel chunk's reads from slots, whoever placed them (bindings, indirect arguments,
+        // copies' sources, clears' samples, memos): checked at its turn, `chunk_slot_reads`.)
+        if outside_span_placed(r.is_some(), super::fe2::in_span(base, size)) {
+            if self.deferred && !self.held {
+                self.chunk_slot_reads.push((base, size));
+            }
+            // (Outside the span the guest page table finds memory only where a window is imported:
+            // programs that read the slot's memory at computed addresses read it there, as without
+            // slots. A start had a menu's players vanish without it.) Once per window and flip
+            // (`window_kept`): ~3 k such placements a flip each asked span() on the PC.
+            if !window_kept(base, size) {
+                // (The generations before span() stamps the use: one raised in between then
+                // makes the note older than the stamp, never newer.)
+                let gens = window_gens();
+                if let Some((_, st, e)) = span(base, size) {
+                    window_keep(st, e, gens);
+                }
+            }
+        }
+        r
+    }
+
+    fn fe2_place_now(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         // A memo hit can bypass FE2's page-level pending-native check.
         // Let the shared import path bind instead, once the caller has proved
         // its native GPU wait and released any dirty mirror contents.
@@ -22068,7 +22214,8 @@ impl Exec {
     fn fe2_place_quick(&mut self, base: u64, size: u64, want: u32) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::PAGE;
         let end = base.checked_add(size)?;
-        if size == 0 || !super::fe2::in_span(base, size) {
+        // (In the span, or in slots `slot_range` gave: chunk table step 3.)
+        if size == 0 || !super::fe2::placed(base, size) {
             return None;
         }
         let lo = base & !(PAGE - 1);
@@ -22107,7 +22254,7 @@ impl Exec {
     fn fe2_place_census(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         let ep = super::precache::epoch() as u32;
         let want = self.fe2_want(ep);
-        let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let map_gen = place_gen();
         let set = place_memo_set(base, size, written);
         let m = self.place_memo_way(set, base, size, written).map_or_else(PlaceMemo::default, |k| self.place_memo[k]);
         let first = !self.recording || self.batch_shaders.is_empty();
@@ -22146,7 +22293,7 @@ impl Exec {
         if self.recording && !self.stopped && !self.past_grow && (!super::fe2::callers_on() || super::fe2::callers_keep_memo()) && super::fe2::slow_place_us() == 0 {
             let ep = super::precache::epoch() as u32;
             let want = self.fe2_want(ep);
-            let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
+            let map_gen = place_gen();
             let set = place_memo_set(base, size, written);
             let found = self.place_memo_way(set, base, size, written);
             let m = found.map_or_else(PlaceMemo::default, |k| self.place_memo[k]);
@@ -22245,7 +22392,7 @@ impl Exec {
             if let Some(result) = r {
                 // (Under the batch it was made in: a placement begins one when
                 // none is being recorded.)
-                if self.recording && !self.stopped && !self.past_grow && crate::mem::MAP_GEN.load(Ordering::Acquire) == map_gen && super::precache::epoch() as u32 == ep {
+                if self.recording && !self.stopped && !self.past_grow && place_gen() == map_gen && super::precache::epoch() as u32 == ep {
                     let k = self.place_memo_slot(set, found);
                     self.place_memo[k] = PlaceMemo { base, size, batch: self.batch_count, ep, want, written, map_gen, result, gens };
                     if pm {
@@ -22333,7 +22480,8 @@ impl Exec {
         let m0 = rd();
         let (mbuf, _) = super::resident::mirror_buffer()?;
         let end = base.checked_add(size)?;
-        if size == 0 || !super::fe2::in_span(base, size) {
+        // (In the span, or in slots `slot_range` gave: chunk table step 3.)
+        if size == 0 || !super::fe2::placed(base, size) {
             return None;
         }
         let lo = base & !(PAGE - 1);
@@ -25517,6 +25665,7 @@ impl Exec {
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
                 INFLIGHT.note(self.last_seq, w);
+                super::resident::slots_written(w.0, w.1);
                 note_track_writes(self.last_seq, std::iter::once(w));
                 if ordered {
                     CP_WRITES.note(self.last_seq, w);
@@ -26350,6 +26499,7 @@ impl Exec {
             }
         }
         super::precache::invalidate_gpu(a, n);
+        super::resident::slots_written(a, n);
         self.forward_ids.extend(super::forward::claimed(self.noting, a, n));
         GPU_PAGES.mark(a, n);
         if profiling() {
@@ -28442,6 +28592,11 @@ impl Exec {
         self.chunk_reads.iter().any(|&(a, n)| n > 0 && writes.overlaps(a, n))
     }
 
+    /// Whether the chunk read from a slot what `writes` writes.
+    pub fn chunk_slot_reads_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.chunk_slot_reads.iter().any(|&(a, n)| writes.overlaps(a, n))
+    }
+
     /// Whether a closed batch reads a buffer that `writes` writes from a copy made at its start
     /// (`pre_copy`). In a parallel run the earlier chunk's write may be recorded after the copy, by
     /// another worker, so no list has it when the copy is asked for; and batches submitted together
@@ -28950,6 +29105,25 @@ impl Exec {
                                 crate::info!("gpu[{}]: immediate-mode program {:#018x}: {base:#x}+{size:#x} {}", self.name, p.code_hash, if tiny.is_some() { "bound from a snapshot" } else if imm.is_none() { "not a draw's vertex buffer it can size (the mirror)" } else { "not snapshotted (pending writes, a held batch or no space)" });
                             }
                         }
+                        // (Step 3 only reads: a written binding throws the slots it reaches out first,
+                        // before this command and every later one is placed.)
+                        if found.tr.plan.resources[i].written && super::resident::slots_on() {
+                            // (What the write list will hold: the descriptor cut at the end of its
+                            // mappings (`mapped_short`, as below) and to what the program stores
+                            // (`stored_range`). A descriptor of 4 GiB threw out every slot behind it.)
+                            let (wb, wn) = slot_write_range(&found.tr.plan, i, res_i, base, size);
+                            if size >= 1 << 30 {
+                                static WIDE: AtomicU64 = AtomicU64::new(0);
+                                if WIDE.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    crate::info!("gpu[{}]: slots: program {:#x} ({:?} {:#x}) binds {base:#x}+{size:#x} written, of it {wb:#x}+{wn:#x} for slots: resource {i} {:?}", self.name, found.tr.program_hash, p.stage, p.addr, res_i);
+                                }
+                            }
+                            super::resident::slots_written(wb, wn);
+                        }
+                        // (A program storing where no binding lists, a draw's too: no slot is read again.)
+                        if found.tr.writes_unbound {
+                            super::resident::slots_end(found.tr.program_hash);
+                        }
                         let from_mirror = if tiny.is_some() {
                             None
                         } else if super::resident::mirror_mode() {
@@ -28969,7 +29143,7 @@ impl Exec {
                                 }
                             }
                             self.mirror_place(base, size, found.tr.plan.resources[i].written)
-                        } else if super::fe2::on() && super::fe2::in_span(base, size) {
+                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size)) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
                             // logged: every thread's large written bindings took it).
@@ -30652,6 +30826,7 @@ impl Exec {
             for &(b, n) in &j.writes {
                 self.forward_ids.extend(super::forward::claimed(addr, b, n));
                 GPU_PAGES.mark(b, n);
+                super::resident::slots_written(b, n);
                 self.pending.insert(b, n);
                 self.open_writes.add(b, n);
                 self.note_since(b, n);
@@ -31608,6 +31783,10 @@ impl Exec {
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
         // (Marked once it is recorded: its own clamp comes before it, wherever it goes.)
         let why = unseen_by(&p.tr, &bound);
+        if p.tr.writes_unbound {
+            super::resident::slots_end(p.tr.program_hash);
+            shaders::count_unbound(p.tr.program_hash, p.addr, &self.name);
+        }
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
@@ -32180,6 +32359,7 @@ impl Exec {
                     self.note_open_write(b, n);
                 }
                 GPU_PAGES.mark(b, n);
+                super::resident::slots_written(b, n);
                 self.pending.insert(b, n);
                 self.open_writes.add(b, n);
                 self.note_since(b, n);
@@ -32587,6 +32767,7 @@ pub fn status() -> String {
         + &super::images::stream_status()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
+        + &super::resident::slots_line()
         + &super::homes::status()
         + &super::resident::status()
         + &super::fe2::status()

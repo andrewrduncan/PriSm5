@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 260] = [
+    static ALL: [Tunable; 262] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -312,6 +312,8 @@ pub mod tune {
         Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
         Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -857,6 +859,8 @@ pub mod tune {
     const COPY_BLOCKS: usize = 257;
     const COPY_BLOCKS_MIB: usize = 258;
     const TITLE_ORDER: usize = 259;
+    const SLOTS_READ: usize = 260;
+    const SLOT_CHECK_ALL: usize = 261;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1038,6 +1042,22 @@ pub mod tune {
     #[inline]
     pub fn copy_blocks_mib() -> u64 {
         get(COPY_BLOCKS_MIB)
+    }
+
+    /// Chunk table step 3 (`DS_SLOTS_GIB`): placements may read slots; 0: no new placement does
+    /// (`resident::slot_range`, `placed_live`), the slots stay filled and writes still throw them out,
+    /// so pairs run on and off within one start.
+    #[inline]
+    pub fn slots_read() -> bool {
+        get(SLOTS_READ) != 0
+    }
+
+    /// Diagnosis, live (`tune slot_check_all 1`, with `DS_SLOT_CHECK=1`): every slot placement's
+    /// pages are compared, not one in 16, and writes fe2 is told of into a held chunk whose MiB
+    /// are not out are logged (`resident::unmarked_write`).
+    #[inline]
+    pub fn slot_check_all() -> bool {
+        get(SLOT_CHECK_ALL) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1420,6 +1440,8 @@ pub mod tune {
         assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
         assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
         assert_eq!(ALL[TITLE_ORDER].name, "title_order");
+        assert_eq!(ALL[SLOTS_READ].name, "slots_read");
+        assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
     }
 
     #[cfg(test)]
