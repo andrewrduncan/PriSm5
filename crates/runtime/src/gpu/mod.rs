@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 269] = [
+    static ALL: [Tunable; 270] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -321,6 +321,7 @@ pub mod tune {
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
         Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -614,6 +615,16 @@ pub mod tune {
     #[inline]
     pub fn lockfree_due() -> u64 {
         get(LOCKFREE_DUE)
+    }
+
+    /// The images over a fill's range, for whether its stores can be left out or cut
+    /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
+    /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock:
+    /// 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken, the index's
+    /// counted against it ('fill index:' on the status line). Live.
+    #[inline]
+    pub fn fill_index() -> u64 {
+        get(FILL_INDEX)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -915,6 +926,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const LEAN_WAYS: usize = 267;
     const LOCKFREE_DUE: usize = 268;
+    const FILL_INDEX: usize = 269;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1540,6 +1552,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
+        assert_eq!(ALL[FILL_INDEX].name, "fill_index");
     }
 
     #[cfg(test)]

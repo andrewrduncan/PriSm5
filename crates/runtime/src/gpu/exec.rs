@@ -33141,6 +33141,7 @@ pub fn status() -> String {
         + &super::images::stream_status()
          + &super::shaders::lean_memo_line()
          + &super::images::lockfree_due_line()
+         + &super::images::fill_index_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::resident::slots_line()
