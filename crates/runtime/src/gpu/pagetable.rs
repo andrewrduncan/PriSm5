@@ -1118,6 +1118,11 @@ fn page_in(addresses: Vec<u64>) {
     // `tune fill_scan`: the missed pages' blocks found filled and uncovered [5 s or more before,
     // 1-5 s, under 1 s, never].
     let mut aged = [0u32; 4];
+    // `tune fill_scan`: missed pages [in a mapping that missed in an earlier pass, in one missing
+    // for the first time, in no mapping]; this pass's number.
+    let mut maps = [0u32; 3];
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    let pass = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
     let n = addresses.len();
     for at in addresses {
         // (What is left is read again, and reported again.)
@@ -1127,6 +1132,11 @@ fn page_in(addresses: Vec<u64>) {
         }
         let before = if reasons { super::exec::block_history_of(at) } else { 0 };
         if super::tune::fill_scan() {
+            maps[match super::exec::note_map_miss(at, pass) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            }] += 1;
             aged[match super::exec::filled_since(at).map(|d| d.as_millis()) {
                 Some(ms) if ms >= 5000 => 0,
                 Some(ms) if ms >= 1000 => 1,
@@ -1161,7 +1171,7 @@ fn page_in(addresses: Vec<u64>) {
         }
     }
     if super::tune::fill_scan() {
-        crate::info!("page-in: flip {}: {n} missed pages' blocks found filled and uncovered by the scan: 5 s or more before {}, 1-5 s {}, under 1 s {}, never {}", crate::gpu::FRAMES.load(Ordering::Relaxed), aged[0], aged[1], aged[2], aged[3]);
+        crate::info!("page-in: flip {}: {n} missed pages' blocks found filled and uncovered by the scan: 5 s or more before {}, 1-5 s {}, under 1 s {}, never {}; in a mapping that had missed in an earlier pass {}, missing for the first time {}, in no mapping {}", crate::gpu::FRAMES.load(Ordering::Relaxed), aged[0], aged[1], aged[2], aged[3], maps[0], maps[1], maps[2]);
     }
     if reasons {
         read_ms.sort_unstable();

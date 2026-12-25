@@ -5461,10 +5461,14 @@ pub(super) fn fill_scan_start() {
                     m.all().filter(|v| v.prot & crate::mem::PROT_GPU_READ != 0 && v.kind != crate::mem::VmaKind::Reserved && v.size > 0).map(|v| (v.start, v.start + v.size)).collect()
                 };
                 let (mut gpu_mib, mut filled_mib, mut blocks) = (0u64, 0u64, 0u64);
+                // (Per mapping that missed: start, size, filled and uncovered bytes.)
+                let missed: HashMap<u64, (u64, u64, u64)> = MAP_MISSES.lock().clone().unwrap_or_default();
+                let mut per_map: Vec<(u64, u64, u64, u64)> = Vec::new();
                 let mut vec = vec![0u8; 512];
                 let mut found = Vec::new();
                 for (s, e) in maps {
                     gpu_mib += (e - s) >> 20;
+                    let before = filled_mib;
                     let mut b = s & !((2 << 20) - 1);
                     while b < e {
                         let (lo, hi) = (b.max(s), (b + (2 << 20)).min(e));
@@ -5486,6 +5490,9 @@ pub(super) fn fill_scan_start() {
                             found.push(lo >> 21);
                         }
                     }
+                    if let Some(&(_, misses, _)) = missed.get(&s) {
+                        per_map.push((s, e - s, filled_mib - before, misses));
+                    }
                 }
                 filled_mib >>= 20;
                 let now = std::time::Instant::now();
@@ -5500,12 +5507,36 @@ pub(super) fn fill_scan_start() {
                 worst_ms = worst_ms.max(ms);
                 most_mib = most_mib.max(filled_mib);
                 n += 1;
+                if n % 10 == 0 && !per_map.is_empty() {
+                    per_map.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+                    let sum: u64 = per_map.iter().map(|m| m.2).sum::<u64>() >> 20;
+                    crate::info!("fill scan: pass {n}: {} mappings that a read through the table missed in: filled and no import over them {sum} MiB in all; by mapping (start, size MiB, filled uncovered MiB, pages missed): {}", per_map.len(), per_map.iter().take(24).map(|m| format!("{:#x} {} {} {}", m.0, m.1 >> 20, m.2 >> 20, m.3)).collect::<Vec<_>>().join("; "));
+                }
                 if n <= 3 || n % 10 == 0 {
                     crate::info!("fill scan: pass {n} at flip {}: GPU-readable mapped {gpu_mib} MiB, filled and no import over them {filled_mib} MiB in {blocks} blocks (most so far {most_mib}); imported now {} MiB; pass {ms:.1} ms (worst {worst_ms:.1})", super::FRAMES.load(Ordering::Relaxed), live_import_mib());
                 }
             }
         });
     });
+}
+
+/// `tune fill_scan`: the mappings a read through the page table missed in, by their start: (size,
+/// pages missed, the page-in pass of the first miss).
+static MAP_MISSES: parking_lot::Mutex<Option<HashMap<u64, (u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// `tune fill_scan`: a page missed at `a` in page-in pass `pass`: whether its mapping had missed
+/// in an earlier pass (None: no mapping there).
+pub(super) fn note_map_miss(a: u64, pass: u64) -> Option<bool> {
+    let (start, size) = {
+        let m = crate::mem::mapping_read();
+        let v = m.find(a)?;
+        (v.start, v.size)
+    };
+    let mut g = MAP_MISSES.lock();
+    let e = g.get_or_insert_with(HashMap::new).entry(start).or_insert((size, 0, pass));
+    e.0 = size;
+    e.1 += 1;
+    Some(e.2 < pass)
 }
 
 /// `tune fill_scan`: how long before now the block of `a` was first found filled and uncovered
