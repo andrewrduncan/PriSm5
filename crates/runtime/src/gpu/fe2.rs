@@ -8451,8 +8451,8 @@ pub fn store_fallback(f: Fallback) {
     // while it waits for a GPU copy queued behind a batch that waits for this batch's CPU effects,
     // which would wait for this. Then the stores wait on a thread of their own, after the batch's
     // CP effects: late, which beats a hang. The review of 2026-11-23.)
-    // (Behind a late one, in order: `FB_LATE`.)
-    if !FB_LATE.lock().0.is_empty() {
+    // (Behind a late one, in order: `FB_LATE`. A test sends every one there: `FB_TEST_LATE_MS`.)
+    if !FB_LATE.lock().0.is_empty() || fb_test_late_ms() > 0 {
         late_store(f);
         return;
     }
@@ -8491,6 +8491,19 @@ fn late_store(f: Fallback) {
     FB_LATE_CV.notify_one();
 }
 
+/// A test's late write-backs (`a_label_is_seen_only_after_the_stores_it_follows`): every fallback
+/// goes to the late worker, which stores it this many milliseconds later, as if the locks had
+/// been held that long at the batch's completion. 0: as ever.
+#[cfg(test)]
+pub static FB_TEST_LATE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn fb_test_late_ms() -> u64 {
+    #[cfg(test)]
+    return FB_TEST_LATE_MS.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    0
+}
+
 fn late_worker() {
     loop {
         // (The front stays queued until stored: `store_fallback` queues behind it meanwhile.)
@@ -8502,6 +8515,7 @@ fn late_worker() {
             g.0.pop_front()
         };
         let Some(f) = f else { continue };
+        std::thread::sleep(std::time::Duration::from_millis(fb_test_late_ms()));
         if !super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
             let _readers = crate::mem::guest_readers_recursive();
             let _arming = super::resident::arm_guard();

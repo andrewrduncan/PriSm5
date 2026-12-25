@@ -714,6 +714,55 @@ mod tests {
         )
     }
 
+    /// A label is seen only after the stores of its batch: a written range without an import
+    /// (`DS_FB_FORCE=1`) is stored by the CPU, and when that waits for its locks it is stored on
+    /// a thread of its own (`fe2::late_store`); its batch's end-of-pipe label must not reach guest
+    /// memory before those stores. Forced here: every such store 200 ms late.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_label_is_seen_only_after_the_stores_it_follows() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_FB_FORCE", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
+        crate::gpu::fe2::FB_TEST_LATE_MS.store(200, Relaxed);
+        const AT: u64 = 0x1_0000;
+        let d = super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 4 << 1,
+            threads: [64, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            // v_lshlrev_b32 v1, 2, v0; buffer_store_dword v0, v1, s[0:3], 0 offen; s_endpgm
+            code: vec![0x34020082, 0xe0701000, 0x80000001, 0xbf810000],
+            user: rdna::conformance::raw_buffer(AT, 256).to_vec(),
+            buffers: vec![(AT, [0xDEADu32; 80].iter().flat_map(|w| w.to_le_bytes()).collect())],
+            computes_addresses: false,
+            from: Some(0x10_0000_0000),
+        };
+        let late = || crate::gpu::fe2::UNIMPORTED_WB[6].load(Relaxed);
+        let before = late();
+        let (bytes, placed) = d.run_placed().unwrap();
+        let got = super::words(&bytes[0]);
+        assert!(late() > before, "the stores went the late way (else the test proves nothing)");
+        let want: Vec<u32> = (0..80).map(|i| if i < 64 { i } else { 0xDEAD }).collect();
+        if got != want {
+            eprintln!("{}", failure_evidence(placed[0], 80 * 4));
+        }
+        assert_eq!(got, want, "seen when the label was");
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
