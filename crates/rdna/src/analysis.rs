@@ -248,6 +248,25 @@ fn scaled_tag(st: &State, ins: &Inst) -> Option<u32> {
 /// Whether offset `e` is `x` itself scaled by constants (`x * k`, `x << k`, nested): each value
 /// below the bound names one record, no other. Anything else made of `x` (`x + 1`: the index
 /// changed after the comparison) may name one past the end.
+/// The factor `k` of `e = x * k` (`scaled`), when it fits 32 bits.
+fn scale_of(e: &Expr, x: &Expr) -> Option<u32> {
+    if e == x {
+        return Some(1);
+    }
+    let c = |k: &Expr| match k {
+        Expr::Leaf(Prov::Const(k)) => Some(*k as u64),
+        _ => None,
+    };
+    let (a, f) = match e {
+        Expr::Bin(BinOp::Mul, a, k) if c(k).is_some() => (a, c(k)?),
+        Expr::Bin(BinOp::Mul, k, a) if c(k).is_some() => (a, c(k)?),
+        Expr::Bin(BinOp::Shl, a, k) if c(k).is_some_and(|k| k < 32) => (a, 1u64 << c(k)?),
+        _ => return None,
+    };
+    let k = scale_of(a, x)? as u64 * f;
+    u32::try_from(k).ok().filter(|&k| k > 0)
+}
+
 fn scaled(e: &Expr, x: &Expr) -> bool {
     if e == x {
         return true;
@@ -797,6 +816,10 @@ pub struct Plan {
     /// An s_buffer_load read through a V# the program puts together from computed words, which
     /// only a run with `words` reads (`buffer_base`): what makes that run worth it for a table.
     pub made_vsharp: bool,
+    /// An s_load at a record's offset that a comparison bounds (`State::bound_by`): the SGPR that
+    /// still holds the bound there, the offset's scale and whether the bound itself is allowed
+    /// (`<=`). The translation reads 0 for an offset past it (`translate::mem::smem`).
+    pub load_bounds: HashMap<u32, (u16, u32, bool)>,
     /// Parts of the vertex program's outputs that are the same all over a draw (`crate::flat`), as
     /// further user data: `Prov::User(user_sgprs + i)` is `flats[i]`. Whoever resolves the plan
     /// gets their values from the vertex program and its user data, or leaves them out.
@@ -2896,6 +2919,12 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                         let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, layout: TableLayout::default(), dim: 0, runtime: false, open: false, picked: false });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if let Some(((c, x, limit), e)) = guarded {
+                            // (The bound in the translation too: a register that holds the limit
+                            // here, and the offset register's scale of the record's word.)
+                            let reg = (0..108u16).find(|&r| as_expr(&st.get(r)).is_some_and(|v| v == limit));
+                            if let (Some(reg), Some(k)) = (reg, scale_of(&e, &x)) {
+                                plan.load_bounds.insert(ins.pc, (reg, k, c == CmpOp::Le));
+                            }
                             let at = bias.wrapping_add(ins.smem_offset() as u32);
                             for k in 0..n {
                                 let load = Expr::Load(p.clone(), at.wrapping_add(4 * k), Shared::new(e.clone()));
@@ -4067,6 +4096,47 @@ mod tests {
         assert!(!analyze(&code, 32, 0).errors.is_empty());
     }
 
+    /// An s_load at a record's offset behind `s_cmp_ge_u32 index, count; s_cbranch_scc1`, with the
+    /// count's register and the scale in `Plan::load_bounds`: the translation compares the offset
+    /// with it (one OpUDiv more than without), the load's destination being that register.
+    #[test]
+    fn a_branch_bounded_record_load_reads_zero_past_the_count() {
+        let sopp = |name: &str, imm: u32| 0xbf80_0000 | op_of(crate::tables::SOPP, name) << 16 | imm;
+        let mut w = vec![0xe030_2000, 0x8000_080e]; // buffer_load_dword v8, v14, s[0:3], 0 idxen
+        w.push(0x7e18_0508); // v_readfirstlane_b32 s12, v8
+        w.push(sop2("s_lshr_b32", 12, 12, 128 + 22)); // the record's index (the program's rec >> 22)
+        w.extend(smem("s_load_dword", 13, 4, None, 0x10)); // the count
+        w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+        w.push(sopc("s_cmp_ge_u32", 12, 13));
+        w.push(sopp("s_cbranch_scc1", 4));
+        w.extend([sop2("s_mul_i32", 16, 12, LIT), 0x60]);
+        // s_load_dword s13, s[4:5], s16 + 0x28: the count's own register as destination.
+        w.extend(smem("s_load_dword", 13, 4, Some(16), 0x28));
+        w.push(0xbf81_0000);
+        let code = crate::decode_program(&w).unwrap();
+        let mut plan = analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        // (The analysis names the bound where the load's word picks a table:
+        // `a_branch_bounded_record_and_a_base_pick_textures`. Here it is given.)
+        let load = code.iter().find(|i| i.name() == Some("s_load_dword") && i.smem_soffset() != crate::OP_NULL).unwrap().pc;
+        assert!(plan.inst_res.contains_key(&load) && !plan.inst_load.contains_key(&load));
+        plan.load_bounds.insert(load, (13, 0x60, false));
+        let spec = crate::translate::Spec::compute([64, 1, 1]);
+        let udivs = |plan: &Plan| {
+            let out = crate::translate::translate(&code, plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let (mut n, mut i) = (0, 5);
+            while i < out.spirv.len() {
+                n += (out.spirv[i] & 0xFFFF == 134) as u32; // OpUDiv
+                i += ((out.spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        let mut unbounded = plan.clone();
+        unbounded.load_bounds.clear();
+        assert_eq!(udivs(&plan), udivs(&unbounded) + 1);
+    }
+
     /// A ring of descriptors that moves each frame: the T#'s offset is a word of a record that
     /// only the pixel knows (an index into a list of records behind a pointer, used where a
     /// branch has it below their count), plus a base word; both lists behind the draw's pointer.
@@ -4102,6 +4172,11 @@ mod tests {
         let pick = &plan.table_picks[&plan.resources[r].table.unwrap()];
         assert!(pick.by_branch(), "{:?}", pick.reg);
         assert!(crate::translate::learned_table(&plan, r, crate::translate::Learn::Tables));
+        // The translation reads 0 past the count: s13 holds it at the load, offset = index * 0x60.
+        assert_eq!(plan.load_bounds.values().collect::<Vec<_>>(), [&(13, 0x60, false)]);
+        // Once the count's register holds something else, no register stands for the bound.
+        let moved = program(&[sop1("s_mov_b32", 13, 128)], true, 12);
+        assert!(moved.load_bounds.is_empty(), "{:?}", moved.load_bounds);
         // The pointer at 0x10000: 4 records, base 1000, record i's word 10 + i at 0x28 + 0x60 i.
         let user = [0, 0, 0, 0, 0x10000, 0, 0, 0, 0, 0, 0, 0];
         let mut mem: HashMap<u64, u32> = [(0x10010, 4), (0x10018, 1000)].into_iter().collect();
