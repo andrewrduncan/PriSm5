@@ -353,16 +353,18 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
         // (A later commit reads zeros, as on Windows: macOS's `MADV_DONTNEED` keeps the pages'
         // contents, `reservation::zero_kept_pages`. Writable first: committed pages may be
         // read-only or watched, and the rest are never touched.)
+        // Only private records: a section view's pages are physical memory other views may map.
         #[cfg(target_os = "macos")]
-        if {
+        {
             maps.split(a);
             maps.split(end);
-            maps.regions.range(a..end).any(|(_, r)| r.committed && r.backing.is_none())
-        } {
-            if unsafe { libc::mprotect(address, end - a, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-                return 0;
+            let private: Vec<(usize, usize)> = maps.regions.range(a..end).filter(|(_, r)| r.committed && r.backing.is_none()).map(|(&s, r)| (s, r.end)).collect();
+            for (s, e) in private {
+                if unsafe { libc::mprotect(s as *mut c_void, e - s, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+                    return 0;
+                }
+                unsafe { crate::reservation::zero_kept_pages(s as *mut c_void, e - s) };
             }
-            unsafe { crate::reservation::zero_kept_pages(address, end - a) };
         }
         if unsafe { libc::mprotect(address, end - a, 0) } != 0 {
             return 0;
