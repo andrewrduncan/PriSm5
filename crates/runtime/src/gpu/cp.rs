@@ -843,12 +843,14 @@ impl PlanScan {
 
 /// How a run is split whose commands make `draws` draws each: its chunks (`most` at most) and the
 /// fewest commands of one; None: too short to split. `by_draws`: its length is its draws, else its
-/// commands (`tune run_multi_start` 2). With plain commands alone the two are the same.
+/// commands (`tune run_multi_start` 2), and the fewest commands are those that make `chunk_min`
+/// draws on average (21 packets of ten draws each were the command processor's own part of every
+/// run: half of all draws of a view). With plain commands alone the two are the same.
 fn run_chunks(draws: &[u32], by_draws: bool, par_min: usize, chunk_min: usize, most: usize) -> Option<(usize, usize)> {
     let n = draws.len();
     let length = if by_draws { draws.iter().map(|&d| d as usize).sum() } else { n };
     let chunks = most.min(length / chunk_min).min(n);
-    (length >= par_min && chunks >= 2).then(|| (chunks, chunk_min.min(n / chunks)))
+    (length >= par_min && chunks >= 2).then(|| (chunks, (chunk_min * n).div_ceil(length).clamp(1, n / chunks)))
 }
 
 /// The first commands that make `share` of all draws: how many, in [min, max].
@@ -10787,6 +10789,12 @@ mod multi_run_tests {
         // One packet can't be split; two can.
         assert_eq!(run_chunks(&[500], true, 64, 21, 9), None);
         assert_eq!(run_chunks(&[500, 1], true, 64, 21, 9), Some((2, 1)));
+        // Forty packets of fifty draws ahead of 160 plain ones: two packets are a chunk's least, and
+        // the main command processor's part is no longer 21 of the large ones.
+        let mixed: Vec<u32> = [50; 40].into_iter().chain([1; 160]).collect();
+        assert_eq!(run_chunks(&mixed, true, 64, 21, 9), Some((9, 2)));
+        assert_eq!(commands_for_share(&mixed, 0.5 / 8.5, 2, 200 - 8 * 2), 2);
+        assert_eq!(run_chunks(&mixed, false, 64, 21, 9), Some((9, 21)));
         // The main command processor's share is of the draws, within what leaves each chunk its least.
         assert_eq!(commands_for_share(&multi, 0.25, 5, 5), 5);
         assert_eq!(commands_for_share(&[10, 1, 1, 1, 1, 1, 1, 1, 1, 2], 0.5, 1, 9), 1);
