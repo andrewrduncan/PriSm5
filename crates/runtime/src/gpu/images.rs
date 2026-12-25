@@ -5308,8 +5308,18 @@ pub fn maybe_evict() {
         return;
     }
     LAST.store(ms, Relaxed);
+    // (Cold GPU-written images go whether or not the cache is over its marks: on unified memory
+    // what the process holds is what the machine lacks, and the marks leave parked textures out,
+    // so a Madden run 5 GiB of them over its budget never asked for any (12-24). At most
+    // `EVICT_WRITTEN_INFLIGHT` of copies at once; the age and the memory checks are
+    // `start_written_back`'s.)
     if evict_written_on() {
         finish_written_back();
+        if let Some(mut g) = IMAGES.try_lock() {
+            if let Some(im) = g.as_mut() {
+                im.start_written_back(frame, u64::MAX);
+            }
+        }
     }
     test_drop_small(frame);
     free_left_targets(frame);
