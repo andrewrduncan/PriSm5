@@ -24,7 +24,8 @@ pub mod rpc;
 ///   pcset <setting> <value>  a PC setting (`Setting_PC_...`) as if changed in the SETTINGS screen
 ///   convars                  the PC settings' title console variables and their values
 ///   convar <name> <value>    one of them set (`title`: the title's own again; tests)
-///   pslog <ps> [draws]       buffers of the next draws with that pixel program -> pslog/
+///   pslog [vs=]<prog> [draws] buffers of the next draws with that pixel (or vertex) program -> pslog/
+///   imgseq <base>[,..] <n> [step] those GPU images at each of the next n flips -> imgseq/
 ///   shot <name>              screenshot of the next presented flip -> <name>.png (the run directory)
 ///   burst <name> <n> [x y w h] [half]  shots of the next n flips, each one (cropped, at half size) -> <name>_NNN.png
 ///   dump                     dump all GPU images at the next flip
@@ -89,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "pslog", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "pslog", "imgseq", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -1004,17 +1005,34 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
                 Ok(())
             }
+            "imgseq" => {
+                // Diagnosis: `imgseq <base>[,<base>..] <flips> [step]`: those GPU images read at
+                // each of the next flips (every step-th texel and row, default 4) ->
+                // <run dir>/imgseq/f<flip>-<base>.raw.
+                let bases: Vec<u64> = parts.next().unwrap_or("").split(',').filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).min(2000);
+                let step = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
+                if bases.is_empty() || n == 0 {
+                    Err("usage: imgseq <base>[,<base>..] <flips> [step]".into())
+                } else {
+                    info!("control: imgseq {} image(s) for {n} flip(s), step {step}, at flip {flip}", bases.len());
+                    *crate::hle::libs::videoout::IMG_SEQ.lock() = Some((bases, n, step));
+                    Ok(())
+                }
+            }
             "pslog" => {
                 // Diagnosis: `pslog <ps hex> [draws]` / `pslog off`: at each of the next draws
                 // (default 400) with that pixel program, the buffers it binds saved per flip as
                 // <run dir>/pslog/f<flip>-<draw>-<resource>-<address>.bin.
                 let a = parts.next().unwrap_or("off");
+                let vs = a.starts_with("vs=");
+                let a = a.trim_start_matches("vs=");
                 let ps = if a == "off" { Some(0) } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok() };
                 let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(400).clamp(1, 100_000);
                 match ps {
                     Some(ps) => {
-                        gpu::capture::set_ps_log(ps, n);
-                        info!("control: pslog {ps:#x} for {n} draw(s) at flip {flip}");
+                        gpu::capture::set_ps_log(ps, n, vs);
+                        info!("control: pslog {}{ps:#x} for {n} draw(s) at flip {flip}", if vs { "vs=" } else { "" });
                         Ok(())
                     }
                     None => Err("usage: pslog <ps hex> [draws] | pslog off".into()),

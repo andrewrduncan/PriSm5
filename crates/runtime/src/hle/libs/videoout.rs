@@ -1119,6 +1119,10 @@ pub fn wait_shots() {
 /// at each of them (`Images::probe_used`).
 pub static PROBE: Mutex<Option<(u32, f32, f32)>> = Mutex::new(None);
 
+/// `imgseq <base>[,<base>..] <flips> [step]` (diagnosis): the images, flips left, and the step
+/// (`Images::seq_dump`).
+pub static IMG_SEQ: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
+
 #[cfg(unix)]
 static RELATIVE_SHOTS: Mutex<Vec<(&'static str, u64, Vec<u64>)>> = Mutex::new(Vec::new());
 #[cfg(unix)]
@@ -1169,6 +1173,27 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         if crate::gpu::present::ready() && crate::gpu::exec::enabled() {
             let lines = crate::gpu::images::with(|im| im.probe_used(u, v));
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
+        }
+    }
+    // `imgseq <base>[,<base>..] <flips> [step]`: those images read at each of the next flips.
+    let seq = {
+        let mut g = IMG_SEQ.lock();
+        let r = g.clone();
+        if let Some(p) = g.as_mut() {
+            p.1 = p.1.saturating_sub(1);
+            if p.1 == 0 {
+                *g = None;
+            }
+        }
+        r
+    };
+    if let (Some((bases, _, step)), Some(dir)) = (seq, crate::run_dir().map(|d| d.join("imgseq"))) {
+        if crate::gpu::present::ready() && crate::gpu::exec::enabled() {
+            for b in bases {
+                if let Err(e) = crate::gpu::images::with(|im| im.seq_dump(b, step, &dir, flip)) {
+                    crate::warn!("imgseq flip {flip}: {b:#x}: {e}");
+                }
+            }
         }
     }
     // (A NaN census a shot's collapsed colour channel asked for: `images::picture_channel_check`.)

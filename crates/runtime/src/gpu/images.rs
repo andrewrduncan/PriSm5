@@ -18525,6 +18525,68 @@ impl Images {
         Some(raw)
     }
 
+    /// `imgseq` (diagnosis): every `step`-th texel of every `step`-th row of each layer of the
+    /// largest GPU-written 2D image at `base` (depth images: their depth plane), read in one copy
+    /// after the work submitted so far, written as `<dir>/f<flip>-<base>.raw`: a header of five
+    /// u32 (width, height and layers read, texel bytes, step), then the texels layer by layer.
+    pub fn seq_dump(&mut self, base: u64, step: u32, dir: &std::path::Path, flip: u64) -> Result<String, String> {
+        let (k, image) = self
+            .map
+            .values()
+            .filter(|i| i.key.base == base && i.gpu_written && !i.key.ty3d)
+            .max_by_key(|i| (i.key.layers, i.key.width))
+            .map(|i| (i.key, i.image))
+            .ok_or("no GPU-written image there")?;
+        let depth = is_depth(k.format);
+        let tb = if depth { if matches!(k.format, hal::Format::D16_UNORM) { 2 } else { 4 } } else { texel_bytes(k.format) } as u64;
+        if tb == 0 {
+            return Err(format!("{:?}: no texel size", k.format));
+        }
+        let step = step.clamp(1, 64);
+        let layers = k.layers.clamp(1, 64);
+        let rows: Vec<u32> = (0..k.height).step_by(step as usize).collect();
+        let row_bytes = tb * k.width as u64;
+        let per_layer = row_bytes * rows.len() as u64;
+        let size = per_layer * layers as u64;
+        let (buf, mem, ptr) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).map_err(|_| "no staging buffer")?;
+        let aspect = if depth { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
+        let mut regions = Vec::with_capacity(rows.len() * layers as usize);
+        for l in 0..layers {
+            for (r, &y) in rows.iter().enumerate() {
+                regions.push(
+                    hal::BufferImageCopy::default()
+                        .buffer_offset(l as u64 * per_layer + r as u64 * row_bytes)
+                        .image_subresource(hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: l, layer_count: 1 })
+                        .image_offset(hal::Offset3D { x: 0, y: y as i32, z: 0 })
+                        .image_extent(hal::Extent3D { width: k.width, height: 1, depth: 1 }),
+                );
+            }
+        }
+        self.one_shot(|cmd| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, buf, &regions);
+            let hb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
+        });
+        let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+        hal::free_buffer(buf, mem);
+        let w = k.width.div_ceil(step);
+        let mut out = Vec::with_capacity(20 + (w as usize * rows.len() * layers as usize * tb as usize));
+        for v in [w, rows.len() as u32, layers, tb as u32, step] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for row in raw.chunks_exact(row_bytes as usize) {
+            for x in (0..k.width as usize).step_by(step as usize) {
+                out.extend_from_slice(&row[x * tb as usize..(x + 1) * tb as usize]);
+            }
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join(format!("f{flip}-{base:x}.raw"));
+        std::fs::write(&path, out).map_err(|e| e.to_string())?;
+        Ok(format!("{:?} {}x{}x{} -> {}", k.format, k.width, k.height, k.layers, path.display()))
+    }
+
     pub fn probe_used(&mut self, u: f32, v: f32) -> Vec<String> {
         use hal::Format as F;
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);

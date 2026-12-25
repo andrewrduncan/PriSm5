@@ -249,18 +249,30 @@ fn more_than_saved(saved: &mut std::collections::HashMap<u64, u64>, a: u64, n: u
 /// many draws are left (0: off).
 static PS_LOG: AtomicU64 = AtomicU64::new(0);
 static PS_LOG_LEFT: AtomicU64 = AtomicU64::new(0);
+/// `pslog vs=<program> [entries]`: the vertex (NGG) program logged beside it (`vs_log`), and
+/// entries left.
+static VS_LOG: AtomicU64 = AtomicU64::new(0);
+static VS_LOG_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Saves, at each of the next `draws` draws with pixel program `ps`, the bytes of the buffers it
 /// binds (whole up to 64 KiB) and the first 4 KiB behind its plain pointers, as
 /// `pslog/f<flip>-<draw>-<resource>-<address>.bin`: what a frame gave that program, frame by
 /// frame, without capturing the frame. `ps` 0 turns it off.
-pub fn set_ps_log(ps: u64, draws: u64) {
-    PS_LOG_LEFT.store(if ps == 0 { 0 } else { draws }, Ordering::Relaxed);
-    PS_LOG.store(ps, Ordering::Relaxed);
+/// With `vs`, keyed on the vertex program: at the first such draw of each flip into each depth
+/// target, its user data words and the 512 bytes behind each of their address pairs
+/// (`pslog/f<flip>-vs-<depth target>-u<k>-<address>.bin`, the words as `...-user.bin`).
+pub fn set_ps_log(ps: u64, draws: u64, vs: bool) {
+    let (target, left) = if vs { (&VS_LOG, &VS_LOG_LEFT) } else { (&PS_LOG, &PS_LOG_LEFT) };
+    left.store(if ps == 0 { 0 } else { draws }, Ordering::Relaxed);
+    target.store(ps, Ordering::Relaxed);
 }
 
 /// The draw path's hook (one load when off).
 pub fn ps_log(cp: &super::cp::Cp) {
+    let vs = VS_LOG.load(Ordering::Relaxed);
+    if vs != 0 && sh_addr(cp, 0xC8) == vs {
+        vs_log(cp);
+    }
     let want = PS_LOG.load(Ordering::Relaxed);
     if want == 0 || super::shaders::ps_addr(cp) != want {
         return;
@@ -287,6 +299,41 @@ pub fn ps_log(cp: &super::cp::Cp) {
         let Some(n) = (0..).map(|k| n >> k).take_while(|&m| m >= 4).find(|&m| crate::gpu::cp::guest_readable(a, m)) else { continue };
         let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
         let _ = std::fs::write(dir.join(format!("f{flip}-{d}-{i}-{a:x}.bin")), bytes);
+    }
+}
+
+fn vs_log(cp: &super::cp::Cp) {
+    static SEEN: Mutex<Option<(u64, BTreeSet<u64>)>> = Mutex::new(None);
+    let flip = flips();
+    let z = (cp.reg(Space::Ctx, (0x28048 - 0x28000) / 4) as u64) << 8;
+    {
+        let mut g = SEEN.lock();
+        let e = g.get_or_insert_with(|| (flip, BTreeSet::new()));
+        if e.0 != flip {
+            *e = (flip, BTreeSet::new());
+        }
+        if !e.1.insert(z) {
+            return;
+        }
+    }
+    match VS_LOG_LEFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)) {
+        Err(_) => return,
+        Ok(1) => VS_LOG.store(0, Ordering::Relaxed),
+        Ok(_) => {}
+    }
+    let Some(dir) = crate::run_dir().map(|d| d.join("pslog")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let rsrc2 = cp.reg(Space::Sh, 0x8B);
+    let n = (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32);
+    let user: Vec<u32> = (0..n).map(|i| cp.reg(Space::Sh, 0x8C + i)).collect();
+    let _ = std::fs::write(dir.join(format!("f{flip}-vs-{z:x}-user.bin")), user.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    for k in 0..user.len().saturating_sub(1) {
+        let a = user[k] as u64 | (user[k + 1] as u64) << 32;
+        if a < 1 << 32 || !crate::gpu::cp::guest_readable(a, 512) {
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, 512) };
+        let _ = std::fs::write(dir.join(format!("f{flip}-vs-{z:x}-u{k}-{a:x}.bin")), bytes);
     }
 }
 
