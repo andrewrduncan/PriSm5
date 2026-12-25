@@ -6004,6 +6004,8 @@ impl Batched {
                 }
                 free_batched(held);
                 hal::reset(cmd).ok();
+                // (Never submitted: nothing of it is waited for. The device is lost, so nothing buried is freed.)
+                UPLOADS_NUMBERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.spare.push((cmd, fence));
                 BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -6041,6 +6043,9 @@ impl Batched {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
             let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
+            // (Done, and with it every one opened before those still here.)
+            let left = self.inflight.len() as u64 + self.open.is_some() as u64;
+            UPLOADS_NUMBERED.fetch_max(UPLOADS_OPENED.load(std::sync::atomic::Ordering::SeqCst) - left, std::sync::atomic::Ordering::SeqCst);
             free_batched(held);
             {
                 hal::reset_fence(fence).ok();
@@ -6050,6 +6055,19 @@ impl Batched {
             BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Command buffers of batched uploads opened so far, and how many of them no longer need watching:
+/// each went first in a numbered batch's submission (`uploads_for`), which `exec::done_seq` tells
+/// the end of, or was submitted by itself and is done. An image dropped while one of the others
+/// names it (a copy out of it, an upload into it) must outlive that one (`exec::GraveView`): it
+/// is submitted only with a later batch.
+static UPLOADS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UPLOADS_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `UPLOADS_OPENED` and `UPLOADS_NUMBERED`.
+pub(super) fn upload_buffers() -> (u64, u64) {
+    (UPLOADS_OPENED.load(std::sync::atomic::Ordering::SeqCst), UPLOADS_NUMBERED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Records an upload (`f`) into the shared open command buffer; its staging
@@ -6072,6 +6090,7 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
         };
         hal::begin(cmd, true).ok();
         b.open = Some((cmd, fence, Vec::new(), 0));
+        UPLOADS_OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
@@ -6115,6 +6134,8 @@ pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
         hal::end(cmd).ok();
         super::exec::sent_unstamped();
         b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
+        // (`seq` was given out before this: whoever sees the store counts it among the submissions.)
+        UPLOADS_NUMBERED.store(UPLOADS_OPENED.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cmd
@@ -16013,7 +16034,7 @@ impl Images {
             Err(_) if to == hal::GuestImageUse::Moved => return Ok(None),
             made => made?,
         };
-        let unused = |image, mem| super::exec::bury_images(vec![Evicted { image, mem, views: Vec::new(), bytes }]);
+        let unused = |image, mem| super::exec::bury_copied(Evicted { image, mem, views: Vec::new(), bytes });
         if <hal::B as hal::Backend>::in_system(&mem) != out {
             unused(image, mem);
             return Ok(None);
@@ -16048,7 +16069,7 @@ impl Images {
         self.last_note = None;
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        super::exec::bury_images(vec![gone]);
+        super::exec::bury_copied(gone);
         Ok(Some(image))
     }
 
@@ -16173,8 +16194,9 @@ impl Images {
         let here = |gpu: bool| used_last_flip(self.map.values().filter(|i| i.gpu_written == gpu && <hal::B as hal::Backend>::in_system(&i.mem)).map(|i| (i.bytes, i.used.get())), frame);
         let (t, g) = (here(false), here(true));
         format!(
-            "    in system memory, used in the last flip: textures {} ({} MiB), images the GPU writes {} ({} MiB); textures copied back to video memory (`tune textures_back` {}) {} ({} MiB), not now for other work on them {}, for want of room {}, to system memory again {}\n",
-            t.0, t.1 >> 20, g.0, g.1 >> 20, super::tune::textures_back(), n(0), n(1) >> 20, n(2), n(3), n(4)
+            "    in system memory, used in the last flip: textures {} ({} MiB), images the GPU writes {} ({} MiB); textures copied back to video memory (`tune textures_back` {}) {} ({} MiB), not now for other work on them {}, for want of room {}, to system memory again {}; dropped images kept until uploads recorded before were done, no batch needing them any more {}, {} of them with a copy out of them among those uploads\n",
+            t.0, t.1 >> 20, g.0, g.1 >> 20, super::tune::textures_back(), n(0), n(1) >> 20, n(2), n(3), n(4),
+            super::exec::HELD_FOR_UPLOADS[0].load(std::sync::atomic::Ordering::Relaxed), super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed)
         )
     }
 
@@ -20105,6 +20127,9 @@ mod promote_tests {
                 let new = new.expect("moved");
                 assert!(new != before && im.map[&k].image == new);
                 assert_eq!(super::super::exec::buried_images(), buried + 1, "the old image waits in the grave");
+                let kept = super::super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(super::super::exec::reap_images_now(), buried + 1, "the copy out of it is not submitted: it stays");
+                assert_eq!(super::super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed), kept + 1, "no batch needs it: only the copy kept it");
                 let i = &im.map[&k];
                 assert_eq!(<hal::B as hal::Backend>::in_system(&i.mem), way == hal::GuestImageUse::MovedOut);
                 assert_eq!((i.write_gen, i.span, i.writer, i.gpu_written), (7, size, 5, false));
@@ -20116,7 +20141,19 @@ mod promote_tests {
                 });
                 let wrong = from.iter().zip(to.iter()).filter(|(a, b)| a != b).count();
                 assert_eq!(wrong, 0, "of {n} texels");
+                // (`one_shot` submitted the copy ahead of its own work and waited for that.)
+                flush_uploads();
+                assert_eq!(super::super::exec::reap_images_now(), buried, "the copy is done: the old image went");
             }
+            // Moved and dropped at once: the copy into the new image keeps that one as well.
+            let buried = super::super::exec::buried_images();
+            im.swap_texture(k, hal::GuestImageUse::MovedOut).unwrap().expect("moved");
+            let i = im.map_remove(&k).unwrap();
+            super::super::exec::bury_images(vec![Evicted { image: i.image, mem: i.mem, views: Vec::new(), bytes: i.bytes }]);
+            assert_eq!(super::super::exec::reap_images_now(), buried + 2, "the copy between them is not submitted: both stay");
+            im.one_shot(|_| ());
+            flush_uploads();
+            assert_eq!(super::super::exec::reap_images_now(), buried, "it is done: both went");
         });
     }
 
