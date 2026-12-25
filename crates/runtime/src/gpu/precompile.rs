@@ -1448,6 +1448,43 @@ static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// A graphics pipeline was created on a draw's path (`exec::draw`): its
 /// stages' specs and state are learned (once).
+/// `DS_RECIPE_CHECK=1` (diagnosis): each graphics stage learned is checked against the plan the
+/// precompile would make from its kept code; the first 16 that differ are named with both plans'
+/// inputs (recipes that fail every start, 'image resource N has no specialization', 2026-12-25).
+fn recipe_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RECIPE_CHECK").ok().as_deref() == Some("1"))
+}
+
+fn check_recipe_plan(tr: &super::shaders::Translated, addr: u64, h: u64) {
+    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    static NAMED: AtomicU64 = AtomicU64::new(0);
+    if !SEEN.lock().get_or_insert_with(Default::default).insert(h ^ (tr.spec.user_sgprs as u64) << 48) {
+        return;
+    }
+    let Ok((words, code_hash)) = super::shaders::program_code(addr) else { return };
+    let s = &tr.spec;
+    let Ok((plan, insts)) = super::shaders::plan_of_code(&words, code_hash, s.user_sgprs, s.user_base) else { return };
+    let kinds = |p: &rdna::analysis::Plan| p.resources.iter().map(|r| match format!("{:?}", r.kind).as_str() { "ImageTable" => 'T', d => d.chars().next().unwrap_or('?') }).collect::<String>();
+    let (live, kept) = (kinds(&tr.plan), kinds(&plan));
+    let spec_res = s.resources.len();
+    if live == kept && spec_res == plan.resources.len() {
+        return;
+    }
+    if NAMED.fetch_add(1, Ordering::Relaxed) < 16 {
+        crate::info!(
+            "recipe check: {:?} {addr:#x} (code {h:#x}, kept code {code_hash:#x}, {} words, {insts} instructions): the session's plan [{live}] ({} resources, spec {spec_res}), from the kept code [{kept}]; user SGPRs {}, base {}, plan mode {:#x}, learn {:?}",
+            s.stage,
+            words.len(),
+            tr.plan.resources.len(),
+            s.user_sgprs,
+            s.user_base,
+            super::shaders::plan_mode(code_hash),
+            s.learn
+        );
+    }
+}
+
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
     // (A mesh stage's pipeline, `Spec::ngg_mesh`, is no recipe: its key needs its draw's GS
     // registers, which a stage does not record; made ahead it would be the vertex stage's.)
@@ -1462,6 +1499,12 @@ pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&sup
         },
         None => 0,
     };
+    if recipe_check() {
+        check_recipe_plan(vs.0, vs.1, vs_hash);
+        if let Some(p) = ps {
+            check_recipe_plan(p.0, p.1, ps_hash);
+        }
+    }
     let r = GfxRecipe { vs: vs_hash, vs_seen: StageSeen::of(&vs.0.spec), ps: ps_hash, ps_seen: ps.map(|p| StageSeen::of(&p.0.spec)), state: *state };
     let new = gfx_learned(|g| {
         if g.set.contains(&r) {

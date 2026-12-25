@@ -7912,6 +7912,14 @@ fn stored_spec_keys(code_hash: u64, key_spec: &Spec) -> (u64, u64) {
     (plan_key, h.finish())
 }
 
+/// The plan of stored program words as `translate_code_for_spec` makes it (not kept), with the
+/// number of instructions decoded (`DS_RECIPE_CHECK`).
+pub(crate) fn plan_of_code(code: &[u32], code_hash: u64, user_sgprs: u16, user_base: u16) -> Result<(Plan, usize), String> {
+    let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let i = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+    Ok((rdna::analysis::analyze_opts(&i, user_sgprs, user_base, salted(plan_key, code_hash, user_sgprs, user_base), gpu_lengths()), i.len()))
+}
+
 pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
