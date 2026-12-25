@@ -333,6 +333,15 @@ impl SeqRanges {
         None
     }
 
+    /// What the batches after `done` write, as one union (a copy).
+    pub fn union_after(&self, done: u64) -> Ranges {
+        let mut u = Ranges::default();
+        for (_, r) in self.by_seq.range(done + 1..) {
+            u.extend(r);
+        }
+        u
+    }
+
     pub fn clear(&mut self) {
         self.by_seq.clear();
         self.summary.clear();
