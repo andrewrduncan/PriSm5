@@ -3272,6 +3272,31 @@ mod tests {
         assert!(e.is_err());
     }
 
+    /// A kernel that refuses the copy (a sandbox) costs no read: this one and all later ones go
+    /// the old way, and the copy isn't tried again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_copy_reads_the_old_way() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let file: Vec<u8> = (0..5usize << 20).map(|i| (i.wrapping_mul(37) ^ (i >> 9)) as u8).collect();
+        for code in [libc::EPERM, libc::ENOSYS] {
+            let (refused, tried) = (AtomicBool::new(false), AtomicU32::new(0));
+            for _ in 0..2 {
+                let mut out = vec![0u8; file.len()];
+                let n = ::platform::guestmem::file_read_through(&VM_OBSERVER, &|_| "refused copy test".into(), &mut out, 0, |buf, at| {
+                    let n = buf.len().min(file.len() - at as usize);
+                    buf[..n].copy_from_slice(&file[at as usize..][..n]);
+                    Ok(n)
+                }, |_, _| {
+                    tried.fetch_add(1, SeqCst);
+                    Err(std::io::Error::from_raw_os_error(code))
+                }, &refused).unwrap();
+                assert!(n == file.len() && out == file);
+            }
+            assert!(refused.load(SeqCst) && tried.load(SeqCst) == 1);
+        }
+    }
+
     /// While the disk is waited for, a mapping change gets through and guest memory can be looked
     /// at; memory unmapped meanwhile ends the read with EFAULT.
     #[cfg(target_os = "linux")]
