@@ -10997,6 +10997,11 @@ static RELOADS_STORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// The images reloaded most in the command stream, by bytes.
 fn reloads_line() -> String {
+    let [c, w] = [&RELOAD_RACES, &super::exec::RELOADING_STATS].map(|a| a.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)));
+    reloads_by_line() + &format!("    reloads in the command stream against their image's mark: {}; covered by another write between listing and submission {} (their mark stays), reloaded by another executor meanwhile {}; waited for another executor's reload of the image {} ({:.1} ms), given up after 2 s and done after a drain {}\n", c[0], c[1], c[2], w[0], w[1] as f64 / 1e3, w[2])
+}
+
+fn reloads_by_line() -> String {
     let g = RELOADS_BY.lock();
     let mut v: Vec<_> = g.iter().collect();
     v.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] * c[1]));
@@ -11025,6 +11030,8 @@ pub(super) struct GpuReload {
     unless_unwritten: Option<(hal::Buffer, u64, u32, u32)>,
     /// With that: how its rows are stored into it by a shader (`rdna::kernels::rows_to_image`).
     store: Option<RowsStore>,
+    /// How often writes had covered it when it was listed (`RELOAD_RACES`).
+    notes: u64,
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -15742,6 +15749,7 @@ impl Images {
                     self.marked_only.remove(&k);
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
+                *OVER_NOTES.lock().entry(k.base).or_default() += 1;
             }
         }
     }
@@ -15845,6 +15853,7 @@ impl Images {
             img.written_otherwise();
             if img.overwritten {
                 img.overwritten = false;
+                note_mark_taken(&k, "a fill of its memory");
                 self.overwritten_keys.remove(&k);
                 self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
             }
@@ -16894,6 +16903,7 @@ impl Images {
             trace_image_event(k, format_args!("overwrite superseded by a whole-surface fast clear"));
         }
         img.overwritten = false;
+        note_mark_taken(k, "a whole-surface fast clear");
         self.overwritten_keys.remove(k);
         self.pending_change += 1;
         self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -16952,16 +16962,74 @@ impl Images {
             let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
             let m = &lay.mips[0];
             let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store });
+            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, notes: over_notes(k.base) });
         }
         Some(out)
     }
 
-    /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`).
-    pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey]) {
-        for k in keys {
+    /// `tune reload_check`: image `k`, just reloaded in the command stream from the guest memory's
+    /// import and drained, against `snap`, the source bytes the card copied beside the reload:
+    /// the image read back against `snap` detiled here (must be equal), and `snap` against guest
+    /// memory now (bytes that moved after the reload read them; their box in texels). Level 0 of
+    /// plain 2D colour images only.
+    pub(super) fn check_snapshot(&mut self, k: &ImageKey, snap: &[u8]) -> Result<SnapCheck, String> {
+        let img = self.map.get(k).ok_or("not in the cache")?;
+        let (image, t) = (img.image, img.layout.ok_or("no layout")?);
+        if k.levels != 1 || k.layers != 1 || k.ty3d || is_depth(k.format) || is_block(t.format) {
+            return Err("not a plain 2D colour image".into());
+        }
+        let el = elem_log2(t.format).ok_or("no element size")?;
+        let lay = tiling::layout(t.sw_mode, el, k.width, k.height, 1, false).ok_or("no layout")?;
+        let size = lay.size(1) as usize;
+        if snap.len() < size || !super::cp::guest_readable(k.base, size as u64) {
+            return Err("snapshot or guest memory short".into());
+        }
+        let snap = &snap[..size];
+        let a = self.read_back_level(image, k.format, aspects(k.format), k.width, k.height, 0)?;
+        let mut d = Vec::new();
+        lay.detile(snap, 0, 0, &mut d);
+        let image_diff = a.iter().zip(&d).filter(|(x, y)| x != y).count() as u64 + a.len().abs_diff(d.len()) as u64;
+        let g = unsafe { std::slice::from_raw_parts(k.base as *const u8, size) };
+        let moved = snap.iter().zip(g).filter(|(x, y)| x != y).count() as u64;
+        let boxed = (moved > 0).then(|| {
+            let (e, m) = (1usize << el, &lay.mips[0]);
+            let mut b = [u32::MAX, u32::MAX, 0, 0];
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let o = lay.offset(0, 0, x, y) as usize;
+                    if o + e <= size && snap[o..o + e] != g[o..o + e] {
+                        b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+                    }
+                }
+            }
+            b
+        });
+        Ok(SnapCheck { image_diff, moved, bytes: a.len() as u64, boxed })
+    }
+
+    /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`), the
+    /// reload submitted. One that a write covered since it was listed stays marked: the reload may
+    /// have read its bytes before that write.
+    pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey], list: &[GpuReload]) {
+        // (A dispatch may name an image twice: its second mention would find the mark this very
+        // reload took off, and be counted as another executor's.)
+        for k in first_mentions(keys) {
+            if let Some(r) = list.iter().find(|r| r.base == k.base) {
+                use std::sync::atomic::Ordering::Relaxed;
+                RELOAD_RACES[0].fetch_add(1, Relaxed);
+                let (again, gone) = (over_notes(k.base) != r.notes, self.map.get(k).is_some_and(|i| i.image == r.image && !i.overwritten));
+                for (c, hit) in RELOAD_RACES[1..].iter().zip([again, gone]) {
+                    if hit && c.fetch_add(1, Relaxed) < 20 {
+                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { mark_taken_by(k) } else { "covered by another write since the reload was listed".to_string() });
+                    }
+                }
+            }
+            if list.iter().any(|r| r.base == k.base && r.notes != over_notes(k.base)) {
+                continue;
+            }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
+            note_mark_taken(k, "a reload in the command stream");
             if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
                 let mut by = RELOADS_BY.lock();
@@ -17017,6 +17085,7 @@ impl Images {
                 trace_image_event(k, format_args!("{} (overwritten)", if unwritten { "kept: the write-back stored none of its pages" } else { "reloaded from guest memory" }));
             }
             img.overwritten = false;
+            note_mark_taken(k, "a reload through the CPU");
             self.overwritten_keys.remove(k);
             self.pending_change += 1;
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -19450,7 +19519,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &self.maps_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &self.maps_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -20157,6 +20226,59 @@ fn mip0_only() -> bool {
 /// `Images::overwrite_census`: uploads of overwritten GPU-owned images by image.
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
+/// `Images::check_snapshot`'s findings: bytes of the image differing from the snapshot detiled,
+/// bytes of guest memory that moved after the reload's read, bytes compared, and the moved
+/// bytes' box in texels (x0, y0, x1, y1).
+pub(super) struct SnapCheck {
+    pub image_diff: u64,
+    pub moved: u64,
+    pub bytes: u64,
+    pub boxed: Option<[u32; 4]>,
+}
+
+/// Who took the mark off an overwritten image last, for those of 1 MiB of texels and more: (key,
+/// how, the thread, when). For the report of a reload that finds its mark gone (`RELOAD_RACES`).
+static MARK_TAKEN: parking_lot::Mutex<Vec<(ImageKey, &'static str, String, std::time::Instant)>> = parking_lot::Mutex::new(Vec::new());
+
+fn first_mentions<T: PartialEq>(all: &[T]) -> impl Iterator<Item = &T> {
+    all.iter().enumerate().filter(|&(i, x)| !all[..i].contains(x)).map(|(_, x)| x)
+}
+
+#[test]
+fn an_image_named_twice_is_reloaded_once() {
+    assert_eq!(first_mentions(&[3, 5, 3, 3, 7, 5]).copied().collect::<Vec<_>>(), [3, 5, 7]);
+    assert_eq!(first_mentions::<u32>(&[]).count(), 0);
+}
+
+fn note_mark_taken(k: &ImageKey, how: &'static str) {
+    if (k.width as u64) * (k.height as u64) < 1 << 20 {
+        return;
+    }
+    let who = std::thread::current().name().unwrap_or("?").to_string();
+    let now = std::time::Instant::now();
+    let mut g = MARK_TAKEN.lock();
+    match g.iter().position(|x| x.0 == *k) {
+        Some(i) => g[i] = (*k, how, who, now),
+        None if g.len() < 256 => g.push((*k, how, who, now)),
+        None => {}
+    }
+}
+
+fn mark_taken_by(k: &ImageKey) -> String {
+    MARK_TAKEN.lock().iter().find(|x| x.0 == *k).map_or("its mark was taken off meanwhile".into(), |x| format!("its mark was taken off meanwhile, {:.2} ms ago by {} on {}", x.3.elapsed().as_secs_f64() * 1e3, x.1, x.2))
+}
+
+/// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).
+static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// Reloads in the command stream whose image's mark was no longer theirs when it was taken off:
+/// [reloads, covered by another write since they were listed (their mark stays), reloaded by another executor meanwhile (the later one's bytes may land over newer
+/// contents)].
+static RELOAD_RACES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn over_notes(base: u64) -> u64 {
+    OVER_NOTES.lock().get(&base).copied().unwrap_or(0)
+}
+
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(all(test, target_os = "linux"))]
