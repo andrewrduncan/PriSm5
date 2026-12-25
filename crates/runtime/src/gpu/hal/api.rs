@@ -311,6 +311,10 @@ pub trait Backend: Sized + 'static {
     /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
     /// out of video memory under pressure); false where there is one pool.
     fn in_system(memory: &Self::ImageMemory) -> bool;
+    /// Whether an image's memory is an allocation of its own, no range of a slab (status lines).
+    fn own_memory(_memory: &Self::ImageMemory) -> bool {
+        false
+    }
     /// Whether `set_purgeable` does anything (the image cache parks cold textures by default only
     /// then: `images::purgeable`).
     const PURGEABLE: bool = false;

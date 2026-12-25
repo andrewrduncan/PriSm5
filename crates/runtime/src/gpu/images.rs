@@ -5728,7 +5728,11 @@ fn old_drop_tick(frame: u64, over_mark: bool) {
     if mode == 0 {
         return;
     }
-    let Some(mut g) = IMAGES.try_lock() else { return };
+    OLD_TURNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(mut g) = IMAGES.try_lock() else {
+        OLD_TURNS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
     let Some(im) = g.as_mut() else { return };
     let out = im.old_drop_slice(frame, mode, over_mark);
     drop(g);
@@ -5922,6 +5926,9 @@ pub static OLD_SLICE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 const OLD_DROPS: usize = 32;
 /// `tune old_drop`: keys looked at a flip.
 const OLD_SLICE: usize = 300;
+/// `tune old_drop`: [flips it was asked, the cache's lock was busy, the mapping table was (the
+/// slice's keys are looked at again in the next sweep only), sweeps begun].
+static OLD_TURNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// `tune old_drop`: the textures it let go in the last `AGAIN_SECS`: when, and by which rule.
 static OLD_GONE: parking_lot::Mutex<Option<std::collections::HashMap<ImageKey, (std::time::Instant, u8, Option<(u64, u64, [u64; SLICES])>)>>> = parking_lot::Mutex::new(None);
 /// `tune old_drop`, by rule: [dropped, bytes].
@@ -19808,6 +19815,77 @@ impl Images {
         format!("; by last use within [2 flips, 1 s ({}), 10 s ({}), 60 s ({}), longer], MiB (`tune image_ages`): {}", edges[1], edges[2], edges[3], rows.join(", "))
     }
 
+    /// `tune image_ages`: the images with memory of their own by last use, the largest named; the
+    /// bytes images hold beside a larger one that starts at the same guest address; and, of the
+    /// textures `tune old_drop` would let go by their age (rules 1 and 2), what still holds them.
+    fn held_census(&self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let flips = |s: u64| super::exec::flips_in(s).unwrap_or(30 * s).max(2);
+        let edges = [2, flips(1), flips(2), flips(10), flips(60)];
+        let col = |age: u64| edges.iter().position(|&e| age <= e).unwrap_or(5);
+        let mib = |r: [u64; 6]| r.map(|b| b >> 20);
+        let mut own = [[0u64; 6]; 2];
+        let mut named: Vec<(&Image, u64)> = Vec::new();
+        let mut by_base: HashMap<u64, Vec<(&Image, u64)>> = HashMap::default();
+        for i in self.map.values().filter(|i| !<hal::B as hal::Backend>::in_system(&i.mem)) {
+            let age = frame.saturating_sub(i.used.get());
+            if <hal::B as hal::Backend>::own_memory(&i.mem) {
+                own[i.gpu_written as usize][col(age)] += i.bytes;
+                named.push((i, age));
+            }
+            by_base.entry(i.key.base).or_default().push((i, age));
+        }
+        named.sort_unstable_by_key(|(i, _)| std::cmp::Reverse(i.bytes));
+        let names: Vec<String> = named
+            .iter()
+            .take(24)
+            .map(|(i, age)| format!("{}x{}x{} {:?} {} levels {} MiB {}{age} flips", i.key.width, i.key.height, i.key.layers, i.key.format, i.key.levels, i.bytes >> 20, if i.gpu_written { "GPU-written " } else { "" }))
+            .collect();
+        // (Beside a larger one: [another format alone, another size or other levels], by last use.)
+        let mut twice = [[0u64; 6]; 2];
+        let mut n = [0u64; 2];
+        for v in by_base.values_mut().filter(|v| v.len() > 1) {
+            v.sort_unstable_by_key(|(i, _)| std::cmp::Reverse(i.bytes));
+            let k = v[0].0.key;
+            for (i, age) in &v[1..] {
+                let same = (i.key.width, i.key.height, i.key.layers, i.key.levels) == (k.width, k.height, k.layers, k.levels);
+                twice[!same as usize][col(*age)] += i.bytes;
+                n[!same as usize] += 1;
+            }
+        }
+        let tied: std::collections::HashSet<ImageKey> = self.placed.iter().flat_map(|(k, p)| [*k, p.0]).chain(self.copied.iter().flat_map(|(k, c)| [*k, c.into])).collect();
+        const WHY: [&str; 6] = ["pinned", "being refreshed", "a block view or its texture", "with parts the GPU wrote", "written by the GPU lately", "nothing: next sweep"];
+        let mut why = [(0u64, 0u64); 6];
+        let l1 = flips(super::tune::old_drop_l1());
+        if let Some(m) = crate::mem::try_mapping_read() {
+            for (k, i) in self.map.iter().filter(|(_, i)| !i.gpu_written && !<hal::B as hal::Backend>::in_system(&i.mem)) {
+                if frame.saturating_sub(i.used.get()) < l1 || matches!(old_kind(&m, i), OldKind::AsUploaded) {
+                    continue;
+                }
+                let w = if pinned_image(k) {
+                    0
+                } else if self.refreshing.contains_key(k) {
+                    1
+                } else if tied.contains(k) {
+                    2
+                } else if !i.gpu_parts.is_empty() {
+                    3
+                } else if i.used.last_written().is_some_and(|w| frame.saturating_sub(w) < l1) {
+                    4
+                } else {
+                    5
+                };
+                why[w].0 += 1;
+                why[w].1 += i.bytes;
+            }
+        }
+        let why: Vec<String> = WHY.iter().zip(why).filter(|(_, c)| c.0 > 0).map(|(w, c)| format!("{w} {} ({} MiB)", c.0, c.1 >> 20)).collect();
+        format!(
+            "; by last use within [2 flips, 1 s, 2 s, 10 s, 60 s, longer], MiB: images with memory of their own: textures {:?}, GPU-written {:?}, the largest: {}; beside a larger one at the same address: in another format {} {:?}, of another size {} {:?}; textures no longer as uploaded, unused for {} s, still held by: {}; `old_drop` asked {:?} [flips, cache busy, mapping table busy, sweeps begun]",
+            mib(own[0]), mib(own[1]), names.join(", "), n[0], mib(twice[0]), n[1], mib(twice[1]), super::tune::old_drop_l1(), why.join(", "), OLD_TURNS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        )
+    }
+
     /// `tune old_drop`: the next slice of the cache looked at (`OLD_SLICE` keys of a snapshot of
     /// its keys taken once a sweep), dropping what `old_verdict` lets go: the images to bury.
     fn old_drop_slice(&mut self, frame: u64, mode: u64, over_mark: bool) -> Vec<Evicted> {
@@ -19816,6 +19894,7 @@ impl Images {
         let keys: Vec<ImageKey> = {
             let mut c = OLD_CURSOR.lock();
             if c.is_empty() {
+                OLD_TURNS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 c.extend(self.map.keys().copied());
             }
             let at = c.len().saturating_sub(OLD_SLICE);
@@ -19831,6 +19910,9 @@ impl Images {
         // was dropped for nothing.)
         let mut chosen: Vec<(ImageKey, usize, Option<(u64, u64, [u64; SLICES])>)> = Vec::new();
         let m = crate::mem::try_mapping_read();
+        if m.is_none() {
+            OLD_TURNS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for k in keys {
             let Some(i) = self.map.get(&k) else { continue };
             let facts = OldFacts {
@@ -19879,7 +19961,7 @@ impl Images {
     /// One status line (hang reports).
     pub fn status(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
-        let ages = if super::tune::image_ages() { self.age_census() } else { String::new() };
+        let ages = if super::tune::image_ages() { self.age_census() + &self.held_census() } else { String::new() };
         let ages = if super::tune::old_drop() != 0 { format!("{ages}{}", old_drop_part()) } else { ages };
         let remaps: Vec<String> = ["commit", "decommit", "protection"]
             .iter()

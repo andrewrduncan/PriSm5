@@ -812,6 +812,10 @@ impl super::Backend for Vulkan {
         memory.in_system()
     }
 
+    fn own_memory(memory: &crate::gpu::slab::Mem) -> bool {
+        !memory.in_system() && memory.slab().is_none()
+    }
+
     fn destroy_image(image: vk::Image, memory: crate::gpu::slab::Mem) {
         unsafe { crate::gpu::vk::ctx().device.destroy_image(image, None) };
         crate::gpu::slab::free(memory);
