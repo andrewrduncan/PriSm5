@@ -18261,6 +18261,46 @@ pub fn shader_profile() -> String {
     s
 }
 
+/// The images whose overwrite stopped a worker's chunk, and the latest of their marks
+/// (`images::overwrite_mark`: tick, marking thread's class): the first stop's only, and each chunk
+/// begins without (`Cp::chunk_start`; else a later chunk of the same worker would report the
+/// image an earlier one stopped at, `tune par_resplit`).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct StopNote {
+    pub keys: Vec<super::images::ImageKey>,
+    pub mark: (u64, u8),
+}
+
+impl StopNote {
+    /// Notes a stop's images, unless one is noted already.
+    pub fn note(&mut self, keys: Vec<super::images::ImageKey>, mark: (u64, u8)) {
+        if self.keys.is_empty() {
+            *self = StopNote { keys, mark };
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = StopNote::default();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_chunk_after_a_stopped_one_reports_no_images() {
+    let key = |base: u64| super::images::ImageKey { base, format: super::hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    let mut n = StopNote::default();
+    // Chunk one stops at an overwrite; a second look in it keeps the first.
+    n.note(vec![key(0x1000)], (7, 1));
+    n.note(vec![key(0x2000)], (9, 2));
+    assert_eq!(n, StopNote { keys: vec![key(0x1000)], mark: (7, 1) });
+    // Chunk two of the same worker (`Cp::chunk_start`) runs to its end: nothing to report.
+    n.clear();
+    assert_eq!(n, StopNote::default());
+    // Chunk three stops at another image: its own.
+    n.note(vec![key(0x2000)], (9, 2));
+    assert_eq!(n.keys, vec![key(0x2000)]);
+}
+
 pub struct Exec {
     /// The queues of the slots' command pools besides the main one (`Slot::new`): the copy
     /// queue (none without one).
@@ -18681,11 +18721,9 @@ pub struct Exec {
     pub(crate) stop_why: &'static str,
     /// The image whose overwrite stopped it (`tune cp_classes`: the stops' places, `cp`).
     pub(crate) stop_image: u64,
-    /// The images whose overwrite stopped it, and the latest of their marks (`images::overwrite_mark`:
-    /// tick, marking thread's class): a stopped chunk's, which its run's next plan settles
-    /// (`tune par_resplit`).
-    pub(crate) stop_keys: Vec<super::images::ImageKey>,
-    pub(crate) stop_mark: (u64, u8),
+    /// The images whose overwrite stopped its chunk and the latest of their marks: its run's next
+    /// plan settles them (`tune par_resplit`).
+    pub(crate) stop_note: StopNote,
     flush_why: &'static str,
     /// What it is for (profile, `FLUSH_FOR`): a packet's opcode, or 0 and the guest range read.
     pub(super) flush_what: (u64, u64, u64),
@@ -20558,8 +20596,7 @@ impl Exec {
                 stopped: false,
                 stop_why: "",
                 stop_image: 0,
-                stop_keys: Vec::new(),
-                stop_mark: (0, 0),
+                stop_note: StopNote::default(),
                 flush_why: "",
                 flush_what: (0, 0, 0),
                 recent_writes: Default::default(),
@@ -25222,10 +25259,10 @@ impl Exec {
                 }
             }
         }
-        if self.deferred && self.stop_keys.is_empty() {
+        if self.deferred && self.stop_note.keys.is_empty() {
             let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().copied().filter(|k| im.overwrites_pending(std::slice::from_ref(k))).collect());
-            self.stop_mark = pending.iter().filter_map(super::images::overwrite_mark).max().unwrap_or((0, 0));
-            self.stop_keys = pending;
+            let mark = pending.iter().filter_map(super::images::overwrite_mark).max().unwrap_or((0, 0));
+            self.stop_note.note(pending, mark);
         }
         if self.stop_image == 0 && super::tune::cp_classes() {
             self.stop_image = keys.iter().find(|k| super::images::with(|im| im.overwrites_pending(std::slice::from_ref(k)))).map_or(keys[0].base, |k| k.base);
@@ -28322,7 +28359,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
-        self.stop_keys.clear();
+        self.stop_note.clear();
         // The batch being recorded ends the stretch's work (closed after it).
         self.close_held();
         // (Copies of its own: no claim of the stretch's share decides them.)
@@ -28372,7 +28409,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
-        self.stop_keys.clear();
+        self.stop_note.clear();
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
@@ -28424,7 +28461,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
-        self.stop_keys.clear();
+        self.stop_note.clear();
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
@@ -28444,7 +28481,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
-        self.stop_keys.clear();
+        self.stop_note.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
         self.cp_written.clear();

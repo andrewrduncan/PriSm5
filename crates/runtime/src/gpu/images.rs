@@ -16310,14 +16310,9 @@ impl Images {
                     self.marked_only.remove(&k);
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
-                *OVER_NOTES.lock().entry(k.base).or_default() += 1;
                 {
-                    let mut g = OVERWRITE_MARKS.lock();
-                    let m = g.get_or_insert_with(HashMap::default);
-                    if m.len() >= 4096 {
-                        m.clear();
-                    }
-                    m.insert(k, (MARK_TICK.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1, hold_class() as u8));
+                    let e = &mut *OVER_NOTES.lock().entry(k.base).or_default();
+                    *e = (e.0 + 1, MARK_TICK.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1, hold_class() as u8);
                 }
             }
         }
@@ -21342,29 +21337,28 @@ fn mark_taken_by(k: &ImageKey) -> String {
     MARK_TAKEN.lock().iter().find(|x| x.0 == *k).map_or("its mark was taken off meanwhile".into(), |x| format!("its mark was taken off meanwhile, {:.2} ms ago by {} on {}", x.3.elapsed().as_secs_f64() * 1e3, x.1, x.2))
 }
 
-/// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).
-static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`), and
+/// the latest such mark: its tick (`MARK_TICK`) and the marking thread's class (`hold_class`:
+/// graphics, its workers, compute queues, other).
+static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64, u8)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// Reloads in the command stream whose image's mark was no longer theirs when it was taken off:
 /// [reloads, covered by another write since they were listed (their mark stays), reloaded by another executor meanwhile (the later one's bytes may land over newer
 /// contents)].
 static RELOAD_RACES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn over_notes(base: u64) -> u64 {
-    OVER_NOTES.lock().get(&base).copied().unwrap_or(0)
+    OVER_NOTES.lock().get(&base).map_or(0, |e| e.0)
 }
 
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
-/// Each image's latest overwrite mark (`note_overwrites_marked`): its tick (`MARK_TICK`) and the
-/// marking thread's class (`hold_class`: graphics, its workers, compute queues, other).
-static OVERWRITE_MARKS: parking_lot::Mutex<Option<HashMap<ImageKey, (u64, u8)>>> = parking_lot::Mutex::new(None);
 /// Overwrite marks made so far: a run planned at tick T was marked before its split where a
 /// mark's tick is T or less.
 static MARK_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The latest overwrite mark of `k` (tick, marking thread's class; `OVERWRITE_MARKS`).
+/// The latest overwrite mark at `k`'s base (tick, marking thread's class; `OVER_NOTES`).
 pub fn overwrite_mark(k: &ImageKey) -> Option<(u64, u8)> {
-    OVERWRITE_MARKS.lock().as_ref().and_then(|m| m.get(k).copied())
+    OVER_NOTES.lock().get(&k.base).map(|e| (e.1, e.2))
 }
 
 /// The overwrite marks made so far (`MARK_TICK`).
