@@ -619,9 +619,10 @@ pub mod tune {
 
     /// The images over a fill's range, for whether its stores can be left out or cut
     /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
-    /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock:
-    /// 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken, the index's
-    /// counted against it ('fill index:' on the status line). Live.
+    /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock;
+    /// and the shown image's (`Images::rendered_at`, each flip) from those at its address
+    /// (`by_base`): 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken,
+    /// the index's counted against it ('fill index:' on the status line). Live.
     #[inline]
     pub fn fill_index() -> u64 {
         get(FILL_INDEX)
