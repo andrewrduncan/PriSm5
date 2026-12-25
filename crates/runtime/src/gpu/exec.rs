@@ -12683,7 +12683,9 @@ mod span_lookup_tests {
     /// address: read through the guest page table) read the same with each lane's page remembered
     /// (`rdna::translate::page_memo`, `tr_set` bit PAGE_MEMO) as without: five fields of 20-byte
     /// records, adjacent lanes whose records cross a page border in the middle, lanes 97 records
-    /// apart, and with a hole in the heap (0 read there, the hole reported).
+    /// apart, and with a hole in the heap (0 read there, the hole reported). Both with every other
+    /// switch off and with main's defaults given (`tr_set` 123: native waves, undefined registers,
+    /// scalar reads, no watchdog SGPRs, native floats), 4219 with the memo.
     #[cfg(target_os = "linux")]
     #[cfg(gpu_vulkan)]
     #[test]
@@ -12755,7 +12757,9 @@ mod span_lookup_tests {
                 })
                 .collect();
             let mut missed = Vec::new();
-            for set in [tr_set::GIVEN, tr_set::GIVEN | tr_set::PAGE_MEMO] {
+            let defaults = tr_set::GIVEN | tr_set::NATIVE_WAVES | tr_set::UNDEF_REGS | tr_set::SCALAR_READS | tr_set::NO_WATCHDOG_SGPRS | tr_set::NATIVE_FLOAT;
+            assert_eq!(defaults, 123);
+            for set in [tr_set::GIVEN, tr_set::GIVEN | tr_set::PAGE_MEMO, defaults, defaults | tr_set::PAGE_MEMO] {
                 assert!(super::super::tune::set("tr_set", u64::from(set)));
                 let mut read = || {
                     (0..LANES * FIELDS).for_each(|k| unsafe { (out as *mut u32).add(k).write_volatile(0xDEAD) });
@@ -12781,7 +12785,8 @@ mod span_lookup_tests {
                 missed.push(super::super::pagetable::misses().0.wrapping_sub(n0));
             }
             assert_eq!(missed[0], missed[1], "{how}: reads through unmapped pages reported, without and with the page remembered");
-            missed[0]
+            assert_eq!(missed[2], missed[3], "{how}: the same with main's defaults");
+            missed[0].min(missed[2])
         };
         // (Lane 4's record, 4080..4100, crosses the first 4 KiB border.)
         let first = 200;
