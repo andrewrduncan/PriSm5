@@ -298,10 +298,10 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
@@ -1022,7 +1022,7 @@ pub mod tune {
     /// Textures in system memory that every flip uses are copied back to video memory on the card
     /// once it has room (1; `Images::swap_texture`): the way of the others, dropped and made again,
     /// takes none that is in use. 2, to compare the two in one place: those it brought back go to
-    /// system memory again. 0, until measured: they stay there.
+    /// system memory again. 0: they stay there.
     #[inline]
     pub fn textures_back() -> u64 {
         get(TEXTURES_BACK)
@@ -1032,8 +1032,8 @@ pub mod tune {
     /// budget says (`Images::empty_slabs`), and images the GPU writes, which cannot be moved so,
     /// get slabs apart from the textures'. 1: only textures no open batch looked up are moved; 2:
     /// also those in use, which the way they are moved allows (`Images::swap_texture`: a batch that
-    /// looked one up before reads its old image, kept until it is done). 0, until measured: a slab
-    /// stays while anything is in it.
+    /// looked one up before reads its old image, kept until it is done). 0: a slab stays while
+    /// anything is in it.
     #[inline]
     pub fn empty_slabs() -> u64 {
         get(EMPTY_SLABS)
