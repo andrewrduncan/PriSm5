@@ -4671,6 +4671,12 @@ impl Exec {
             #[cfg(not(gpu_metal))]
             let mut b = self.bind_stage(p, false)?;
             notes[k] = self.bind_note.take();
+            if super::super::cp::mdi_probe_on() {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                super::desc_signature(&b).hash(&mut h);
+                super::super::cp::mdi_probe_note(k, h.finish(), p.addr);
+            }
             if draw_traces() {
                 trace_ps_binding(p, &b, notes[k], a);
             } else if k == 0 && vs_dump_take(p.addr) {

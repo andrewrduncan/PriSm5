@@ -2808,6 +2808,68 @@ fn a_label_submit_counts_its_next_command_once() {
     assert_eq!(n(), mid, "the flag went with the direct draw");
 }
 
+/// `DS_MDI_PROBE=1` (diagnosis, off): whether the records of a multi-draw packet bind the same
+/// descriptors (`exec::desc_signature` of each stage), which decides whether one GPU indirect
+/// draw could stand for them (native-session/MULTIDRAW-GPU.md). [packets, all records equal,
+/// some different, records, records with no vertices or instances].
+pub static MDI_PROBE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub fn mdi_probe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MDI_PROBE").ok().as_deref() == Some("1"))
+}
+
+/// One packet's probe: (this record's stages' hash, the first record's, records differ, stage addresses).
+#[derive(Default)]
+struct MdiProbe {
+    cur: u64,
+    first: Option<u64>,
+    differ: bool,
+    addrs: [u64; 2],
+}
+
+thread_local! {
+    static MDI: std::cell::RefCell<Option<MdiProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A stage of the draw being recorded bound descriptors hashing to `sig` (inside a probed packet).
+pub(crate) fn mdi_probe_note(stage: usize, sig: u64, addr: u64) {
+    MDI.with(|m| {
+        if let Some(p) = m.borrow_mut().as_mut() {
+            p.cur ^= sig.rotate_left(stage as u32 * 17 + 1);
+            p.addrs[stage.min(1)] = addr;
+        }
+    });
+}
+
+/// The record just drawn: compared with the packet's first.
+fn mdi_probe_record() {
+    MDI.with(|m| {
+        if let Some(p) = m.borrow_mut().as_mut() {
+            let c = std::mem::take(&mut p.cur);
+            match p.first {
+                None => p.first = Some(c),
+                Some(f) => p.differ |= f != c,
+            }
+        }
+    });
+}
+
+/// The packet ended: counted, the first 8 that differ named.
+fn mdi_probe_end(records: u64, empty: u64) {
+    let Some(p) = MDI.with(|m| m.borrow_mut().take()) else { return };
+    MDI_PROBE[0].fetch_add(1, Ordering::Relaxed);
+    MDI_PROBE[3].fetch_add(records, Ordering::Relaxed);
+    MDI_PROBE[4].fetch_add(empty, Ordering::Relaxed);
+    if p.differ {
+        if MDI_PROBE[2].fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::info!("multi-draw probe: a packet of {records} records binds different descriptors per record (vertex {:#x}, pixel {:#x})", p.addrs[0], p.addrs[1]);
+        }
+    } else {
+        MDI_PROBE[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The next command after a label-forced submit: counted when its arguments come from memory.
 fn after_label(opcode: u32) {
     if AFTER_LABEL.with(|a| a.replace(false)) && matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI | op::DISPATCH_INDIRECT) {
@@ -8043,6 +8105,10 @@ impl Cp {
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
+        let mut probe_empty = 0u64;
+        if mdi_probe_on() {
+            MDI.with(|m| *m.borrow_mut() = Some(MdiProbe::default()));
+        }
         for i in self.multi_draw_at(self.cur_packet)..count.min(1 << 16).min(self.multi_to) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !guest_readable(a, rec) {
@@ -8078,9 +8144,11 @@ impl Cp {
                 self.set_reg(Space::Sh, loc, v);
             }
             if args.count == 0 || args.instances == 0 {
+                probe_empty += 1;
                 continue;
             }
             self.draw(args);
+            mdi_probe_record();
             // Stopped at this draw (a worker, or a stretch recorded past a wait or a run): it and
             // the rest are executed once more, by the main command processor; not those before it.
             if self.exec.as_ref().is_some_and(|e| e.stopped) {
@@ -8091,6 +8159,12 @@ impl Cp {
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
             outcome = std::mem::take(&mut self.last_draw).into_owned();
+        }
+        // (A packet stopped part way is drawn again by the main command processor: probed there.)
+        if self.exec.as_ref().is_some_and(|e| e.stopped) {
+            MDI.with(|m| m.borrow_mut().take());
+        } else {
+            mdi_probe_end(drawn as u64 + probe_empty, probe_empty);
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
