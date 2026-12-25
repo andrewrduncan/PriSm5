@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 266] = [
+    static ALL: [Tunable; 267] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -318,6 +318,7 @@ pub mod tune {
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_resplit", env: "DS_PAR_RESPLIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -580,6 +581,17 @@ pub mod tune {
     #[inline]
     pub fn pick_base() -> u64 {
         get(PICK_BASE)
+    }
+
+    /// Bits. 1: after a worker's chunk of a graphics run stopped, the rest of the run is planned
+    /// and split again from the stop: the chunks after the stopped one are cancelled, the run's
+    /// end is no longer skipped (`par_skip`), and the images whose overwrite stopped it are
+    /// reloaded by the main command processor before the split; at most `RESPLITS_MAX` new
+    /// plans a run, and a stop at the packet planned again from in the same frame goes on alone
+    /// as before. (2, later: settle learned images before a split.) 0: off.
+    #[inline]
+    pub fn par_resplit() -> u64 {
+        get(PAR_RESPLIT)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -878,6 +890,7 @@ pub mod tune {
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
+    const PAR_RESPLIT: usize = 266;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1500,6 +1513,7 @@ pub mod tune {
         assert_eq!(ALL[PICK_BASE].name, "pick_base");
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
+        assert_eq!(ALL[PAR_RESPLIT].name, "par_resplit");
     }
 
     #[cfg(test)]

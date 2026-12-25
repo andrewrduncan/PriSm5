@@ -446,6 +446,10 @@ pub struct Cp {
     par_skip: (u64, u64),
     /// Its commands (`tune cp_classes`: serial commands by run length).
     par_skip_n: usize,
+    /// `tune par_resplit`: the rest of a run whose chunk stopped, planned again from its stop
+    /// (`resplit_after_stop`), and the packet and frame the last such plan began at.
+    resplit: Option<Resplit>,
+    resplit_guard: (u64, u64),
     /// The next run planned before the stretch past a run settled (`plan_ahead`).
     pre_plan: Option<Box<PrePlan>>,
     /// The serial run being watched (`RUN_EPOCHS`): its end, its epoch when
@@ -947,6 +951,68 @@ struct ParRun {
     cut_sig: u64,
     /// Its first command (`tune cp_classes`: the stops' places).
     from: u64,
+    /// The overwrite marks made before it was split (`images::mark_tick`), and how many times its
+    /// run was planned again from a stop before it (`tune par_resplit`).
+    plan_tick: u64,
+    resplits: u8,
+}
+
+/// `tune par_resplit`: the rest of a run planned again from the packet a chunk stopped at, with
+/// the images whose overwrite stopped it (settled by the main command processor before the split)
+/// and the plans of its run so far.
+struct Resplit {
+    at: u64,
+    keys: Vec<super::images::ImageKey>,
+    n: u8,
+}
+
+/// `tune par_resplit`: the most times a run is planned again from its chunks' stops; then the
+/// rest goes on alone, as before.
+const RESPLITS_MAX: u8 = 3;
+
+/// `tune par_resplit`: [rests planned again, alone after `RESPLITS_MAX`, alone at the same packet
+/// again, overwrite stops marked before the split, marked since, images settled before a split];
+/// and the overwrite stops by the marking thread's class (graphics, its workers, compute queues,
+/// other).
+static RESPLIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static RESPLIT_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The runs' status line's part for `tune par_resplit` (empty while no chunk stopped at an
+/// overwrite and it is off).
+fn resplit_part() -> String {
+    let v: Vec<u64> = RESPLIT.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let by: Vec<u64> = RESPLIT_BY.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if super::tune::par_resplit() == 0 && v[3] + v[4] == 0 {
+        return String::new();
+    }
+    format!("; overwrite stops: marked before the split {}, since {} (by graphics {}, its workers {}, compute {}, other {}); rests planned again (tune par_resplit {}) {}, alone after {RESPLITS_MAX} plans {}, alone at the same packet {}, images settled before a split {}", v[3], v[4], by[0], by[1], by[2], by[3], super::tune::par_resplit(), v[0], v[1], v[2], v[5])
+}
+
+/// Whether a stop at `at` in frame `frame` plans the rest again (`tune par_resplit` bit 1): not
+/// after `RESPLITS_MAX` plans of its run, nor at the packet the last plan began at in the same
+/// frame (`guard`). Else the index of the count it goes on alone by (`RESPLIT`).
+fn resplit_due(on: bool, resplits: u8, guard: (u64, u64), at: u64, frame: u64) -> Result<(), usize> {
+    if !on {
+        Err(usize::MAX)
+    } else if guard == (at, frame) {
+        Err(2)
+    } else if resplits >= RESPLITS_MAX {
+        Err(1)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_rest_is_planned_again_at_most_three_times_and_never_twice_from_one_packet() {
+    assert_eq!(resplit_due(false, 0, (0, 0), 0x100, 5), Err(usize::MAX));
+    assert_eq!(resplit_due(true, 0, (0, 0), 0x100, 5), Ok(()));
+    assert_eq!(resplit_due(true, 2, (0x80, 5), 0x100, 5), Ok(()));
+    assert_eq!(resplit_due(true, 3, (0x80, 5), 0x100, 5), Err(1));
+    assert_eq!(resplit_due(true, 1, (0x100, 5), 0x100, 5), Err(2));
+    // (The same packet next frame: its run again, planned anew.)
+    assert_eq!(resplit_due(true, 0, (0x100, 5), 0x100, 6), Ok(()));
 }
 
 impl ParRun {
@@ -1504,7 +1570,7 @@ pub fn run_passed_line() -> String {
     if v.iter().all(|&x| x == 0) {
         return String::new();
     }
-    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part() + &gfx_handshakes_part()
+    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part() + &gfx_handshakes_part() + &resplit_part()
 }
 
 /// `tune gfx_handshakes` (off by default): the graphics queue's runs go on through
@@ -3825,6 +3891,8 @@ impl Cp {
             par: None,
             par_skip: (0, 0),
             par_skip_n: 0,
+            resplit: None,
+            resplit_guard: (0, 0),
             pre_plan: None,
             run_watch: None,
             par_pool: super::par::Pool::new(),
@@ -4498,6 +4566,12 @@ impl Cp {
     /// The image whose overwrite stopped this worker's chunk (`tune cp_classes`; else 0).
     pub fn worker_stop_image(&self) -> u64 {
         self.exec.as_ref().map_or(0, |e| e.stop_image)
+    }
+
+    /// The images whose overwrite stopped this worker's chunk and the latest of their marks
+    /// (`Exec::stop_keys`; `tune par_resplit`).
+    pub fn worker_stop_keys(&self) -> (Vec<super::images::ImageKey>, (u64, u8)) {
+        self.exec.as_ref().map_or((Vec::new(), (0, 0)), |e| (e.stop_keys.clone(), e.stop_mark))
     }
 
     /// After a label wait of the graphics queue: the CPU may have written
@@ -5390,6 +5464,8 @@ impl Cp {
                 _ => {}
             }
         }
+        // (`tune par_resplit`: this run is the rest of one a chunk of which stopped here.)
+        let resplit = self.resplit.take().filter(|r| r.at == from && !held_run);
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
         let PlanScan { ends, ats, draws, progs, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
@@ -5487,6 +5563,16 @@ impl Cp {
                 e.resolve_fast_clears(&clears);
             }
         }
+        // (`tune par_resplit`: the images whose overwrite stopped a chunk of the run this one is
+        // the rest of, reloaded here in the command stream: every writer before is collected, so
+        // their marks stand; one a chunk marks after this stops it as before.)
+        if let Some(r) = resplit.as_ref().filter(|r| !r.keys.is_empty()) {
+            if let Some(e) = self.exec.as_mut() {
+                e.resolve_overwrites(&r.keys);
+                RESPLIT[5].fetch_add(r.keys.len() as u64, Ordering::Relaxed);
+            }
+        }
+        let plan_tick = super::images::mark_tick();
         // Indirect arguments are read when the chunks run: GPU work still
         // writing them completes first.
         if super::homes::any_watched() {
@@ -5662,7 +5748,7 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from, plan_tick, resplits: resplit.map_or(0, |r| r.n) });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -5705,6 +5791,7 @@ impl Cp {
         }
         // (Before the run ends below.)
         let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?, p.parts(i))));
+        let (plan_tick, resplits) = self.par.as_ref().map_or((0, 0), |p| (p.plan_tick, p.resplits));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
         // it from now on.
         if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "copies of earlier writes" | "CPU reads of earlier writes")) {
@@ -5752,6 +5839,10 @@ impl Cp {
         match done.stopped {
             Some(s) => {
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
+                // (`tune par_resplit`: the chunks after it are dropped, the rest planned again.)
+                if self.resplit_after_stop(s, done.why, &done.keys, done.mark, plan_tick, resplits) {
+                    self.par_cancel();
+                }
                 self.go_on_at(s)
             }
             None => self.go_on_at(to),
@@ -6413,6 +6504,7 @@ impl Cp {
         let mut writes = super::ranges::Ranges::new();
         let mut end_state: Option<ChunkState> = None;
         let mut stopped: Option<(super::par::Place, ChunkState)> = None;
+        let mut stop_info: (&'static str, Vec<super::images::ImageKey>, (u64, u8)) = ("", Vec::new(), (0, 0));
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
@@ -6432,6 +6524,7 @@ impl Cp {
             if let Some(s) = done.stopped {
                 super::par::note_stop(done.why);
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
+                stop_info = (done.why, done.keys, done.mark);
                 stopped = Some((s, done.state));
                 break;
             }
@@ -6490,7 +6583,15 @@ impl Cp {
         let to = match stopped {
             Some((s, st)) => {
                 self.set_chunk_state(&st);
-                if pr.next < pr.starts.len() {
+                // (`tune par_resplit`: the chunks after it are dropped, and the run's end that
+                // the stretch's plan ahead skipped is planned again from the stop.)
+                let again = self.resplit_after_stop(s, stop_info.0, &stop_info.1, stop_info.2, pr.plan_tick, pr.resplits);
+                if again {
+                    if pr.next < pr.starts.len() {
+                        pr.run.cancel();
+                        super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if pr.next < pr.starts.len() {
                     self.par = Some(pr);
                 }
                 self.go_on_at(s)
@@ -6578,6 +6679,33 @@ impl Cp {
                 *slot = (sum / (costs.len() - 1) as f64) as f32;
             }
         }
+    }
+
+    /// A worker's chunk stopped at `s` (`why`, the images whose overwrite stopped it and the
+    /// latest of their marks; the run split at mark tick `plan_tick` after `resplits` plans from
+    /// stops): counts whether the overwrite was marked before the split or since, and by which
+    /// thread; with `tune par_resplit` bit 1, unless `resplit_due` says alone, the rest is planned
+    /// again from the stop (true: the caller drops the run's later chunks).
+    fn resplit_after_stop(&mut self, s: super::par::Place, why: &str, keys: &[super::images::ImageKey], mark: (u64, u8), plan_tick: u64, resplits: u8) -> bool {
+        let overwrite = why == "overwritten image";
+        if overwrite && !keys.is_empty() {
+            RESPLIT[if mark.0 > plan_tick { 4 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            RESPLIT_BY[(mark.1 as usize).min(3)].fetch_add(1, Ordering::Relaxed);
+        }
+        let on = super::tune::par_resplit() & 1 != 0 && self.main_gfx && !self.compute;
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        if let Err(k) = resplit_due(on, resplits, self.resplit_guard, s.0, frame) {
+            if let Some(c) = RESPLIT.get(k) {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        RESPLIT[0].fetch_add(1, Ordering::Relaxed);
+        self.resplit_guard = (s.0, frame);
+        self.par_skip = (0, 0);
+        self.par_skip_n = 0;
+        self.resplit = Some(Resplit { at: s.0, keys: if overwrite { keys.to_vec() } else { Vec::new() }, n: resplits + 1 });
+        true
     }
 
     /// Abandons the parallel run in progress (execution left it): the

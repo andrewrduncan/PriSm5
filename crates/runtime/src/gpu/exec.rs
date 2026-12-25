@@ -18681,6 +18681,11 @@ pub struct Exec {
     pub(crate) stop_why: &'static str,
     /// The image whose overwrite stopped it (`tune cp_classes`: the stops' places, `cp`).
     pub(crate) stop_image: u64,
+    /// The images whose overwrite stopped it, and the latest of their marks (`images::overwrite_mark`:
+    /// tick, marking thread's class): a stopped chunk's, which its run's next plan settles
+    /// (`tune par_resplit`).
+    pub(crate) stop_keys: Vec<super::images::ImageKey>,
+    pub(crate) stop_mark: (u64, u8),
     flush_why: &'static str,
     /// What it is for (profile, `FLUSH_FOR`): a packet's opcode, or 0 and the guest range read.
     pub(super) flush_what: (u64, u64, u64),
@@ -20553,6 +20558,8 @@ impl Exec {
                 stopped: false,
                 stop_why: "",
                 stop_image: 0,
+                stop_keys: Vec::new(),
+                stop_mark: (0, 0),
                 flush_why: "",
                 flush_what: (0, 0, 0),
                 recent_writes: Default::default(),
@@ -25215,6 +25222,11 @@ impl Exec {
                 }
             }
         }
+        if self.deferred && self.stop_keys.is_empty() {
+            let pending: Vec<super::images::ImageKey> = super::images::with(|im| keys.iter().copied().filter(|k| im.overwrites_pending(std::slice::from_ref(k))).collect());
+            self.stop_mark = pending.iter().filter_map(super::images::overwrite_mark).max().unwrap_or((0, 0));
+            self.stop_keys = pending;
+        }
         if self.stop_image == 0 && super::tune::cp_classes() {
             self.stop_image = keys.iter().find(|k| super::images::with(|im| im.overwrites_pending(std::slice::from_ref(k)))).map_or(keys[0].base, |k| k.base);
         }
@@ -28310,6 +28322,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
+        self.stop_keys.clear();
         // The batch being recorded ends the stretch's work (closed after it).
         self.close_held();
         // (Copies of its own: no claim of the stretch's share decides them.)
@@ -28359,6 +28372,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
+        self.stop_keys.clear();
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
@@ -28410,6 +28424,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
+        self.stop_keys.clear();
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
@@ -28429,6 +28444,7 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
+        self.stop_keys.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
         self.cp_written.clear();
