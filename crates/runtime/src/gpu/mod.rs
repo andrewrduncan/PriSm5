@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 263] = [
+    static ALL: [Tunable; 264] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -315,6 +315,7 @@ pub mod tune {
         Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -568,6 +569,15 @@ pub mod tune {
     #[inline]
     pub fn eop_marker() -> bool {
         get(EOP_MARKER) != 0
+    }
+
+    /// A texture table whose offset is a record's word, bounded by a count where the program
+    /// branches, plus a base word (`rdna::analysis::BufLoad::by_branch`: a ring of descriptors
+    /// that moves each frame) binds the entries its records name, each frame anew; 0: learned
+    /// from what the program was seen to read, as before (one release, for pairs).
+    #[inline]
+    pub fn pick_base() -> u64 {
+        get(PICK_BASE)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -863,6 +873,7 @@ pub mod tune {
     const SLOTS_READ: usize = 260;
     const SLOT_CHECK_ALL: usize = 261;
     const COST_BY_PROGRAM: usize = 262;
+    const PICK_BASE: usize = 263;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1460,6 +1471,7 @@ pub mod tune {
         assert_eq!(ALL[SLOTS_READ].name, "slots_read");
         assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
         assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
+        assert_eq!(ALL[PICK_BASE].name, "pick_base");
     }
 
     #[cfg(test)]
