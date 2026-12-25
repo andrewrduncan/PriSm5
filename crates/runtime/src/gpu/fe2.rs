@@ -1424,7 +1424,7 @@ pub fn in_span(base: u64, size: u64) -> bool {
 /// table step 3: only read-only placements ask for slots, `resident::slot_range`).
 #[inline]
 pub fn placed(base: u64, size: u64) -> bool {
-    super::resident::placed_range(base, size)
+    super::resident::placed_live(base, size)
 }
 
 #[inline]

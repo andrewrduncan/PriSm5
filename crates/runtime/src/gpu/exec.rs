@@ -21456,6 +21456,16 @@ impl Exec {
     /// reaching past the end of its mapping is placed up to there (the rest
     /// reads 0). None: nothing of it is mapped, or no video memory.
     fn fe2_place(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        let r = self.fe2_place_now(base, size, written);
+        // (A parallel chunk's reads from slots, whoever placed them (bindings, indirect arguments,
+        // copies' sources, clears' samples, memos): checked at its turn, `chunk_slot_reads`.)
+        if r.is_some() && self.deferred && !self.held && !super::fe2::in_span(base, size) {
+            self.chunk_slot_reads.push((base, size));
+        }
+        r
+    }
+
+    fn fe2_place_now(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         // A memo hit can bypass FE2's page-level pending-native check.
         // Let the shared import path bind instead, once the caller has proved
         // its native GPU wait and released any dirty mirror contents.
@@ -28175,13 +28185,7 @@ impl Exec {
                                 }
                             }
                             self.mirror_place(base, size, found.tr.plan.resources[i].written)
-                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size) && {
-                            // (A parallel chunk's slot reads: checked at its turn, `chunk_slot_reads`.)
-                            if self.deferred && !self.held {
-                                self.chunk_slot_reads.push((base, size));
-                            }
-                            true
-                        }) {
+                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size)) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
                             // logged: every thread's large written bindings took it).
