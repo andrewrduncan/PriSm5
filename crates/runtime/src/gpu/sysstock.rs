@@ -2,10 +2,15 @@
 //! system_stock`). Each image that leaves video memory had an allocation of its own, made by the
 //! thread that records the frame: with system memory full or fragmented the kernel took 0.1-2.7 s
 //! for 2-8 MiB. Here a thread of its own allocates pieces of `PIECE` bytes ahead, an image takes a
-//! range of one, and a piece nobody uses any more serves again. The same thread makes the next
-//! staging buffer of a size as soon as the last free one is taken. Where nothing is ready the
-//! caller allocates as before, and that is counted. (The driver may hold other allocations back
-//! while one of this thread's takes long: `status` has the longest.)
+//! range of one, and a piece nobody uses any more serves again. The same thread keeps
+//! `STAGING_KEPT` staging buffers of each larger class free.
+//!
+//! The driver holds other allocations and submissions back while one of them takes long, whichever
+//! thread asked (`segreserve`), so a thread alone cures nothing. The stock is filled at the
+//! process's first image, when the kernel has large pages, and filled up again only while it has
+//! some (`large_free`), or once nothing was ready for `BARE`. A texture on its way out of video
+//! memory stays where it is while nothing is ready (`put_off`), instead of asking the driver inside
+//! the frame. An image that needs memory now allocates as before, and that is counted.
 
 use super::slab::Slab;
 use super::vk::{self as gvk, ctx, FreeTracked as _};
@@ -15,8 +20,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A piece's size; images over half of it keep an allocation of their own.
 const PIECE: u64 = 32 << 20;
-/// Staging buffers made ahead: these classes (2, 4 and 8 MiB) at the start, later up to the last.
+/// Staging buffers kept free: `STAGING_KEPT` of each of these classes (2, 4 and 8 MiB).
 const STAGING: std::ops::RangeInclusive<usize> = 5..=7;
+pub(super) const STAGING_KEPT: usize = 4;
+/// Free memory in blocks of 2 MiB and more the kernel must have for the stock to be filled up.
+const LARGE_FREE: u64 = 4 * PIECE;
+/// With nothing ready for this long the stock is filled up whatever the kernel has.
+const BARE: std::time::Duration = std::time::Duration::from_secs(5);
+/// The thread looks again after this long while it holds back.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(500);
 /// No new attempt for this long after one found no room.
 const COOL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -33,14 +45,49 @@ struct State {
     helper: bool,
     begun: bool,
     denied: Option<std::time::Instant>,
+    /// Since when no piece was ready for an image that asked.
+    bare: Option<std::time::Instant>,
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None });
+    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None });
 static WAKE: Condvar = Condvar::new();
 /// [images placed in pieces, images for which none was ready, pieces allocated, given back, staging
-/// buffers made ahead, refused, the thread's longest allocation ns].
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// buffers made ahead, refused, the thread's longest allocation ns, moves put off, looks at which
+/// the thread held back].
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Allocations of system memory by any other thread: [how many, ns in all, the longest ns, of 5 ms
+/// or more].
+static ASKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `ns` the driver took for system memory asked for by this thread (`timed_alloc`).
+pub(super) fn note_asked(ns: u64) {
+    if std::thread::current().name() == Some(THREAD) {
+        return;
+    }
+    ASKED[0].fetch_add(1, Relaxed);
+    ASKED[1].fetch_add(ns, Relaxed);
+    ASKED[2].fetch_max(ns, Relaxed);
+    ASKED[3].fetch_add((ns >= 5_000_000) as u64, Relaxed);
+}
+
+/// Bytes free in blocks of 2 MiB and more (4 KiB pages: order 9 up) by the kernel's
+/// `/proc/buddyinfo`, `text`.
+#[cfg(any(target_os = "linux", test))]
+fn large_blocks(text: &str) -> u64 {
+    text.lines().flat_map(|l| l.split_whitespace().skip(4).enumerate()).filter(|(order, _)| *order >= 9).map(|(order, n)| n.parse::<u64>().unwrap_or(0) << (12 + order)).sum()
+}
+
+/// Whether the kernel can fill the stock up without making room first. Where it doesn't say: yes.
+fn large_free() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(t) = std::fs::read_to_string("/proc/buddyinfo") {
+        return large_blocks(&t) >= LARGE_FREE;
+    }
+    true
+}
+
+const THREAD: &str = "image-sysmem";
 
 fn wanted() -> usize {
     super::tune::system_stock() as usize
@@ -93,9 +140,33 @@ pub(super) fn take(req: &vk::MemoryRequirements) -> Option<(u32, vk::DeviceMemor
     let mut g = STATE.lock();
     let got = place(&mut g, ty, req.size, req.alignment.max(1));
     COUNTS[got.is_none() as usize].fetch_add(1, Relaxed);
+    note_bare(&mut g, got.is_none());
     g.ty = Some(ty);
     ask(&mut g);
     got.map(|(i, m, at)| (i as u32, m, at))
+}
+
+fn note_bare(g: &mut State, none: bool) {
+    g.bare = if none { g.bare.or_else(|| Some(std::time::Instant::now())) } else { None };
+}
+
+/// Whether an image of requirements `req` that could leave video memory stays there for now: the
+/// stock would serve it, and has nothing ready. (Larger ones ask the driver as before.)
+pub(super) fn put_off(req: &vk::MemoryRequirements) -> bool {
+    if wanted() == 0 || req.size > PIECE / 2 {
+        return false;
+    }
+    let Some(ty) = ctx().system_type(req.memory_type_bits) else { return false };
+    let mut g = STATE.lock();
+    let align = req.alignment.max(1);
+    let none = !g.ready.iter().any(|r| r.0 == ty) && !g.pieces.iter().flatten().any(|s| s.ty == ty && s.has_room(req.size, align));
+    if none {
+        COUNTS[7].fetch_add(1, Relaxed);
+        note_bare(&mut g, true);
+        g.ty = Some(ty);
+        ask(&mut g);
+    }
+    none
 }
 
 /// An image's range of piece `i` is free (its batches are done).
@@ -105,26 +176,23 @@ pub(super) fn give(i: u32, at: u64, size: u64) {
     ask(&mut g);
 }
 
-/// Video memory is nearly full, so images are about to leave it: the stock is filled now, for
-/// images of type bits `bits`.
+/// The stock is filled, once: at the process's first image, with type bits `bits`.
 pub(super) fn prepare(bits: u32) {
     if wanted() == 0 || bits == 0 {
         return;
     }
     let mut g = STATE.lock();
-    if g.ty.is_none() {
-        g.ty = ctx().system_type(bits);
-    }
     if !g.begun {
         g.begun = true;
+        g.ty = ctx().system_type(bits);
         g.staging |= STAGING.fold(0, |m, k| m | 1 << k);
+        ask(&mut g);
     }
-    ask(&mut g);
 }
 
-/// The last free staging buffer that serves class `k` was taken, or there was none.
+/// Fewer than `STAGING_KEPT` staging buffers of class `k` are free.
 pub(super) fn want_staging(k: usize) {
-    if wanted() == 0 || k > *STAGING.end() {
+    if wanted() == 0 || !STAGING.contains(&k) {
         return;
     }
     let mut g = STATE.lock();
@@ -142,7 +210,7 @@ fn ask(g: &mut State) {
         return;
     }
     if !g.helper {
-        g.helper = std::thread::Builder::new().name("image-sysmem".into()).spawn(helper).is_ok();
+        g.helper = std::thread::Builder::new().name(THREAD.into()).spawn(helper).is_ok();
     }
     WAKE.notify_one();
 }
@@ -160,18 +228,31 @@ fn helper() {
             WAKE.wait(&mut g);
             continue;
         }
+        let bare = g.bare.is_some_and(|t| t.elapsed() >= BARE);
+        let first = COUNTS[2].load(Relaxed) < wanted() as u64;
         drop(g);
+        if back.is_empty() && !first && !bare && !large_free() {
+            COUNTS[8].fetch_add(1, Relaxed);
+            std::thread::sleep(LOOK);
+            g = STATE.lock();
+            g.staging |= staging;
+            continue;
+        }
         for m in back {
             unsafe { ctx().device.free_tracked(m, None) };
             gvk::SYSTEM_STATS[0].fetch_sub(PIECE, Relaxed);
             gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
             COUNTS[3].fetch_add(1, Relaxed);
         }
-        for k in (0..32).filter(|k| staging & 1 << k != 0 && super::images::staging_short(*k)) {
+        for k in (0..32).filter(|k| staging & 1 << k != 0 && super::images::staging_short(*k, STAGING_KEPT)) {
             let t0 = std::time::Instant::now();
             let made = super::images::staging_reserve(k);
             COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
             COUNTS[if made { 4 } else { 5 }].fetch_add(1, Relaxed);
+            if made {
+                // (Again until enough are free.)
+                STATE.lock().staging |= 1 << k;
+            }
         }
         let made = ty.map(|ty| {
             let t0 = std::time::Instant::now();
@@ -186,7 +267,7 @@ fn helper() {
                 gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
                 gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
                 COUNTS[2].fetch_add(1, Relaxed);
-                g.denied = None;
+                (g.denied, g.bare) = (None, None);
                 g.ready.push((ty, memory));
             }
             Some(None) => {
@@ -207,8 +288,8 @@ pub(super) fn status() -> String {
     }
     let used: u64 = g.pieces.iter().flatten().map(|s| s.used).sum();
     format!(
-        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; staging buffers made ahead {}; refused {}; the stock's thread waited {:.1} ms at most for one",
-        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(5), c(6) as f64 / 1e6
+        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; staging buffers made ahead {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more",
+        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(5), c(6) as f64 / 1e6, c(8), c(7), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed)
     )
 }
 
@@ -219,7 +300,14 @@ mod tests {
 
     fn with(ready: &[(u32, u64)]) -> State {
         let ready = ready.iter().map(|&(ty, m)| (ty, vk::DeviceMemory::from_raw(m))).collect();
-        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None }
+        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None }
+    }
+
+    #[test]
+    fn only_blocks_of_2_mib_and_more_count_as_large() {
+        let t = "Node 0, zone      DMA      1 1 1 1 1 1 1 1 1 1 2\nNode 0, zone   Normal   5000 900 80 7 6 5 4 3 2 3 0\n";
+        assert_eq!(large_blocks(t), (2 << 20) + 2 * (4 << 20) + 3 * (2 << 20));
+        assert_eq!(large_blocks(""), 0);
     }
 
     #[test]

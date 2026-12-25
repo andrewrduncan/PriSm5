@@ -129,6 +129,11 @@ impl Slab {
         Some(at)
     }
 
+    /// Whether `carve` would find room.
+    pub(super) fn has_room(&self, size: u64, align: u64) -> bool {
+        self.free.iter().any(|&(o, n)| o.next_multiple_of(align) + size <= o + n)
+    }
+
     pub(super) fn release(&mut self, at: u64, size: u64) {
         let i = self.free.partition_point(|&(o, _)| o < at);
         let joins_prev = i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == at;
@@ -479,6 +484,9 @@ fn system(req: vk::MemoryRequirements, alone: bool) -> Option<Mem> {
 /// Memory for an image that is to leave video memory: `alloc` with `system_first` still takes a
 /// slab's free room first.
 pub fn system_only(req: vk::MemoryRequirements, requires_own: bool) -> Result<Mem, String> {
+    if !requires_own && super::sysstock::put_off(&req) {
+        return Err("no system memory in stock now".into());
+    }
     system(req, requires_own).ok_or_else(|| format!("no system memory for {} KiB", req.size >> 10))
 }
 
@@ -907,9 +915,6 @@ static SPARE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// counts both.
 pub fn nearly_full(full: bool) {
     FULL.store(full, Relaxed);
-    if full {
-        super::sysstock::prepare(super::vk::image_bits());
-    }
     if !full || !on() || clock_ms() < SPARE_AT.load(Relaxed) + SPARE_MS {
         return;
     }
@@ -1041,6 +1046,7 @@ mod tests {
         assert_eq!(b, 4096);
         assert!(c >= 1000 && c + 100 <= 4096, "the gap before b is used: {c}");
         assert_eq!(s.used, 6100);
+        assert!(s.has_room(4096, 4096) && !s.has_room(1 << 20, 1));
         s.release(b, 5000);
         s.release(a, 1000);
         s.release(c, 100);

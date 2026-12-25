@@ -6134,7 +6134,11 @@ fn staging_take(size: u64) -> Result<Staging, String> {
         let from = staging_from(k, |c| !p.free[c].is_empty());
         let e = from.and_then(|c| p.free[c].pop().map(|b| (c, b)));
         #[cfg(gpu_vulkan)]
-        if staging_from(k, |c| !p.free[c].is_empty()).is_none() {
+        if let Some((c, _)) = e {
+            if p.free[c].len() < super::sysstock::STAGING_KEPT {
+                super::sysstock::want_staging(c);
+            }
+        } else {
             super::sysstock::want_staging(k);
         }
         if let Some((c, _)) = e {
@@ -6154,9 +6158,9 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     Ok(Staging { buf, mem, ptr, cap: 64 << 10 << k })
 }
 
-/// Whether no free staging buffer serves class `k`.
-pub(super) fn staging_short(k: usize) -> bool {
-    STAGING_POOL.lock().as_ref().is_none_or(|p| staging_from(k, |c| !p.free[c].is_empty()).is_none())
+/// Whether fewer than `n` staging buffers of class `k` are free.
+pub(super) fn staging_short(k: usize, n: usize) -> bool {
+    STAGING_POOL.lock().as_ref().is_none_or(|p| p.free[k].len() < n)
 }
 
 /// A free staging buffer of class `k` made for the pool ahead of its use (`segreserve`).

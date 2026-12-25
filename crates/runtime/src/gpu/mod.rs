@@ -306,7 +306,7 @@ pub mod tune {
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
-        Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -981,9 +981,9 @@ pub mod tune {
         get(OLD_DROP_CAP_MIB)
     }
 
-    /// How many pieces of system memory (32 MiB) a thread of its own keeps ready for images that
-    /// leave video memory, with the next staging buffer beside them (`sysstock`). 0: each is
-    /// allocated by the thread that needs it.
+    /// How many pieces of system memory (32 MiB) a thread of its own keeps ready from the first
+    /// image on for images that leave video memory, with a few staging buffers beside them
+    /// (`sysstock`): 184 MiB of system memory at 4. 0: each is allocated by the thread that needs it.
     pub fn system_stock() -> u64 {
         get(SYSTEM_STOCK)
     }
