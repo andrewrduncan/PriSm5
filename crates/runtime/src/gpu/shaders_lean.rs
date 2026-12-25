@@ -336,6 +336,8 @@ const TRS_PER_PLAN: usize = 16;
 
 /// Direct-mapped slots of compiled plans per thread.
 const PLAN_SLOTS: usize = 1024;
+/// Dropped plan keys a thread remembers for the 'compiled again' count (`DROPPED_PLANS`).
+const DROPPED_KEEP: usize = 1 << 16;
 
 thread_local! {
     static PLANS: RefCell<Table<Rc<LeanPlan>>> = const { RefCell::new(Table::new()) };
@@ -358,9 +360,14 @@ fn slot(key: u64) -> usize {
     ((key ^ (key >> 21) ^ (key >> 43)) as usize) & (PLAN_SLOTS - 1)
 }
 
-/// The plan table's entries a key may take: 1, direct-mapped.
+/// The plan table's entries a key may take (`tune lean_ways`: 1 direct-mapped, 2, 4 or 8).
 fn ways() -> usize {
-    1
+    match super::super::tune::lean_ways() {
+        8.. => 8,
+        4..=7 => 4,
+        2..=3 => 2,
+        _ => 1,
+    }
 }
 
 /// Compiled plans by key in `PLAN_SLOTS` entries: a key's set is the `ways` entries from its slot
@@ -774,7 +781,14 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
     });
     if let Some(gone) = PLANS.with(|t| t.borrow_mut().put(key, ways(), lp.clone())) {
         MEMO[2].fetch_add(1, Ordering::Relaxed);
-        DROPPED_PLANS.with(|d| d.borrow_mut().insert(gone));
+        DROPPED_PLANS.with(|d| {
+            let mut d = d.borrow_mut();
+            // (Counting only: emptied when full, so a thread keeps at most ~1 MiB of keys.)
+            if d.len() >= DROPPED_KEEP {
+                d.clear();
+            }
+            d.insert(gone);
+        });
     }
     Some(lp)
 }

@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 268] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -319,6 +319,7 @@ pub mod tune {
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -591,6 +592,15 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// The lean lane's compiled plans per thread: the entries a plan's key may take in the 1,024
+    /// (`shaders_lean::Table`): 1 direct-mapped (a key's one slot, the old way), 2, 4 (default) or 8: sets of
+    /// that many, the least recently used given up. Live (a plan placed under another value is
+    /// compiled again at worst).
+    #[inline]
+    pub fn lean_ways() -> u64 {
+        get(LEAN_WAYS)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -890,6 +900,7 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
+    const LEAN_WAYS: usize = 267;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1513,6 +1524,7 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
+        assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
     }
 
     #[cfg(test)]
