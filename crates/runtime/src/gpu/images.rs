@@ -575,11 +575,6 @@ fn layers_reached(meta: u64, per: u64, layers: u32, b: u64, e: u64, fill: bool) 
     mask
 }
 
-/// The word of a metadata block whose first dwords `words` hold one byte value throughout, as
-/// a fast clear leaves it (DCC codes 00, 40, 80, C0, 10, 20 and FF; HTILE 0 and all ones);
-/// None: other data (`Exec::record_fast_clears`, CP DMA fills).
-/// The word of an HTILE block whose first dwords `words` all hold it: HTILE states are whole
-/// words (`htile_clears`; Astro Bot's depth clears fill 0xfffffff0), not byte codes.
 /// Whether a fast clear on metadata `meta` with no store counted is decided by its words outside
 /// front end 2's span (`tune clear_outside`).
 pub fn outside_clear(meta: u64) -> bool {
@@ -614,18 +609,23 @@ fn a_read_back_clear_code_is_one_code_throughout_else_the_kept_fill() {
 #[test]
 fn metadata_outside_the_span_is_decided_by_its_words_only_when_switched_on_under_front_end_2() {
     let meta = 0x8000_0000_0000;
-    assert!(!outside_clear(meta), "default 0");
-    assert!(super::tune::set("clear_outside", 1));
     // (Tests run without front end 2: its own road, `gated_clears`' first arm, stays.)
     assert_eq!(outside_clear(meta), super::fe2::on() && !super::fe2::in_span(meta, CLEAR_SAMPLE));
     assert!(super::tune::set("clear_outside", 0));
+    assert!(!outside_clear(meta), "switched off");
+    assert!(super::tune::set("clear_outside", 1));
 }
 
+/// The word of an HTILE block whose first dwords `words` all hold it: HTILE states are whole
+/// words (`htile_clears`; Astro Bot's depth clears fill 0xfffffff0), not byte codes.
 pub fn uniform_htile(words: &[u32]) -> Option<u32> {
     let first = *words.first()?;
     words.iter().all(|&w| w == first).then_some(first)
 }
 
+/// The word of a metadata block whose first dwords `words` hold one byte value throughout, as
+/// a fast clear leaves it (DCC codes 00, 40, 80, C0, 10, 20 and FF; HTILE 0 and all ones);
+/// None: other data (`Exec::record_fast_clears`, CP DMA fills).
 pub fn uniform_word(words: &[u32]) -> Option<u32> {
     let first = *words.first()?;
     (first.to_le_bytes().iter().all(|&x| x == first as u8) && words.iter().all(|&w| w == first)).then_some(first)
