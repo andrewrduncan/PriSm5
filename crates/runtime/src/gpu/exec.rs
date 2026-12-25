@@ -4101,6 +4101,18 @@ pub(super) fn import_window(base: u64, size: u64) -> Option<(hal::Buffer, u64, u
     span(base, size)
 }
 
+/// `import_window` where one is there already; none is made.
+pub(super) fn import_window_listed(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
+    revalidate_spans();
+    let end = base.saturating_add(size);
+    let hit = span_cached(CACHE_GEN.load(Ordering::Acquire), base, end)
+        .or_else(|| spans_read().iter().find(|s| s.valid && s.start <= base && end <= s.end).map(|s| (s.buffer, s.start, s.end)));
+    if let Some((_, st, e)) = hit {
+        note_window_use(st, e);
+    }
+    hit
+}
+
 /// This thread's cached import over guest [base, end) at `generation`.
 fn span_cached(generation: u64, base: u64, end: u64) -> Option<(hal::Buffer, u64, u64)> {
     SPAN_CACHE.with(|c| c.borrow().get(generation, base, end))

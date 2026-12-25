@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 265] = [
+    static ALL: [Tunable; 266] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -317,6 +317,7 @@ pub mod tune {
         Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 3 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -876,6 +877,7 @@ pub mod tune {
     const COST_BY_PROGRAM: usize = 262;
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
+    const TEX_LARGE: usize = 265;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1050,6 +1052,16 @@ pub mod tune {
     #[inline]
     pub fn large_packet_costs() -> bool {
         get(COST_BY_PROGRAM) >= 2
+    }
+
+    /// Uploads of textures detiled on the GPU (`gpu_detile` MiB and more), whose import windows,
+    /// comparisons and sums took 2-19 ms each under the image cache's lock: 0: there, as before;
+    /// 1: the windows made ahead of it (`images::preimport`); 2: all but the copies' recording after
+    /// it (`images::place_large`); 3: and bytes in no import window yet copied into the upload
+    /// staging, while it has room, instead of imported for one read.
+    #[inline]
+    pub fn tex_large() -> u64 {
+        get(TEX_LARGE)
     }
 
     /// The lean lane works a part that a program's draw-time expressions share out once a
@@ -1482,6 +1494,7 @@ pub mod tune {
         assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
         assert_eq!(ALL[PICK_BASE].name, "pick_base");
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
+        assert_eq!(ALL[TEX_LARGE].name, "tex_large");
     }
 
     #[cfg(test)]
