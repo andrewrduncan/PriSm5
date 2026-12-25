@@ -4970,10 +4970,12 @@ pub fn cpu_written(pages: &[u64]) {
 /// Guest [base, base+len) may have changed without a write mark (file
 /// reads, CP writes the CPU performs, mapping changes): M no longer holds
 /// its pages.
+#[track_caller]
 pub fn invalidate(base: u64, len: u64) {
     if !on() || len == 0 {
         return;
     }
+    super::resident::unmarked_write(base, len, std::panic::Location::caller());
     // (Slots on: the whole range, slots outside the span too, chunk table step 3; else the span's
     // part.)
     let (lo, hi) = if super::resident::slots_on() {

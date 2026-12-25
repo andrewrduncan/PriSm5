@@ -1859,7 +1859,7 @@ fn written_line() -> String {
             }
         }
     }
-    format!("; MiB out for writes of known size {} (in {} writes); chunks thrown out whole by wider writes {} (by writes of known size, before MiB: {}); of the chunks thrown out, {chunks} had writes of known size over {mib} MiB (of {})", MIB_OUT.load(Ordering::Relaxed), MIB_MARKS.load(Ordering::Relaxed), OUT_BY[1].load(Ordering::Relaxed), OUT_BY[0].load(Ordering::Relaxed), chunks * 64)
+    format!("; unmarked writes into held chunks {} (tune slot_check_all); MiB out for writes of known size {} (in {} writes); chunks thrown out whole by wider writes {} (by writes of known size, before MiB: {}); of the chunks thrown out, {chunks} had writes of known size over {mib} MiB (of {})", UNMARKED.load(Ordering::Relaxed), MIB_OUT.load(Ordering::Relaxed), MIB_MARKS.load(Ordering::Relaxed), OUT_BY[1].load(Ordering::Relaxed), OUT_BY[0].load(Ordering::Relaxed), chunks * 64)
 }
 
 /// Counts a refusal for `why`; the first few of each say their range.
@@ -2004,7 +2004,8 @@ pub fn slot_range(base: u64, size: u64) -> bool {
         return false;
     }
     if ks[0] != 0 && (c0 == c1 || ks[1] == ks[0] + 1) {
-        if tally(SL_REUSED) % 16 == 0 && slot_check_on() {
+        let n = tally(SL_REUSED);
+        if slot_check_on() && (n % 16 == 0 || super::tune::slot_check_all()) {
             slot_check_note(base, end);
         }
         return true;
@@ -2069,6 +2070,37 @@ pub fn slot_check_on() -> bool {
 }
 
 static SLOT_CHECK: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Writes into held chunks over MiB not out (`unmarked_write`): in all, and those logged by
+/// (caller's line, guest chunk).
+static UNMARKED: AtomicU64 = AtomicU64::new(0);
+static UNMARKED_SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+/// Diagnosis (`tune slot_check_all 1`): a write fe2 is told of (`fe2::invalidate`) into a chunk
+/// a slot holds, over MiB not marked out: a writer that never marks (a slot read there would be
+/// stale). Each caller's line and chunk logged once, 256 at most.
+pub fn unmarked_write(base: u64, len: u64, site: &std::panic::Location<'static>) {
+    if len == 0 || SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX || !super::tune::slot_check_all() {
+        return;
+    }
+    let end = base.saturating_add(len);
+    for c in (base >> SLOT_SHIFT) as usize..=(((end - 1) >> SLOT_SHIFT) as usize).min(GUEST_CHUNKS - 1) {
+        let (cb, k) = ((c as u64) << SLOT_SHIFT, SLOT_OF[c].load(Ordering::Acquire));
+        if k == 0 || k & SLOT_OUT != 0 {
+            continue;
+        }
+        let mask = mib_mask(cb, base, end);
+        if OUT_MIB[c].load(Ordering::Acquire) & mask == mask {
+            continue;
+        }
+        UNMARKED.fetch_add(1, Ordering::Relaxed);
+        let mut g = UNMARKED_SEEN.lock();
+        if g.len() < 256 && !g.contains(&(site.line(), c as u32)) {
+            g.push((site.line(), c as u32));
+            crate::info!("resident: unmarked write into slot {} (guest chunk {cb:#x}) at {base:#x}+{len:#x}, MiB not out {:#x}, from {}:{}", k - 1, mask & !OUT_MIB[c].load(Ordering::Relaxed), site.file(), site.line());
+        }
+    }
+}
 
 /// A placement's pages to compare (its first, middle and last; at most 4096 waiting).
 fn slot_check_note(base: u64, end: u64) {
@@ -2270,6 +2302,13 @@ fn slots_are_given_kept_and_thrown_out() {
     assert!(place_of(g + 0x1234) == Some(first + 0x1234) && !slot_range(g, PAGE) && !placed_live(g, PAGE));
     assert!(slot_range(g + (2 << 20), PAGE) && placed_live(g + (2 << 20), PAGE), "its other MiB stay");
     assert!(!slot_range(g + (1 << 20) - 0x100, 0x200), "a range reaching into the written MiB");
+    // (Checking all: a write fe2 is told of over MiB not out is counted, one over MiB out not.)
+    assert!(super::tune::set("slot_check_all", 1));
+    let un = UNMARKED.load(Ordering::Relaxed);
+    unmarked_write(g + (3 << 20), 0x100, std::panic::Location::caller());
+    unmarked_write(g + 0x30, 0x10, std::panic::Location::caller());
+    assert_eq!(UNMARKED.load(Ordering::Relaxed), un + 1);
+    assert!(super::tune::set("slot_check_all", 0));
     assert!(placed_range(h, PAGE), "other chunks keep theirs");
     // (Written there again: all its MiB out already, nothing marked or invalidated anew.)
     let (marks, skipped) = (MIB_MARKS.load(Ordering::Relaxed), SKIPPED_MARKS.load(Ordering::Relaxed));
