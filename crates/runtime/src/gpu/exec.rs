@@ -16095,8 +16095,8 @@ fn single_clears_line() -> String {
         return String::new();
     }
     format!(
-        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} logged only, {} refused ({}), {} dropped with their held stretch; {} images learned with single-colour keys, {} of them read with no recognised pass; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
-        super::tune::single_clears(), r[0], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[3], o[0], o[1], o[2], o[3]
+        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys, {} of them read with no recognised pass; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
+        super::tune::single_clears(), r[0], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2], o[3]
     )
 }
 
@@ -22350,23 +22350,26 @@ impl Exec {
         if mode == 0 {
             return;
         }
-        let r = if self.held && mode == 1 {
-            // (Recorded in the stretch, settled at its commit: `images::HeldSingles`.)
+        let r = if self.held {
+            // (Recorded in the stretch, settled at its commit: `images::HeldSingles`. The keys'
+            // address goes into the stretch's metadata, so a chunk of a held run whose earlier
+            // sibling filled them is dropped: `chunk_missed_fill`.)
             let fills = &self.held_fills;
-            match super::images::with(|im| im.single_colour_held(base, bytes, element, fills).and_then(|(k, c)| im.image_of(&k).map(|i| (k, i, c)).ok_or("its image is gone"))) {
-                Ok((k, i, c)) => {
-                    self.clear_images(&[ImageClear::colour(i, k.format, c)]);
-                    self.held_singles.cleared(k, &mut self.held_over);
-                    Ok(format!("{c:?} (held, settled at its commit)"))
+            let run: &[(u64, u64)] = self.held_run_fills.as_deref().unwrap_or(&[]);
+            match super::images::with(|im| im.single_held(base, bytes, element, fills, run)) {
+                Ok((k, i, c, meta)) => {
+                    self.held_metas.insert(meta);
+                    if mode == 1 {
+                        self.clear_images(&[ImageClear::colour(i, k.format, c)]);
+                        self.held_singles.cleared(k, i, &mut self.held_over);
+                        Ok(format!("{c:?} (held, settled at its commit)"))
+                    } else {
+                        super::images::SINGLE_ROADS[1].fetch_add(1, Ordering::Relaxed);
+                        Ok(format!("{c:?} (held)"))
+                    }
                 }
                 Err(e) => Err(e),
             }
-        } else if self.held {
-            let fills = &self.held_fills;
-            super::images::with(|im| im.single_colour_held(base, bytes, element, fills)).map(|(_, c)| {
-                super::images::SINGLE_ROADS[1].fetch_add(1, Ordering::Relaxed);
-                format!("{c:?} (held)")
-            })
         } else if mode == 1 {
             super::images::with(|im| im.single_clear(base, bytes, element)).map(|(i, f, c)| {
                 self.clear_images(&[ImageClear::colour(i, f, c)]);
@@ -29030,9 +29033,11 @@ impl Exec {
         self.stop_why = "";
         self.stop_image = 0;
         // (Single-colour clears settled before the overwrites: a write after one still reloads.)
+        // (Those whose image was replaced since go back into the overwrites.)
         let singles = self.held_singles.take();
         if !singles.is_empty() {
-            super::images::with(|im| im.single_settled(&singles));
+            let back = super::images::with(|im| im.single_settled_held(&singles));
+            self.held_over.extend(back);
         }
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
