@@ -523,6 +523,13 @@ struct RunCost {
     seen: u64,
 }
 
+/// Where the command processor goes on after its own part of a multi-draw packet, up to the part
+/// `next` that a worker has: there, unless it stopped at a draw before it (`reached`, past the one
+/// it `entered` at): no draw is passed over, and each time some draw is done.
+fn after_cut(next: super::par::Place, entered: u32, reached: u32) -> super::par::Place {
+    if reached > entered && reached < next.1 { (next.0, reached) } else { next }
+}
+
 /// `tune multi_share`: where `m` workers' chunks begin, cut inside multi-draw packets too: command
 /// and draw. `weights` and `draws` of each command; the command processor's own part before them
 /// weighs `main` of a chunk's. No part of a packet makes fewer than `min` draws. Chunks that would
@@ -8409,6 +8416,7 @@ impl Cp {
             // (The run's next chunk begins inside this packet: up to its draw here.)
             let cut = self.par.as_ref().map(|p| p.starts[p.next]).filter(|s| s.0 == cur && s.1 != 0);
             self.multi_to = cut.map_or(u32::MAX, |s| s.1);
+            let entered = self.multi_draw_at(cur);
             let flow = self.packet(&node, &p);
             self.multi_to = u32::MAX;
             if call {
@@ -8478,7 +8486,13 @@ impl Cp {
                 f.live = true;
             }
             if let Some(p) = cut {
-                self.multi_first = p;
+                self.multi_first = after_cut(p, entered, self.multi_draw_at(cur));
+                // (A stop is a stretch's, settled above: none comes here.)
+                debug_assert!(self.multi_first == p && !self.exec.as_ref().is_some_and(|e| e.stopped));
+                if self.multi_first != p {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::warn!("gpu: the command processor's own part of a multi-draw packet stopped at a draw with no stretch to settle: it goes on there"));
+                }
                 continue;
             }
             self.multi_first = (0, 0);
@@ -11654,6 +11668,11 @@ mod ir_check_tests {
         assert_eq!(share_places(&[1.0], &[20], 1.0, 7, 8), [(0, 8)]);
         // Small packets are not cut, and no two chunks begin at one place.
         assert_eq!(share_places(&[1.0, 1.0, 1.0], &[4, 4, 4], 1.0, 5, 8), [(1, 0), (2, 0)]);
+        // This processor's part ran to the worker's; stopped inside it; entered at a later draw.
+        assert_eq!(after_cut((64, 24), 0, 0), (64, 24));
+        assert_eq!(after_cut((64, 24), 0, 9), (64, 9));
+        assert_eq!(after_cut((64, 24), 9, 9), (64, 24));
+        assert_eq!(after_cut((64, 24), 9, 15), (64, 15));
         // Not measured: at the mean cost of a measured draw.
         assert_eq!(share_weights(&[f32::NAN, 20.0], &[4, 10]), [8.0, 20.0]);
         assert_eq!(share_weights(&[f32::NAN, f32::NAN], &[4, 10]), [4.0, 10.0]);
