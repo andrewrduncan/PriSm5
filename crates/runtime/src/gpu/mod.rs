@@ -298,7 +298,7 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 0 } else { 8 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -928,7 +928,8 @@ pub mod tune {
     /// A run's chunks begin and end inside multi-draw packets too, at one of their draws: the
     /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
     /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
-    /// Off until measured.
+    /// In play of a title limited by this thread a frame took 69 and 69 ms with 0, 58 and 54 with 8
+    /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
     #[inline]
     pub fn multi_share() -> u64 {
         get(MULTI_SHARE)
