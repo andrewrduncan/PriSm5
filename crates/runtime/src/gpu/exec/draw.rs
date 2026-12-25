@@ -2253,6 +2253,9 @@ fn note_draw_pair(vs: u64, ps: u64, index: u64, count: u32) {
         }
         st.prev = std::mem::take(&mut st.cur);
         st.flip = flip;
+        if super::super::tune::draw_reads() {
+            super::draw_reads_flip(flip);
+        }
     }
     let m = if flip < st.flip { &mut st.prev } else { &mut st.cur };
     let e = m.entry((vs, ps, index)).or_insert((0, 0));
@@ -4576,6 +4579,9 @@ impl Exec {
                 }
                 // Fast clears (metadata writes), reloads and block copies of the
                 // attachments and textures.
+                if super::super::tune::draw_reads() {
+                    self.watch_draw_reads(&vs, ps_addr, a.index.map_or(0, |i| i.0), frame);
+                }
                 let mut used = std::mem::take(&mut self.keys_scratch);
                 used.clear();
                 used.extend(colors.iter().flatten().chain(depth.iter()).map(|t| t.key));

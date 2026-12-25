@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 243] = [
+    static ALL: [Tunable; 244] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -295,6 +295,7 @@ pub mod tune {
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_pairs", env: "DS_DRAW_PAIRS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_reads", env: "DS_DRAW_READS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -809,6 +810,7 @@ pub mod tune {
     const LEAN_TABLES: usize = 240;
     const STORE_ARRAYS: usize = 241;
     const DRAW_PAIRS: usize = 242;
+    const DRAW_READS: usize = 243;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -873,6 +875,14 @@ pub mod tune {
     /// drawn wrong. 0: off.
     pub fn draw_pairs() -> bool {
         get(DRAW_PAIRS) != 0
+    }
+
+    /// Diagnosis (#42): draws new in the last 2 flips (a camera cut's) have their vertex stage's
+    /// buffers watched: bytes at recording against two flips later, an unfinished writer at
+    /// recording, the dispatches that wrote them since the flip before (`exec::draw_reads_flip`).
+    /// Needs `draw_pairs` (its flips). 0: off.
+    pub fn draw_reads() -> bool {
+        get(DRAW_READS) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1222,6 +1232,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[DRAW_PAIRS].name, "draw_pairs");
+        assert_eq!(ALL[DRAW_READS].name, "draw_reads");
     }
 
     #[cfg(test)]

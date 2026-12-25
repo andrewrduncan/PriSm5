@@ -13990,6 +13990,111 @@ fn completion_thread() {
 /// `stages`) and whether one of them may have a fast clear, reload or block
 /// copy pending, under one image-cache lock (a lock per texture and per
 /// query took ~0.9 us per draw, run 20261011-135122).
+/// `tune draw_reads` (#42): every dispatch's writes, newest last (at most `DR_RING`): range,
+/// queue, batch, program, flip.
+static DR_WRITERS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, String, u64, u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+const DR_RING: usize = 1 << 16;
+
+/// `tune draw_reads`: a watched draw's vertex-stage buffer: flip, (vs, ps, index address), base,
+/// size, hash of its guest bytes at recording, an unfinished writer then, queue and batch.
+struct DrWatch {
+    flip: u64,
+    key: (u64, u64, u64),
+    base: u64,
+    size: u64,
+    hash: u64,
+    unfinished: bool,
+    queue: String,
+    batch: u64,
+}
+static DR_WATCH: parking_lot::Mutex<Vec<DrWatch>> = parking_lot::Mutex::new(Vec::new());
+/// The flip each (vs, ps, index address) was first drawn in.
+static DR_FIRST: parking_lot::Mutex<Option<HashMap<(u64, u64, u64), u64>>> = parking_lot::Mutex::new(None);
+
+fn dr_hash(base: u64, size: u64) -> Option<u64> {
+    if !super::cp::guest_readable(base, size) {
+        return None;
+    }
+    let b = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hasher::write(&mut h, b);
+    Some(std::hash::Hasher::finish(&h))
+}
+
+/// `tune draw_reads`: two flips after watched draws, their buffers' bytes again and the writers
+/// noted over them from the flip before theirs on (at most 60 lines a watched flip).
+pub(crate) fn draw_reads_flip(flip: u64) {
+    let due: Vec<DrWatch> = {
+        let mut g = DR_WATCH.lock();
+        let (due, keep): (Vec<DrWatch>, Vec<DrWatch>) = std::mem::take(&mut *g).into_iter().partition(|w| w.flip + 2 <= flip);
+        *g = keep;
+        due
+    };
+    if due.is_empty() {
+        return;
+    }
+    let ring = DR_WRITERS.lock();
+    let (mut changed, mut unf, mut written) = (0, 0, 0);
+    let mut lines = 0;
+    for w in &due {
+        let now = dr_hash(w.base, w.size);
+        let ch = now != Some(w.hash);
+        let wr: Vec<String> = ring.iter().rev().filter(|r| r.0 < w.base + w.size && w.base < r.0 + r.1 && r.5 + 1 >= w.flip).take(3).map(|r| format!("{} batch {} cs {:#x} flip {}", r.2, r.3, r.4, r.5)).collect();
+        changed += ch as u32;
+        unf += w.unfinished as u32;
+        written += !wr.is_empty() as u32;
+        if lines < 60 && (ch || w.unfinished || !wr.is_empty()) {
+            lines += 1;
+            crate::info!("draw reads: flip {} {} batch {}: vs {:#x} ps {:#x} ib {:#x} reads {:#x}+{:#x}: unfinished writer at recording {}, bytes changed by flip {} {}, writers [{}]", w.flip, w.queue, w.batch, w.key.0, w.key.1, w.key.2, w.base, w.size, w.unfinished, flip, ch, wr.join("; "));
+        }
+    }
+    crate::info!("draw reads: {} buffers of new draws checked at flip {flip}: {changed} changed since recording, {unf} with an unfinished writer then, {written} written by a dispatch from the flip before theirs on", due.len());
+}
+
+/// `tune draw_reads`: one dispatch's writes (`DR_WRITERS`).
+fn dr_note_writes(writes: &[(u64, u64)], queue: &str, batch: u64, program: u64) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = DR_WRITERS.lock();
+    for &(b, n) in writes {
+        if g.len() >= DR_RING {
+            g.pop_front();
+        }
+        g.push_back((b, n, queue.to_string(), batch, program, flip));
+    }
+}
+
+impl Exec {
+    /// `tune draw_reads`: a draw whose (vs, ps, index address) is new in the last 2 flips (as at a
+    /// camera cut) has its vertex stage's buffers watched (`DrWatch`, at most 400 a flip, each
+    /// at most 8 MiB).
+    pub(crate) fn watch_draw_reads(&self, vs: &Prepared, ps: u64, ib: u64, flip: u64) {
+        let key = (vs.addr, ps, ib);
+        let first = *DR_FIRST.lock().get_or_insert_with(HashMap::new).entry(key).or_insert(flip);
+        if flip < 300 || flip > first + 1 {
+            return;
+        }
+        let mut g = DR_WATCH.lock();
+        if g.iter().filter(|w| w.flip == flip).count() >= 400 {
+            return;
+        }
+        for r in vs.resources.iter() {
+            let (base, size) = match r {
+                Resolved::Buffer(v) => match v.byte_size() {
+                    Some(n) if n > 0 => (v.base, n),
+                    _ => continue,
+                },
+                Resolved::Global(b, Some(n)) if *n > 0 => (*b, *n),
+                _ => continue,
+            };
+            if size > 8 << 20 || g.iter().any(|w| w.flip == flip && w.base == base && w.size == size) {
+                continue;
+            }
+            let Some(hash) = dr_hash(base, size) else { continue };
+            g.push(DrWatch { flip, key, base, size, hash, unfinished: self.writes_unfinished(base, size), queue: self.name.clone(), batch: self.batch_count });
+        }
+    }
+}
+
 pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     // This thread's memos first (no lock); the cache's lock only on a miss
     // or when a fast clear or overwrite is pending somewhere. `v` holds the
@@ -30715,6 +30820,9 @@ impl Exec {
         disasm_once(&p);
         let writes_here = std::mem::take(&mut bound.writes);
         let sized_here = std::mem::take(&mut bound.sized_writes);
+        if super::tune::draw_reads() {
+            dr_note_writes(&sized_here, &self.name, self.batch_count, p.addr);
+        }
         let marked_here = std::mem::take(&mut bound.marked_writes);
         let fill = verify::fill_value(&p);
         // The same writes as this executor's last dispatch, with nothing
