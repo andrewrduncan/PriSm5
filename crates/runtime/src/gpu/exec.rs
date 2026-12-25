@@ -24071,10 +24071,28 @@ impl Exec {
     /// work that used them.
     pub(crate) fn grow_sampled_depth(&mut self, stages: &[&Prepared]) {
         for p in stages {
-            for r in p.resources.iter() {
+            for (i, r) in p.resources.iter().enumerate() {
                 let Resolved::Image(t) = r else { continue };
                 let Some(k) = super::images::Images::key_of(t) else { continue };
                 if k.layers <= 1 || k.ty3d {
+                    continue;
+                }
+                let stored = super::tune::store_arrays() && p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+                if let Some(old) = stored.then(|| super::images::store_to_grow(&k)).flatten() {
+                    let t0 = std::time::Instant::now();
+                    self.end_rendering();
+                    self.flush_for("array growth");
+                    if self.stopped {
+                        return;
+                    }
+                    let waited = t0.elapsed().as_nanos() as u64;
+                    if let Err(e) = super::images::with(|im| im.grow_stored(t, old, super::FRAMES.load(Ordering::Relaxed))) {
+                        self.report(format!("images: growing stored array {:#x}: {e}", k.base));
+                    }
+                    let all = t0.elapsed().as_nanos() as u64;
+                    super::images::ARRAY_GROW_NS[0].fetch_add(all, Ordering::Relaxed);
+                    super::images::ARRAY_GROW_NS[1].fetch_max(all, Ordering::Relaxed);
+                    super::images::ARRAY_GROW_NS[2].fetch_add(waited, Ordering::Relaxed);
                     continue;
                 }
                 let fam = super::images::Images::depth_family(k.format);
@@ -24400,10 +24418,10 @@ impl Exec {
                 super::images::PLACED[2].fetch_add(1, Ordering::Relaxed);
             } else if !b.mips.is_empty() {
                 let regions: Vec<hal::ImageCopy> = b
-                    .mips
+                    .parts
                     .iter()
-                    .map(|&l| {
-                        let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: l, base_array_layer: 0, layer_count: b.layers };
+                    .map(|&(l, first, n)| {
+                        let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: l, base_array_layer: first, layer_count: n };
                         // Extent in texels of the (uncompressed) source.
                         hal::ImageCopy { src_subresource: sub, src_offset: hal::Offset3D::default(), dst_subresource: sub, dst_offset: hal::Offset3D::default(), extent: hal::Extent3D { width: (b.width >> l).max(1) * b.scale, height: (b.height >> l).max(1) * b.scale, depth: 1 } }
                     })
