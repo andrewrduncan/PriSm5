@@ -1121,6 +1121,9 @@ fn page_in(addresses: Vec<u64>) {
     // `tune fill_scan`: missed pages [in a mapping that missed in an earlier pass, in one missing
     // for the first time, in no mapping]; this pass's number.
     let mut maps = [0u32; 3];
+    // [caught by rule ii (small mapping, block filled 1 s before), by rule i (the same, heap had
+    // missed before)].
+    let mut rules = [0u32; 2];
     static PASSES: AtomicU64 = AtomicU64::new(0);
     let pass = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
     let n = addresses.len();
@@ -1132,6 +1135,15 @@ fn page_in(addresses: Vec<u64>) {
         }
         let before = if reasons { super::exec::block_history_of(at) } else { 0 };
         if super::tune::fill_scan() {
+            let aged_1s = super::exec::filled_since(at).is_some_and(|d| d.as_millis() >= 1000);
+            if let Some((small, heap_before)) = super::exec::note_rules(at, pass) {
+                if small && aged_1s {
+                    rules[0] += 1;
+                    if heap_before {
+                        rules[1] += 1;
+                    }
+                }
+            }
             maps[match super::exec::note_map_miss(at, pass) {
                 Some(true) => 0,
                 Some(false) => 1,
@@ -1171,7 +1183,7 @@ fn page_in(addresses: Vec<u64>) {
         }
     }
     if super::tune::fill_scan() {
-        crate::info!("page-in: flip {}: {n} missed pages' blocks found filled and uncovered by the scan: 5 s or more before {}, 1-5 s {}, under 1 s {}, never {}; in a mapping that had missed in an earlier pass {}, missing for the first time {}, in no mapping {}", crate::gpu::FRAMES.load(Ordering::Relaxed), aged[0], aged[1], aged[2], aged[3], maps[0], maps[1], maps[2]);
+        crate::info!("page-in: flip {}: {n} missed pages' blocks found filled and uncovered by the scan: 5 s or more before {}, 1-5 s {}, under 1 s {}, never {}; in a mapping that had missed in an earlier pass {}, missing for the first time {}, in no mapping {}; caught by rule ii {}, by rule i {}", crate::gpu::FRAMES.load(Ordering::Relaxed), aged[0], aged[1], aged[2], aged[3], maps[0], maps[1], maps[2], rules[0], rules[1]);
     }
     if reasons {
         read_ms.sort_unstable();

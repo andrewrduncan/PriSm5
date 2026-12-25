@@ -5456,18 +5456,25 @@ pub(super) fn fill_scan_start() {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let t = std::time::Instant::now();
-                let maps: Vec<(u64, u64)> = {
+                let maps: Vec<(u64, u64, String)> = {
                     let m = crate::mem::mapping_read();
-                    m.all().filter(|v| v.prot & crate::mem::PROT_GPU_READ != 0 && v.kind != crate::mem::VmaKind::Reserved && v.size > 0).map(|v| (v.start, v.start + v.size)).collect()
+                    m.all().filter(|v| v.prot & crate::mem::PROT_GPU_READ != 0 && v.kind != crate::mem::VmaKind::Reserved && v.size > 0).map(|v| (v.start, v.start + v.size, heap_of(v))).collect()
                 };
+                let heaps: HashMap<String, u64> = HEAPS_MISSED.lock().clone().unwrap_or_default();
+                let first_seen: HashMap<u64, std::time::Instant> = FILLED_FIRST.lock().clone().unwrap_or_default();
+                // (Rule ii: small mappings' blocks filled and uncovered a second or more; rule i: the
+                // same in heaps that had a miss.)
+                let (mut small_b, mut small_heap_b) = (0u64, 0u64);
                 let (mut gpu_mib, mut filled_mib, mut blocks) = (0u64, 0u64, 0u64);
                 // (Per mapping that missed: start, size, filled and uncovered bytes.)
                 let missed: HashMap<u64, (u64, u64, u64)> = MAP_MISSES.lock().clone().unwrap_or_default();
                 let mut per_map: Vec<(u64, u64, u64, u64)> = Vec::new();
                 let mut vec = vec![0u8; 512];
                 let mut found = Vec::new();
-                for (s, e) in maps {
+                for (s, e, heap) in maps {
                     gpu_mib += (e - s) >> 20;
+                    let small = e - s <= SMALL_MAP;
+                    let in_heap = heaps.contains_key(&heap);
                     let before = filled_mib;
                     let mut b = s & !((2 << 20) - 1);
                     while b < e {
@@ -5484,6 +5491,12 @@ pub(super) fn fill_scan_start() {
                             continue;
                         }
                         let present = vec[..pages].iter().filter(|&&x| x & 1 != 0).count() as u64;
+                        if present > 0 && small && first_seen.get(&(lo >> 21)).is_some_and(|t| t.elapsed().as_secs() >= 1) {
+                            small_b += present * 4096;
+                            if in_heap {
+                                small_heap_b += present * 4096;
+                            }
+                        }
                         if present > 0 {
                             filled_mib += present * 4096;
                             blocks += 1;
@@ -5513,7 +5526,7 @@ pub(super) fn fill_scan_start() {
                     crate::info!("fill scan: pass {n}: {} mappings that a read through the table missed in: filled and no import over them {sum} MiB in all; by mapping (start, size MiB, filled uncovered MiB, pages missed): {}", per_map.len(), per_map.iter().take(24).map(|m| format!("{:#x} {} {} {}", m.0, m.1 >> 20, m.2 >> 20, m.3)).collect::<Vec<_>>().join("; "));
                 }
                 if n <= 3 || n % 10 == 0 {
-                    crate::info!("fill scan: pass {n} at flip {}: GPU-readable mapped {gpu_mib} MiB, filled and no import over them {filled_mib} MiB in {blocks} blocks (most so far {most_mib}); imported now {} MiB; pass {ms:.1} ms (worst {worst_ms:.1})", super::FRAMES.load(Ordering::Relaxed), live_import_mib());
+                    crate::info!("fill scan: pass {n} at flip {}: GPU-readable mapped {gpu_mib} MiB, filled and no import over them {filled_mib} MiB in {blocks} blocks (most so far {most_mib}); imported now {} MiB; pass {ms:.1} ms (worst {worst_ms:.1}); rule ii (mappings <= 8 MiB, filled 1 s or more, uncovered) {} MiB, rule i (the same in heaps that missed: {}) {} MiB", super::FRAMES.load(Ordering::Relaxed), live_import_mib(), small_b >> 20, heaps.len(), small_heap_b >> 20);
                 }
             }
         });
@@ -5523,6 +5536,31 @@ pub(super) fn fill_scan_start() {
 /// `tune fill_scan`: the mappings a read through the page table missed in, by their start: (size,
 /// pages missed, the page-in pass of the first miss).
 static MAP_MISSES: parking_lot::Mutex<Option<HashMap<u64, (u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+
+/// `tune fill_scan`: small mappings (rule ii): at most this many bytes.
+const SMALL_MAP: u64 = 8 << 20;
+
+/// `tune fill_scan`: a mapping's heap (rule i): its name, else its 1 GiB of guest address space.
+fn heap_of(v: &crate::mem::Vma) -> String {
+    if v.name.is_empty() { format!("{:#x}", v.start >> 30) } else { v.name.clone() }
+}
+
+/// `tune fill_scan`: the heaps a read through the table missed in, with the page-in pass of the
+/// first miss.
+static HEAPS_MISSED: parking_lot::Mutex<Option<HashMap<String, u64>>> = parking_lot::Mutex::new(None);
+
+/// `tune fill_scan`: a missed page at `a` in pass `pass`: (its mapping is small, its heap had
+/// missed in an earlier pass).
+pub(super) fn note_rules(a: u64, pass: u64) -> Option<(bool, bool)> {
+    let (size, heap) = {
+        let m = crate::mem::mapping_read();
+        let v = m.find(a)?;
+        (v.size, heap_of(v))
+    };
+    let mut g = HEAPS_MISSED.lock();
+    let first = *g.get_or_insert_with(HashMap::new).entry(heap).or_insert(pass);
+    Some((size <= SMALL_MAP, first < pass))
+}
 
 /// `tune fill_scan`: a page missed at `a` in page-in pass `pass`: whether its mapping had missed
 /// in an earlier pass (None: no mapping there).
