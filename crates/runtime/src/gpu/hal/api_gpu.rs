@@ -661,6 +661,24 @@ pub trait GpuBackend: super::Backend {
     }
     /// Gives kept image memory back: what nothing took for a while, or `all` of it.
     fn trim_image_memory(_excess: u64) {}
+    /// Whether the card is nearly full: then no image memory is allocated ahead, and what is not in
+    /// use for a while goes back to the driver.
+    fn image_memory_ahead(_full: bool) {}
+    /// The slab an image's memory is a part of.
+    fn image_slab(_mem: &Self::ImageMemory) -> Option<u32> {
+        None
+    }
+    /// Whether the slabs have so much free room that one of them could go.
+    fn slab_worth_emptying() -> bool {
+        false
+    }
+    /// The slab to empty, nothing new put into it from now on. `movable`: by slab, the bytes of
+    /// the images in it that can be moved.
+    fn empty_a_slab(_movable: &std::collections::HashMap<u32, u64>) -> Option<u32> {
+        None
+    }
+    /// The slab could not be emptied: it is used as before.
+    fn slab_stays(_slab: u32) {}
     /// `n` textures moved back from system memory (statistics).
     fn note_promoted(n: u64);
     /// Allocation health counters.

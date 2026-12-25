@@ -4362,6 +4362,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         resources,
         binding_base: 0,
         probe: probe_for(addr),
+        miss_who: None,
         dump: dump_for(addr),
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -5439,6 +5440,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         resources,
         binding_base: PS_BINDING_BASE,
         probe: probe_for(addr),
+        miss_who: None,
         dump: None,
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -5899,6 +5901,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         resources,
         binding_base: 0,
         probe: None,
+        miss_who: None,
         dump: super::capture::vs_dump_for(addr).and_then(|(first, inst, count)| {
             let at = super::capture::vs_dump_pc().filter(|pc| insts.iter().any(|i| i.pc == *pc));
             at.or_else(|| pos_export(insts).map(|i| i.pc)).map(|pc| (pc, [first, inst, count]))
@@ -8182,6 +8185,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         resources,
         binding_base: 0,
         probe: None,
+        miss_who: None,
         dump: None,
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -8255,6 +8259,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         resources,
         binding_base: PS_BINDING_BASE,
         probe: probe_for(addr),
+        miss_who: None,
         dump: None,
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -8347,6 +8352,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         resources,
         binding_base: 0,
         probe: probe_for(addr),
+        miss_who: None,
         dump: dump_for(addr),
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -8707,6 +8713,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // (`DS_BVH_MISS`: the answer is "nothing hit", whoever would have tested.)
     spec.bvh_miss = tracing && bvh_miss(addr);
     spec.bvh_hw = tracing && !spec.bvh_miss && bvh_hw();
+    // (`tune miss_who`: misses name the program by its code hash; `pagetable` maps it back.)
+    spec.miss_who = super::tune::miss_who().then_some(code_hash);
+    if spec.miss_who.is_some() {
+        super::pagetable::note_who(code_hash, addr);
+    }
     if tracing {
         // (Named once each way: the profile's lines give programs by address.)
         static NAMED: Mutex<std::collections::BTreeSet<(u64, bool, bool)>> = Mutex::new(std::collections::BTreeSet::new());

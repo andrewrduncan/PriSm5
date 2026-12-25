@@ -22,9 +22,10 @@
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
+use std::collections::HashMap;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_MISS_TAKEN, PT_MISS_WHO, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -1016,7 +1017,7 @@ fn no_block_hides_another_ones_missing_page_for_long() {
 }
 
 /// The guest addresses read unmapped since the last call, at most one a slot (`PT_MISSES`).
-fn take_misses() -> Vec<u64> {
+fn take_misses() -> Vec<(u64, u64)> {
     let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return Vec::new() };
     // Dealt out anew for the reads to come (one still running may take a slot of the old deal:
     // the slots hold whole addresses, so that is as good).
@@ -1025,11 +1026,47 @@ fn take_misses() -> Vec<u64> {
     unsafe { AtomicU64::from_ptr(t.feedback.add(PT_MISS_MIX as usize / 4) as *mut u64) }.store(miss_mix(TAKES.fetch_add(1, Ordering::Relaxed) + 1), Ordering::Relaxed);
     (0..PT_MISS_SLOTS as usize)
         .filter_map(|k| {
-            // SAFETY: host-visible, 8-byte aligned words the shaders store addresses into.
+            // SAFETY: host-visible, 8-byte aligned words the shaders store addresses into, and
+            // (`tune miss_who`) who asked beside them, stored first: read first.
+            let who = unsafe { AtomicU64::from_ptr(t.feedback.add(PT_MISS_WHO as usize / 4 + 2 * k) as *mut u64) };
             let w = unsafe { AtomicU64::from_ptr(t.feedback.add(PT_MISSES as usize / 4 + 2 * k) as *mut u64) };
-            Some(w.load(Ordering::Relaxed)).filter(|&a| a != 0).inspect(|_| w.store(0, Ordering::Relaxed))
+            let by = who.load(Ordering::Relaxed);
+            Some(w.load(Ordering::Relaxed)).filter(|&a| a != 0).map(|a| {
+                w.store(0, Ordering::Relaxed);
+                who.store(0, Ordering::Relaxed);
+                (a, by)
+            })
         })
         .collect()
+}
+
+/// Misses that found their slot holding another 64 KiB block since the last take (`tune
+/// miss_who`; the shaders count them), taken.
+fn take_taken() -> u32 {
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return 0 };
+    // SAFETY: a host-visible u32 of the feedback words the shaders add to.
+    unsafe { std::sync::atomic::AtomicU32::from_ptr(t.feedback.add(PT_MISS_TAKEN as usize / 4)) }.swap(0, Ordering::Relaxed)
+}
+
+/// Programs by the upper 40 bits of their code hash (`tune miss_who`: what a miss names): the
+/// last guest address each was prepared at, and the whole hash.
+static WHO: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+
+/// Notes a program prepared with `Spec::miss_who` (`shaders::prepare`).
+pub fn note_who(code_hash: u64, addr: u64) {
+    WHO.lock().get_or_insert_with(Default::default).insert(code_hash & !0xFF_FFFF, (addr, code_hash));
+}
+
+/// "program <addr> (code <hash>) pc <pc>" for a miss's who word (0: none stored).
+fn who_text(who: u64) -> String {
+    if who == 0 {
+        return "who unknown".into();
+    }
+    let pc = who & 0xFF_FFFF;
+    match WHO.lock().as_ref().and_then(|m| m.get(&(who & !0xFF_FFFF)).copied()) {
+        Some((addr, hash)) => format!("program {addr:#x} (code {hash:#x}) pc {pc:#x}"),
+        None => format!("code {:#x}.. pc {pc:#x}", who >> 24),
+    }
 }
 
 /// Guest memory imported at most a flip for reads that missed (each import pins its pages).
@@ -1102,15 +1139,22 @@ fn one_pass_at_a_time() {
 }
 
 /// Imports what lies at the guest addresses shaders missed.
-fn page_in(addresses: Vec<u64>) {
+fn page_in(addresses: Vec<(u64, u64)>) {
     let mut room = PAGE_IN_MAX;
     // (`tune pq_count`: the missed pages by whose mapping they lie in.)
     let pq = super::tune::pq_count();
     let mut classes = [0u64; 4];
     let missed = addresses.len();
-    for at in addresses {
+    // (`tune miss_who`: who asked, by class.)
+    let who_on = super::tune::miss_who();
+    let mut by: HashMap<(usize, u64), u32> = HashMap::new();
+    for (at, who) in addresses {
+        let class = if pq || who_on { super::exec::pq_class(at) } else { 0 };
         if pq {
-            classes[super::exec::pq_class(at)] += 1;
+            classes[class] += 1;
+        }
+        if who_on {
+            *by.entry((class, who)).or_default() += 1;
         }
         // (What is left is read again, and reported again.)
         if room == 0 {
@@ -1127,6 +1171,13 @@ fn page_in(addresses: Vec<u64>) {
     }
     if pq && missed > 0 {
         crate::info!("page-in: flip {}: {missed} pages read unmapped: in a mapping a computed read's base lies in (P) {}, one a scalar load before it read (Q) {}, neither {}, no mapping {}; {}", crate::gpu::FRAMES.load(Ordering::Relaxed), classes[0], classes[1], classes[2], classes[3], super::exec::pq_line());
+    }
+    if who_on && missed > 0 {
+        let mut rows: Vec<_> = by.into_iter().collect();
+        rows.sort_by_key(|&((c, w), n)| (c, std::cmp::Reverse(n), w));
+        let names = ["P", "Q", "neither", "no mapping"];
+        let list: Vec<String> = rows.iter().map(|&((c, w), n)| format!("{} {n}x {}", names[c.min(3)], who_text(w))).collect();
+        crate::info!("page-in: flip {}: {missed} slots taken, {} misses found their slot holding another block; who asked: {}", crate::gpu::FRAMES.load(Ordering::Relaxed), take_taken(), list.join("; "));
     }
 }
 
@@ -1391,4 +1442,28 @@ mod tests {
         // (Where GTA VI maps its streamed memory.)
         assert_eq!(blocks(0x405_D767_E000, PAGE), vec![(0x405_D767_E000 >> PT_DIR_SHIFT, 0x7E, 1, 0x405_D767_E000)]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_miss_words_do_not_overlap() {
+    use rdna::translate::{miss_who_word, PT_MISS_LAST_WHO, PT_MISS_NONE};
+    // Counter, last address, mix, the unread word, last who, taken count: below the slots.
+    let low = [0u64, 8, PT_MISS_MIX, PT_MISS_NONE, PT_MISS_LAST_WHO, PT_MISS_TAKEN];
+    let mut sorted = low.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), low.len());
+    assert!(low.iter().all(|&o| o + 8 <= PT_MISSES));
+    // The slots, then who asked for each, then the regions: no overlap, all in the buffer.
+    assert_eq!(PT_MISS_WHO, PT_MISSES + 8 * PT_MISS_SLOTS);
+    assert_eq!(PT_REGIONS, PT_MISS_WHO + 8 * PT_MISS_SLOTS);
+    assert_eq!(FEEDBACK_BYTES, PT_REGIONS + 4 * REGIONS as u64);
+    // The who word keeps the hash's upper 40 bits and the pc's 24.
+    let w = miss_who_word(0x9a7c_1b07_0c2e_8167, 0x1754);
+    assert_eq!((w >> 24, w & 0xFF_FFFF), (0x9a7c_1b07_0c, 0x1754));
+    // A program noted is named by the word.
+    note_who(0x9a7c_1b07_0c2e_8167, 0x8031_e994_200);
+    assert_eq!(who_text(w), "program 0x8031e994200 (code 0x9a7c1b070c2e8167) pc 0x1754");
+    assert_eq!(who_text(0), "who unknown");
 }

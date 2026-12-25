@@ -83,7 +83,7 @@ pub const MIRROR_BASE: u64 = 0x70_0000_0000;
 #[cfg(target_os = "macos")]
 pub const MIRROR_END: u64 = 0x78_0000_0000;
 /// Device memory blocks the mirror's pages are bound from.
-const BLOCK: u64 = 64 << 20;
+pub(super) const BLOCK: u64 = 64 << 20;
 
 /// The mirror holds the page's current contents (no CPU write since).
 pub const ST_VALID: u8 = 1;
@@ -2458,7 +2458,10 @@ fn alloc_block_now(m: &Mirror) -> Result<PageMem, String> {
 /// bound (`unback_cold`).
 #[cfg(gpu_vulkan)]
 fn alloc_system_block(m: &Mirror) -> Option<PageMem> {
-    let (mem, _) = ctx().system_alloc(m.type_bits, BLOCK, true)?;
+    let mem = match super::sysstock::take_block(m.type_bits) {
+        Some(mem) => mem,
+        None => ctx().system_alloc(m.type_bits, BLOCK, true)?.0,
+    };
     super::vk::SYSTEM_COUNT.fetch_add(1, Ordering::Relaxed);
     SYSTEM_BLOCKS[0].fetch_add(1, Ordering::Relaxed);
     if SYSTEM_BLOCKS[1].fetch_add(1, Ordering::Relaxed) == 0 {

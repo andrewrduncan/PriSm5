@@ -120,6 +120,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
     let gpu_chains = std::env::var_os("RDNA_GPU_CHAINS").is_some() && std::env::var_os("RDNA_ADDRESSES").is_some();
     let spec = Spec {
         probe: None,
+        miss_who: None,
         // (`RDNA_DUMP=<pc hex>:<workgroup>`: the register dump, `Spec::dump`; diagnosis.)
         dump: std::env::var("RDNA_DUMP").ok().and_then(|v| {
             let (pc, g) = v.split_once(':')?;

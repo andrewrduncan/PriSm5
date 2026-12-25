@@ -13,6 +13,7 @@ use super::desc::Tsharp;
 pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use super::planes::{ImageClear, PlaneTiling, Planes};
+use super::stagesupply;
 use super::tiling;
 #[cfg(gpu_vulkan)]
 use super::vk::ctx;
@@ -5030,6 +5031,67 @@ pub fn top_out_line() -> Option<String> {
     (s(0) > 0 || s(4) > 0).then(|| format!("textures without their top level {} ({} MiB, {} MiB left out), made again whole {}, made whole instead {}", s(0), s(1) >> 20, s(2) >> 20, s(3), s(4)))
 }
 
+/// Flips a texture has been in system memory for before it is copied back (`textures_back`).
+const BACK_AFTER: u64 = 8;
+/// `tune textures_back`: [textures copied to video memory, their bytes, put off as other work holds
+/// them (`only_uploaded`), for want of room, copied to system memory again].
+static TEXTURES_BACK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// `tune empty_slabs`: [textures moved out of slabs, their bytes, ns that took, checks with room for
+/// a slab but none whose images could all be moved, bytes of textures in slabs an open batch may
+/// have looked up at the last such check].
+static SLABS_EMPTIED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// `tune empty_slabs`, ns: [the longest flip with moves in it, the longest without, the longest the
+/// moves of one flip took on the thread].
+static SLAB_FLIPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Which textures no open batch looked up: by flip, the newest last, what `exec::batches_now` gave
+/// at its start. One last used in flip n was looked up by batches begun before flip n + 1 did.
+struct Unused(std::collections::VecDeque<(u64, u64)>);
+
+impl Unused {
+    fn flip(&mut self, frame: u64, now: u64) {
+        if self.0.back().is_none_or(|b| b.0 < frame) {
+            self.0.push_back((frame, now));
+        }
+        if self.0.len() > 64 {
+            self.0.pop_front();
+        }
+    }
+
+    /// Whether every batch that may have looked up a texture last used in flip `used` is submitted.
+    fn since(&self, used: u64, none_open_since: impl Fn(u64) -> bool) -> bool {
+        self.0.iter().find(|f| f.0 > used).is_some_and(|f| none_open_since(f.1))
+    }
+}
+
+#[test]
+fn a_texture_moves_once_the_batches_of_its_last_flip_are_submitted() {
+    let mut u = Unused(Default::default());
+    for f in 10..13 {
+        u.flip(f, f * 100);
+    }
+    assert!(!u.since(12, |_| true), "used in this flip");
+    assert!(!u.since(11, |n| 1150 >= n), "a batch begun in flip 11 is open");
+    assert!(u.since(11, |n| 1200 >= n), "only one begun in flip 12 is");
+    assert!(u.since(3, |n| 1000 >= n), "not used for long");
+}
+
+/// The status line of `tune empty_slabs`.
+#[cfg(gpu_vulkan)]
+fn empty_slabs_line() -> String {
+    let n = |i: usize| SLABS_EMPTIED[i].load(std::sync::atomic::Ordering::Relaxed);
+    let f = |i: usize| SLAB_FLIPS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+    format!(
+        "    emptying slabs of image memory (`tune empty_slabs` {}): {}; textures moved for it {} ({} MiB, {:.1} us each on the thread), checks with room to spare but no slab whose images can all be moved {} (textures in slabs an open batch may have looked up at the last: {} MiB); the longest flip with moves {:.1} ms (moves of one flip at most {:.2} ms), without {:.1} ms\n",
+        super::tune::empty_slabs(), super::slab::emptied_line(), n(0), n(1) >> 20, n(2) as f64 / 1e3 / n(0).max(1) as f64, n(3), n(4) >> 20, f(0), f(2), f(1)
+    )
+}
+#[cfg(not(gpu_vulkan))]
+fn empty_slabs_line() -> String {
+    String::new()
+}
+
 /// A texture used within this many flips stays where it is (`promote`).
 const PROMOTE_AGE: u64 = 2;
 /// This process over its eviction mark (`tune vram_high` percent of its budget) at the last
@@ -5422,12 +5484,28 @@ pub fn maybe_evict() {
                 }
             }
             let out = g.as_mut().map_or(Vec::new(), |im| im.retire(frame));
+            let detile = g.as_mut().and_then(|im| im.detile_aged());
             drop(g);
+            if let Some((b, m)) = detile {
+                hal::free_buffer(b, m);
+            }
             super::exec::bury_images(out);
         }
     }
     st.mark(1);
-    if ms < LAST.load(Relaxed) + EVICT_CHECK_MS {
+    let check = ms >= LAST.load(Relaxed) + EVICT_CHECK_MS;
+    // (Off: once more after it was on, to let go of a slab half emptied.)
+    static EMPTYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let emptying = super::tune::empty_slabs() != 0;
+    if emptying || EMPTYING.load(Relaxed) {
+        if let Some(mut g) = IMAGES.try_lock() {
+            if let Some(im) = g.as_mut() {
+                im.empty_slabs(frame, check);
+                EMPTYING.store(emptying, Relaxed);
+            }
+        }
+    }
+    if !check {
         return;
     }
     LAST.store(ms, Relaxed);
@@ -5522,6 +5600,17 @@ pub fn maybe_evict() {
     age_out(frame, ms, used > budget / 2);
     old_drop_tick(frame, used > budget / 2);
     st.mark(5);
+    hal::image_memory_ahead(budget > 0 && raw_used > high);
+    // (Those every flip uses are copied, `tune textures_back`: up to the mark where the clean-up
+    // starts, as the images the GPU writes, for each of their bytes is read over the bus.)
+    let back = super::tune::textures_back();
+    if back != 0 && budget > 0 && (back == 2 || used < high && !under_pressure() && hal::memory_stats().system_bytes > 0) {
+        if let Some(mut g) = IMAGES.try_lock() {
+            if let Some(im) = g.as_mut() {
+                im.textures_back(frame, high.saturating_sub(used).min(PROMOTE_MAX), back == 2);
+            }
+        }
+    }
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
@@ -5640,7 +5729,11 @@ fn old_drop_tick(frame: u64, over_mark: bool) {
     if mode == 0 {
         return;
     }
-    let Some(mut g) = IMAGES.try_lock() else { return };
+    OLD_TURNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(mut g) = IMAGES.try_lock() else {
+        OLD_TURNS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
     let Some(im) = g.as_mut() else { return };
     let out = im.old_drop_slice(frame, mode, over_mark);
     drop(g);
@@ -5834,6 +5927,9 @@ pub static OLD_SLICE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 const OLD_DROPS: usize = 32;
 /// `tune old_drop`: keys looked at a flip.
 const OLD_SLICE: usize = 300;
+/// `tune old_drop`: [flips it was asked, the cache's lock was busy, the mapping table was (the
+/// slice's keys are looked at again in the next sweep only), sweeps begun].
+static OLD_TURNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 /// `tune old_drop`: the textures it let go in the last `AGAIN_SECS`: when, and by which rule.
 static OLD_GONE: parking_lot::Mutex<Option<std::collections::HashMap<ImageKey, (std::time::Instant, u8, Option<(u64, u64, [u64; SLICES])>)>>> = parking_lot::Mutex::new(None);
 /// `tune old_drop`, by rule: [dropped, bytes].
@@ -5913,10 +6009,31 @@ fn note_upload_span(qp: hal::QueryPool, what: impl FnOnce() -> String) {
 /// A host-visible buffer texture data is uploaded from (`staging_take`):
 /// its bytes, which the batched uploads' in-flight limit counts.
 struct Staging {
-    buf: hal::Buffer,
-    mem: hal::Memory,
+    of: StageMem,
     ptr: *mut u8,
     cap: u64,
+}
+
+/// What an upload's staging goes back by: a buffer of its own, or a range of a shared one.
+#[derive(Clone, Copy)]
+struct StageMem {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    range: Option<stagesupply::Range>,
+}
+
+impl StageMem {
+    /// Where in its buffer it begins.
+    fn at(&self) -> u64 {
+        self.range.map_or(0, |r| r.at)
+    }
+
+    /// Copy regions with offsets in the staging, as offsets in its buffer.
+    fn place(&self, regions: &mut [hal::BufferImageCopy]) {
+        for r in regions.iter_mut() {
+            r.buffer_offset += self.at();
+        }
+    }
 }
 
 /// What a GPU-detiled upload in flight holds until the GPU is done with it:
@@ -5953,10 +6070,10 @@ static UPLOAD_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 struct Batched {
     pool: hal::CmdPool,
     /// The open command buffer, its fence, the staging it reads, its bytes.
-    open: Option<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
+    open: Option<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64)>,
     /// In flight: as `open`, and the main queue's batch it went first in (`uploads_for`; None: a
     /// submission of its own, done when its fence is).
-    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64, Option<u64>)>,
+    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
 }
 
@@ -5974,9 +6091,9 @@ const BATCHED_MAX_BYTES: u64 = 256 << 20;
 /// submitted at once (no batch submitted meanwhile: level loads).
 const BATCHED_OPEN_BYTES: u64 = 64 << 20;
 
-fn free_batched(held: Vec<(hal::Buffer, hal::Memory)>) {
-    for (buf, mem) in held {
-        staging_free(buf, mem);
+fn free_batched(held: Vec<StageMem>) {
+    for m in held {
+        staging_free(m);
     }
 }
 
@@ -6023,15 +6140,48 @@ fn a_larger_staging_buffer_serves_when_none_of_its_class_is_free() {
     assert_eq!(staging_from(STAGING_CLASSES - 1, |c| c < STAGING_CLASSES - 1), None);
 }
 
-/// A mapped staging buffer of at least `size` bytes for an upload's copy
-/// source: a free one of its class from the pool, or made (`staging_free`
-/// gives it back).
-fn staging_take(size: u64) -> Result<Staging, String> {
+/// An upload waits this long at most for room in the supply (its own thread may hold what the
+/// others need to end).
+const SUPPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Room in the staging taken at the start (`stagesupply`), once earlier uploads are done if it has
+/// none now. None: there is no supply, `size` is over a piece, or the wait was in vain. `locked`:
+/// the caller holds the image cache's lock.
+fn supply_take(size: u64, locked: bool) -> Option<Staging> {
+    let take = || stagesupply::take(size).map(|(buf, mem, ptr, r)| Staging { of: StageMem { buf, mem, range: Some(r) }, ptr, cap: r.size });
+    if !stagesupply::any() || size > stagesupply::PIECE {
+        return None;
+    }
+    if let Some(s) = take() {
+        return Some(s);
+    }
+    let t0 = std::time::Instant::now();
+    let got = loop {
+        // (Uploads recorded and not yet sent would never end.)
+        flush_uploads();
+        let got = take();
+        if got.is_some() || t0.elapsed() >= SUPPLY_WAIT {
+            break got;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    };
+    stagesupply::note_wait(t0.elapsed().as_nanos() as u64, got.is_some(), locked);
+    super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || "room in the upload staging".into());
+    got
+}
+
+/// Mapped staging of at least `size` bytes for an upload's copy source: a range of the supply, else
+/// a free buffer of its class from the pool, or one made (`staging_free` gives it back).
+fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
     use std::sync::atomic::Ordering::Relaxed;
+    if let Some(s) = supply_take(size, locked) {
+        return Ok(s);
+    }
+    let own = |buf, mem, ptr, cap| Staging { of: StageMem { buf, mem, range: None }, ptr, cap };
     let Some(k) = staging_class(size) else {
         STAGING_STATS[2].fetch_add(1, Relaxed);
         let (buf, mem, ptr) = hal::host_buffer(size.max(4), hal::BufUsage::TRANSFER_SRC)?;
-        return Ok(Staging { buf, mem, ptr, cap: size.max(4) });
+        return Ok(own(buf, mem, ptr, size.max(4)));
     };
     let hit = {
         let mut g = STAGING_POOL.lock();
@@ -6045,14 +6195,14 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     };
     if let Some((c, (buf, mem, ptr))) = hit {
         STAGING_STATS[0].fetch_add(1, Relaxed);
-        return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << c });
+        return Ok(own(buf, mem, ptr as *mut u8, 64 << 10 << c));
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
         p.owned.insert(buf, (k, ptr as usize));
     }
-    Ok(Staging { buf, mem, ptr, cap: 64 << 10 << k })
+    Ok(own(buf, mem, ptr, 64 << 10 << k))
 }
 
 /// A free staging buffer of class `k` made for the pool ahead of its use (`segreserve`).
@@ -6066,16 +6216,19 @@ pub(super) fn staging_reserve(k: usize) -> bool {
     true
 }
 
-/// Gives a staging buffer back once the GPU is done with it: to the pool's
+/// Gives staging back once the GPU is done with it: a range to the supply, a buffer to the pool's
 /// free list if it is the pool's and the list has room, else frees it.
-fn staging_free(buf: hal::Buffer, mem: hal::Memory) {
+fn staging_free(StageMem { buf, mem, range }: StageMem) {
+    if let Some(r) = range {
+        return stagesupply::give(r);
+    }
     {
         let mut g = STAGING_POOL.lock();
         if let Some(p) = g.as_mut() {
             if let Some(&(k, ptr)) = p.owned.get(&buf) {
                 let n = 64u64 << 10 << k;
-                // (With memory set aside, what the pool made stays: it would be allocated again.)
-                if p.bytes + n <= if super::tune::seg_reserve() != 0 { 4 * STAGING_POOL_MAX } else { STAGING_POOL_MAX } {
+                // (With memory set aside, what the pool made stays: it would be allocated again. With the supply there, the pool goes.)
+                if p.bytes + n <= if super::tune::seg_reserve() != 0 { 4 * STAGING_POOL_MAX } else if stagesupply::any() { 0 } else { STAGING_POOL_MAX } {
                     p.free[k].push((buf, mem, ptr));
                     p.bytes += n;
                     return;
@@ -6104,6 +6257,8 @@ impl Batched {
                 }
                 free_batched(held);
                 hal::reset(cmd).ok();
+                // (Never submitted: nothing of it is waited for. The device is lost, so nothing buried is freed.)
+                UPLOADS_NUMBERED.fetch_add(1, SeqCst);
                 self.spare.push((cmd, fence));
                 BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -6141,6 +6296,9 @@ impl Batched {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
             let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
+            // (Done, and with it every one opened before those still here.)
+            let left = self.inflight.len() as u64 + self.open.is_some() as u64;
+            UPLOADS_NUMBERED.fetch_max(UPLOADS_OPENED.load(SeqCst) - left, SeqCst);
             free_batched(held);
             {
                 hal::reset_fence(fence).ok();
@@ -6152,9 +6310,43 @@ impl Batched {
     }
 }
 
+/// Uploads the grave has to know of (`exec::GraveView`): no batch being recorded, no numbered
+/// submission of one. Counts of command buffers, of batched uploads (`Batched`, submitted only with
+/// a later batch or by themselves) and of the untiling's own submissions (`submit_held`).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(super) struct Uploads {
+    pub batched: u64,
+    pub own: u64,
+}
+
+impl Uploads {
+    /// All opened so far: what is let go of now may be named by any of them.
+    pub fn opened() -> Uploads {
+        Uploads { batched: UPLOADS_OPENED.load(SeqCst), own: OWN_OPENED.load(SeqCst) }
+    }
+
+    /// Those that `exec::done_seq` tells the end of (a numbered batch went with them or after them
+    /// on the same queue), or that are done.
+    pub fn settled() -> Uploads {
+        Uploads { batched: UPLOADS_NUMBERED.load(SeqCst), own: OWN_NUMBERED.load(SeqCst) }
+    }
+
+    pub fn cover(self, opened: Uploads) -> bool {
+        self.batched >= opened.batched && self.own >= opened.own
+    }
+}
+
+use std::sync::atomic::Ordering::SeqCst;
+static UPLOADS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UPLOADS_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The untiling's submissions begun, handed to the queue, and settled (`Uploads`).
+static OWN_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWN_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWN_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory), if it has one, is freed once that completes.
-fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
+fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
     let mut g = BATCHED.lock();
     if g.is_none() {
         let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("batched uploads' pool: {e}"))?;
@@ -6172,6 +6364,7 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
         };
         hal::begin(cmd, true).ok();
         b.open = Some((cmd, fence, Vec::new(), 0));
+        UPLOADS_OPENED.fetch_add(1, SeqCst);
         BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
@@ -6197,10 +6390,18 @@ fn upload_ride() -> bool {
 /// The open batched uploads as a command buffer to go first in the main queue's submission of batch
 /// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
 /// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
+/// `main`: that batch itself goes to the main queue.
 /// (The copy queue's part of a batch never waited for the main queue's uploads, then or now: it
 /// copies into the batch's own buffers. A parallel run's batches are submitted by the same paths,
 /// `exec::submit_specs`: review GH-42.)
-pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
+pub fn uploads_for(seq: u64, main: bool) -> Option<hal::CmdBuffer> {
+    // (The untiling's submissions the main queue has already run ahead of a batch there: its end is
+    // theirs too. Not only as the next untiling finds them done (`Images::reap`): a scene without
+    // new large textures would keep every image and import window dropped since. A batch on the
+    // compute queue ends whatever the main one is at.)
+    if main {
+        OWN_NUMBERED.fetch_max(OWN_SUBMITTED.load(SeqCst), SeqCst);
+    }
     if !upload_ride() || hal::timelines().compute.is_some() {
         flush_uploads();
         return None;
@@ -6215,6 +6416,8 @@ pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
         hal::end(cmd).ok();
         super::exec::sent_unstamped();
         b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
+        // (`seq` was given out before this: whoever sees the store counts it among the submissions.)
+        UPLOADS_NUMBERED.store(UPLOADS_OPENED.load(SeqCst), SeqCst);
         BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cmd
@@ -6512,6 +6715,28 @@ fn gpu_detile_check() -> bool {
 /// up to DETILE_INFLIGHT bytes of such buffers.
 const DETILE_KEEP: u64 = 128 << 20;
 const DETILE_POOL: u64 = 256 << 20;
+/// How long such a buffer is kept with no upload taking it: loading takes them again and again, a
+/// scene that stands holds none.
+const DETILE_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Kept buffers given back after DETILE_KEPT, and the bytes kept now.
+static DETILE_AGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DETILE_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What making them took: ns in all, the longest, the bytes of the last one made, and those freed
+/// at once because the pool was full or they are larger than DETILE_KEEP.
+static DETILE_MADE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The kept buffer to give back next: the one unused longest, if for DETILE_KEPT.
+fn detile_unused(unused_for: impl Iterator<Item = std::time::Duration>) -> Option<usize> {
+    unused_for.enumerate().max_by_key(|&(_, d)| d).filter(|&(_, d)| d >= DETILE_KEPT).map(|(i, _)| i)
+}
+
+#[test]
+fn an_untiling_buffer_goes_once_nothing_took_it_for_a_while() {
+    let s = std::time::Duration::from_millis;
+    assert_eq!(detile_unused([].into_iter()), None);
+    assert_eq!(detile_unused([s(0), s(1999)].into_iter()), None);
+    assert_eq!(detile_unused([s(100), s(2500), s(2000)].into_iter()), Some(1));
+}
 const DETILE_INFLIGHT: u64 = 512 << 20;
 
 pub struct DetilePipe {
@@ -6760,7 +6985,8 @@ pub struct Images {
     spare_cmds: Vec<(hal::CmdBuffer, hal::Fence, hal::QueryPool)>,
     /// GPU detiling's video-memory buffers not in use: (buffer, memory,
     /// capacity).
-    detile_free: Vec<(hal::Buffer, hal::Memory, u64)>,
+    /// (With the time each was given back.)
+    detile_free: Vec<(hal::Buffer, hal::Memory, u64, std::time::Instant)>,
     /// GPU detiling's transfers on the copy queue: its command pool (made
     /// on first use), spare command buffers, and the timeline its copies
     /// signal with `copy_value` (the main queue's part waits on it).
@@ -10512,7 +10738,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     // when a mapping changed in between (`mem::table_view_held`).
     let t_detile = std::time::Instant::now();
     step_ends(t_detile, "taking the write marks");
-    let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let g0 = crate::mem::MAP_GEN.load(SeqCst);
     let n_parts = key.levels as usize * layers as usize;
     // (A texture without its top level (`TOP_OUT`): that level is never uploaded.)
     let no_top = dropped(&key) as usize;
@@ -11764,7 +11990,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
         Chose::Parts(c) => c,
     };
     let t_alloc0 = std::time::Instant::now();
-    let st = staging_take(total as u64)?;
+    let st = staging_take(total as u64, false)?;
     let src = unsafe { std::slice::from_raw_parts(job.t.base as *const u8, end as usize) };
     let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
     let t_alloc = std::time::Instant::now();
@@ -11806,6 +12032,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
         PART_UPLOADS[3].fetch_add(detiled as u64, Relaxed);
     }
     push_zero_regions(&lay, block, zero_off as u64, &zeroed, &mut regions);
+    st.of.place(&mut regions);
     if skipped > 0 {
         notes.push(partial_residency_note(job.key, skipped, job.first));
     }
@@ -12096,7 +12323,7 @@ impl Images {
             }
             let big = at >= if hal::card_room() < TINY_CARD { BIG_IMAGE_TINY } else { BIG_IMAGE };
             let mreq = vk::MemoryRequirements { size: at, alignment: block, memory_type_bits: req.memory_type_bits };
-            let mem = match super::slab::alloc(mreq, true, true, pressure || big) {
+            let mem = match super::slab::alloc(mreq, true, true, pressure || big, true) {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
@@ -12210,7 +12437,7 @@ impl Images {
     fn create_in_mode(&mut self, key: ImageKey, system_first: bool, purpose: hal::GuestImageUse) -> Result<(hal::Image, hal::ImageMemory, u64), String> {
         let r = self.create_inner(key, system_first, purpose);
         // (One not moved out is as it was: nothing of the title's was refused.)
-        if r.is_err() && purpose == hal::GuestImageUse::MovedOut {
+        if r.is_err() && matches!(purpose, hal::GuestImageUse::MovedOut | hal::GuestImageUse::Moved) {
             return r;
         }
         if let Err(e) = &r {
@@ -12286,6 +12513,8 @@ impl Images {
                 }
             }
             let (cmd, fence, qp, held) = self.inflight.pop_front().unwrap();
+            // (Done, and every one before it: they are counted and submitted under the image lock.)
+            OWN_NUMBERED.fetch_max(OWN_SUBMITTED.load(SeqCst) - self.inflight.len() as u64, SeqCst);
             note_upload_span(qp, || format!(": texture upload detiled on the GPU ({} KiB of buffers)", held.dev.iter().map(|b| b.2).sum::<u64>() >> 10));
             {
                 hal::reset_fence(fence).ok();
@@ -12368,10 +12597,12 @@ impl Images {
             stamp(cmd, qp, 1);
             hal::end(cmd).ok();
             super::exec::sent_unstamped();
+            OWN_OPENED.fetch_add(1, SeqCst);
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[cmd], &[(sem, v, hal::Wait::All)], &[], Some(fence)),
                 None => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)),
             };
+            OWN_SUBMITTED.fetch_add(1, SeqCst);
             match r {
                 Ok(()) => self.inflight.push_back((cmd, fence, qp, s)),
                 Err(e) => {
@@ -12742,7 +12973,7 @@ impl Images {
             checked += 1;
             // Parts with a sum from a mapped upload, mapped now (the table
             // first, then held under the guest-reader lock, as uploads do).
-            let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            let g0 = crate::mem::MAP_GEN.load(SeqCst);
             let todo: Vec<(usize, u64, u64)> = (0..prev.len())
                 .filter(|&i| prev[i] != SUB_NONE && prev[i] != SUB_UNMAPPED)
                 .map(|i| {
@@ -12877,28 +13108,46 @@ impl Images {
     /// powers of two up to DETILE_KEEP; larger ones exact and not kept).
     fn detile_take(&mut self, size: u64) -> Result<(hal::Buffer, hal::Memory, u64), String> {
         if let Some(i) = self.detile_free.iter().enumerate().filter(|(_, b)| b.2 >= size).min_by_key(|(_, b)| b.2).map(|(i, _)| i) {
-            return Ok(self.detile_free.swap_remove(i));
+            let (b, m, cap, _) = self.detile_free.swap_remove(i);
+            DETILE_HELD.fetch_sub(cap, std::sync::atomic::Ordering::Relaxed);
+            return Ok((b, m, cap));
         }
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let cap = if size > DETILE_KEEP { size } else { size.next_power_of_two().clamp(1 << 20, DETILE_KEEP) };
         let t0 = std::time::Instant::now();
         let (b, m) = hal::device_buffer(cap, usage)?;
         super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("a new GPU detiling buffer of {} MiB", cap >> 20));
+        let ns = t0.elapsed().as_nanos() as u64;
+        DETILE_MADE[0].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        DETILE_MADE[1].fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
+        DETILE_MADE[2].store(cap, std::sync::atomic::Ordering::Relaxed);
         GPU_DETILE[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok((b, m, cap))
     }
 
     /// GPU detiling buffers the GPU is done with: kept for reuse (up to
-    /// DETILE_POOL in all) or freed.
+    /// DETILE_POOL in all, each until nothing took it for DETILE_KEPT) or freed.
     fn release_detile(&mut self, v: Vec<(hal::Buffer, hal::Memory, u64)>) {
         for b in v {
             let kept: u64 = self.detile_free.iter().map(|b| b.2).sum();
             if b.2 <= DETILE_KEEP && kept + b.2 <= DETILE_POOL {
-                self.detile_free.push(b);
+                self.detile_free.push((b.0, b.1, b.2, std::time::Instant::now()));
+                DETILE_HELD.fetch_add(b.2, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
+            DETILE_MADE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             hal::free_buffer(b.0, b.1);
         }
+    }
+
+    /// Takes one kept buffer no upload took for DETILE_KEPT out of the pool, for the caller to free
+    /// without the image lock (one a check: freeing takes the driver a moment).
+    fn detile_aged(&mut self) -> Option<(hal::Buffer, hal::Memory)> {
+        let i = detile_unused(self.detile_free.iter().map(|b| b.3.elapsed()))?;
+        let (b, m, cap, _) = self.detile_free.swap_remove(i);
+        DETILE_HELD.fetch_sub(cap, std::sync::atomic::Ordering::Relaxed);
+        DETILE_AGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some((b, m))
     }
 
     /// The wanted, mapped (mip, layer)s `parts` of a 2D (array) texture
@@ -13229,7 +13478,7 @@ impl Images {
         // failed imports against 48, then unmapped textures and device losses
         // at cold boots; the pooled buffers of the removed `tune
         // upload_async` likewise).
-        let st = staging_take(total as u64)?;
+        let st = staging_take(total as u64, true)?;
         let t_alloc = std::time::Instant::now();
         let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
         detile_parts(&lay, src, &parts, dst);
@@ -13272,11 +13521,12 @@ impl Images {
         if zero_len > 0 {
             push_zero_regions(&lay, block, zero_off as u64, &zeroed, &mut regions);
         }
+        st.of.place(&mut regions);
         if skipped > 0 {
             self.report(partial_residency_note(key, skipped, first));
         }
         let t_stage = std::time::Instant::now();
-        let (buf, mem) = (st.buf, st.mem);
+        let buf = st.of.buf;
         let base = t.base;
         let t_copy = std::time::Instant::now();
         UPLOAD_SPLIT[1].fetch_add((t_copy - t_stage).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -13284,7 +13534,7 @@ impl Images {
         // (`tune upload_batch`: into the command buffer the uploads share,
         // not waited for; its own staging freed once that completes.)
         if super::tune::upload_batch() {
-            match record_batched(Some((st.buf, st.mem)), st.cap, &record) {
+            match record_batched(Some(st.of), st.cap, &record) {
                 Ok(()) => {
                     UPLOAD_SPLIT[2].fetch_add(t_copy.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     // Batched uploads of 50 ms or more: where their time went (diagnosis).
@@ -13326,7 +13576,7 @@ impl Images {
         let t_free = std::time::Instant::now();
         UPLOAD_SPLIT[2].fetch_add((t_free - t_copy).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // The GPU is done with it (one_shot waited).
-        staging_free(buf, mem);
+        staging_free(st.of);
         UPLOAD_SPLIT[1].fetch_add(t_free.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // Uploads of 50 ms or more: where their time went (diagnosis).
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
@@ -13422,7 +13672,7 @@ impl Images {
         let size = lay.size();
         // As for 2D textures: the mapping table before the lock, the
         // operating system after it only when a mapping changed meanwhile.
-        let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        let g0 = crate::mem::MAP_GEN.load(SeqCst);
         // GPU detiling for volumes of at least `tune gpu_detile` MiB whose swizzle it can do: the
         // import windows over the volume made now (before the guest-reader lock, as for 2D).
         let want_gpu = match super::tune::gpu_detile() {
@@ -13500,15 +13750,17 @@ impl Images {
             len += (m.width as usize * m.height as usize * m.depth as usize) << el;
             len = len.next_multiple_of(16);
         }
-        let (buf, mem, ptr) = hal::host_buffer(len.max(4) as u64, hal::BufUsage::TRANSFER_SRC)?;
+        let st = staging_take(len.max(4) as u64, true)?;
         for (m, r) in mips.iter().zip(&regions) {
             let n = (m.width as usize * m.height as usize * m.depth as usize) << el;
-            let out = unsafe { std::slice::from_raw_parts_mut(ptr.add(r.buffer_offset as usize), n) };
+            let out = unsafe { std::slice::from_raw_parts_mut(st.ptr.add(r.buffer_offset as usize), n) };
             m.detile_into(src, out);
             to_host_bits(t.format, out);
         }
         drop(readers);
         let base = t.base;
+        st.of.place(&mut regions);
+        let buf = st.of.buf;
         self.one_shot(|cmd| {
             hal::checkpoint(cmd, hal::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
@@ -13516,7 +13768,7 @@ impl Images {
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         });
-        hal::free_buffer(buf, mem);
+        staging_free(st.of);
         self.uploads += 1;
         Ok((t.base, size))
     }
@@ -15980,6 +16232,278 @@ impl Images {
         parts.join(", ")
     }
 
+    /// Whether `k` is a texture whose bytes only its uploads change, all of those recorded: its
+    /// memory can be exchanged for a copy (`swap_texture`).
+    fn only_uploaded(&self, k: &ImageKey, i: &Image) -> bool {
+        #[cfg(target_os = "linux")]
+        if key_range_reserved(k, i.span) {
+            return false;
+        }
+        !i.gpu_written
+            && i.gpu_parts.is_empty()
+            && i.source.is_some()
+            && !i.overwritten
+            && !is_depth(k.format)
+            && dropped(k) == 0
+            && !pinned_image(k)
+            && !big_on_small_card(k)
+            && !self.refreshing.contains_key(k)
+            && !self.borrowed.contains_key(k)
+            && !self.shown.contains(k)
+            && !self.pending_clears.contains_key(k)
+            && !self.placed.contains_key(k)
+            && !self.placed.values().any(|p| p.0 == *k)
+            && !self.copied.values().any(|c| c.into == *k)
+    }
+
+    /// `tune textures_back`: textures in system memory used in this flip or the one before, seen
+    /// there `BACK_AFTER` flips ago already (their first uploads are recorded by then), copied to
+    /// video memory, the largest first, at most `room` bytes. With `out` those moved so before go
+    /// to system memory again.
+    fn textures_back(&mut self, frame: u64, room: u64, out: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (Another queue's work is not ordered after the uploads the copy goes with.)
+        if !super::tune::upload_batch() || hal::timelines().compute.is_some() || hal::timelines().copied.is_some() {
+            return;
+        }
+        static SEEN: Mutex<Option<HashMap<ImageKey, (hal::Image, u64)>>> = Mutex::new(None);
+        static BACK: Mutex<Vec<(ImageKey, hal::Image)>> = Mutex::new(Vec::new());
+        let mut back = BACK.lock();
+        back.retain(|(k, image)| self.map.get(k).is_some_and(|i| i.image == *image));
+        let keys: Vec<ImageKey> = if out {
+            std::mem::take(&mut *back).into_iter().map(|(k, _)| k).collect()
+        } else {
+            let mut seen = SEEN.lock();
+            let seen = seen.get_or_insert_with(Default::default);
+            let here = |i: &Image| <hal::B as hal::Backend>::in_system(&i.mem);
+            seen.retain(|k, (image, _)| self.map.get(k).is_some_and(|i| i.image == *image && here(i)));
+            let mut c: Vec<(u64, ImageKey)> = Vec::new();
+            for (k, i) in self.map.iter().filter(|(_, i)| here(i) && !i.gpu_written) {
+                let since = seen.entry(*k).or_insert((i.image, frame)).1;
+                if frame.saturating_sub(since) >= BACK_AFTER && frame.saturating_sub(i.used.get()) < PROMOTE_AGE {
+                    c.push((i.bytes, *k));
+                }
+            }
+            c.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
+            c.into_iter().map(|c| c.1).collect()
+        };
+        let mut moved = 0;
+        for k in keys {
+            let Some(i) = self.map.get(&k) else { continue };
+            let bytes = i.bytes;
+            if !self.only_uploaded(&k, i) {
+                TEXTURES_BACK[2].fetch_add(1, Relaxed);
+                if out {
+                    back.push((k, i.image));
+                }
+                continue;
+            }
+            if !out && (moved + bytes > room || !hal::image_fits(&i.mem, bytes, true)) {
+                TEXTURES_BACK[3].fetch_add(1, Relaxed);
+                continue;
+            }
+            match self.swap_texture(k, if out { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Texture }) {
+                Ok(Some(image)) => {
+                    moved += bytes;
+                    if out {
+                        TEXTURES_BACK[4].fetch_add(1, Relaxed);
+                    } else {
+                        TEXTURES_BACK[0].fetch_add(1, Relaxed);
+                        TEXTURES_BACK[1].fetch_add(bytes, Relaxed);
+                        hal::note_promoted(1);
+                        back.push((k, image));
+                    }
+                }
+                Ok(None) => {
+                    TEXTURES_BACK[3].fetch_add(1, Relaxed);
+                }
+                Err(e) => {
+                    self.report(format!("moving texture {:#x} between video and system memory: {e}", k.base));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Texture `key` (`only_uploaded`) in new memory (`to`: video memory, with `MovedOut` system
+    /// memory, with `Moved` free room of the slabs), all that is known of it kept: the new image. The copy goes with the batched uploads, after those
+    /// recorded before it and ahead of the next batch submitted, so whatever looks the texture up
+    /// from now on finds the new image filled; batches that looked it up before read the old one,
+    /// which nothing writes any more, and it is destroyed once they are done. None: no such memory
+    /// was had, it stays as it was.
+    fn swap_texture(&mut self, key: ImageKey, to: hal::GuestImageUse) -> Result<Option<hal::Image>, String> {
+        let _texture = TextureAlloc::new();
+        let out = to == hal::GuestImageUse::MovedOut;
+        let (image, mem, bytes) = match self.create_in_mode(key, out, to) {
+            Err(_) if to == hal::GuestImageUse::Moved => return Ok(None),
+            made => made?,
+        };
+        let unused = |image, mem| super::exec::bury_copied(Evicted { image, mem, views: Vec::new(), bytes });
+        if <hal::B as hal::Backend>::in_system(&mem) != out {
+            unused(image, mem);
+            return Ok(None);
+        }
+        let Some(from) = self.map.get(&key).map(|i| i.image) else {
+            unused(image, mem);
+            return Ok(None);
+        };
+        self.to_general(image, key.format);
+        let copied = record_batched(None, bytes, &|cmd: hal::CmdBuffer| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            hal::Cmd::raw(cmd).copy_image(from, hal::Layout::General, image, hal::Layout::General, &whole_copy(&key));
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        });
+        if let Err(e) = copied {
+            unused(image, mem);
+            return Err(e);
+        }
+        // (Taken out and put back: the indices and every memo of its lookups go by that.)
+        let rewritten = self.rewritten.remove(&key);
+        let Some(mut i) = self.map_remove(&key) else {
+            unused(image, mem);
+            return Ok(None);
+        };
+        let gone = Evicted { image: std::mem::replace(&mut i.image, image), mem: std::mem::replace(&mut i.mem, mem), views: i.views.drain().map(|v| v.1).collect(), bytes: std::mem::replace(&mut i.bytes, bytes) };
+        self.map_insert(key, i);
+        if let Some(r) = rewritten {
+            self.rewritten.insert(key, r);
+        }
+        self.last_note = None;
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::exec::bury_copied(gone);
+        Ok(Some(image))
+    }
+
+    /// `tune empty_slabs`: one slab of the textures' memory at a time is emptied, its images copied
+    /// into free room of the others (`swap_texture`), at most `MOVES` or `MOVE_BYTES` a flip, with 1
+    /// only textures no open batch looked up (`Unused`); the
+    /// slab goes back to the driver once the batches that read the old images are done. At a
+    /// `check` the next one is chosen, if there is free room worth one (`slab::to_empty`).
+    fn empty_slabs(&mut self, frame: u64, check: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const MOVES: usize = 4;
+        const MOVE_BYTES: u64 = 8 << 20;
+        // (Flips an image may be busy, with an upload under way say, before the slab is left.)
+        const PATIENCE: u64 = 240;
+        struct Emptying {
+            slab: u32,
+            keys: Vec<ImageKey>,
+            since: u64,
+        }
+        static NOW: Mutex<Option<Emptying>> = Mutex::new(None);
+        static UNUSED: Mutex<Unused> = Mutex::new(Unused(std::collections::VecDeque::new()));
+        static LAST_FLIP: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+        let mut now = NOW.lock();
+        // (The longest flip that moves went into, beside the longest without any.)
+        let at = std::time::Instant::now();
+        if let Some((before, moved)) = LAST_FLIP.lock().replace((at, false)) {
+            SLAB_FLIPS[!moved as usize].fetch_max((at - before).as_nanos() as u64, Relaxed);
+        }
+        // (Another queue's work is not ordered after the uploads the copies go with.)
+        let how = super::tune::empty_slabs();
+        let on = how != 0 && super::tune::upload_batch() && hal::timelines().compute.is_none() && hal::timelines().copied.is_none();
+        if !on {
+            if let Some(e) = now.take() {
+                hal::slab_stays(e.slab);
+            }
+            return;
+        }
+        let mut unused = UNUSED.lock();
+        unused.flip(frame, super::exec::batches_now());
+        if now.is_none() {
+            if !check || !hal::slab_worth_emptying() {
+                return;
+            }
+            // (By what tells cheaply; `only_uploaded` decides at each move.)
+            let mut movable: HashMap<u32, u64> = HashMap::default();
+            let mut busy = 0;
+            for i in self.map.values().filter(|i| !i.gpu_written && i.source.is_some()) {
+                let Some(n) = hal::image_slab(&i.mem) else { continue };
+                let free = unused.since(i.used.get(), super::exec::none_open_since);
+                if free || how == 2 {
+                    *movable.entry(n).or_default() += i.bytes;
+                }
+                if !free {
+                    busy += i.bytes;
+                }
+            }
+            SLABS_EMPTIED[4].store(busy, Relaxed);
+            let movable = movable.into_iter().collect();
+            let Some(slab) = hal::empty_a_slab(&movable) else {
+                SLABS_EMPTIED[3].fetch_add(1, Relaxed);
+                return;
+            };
+            let mut keys: Vec<(u64, ImageKey)> = self.map.iter().filter(|(_, i)| hal::image_slab(&i.mem) == Some(slab)).map(|(k, i)| (i.bytes, *k)).collect();
+            // (The largest first, from the end: while the free pieces are whole.)
+            keys.sort_unstable_by_key(|k| k.0);
+            *now = Some(Emptying { slab, keys: keys.into_iter().map(|k| k.1).collect(), since: frame });
+        }
+        let Some(e) = now.as_mut() else { return };
+        let t0 = std::time::Instant::now();
+        let (mut moves, mut bytes, mut stuck) = (0, 0, false);
+        let mut later = Vec::new();
+        while moves < MOVES && bytes < MOVE_BYTES {
+            let Some(k) = e.keys.pop() else { break };
+            let Some(i) = self.map.get(&k).filter(|i| hal::image_slab(&i.mem) == Some(e.slab)) else { continue };
+            let its = i.bytes;
+            if !self.only_uploaded(&k, i) || how != 2 && !unused.since(i.used.get(), super::exec::none_open_since) {
+                // (Written by the GPU since: it stays, and so does its slab.)
+                stuck |= i.gpu_written || later.len() >= 64;
+                later.push(k);
+                if stuck {
+                    break;
+                }
+                continue;
+            }
+            match self.swap_texture(k, hal::GuestImageUse::Moved) {
+                Ok(Some(_)) => {
+                    moves += 1;
+                    bytes += its;
+                }
+                Ok(None) => {
+                    stuck = true;
+                    break;
+                }
+                Err(why) => {
+                    self.report(format!("moving texture {:#x} out of a slab: {why}", k.base));
+                    stuck = true;
+                    break;
+                }
+            }
+        }
+        if moves > 0 {
+            *LAST_FLIP.lock() = Some((at, true));
+            SLAB_FLIPS[2].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+        }
+        e.keys.append(&mut later);
+        SLABS_EMPTIED[0].fetch_add(moves as u64, Relaxed);
+        SLABS_EMPTIED[1].fetch_add(bytes, Relaxed);
+        SLABS_EMPTIED[2].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        if stuck || frame.saturating_sub(e.since) > PATIENCE + (e.keys.len() / MOVES) as u64 && !e.keys.is_empty() {
+            hal::slab_stays(e.slab);
+            *now = None;
+        } else if e.keys.is_empty() {
+            *now = None;
+        }
+    }
+
+    /// Status line: textures copied back to video memory, and those the last flip read from system
+    /// memory.
+    fn textures_back_line(&self) -> String {
+        let n = |i: usize| TEXTURES_BACK[i].load(std::sync::atomic::Ordering::Relaxed);
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let here = |gpu: bool| used_last_flip(self.map.values().filter(|i| i.gpu_written == gpu && <hal::B as hal::Backend>::in_system(&i.mem)).map(|i| (i.bytes, i.used.get())), frame);
+        let (t, g) = (here(false), here(true));
+        format!(
+            "    in system memory, used in the last flip: textures {} ({} MiB), images the GPU writes {} ({} MiB); textures copied back to video memory (`tune textures_back` {}) {} ({} MiB), not now for other work on them {}, for want of room {}, to system memory again {}; dropped images kept until uploads recorded before were done, no batch needing them any more {}, {} of them with a copy out of them among those uploads\n",
+            t.0, t.1 >> 20, g.0, g.1 >> 20, super::tune::textures_back(), n(0), n(1) >> 20, n(2), n(3), n(4),
+            super::exec::HELD_FOR_UPLOADS[0].load(std::sync::atomic::Ordering::Relaxed), super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
     /// Textures in system memory (`slab::Mem::in_system`), none written by the GPU or holding
     /// GPU-written blocks, none with an upload pending (`refreshing`: its commit would find the
     /// image gone and release its waiters, a batch that bound it sampling what was there) or used
@@ -16086,7 +16610,7 @@ impl Images {
         // looked at again once the memos have ended.)
         let quiet = || if out { super::exec::no_batch_open() } else { super::exec::no_batch_names_images() };
         let free = quiet() && {
-            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            LOOKUP_GEN.fetch_add(1, SeqCst);
             gpu_images_changed(3);
             quiet()
         };
@@ -16701,7 +17225,7 @@ impl Images {
         let Some(img) = self.map.get(&key).filter(|i| i.gpu_written) else { return };
         // (As `card_range`, with its "no" kept.)
         let Some(t) = img.layout else { return };
-        let map_gen = || crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        let map_gen = || crate::mem::MAP_GEN.load(SeqCst);
         let Some((base, len)) = card_baseline_range(&mut self.card_no, key, img.image, t, map_gen, guest_size, crate::mem::host_readable) else { return };
         self.card_bytes.insert(key, (len, whole_hash(base, len)));
     }
@@ -17367,18 +17891,18 @@ impl Images {
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
-                free_batched(vec![(st.buf, st.mem)]);
+                free_batched(vec![st.of]);
                 return Ok(());
             }
-            let (image, buf, base, first) = (job.image, st.buf, job.t.base, job.first);
+            let (image, buf, base, first) = (job.image, st.of.buf, job.t.base, job.first);
             let record = |cmd: hal::CmdBuffer| record_upload(cmd, image, first, buf, &regions, base);
-            if let Err(e) = record_batched(Some((st.buf, st.mem)), st.cap, &record) {
+            if let Err(e) = record_batched(Some(st.of), st.cap, &record) {
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, Relaxed) {
                     crate::warn!("images: upload not batched: {e}");
                 }
                 self.one_shot(record);
-                free_batched(vec![(st.buf, st.mem)]);
+                free_batched(vec![st.of]);
             }
             out[0].fetch_add(1, Relaxed);
             self.uploads += 1;
@@ -19353,6 +19877,77 @@ impl Images {
         format!("; by last use within [2 flips, 1 s ({}), 10 s ({}), 60 s ({}), longer], MiB (`tune image_ages`): {}", edges[1], edges[2], edges[3], rows.join(", "))
     }
 
+    /// `tune image_ages`: the images with memory of their own by last use, the largest named; the
+    /// bytes images hold beside a larger one that starts at the same guest address; and, of the
+    /// textures `tune old_drop` would let go by their age (rules 1 and 2), what still holds them.
+    fn held_census(&self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let flips = |s: u64| super::exec::flips_in(s).unwrap_or(30 * s).max(2);
+        let edges = [2, flips(1), flips(2), flips(10), flips(60)];
+        let col = |age: u64| edges.iter().position(|&e| age <= e).unwrap_or(5);
+        let mib = |r: [u64; 6]| r.map(|b| b >> 20);
+        let mut own = [[0u64; 6]; 2];
+        let mut named: Vec<(&Image, u64)> = Vec::new();
+        let mut by_base: HashMap<u64, Vec<(&Image, u64)>> = HashMap::default();
+        for i in self.map.values().filter(|i| !<hal::B as hal::Backend>::in_system(&i.mem)) {
+            let age = frame.saturating_sub(i.used.get());
+            if <hal::B as hal::Backend>::own_memory(&i.mem) {
+                own[i.gpu_written as usize][col(age)] += i.bytes;
+                named.push((i, age));
+            }
+            by_base.entry(i.key.base).or_default().push((i, age));
+        }
+        named.sort_unstable_by_key(|(i, _)| std::cmp::Reverse(i.bytes));
+        let names: Vec<String> = named
+            .iter()
+            .take(24)
+            .map(|(i, age)| format!("{}x{}x{} {:?} {} levels {} MiB {}{age} flips", i.key.width, i.key.height, i.key.layers, i.key.format, i.key.levels, i.bytes >> 20, if i.gpu_written { "GPU-written " } else { "" }))
+            .collect();
+        // (Beside a larger one: [another format alone, another size or other levels], by last use.)
+        let mut twice = [[0u64; 6]; 2];
+        let mut n = [0u64; 2];
+        for v in by_base.values_mut().filter(|v| v.len() > 1) {
+            v.sort_unstable_by_key(|(i, _)| std::cmp::Reverse(i.bytes));
+            let k = v[0].0.key;
+            for (i, age) in &v[1..] {
+                let same = (i.key.width, i.key.height, i.key.layers, i.key.levels) == (k.width, k.height, k.layers, k.levels);
+                twice[!same as usize][col(*age)] += i.bytes;
+                n[!same as usize] += 1;
+            }
+        }
+        let tied: std::collections::HashSet<ImageKey> = self.placed.iter().flat_map(|(k, p)| [*k, p.0]).chain(self.copied.iter().flat_map(|(k, c)| [*k, c.into])).collect();
+        const WHY: [&str; 6] = ["pinned", "being refreshed", "a block view or its texture", "with parts the GPU wrote", "written by the GPU lately", "nothing: next sweep"];
+        let mut why = [(0u64, 0u64); 6];
+        let l1 = flips(super::tune::old_drop_l1());
+        if let Some(m) = crate::mem::try_mapping_read() {
+            for (k, i) in self.map.iter().filter(|(_, i)| !i.gpu_written && !<hal::B as hal::Backend>::in_system(&i.mem)) {
+                if frame.saturating_sub(i.used.get()) < l1 || matches!(old_kind(&m, i), OldKind::AsUploaded) {
+                    continue;
+                }
+                let w = if pinned_image(k) {
+                    0
+                } else if self.refreshing.contains_key(k) {
+                    1
+                } else if tied.contains(k) {
+                    2
+                } else if !i.gpu_parts.is_empty() {
+                    3
+                } else if i.used.last_written().is_some_and(|w| frame.saturating_sub(w) < l1) {
+                    4
+                } else {
+                    5
+                };
+                why[w].0 += 1;
+                why[w].1 += i.bytes;
+            }
+        }
+        let why: Vec<String> = WHY.iter().zip(why).filter(|(_, c)| c.0 > 0).map(|(w, c)| format!("{w} {} ({} MiB)", c.0, c.1 >> 20)).collect();
+        format!(
+            "; by last use within [2 flips, 1 s, 2 s, 10 s, 60 s, longer], MiB: images with memory of their own: textures {:?}, GPU-written {:?}, the largest: {}; beside a larger one at the same address: in another format {} {:?}, of another size {} {:?}; textures no longer as uploaded, unused for {} s, still held by: {}; `old_drop` asked {:?} [flips, cache busy, mapping table busy, sweeps begun]",
+            mib(own[0]), mib(own[1]), names.join(", "), n[0], mib(twice[0]), n[1], mib(twice[1]), super::tune::old_drop_l1(), why.join(", "), OLD_TURNS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        )
+    }
+
     /// `tune old_drop`: the next slice of the cache looked at (`OLD_SLICE` keys of a snapshot of
     /// its keys taken once a sweep), dropping what `old_verdict` lets go: the images to bury.
     fn old_drop_slice(&mut self, frame: u64, mode: u64, over_mark: bool) -> Vec<Evicted> {
@@ -19361,6 +19956,7 @@ impl Images {
         let keys: Vec<ImageKey> = {
             let mut c = OLD_CURSOR.lock();
             if c.is_empty() {
+                OLD_TURNS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 c.extend(self.map.keys().copied());
             }
             let at = c.len().saturating_sub(OLD_SLICE);
@@ -19376,6 +19972,9 @@ impl Images {
         // was dropped for nothing.)
         let mut chosen: Vec<(ImageKey, usize, Option<(u64, u64, [u64; SLICES])>)> = Vec::new();
         let m = crate::mem::try_mapping_read();
+        if m.is_none() {
+            OLD_TURNS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for k in keys {
             let Some(i) = self.map.get(&k) else { continue };
             let facts = OldFacts {
@@ -19424,7 +20023,7 @@ impl Images {
     /// One status line (hang reports).
     pub fn status(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
-        let ages = if super::tune::image_ages() { self.age_census() } else { String::new() };
+        let ages = if super::tune::image_ages() { self.age_census() + &self.held_census() } else { String::new() };
         let ages = if super::tune::old_drop() != 0 { format!("{ages}{}", old_drop_part()) } else { ages };
         let remaps: Vec<String> = ["commit", "decommit", "protection"]
             .iter()
@@ -19458,7 +20057,7 @@ impl Images {
         let g: Vec<u64> = GPU_DETILE.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if g[0] + g[4] > 0 {
             let checked = if gpu_detile_check() { format!(", {} (mip, layer)s compared with the CPU's detiling of the bytes copied, {} differing, {} tiled ranges changed in guest memory during their upload", g[6], g[7], g[8]) } else { String::new() };
-            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {}; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], g[10], g[11], g[4])
+            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {} ({} us in all, the longest {} us, the last of {} MiB; {} freed at once), given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_MADE[0].load(Relaxed) / 1000, DETILE_MADE[1].load(Relaxed) / 1000, DETILE_MADE[2].load(Relaxed) >> 20, DETILE_MADE[3].load(Relaxed), DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[4])
         } else {
             String::new()
         };
@@ -19523,7 +20122,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &self.maps_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -19706,6 +20305,29 @@ mod promote_tests {
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);
         assert_eq!(im.promote_image(k), Ok(false));
+    }
+
+    /// An untiling, a drop, and no untiling after it, where uploads never ride in a batch
+    /// (`DS_UPLOAD_RIDE=0`, or a compute queue): the next batch on the main queue tells the
+    /// untiling's end, one on the compute queue does not.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn what_was_dropped_after_an_untiling_goes_without_another_one() {
+        // (Before anything reads it: this test has the process to itself.)
+        unsafe { std::env::set_var("DS_UPLOAD_RIDE", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(!upload_ride());
+        with(|im| im.submit_held(Held { dev: Vec::new(), copy_cmd: None }, DETILE_INFLIGHT, None, |_| {}));
+        let dropped = Uploads::opened();
+        assert!(dropped.own >= 1);
+        assert!(!Uploads::settled().cover(dropped), "no batch after it yet");
+        assert!(uploads_for(1, false).is_none());
+        assert!(!Uploads::settled().cover(dropped), "a batch on the compute queue may end before it");
+        assert!(uploads_for(2, true).is_none());
+        assert!(Uploads::settled().cover(dropped), "batch 2 ends after it: with that the image goes");
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
@@ -19967,6 +20589,78 @@ mod promote_tests {
             let wrong = from.iter().zip(to.iter()).filter(|(a, b)| a != b).count();
             assert_eq!(wrong, 0, "of {n} texels, volume {}", k.ty3d);
         }
+    }
+
+    /// A texture given new memory (`swap_texture`), in system memory, back in video memory and in
+    /// free room of the slabs, has every texel of every level and layer each time, all that was
+    /// known of it, and its old image waits for the batches that may read it.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_texture_given_new_memory_keeps_every_texel() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let k = ImageKey { width: 512, height: 512, ..key(0x7200_0000, 8, 3, false) };
+        let (mut regions, mut size) = (Vec::new(), 0u64);
+        for c in whole_copy(&k) {
+            regions.push(hal::BufferImageCopy { buffer_offset: size, buffer_row_length: 0, buffer_image_height: 0, image_subresource: c.src_subresource, image_offset: c.src_offset, image_extent: c.extent });
+            size += (c.extent.width * c.extent.height * c.extent.depth * c.src_subresource.layer_count) as u64 * 4;
+        }
+        let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let (src, _m, from) = hal::host_buffer(size, usage).unwrap();
+        let (dst, _n, to) = hal::host_buffer(size, usage).unwrap();
+        let n = size as usize / 4;
+        let (from, to) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u32, n), std::slice::from_raw_parts_mut(to as *mut u32, n)) };
+        for (i, x) in from.iter_mut().enumerate() {
+            *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
+        }
+        with(|im| {
+            let (image, mem, bytes) = im.create_in(k, false).unwrap();
+            let slabbed = hal::image_slab(&mem).is_some();
+            im.to_general(image, k.format);
+            im.one_shot(|cmd| {
+                hal::Cmd::raw(cmd).copy_buffer_to_image(src, image, hal::Layout::General, &regions);
+            });
+            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 7, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: size, volume_guest_span: size, layout: None, overwritten: false, writer: 5, mem, bytes, used: UseStamp::new(0) });
+            for way in [hal::GuestImageUse::MovedOut, hal::GuestImageUse::Texture, hal::GuestImageUse::Moved] {
+                let before = im.map[&k].image;
+                let buried = super::super::exec::buried_images();
+                let new = im.swap_texture(k, way).unwrap();
+                if way == hal::GuestImageUse::Moved && !slabbed {
+                    assert!(new.is_none() && im.map[&k].image == before, "no slabs on this card: it stays");
+                    continue;
+                }
+                let new = new.expect("moved");
+                assert!(new != before && im.map[&k].image == new);
+                assert_eq!(super::super::exec::buried_images(), buried + 1, "the old image waits in the grave");
+                let kept = super::super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(super::super::exec::reap_images_now(), buried + 1, "the copy out of it is not submitted: it stays");
+                assert_eq!(super::super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed), kept + 1, "no batch needs it: only the copy kept it");
+                let i = &im.map[&k];
+                assert_eq!(<hal::B as hal::Backend>::in_system(&i.mem), way == hal::GuestImageUse::MovedOut);
+                assert_eq!((i.write_gen, i.span, i.writer, i.gpu_written), (7, size, 5, false));
+                to.fill(0);
+                im.one_shot(|cmd| {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(new, hal::Layout::General, dst, &regions);
+                    let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+                });
+                let wrong = from.iter().zip(to.iter()).filter(|(a, b)| a != b).count();
+                assert_eq!(wrong, 0, "of {n} texels");
+                // (`one_shot` submitted the copy ahead of its own work and waited for that.)
+                flush_uploads();
+                assert_eq!(super::super::exec::reap_images_now(), buried, "the copy is done: the old image went");
+            }
+            // Moved and dropped at once: the copy into the new image keeps that one as well.
+            let buried = super::super::exec::buried_images();
+            im.swap_texture(k, hal::GuestImageUse::MovedOut).unwrap().expect("moved");
+            let i = im.map_remove(&k).unwrap();
+            super::super::exec::bury_images(vec![Evicted { image: i.image, mem: i.mem, views: Vec::new(), bytes: i.bytes }]);
+            assert_eq!(super::super::exec::reap_images_now(), buried + 2, "the copy between them is not submitted: both stay");
+            im.one_shot(|_| ());
+            flush_uploads();
+            assert_eq!(super::super::exec::reap_images_now(), buried, "it is done: both went");
+        });
     }
 
     /// A block view whose stores go into its texture (`placed`) is moved out of video memory and

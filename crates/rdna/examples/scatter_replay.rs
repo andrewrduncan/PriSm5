@@ -255,6 +255,7 @@ fn main() {
             code_base: spec.code_base,
             float_mode: 0xC0,
             probe: None,
+            miss_who: None,
         };
         let mut g = Group::new(&code, &mut env, launch);
         let trace = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
@@ -345,6 +346,7 @@ fn main() {
                 code_base: spec.code_base,
                 float_mode: 0xC0,
                 probe: None,
+                miss_who: None,
             };
             Group::new(&code, &mut env, launch).run(100_000).unwrap();
             assert!(env.missing.is_empty(), "{:?}", env.missing);

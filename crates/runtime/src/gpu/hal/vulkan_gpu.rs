@@ -613,7 +613,7 @@ impl GpuBackend for Vulkan {
         crate::gpu::vk::system_fallback()
     }
     fn system_can_take(size: u64) -> bool {
-        crate::gpu::vk::system_can_take(size)
+        crate::gpu::vk::system_can_take(size) && !crate::gpu::sysstock::nothing_for(size)
     }
     fn sparse_images() -> bool {
         crate::gpu::vk::sparse_images()
@@ -648,6 +648,21 @@ impl GpuBackend for Vulkan {
     }
     fn keeps_image_memory() -> bool {
         crate::gpu::slab::keeping()
+    }
+    fn image_memory_ahead(full: bool) {
+        crate::gpu::slab::nearly_full(full)
+    }
+    fn image_slab(mem: &Self::ImageMemory) -> Option<u32> {
+        mem.slab()
+    }
+    fn slab_worth_emptying() -> bool {
+        crate::gpu::slab::worth_emptying()
+    }
+    fn empty_a_slab(movable: &std::collections::HashMap<u32, u64>) -> Option<u32> {
+        crate::gpu::slab::empty_one(movable)
+    }
+    fn slab_stays(slab: u32) {
+        crate::gpu::slab::stays(slab)
     }
     fn trim_image_memory(excess: u64) {
         crate::gpu::slab::trim_kept(excess)
@@ -693,7 +708,7 @@ impl GpuBackend for Vulkan {
         crate::gpu::vk::try_ctx()?.calibrate()
     }
     fn image_memory_status() -> String {
-        format!("{}\n{}", crate::gpu::slab::status(), crate::gpu::slab::holes_line().trim_end())
+        format!("{}\n{}{}", crate::gpu::slab::status(), crate::gpu::slab::holes_line().trim_end(), crate::gpu::sysstock::status())
     }
     fn labels_on() -> bool {
         crate::gpu::vk::labels_on()

@@ -39,6 +39,8 @@ const OWN: u32 = u32::MAX;
 const NO_TYPE: u32 = u32::MAX;
 /// An allocation of its own in system memory (`vk::SYSTEM_STATS`: video memory was full).
 const SYS: u32 = u32::MAX - 1;
+/// From here on up to `SYS`: a range of a piece of system memory (`sysstock`), by its number.
+const STOCK: u32 = 1 << 24;
 
 impl Mem {
     #[cfg(test)]
@@ -48,12 +50,17 @@ impl Mem {
 
     /// Whether it is system memory (`SYS`), not video memory.
     pub fn in_system(&self) -> bool {
-        self.slab == SYS
+        self.slab == SYS || self.stock().is_some()
+    }
+
+    /// The piece of system memory it is a range of, if any (`sysstock`).
+    fn stock(&self) -> Option<u32> {
+        (self.slab >= STOCK && self.slab < SYS).then(|| self.slab - STOCK)
     }
 
     /// The slab it is a range of, if any.
     pub fn slab(&self) -> Option<u32> {
-        (self.slab != OWN && self.slab != SYS).then_some(self.slab)
+        (self.slab < STOCK).then_some(self.slab)
     }
 
     pub fn export_id(&self) -> Option<u64> {
@@ -70,13 +77,20 @@ impl Mem {
     }
 }
 
-struct Slab {
-    memory: ash::vk::DeviceMemory,
-    ty: u32,
+pub(super) struct Slab {
+    pub(super) memory: ash::vk::DeviceMemory,
+    pub(super) ty: u32,
     size: u64,
-    used: u64,
+    pub(super) used: u64,
     /// Free ranges (offset, length) by offset, neighbours merged.
     free: Vec<(u64, u64)>,
+    /// Made for textures (else for images the GPU writes): with `tune empty_slabs` the two are kept
+    /// apart, as only textures can be moved out of a slab.
+    texture: bool,
+    /// Being emptied (`empty_one`): nothing new is put into it.
+    leaving: bool,
+    /// Not chosen to be emptied before this time (`clock_ms`): it could not be the last time.
+    not_before: u64,
 }
 
 /// The alignment `has_room` counts on, a large image's: a piece with room for it only from an
@@ -84,13 +98,18 @@ struct Slab {
 const IMAGE_ALIGN: u64 = 1 << 16;
 
 impl Slab {
+    /// An empty one of `size` bytes.
+    pub(super) fn new(memory: ash::vk::DeviceMemory, ty: u32, size: u64, texture: bool) -> Self {
+        Slab { memory, ty, size, used: 0, free: vec![(0, size)], texture, leaving: false, not_before: 0 }
+    }
+
     /// Whether `carve` would find room.
     fn fits(&self, size: u64, align: u64) -> bool {
         self.free.iter().any(|&(o, n)| o.next_multiple_of(align) + size <= o + n)
     }
 
     /// First fit of `size` bytes aligned to `align`.
-    fn carve(&mut self, size: u64, align: u64) -> Option<u64> {
+    pub(super) fn carve(&mut self, size: u64, align: u64) -> Option<u64> {
         let i = self.free.iter().position(|&(o, n)| o.next_multiple_of(align) + size <= o + n)?;
         let (o, n) = self.free[i];
         let at = o.next_multiple_of(align);
@@ -110,7 +129,12 @@ impl Slab {
         Some(at)
     }
 
-    fn release(&mut self, at: u64, size: u64) {
+    /// Whether `carve` would find room.
+    pub(super) fn has_room(&self, size: u64, align: u64) -> bool {
+        self.free.iter().any(|&(o, n)| o.next_multiple_of(align) + size <= o + n)
+    }
+
+    pub(super) fn release(&mut self, at: u64, size: u64) {
         let i = self.free.partition_point(|&(o, _)| o < at);
         let joins_prev = i > 0 && self.free[i - 1].0 + self.free[i - 1].1 == at;
         let joins_next = i < self.free.len() && at + size == self.free[i].0;
@@ -320,8 +344,8 @@ fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, super::vk::NoMe
 }
 
 /// Memory of its own, as images had before slabs; system memory when video memory fails
-/// (`system`).
-fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
+/// (`system`; `alone`: the driver requires an allocation of its own).
+fn own(req: vk::MemoryRequirements, alone: bool) -> Result<Mem, String> {
     let t0 = std::time::Instant::now();
     WANTED[class_of(req.size)][0].fetch_add(1, Relaxed);
     if let Some(m) = take_kept(&req) {
@@ -335,7 +359,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
             WANTED[class_of(req.size)][1].fetch_add(1, Relaxed);
         }
         if ctx().past_budget(ty, req.size, image_class()) && super::images::past_budget_to_system(req.size) {
-            let m = system(req);
+            let m = system(req, alone);
             // (No room there either: the last of video memory rather than an image not made. Not
             // through `Ctx::refuse_alloc`: the request past the budget has just opened its window,
             // which refused every one of these, 768 bytes too.)
@@ -354,7 +378,7 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     }
     let memory = match ctx().alloc_as(req, vk::MemoryPropertyFlags::DEVICE_LOCAL, image_class()) {
         Ok(m) => m,
-        Err(e) => return system(req).ok_or(e),
+        Err(e) => return system(req, alone).ok_or(e),
     };
     STATS[9].fetch_add(1, Relaxed);
     STATS[10].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -438,7 +462,14 @@ pub fn alloc_export(image: vk::Image, req: vk::MemoryRequirements, handle: vk::E
 
 /// An image's memory in system memory, video memory being full (`vk::SYSTEM_STATS`): slower for
 /// the GPU to read and write, where an image not made leaves its draws out or wrong.
-fn system(req: vk::MemoryRequirements) -> Option<Mem> {
+/// Out of the stock where one is kept and has room (`sysstock`), unless it must be `alone`.
+fn system(req: vk::MemoryRequirements, alone: bool) -> Option<Mem> {
+    let wanted = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
+    if let Some((i, memory, offset)) = if alone { None } else { super::sysstock::take(&req) } {
+        super::vk::SYSTEM_STATS[1].fetch_add(1, Relaxed);
+        super::precache::note_displaced(0, 0, 1);
+        return Some(Mem { memory, offset, size: req.size, slab: STOCK + i, ty: wanted, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 });
+    }
     let (memory, ty) = ctx().system_alloc(req.memory_type_bits, req.size, false)?;
     if super::vk::SYSTEM_STATS[1].fetch_add(1, Relaxed) == 0 {
         crate::warn!("images: video memory full or under pressure: images go to system memory (memory type {ty}, the image's type bits {:#x}) while it lasts, slower to draw from than video memory", req.memory_type_bits);
@@ -447,14 +478,16 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
     super::precache::note_displaced(0, 0, 1);
-    let wanted = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
     Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: wanted, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
 }
 
 /// Memory for an image that is to leave video memory: `alloc` with `system_first` still takes a
 /// slab's free room first.
-pub fn system_only(req: vk::MemoryRequirements) -> Result<Mem, String> {
-    system(req).ok_or_else(|| format!("no system memory for {} KiB", req.size >> 10))
+pub fn system_only(req: vk::MemoryRequirements, requires_own: bool) -> Result<Mem, String> {
+    if !requires_own && super::sysstock::put_off(&req) {
+        return Err("no system memory in stock now".into());
+    }
+    system(req, requires_own).ok_or_else(|| format!("no system memory for {} KiB", req.size >> 10))
 }
 
 /// The largest image a slab takes, bytes (None: no slabs).
@@ -465,7 +498,8 @@ pub fn largest() -> Option<u64> {
 /// Memory for an image with requirements `req` (bound at `offset` of `memory`); with
 /// `system_first` system memory before video memory (`system`: a texture while video memory is
 /// under pressure).
-pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool, system_first: bool) -> Result<Mem, String> {
+/// `texture`: an image only uploads are expected to write (`Slab::texture`).
+pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool, system_first: bool, texture: bool) -> Result<Mem, String> {
     if requires_own {
         DEDICATED[0].fetch_add(1, Relaxed);
     }
@@ -481,43 +515,46 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
             if let Some(m) = take_kept(&req).inspect(|m| {
                 STATS[2].fetch_add(1, Relaxed);
                 STATS[3].fetch_add(m.size, Relaxed);
-            }).or_else(|| in_a_hole(&req)) {
+            }).or_else(|| in_a_hole(&req, texture)) {
                 return Ok(m);
             }
         }
     }
     if system_first && !slabbed {
-        if let Some(m) = system(req) {
+        if let Some(m) = system(req, requires_own) {
             return Ok(m);
         }
     }
     if !on() || requires_own {
-        return own(req);
+        return own(req, requires_own);
     }
     let size = slab_size();
     if req.size > size / 8 {
-        return own(req);
+        return own(req, false);
     }
-    let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return own(req) };
+    let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else { return own(req, false) };
     let align = req.alignment.max(1);
     let mut g = STATE.lock();
     // In the first slab with room (first fit). (Also while no new slab is to be had, `failing`:
     // until 2026-12-19 the slabs there are were not looked at then, for 10 s after each failure, so
     // with the card full the room of evicted textures went to nobody. GTA VI's world turned black,
     // 10.8 million refusals with up to 3.6 GB free in its slabs, and came back once it was paused.)
-    let found = carve_in(&mut g.slabs, ty, req.size, align);
+    // (Images the GPU writes only go among textures where no new slab is to be had.)
+    let apart = super::tune::empty_slabs() != 0;
+    let failing = g.failing();
+    let found = carve_apart(&mut g.slabs, ty, req.size, align, texture, !apart || texture || failing);
     if let Some((i, memory, at)) = found {
         drop(g);
         return Ok(placed(i, memory, at, req.size));
     }
-    if g.failing() {
+    if failing {
         drop(g);
-        return own(req);
+        return own(req, false);
     }
     // (A texture under pressure: system memory before a new slab.)
     if system_first {
         drop(g);
-        if let Some(m) = system(req) {
+        if let Some(m) = system(req, false) {
             return Ok(m);
         }
         g = STATE.lock();
@@ -543,14 +580,15 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
                         crate::warn!("images: a {} MiB slab of video memory failed ({e}): images get memory of their own for {} s after each such failure", size >> 20, RETRY_MS / 1000);
                     }
                     g.failed = clock_ms();
+                    let found = carve_in(&mut g.slabs, ty, req.size, align, None);
                     drop(g);
-                    return own(req);
+                    return found.map_or_else(|| own(req, false), |(i, memory, at)| Ok(placed(i, memory, at, req.size)));
                 }
             }
         }
     };
     STATS[4].fetch_add(1, Relaxed);
-    let mut s = Slab { memory, ty, size, used: 0, free: vec![(0, size)] };
+    let mut s = Slab::new(memory, ty, size, texture);
     let at = s.carve(req.size, align).expect("an image an eighth of a slab fits an empty one");
     let i = match g.slabs.iter().position(Option::is_none) {
         Some(i) => {
@@ -567,13 +605,95 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     Ok(placed(i, memory, at, req.size))
 }
 
-/// Room for `size` bytes in the first of `slabs` of memory type `ty` that has it: (its number, its
+/// Room for `size` bytes in the first of `slabs` of memory type `ty` that has it and is not being
+/// emptied, with `texture` only in those for textures or only in the others: (its number, its
 /// memory, where).
-fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
+fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64, texture: Option<bool>) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
     slabs.iter_mut().enumerate().find_map(|(i, s)| {
-        let s = s.as_mut().filter(|s| s.ty == ty)?;
+        let s = s.as_mut().filter(|s| s.ty == ty && !s.leaving && texture.is_none_or(|t| t == s.texture))?;
         s.carve(size, align).map(|at| (i, s.memory, at))
     })
+}
+
+/// `carve_in` among the slabs of the image's own kind first (`tune empty_slabs`), then with
+/// `anywhere` in all of them.
+fn carve_apart(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64, texture: bool, anywhere: bool) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
+    let own = if super::tune::empty_slabs() != 0 { carve_in(slabs, ty, size, align, Some(texture)) } else { None };
+    own.or_else(|| anywhere.then(|| carve_in(slabs, ty, size, align, None)).flatten())
+}
+
+/// Memory for a texture that changes its place: free room of a slab not being emptied, a slab with
+/// images the GPU writes first (it stays in any case), else none.
+pub fn free_room_only(req: vk::MemoryRequirements) -> Result<Mem, String> {
+    let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no video memory type")?;
+    let align = req.alignment.max(1);
+    let mut g = STATE.lock();
+    let found = carve_in(&mut g.slabs, ty, req.size, align, Some(false)).or_else(|| carve_in(&mut g.slabs, ty, req.size, align, Some(true)));
+    drop(g);
+    let (i, memory, at) = found.ok_or("no free room in the slabs")?;
+    Ok(placed(i, memory, at, req.size))
+}
+
+/// Free pieces smaller than this do not count as room for the images of a slab to be emptied.
+const PIECE: u64 = 1 << 20;
+/// How long a slab that could not be emptied is left alone.
+const STAYS_MS: u64 = 10_000;
+/// `tune empty_slabs`: [slabs chosen, given back to the driver, left as they were].
+static EMPTIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The free room of `slabs` of memory type `ty`, those being emptied not counted.
+fn free_room(slabs: &[Option<Slab>], ty: u32) -> u64 {
+    slabs.iter().flatten().filter(|s| s.ty == ty && !s.leaving).flat_map(|s| &s.free).filter(|f| f.1 >= PIECE).map(|f| f.1).sum()
+}
+
+/// The slab to empty: the one with the least in it, all of that movable (`movable`: bytes by slab),
+/// if the others' free room takes it and half a slab stays free for new images. One at a time.
+fn to_empty(slabs: &[Option<Slab>], movable: &std::collections::HashMap<u32, u64>, now: u64) -> Option<usize> {
+    if slabs.iter().flatten().any(|s| s.leaving) {
+        return None;
+    }
+    let can = |i: usize, s: &Slab| {
+        let its: u64 = s.free.iter().filter(|f| f.1 >= PIECE).map(|f| f.1).sum();
+        s.used > 0 && now >= s.not_before && movable.get(&(i as u32)) == Some(&s.used) && free_room(slabs, s.ty) - its >= s.used + s.size / 2
+    };
+    slabs.iter().enumerate().filter_map(|(i, s)| s.as_ref().filter(|s| can(i, s)).map(|s| (s.used, i))).min().map(|x| x.1)
+}
+
+/// Whether the slabs' free room is worth a slab and a half, none being emptied now.
+pub fn worth_emptying() -> bool {
+    if !on() {
+        return false;
+    }
+    let g = STATE.lock();
+    !g.slabs.iter().flatten().any(|s| s.leaving) && g.slabs.iter().flatten().any(|s| free_room(&g.slabs, s.ty) >= s.size + s.size / 2)
+}
+
+/// Chooses the slab to empty (`to_empty`); once the last image is out of it, it goes back to the
+/// driver (`free`).
+pub fn empty_one(movable: &std::collections::HashMap<u32, u64>) -> Option<u32> {
+    let mut g = STATE.lock();
+    let i = to_empty(&g.slabs, movable, clock_ms())?;
+    g.slabs[i].as_mut()?.leaving = true;
+    EMPTIED[0].fetch_add(1, Relaxed);
+    Some(i as u32)
+}
+
+/// Slab `i` could not be emptied: images are put into it again, and it is not chosen for a while.
+pub fn stays(i: u32) {
+    if let Some(s) = STATE.lock().slabs.get_mut(i as usize).and_then(|s| s.as_mut()).filter(|s| s.leaving) {
+        s.leaving = false;
+        s.not_before = clock_ms() + STAYS_MS;
+        EMPTIED[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// Status line part: what `tune empty_slabs` did, and the slabs of each kind.
+pub fn emptied_line() -> String {
+    let n = |i: usize| EMPTIED[i].load(Relaxed);
+    let g = STATE.lock();
+    let kind = |t: bool| g.slabs.iter().flatten().filter(|s| s.texture == t).fold((0, 0), |a, s| (a.0 + 1, a.1 + s.size - s.used));
+    let (t, w) = (kind(true), kind(false));
+    format!("slabs for textures {} ({} MiB free), for images the GPU writes {} ({} MiB free); chosen to be emptied {}, given back to the driver {}, left as they were {}", t.0, t.1 >> 20, w.0, w.1 >> 20, n(0), n(1), n(2))
 }
 
 /// Whether some slab of memory type `ty` (None: not known yet, any) has `size` bytes free in one
@@ -585,7 +705,7 @@ pub fn has_room(ty: Option<u32>, size: u64) -> bool {
 
 /// Whether `carve_in` would find room for a large image of memory type `ty` (None: of any).
 fn room_in(slabs: &[Option<Slab>], ty: Option<u32>, size: u64) -> bool {
-    slabs.iter().flatten().any(|s| ty.is_none_or(|ty| ty == s.ty) && s.fits(size, IMAGE_ALIGN))
+    slabs.iter().flatten().any(|s| !s.leaving && ty.is_none_or(|ty| ty == s.ty) && s.fits(size, IMAGE_ALIGN))
 }
 
 /// Whether an image of `size` bytes and memory type `ty` gets video memory now: free room in the slabs or kept memory
@@ -629,9 +749,9 @@ pub fn refusal_answered() -> bool {
 /// A slab's free room for an image over an eighth of a slab, which has memory of its own while the
 /// budget has room for that: asked for where it has none. (Such an image parts a slab for long;
 /// system memory costs it more each frame.)
-fn in_a_hole(req: &vk::MemoryRequirements) -> Option<Mem> {
+fn in_a_hole(req: &vk::MemoryRequirements, texture: bool) -> Option<Mem> {
     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-    let (i, memory, at) = carve_in(&mut STATE.lock().slabs, ty, req.size, req.alignment.max(1))?;
+    let (i, memory, at) = carve_apart(&mut STATE.lock().slabs, ty, req.size, req.alignment.max(1), texture, true)?;
     WANTED[class_of(req.size)][2].fetch_add(1, Relaxed);
     Some(placed(i, memory, at, req.size))
 }
@@ -673,7 +793,9 @@ pub fn holes_line() -> String {
     let f: Vec<String> = ["under 25 %", "to 50", "to 75", "over"].iter().zip(fill).map(|(n, (c, b))| format!("{n} {c} ({} MiB free)", b >> 20)).collect();
     let w: Vec<String> = names.iter().zip(&WANTED).map(|(n, c)| format!("{n} {}/{}/{}", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed))).collect();
     format!(
-        "      free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
+        "      spare slabs while the card was nearly full: {} given back, {} not asked for; free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
+        SPARE_BACK.load(Relaxed),
+        SPARE_SKIPPED.load(Relaxed),
         h.join(", "),
         f.join(", "),
         w.join(", ")
@@ -688,6 +810,11 @@ fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
 
 /// Asks the helper for a spare slab of memory type `ty` (none yet).
 fn want_spare(g: &mut State, ty: u32) {
+    // (Not while the card is nearly full: `nearly_full` would only give it back.)
+    if FULL.load(Relaxed) {
+        SPARE_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
     if g.spare.iter().any(|s| s.0 == ty) || g.wanted.contains(&ty) {
         return;
     }
@@ -715,7 +842,10 @@ fn helper() {
         STATS[7].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         g = STATE.lock();
         match r {
-            Ok(m) => g.spare.push((ty, m)),
+            Ok(m) => {
+                g.spare.push((ty, m));
+                SPARE_AT.store(clock_ms(), Relaxed);
+            }
             Err(e) => {
                 if g.failed == 0 {
                     crate::warn!("images: a spare {} MiB slab of video memory failed ({e})", slab_size() >> 20);
@@ -727,6 +857,10 @@ fn helper() {
 
 /// Frees an image's memory (its batches are done).
 pub fn free(m: Mem) {
+    if let Some(i) = m.stock() {
+        super::sysstock::give(i, m.offset, m.size);
+        return;
+    }
     if m.slab == SYS {
         unsafe { ctx().device.free_tracked(m.memory, None) };
         super::vk::SYSTEM_STATS[0].fetch_sub(m.size, Relaxed);
@@ -749,15 +883,46 @@ pub fn free(m: Mem) {
     if s.used > 0 {
         return;
     }
-    // Empty: the spare of its type if there is none, else freed.
+    // Empty: the spare of its type if there is none, else freed. (One emptied on purpose is freed.)
     let s = g.slabs[m.slab as usize].take().unwrap();
-    if !g.spare.iter().any(|x| x.0 == s.ty) {
+    if s.leaving {
+        EMPTIED[1].fetch_add(1, Relaxed);
+    } else if !g.spare.iter().any(|x| x.0 == s.ty) {
         g.spare.push((s.ty, s.memory));
+        SPARE_AT.store(clock_ms(), Relaxed);
         return;
     }
     drop(g);
     unsafe { ctx().device.free_tracked(s.memory, None) };
     STATS[8].fetch_add(1, Relaxed);
+}
+
+/// When a spare slab was last put by (`clock_ms`); the spare slabs given back to the driver.
+static SPARE_AT: AtomicU64 = AtomicU64::new(0);
+static SPARE_BACK: AtomicU64 = AtomicU64::new(0);
+/// How long a spare slab stays while the card is nearly full.
+const SPARE_MS: u64 = 4_000;
+
+/// Whether the card was nearly full at the last check (`nearly_full`); the times no spare slab was
+/// asked for because of it.
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPARE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Told at each check of the image cache whether the card is nearly full (`images::maybe_evict`).
+/// While it is, no spare slab is allocated, and those there are go back to the driver, the last of
+/// them put by `SPARE_MS` ago or more: a slab nobody uses is room for whatever else asks for some.
+/// The next slab is then allocated by the thread that needs it. Always so, no switch: the status
+/// counts both.
+pub fn nearly_full(full: bool) {
+    FULL.store(full, Relaxed);
+    if !full || !on() || clock_ms() < SPARE_AT.load(Relaxed) + SPARE_MS {
+        return;
+    }
+    let out = std::mem::take(&mut STATE.lock().spare);
+    for (_, memory) in out {
+        unsafe { ctx().device.free_tracked(memory, None) };
+        SPARE_BACK.fetch_add(1, Relaxed);
+    }
 }
 
 /// Video memory images hold now, bytes: their slabs (used or not, spares too) and their
@@ -776,7 +941,7 @@ pub fn idle_bytes() -> u64 {
         return 0;
     }
     let g = STATE.lock();
-    let holes: u64 = g.slabs.iter().flatten().map(|s| s.size - s.used).sum();
+    let holes: u64 = g.slabs.iter().flatten().filter(|s| !s.leaving).map(|s| s.size - s.used).sum();
     holes + g.spare.len() as u64 * slab_size() + kept_bytes()
 }
 
@@ -831,15 +996,15 @@ mod tests {
         let first = slabs[0].as_mut().unwrap();
         first.carve(1 << 20, 1).unwrap();
         slabs[2].as_mut().unwrap().carve(1 << 20, 1).unwrap();
-        assert!(carve_in(&mut slabs, 0, 4096, 256).is_none());
+        assert!(carve_in(&mut slabs, 0, 4096, 256, None).is_none());
         slabs[2].as_mut().unwrap().release(8192, 4096);
-        assert!(carve_in(&mut slabs, 1, 4096, 256).is_none(), "another memory type");
-        assert_eq!(carve_in(&mut slabs, 0, 4096, 256).map(|f| (f.0, f.2)), Some((2, 8192)));
-        assert!(carve_in(&mut slabs, 0, 4096, 256).is_none());
+        assert!(carve_in(&mut slabs, 1, 4096, 256, None).is_none(), "another memory type");
+        assert_eq!(carve_in(&mut slabs, 0, 4096, 256, None).map(|f| (f.0, f.2)), Some((2, 8192)));
+        assert!(carve_in(&mut slabs, 0, 4096, 256, None).is_none());
     }
 
     fn slab(size: u64) -> Slab {
-        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)] }
+        Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)], texture: true, leaving: false, not_before: 0 }
     }
 
     /// An image over an eighth of a slab finds a hole that takes it whole, never two that would
@@ -855,8 +1020,8 @@ mod tests {
         slabs[0].as_mut().unwrap().release(mib(100), mib(30));
         slabs[1].as_mut().unwrap().release(mib(50), mib(200));
         assert_eq!(holes_of(slabs.iter().flatten()), ([(0, 0), (0, 0), (2, mib(60)), (0, 0), (0, 0), (1, mib(200))], [(1, mib(200)), (0, 0), (0, 0), (1, mib(60))]));
-        assert_eq!(carve_in(&mut slabs, 0, mib(48), 1 << 16).map(|f| (f.0, f.2)), Some((1, mib(50))), "60 MiB in two pieces are none");
-        assert!(carve_in(&mut slabs, 0, mib(160), 1 << 16).is_none());
+        assert_eq!(carve_in(&mut slabs, 0, mib(48), 1 << 16, None).map(|f| (f.0, f.2)), Some((1, mib(50))), "60 MiB in two pieces are none");
+        assert!(carve_in(&mut slabs, 0, mib(160), 1 << 16, None).is_none());
         // (Room in slabs of another memory type is none: `carve_in` takes only its own.)
         let hole = [Some(slab(mib(254)))];
         assert!(room_in(&hole, Some(0), mib(48)) && room_in(&hole, None, mib(48)));
@@ -881,6 +1046,7 @@ mod tests {
         assert_eq!(b, 4096);
         assert!(c >= 1000 && c + 100 <= 4096, "the gap before b is used: {c}");
         assert_eq!(s.used, 6100);
+        assert!(s.has_room(4096, 4096) && !s.has_room(1 << 20, 1));
         s.release(b, 5000);
         s.release(a, 1000);
         s.release(c, 100);
@@ -920,4 +1086,39 @@ mod tests {
         assert_eq!(s.carve(4096, 4096), Some(4096));
         assert_eq!(s.free, vec![]);
     }
+}
+
+#[test]
+fn a_nearly_full_card_asks_for_no_spare_slab() {
+    let mut g = State { slabs: Vec::new(), spare: Vec::new(), wanted: Vec::new(), helper: true, failed: 0 };
+    FULL.store(true, Relaxed);
+    want_spare(&mut g, 3);
+    assert!(g.wanted.is_empty(), "nearly full: none asked for");
+    FULL.store(false, Relaxed);
+    want_spare(&mut g, 3);
+    assert_eq!(g.wanted, vec![3], "room again: asked for as before");
+}
+
+/// The slab with the least in it is emptied, only if all in it can be moved and the others' free
+/// room takes it with half a slab to spare; nothing new goes into it meanwhile.
+#[test]
+fn the_emptiest_movable_slab_is_chosen() {
+    let slab = |used: u64, texture: bool| {
+        let mut s = Slab { memory: ash::vk::DeviceMemory::null(), ty: 1, size: 64 << 20, used: 0, free: vec![(0, 64 << 20)], texture, leaving: false, not_before: 0 };
+        s.carve(used, 1 << 16).unwrap();
+        Some(s)
+    };
+    let mut slabs = vec![slab(16 << 20, true), slab(8 << 20, true), slab(4 << 20, false), None];
+    let all: std::collections::HashMap<u32, u64> = [(0, 16 << 20), (1, 8 << 20)].into_iter().collect();
+    assert_eq!(to_empty(&slabs, &all, 5), Some(1), "the least in it; the third has images that cannot be moved");
+    slabs[1].as_mut().unwrap().not_before = 9;
+    assert_eq!(to_empty(&slabs, &all, 5), Some(0), "left alone for a while");
+    assert_eq!(to_empty(&slabs, &all, 9), Some(1));
+    slabs[1].as_mut().unwrap().leaving = true;
+    assert_eq!(to_empty(&slabs, &all, 9), None, "one at a time");
+    assert_eq!(carve_in(&mut slabs, 1, 1 << 20, 1 << 16, Some(true)).unwrap().0, 0, "nothing new in the one being emptied");
+    assert_eq!(carve_in(&mut slabs, 1, 1 << 20, 1 << 16, Some(false)).unwrap().0, 2, "images the GPU writes in their own");
+    let full = vec![slab(60 << 20, true), slab(20 << 20, true)];
+    let m = [(0, 60 << 20), (1, 20 << 20)].into_iter().collect();
+    assert_eq!(to_empty(&full, &m, 5), None, "the others have no room for it");
 }

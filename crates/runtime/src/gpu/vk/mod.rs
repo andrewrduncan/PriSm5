@@ -2109,6 +2109,9 @@ pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo, class: l
         limit::LEDGER.answered(class, ai.allocation_size, r.is_ok());
     }
     mem_time("alloc", ai.allocation_size, t0);
+    if CTX.get().is_some_and(|c| !c.is_local(ai.memory_type_index)) {
+        super::sysstock::note_asked(t0.elapsed().as_nanos() as u64);
+    }
     note_slow_alloc(ai.allocation_size, ai.memory_type_index, std::panic::Location::caller(), t0);
     r.map_err(NoMemory::Driver)
 }
@@ -3335,6 +3338,7 @@ impl Ctx {
             return;
         }
         IMAGE_SYSTEM_TYPE.store(if self.system_type(bits).is_some() { 1 } else { 2 }, Relaxed);
+        super::sysstock::prepare(bits);
     }
 
     /// Memory of `size` bytes from the system-memory fallback for requirements' type bits `bits`
@@ -3678,6 +3682,29 @@ impl Ctx {
                 }
             };
             self.bind_map(buf, mem, size)
+        }
+    }
+
+    /// `n` buffers as `host_buffer` makes them, all in one allocation that stays for good: its memory
+    /// is not given out, so no owner of one can free the others'.
+    pub fn host_buffers(&self, n: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<Vec<(vk::Buffer, *mut u8)>, String> {
+        unsafe {
+            let (first, mem, ptr) = self.host_buffer(n * size, usage)?;
+            // (The large one only chose the memory and mapped it.)
+            self.device.destroy_buffer(first, None);
+            let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
+            let mut out = Vec::new();
+            for at in (0..n).map(|i| i * size) {
+                let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+                let req = self.device.get_buffer_memory_requirements(buf);
+                if req.size > size || at % req.alignment != 0 {
+                    self.device.destroy_buffer(buf, None);
+                    return Err(format!("a buffer of {size} bytes needs {} at multiples of {}", req.size, req.alignment));
+                }
+                self.device.bind_buffer_memory(buf, mem, at).map_err(|e| format!("bind buffer: {e}"))?;
+                out.push((buf, ptr.add(at as usize)));
+            }
+            Ok(out)
         }
     }
 

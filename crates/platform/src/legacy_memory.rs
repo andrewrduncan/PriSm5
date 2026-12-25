@@ -1,6 +1,6 @@
 //! Legacy private guest-memory host operations, including deferral under GPU imports.
 //! Mixed-window policy remains behind explicit runtime hooks until its own extraction.
-use crate::guestmem::{ChangeKind, GuestMemory, GuestMemoryHooks, MemError, VmObserver, GUEST_READERS, repaged, win_prot};
+use crate::guestmem::{ChangeKind, GuestMemory, GuestMemoryHooks, MemError, VmObserver, readers_out, repaged, win_prot};
 use crate::os::Win32::System::Memory::PAGE_READWRITE;
 use crate::vm;
 use parking_lot::Mutex;
@@ -47,7 +47,7 @@ pub fn host_commit(observer: &impl VmObserver, hooks: &impl LegacyHostHooks, add
     // (Its parts, when long, are hitch causes of their own: `gpu::hitch`.)
     if !stale.is_empty() {
         let t = std::time::Instant::now();
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(observer, "commit", addr, size);
         observer.note_memory_hitch(t, || format!("a commit of {addr:#x}+{size:#x} waiting for the guest memory's readers"));
         let t = std::time::Instant::now();
         for &(a, e) in &stale {
@@ -158,7 +158,7 @@ pub fn retry_deferred<H: GuestMemoryHooks>(observer: &impl VmObserver, hooks: &i
             keep.push((a, e));
             continue;
         }
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(observer, "late decommit", a, e - a);
         let _arm = observer.changing(a, e - a);
         for (a, e) in hooks.host_pieces(a, e) {
             let _ = vm::decommit(a, e - a);
@@ -206,7 +206,7 @@ pub fn host_decommit(observer: &impl VmObserver, hooks: &impl LegacyHostHooks, a
             HOST_CALLS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(observer, "decommit", addr, size);
         let _arm = observer.changing(addr, size);
         for (a, e) in hooks.host_pieces(addr, addr + size) {
             let _ = vm::decommit(a, e - a);
@@ -228,7 +228,7 @@ pub fn host_protect(observer: &impl VmObserver, hooks: &impl LegacyHostHooks, ad
     observer.before_host_access(addr, size);
     observer.release_held(addr, size);
     observer.track_remapped(addr, size, ChangeKind::Protect);
-    let _readers_out = GUEST_READERS.write();
+    let _readers_out = readers_out(observer, "protection change", addr, size);
     let _arm = observer.changing(addr, size);
     let (mut failed, mut done) = (None, addr);
     for (a, e) in hooks.host_pieces(addr, addr + size) {

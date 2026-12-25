@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 253] = [
+    static ALL: [Tunable; 259] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -298,13 +298,19 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 0 } else { 8 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
+        Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pq_count", env: "DS_PQ_COUNT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "miss_who", env: "DS_MISS_WHO", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -836,13 +842,19 @@ pub mod tune {
     const RELOAD_LOG: usize = 243;
     const RELOAD_ROWS: usize = 244;
     const RUN_MULTI_START: usize = 245;
-    const IMAGE_AGES: usize = 246;
-    const OLD_DROP: usize = 247;
-    const OLD_DROP_L1: usize = 248;
-    const OLD_DROP_L2: usize = 249;
-    const OLD_DROP_L2_OVER: usize = 250;
-    const OLD_DROP_CAP_MIB: usize = 251;
-    const PQ_COUNT: usize = 252;
+    const MULTI_SHARE: usize = 246;
+    const TEXTURES_BACK: usize = 247;
+    const EMPTY_SLABS: usize = 248;
+    const IMAGE_AGES: usize = 249;
+    const OLD_DROP: usize = 250;
+    const OLD_DROP_L1: usize = 251;
+    const OLD_DROP_L2: usize = 252;
+    const OLD_DROP_L2_OVER: usize = 253;
+    const OLD_DROP_CAP_MIB: usize = 254;
+    const SYSTEM_STOCK: usize = 255;
+    const STAGING_MIB: usize = 256;
+    const PQ_COUNT: usize = 257;
+    const MISS_WHO: usize = 258;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -937,6 +949,16 @@ pub mod tune {
         get(RUN_MULTI_START)
     }
 
+    /// A run's chunks begin and end inside multi-draw packets too, at one of their draws: the
+    /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
+    /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
+    /// In play of a title limited by this thread a frame took 69 and 69 ms with 0, 58 and 54 with 8
+    /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
+    #[inline]
+    pub fn multi_share() -> u64 {
+        get(MULTI_SHARE)
+    }
+
     /// Measurement: the images status line counts the cached images' MiB by kind (GPU-written,
     /// in system memory, textures whose guest memory is unmapped, remapped, written since their
     /// upload, as uploaded) and by last use (2 flips, 1 s, 10 s, 60 s, longer):
@@ -977,6 +999,20 @@ pub mod tune {
         get(OLD_DROP_CAP_MIB)
     }
 
+    /// How many pieces of system memory (32 MiB) a thread of its own keeps ready from the first
+    /// image on for images that leave video memory, with a block of ready batch rings beside them
+    /// (`sysstock`): 192 MiB of system memory at 4. 0: each is allocated by the thread that needs it.
+    pub fn system_stock() -> u64 {
+        get(SYSTEM_STOCK)
+    }
+
+    /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
+    /// an upload that finds no room there waits for earlier ones instead of asking the driver.
+    /// 0: a buffer an upload, kept by size.
+    pub fn staging_mib() -> u64 {
+        get(STAGING_MIB)
+    }
+
     /// Measurement (#42): at the draws of programs that compute addresses, their scalar part is
     /// walked with the draw's user data (`rdna::roots::walk`, once a flip for each program and user
     /// data) and the mappings of the bases their computed reads index (P) and of what their scalar
@@ -984,6 +1020,13 @@ pub mod tune {
     /// neither (`exec::pq_class`). 0: off.
     pub fn pq_count() -> bool {
         get(PQ_COUNT) != 0
+    }
+
+    /// Diagnosis (#42): reads that miss the guest page table also record which program and
+    /// instruction asked (the code hash's upper 40 bits and the pc, beside each miss slot), and
+    /// misses that find their slot taken by another block are counted (`pagetable`). 0: off.
+    pub fn miss_who() -> bool {
+        get(MISS_WHO) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1024,6 +1067,26 @@ pub mod tune {
     #[inline]
     pub fn tr_set() -> u32 {
         get(TR_SET) as u32
+    }
+
+    /// Textures in system memory that every flip uses are copied back to video memory on the card
+    /// once it has room (1; `Images::swap_texture`): the way of the others, dropped and made again,
+    /// takes none that is in use. 2, to compare the two in one place: those it brought back go to
+    /// system memory again. 0: they stay there.
+    #[inline]
+    pub fn textures_back() -> u64 {
+        get(TEXTURES_BACK)
+    }
+
+    /// Half-empty slabs of image memory are emptied and given back to the driver, whatever the
+    /// budget says (`Images::empty_slabs`), and images the GPU writes, which cannot be moved so,
+    /// get slabs apart from the textures'. 1: only textures no open batch looked up are moved; 2:
+    /// also those in use, which the way they are moved allows (`Images::swap_texture`: a batch that
+    /// looked one up before reads its old image, kept until it is done). 0: a slab stays while
+    /// anything is in it.
+    #[inline]
+    pub fn empty_slabs() -> u64 {
+        get(EMPTY_SLABS)
     }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
@@ -1336,9 +1399,15 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
+        assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
+        assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
+        assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
         assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
+        assert_eq!(ALL[SYSTEM_STOCK].name, "system_stock");
+        assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
         assert_eq!(ALL[PQ_COUNT].name, "pq_count");
+        assert_eq!(ALL[MISS_WHO].name, "miss_who");
     }
 
     #[cfg(test)]
@@ -3362,7 +3431,10 @@ pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;
+#[cfg(gpu_vulkan)]
+mod sysstock;
 mod segreserve;
+mod stagesupply;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
@@ -4759,6 +4831,11 @@ pub fn status_ex(with_stacks: bool) -> String {
                 String::new()
             }
         )
+    ));
+    s.push_str(&cp::shared_line());
+    s.push_str(&format!(
+        "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
+        cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))
     ));
     #[cfg(target_os = "linux")]
     {

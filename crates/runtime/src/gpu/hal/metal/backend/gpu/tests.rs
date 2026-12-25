@@ -1244,6 +1244,7 @@ fn subgroup_votes_match_workgroup_votes() {
         resources: Vec::new(),
         binding_base: 0,
         probe: None,
+        miss_who: None,
         dump: Some((0x38, [0, 0, 0])),
         force_dispatcher: false,
         dispatcher_for_loops: false,

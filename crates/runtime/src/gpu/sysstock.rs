@@ -1,0 +1,433 @@
+//! System memory for images and upload staging, ready before a frame asks for it (`tune
+//! system_stock`). Each image that leaves video memory had an allocation of its own, made by the
+//! thread that records the frame: with system memory full or fragmented the kernel took 0.1-2.7 s
+//! for 2-8 MiB. Here a thread of its own allocates pieces of `PIECE` bytes ahead, an image takes a
+//! range of one, and a piece nobody uses any more serves again. The same thread takes the upload
+//! staging (`stagesupply`) whole at the start and keeps rings ready for new batch slots.
+//!
+//! The driver holds other allocations and submissions back while one of them takes long, whichever
+//! thread asked (`segreserve`), so a thread alone cures nothing. The stock is filled at the
+//! process's first image, when the kernel has large pages, and filled up again only while it has
+//! some (`large_free`), or once nothing was ready for `BARE`. A texture on its way out of video
+//! memory stays where it is while nothing is ready (`put_off`), instead of asking the driver inside
+//! the frame. An image that needs memory now allocates as before, and that is counted. From the
+//! first block of the mirror's pages that video memory refused, the next one is kept ready too.
+
+use super::slab::Slab;
+use super::vk::{self as gvk, ctx, FreeTracked as _};
+use ash::vk;
+use parking_lot::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use super::resident::BLOCK as MIRROR_BLOCK;
+
+/// A piece's size; images over half of it keep an allocation of their own.
+const PIECE: u64 = 32 << 20;
+/// Batch rings made at once (64 MiB in one allocation), and with how many left the next are.
+const RINGS: u64 = 32;
+const RINGS_LOW: usize = 8;
+/// Free memory in blocks of 2 MiB and more the kernel must have for the stock to be filled up.
+const LARGE_FREE: u64 = 4 * PIECE;
+/// With nothing ready for this long the stock is filled up whatever the kernel has.
+const BARE: std::time::Duration = std::time::Duration::from_secs(5);
+/// The thread looks again after this long while it holds back.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+/// No new attempt for this long after one found no room.
+const COOL: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct State {
+    pieces: Vec<Option<Slab>>,
+    /// Pieces not in use: (memory type, memory).
+    ready: Vec<(u32, vk::DeviceMemory)>,
+    /// The memory type pieces are wanted of.
+    ty: Option<u32>,
+    /// Pieces for the driver to have back, by the thread (freeing takes time too).
+    back: Vec<vk::DeviceMemory>,
+    /// Rings ready for new batch slots, and since when there was none for one.
+    rings: Vec<(vk::Buffer, vk::DeviceMemory, usize)>,
+    no_ring: Option<std::time::Instant>,
+    helper: bool,
+    begun: bool,
+    denied: Option<std::time::Instant>,
+    /// Since when no piece was ready for an image that asked.
+    bare: Option<std::time::Instant>,
+    /// The memory type the mirror's blocks are wanted of, once one was, and the one ready.
+    block_ty: Option<u32>,
+    block: Option<(u32, vk::DeviceMemory)>,
+}
+
+static STATE: Mutex<State> =
+    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None });
+static WAKE: Condvar = Condvar::new();
+/// [images placed in pieces, images for which none was ready, pieces allocated, given back, rings
+/// made ahead, refused, the thread's longest allocation ns, moves put off, looks at which the
+/// thread held back, blocks of the mirror taken ready, such blocks with none ready, rings taken
+/// ready, rings with none ready].
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// Allocations of system memory by any other thread: [how many, ns in all, the longest ns, of 5 ms
+/// or more].
+static ASKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `ns` the driver took for system memory asked for by this thread (`timed_alloc`).
+pub(super) fn note_asked(ns: u64) {
+    if std::thread::current().name() == Some(THREAD) {
+        return;
+    }
+    ASKED[0].fetch_add(1, Relaxed);
+    ASKED[1].fetch_add(ns, Relaxed);
+    ASKED[2].fetch_max(ns, Relaxed);
+    ASKED[3].fetch_add((ns >= 5_000_000) as u64, Relaxed);
+}
+
+/// Bytes free in blocks of 2 MiB and more (4 KiB pages: order 9 up) by the kernel's
+/// `/proc/buddyinfo`, `text`.
+#[cfg(any(target_os = "linux", test))]
+fn large_blocks(text: &str) -> u64 {
+    text.lines().flat_map(|l| l.split_whitespace().skip(4).enumerate()).filter(|(order, _)| *order >= 9).map(|(order, n)| n.parse::<u64>().unwrap_or(0) << (12 + order)).sum()
+}
+
+/// Whether the kernel can fill the stock up without making room first. Where it doesn't say: yes.
+fn large_free() -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(t) = std::fs::read_to_string("/proc/buddyinfo") {
+        return large_blocks(&t) >= LARGE_FREE;
+    }
+    true
+}
+
+const THREAD: &str = "image-sysmem";
+
+fn wanted() -> usize {
+    super::tune::system_stock() as usize
+}
+
+/// Room for `size` bytes in the pieces of memory type `ty`, else in a ready one, which is in use
+/// then: (its number, its memory, where).
+fn place(g: &mut State, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64)> {
+    let found = g.pieces.iter_mut().enumerate().find_map(|(i, s)| {
+        let s = s.as_mut().filter(|s| s.ty == ty)?;
+        s.carve(size, align).map(|at| (i, s.memory, at))
+    });
+    if found.is_some() {
+        return found;
+    }
+    let memory = g.ready.swap_remove(g.ready.iter().position(|r| r.0 == ty)?).1;
+    let mut s = Slab::new(memory, ty, PIECE, true);
+    let at = s.carve(size, align)?;
+    let i = g.pieces.iter().position(Option::is_none).unwrap_or_else(|| {
+        g.pieces.push(None);
+        g.pieces.len() - 1
+    });
+    g.pieces[i] = Some(s);
+    Some((i, memory, at))
+}
+
+/// The range at `at` of piece `i` is free; a piece left empty is ready again, or goes back to the
+/// driver with `keep` ready already.
+fn release(g: &mut State, i: usize, at: u64, size: u64, keep: usize) {
+    let Some(s) = g.pieces.get_mut(i).and_then(Option::as_mut) else { return };
+    s.release(at, size);
+    if s.used > 0 {
+        return;
+    }
+    let Some(s) = g.pieces[i].take() else { return };
+    if g.ready.len() < keep {
+        g.ready.push((s.ty, s.memory));
+    } else {
+        g.back.push(s.memory);
+    }
+}
+
+/// System memory for an image with requirements `req` out of a piece: (the piece's number, its
+/// memory, where). None: off, the image is too large, or none is ready.
+pub(super) fn take(req: &vk::MemoryRequirements) -> Option<(u32, vk::DeviceMemory, u64)> {
+    if wanted() == 0 || req.size > PIECE / 2 {
+        return None;
+    }
+    let ty = ctx().system_type(req.memory_type_bits)?;
+    let mut g = STATE.lock();
+    let got = place(&mut g, ty, req.size, req.alignment.max(1));
+    COUNTS[got.is_none() as usize].fetch_add(1, Relaxed);
+    note_bare(&mut g, got.is_none());
+    g.ty = Some(ty);
+    ask(&mut g);
+    got.map(|(i, m, at)| (i as u32, m, at))
+}
+
+fn note_bare(g: &mut State, none: bool) {
+    g.bare = if none { g.bare.or_else(|| Some(std::time::Instant::now())) } else { None };
+}
+
+/// Whether an image of requirements `req` that could leave video memory stays there for now: the
+/// stock would serve it, and has nothing ready. (Larger ones ask the driver as before.)
+pub(super) fn put_off(req: &vk::MemoryRequirements) -> bool {
+    if wanted() == 0 || req.size > PIECE / 2 {
+        return false;
+    }
+    let Some(ty) = ctx().system_type(req.memory_type_bits) else { return false };
+    let mut g = STATE.lock();
+    let align = req.alignment.max(1);
+    let none = !g.ready.iter().any(|r| r.0 == ty) && !g.pieces.iter().flatten().any(|s| s.ty == ty && s.has_room(req.size, align));
+    if none {
+        COUNTS[7].fetch_add(1, Relaxed);
+        note_bare(&mut g, true);
+        g.ty = Some(ty);
+        ask(&mut g);
+    }
+    none
+}
+
+/// An image's range of piece `i` is free (its batches are done).
+pub(super) fn give(i: u32, at: u64, size: u64) {
+    let mut g = STATE.lock();
+    release(&mut g, i as usize, at, size, wanted());
+    ask(&mut g);
+}
+
+/// A block of the mirror's pages (`MIRROR_BLOCK` bytes, with device addresses) for memory type
+/// bits `bits`, if one is ready.
+pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
+    if wanted() == 0 {
+        return None;
+    }
+    let ty = ctx().system_type(bits)?;
+    let mut g = STATE.lock();
+    g.block_ty = Some(ty);
+    let got = g.block.take_if(|b| b.0 == ty).map(|b| b.1);
+    COUNTS[if got.is_some() { 9 } else { 10 }].fetch_add(1, Relaxed);
+    if got.is_some() {
+        // (The mirror counts its own.)
+        gvk::SYSTEM_STATS[0].fetch_sub(MIRROR_BLOCK, Relaxed);
+        gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
+    } else {
+        note_bare(&mut g, true);
+    }
+    ask(&mut g);
+    got
+}
+
+/// Whether a move of `size` bytes out of video memory would find nothing ready (`put_off`).
+pub(super) fn nothing_for(size: u64) -> bool {
+    wanted() != 0 && size <= PIECE / 2 && {
+        let mut g = STATE.lock();
+        let none = g.ty.is_some() && g.ready.is_empty() && !g.pieces.iter().flatten().any(|s| s.has_room(size, 1 << 16));
+        if none {
+            COUNTS[7].fetch_add(1, Relaxed);
+            note_bare(&mut g, true);
+            ask(&mut g);
+        }
+        none
+    }
+}
+
+/// The stock is filled, once: at the process's first image, with type bits `bits`.
+pub(super) fn prepare(bits: u32) {
+    if wanted() == 0 || bits == 0 {
+        return;
+    }
+    let mut g = STATE.lock();
+    if !g.begun {
+        g.begun = true;
+        g.ty = ctx().system_type(bits);
+        ask(&mut g);
+    }
+}
+
+/// A ring for a new batch slot (`segreserve::RINGS`), if one is ready.
+pub(super) fn take_ring() -> Option<(vk::Buffer, vk::DeviceMemory, usize)> {
+    if wanted() == 0 {
+        return None;
+    }
+    let mut g = STATE.lock();
+    let got = g.rings.pop();
+    COUNTS[if got.is_some() { 11 } else { 12 }].fetch_add(1, Relaxed);
+    if got.is_none() {
+        g.no_ring = g.no_ring.or_else(|| Some(std::time::Instant::now()));
+    }
+    ask(&mut g);
+    got
+}
+
+fn few_rings(g: &State) -> bool {
+    g.begun && g.rings.len() < RINGS_LOW && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+}
+
+fn short_staging(g: &State) -> bool {
+    g.begun && super::stagesupply::short() && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+}
+
+fn short(g: &State) -> bool {
+    g.ty.is_some_and(|ty| g.ready.iter().filter(|r| r.0 == ty).count() < wanted()) && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+}
+
+fn block_short(g: &State) -> bool {
+    g.block_ty.is_some() && g.block.is_none() && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+}
+
+/// Wakes the thread if there is something for it, starting it the first time.
+fn ask(g: &mut State) {
+    if g.back.is_empty() && !few_rings(g) && !short_staging(g) && !short(g) && !block_short(g) {
+        return;
+    }
+    if !g.helper {
+        g.helper = std::thread::Builder::new().name(THREAD.into()).spawn(helper).is_ok();
+    }
+    WAKE.notify_one();
+}
+
+fn helper() {
+    let mut g = STATE.lock();
+    loop {
+        if super::shutting_down() {
+            return;
+        }
+        let back = std::mem::take(&mut g.back);
+        let (rings, staging) = (few_rings(&g), short_staging(&g));
+        let ty = g.ty.filter(|_| short(&g));
+        let block_ty = g.block_ty.filter(|_| block_short(&g));
+        if back.is_empty() && !rings && !staging && ty.is_none() && block_ty.is_none() {
+            WAKE.wait(&mut g);
+            continue;
+        }
+        let bare = [g.bare, g.no_ring].iter().flatten().any(|t| t.elapsed() >= BARE);
+        let first = COUNTS[2].load(Relaxed) < wanted() as u64 || staging || COUNTS[4].load(Relaxed) == 0;
+        drop(g);
+        if back.is_empty() && !first && !bare && !large_free() {
+            COUNTS[8].fetch_add(1, Relaxed);
+            std::thread::sleep(LOOK);
+            g = STATE.lock();
+            continue;
+        }
+        for m in back {
+            unsafe { ctx().device.free_tracked(m, None) };
+            gvk::SYSTEM_STATS[0].fetch_sub(PIECE, Relaxed);
+            gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
+            COUNTS[3].fetch_add(1, Relaxed);
+        }
+        if staging {
+            let t0 = std::time::Instant::now();
+            if !super::stagesupply::add() {
+                STATE.lock().denied = Some(std::time::Instant::now());
+            }
+            COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+        }
+        if rings {
+            let t0 = std::time::Instant::now();
+            let made = super::segreserve::rings(RINGS);
+            COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+            let mut g = STATE.lock();
+            if made.is_empty() {
+                COUNTS[5].fetch_add(1, Relaxed);
+                g.denied = Some(std::time::Instant::now());
+            } else {
+                COUNTS[4].fetch_add(made.len() as u64, Relaxed);
+                g.no_ring = None;
+                g.rings.extend(made);
+            }
+        }
+        let made = ty.map(|ty| {
+            let t0 = std::time::Instant::now();
+            let m = ctx().system_alloc(1 << ty, PIECE, false);
+            COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+            m
+        });
+        let block = block_ty.map(|ty| {
+            let t0 = std::time::Instant::now();
+            let m = ctx().system_alloc(1 << ty, MIRROR_BLOCK, true);
+            COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+            m
+        });
+        g = STATE.lock();
+        match block {
+            Some(Some((memory, ty))) => {
+                let now = gvk::SYSTEM_STATS[0].fetch_add(MIRROR_BLOCK, Relaxed) + MIRROR_BLOCK;
+                gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
+                gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
+                g.block = Some((ty, memory));
+                (g.denied, g.bare) = (None, None);
+            }
+            Some(None) => {
+                COUNTS[5].fetch_add(1, Relaxed);
+                g.denied = Some(std::time::Instant::now());
+            }
+            None => {}
+        }
+        match made {
+            Some(Some((memory, ty))) => {
+                let now = gvk::SYSTEM_STATS[0].fetch_add(PIECE, Relaxed) + PIECE;
+                gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
+                gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
+                COUNTS[2].fetch_add(1, Relaxed);
+                (g.denied, g.bare) = (None, None);
+                g.ready.push((ty, memory));
+            }
+            Some(None) => {
+                COUNTS[5].fetch_add(1, Relaxed);
+                g.denied = Some(std::time::Instant::now());
+            }
+            None => {}
+        }
+    }
+}
+
+/// Status line part.
+pub(super) fn status() -> String {
+    let g = STATE.lock();
+    let c = |i: usize| COUNTS[i].load(Relaxed);
+    if wanted() == 0 && c(2) == 0 {
+        return String::new();
+    }
+    let used: u64 = g.pieces.iter().flatten().map(|s| s.used).sum();
+    format!(
+        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; rings made ahead {}, taken ready {}, none ready for {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; the mirror's blocks taken ready {}, none ready for {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more{}",
+        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(11), c(12), c(5), c(6) as f64 / 1e6, c(8), c(7), c(9), c(10), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed), super::stagesupply::status()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    fn with(ready: &[(u32, u64)]) -> State {
+        let ready = ready.iter().map(|&(ty, m)| (ty, vk::DeviceMemory::from_raw(m))).collect();
+        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None }
+    }
+
+    #[test]
+    fn only_blocks_of_2_mib_and_more_count_as_large() {
+        let t = "Node 0, zone      DMA      1 1 1 1 1 1 1 1 1 1 2\nNode 0, zone   Normal   5000 900 80 7 6 5 4 3 2 3 0\n";
+        assert_eq!(large_blocks(t), (2 << 20) + 2 * (4 << 20) + 3 * (2 << 20));
+        assert_eq!(large_blocks(""), 0);
+    }
+
+    #[test]
+    fn images_share_a_piece_and_only_of_their_type() {
+        let mut g = with(&[(1, 10), (2, 20)]);
+        assert_eq!(place(&mut g, 2, 5 << 20, 1 << 16), Some((0, vk::DeviceMemory::from_raw(20), 0)));
+        assert_eq!(place(&mut g, 2, 100, 256), Some((0, vk::DeviceMemory::from_raw(20), 5 << 20)));
+        assert_eq!(place(&mut g, 2, 1 << 20, 1 << 16), Some((0, vk::DeviceMemory::from_raw(20), (5 << 20) + (1 << 16))));
+        // (No room left for this one, no other piece of the type ready.)
+        assert_eq!(place(&mut g, 2, 16 << 20, 1 << 16).map(|p| p.2), Some((6 << 20) + (2 << 16) - (1 << 16)));
+        assert_eq!(place(&mut g, 2, 16 << 20, 1 << 16), None);
+        assert_eq!(place(&mut g, 1, 16 << 20, 1 << 16), Some((1, vk::DeviceMemory::from_raw(10), 0)));
+        assert!(g.ready.is_empty());
+    }
+
+    #[test]
+    fn an_empty_piece_is_ready_again_or_goes_back() {
+        let mut g = with(&[(1, 10), (1, 11)]);
+        let a = place(&mut g, 1, PIECE / 2, 1).unwrap();
+        let b = place(&mut g, 1, PIECE / 2, 1).unwrap();
+        let c = place(&mut g, 1, PIECE / 2, 1).unwrap();
+        assert_eq!((a.0, b.0, c.0), (0, 0, 1));
+        release(&mut g, 0, a.2, PIECE / 2, 1);
+        assert!(g.ready.is_empty() && g.back.is_empty());
+        release(&mut g, 0, b.2, PIECE / 2, 1);
+        assert_eq!((g.ready.len(), g.back.len()), (1, 0));
+        release(&mut g, 1, c.2, PIECE / 2, 1);
+        assert_eq!((g.ready.len(), g.back.len()), (1, 1));
+        // (Its number serves the next piece.)
+        assert_eq!(place(&mut g, 1, 1, 1).map(|p| p.0), Some(0));
+    }
+}

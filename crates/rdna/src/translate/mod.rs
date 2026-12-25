@@ -382,6 +382,10 @@ pub struct Spec {
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
     pub probe: Option<(u32, u32)>,
+    /// Diagnosis (`tune miss_who`): the program's code hash; a read that misses the guest page
+    /// table also stores who asked beside its slot ([`miss_who_word`]), and a miss that finds its
+    /// slot holding another block is counted ([`PT_MISS_TAKEN`]).
+    pub miss_who: Option<u64>,
     /// Debugging (compute): (pc, workgroup id): after each execution of the
     /// instruction at pc, the invocations of that workgroup write their
     /// registers to the debug binding (see [`DUMP_STRIDE`]). Vertex stage:
@@ -780,7 +784,22 @@ pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
 /// the feedback words. (64 pages, what front end 2 checks for CPU writes at a time: every page of a
 /// region read once is checked before each such command from then on.)
 pub const PT_REGION_SHIFT: u32 = 18;
-pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
+pub const PT_REGIONS: u64 = PT_MISS_WHO + 8 * PT_MISS_SLOTS;
+/// Byte offset into the feedback words of who asked for each miss slot's address (u64, beside
+/// [`PT_MISSES`]'s; [`miss_who_word`]); stored only by translations with `Spec::miss_who`.
+pub const PT_MISS_WHO: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
+/// Byte offset into the feedback words of who asked for the last missed address (the u64 at 8).
+pub const PT_MISS_LAST_WHO: u64 = 32;
+/// Byte offset into the feedback words of a u32 count of misses that found their slot holding
+/// another 64 KiB block (`Spec::miss_who`): blocks a take could not name.
+pub const PT_MISS_TAKEN: u64 = 40;
+
+/// The word a miss stores beside its address under `Spec::miss_who`: the program's code hash
+/// without its low 24 bits, and the pc of the reading instruction in them (the runtime finds
+/// the program by its hash: guest addresses change from start to start).
+pub fn miss_who_word(code_hash: u64, pc: u32) -> u64 {
+    (code_hash & !0xFF_FFFF) | (pc as u64 & 0xFF_FFFF)
+}
 /// Byte offset into the feedback words of the last guest address read unmapped in each of
 /// [`PT_MISS_SLOTS`] groups of 64 KiB blocks (u64; 0: none since the runtime took it). With the
 /// last address alone, a program that keeps reading where the title has no memory hid every page
@@ -1315,6 +1334,7 @@ impl Spec {
         self.resources.hash(state);
         self.binding_base.hash(state);
         self.probe.hash(state);
+        self.miss_who.hash(state);
         self.dump.hash(state);
         self.force_dispatcher.hash(state);
         self.dispatcher_for_loops.hash(state);
@@ -5064,6 +5084,7 @@ impl Spec {
             resources: Vec::new(),
             binding_base: 0,
             probe: None,
+            miss_who: None,
             dump: None,
             force_dispatcher: false,
             dispatcher_for_loops: false,
@@ -9121,6 +9142,8 @@ impl Spec {
             resources,
             binding_base,
             probe,
+            // (A diagnosis, not kept: the store makes such programs again without it.)
+            miss_who: _,
             dump,
             force_dispatcher,
             dispatcher_for_loops,
@@ -9466,6 +9489,7 @@ impl Spec {
             resources,
             binding_base,
             probe,
+            miss_who: None,
             dump,
             force_dispatcher: f(3),
             dispatcher_for_loops: f(4),

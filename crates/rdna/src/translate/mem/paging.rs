@@ -597,6 +597,39 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
         let k = e(tr.b.select(u64t, None, named, k, none))?;
         let sa = e(tr.b.i_add(u64t, None, fb, k))?;
         let sp = e(tr.b.convert_u_to_ptr(p64, None, sa))?;
+        if let Some(h) = tr.spec.miss_who {
+            // Who asked (`miss_who_word`), stored before the address the runtime takes first:
+            // beside the slot, and beside the last address. A read with no slot (below the
+            // floor) puts it in the word nobody reads.
+            let who = tr.u64c(crate::translate::miss_who_word(h, tr.cur_pc));
+            let lw = tr.u64c(crate::translate::PT_MISS_LAST_WHO);
+            let lw = e(tr.b.i_add(u64t, None, fb, lw))?;
+            let lwp = e(tr.b.convert_u_to_ptr(p64, None, lw))?;
+            let (ma, ops) = aligned(8);
+            ok(tr.b.store(lwp, who, ma, ops))?;
+            let beside = tr.u64c(crate::translate::PT_MISS_WHO - crate::translate::PT_MISSES);
+            let wa = e(tr.b.i_add(u64t, None, sa, beside))?;
+            let wa = e(tr.b.select(u64t, None, named, wa, sa))?;
+            let wp = e(tr.b.convert_u_to_ptr(p64, None, wa))?;
+            let (ma, ops) = aligned(8);
+            ok(tr.b.store(wp, who, ma, ops))?;
+            // The slot held another 64 KiB block: counted (blocks a take cannot name).
+            let (ma, ops) = aligned(8);
+            let old = e(tr.b.load(u64t, None, sp, ma, ops))?;
+            let z = tr.u64c(0);
+            let held = e(tr.b.i_not_equal(boolt, None, old, z))?;
+            let ob = e(tr.b.shift_right_logical(u64t, None, old, sh))?;
+            let gb = e(tr.b.shift_right_logical(u64t, None, guest, sh))?;
+            let other = e(tr.b.i_not_equal(boolt, None, ob, gb))?;
+            let taken = e(tr.b.logical_and(boolt, None, held, other))?;
+            let taken = e(tr.b.logical_and(boolt, None, taken, named))?;
+            let ta = tr.u64c(crate::translate::PT_MISS_TAKEN);
+            let ta = e(tr.b.i_add(u64t, None, fb, ta))?;
+            let tp = e(tr.b.convert_u_to_ptr(p32, None, ta))?;
+            let z32 = tr.u(0);
+            let add = e(tr.b.select(u, None, taken, one, z32))?;
+            e(tr.b.atomic_i_add(u, None, tp, scope, sem, add))?;
+        }
         let (ma, ops) = aligned(8);
         ok(tr.b.store(sp, guest, ma, ops))
     })

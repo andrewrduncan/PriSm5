@@ -812,6 +812,10 @@ impl super::Backend for Vulkan {
         memory.in_system()
     }
 
+    fn own_memory(memory: &crate::gpu::slab::Mem) -> bool {
+        !memory.in_system() && memory.slab().is_none()
+    }
+
     fn destroy_image(image: vk::Image, memory: crate::gpu::slab::Mem) {
         unsafe { crate::gpu::vk::ctx().device.destroy_image(image, None) };
         crate::gpu::slab::free(memory);
@@ -1116,7 +1120,11 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
         // its VkImage behind, and while memory was out every draw sampling a texture not made
         // yet failed again.)
-        let mem = if purpose == super::GuestImageUse::MovedOut { crate::gpu::slab::system_only(req) } else { crate::gpu::slab::alloc(req, requires, prefers, system_first) };
+        let mem = match purpose {
+            super::GuestImageUse::MovedOut => crate::gpu::slab::system_only(req, requires),
+            super::GuestImageUse::Moved => crate::gpu::slab::free_room_only(req),
+            _ => crate::gpu::slab::alloc(req, requires, prefers, system_first, purpose == super::GuestImageUse::Texture),
+        };
         let mem = match mem {
             Ok(m) => m,
             Err(e) => {

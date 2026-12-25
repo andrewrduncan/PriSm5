@@ -870,6 +870,8 @@ struct Dead {
     /// the windows imported again replace them: `revalidate_spans`): not
     /// freed, its generation not set yet.
     held: bool,
+    /// Uploads that may read through it (`reap_dead_spans`).
+    uploads: Option<super::images::Uploads>,
 }
 
 static GRAVEYARD: Mutex<Vec<Dead>> = Mutex::new(Vec::new());
@@ -956,7 +958,7 @@ static BACKLOG_SEEN: Mutex<(u64, Option<std::time::Instant>, Option<std::time::I
 
 /// Dropped imports not freed yet, and the memory heaps' use (the self-play's level log).
 pub fn import_backlog() -> String {
-    format!("{} dropped imports waiting; memory: {}", GRAVEYARD_LEN.load(Ordering::Relaxed), hal::heaps_line())
+    format!("{} dropped imports waiting; dropped images kept for uploads alone, no batch needing them any more: {}; memory: {}", GRAVEYARD_LEN.load(Ordering::Relaxed), HELD_FOR_UPLOADS[0].load(Ordering::Relaxed), hal::heaps_line())
 }
 
 /// Tells (once a minute) which executor's open batch holds dropped imports from being freed,
@@ -1267,6 +1269,11 @@ impl OpenGen {
 /// What a pass over a grave judges its entries by, taken before the grave's lock: an entry may
 /// come in between, dropped under a draw that began after this was taken.
 struct GraveView {
+    /// Uploads whose end `done` tells. Read before `next`: the batches they went with or ahead of
+    /// are among the submissions below `next`.
+    uploads: super::images::Uploads,
+    /// Uploads opened, read after `oldest_open`: those of every recording that ended before.
+    opened: super::images::Uploads,
     /// Every executor's open work began at this generation or later. At most the generation this
     /// was taken at, read first: with nothing open then, an executor may since have opened, looked
     /// an image up and had it buried, at a later one, and that burial waits for the next pass.
@@ -1280,14 +1287,20 @@ impl GraveView {
     fn now() -> GraveView {
         let cutoff = SPAN_GEN.load(Ordering::SeqCst);
         let oldest_open = oldest_open_gen().min(cutoff);
+        let (opened, uploads) = (super::images::Uploads::opened(), super::images::Uploads::settled());
         let next = NEXT_SEQ.load(Ordering::SeqCst);
-        GraveView { oldest_open, next, done: done_seq() }
+        GraveView { uploads, opened, oldest_open, next, done: done_seq() }
     }
 
     /// The last submission that may use what was buried at `generation`, once every batch that may
     /// was submitted.
     fn last_use(&self, generation: u64) -> Option<u64> {
         (self.oldest_open >= generation).then(|| self.next - 1)
+    }
+
+    /// The same for what `uploads` may name too, those opened by its burial.
+    fn last_use_after(&self, generation: u64, uploads: super::images::Uploads) -> Option<u64> {
+        self.last_use(generation).filter(|_| self.uploads.cover(uploads))
     }
 }
 
@@ -1298,7 +1311,18 @@ struct DeadImage {
     img: super::images::Evicted,
     generation: u64,
     seq: Option<u64>,
+    /// The uploads opened when it was buried.
+    uploads: super::images::Uploads,
+    /// The submission it would have been freed after without `uploads`.
+    unheld: Option<u64>,
+    /// An upload's command buffer names it for certain (`bury_copied`), not just perhaps.
+    copied: bool,
 }
+
+/// Images whose last named submission was done while an upload's command buffer that may name them
+/// was not submitted, or not done: freed then until 2026-12-25. All of them, and those an upload's
+/// copy certainly named (`bury_copied`).
+pub static HELD_FOR_UPLOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 static IMAGE_GRAVE: Mutex<Vec<DeadImage>> = Mutex::new(Vec::new());
 static IMAGE_GRAVE_LEN: AtomicU64 = AtomicU64::new(0);
@@ -1306,12 +1330,22 @@ static IMAGE_GRAVE_LEN: AtomicU64 = AtomicU64::new(0);
 /// Images the cache dropped, to destroy once no batch can name them (a
 /// batch can only name images it looked up while it recorded).
 pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
+    bury(v, false);
+}
+
+/// The same for one that uploads recorded just now copy from or into (counted apart, no more).
+pub(crate) fn bury_copied(img: super::images::Evicted) {
+    bury(vec![img], true);
+}
+
+fn bury(v: Vec<super::images::Evicted>, copied: bool) {
     if v.is_empty() {
         return;
     }
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let uploads = super::images::Uploads::opened();
     let mut g = IMAGE_GRAVE.lock();
-    g.extend(v.into_iter().map(|img| DeadImage { img, generation, seq: None }));
+    g.extend(v.into_iter().map(|img| DeadImage { img, generation, seq: None, uploads, unheld: None, copied }));
     IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
 }
 
@@ -1320,18 +1354,21 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
 /// then done). The image cache's parked textures turn volatile only past it (`DS_PURGEABLE`).
 pub(crate) struct QuietTicket {
     generation: u64,
+    /// As `DeadImage::uploads`.
+    uploads: super::images::Uploads,
     seq: Option<u64>,
 }
 
 pub(crate) fn quiet_ticket() -> QuietTicket {
-    QuietTicket { generation: SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1, seq: None }
+    QuietTicket { generation: SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1, uploads: super::images::Uploads::opened(), seq: None }
 }
 
 /// Whether `t`'s images can no longer be named by any batch (false after a device loss).
 pub(crate) fn quiet_done(t: &mut QuietTicket) -> bool {
     if t.seq.is_none() {
         let oldest_open = EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX);
-        if oldest_open >= t.generation {
+        // (The uploads before the number, as `GraveView::now`.)
+        if oldest_open >= t.generation && super::images::Uploads::settled().cover(t.uploads) {
             t.seq = Some(NEXT_SEQ.load(Ordering::SeqCst) - 1);
         }
     }
@@ -1354,7 +1391,15 @@ fn reap_dead_images() {
         while i < g.len() {
             let d = &mut g[i];
             if d.seq.is_none() {
-                d.seq = at.last_use(d.generation);
+                d.seq = at.last_use_after(d.generation, d.uploads);
+                if d.seq.is_none() && d.unheld != Some(u64::MAX) {
+                    d.unheld = d.unheld.or_else(|| at.last_use(d.generation));
+                    if matches!(d.unheld, Some(s) if at.done >= s) {
+                        HELD_FOR_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+                        HELD_FOR_UPLOADS[1].fetch_add(d.copied as u64, Ordering::Relaxed);
+                        d.unheld = Some(u64::MAX);
+                    }
+                }
             }
             if matches!(d.seq, Some(s) if at.done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
                 let d = g.swap_remove(i);
@@ -1374,6 +1419,13 @@ fn reap_dead_images() {
         }
         <hal::B as hal::Backend>::destroy_image(img.image, img.mem);
     }
+}
+
+/// A pass of the reaper: the images left in the grave.
+#[cfg(test)]
+pub(crate) fn reap_images_now() -> usize {
+    reap_dead_images();
+    IMAGE_GRAVE.lock().len()
 }
 
 /// The most image memory one reaper pass frees (`reap_dead_images`), bytes.
@@ -1396,7 +1448,12 @@ fn reap_dead_spans() {
         while i < g.len() {
             let d = &mut g[i];
             if !d.held && d.seq.is_none() {
-                d.seq = at.last_use(d.generation);
+                // (The untiling reads guest memory through imports in submissions of its own: those
+                // opened once every recording that may have named this one had ended.)
+                if d.uploads.is_none() && at.last_use(d.generation).is_some() {
+                    d.uploads = Some(at.opened);
+                }
+                d.seq = d.uploads.and_then(|u| at.last_use_after(d.generation, super::images::Uploads { batched: 0, ..u }));
             }
             if !d.held && d.seq.is_some_and(|s| at.done >= s) && !DEVICE_LOST.load(Ordering::Relaxed) {
                 out.push(g.swap_remove(i).span);
@@ -3040,7 +3097,7 @@ fn revalidate_spans() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, held: true }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -3194,7 +3251,7 @@ fn rejoin_pieces() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, held: true }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -4601,6 +4658,18 @@ pub(crate) fn buried_images() -> usize {
     IMAGE_GRAVE.lock().len()
 }
 
+/// A number for now: a batch open at this moment, of any executor, began before it
+/// (`none_open_since`).
+pub(crate) fn batches_now() -> u64 {
+    SPAN_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Whether every batch open when `batches_now` gave `n` has been submitted since.
+pub(crate) fn none_open_since(n: u64) -> bool {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    oldest_open_gen() >= n
+}
+
 /// Whether no executor has a batch open or closed and not submitted, asked as
 /// `no_batch_names_images` is, for an image no submitted batch still in flight uses.
 pub(crate) fn no_batch_open() -> bool {
@@ -5013,7 +5082,7 @@ fn evict_cold_imports() {
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, held: true }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -5522,7 +5591,7 @@ fn retire_contained(mut g: parking_lot::RwLockWriteGuard<'static, Vec<Span>>, me
         gy.extend(dead.into_iter().map(|mut span| {
             span.valid = false;
             hal::note_gpu_dropped(span.buffer);
-            Dead { span, generation: u64::MAX, seq: None, held: true }
+            Dead { span, generation: u64::MAX, seq: None, uploads: None, held: true }
         }));
         GRAVEYARD_LEN.store(gy.len() as u64, Ordering::Release);
     }
@@ -7616,7 +7685,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     };
     // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
     // which `on_c` implies, still by themselves: `images::uploads_for`.)
-    let uploads = super::images::uploads_for(seq);
+    let uploads = super::images::uploads_for(seq, !on_c);
     note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
@@ -8352,7 +8421,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
-            let uploads = super::images::uploads_for(specs[j - 1].0);
+            let uploads = super::images::uploads_for(specs[j - 1].0, true);
             note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
@@ -8389,7 +8458,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         };
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
-        let uploads = super::images::uploads_for(specs[j - 1].0);
+        let uploads = super::images::uploads_for(specs[j - 1].0, true);
         note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {
@@ -27017,24 +27086,21 @@ impl Exec {
             // memory instead of guest memory (256).
             let small = sh.range < 256 << 10;
             let merge = if small && skip & 128 != 0 { None } else { merge };
-            let dst = match (scratch_buffer(), host_scratch()) {
-                (Some(sb), _) if small && skip & 256 != 0 => (sb, 0),
-                (_, Some(hb)) if small && skip & 2048 != 0 => (hb, 0),
-                _ => match (imported_scratch(), imported_spread()) {
-                    (Some(ib), _) if small && skip & 4096 != 0 => (ib, 0),
-                    (_, Some(ib)) if small && skip & 8192 != 0 => (ib, (sh.guest % (SPREAD_BYTES - (256 << 10))) & !255),
-                    _ => (sh.host, sh.host_off),
-                },
-            };
+            // (Each of these buffers is made only once its switch asks for it: the
+            // first alone is 256 MiB of video memory.)
+            let asked = |bit: u64| small && skip & bit != 0;
+            let spread = || imported_spread().map(|ib| (ib, (sh.guest % (SPREAD_BYTES - (256 << 10))) & !255));
+            let dst = None
+                .or_else(|| asked(256).then(scratch_buffer).flatten().map(|b| (b, 0)))
+                .or_else(|| asked(2048).then(host_scratch).flatten().map(|b| (b, 0)))
+                .or_else(|| asked(4096).then(imported_scratch).flatten().map(|b| (b, 0)))
+                .or_else(|| asked(8192).then(spread).flatten())
+                .unwrap_or((sh.host, sh.host_off));
             // Diagnosis (`tune skip_copies`, guest memory merged as always):
             // windows under 256 KiB merged a second time into guest memory
             // (32768) or into the spread scratch (65536): what a merge's
             // stores cost without changing what later work reads.
-            let again = match imported_spread() {
-                Some(ib) if small && skip & 65536 != 0 => Some((ib, (sh.guest % (SPREAD_BYTES - (256 << 10))) & !255)),
-                _ if small && skip & 32768 != 0 => Some(dst),
-                _ => None,
-            };
+            let again = asked(65536).then(spread).flatten().or_else(|| asked(32768).then_some(dst));
             for dst in std::iter::once(dst).chain(again) {
                 match merge {
                     Some(m) => {
@@ -32672,18 +32738,33 @@ mod open_gen_tests {
         assert_eq!(at.last_use(named), None, "the draw under way names it");
         // With nothing open, what was buried before settles, and only the cap keeps the other back.
         let cutoff = named - 1;
-        let at = GraveView { oldest_open: u64::MAX.min(cutoff), next: 9, done: 8 };
+        let at = GraveView { uploads: Default::default(), opened: Default::default(), oldest_open: u64::MAX.min(cutoff), next: 9, done: 8 };
         assert_eq!(at.last_use(old), Some(8));
         assert_eq!(at.last_use(named), None);
         assert_eq!(GraveView { oldest_open: u64::MAX, ..at }.last_use(named), Some(8), "as it was taken before");
         // The next pass: held by the draw, then by the batch it submitted.
-        let view = |next| GraveView { oldest_open: e.shared.load(Ordering::SeqCst).min(SPAN_GEN.load(Ordering::SeqCst)), next, done: 8 };
+        let view = |next| GraveView { uploads: Default::default(), opened: Default::default(), oldest_open: e.shared.load(Ordering::SeqCst).min(SPAN_GEN.load(Ordering::SeqCst)), next, done: 8 };
         assert_eq!(view(9).last_use(named), None);
         e.none_left();
         assert_eq!(view(10).last_use(named), None, "the draw goes on");
         e.work_ends(outer, true);
-        let view = GraveView { oldest_open: e.shared.load(Ordering::SeqCst).min(SPAN_GEN.load(Ordering::SeqCst)), next: 10, done: 8 };
+        let view = GraveView { uploads: Default::default(), opened: Default::default(), oldest_open: e.shared.load(Ordering::SeqCst).min(SPAN_GEN.load(Ordering::SeqCst)), next: 10, done: 8 };
         assert_eq!(view.last_use(named), Some(9), "its own batch's, not the one before");
+    }
+
+    /// What an upload may name that is not submitted, or not done, stays with every batch submitted
+    /// done and nothing recording: a batched one is submitted only with a later batch, the
+    /// untiling's have no number of their own.
+    #[test]
+    fn what_uploads_name_waits_for_them() {
+        use super::super::images::Uploads;
+        let named = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let view = |batched, own, next| GraveView { uploads: Uploads { batched, own }, opened: Uploads { batched: 9, own: 9 }, oldest_open: u64::MAX, next, done: 8 };
+        let by = Uploads { batched: 4, own: 2 };
+        assert_eq!(view(3, 2, 9).last_use(named), Some(8), "the batches alone would let it go");
+        assert_eq!(view(3, 2, 9).last_use_after(named, by), None, "a batched one is open, or not done");
+        assert_eq!(view(4, 1, 9).last_use_after(named, by), None, "one of the untiling's is not done");
+        assert_eq!(view(4, 2, 10).last_use_after(named, by), Some(9), "they went ahead of batch 9: after that");
     }
 
     /// `reap_dead_images`'s rule: every executor's open work began after the burial.
