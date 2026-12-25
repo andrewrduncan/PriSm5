@@ -74,8 +74,21 @@ pub static VIDEO_MEMORY_LIMIT: Setting = Setting {
     systems: &["windows", "linux"],
 };
 
+/// What a draw does whose shaders are not compiled yet (the runtime's switch `async_gfx`, which
+/// reads the choice by this id): wait for them (whole pictures, a stall the first time a scene is
+/// seen), or be left out until they are (#42: a player's jersey and shoes missing for two frames
+/// at a camera cut).
+pub static ASYNC_GFX: Setting = Setting {
+    id: "async_gfx",
+    name: "Shaders still compiling",
+    about: "Skipping what is not compiled yet stalls less, but parts of people or scenes can be missing for a moment.",
+    choices: &[Choice { key: "0", label: "Wait (whole picture)" }, Choice { key: "1", label: "Skip (fewer stalls)" }],
+    automatic: "0",
+    systems: &["windows", "linux"],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {
