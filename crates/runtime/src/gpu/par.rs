@@ -958,18 +958,8 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         if run.steal && !left.settle(w, run, name, false) {
             return;
         }
-        if run.cancelled.load(Ordering::SeqCst) {
-            // (Cancelled since the look above: nothing left here may outlive the run.)
-            left.settle(w, run, name, true);
-            return;
-        }
-        let i = run.next.fetch_add(1, Ordering::AcqRel);
-        let Some((state, from, to)) = run.chunks.get(i) else {
-            if run.steal {
-                left.settle(w, run, name, true);
-            }
-            return;
-        };
+        let Some(i) = left.next(w, run, name) else { return };
+        let (state, from, to) = &run.chunks[i];
         let recording = enter(run.id, i);
         let Some(state) = state.lock().take() else {
             left.settle(w, run, name, true);
@@ -1149,6 +1139,19 @@ impl LeftChunks {
             STEAL[0].fetch_add(1, Ordering::Relaxed);
         }
         self.q.push_back(Left { i, exec, stopped, failed, start, end, costs, at: run.born.elapsed().as_nanos() as u64 });
+    }
+
+    /// The next chunk of `run` for this worker. None: the run was cancelled (perhaps only since
+    /// `settle` looked) or has no more, and nothing is left here: nothing may outlive the run.
+    fn next(&mut self, w: &Worker, run: &Run, name: &str) -> Option<usize> {
+        if !run.cancelled.load(Ordering::SeqCst) {
+            let i = run.next.fetch_add(1, Ordering::AcqRel);
+            if i < run.chunks.len() {
+                return Some(i);
+            }
+        }
+        self.settle(w, run, name, true);
+        None
     }
 
     /// Submits, in order, the chunks whose turn came (`all`: every one, waiting for each turn).
@@ -1500,6 +1503,25 @@ mod lap_tests {
         assert_eq!((most_of(8, false, 24, 1), most_of(8, false, 3, 1), most_of(8, false, 1000, 1)), (25, 9, 65));
         // Compute queues' runs are left as they are.
         assert_eq!(most_of(4, true, 24, 1), 5);
+    }
+
+    #[test]
+    fn a_run_cancelled_after_the_look_at_the_turn_leaves_no_chunk_behind() {
+        let mut cp = Cp::new("test-left", false);
+        let chunk = |cp: &Cp| (Box::new(cp.chunk_state()), Place::default(), Place::default());
+        let run = Run::new(vec![chunk(&cp), chunk(&cp), chunk(&cp)]);
+        run.next.store(2, Ordering::SeqCst);
+        // Chunk 1 is recorded, chunk 0's worker has not posted: it stays.
+        let mut left = LeftChunks::default();
+        let start = Box::new(cp.chunk_state());
+        left.push(&run, 1, &mut cp, 0, None, false, start);
+        let w = Worker { idx: 0, cp: Mutex::new(cp), job: Default::default(), has_job: AtomicBool::new(false), wake: Default::default() };
+        assert!(left.settle(&w, &run, "test", false));
+        assert_eq!(left.q.len(), 1);
+        // Cancelled now, before the next chunk is taken: none is, and nothing stays.
+        run.cancelled.store(true, Ordering::SeqCst);
+        assert_eq!(left.next(&w, &run, "test"), None);
+        assert_eq!((left.q.len(), run.next.load(Ordering::SeqCst)), (0, 2));
     }
 
     #[test]
