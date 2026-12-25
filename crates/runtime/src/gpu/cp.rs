@@ -975,10 +975,11 @@ const RESPLITS_MAX: u8 = 3;
 
 /// `tune par_resplit`: [rests planned again, alone after `RESPLITS_MAX`, alone at the same packet
 /// again, overwrite stops marked before the split, marked since, images settled before a split,
-/// commands planned again, commands of cancelled chunks thrown away, the frame of the first]; and
+/// commands planned again, commands of cancelled chunks thrown away, the frame of the first, ns the
+/// settles took]; and
 /// the overwrite stops by the marking thread's class (graphics, its workers, compute queues,
 /// other).
-static RESPLIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static RESPLIT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 static RESPLIT_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The runs' status line's part for `tune par_resplit` (empty while no chunk stopped at an
@@ -990,7 +991,7 @@ fn resplit_part() -> String {
         return String::new();
     }
     let flips = super::FRAMES.load(Ordering::Relaxed).saturating_sub(v[8]).max(1) as f64;
-    format!("; overwrite stops: marked before the split {}, since {} (by graphics {}, its workers {}, compute {}, other {}); rests planned again (tune par_resplit {}) {}, alone after {RESPLITS_MAX} plans {}, alone at the same packet {}, images settled before a split {}; commands planned again {} ({:.1} a flip), thrown away with cancelled chunks {} ({:.1} a flip)", v[3], v[4], by[0], by[1], by[2], by[3], super::tune::par_resplit(), v[0], v[1], v[2], v[5], v[6], v[6] as f64 / flips, v[7], v[7] as f64 / flips)
+    format!("; overwrite stops: marked before the split {}, since {} (by graphics {}, its workers {}, compute {}, other {}); rests planned again (tune par_resplit {}) {}, alone after {RESPLITS_MAX} plans {}, alone at the same packet {}, images settled before a split {} ({:.1} ms); commands planned again {} ({:.1} a flip), thrown away with cancelled chunks {} ({:.1} a flip)", v[3], v[4], by[0], by[1], by[2], by[3], super::tune::par_resplit(), v[0], v[1], v[2], v[5], v[9] as f64 / 1e6, v[6], v[6] as f64 / flips, v[7], v[7] as f64 / flips)
 }
 
 /// Whether a stop at `at` in frame `frame` plans the rest again (`tune par_resplit` bit 1): not
@@ -5619,7 +5620,9 @@ impl Cp {
         // their marks stand; one a chunk marks after this stops it as before.)
         if let Some(r) = resplit.as_ref().filter(|r| !r.keys.is_empty()) {
             if let Some(e) = self.exec.as_mut() {
+                let t = std::time::Instant::now();
                 e.resolve_overwrites(&r.keys);
+                RESPLIT[9].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 RESPLIT[5].fetch_add(r.keys.len() as u64, Ordering::Relaxed);
             }
         }
