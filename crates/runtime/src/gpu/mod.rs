@@ -309,8 +309,8 @@ pub mod tune {
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
         Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 256, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1014,13 +1014,15 @@ pub mod tune {
     }
 
     /// Batch-start copies into blocks of one supply of video memory, given back after their batch's
-    /// fence (`copysupply`), in place of a segment per batch slot. Off by default (A/B).
+    /// fence (`copysupply`), in place of a segment per batch slot. On by default since 2026-12-25
+    /// (NBA on the PC: ~1 GB less video memory, pictures clean); 0: a segment per slot as before.
     #[inline]
     pub fn copy_blocks() -> bool {
         get(COPY_BLOCKS) != 0
     }
 
-    /// The most video memory the batch-start copies' supply takes (`copysupply`), MiB.
+    /// The most video memory the batch-start copies' supply takes (`copysupply`), MiB (384 since
+    /// 2026-12-25: NBA's evo boot peaked at 260 with 256).
     #[inline]
     pub fn copy_blocks_mib() -> u64 {
         get(COPY_BLOCKS_MIB)

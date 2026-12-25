@@ -14,6 +14,14 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 const PIECE: u64 = 32 << 20;
+/// A piece more is made ahead once less than this is left (half a piece: NBA's boot took the
+/// last quarter faster than one submission could add a piece, 1,825 copies refused in 15 s).
+const AHEAD: u64 = PIECE / 2;
+
+/// Whether `left` free bytes in all pieces want a piece more made ahead.
+fn wants_piece(left: u64) -> bool {
+    left < AHEAD
+}
 /// Ranges begin at multiples of this (more than any copy's alignment).
 const STEP: u64 = 64 << 10;
 /// What a batch takes at the least: most batches' copies fit (`Exec::pre_block`).
@@ -61,7 +69,7 @@ pub(super) fn top_up() {
     {
         let mut g = PIECES.lock();
         reclaim(&mut g, timeline_done);
-        if g.iter().map(|p| p.room.free()).sum::<u64>() >= PIECE / 4 || COUNTS[0].load(Relaxed) >= most_pieces() {
+        if !wants_piece(g.iter().map(|p| p.room.free()).sum::<u64>()) || COUNTS[0].load(Relaxed) >= most_pieces() {
             return;
         }
     }
@@ -120,9 +128,9 @@ pub(super) fn take(size: u64) -> Option<(hal::Buffer, Range)> {
     if got.is_none() && reclaim(&mut g, timeline_done) > 0 {
         got = g.iter_mut().enumerate().find_map(|(i, p)| p.room.take(size).map(|r| (i, r)));
     }
-    // (Under a quarter of a piece left after it: the next submission makes one.)
+    // (Under half a piece left after it: the next submission makes one.)
     let left: u64 = g.iter().map(|p| p.room.free()).sum();
-    if left < PIECE / 4 {
+    if wants_piece(left) {
         LOW.store(true, Relaxed);
     }
     let Some((i, (at, n))) = got else {
@@ -191,6 +199,12 @@ mod tests {
         assert_eq!(g[0].room.free(), PIECE - n);
         assert_eq!(reclaim(&mut g, |c, s| mine(c, s)), 1);
         assert_eq!(g[0].room.free(), PIECE);
+    }
+
+    #[test]
+    fn a_piece_is_made_ahead_at_half_a_piece_left() {
+        assert!(wants_piece(0) && wants_piece(PIECE / 2 - STEP));
+        assert!(!wants_piece(PIECE / 2) && !wants_piece(PIECE));
     }
 
     #[test]
