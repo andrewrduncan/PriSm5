@@ -2001,6 +2001,29 @@ pub fn in_slot(a: u64) -> bool {
     !holds(a) && slot_live(a)
 }
 
+/// Why guest [base, base+size) would not be read from slots now, without giving any (diagnosis,
+/// the same checks as `slot_range` in its order): None, it would be or may be.
+pub fn slot_refusal(base: u64, size: u64) -> Option<&'static str> {
+    if size == 0 || !slots_on() || !super::tune::slots_read() {
+        return Some("slots off");
+    }
+    let end = base.saturating_add(size);
+    let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
+    if c1 >= GUEST_CHUNKS || holds(base) || holds(end - 1) || base < MIRROR_END && end > MIRROR_BASE {
+        return Some("in or beside the mirror's span, or past its chunks");
+    }
+    if c1 > c0 + 1 {
+        return Some("over more than two chunks");
+    }
+    if [c0, c1].iter().any(|&c| SLOT_OF[c].load(Ordering::Acquire) & SLOT_OUT != 0) {
+        return Some("a chunk thrown out");
+    }
+    if mib_out(base, end) {
+        return Some("a MiB of it written (marked out, never taken back)");
+    }
+    None
+}
+
 /// Read-only guest [base, base+size) outside the span placed in slots, one piece in the mirror:
 /// its chunks' slots, given now where they have none (two chunks: two neighbouring slots, both new
 /// or both kept). False: slots off, part of it in the span, a chunk thrown out, no room.
