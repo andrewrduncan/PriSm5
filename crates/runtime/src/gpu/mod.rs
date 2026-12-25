@@ -12,6 +12,7 @@
 
 pub mod cpu_profile;
 pub mod record_opts;
+mod relink;
 pub mod capture;
 pub mod nan_probe;
 pub mod planes;
