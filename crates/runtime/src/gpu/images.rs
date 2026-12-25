@@ -5633,11 +5633,6 @@ pub fn maybe_evict() {
     super::exec::bury_images(out.0);
 }
 
-/// Textures long unused leave the cache whatever the room (`DS_IMAGE_AGE_S`: their age in seconds,
-/// at most 590, 0: never; by default `AGE_SECS`, with under half the budget used `AGE_SECS_ROOMY` on Linux and never elsewhere): they are
-/// copies of guest memory, uploaded again at their next use. And textures in system memory while
-/// the GTT alone is short (`vk::gtt_short`), the longest unused first. Every `AGE_EVERY_MS`, at
-/// most `AGE_PASS` bytes.
 /// `tune old_drop`: one slice of the cache a flip (`Images::old_drop_slice`), when the cache's lock
 /// is free; the images let go are buried (destroyed once no open batch can name them).
 fn old_drop_tick(frame: u64, over_mark: bool) {
@@ -5652,6 +5647,11 @@ fn old_drop_tick(frame: u64, over_mark: bool) {
     super::exec::bury_images(out);
 }
 
+/// Textures long unused leave the cache whatever the room (`DS_IMAGE_AGE_S`: their age in seconds,
+/// at most 590, 0: never; by default `AGE_SECS`, with under half the budget used `AGE_SECS_ROOMY` on Linux and never elsewhere): they are
+/// copies of guest memory, uploaded again at their next use. And textures in system memory while
+/// the GTT alone is short (`vk::gtt_short`), the longest unused first. Every `AGE_EVERY_MS`, at
+/// most `AGE_PASS` bytes.
 fn age_out(frame: u64, ms: u64, filling: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5729,7 +5729,7 @@ struct OldFacts {
     kind: Option<OldKind>,
 }
 
-/// `tune old_drop`'s ages in flips: written since upload (rule 2), as uploaded (rule 3), as
+/// `tune old_drop`'s ages in flips: memory unmapped or remapped, or written since upload (rules 1, 2), as uploaded (rule 3), as
 /// uploaded with video memory over the mark (half the budget).
 #[derive(Clone, Copy)]
 struct OldLimits {
@@ -5828,12 +5828,17 @@ fn card_watch(base: u64, bytes: u64, last_use: u64, frame: u64, kind: Option<Old
 
 /// `tune old_drop`: keys of the cache still to be looked at this sweep.
 static OLD_CURSOR: parking_lot::Mutex<Vec<ImageKey>> = parking_lot::Mutex::new(Vec::new());
+/// `tune old_drop`: the longest slice (verdicts and drops), microseconds.
+pub static OLD_SLICE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// `tune old_drop`: keys looked at a flip.
 const OLD_SLICE: usize = 300;
 /// `tune old_drop`: the textures it let go in the last `AGAIN_SECS`: when, and by which rule.
-static OLD_GONE: parking_lot::Mutex<Option<std::collections::HashMap<ImageKey, (std::time::Instant, u8)>>> = parking_lot::Mutex::new(None);
+static OLD_GONE: parking_lot::Mutex<Option<std::collections::HashMap<ImageKey, (std::time::Instant, u8, Option<(u64, u64, [u64; SLICES])>)>>> = parking_lot::Mutex::new(None);
 /// `tune old_drop`, by rule: [dropped, bytes].
 pub static OLD_DROPPED: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+/// `tune old_drop`, by rule: of those made again within the longest of `AGAIN_SECS`, with the
+/// same guest bytes as at their upload (sampled hashes): [count, bytes].
+pub static OLD_SAME: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
 /// `tune old_drop`, by rule and `AGAIN_SECS`: [made again, bytes].
 pub static OLD_AGAIN: [[[std::sync::atomic::AtomicU64; 2]; 3]; 3] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3] }; 3];
 
@@ -5846,13 +5851,13 @@ fn old_drop_part() -> String {
         .enumerate()
         .map(|(r, name)| {
             let again: Vec<String> = AGAIN_SECS.iter().zip(&OLD_AGAIN[r]).map(|(s, c)| format!("{s} s {} ({} MiB)", c[0].load(Relaxed), c[1].load(Relaxed) >> 20)).collect();
-            format!("{name}: {} ({} MiB), made again within {}", OLD_DROPPED[r][0].load(Relaxed), OLD_DROPPED[r][1].load(Relaxed) >> 20, again.join(", "))
+            format!("{name}: {} ({} MiB), made again within {}, {} of them ({} MiB) with the same bytes", OLD_DROPPED[r][0].load(Relaxed), OLD_DROPPED[r][1].load(Relaxed) >> 20, again.join(", "), OLD_SAME[r][0].load(Relaxed), OLD_SAME[r][1].load(Relaxed) >> 20)
         })
         .collect();
     let c = |i: usize| (CARD_BACK[i][0].load(Relaxed), CARD_BACK[i][1].load(Relaxed) >> 20);
     format!(
-        "; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget): {}; GPU-written images with their memory unmapped, unused l2 (rule 4, counted, not dropped): {:?} (count, MiB), back within 10 s {:?}, 30 s {:?}, 60 s {:?}, not back after 60 s {:?}",
-        super::tune::old_drop(), super::tune::old_drop_l1(), super::tune::old_drop_l2(), super::tune::old_drop_l2_over(), v.join("; "), c(0), c(1), c(2), c(3), c(4)
+        "; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget, at most {} MiB a flip; longest slice {} us): {}; GPU-written images with their memory unmapped, unused l2 (rule 4, counted, not dropped): {:?} (count, MiB), back within 10 s {:?}, 30 s {:?}, 60 s {:?}, not back after 60 s {:?}",
+        super::tune::old_drop(), super::tune::old_drop_l1(), super::tune::old_drop_l2(), super::tune::old_drop_l2_over(), super::tune::old_drop_cap_mib(), OLD_SLICE_US.load(Relaxed), v.join("; "), c(0), c(1), c(2), c(3), c(4)
     )
 }
 
@@ -11960,10 +11965,15 @@ impl Images {
             AGED[5].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
         }
         if let Ok((_, _, bytes)) = &r {
-            if let Some((at, rule)) = OLD_GONE.lock().as_mut().and_then(|m| m.remove(&key)) {
+            if let Some((at, rule, sums)) = OLD_GONE.lock().as_mut().and_then(|m| m.remove(&key)) {
                 if let Some(c) = again_class(at.elapsed().as_secs()) {
                     OLD_AGAIN[rule as usize][c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     OLD_AGAIN[rule as usize][c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+                    // (Its guest bytes as at its upload: the drop bought nothing.)
+                    if sums.is_some_and(|(b, n, h)| crate::mem::host_readable(b, n) && all_hashes(b, n) == h) {
+                        OLD_SAME[rule as usize][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        OLD_SAME[rule as usize][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -19237,7 +19247,6 @@ impl Images {
         self.map.len()
     }
 
-    /// One status line (hang reports).
     /// `tune image_ages` (Andrew's rule: a 16 GB card never full): the cached images' MiB by kind
     /// and by last use. Kinds: GPU-written (guest memory does not hold them), in system memory,
     /// and textures in video memory whose guest memory is unmapped now, remapped without a hash
@@ -19287,9 +19296,14 @@ impl Images {
         };
         // (Block views and the textures they are views of, or may become: their use is the view's.)
         let tied: std::collections::HashSet<ImageKey> = self.placed.iter().flat_map(|(k, p)| [*k, p.0]).chain(self.copied.iter().flat_map(|(k, c)| [*k, c.into])).collect();
+        let t0 = std::time::Instant::now();
+        let now = t0;
+        // The verdicts under the mapping table's lock (`try_mapping_read` is exclusive), the drops
+        // after it is released (each unwatches its region, binds memory).
+        // (Each with its guest range and its upload's hashes: made again with the same bytes, it
+        // was dropped for nothing.)
+        let mut chosen: Vec<(ImageKey, usize, Option<(u64, u64, [u64; SLICES])>)> = Vec::new();
         let m = crate::mem::try_mapping_read();
-        let mut out = Vec::new();
-        let now = std::time::Instant::now();
         for k in keys {
             let Some(i) = self.map.get(&k) else { continue };
             let facts = OldFacts {
@@ -19302,23 +19316,38 @@ impl Images {
             if facts.gpu_owned {
                 card_watch(k.base, i.bytes, facts.last_use, frame, facts.kind, limits.l2, now);
             }
-            let Some(rule) = old_verdict(&facts, frame, mode, over_mark, limits) else { continue };
+            if let Some(rule) = old_verdict(&facts, frame, mode, over_mark, limits) {
+                let len = i.layout.and_then(|t| guest_size(&t)).unwrap_or(0);
+                chosen.push((k, rule, i.hashes.filter(|_| len > 0).map(|h| (k.base, len, h))));
+            }
+        }
+        drop(m);
+        // (At most `old_drop_cap_mib` a flip; the rest are found again in a later sweep.)
+        let cap = super::tune::old_drop_cap_mib() << 20;
+        let (mut out, mut freed) = (Vec::new(), 0u64);
+        for (k, rule, sums) in chosen {
+            if freed >= cap {
+                break;
+            }
             if let Some((e, bytes, _)) = self.drop_image(&k) {
+                freed += bytes;
                 OLD_DROPPED[rule][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 OLD_DROPPED[rule][1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 let mut g = OLD_GONE.lock();
                 let m = g.get_or_insert_with(Default::default);
                 // (Forgotten past the longest of `AGAIN_SECS`.)
                 if m.len() > 4096 {
-                    m.retain(|_, (at, _)| again_class(at.elapsed().as_secs()).is_some());
+                    m.retain(|_, (at, _, _)| again_class(at.elapsed().as_secs()).is_some());
                 }
-                m.insert(k, (now, rule as u8));
+                m.insert(k, (now, rule as u8, sums));
                 out.push(e);
             }
         }
+        OLD_SLICE_US.fetch_max(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         out
     }
 
+    /// One status line (hang reports).
     pub fn status(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
         let ages = if super::tune::image_ages() { self.age_census() } else { String::new() };

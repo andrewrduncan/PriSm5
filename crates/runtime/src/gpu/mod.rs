@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 248] = [
+    static ALL: [Tunable; 249] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -300,6 +300,7 @@ pub mod tune {
         Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -829,6 +830,7 @@ pub mod tune {
     const OLD_DROP_L1: usize = 245;
     const OLD_DROP_L2: usize = 246;
     const OLD_DROP_L2_OVER: usize = 247;
+    const OLD_DROP_CAP_MIB: usize = 248;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -915,7 +917,8 @@ pub mod tune {
         get(OLD_DROP)
     }
 
-    /// `old_drop`'s age for textures written since their upload, seconds.
+    /// `old_drop`'s age for textures whose guest memory is unmapped or remapped, or that were
+    /// written since their upload, seconds.
     pub fn old_drop_l1() -> u64 {
         get(OLD_DROP_L1)
     }
@@ -928,6 +931,11 @@ pub mod tune {
     /// `old_drop` 2's age for textures as uploaded with video memory over half the budget, seconds.
     pub fn old_drop_l2_over() -> u64 {
         get(OLD_DROP_L2_OVER)
+    }
+
+    /// `old_drop`: at most this many MiB of textures dropped a flip.
+    pub fn old_drop_cap_mib() -> u64 {
+        get(OLD_DROP_CAP_MIB)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1278,6 +1286,7 @@ pub mod tune {
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
+        assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
     }
 
     #[cfg(test)]
