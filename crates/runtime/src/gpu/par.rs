@@ -957,6 +957,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         lap(2, &mut t);
+        super::cp::note_chunk_time((t - run.born).as_nanos() as u64 - began);
         run.laps.chunk(i, began, (t - run.born).as_nanos() as u64, cp.chunk_costs.as_deref().unwrap_or_default(), run.held);
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);

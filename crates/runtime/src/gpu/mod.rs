@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 268] = [
+    static ALL: [Tunable; 269] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,6 +320,7 @@ pub mod tune {
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "even_split", env: "DS_EVEN_SPLIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -607,6 +608,11 @@ pub mod tune {
     #[inline]
     pub fn single_clears() -> u64 {
         get(SINGLE_CLEARS)
+    }
+
+    /// A parallel run's chunks at measured costs: a dear command takes no share of the rest (`cp::even_firsts`).
+    pub fn even_split() -> bool {
+        get(EVEN_SPLIT) != 0
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -907,6 +913,7 @@ pub mod tune {
     const TEX_LARGE: usize = 265;
     const FILL_FORMATS: usize = 266;
     const SINGLE_CLEARS: usize = 267;
+    const EVEN_SPLIT: usize = 268;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1531,6 +1538,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[EVEN_SPLIT].name, "even_split");
     }
 
     #[cfg(test)]
@@ -4957,6 +4965,7 @@ pub fn status_ex(with_stacks: bool) -> String {
         )
     ));
     s.push_str(&cp::shared_line());
+    s.push_str(&cp::even_line());
     s.push_str(&format!(
         "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
         cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))
