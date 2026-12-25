@@ -5422,7 +5422,11 @@ pub fn maybe_evict() {
                 }
             }
             let out = g.as_mut().map_or(Vec::new(), |im| im.retire(frame));
+            let detile = g.as_mut().and_then(|im| im.detile_aged());
             drop(g);
+            if let Some((b, m)) = detile {
+                hal::free_buffer(b, m);
+            }
             super::exec::bury_images(out);
         }
     }
@@ -6324,6 +6328,25 @@ fn gpu_detile_check() -> bool {
 /// up to DETILE_INFLIGHT bytes of such buffers.
 const DETILE_KEEP: u64 = 128 << 20;
 const DETILE_POOL: u64 = 256 << 20;
+/// How long such a buffer is kept with no upload taking it: loading takes them again and again, a
+/// scene that stands holds none.
+const DETILE_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Kept buffers given back after DETILE_KEPT, and the bytes kept now.
+static DETILE_AGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DETILE_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The kept buffer to give back next: the one unused longest, if for DETILE_KEPT.
+fn detile_unused(unused_for: impl Iterator<Item = std::time::Duration>) -> Option<usize> {
+    unused_for.enumerate().max_by_key(|&(_, d)| d).filter(|&(_, d)| d >= DETILE_KEPT).map(|(i, _)| i)
+}
+
+#[test]
+fn an_untiling_buffer_goes_once_nothing_took_it_for_a_while() {
+    let s = std::time::Duration::from_millis;
+    assert_eq!(detile_unused([].into_iter()), None);
+    assert_eq!(detile_unused([s(0), s(1999)].into_iter()), None);
+    assert_eq!(detile_unused([s(100), s(2500), s(2000)].into_iter()), Some(1));
+}
 const DETILE_INFLIGHT: u64 = 512 << 20;
 
 pub struct DetilePipe {
@@ -6572,7 +6595,8 @@ pub struct Images {
     spare_cmds: Vec<(hal::CmdBuffer, hal::Fence, hal::QueryPool)>,
     /// GPU detiling's video-memory buffers not in use: (buffer, memory,
     /// capacity).
-    detile_free: Vec<(hal::Buffer, hal::Memory, u64)>,
+    /// (With the time each was given back.)
+    detile_free: Vec<(hal::Buffer, hal::Memory, u64, std::time::Instant)>,
     /// GPU detiling's transfers on the copy queue: its command pool (made
     /// on first use), spare command buffers, and the timeline its copies
     /// signal with `copy_value` (the main queue's part waits on it).
@@ -12668,7 +12692,9 @@ impl Images {
     /// powers of two up to DETILE_KEEP; larger ones exact and not kept).
     fn detile_take(&mut self, size: u64) -> Result<(hal::Buffer, hal::Memory, u64), String> {
         if let Some(i) = self.detile_free.iter().enumerate().filter(|(_, b)| b.2 >= size).min_by_key(|(_, b)| b.2).map(|(i, _)| i) {
-            return Ok(self.detile_free.swap_remove(i));
+            let (b, m, cap, _) = self.detile_free.swap_remove(i);
+            DETILE_HELD.fetch_sub(cap, std::sync::atomic::Ordering::Relaxed);
+            return Ok((b, m, cap));
         }
         let usage = hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let cap = if size > DETILE_KEEP { size } else { size.next_power_of_two().clamp(1 << 20, DETILE_KEEP) };
@@ -12680,16 +12706,27 @@ impl Images {
     }
 
     /// GPU detiling buffers the GPU is done with: kept for reuse (up to
-    /// DETILE_POOL in all) or freed.
+    /// DETILE_POOL in all, each until nothing took it for DETILE_KEPT) or freed.
     fn release_detile(&mut self, v: Vec<(hal::Buffer, hal::Memory, u64)>) {
         for b in v {
             let kept: u64 = self.detile_free.iter().map(|b| b.2).sum();
             if b.2 <= DETILE_KEEP && kept + b.2 <= DETILE_POOL {
-                self.detile_free.push(b);
+                self.detile_free.push((b.0, b.1, b.2, std::time::Instant::now()));
+                DETILE_HELD.fetch_add(b.2, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             hal::free_buffer(b.0, b.1);
         }
+    }
+
+    /// Takes one kept buffer no upload took for DETILE_KEPT out of the pool, for the caller to free
+    /// without the image lock (one a check: freeing takes the driver a moment).
+    fn detile_aged(&mut self) -> Option<(hal::Buffer, hal::Memory)> {
+        let i = detile_unused(self.detile_free.iter().map(|b| b.3.elapsed()))?;
+        let (b, m, cap, _) = self.detile_free.swap_remove(i);
+        DETILE_HELD.fetch_sub(cap, std::sync::atomic::Ordering::Relaxed);
+        DETILE_AGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some((b, m))
     }
 
     /// The wanted, mapped (mip, layer)s `parts` of a 2D (array) texture
@@ -19083,7 +19120,7 @@ impl Images {
         let g: Vec<u64> = GPU_DETILE.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if g[0] + g[4] > 0 {
             let checked = if gpu_detile_check() { format!(", {} (mip, layer)s compared with the CPU's detiling of the bytes copied, {} differing, {} tiled ranges changed in guest memory during their upload", g[6], g[7], g[8]) } else { String::new() };
-            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {}; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], g[10], g[11], g[4])
+            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {}, given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[4])
         } else {
             String::new()
         };

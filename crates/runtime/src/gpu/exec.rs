@@ -26326,24 +26326,21 @@ impl Exec {
             // memory instead of guest memory (256).
             let small = sh.range < 256 << 10;
             let merge = if small && skip & 128 != 0 { None } else { merge };
-            let dst = match (scratch_buffer(), host_scratch()) {
-                (Some(sb), _) if small && skip & 256 != 0 => (sb, 0),
-                (_, Some(hb)) if small && skip & 2048 != 0 => (hb, 0),
-                _ => match (imported_scratch(), imported_spread()) {
-                    (Some(ib), _) if small && skip & 4096 != 0 => (ib, 0),
-                    (_, Some(ib)) if small && skip & 8192 != 0 => (ib, (sh.guest % (SPREAD_BYTES - (256 << 10))) & !255),
-                    _ => (sh.host, sh.host_off),
-                },
-            };
+            // (Each of these buffers is made only once its switch asks for it: the
+            // first alone is 256 MiB of video memory.)
+            let asked = |bit: u64| small && skip & bit != 0;
+            let spread = || imported_spread().map(|ib| (ib, (sh.guest % (SPREAD_BYTES - (256 << 10))) & !255));
+            let dst = None
+                .or_else(|| asked(256).then(scratch_buffer).flatten().map(|b| (b, 0)))
+                .or_else(|| asked(2048).then(host_scratch).flatten().map(|b| (b, 0)))
+                .or_else(|| asked(4096).then(imported_scratch).flatten().map(|b| (b, 0)))
+                .or_else(|| asked(8192).then(spread).flatten())
+                .unwrap_or((sh.host, sh.host_off));
             // Diagnosis (`tune skip_copies`, guest memory merged as always):
             // windows under 256 KiB merged a second time into guest memory
             // (32768) or into the spread scratch (65536): what a merge's
             // stores cost without changing what later work reads.
-            let again = match imported_spread() {
-                Some(ib) if small && skip & 65536 != 0 => Some((ib, (sh.guest % (SPREAD_BYTES - (256 << 10))) & !255)),
-                _ if small && skip & 32768 != 0 => Some(dst),
-                _ => None,
-            };
+            let again = asked(65536).then(spread).flatten().or_else(|| asked(32768).then_some(dst));
             for dst in std::iter::once(dst).chain(again) {
                 match merge {
                     Some(m) => {
