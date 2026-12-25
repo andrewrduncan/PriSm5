@@ -467,6 +467,8 @@ pub struct Cp {
     /// Per-command recording costs of the parallel runs seen, by run
     /// signature (`tune par_cost`).
     run_costs: HashMap<u64, RunCost>,
+    /// What a draw of each program costs to record, in cycles (`tune cost_by_program`).
+    prog_costs: HashMap<u64, f32>,
     /// The frame `run_costs` was last pruned in (at most once a frame: a
     /// vista's runs keep it above its bound).
     run_costs_pruned: u64,
@@ -520,7 +522,93 @@ struct RunCost {
     /// The draws of each command (`tune multi_share`; else empty): a chunk that executed a part of
     /// a multi-draw measured that part's share.
     draws: Vec<u32>,
+    /// Each command's program (`PlanScan::progs`).
+    progs: Vec<u64>,
     seen: u64,
+}
+
+/// `tune cost_by_program`: [runs seen for the first time, their commands given a cost by their
+/// program, those without].
+static BY_PROGRAM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The costs a run begins with: each command's draws at what one of its program's costs in other
+/// runs (`known`, cycles), NaN for a program not measured yet.
+fn costs_by_program(known: &HashMap<u64, f32>, progs: &[u64], draws: Option<&[u32]>) -> Vec<f32> {
+    let one = |i: usize| draws.and_then(|d| d.get(i)).map_or(1, |&d| d.max(1)) as f32;
+    progs.iter().enumerate().map(|(i, p)| known.get(p).map_or(f32::NAN, |&c| c * one(i))).collect()
+}
+
+/// A program's cost of a draw with one more command of it measured.
+fn note_program_cost(known: &mut HashMap<u64, f32>, prog: u64, each: f32) {
+    if known.len() > 4096 {
+        known.clear();
+    }
+    // (A large packet comes a few times a frame, a program's single draws by the thousand.)
+    let share = if prog & LARGE != 0 { 0.5 } else { 0.1 };
+    known.entry(prog).and_modify(|c| *c += share * (each - *c)).or_insert(each);
+}
+
+/// `tune cost_by_program` 2: marks the key of a program's multi-draw packets large enough to be cut
+/// (`large_packet`). Their draws each bring other resources, while the program's single draws mostly
+/// repeat the one before at a tenth of the cost: one mean for both says a tenth for the packet, and
+/// it stays whole. (Bit 63: no program address has it, `PlanScan::progs`.)
+const LARGE: u64 = 1 << 63;
+
+/// Whether a packet of `d` draws can be cut (`share_places`, `min`: `tune multi_share`).
+fn large_packet(d: u32, min: u32) -> bool {
+    min != 0 && d >= 2 * min
+}
+
+/// Whether what command `at` of a chunk cost says what it costs elsewhere: its first whole one
+/// carries the chunk's setup, which only a large packet outweighs (`LARGE`; else a large packet
+/// that always begins a chunk would never be measured).
+fn teaches(first_whole: bool, prog: Option<&u64>) -> bool {
+    !first_whole || prog.is_some_and(|p| p & LARGE != 0)
+}
+
+#[test]
+fn a_large_packet_has_a_cost_of_its_own() {
+    let (single, large) = (7, 7 | LARGE);
+    let mut known = HashMap::new();
+    for _ in 0..50 {
+        note_program_cost(&mut known, single, 10.0);
+    }
+    note_program_cost(&mut known, large, 100.0);
+    // 40 single draws and the packet of 60: its cost is 6,000 of 6,400, and it's cut in all chunks.
+    let progs: Vec<u64> = [large].into_iter().chain([single; 40]).collect();
+    let draws: Vec<u32> = [60].into_iter().chain([1; 40]).collect();
+    let costs = costs_by_program(&known, &progs, Some(&draws));
+    assert!((costs[0] - 6000.0).abs() < 1.0 && (costs[1] - 10.0).abs() < 0.1);
+    let places = share_places(&share_weights(&costs, &draws), &draws, 1.0, 3, 8);
+    assert!(places.iter().all(|p| p.0 == 0 && p.1 != 0) && places.len() == 3, "{places:?}");
+    assert!(large_packet(16, 8) && !large_packet(15, 8) && !large_packet(400, 0));
+    // A chunk's first whole command teaches only as a large packet.
+    assert!(teaches(true, Some(&large)) && !teaches(true, Some(&single)) && !teaches(true, None) && teaches(false, Some(&single)));
+}
+
+/// The value a SET_SH_REG packet's `n` payload words give register `r`, if they reach it.
+fn sh_value(r: u32, n: u64, word: impl Fn(u64) -> u32) -> Option<u32> {
+    let first = word(0) & 0xFFFF;
+    (r >= first && ((r - first) as u64) + 1 < n).then(|| word(1 + (r - first) as u64))
+}
+
+#[test]
+fn a_new_run_begins_with_its_programs_costs() {
+    let mut known = HashMap::new();
+    note_program_cost(&mut known, 7, 100.0);
+    note_program_cost(&mut known, 7, 200.0);
+    assert!((known[&7] - 110.0).abs() < 1e-3);
+    note_program_cost(&mut known, 8, 10.0);
+    let c = costs_by_program(&known, &[8, 7, 9], Some(&[1, 50, 4]));
+    assert!(c[0] == 10.0 && (c[1] - 5500.0).abs() < 0.1 && c[2].is_nan());
+    // The dear packet is cut, not the row of cheap ones around it.
+    let (progs, draws) = ([8, 8, 7, 8, 8], [1, 1, 60, 1, 1]);
+    let w = share_weights(&costs_by_program(&known, &progs, Some(&draws)), &draws);
+    assert_eq!(share_places(&w, &draws, 1.0, 2, 8), [(2, 20), (2, 40)]);
+    // A packet of registers 0x8 and 0x9 (payload: the first's number, two values).
+    let words = [8, 0xAA, 0xBB];
+    assert_eq!(sh_value(9, 3, |i| words[i as usize]), Some(0xBB));
+    assert_eq!((sh_value(10, 3, |i| words[i as usize]), sh_value(7, 3, |i| words[i as usize])), (None, None));
 }
 
 /// Where the command processor goes on after its own part of a multi-draw packet, up to the part
@@ -895,6 +983,8 @@ struct PlanScan {
     /// The draws of each command: a multi-draw's records (its count where memory holds that is
     /// not read here: 1).
     draws: Vec<u32>,
+    /// The program of each command: a draw's pixel and vertex shader, a dispatch's.
+    progs: Vec<u64>,
     /// `args` has counts or dispatch arguments, which the CPU reads.
     cpu_args: bool,
     args: Vec<(u64, u64)>,
@@ -919,7 +1009,7 @@ impl PlanScan {
 /// Whether a run of commands that make `draws` draws each is cut inside its multi-draw packets
 /// (`min`, `tune multi_share`: the fewest draws of a part; 0: never).
 fn shares(draws: &[u32], min: u32) -> bool {
-    min != 0 && draws.iter().any(|&d| d >= 2 * min)
+    draws.iter().any(|&d| large_packet(d, min))
 }
 
 /// `tune multi_share`: [runs cut inside a packet, the packets, chunks that begin inside one].
@@ -928,7 +1018,9 @@ static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Status part of `tune multi_share`.
 pub fn shared_line() -> String {
     let v = SHARED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    format!("    multi-draw packets shared among the workers (`tune multi_share` {}): {} in {} runs, {} chunks begun inside one\n", super::tune::multi_share(), v[1], v[0], v[2])
+    let p = BY_PROGRAM.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let by = format!("    parallel runs seen for the first time {}: commands given a cost by their program {} (`tune cost_by_program` {}), without one {}\n", p[0], p[1], super::tune::cost_by_program() as u8 + super::tune::large_packet_costs() as u8, p[2]);
+    by + &format!("    multi-draw packets shared among the workers (`tune multi_share` {}): {} in {} runs, {} chunks begun inside one\n", super::tune::multi_share(), v[1], v[0], v[2])
 }
 
 /// How a run is split whose commands make `draws` draws each: its chunks (`most` at most) and the
@@ -3741,6 +3833,7 @@ impl Cp {
             hs_until: (0, 0),
             stop_rest: (0, 0),
             run_costs: HashMap::new(),
+            prog_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
             run_cuts: HashMap::new(),
             last_wait_gpu: false,
@@ -4803,6 +4896,11 @@ impl Cp {
         let mut ends: Vec<u64> = Vec::new();
         let mut ats: Vec<u64> = Vec::new();
         let mut draws: Vec<u32> = Vec::new();
+        // (Its programs, followed through the register writes: pixel, vertex, compute.)
+        let mut progs: Vec<u64> = Vec::new();
+        let (by_program, large_own) = (super::tune::cost_by_program(), super::tune::large_packet_costs());
+        const PROGS: [u32; 3] = [0x008, 0x0C8, 0x20C];
+        let mut prog = PROGS.map(|r| self.reg(Space::Sh, r));
         let mut args: Vec<(u64, u64)> = Vec::new();
         // (A count or a dispatch among them: the CPU reads those.)
         let mut cpu_args = false;
@@ -4863,6 +4961,13 @@ impl Cp {
             }
             // (Register writes, most of a run's packets, are state that no check below takes.)
             if matches!(opc, op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX | op::SET_SH_REG | op::SET_SH_REG_INDEX | op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX) {
+                if by_program && matches!(opc, op::SET_SH_REG | op::SET_SH_REG_INDEX) {
+                    for (v, r) in prog.iter_mut().zip(PROGS) {
+                        if let Some(x) = sh_value(r, n, |i| f.rd(c + 4 * (1 + i))) {
+                            *v = x;
+                        }
+                    }
+                }
                 c = next;
                 continue;
             }
@@ -4880,10 +4985,15 @@ impl Cp {
                 dispatched |= matches!(node.op, Op::Dispatch(_));
                 ends.push(next);
                 ats.push(at);
+                progs.push(if matches!(node.op, Op::Dispatch(_)) { prog[2] as u64 } else { (prog[0] as u64 | (prog[1] as u64) << 32) & !LARGE });
                 draws.push(match node.op {
                     Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) => max_count.clamp(1, 1 << 16),
                     _ => 1,
                 });
+                if large_own && large_packet(draws[draws.len() - 1], super::tune::multi_share() as u32) {
+                    let last = progs.len() - 1;
+                    progs[last] |= LARGE;
+                }
                 match node.op {
                     Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
                     Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
@@ -4979,18 +5089,41 @@ impl Cp {
             HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
             HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
         }
-        PlanScan { ends, ats, draws, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, ats, draws, progs, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+    }
+
+    /// The costs of the run `sig` of `n` commands, planned now; one seen for the first time begins
+    /// with its programs' (`tune cost_by_program`).
+    fn run_cost<'a>(all: &'a mut HashMap<u64, RunCost>, known: &HashMap<u64, f32>, sig: u64, n: usize, frame: u64, progs: &[u64], draws: Option<&[u32]>) -> &'a mut RunCost {
+        let on = super::tune::cost_by_program();
+        let rc = all.entry(sig).or_insert_with(|| {
+            let costs = if on { costs_by_program(known, progs, draws) } else { vec![f32::NAN; n] };
+            let with = costs.iter().filter(|c| c.is_finite()).count() as u64;
+            BY_PROGRAM[0].fetch_add(1, Ordering::Relaxed);
+            BY_PROGRAM[1].fetch_add(with, Ordering::Relaxed);
+            BY_PROGRAM[2].fetch_add(n as u64 - with, Ordering::Relaxed);
+            RunCost { costs, draws: Vec::new(), progs: Vec::new(), seen: frame }
+        });
+        rc.seen = frame;
+        if on {
+            // (Each time: the same headers may come with other programs.)
+            rc.progs.clear();
+            rc.progs.extend_from_slice(progs);
+            if let Some(d) = draws.filter(|d| rc.draws != *d) {
+                rc.draws = d.to_vec();
+            }
+        }
+        rc
     }
 
     /// `tune multi_share`: where `m` workers' chunks of a run begin (command, draw), and what each
     /// was expected to cost, by what the split went by (`par::Laps`). None: not cut inside a packet.
-    fn share_run(&mut self, draws: &[u32], m: usize, sig: u64) -> Option<(Vec<(usize, u32)>, (usize, Vec<f64>))> {
+    fn share_run(&mut self, draws: &[u32], progs: &[u64], m: usize, sig: u64) -> Option<(Vec<(usize, u32)>, (usize, Vec<f64>))> {
         let n = draws.len();
         // (`plan_chunks`' key and entry.)
         let sig = (sig ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let frame = super::FRAMES.load(Ordering::Relaxed);
-        let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], draws: Vec::new(), seen: frame });
-        rc.seen = frame;
+        let rc = Self::run_cost(&mut self.run_costs, &self.prog_costs, sig, n, frame, progs, Some(draws));
         if rc.costs.len() != n {
             return None;
         }
@@ -5024,8 +5157,8 @@ impl Cp {
     /// their start states and the run's end state (`tune past_runs`; not for a held run).
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
-    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], ats: &[u64], draws: Option<&[u32]>, run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
-        let shared = draws.filter(|d| !whole && shares(d, super::tune::multi_share() as u32)).and_then(|d| self.share_run(d, chunks - 1, sig));
+    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], ats: &[u64], draws: Option<&[u32]>, progs: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
+        let shared = draws.filter(|d| !whole && shares(d, super::tune::multi_share() as u32)).and_then(|d| self.share_run(d, progs, chunks - 1, sig));
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
         // (Cut inside packets: `share_run` has the places.)
@@ -5046,8 +5179,7 @@ impl Cp {
                 self.run_costs_pruned = frame;
                 self.run_costs.retain(|_, r| r.seen + 120 >= frame);
             }
-            let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], draws: Vec::new(), seen: frame });
-            rc.seen = frame;
+            let rc = Self::run_cost(&mut self.run_costs, &self.prog_costs, sig, n, frame, progs, draws);
             if rc.costs.len() == n {
                 cost_firsts(&rc.costs, main_n, n, m, chunk_min)
             } else {
@@ -5197,7 +5329,7 @@ impl Cp {
         };
         let start = self.chunk_state();
         let whole = self.main_gfx && !self.compute && super::par::whole_run() && scan.pure_direct();
-        let chunks = self.plan_chunks(f, from, &scan.ends, &scan.ats, by_draws.then_some(&scan.draws[..]), scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
+        let chunks = self.plan_chunks(f, from, &scan.ends, &scan.ats, by_draws.then_some(&scan.draws[..]), &scan.progs, scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
         self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks }));
         PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
         PLAN_AHEAD[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5259,7 +5391,7 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, ats, draws, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, ats, draws, progs, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
@@ -5413,7 +5545,7 @@ impl Cp {
         // The chunks: planned ahead, else now.
         let pc = match ahead {
             Some(pc) => pc,
-            None => self.plan_chunks(f, from, &ends, &ats, by_draws.then_some(&draws[..]), run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
+            None => self.plan_chunks(f, from, &ends, &ats, by_draws.then_some(&draws[..]), &progs, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
         };
         let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est } = pc;
         lap.mark(4);
@@ -6400,28 +6532,44 @@ impl Cp {
         let (from, (last, to)) = parts;
         if rc.costs.len() == n && (from != 0 || to != 0) {
             // A packet's part stands for the packet by its share of the draws.
-            let RunCost { costs: known, draws, .. } = rc;
+            let RunCost { costs: known, draws, progs, .. } = rc;
             for (j, &c) in costs.iter().enumerate() {
                 let at = first + j;
                 let (Some(slot), Some(&d)) = (known.get_mut(at), draws.get(at)) else { break };
                 let lo = if j == 0 { from } else { 0 };
                 let hi = if at == last && to != 0 { to } else { d };
-                // (A chunk's first whole command carries its setup, as below.)
-                if hi <= lo || (j == 0 && from == 0 && hi == d) {
+                if hi <= lo || !teaches(j == 0 && from == 0 && hi == d, progs.get(at)) {
                     continue;
                 }
                 let v = c as f32 * d as f32 / (hi - lo) as f32;
+                if let Some(&p) = progs.get(at) {
+                    note_program_cost(&mut self.prog_costs, p, c as f32 / (hi - lo) as f32);
+                }
                 *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
             }
             return;
         }
-        if rc.costs.len() != n || costs.len() < 2 {
+        if rc.costs.len() != n {
+            return;
+        }
+        // (A chunk that begins with a large packet, `teaches`.)
+        let d = rc.draws.get(first).map_or(1, |&d| d.max(1));
+        if let (Some(&p), Some(&c), Some(slot)) = (rc.progs.get(first).filter(|p| teaches(true, Some(p))), costs.first(), rc.costs.get_mut(first)) {
+            let v = c as f32;
+            note_program_cost(&mut self.prog_costs, p, v / d as f32);
+            *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
+        }
+        if costs.len() < 2 {
             return;
         }
         let mut sum = 0.0f64;
         for (j, &c) in costs.iter().enumerate().skip(1) {
             let Some(slot) = rc.costs.get_mut(first + j) else { break };
             let v = c as f32;
+            if let Some(&p) = rc.progs.get(first + j) {
+                let d = rc.draws.get(first + j).map_or(1, |&d| d.max(1));
+                note_program_cost(&mut self.prog_costs, p, v / d as f32);
+            }
             *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
             sum += c as f64;
         }
@@ -11274,7 +11422,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], ats: vec![0, 4], draws: vec![1, 1], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], ats: vec![0, 4], draws: vec![1, 1], progs: vec![0, 0], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();

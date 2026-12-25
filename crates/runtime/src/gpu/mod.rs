@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 262] = [
+    static ALL: [Tunable; 263] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -314,6 +314,7 @@ pub mod tune {
         Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -861,6 +862,7 @@ pub mod tune {
     const TITLE_ORDER: usize = 259;
     const SLOTS_READ: usize = 260;
     const SLOT_CHECK_ALL: usize = 261;
+    const COST_BY_PROGRAM: usize = 262;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1020,6 +1022,21 @@ pub mod tune {
     #[inline]
     pub fn title_order() -> bool {
         get(TITLE_ORDER) != 0
+    }
+
+    /// 1: a parallel run seen for the first time is split at what its programs' draws cost to record
+    /// in other runs; 0: every draw of it counts alike until its workers have measured it. (A run
+    /// is known by its packets' headers, so one state packet more makes it a new one.)
+    #[inline]
+    pub fn cost_by_program() -> bool {
+        get(COST_BY_PROGRAM) != 0
+    }
+
+    /// `cost_by_program` 2: a program's large multi-draw packets have a cost of their own, apart
+    /// from its single draws', and one that begins a chunk is measured too (`cp::LARGE`).
+    #[inline]
+    pub fn large_packet_costs() -> bool {
+        get(COST_BY_PROGRAM) >= 2
     }
 
     /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
@@ -1442,6 +1459,7 @@ pub mod tune {
         assert_eq!(ALL[TITLE_ORDER].name, "title_order");
         assert_eq!(ALL[SLOTS_READ].name, "slots_read");
         assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
+        assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
     }
 
     #[cfg(test)]
