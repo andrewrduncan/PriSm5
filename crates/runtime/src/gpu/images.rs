@@ -16109,6 +16109,54 @@ impl Images {
         }
         let mut unused = UNUSED.lock();
         unused.flip(frame, super::exec::batches_now());
+        if how == 3 {
+            // (Diagnosis: the moves alone, a few textures no open batch looked up every flip, all of
+            // them in turn, into any free room.)
+            static TURN: Mutex<Vec<ImageKey>> = Mutex::new(Vec::new());
+            if let Some(e) = now.take() {
+                hal::slab_stays(e.slab);
+            }
+            let mut turn = TURN.lock();
+            if turn.is_empty() {
+                turn.extend(self.map.iter().filter(|(_, i)| !i.gpu_written && i.source.is_some()).map(|(k, _)| *k));
+            }
+            let t0 = std::time::Instant::now();
+            let (mut moves, mut bytes) = (0, 0);
+            for _ in 0..64 {
+                if moves >= MOVES || bytes >= MOVE_BYTES {
+                    break;
+                }
+                let Some(k) = turn.pop() else { break };
+                let Some(i) = self.map.get(&k) else { continue };
+                let its = i.bytes;
+                if !self.only_uploaded(&k, i) || !unused.since(i.used.get(), super::exec::none_open_since) {
+                    continue;
+                }
+                match self.swap_texture(k, hal::GuestImageUse::Moved) {
+                    Ok(Some(_)) => {
+                        moves += 1;
+                        bytes += its;
+                    }
+                    // (No room, or none for its size.)
+                    Ok(None) => {
+                        SLABS_EMPTIED[3].fetch_add(1, Relaxed);
+                        break;
+                    }
+                    Err(why) => {
+                        self.report(format!("moving texture {:#x}: {why}", k.base));
+                        break;
+                    }
+                }
+            }
+            if moves > 0 {
+                *LAST_FLIP.lock() = Some((at, true));
+                SLAB_FLIPS[2].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+            }
+            SLABS_EMPTIED[0].fetch_add(moves as u64, Relaxed);
+            SLABS_EMPTIED[1].fetch_add(bytes, Relaxed);
+            SLABS_EMPTIED[2].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            return;
+        }
         if now.is_none() {
             if !check || !hal::slab_worth_emptying() {
                 return;

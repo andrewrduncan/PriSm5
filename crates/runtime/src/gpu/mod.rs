@@ -980,7 +980,9 @@ pub mod tune {
     /// budget says (`Images::empty_slabs`), and images the GPU writes, which cannot be moved so,
     /// get slabs apart from the textures'. 1: only textures no open batch looked up are moved; 2:
     /// also those in use, which the way they are moved allows (`Images::swap_texture`: a batch that
-    /// looked one up before reads its old image, kept until it is done). 0, until measured: a slab
+    /// looked one up before reads its old image, kept until it is done). 3, diagnosis: no slab is
+    /// chosen or given back, four textures no open batch looked up are moved every flip, all in
+    /// turn, into any free room: what the moves alone do. 0, until measured: a slab
     /// stays while anything is in it.
     #[inline]
     pub fn empty_slabs() -> u64 {
