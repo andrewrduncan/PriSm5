@@ -227,6 +227,24 @@ fn guarded_load(p: &Prov) -> bool {
     found
 }
 
+/// The tag (`State::tags`) an SALU instruction's result takes: its source's, where it copies that
+/// register or scales it by a constant (`s_mov_b32`, `s_mul_i32`, `s_lshl_b32`, `s_mulk_i32`).
+fn scaled_tag(st: &State, ins: &Inst) -> Option<u32> {
+    let constant = |r: u16| matches!(r, 128..=208 | 240..=248 | 255);
+    let of = |r: u16| st.tags.iter().find(|t| t.0 == r).map(|t| t.1);
+    match (ins.enc, ins.name()?) {
+        (Enc::Sop1, "s_mov_b32") => of(ins.ssrc0()),
+        (Enc::Sop2, "s_mul_i32") => match (ins.ssrc0(), ins.ssrc1()) {
+            (a, b) if constant(b) => of(a),
+            (a, b) if constant(a) => of(b),
+            _ => None,
+        },
+        (Enc::Sop2, "s_lshl_b32") if constant(ins.ssrc1()) => of(ins.ssrc0()),
+        (Enc::Sopk, "s_mulk_i32") => of(ins.sdst()),
+        _ => None,
+    }
+}
+
 /// Whether offset `e` is `x` itself scaled by constants (`x * k`, `x << k`, nested): each value
 /// below the bound names one record, no other. Anything else made of `x` (`x + 1`: the index
 /// changed after the comparison) may name one past the end.
@@ -845,11 +863,17 @@ struct State {
     scc: Option<(CmpOp, Expr, u32)>,
     /// SCC as the comparison of two values known when the draw is prepared, neither a constant
     /// (an index against a count read from memory); kept and lost as `scc`.
-    scc_e: Option<(CmpOp, Expr, Expr)>,
+    scc_e: Option<(CmpOp, Expr, Expr, u32)>,
     /// Comparisons that hold on every path here: those of the conditional branches passed, taken
     /// or not (`edge_facts`), as long as all paths agree. A value is an `Expr`, not a register:
-    /// a register written again holds another value, which no fact names.
-    facts: Vec<(CmpOp, Expr, Expr)>,
+    /// a register written again holds another value, which no fact names. With each, the pc of
+    /// its comparison: the tag (`tags`) of the registers that hold the very value compared.
+    facts: Vec<(CmpOp, Expr, Expr, u32)>,
+    /// SGPRs holding the value a comparison (by its pc) read, or that value scaled by a constant
+    /// (`s_mov`, `s_mul`, `s_lshl`), until written again. Two records' words can be the same
+    /// expression (any record's word is `Prov::Record`): a fact bounds a load only through the
+    /// register that holds what was compared, never an equal expression made anew.
+    tags: Vec<(u16, u32)>,
     /// SCC as the carry out of an `s_add_u32` of these words, for the `s_addc_u32` taking it
     /// into a 64-bit sum's high half; None when SCC holds anything else.
     carry: Option<(Expr, Expr)>,
@@ -1211,6 +1235,9 @@ impl State {
         let facts = self.facts.len();
         self.facts.retain(|x| o.facts.contains(x));
         changed |= self.facts.len() != facts;
+        let tags = self.tags.len();
+        self.tags.retain(|x| o.tags.contains(x));
+        changed |= self.tags.len() != tags;
         let sums = self.sums.len();
         self.sums.retain(|v| o.sums.contains(v));
         changed |= self.sums.len() != sums;
@@ -1294,8 +1321,9 @@ impl State {
     /// What bounds the record's word that offset `e` is made from, here (`facts`): a comparison
     /// `x < n` or `x <= n` (as `(op, x, n)`) with `n` known when the draw is prepared and no
     /// record's, and `e` that same value `x` scaled (`scaled`). None: nothing does.
-    fn bound_by(&self, e: &Expr) -> Option<(CmpOp, Expr, Expr)> {
-        self.facts.iter().find_map(|(c, a, b)| {
+    fn bound_by(&self, e: &Expr, tag: Option<u32>) -> Option<(CmpOp, Expr, Expr)> {
+        let tag = tag?;
+        self.facts.iter().filter(|f| f.3 == tag).find_map(|(c, a, b, _)| {
             let (c, x, n) = match c {
                 CmpOp::Lt | CmpOp::Le => (*c, a, b),
                 CmpOp::Gt | CmpOp::Ge => (c.mirror(), b, a),
@@ -1305,7 +1333,7 @@ impl State {
         })
     }
     /// `join` for a comparison of two values neither of which is a constant (`scc_e`).
-    fn join_e(cond: &(CmpOp, Expr, Expr), t: &State, f: &State) -> State {
+    fn join_e(cond: &(CmpOp, Expr, Expr, u32), t: &State, f: &State) -> State {
         let mut j = t.clone();
         j.merge(f);
         for ((a, b), x) in t.s.iter().zip(&f.s).zip(j.s.iter_mut()) {
@@ -1362,6 +1390,9 @@ impl State {
             }
             if !self.mult.is_empty() {
                 self.mult.retain(|m| m.0 != r);
+            }
+            if !self.tags.is_empty() {
+                self.tags.retain(|t| t.0 != r);
             }
             if !self.sums.is_empty() {
                 self.sums.retain(|m| m.0 != r);
@@ -1460,7 +1491,7 @@ fn buffer_words(v: &[Prov], off: Option<u32>, imm: u32, reg: Option<Expr>, n: u3
 /// What holds on the edge from a block ending in `last` to the block at `to`: the comparison
 /// in SCC (`State::scc_e`) where `last` branches on it, as it is or negated by the way taken.
 /// None where the branch's two ways lead to the same block, or SCC is no such comparison.
-fn edge_fact(last: &Inst, to: u32, st: &State) -> Option<(CmpOp, Expr, Expr)> {
+fn edge_fact(last: &Inst, to: u32, st: &State) -> Option<(CmpOp, Expr, Expr, u32)> {
     let on = match last.name()? {
         "s_cbranch_scc1" => true,
         "s_cbranch_scc0" => false,
@@ -1470,9 +1501,9 @@ fn edge_fact(last: &Inst, to: u32, st: &State) -> Option<(CmpOp, Expr, Expr)> {
     if target == last.pc + 4 * last.len as u32 {
         return None;
     }
-    let (c, a, b) = st.scc_e.clone()?;
+    let (c, a, b, tag) = st.scc_e.clone()?;
     let taken = to == target;
-    Some((if taken == on { c } else { c.not() }, a, b))
+    Some((if taken == on { c } else { c.not() }, a, b, tag))
 }
 
 /// Where the two sides of branches join: a block with two predecessors, each reached only
@@ -1842,7 +1873,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let writes: Vec<std::ops::Range<u16>> = code.iter().map(written_vgprs).collect();
     let input = |v: u16| code.iter().zip(&writes).find_map(|(i, w)| if crate::wavered::reads_vgpr(i, v) { Some(true) } else { w.contains(&v).then_some(false) }) == Some(true);
     let written = defaulted.iter().copied().filter(|&v| v < 32 && input(v)).collect();
-    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
+    let mut init = State { s: vec![Prov::Unknown; 128], lanes: Vec::new(), scc: None, scc_e: None, facts: Vec::new(), tags: Vec::new(), carry: None, mask_pairs: !wave32_by_code(code), mult: Vec::new(), sums: Vec::new(), loaded: Vec::new(), thorough, follow, records: Vec::new(), starts: Vec::new(), defaulted: std::sync::Arc::new(defaulted), written, defaults: Vec::new(), copies: Vec::new(), same: Vec::new(), full: true, saved: Vec::new(), exec: Lanes::all(), masks: Vec::new(), words: words.then(|| std::sync::Arc::new(WordsRun { reads: crate::flat::flat_reads(code), user_sgprs: user_sgprs.min(32) })) };
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -2149,6 +2180,7 @@ fn wave32_by_code(code: &[Inst]) -> bool {
 /// Transfer function of one instruction (records resources/loads in `plan`).
 fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Plan, force: &HashSet<u32>) {
     let multiple = result_multiple(st, ins);
+    let tag = scaled_tag(st, ins);
     let sum = if st.follow { result_sum(st, ins) } else { None };
     let shared = if st.thorough { step_same(st, ins, writes) } else { None };
     let record = if st.follow {
@@ -2209,6 +2241,10 @@ fn step(st: &mut State, ins: &Inst, writes: &std::ops::Range<u16>, plan: &mut Pl
     }
     if let Some(v) = shared {
         st.set(ins.vdst(), v);
+    }
+    if let Some(t) = tag {
+        st.tags.retain(|x| x.0 != ins.sdst());
+        st.tags.push((ins.sdst(), t));
     }
     if multiple > 1 && !matches!(st.get(ins.sdst()), Prov::Const(_)) {
         st.mult.push((ins.sdst(), multiple));
@@ -2543,9 +2579,16 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             // Two values, neither a constant (only unsigned, or equality: a signed comparison of
             // values not known here may differ).
             st.scc_e = match (cmp, &a, &b) {
-                (Some(c), x, y) if st.scc.is_none() && !matches!(x, Prov::Const(_)) && !matches!(y, Prov::Const(_)) && (!signed || matches!(c, CmpOp::Eq | CmpOp::Ne)) => as_expr(x).zip(as_expr(y)).map(|(x, y)| (c, x, y)),
+                (Some(c), x, y) if st.scc.is_none() && !matches!(x, Prov::Const(_)) && !matches!(y, Prov::Const(_)) && (!signed || matches!(c, CmpOp::Eq | CmpOp::Ne)) => as_expr(x).zip(as_expr(y)).map(|(x, y)| (c, x, y, ins.pc)),
                 _ => None,
             };
+            // (The registers compared now hold this comparison's values: `tags`.)
+            if st.scc_e.is_some() {
+                for r in [ins.ssrc0(), ins.ssrc1()].into_iter().filter(|&r| r < 128 && r != crate::OP_NULL) {
+                    st.tags.retain(|t| t.0 != r);
+                    st.tags.push((r, ins.pc));
+                }
+            }
             // A signed comparison agrees with the unsigned one only for a non-negative constant
             // (equality always does).
             if signed && st.scc.as_ref().is_some_and(|(c, _, k)| !matches!(c, CmpOp::Eq | CmpOp::Ne) && (*k as i32) < 0) {
@@ -2814,7 +2857,7 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             // An s_load at an offset made from a record's word, on the side of a branch where that
             // word is below a value known when the draw is prepared (`bound_by`): what it reads is
             // known for each record that gets here.
-            let guarded = off_expr.as_ref().filter(|e| name.starts_with("s_load") && e.record().is_some() && !force.contains(&ins.pc)).and_then(|e| st.bound_by(e).map(|g| (g, e.clone())));
+            let guarded = off_expr.as_ref().filter(|e| name.starts_with("s_load") && e.record().is_some() && !force.contains(&ins.pc)).and_then(|e| st.bound_by(e, st.tags.iter().find(|t| t.0 == soff).map(|t| t.1)).map(|g| (g, e.clone())));
             let off_expr = off_expr.filter(|e| name.starts_with("s_buffer") || e.record().is_none());
             if name.starts_with("s_load") {
                 match (st.ptr(ins.smem_sbase()), off) {
@@ -4013,7 +4056,7 @@ mod tests {
     #[test]
     fn a_branch_bounded_record_and_a_base_pick_textures() {
         let sopp = |name: &str, imm: u32| 0xbf80_0000 | op_of(crate::tables::SOPP, name) << 16 | imm;
-        let program = |between: &[u32], branch: bool| {
+        let program = |between: &[u32], branch: bool, index: u32| {
             let mut w = vec![0xe030_2000, 0x8000_080e]; // buffer_load_dword v8, v14, s[0:3], 0 idxen
             w.push(0x7e18_0508); // v_readfirstlane_b32 s12, v8
             w.push(sop2("s_lshr_b32", 12, 12, 128 + 22));
@@ -4025,7 +4068,7 @@ mod tests {
             let skip = 4 + between.len() as u32;
             w.push(if branch { sopp("s_cbranch_scc1", skip) } else { sopp("s_nop", 0) });
             w.extend(between);
-            w.extend([sop2("s_mul_i32", 16, 12, LIT), 0x60]);
+            w.extend([sop2("s_mul_i32", 16, index, LIT), 0x60]);
             w.extend(smem("s_load_dword", 15, 4, Some(16), 0x28)); // the record's word
             w.push(sop2("s_add_i32", 15, 15, 14));
             w.push(sop2("s_lshl_b32", 15, 15, 128 + 5));
@@ -4034,7 +4077,7 @@ mod tests {
             w.push(0xbf81_0000);
             analyze(&crate::decode_program(&w).unwrap(), 12, 0)
         };
-        let plan = program(&[], true);
+        let plan = program(&[], true, 12);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
         assert_eq!(plan.table_picks.len(), 1, "{:?}", plan.resources);
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
@@ -4075,10 +4118,17 @@ mod tests {
         assert_eq!(at(4), (Some(1000 << 5), 0));
         assert_eq!(at(5), (Some(1000 << 5), 0));
         // Without the branch: no pick (no count bounds the record read).
-        assert!(program(&[], false).table_picks.is_empty());
+        assert!(program(&[], false, 12).table_picks.is_empty());
         // The index changed after the comparison (s_add_i32 s12, s12, 1): no pick.
-        let changed = program(&[sop2("s_add_i32", 12, 12, 129)], true);
+        let changed = program(&[sop2("s_add_i32", 12, 12, 129)], true, 12);
         assert!(changed.table_picks.is_empty(), "{:?}", changed.table_picks);
+        // The same word read anew into another register (v_readfirstlane_b32 s17, v8; s_lshr_b32
+        // s17, s17, 22): the same expression, but not the value compared (another lane's record,
+        // where the lanes differ): no pick.
+        let anew = program(&[0x7e22_0508, sop2("s_lshr_b32", 17, 17, 128 + 22)], true, 17);
+        assert!(anew.table_picks.is_empty(), "{:?}", anew.table_picks);
+        // A copy of the value compared (s_mov_b32 s17, s12): picked.
+        assert_eq!(program(&[sop1("s_mov_b32", 17, 12)], true, 17).table_picks.len(), 1);
     }
 
 }
