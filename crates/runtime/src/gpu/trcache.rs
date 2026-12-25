@@ -665,6 +665,7 @@ pub fn set_dir(base: PathBuf) {
         return;
     }
     mark_used(&dir);
+    super::holes::keep_in(&dir);
     preload(&dir);
     let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
         let (kept, removed) = prune_others(&base, &dir, OTHER_STORES_BYTES);

@@ -56,9 +56,70 @@ fn entry(addr: u64) -> Option<(u64, u64)> {
     })
 }
 
-/// Resources of program `addr` with code `hash` read through the page table (`Spec::gpu_res`).
+/// Resources of program `addr` with code `hash` read through the page table (`Spec::gpu_res`):
+/// those noted this run, and with `tune hole_keep` those earlier starts noted for its code.
 pub fn bits(addr: u64, hash: u64) -> u64 {
-    entry(addr).filter(|e| e.0 == hash).map_or(0, |e| e.1)
+    entry(addr).filter(|e| e.0 == hash).map_or(0, |e| e.1) | kept(hash)
+}
+
+/// `tune hole_keep`: the bits earlier starts noted, by code hash (programs lie elsewhere in
+/// another start), read from `KEEP_FILE` in the translation store's folder when it opens, and the
+/// file this start's notes go on (one line a note: code hash, all its bits, hexadecimal). A kept
+/// bit means "may meet a hole", never that this start's mappings have one. The file lies in the
+/// folder of the translator's hash (`trcache::store_dir`) and goes with it; it is written again
+/// one line a program at each start and takes `KEEP_MAX` programs at most. A page-
+/// table read is right for any read-only buffer, one without a hole too (a little dearer): so
+/// a program reads through the page table from its first preparation on instead of being made
+/// again when a draw meets the hole (VULKAN's live1, 2026-12-25: 57 of the 79 programs made in
+/// a frame of 471 ms in play, 73 programs meeting a hole first in that scene). The bits still
+/// go through the plan's fit (`fitting`) at each preparation.
+static KEPT: std::sync::OnceLock<HashMap<u64, u64>> = std::sync::OnceLock::new();
+static KEEP_OUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
+const KEEP_FILE: &str = "holes.lst";
+const KEEP_MAX: usize = 16_384;
+/// Programs in the keep file (none past `KEEP_MAX` is added).
+static KEEP_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn kept(hash: u64) -> u64 {
+    KEPT.get().and_then(|m| m.get(&hash)).copied().unwrap_or(0)
+}
+
+/// Reads the bits earlier starts kept in `dir` and opens its file for this start's notes
+/// (`tune hole_keep`; off: neither). An older store has no file: nothing kept.
+pub fn keep_in(dir: &std::path::Path) {
+    if super::tune::hole_keep() == 0 {
+        return;
+    }
+    let p = dir.join(KEEP_FILE);
+    let mut m = parse_kept(&std::fs::read_to_string(&p).unwrap_or_default());
+    if m.len() > KEEP_MAX {
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_unstable();
+        v.truncate(KEEP_MAX);
+        m = v.into_iter().collect();
+    }
+    crate::info!("gpu: buffers past a hole kept from earlier starts: {} programs", m.len());
+    // (Written again one line a program: notes appended by a start repeat a program's line.)
+    let text: String = m.iter().map(|(h, b)| format!("{h:016x} {b:x}\n")).collect();
+    let tmp = dir.join("holes.tmp");
+    if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &p)).is_err() {
+        return;
+    }
+    KEEP_N.store(m.len(), Ordering::Relaxed);
+    let _ = KEPT.set(m);
+    *KEEP_OUT.lock() = std::fs::OpenOptions::new().append(true).open(&p).ok();
+}
+
+/// The lines of a keep file (code hash, bits; a hash's lines taken together, unreadable ones left out).
+fn parse_kept(text: &str) -> HashMap<u64, u64> {
+    let mut m = HashMap::new();
+    for l in text.lines() {
+        let mut w = l.split_whitespace().map(|x| u64::from_str_radix(x, 16));
+        if let (Some(Ok(h)), Some(Ok(b))) = (w.next(), w.next()) {
+            *m.entry(h).or_insert(0) |= b;
+        }
+    }
+    m
 }
 
 /// What a key of the stage whose program lies at `addr` takes (`shaders::prep_memo_key`): its
@@ -112,6 +173,13 @@ pub fn note(addr: u64, hash: u64, r: usize, paged: bool) {
         }
         e.1 |= 1 << r;
         NOTES.fetch_add(1, Ordering::Release);
+        if let Some(f) = KEEP_OUT.lock().as_mut() {
+            use std::io::Write;
+            let new = first && kept(hash) == 0;
+            if !new || KEEP_N.fetch_add(1, Ordering::Relaxed) < KEEP_MAX {
+                let _ = writeln!(f, "{hash:016x} {:x}", e.1 | kept(hash));
+            }
+        }
         first
     };
     if first {
@@ -216,8 +284,9 @@ pub fn line() -> String {
     if r == 0 {
         return String::new();
     }
+    let kept = KEPT.get().map_or(String::new(), |m| format!("; kept from earlier starts: {} programs", m.len()));
     let misfit = if misfit > 0 { format!("; {misfit} preparations left bits out that their plan doesn't read as buffers") } else { String::new() };
-    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){misfit}\n")
+    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){kept}{misfit}\n")
 }
 
 #[cfg(test)]
@@ -226,6 +295,15 @@ mod tests {
 
     /// A thread's copy of the found programs takes in a note made after it was taken, on that
     /// thread and on another that asked before.
+    /// A keep file's lines of one code hash are taken together; a torn last line is left out.
+    #[test]
+    fn a_keep_file_gives_each_programs_bits_together() {
+        let m = parse_kept("00000000000000aa 1\n00000000000000bb 10\n00000000000000aa 6\nzz 1\n00000000000000cc");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[&0xaa], 7);
+        assert_eq!(m[&0xbb], 0x10);
+    }
+
     #[test]
     fn a_note_reaches_every_threads_copy() {
         let (a, b, h) = (0x7e57_0000_1000u64, 0x7e57_0000_2000u64, 0x77);
