@@ -1307,6 +1307,37 @@ impl<'a> Reader<'a> {
         true
     }
 
+    /// The lean lane's runs (`tune lean_runs`): `out.len()` dwords at `addr` read with one
+    /// readability check and one look at the forwarded copies, and noted nowhere (a run spans
+    /// gaps nothing reads: its pieces are noted as they are used, `note_words`). False, nothing
+    /// noted: not aligned, not readable as a whole, or a forwarded copy reaches into it (its
+    /// pieces are then read one by one, each with its own overlay as before: an entry that
+    /// differs in a gap must not decide what a piece reads).
+    pub(super) fn fill_run(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        let n = 4 * out.len() as u64;
+        if addr % 4 != 0 || n == 0 || !self.fwd.clear_of(addr, addr.saturating_add(n)) || !self.readable(addr, n) {
+            return false;
+        }
+        if lean::costs_on() {
+            READ_TALLY.with(|t| t.set([t.get()[0] + 1, t.get()[1]]));
+        }
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
+        }
+        true
+    }
+
+    /// Notes `words` as read at `addr` (aligned), as `read_into` notes what it reads: a piece of a
+    /// run `fill_run` read.
+    pub(super) fn note_words(&mut self, addr: u64, words: &[u32]) {
+        let n = 4 * words.len() as u64;
+        match self.reads.last_mut() {
+            Some(r) if r.0 + r.1 == addr => r.1 += n,
+            _ => self.reads.push((addr, n)),
+        }
+        self.words.extend_from_slice(words);
+    }
+
     fn ptr(&mut self, p: &'a Ptr, user: &[u32]) -> Option<u64> {
         let mode = super::tune::chain_numbers();
         if mode != 0 && matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(..)) {

@@ -1689,7 +1689,7 @@ fn memo_line() -> String {
 /// Held by the tests that add entries: one that looks at the entries' span while another changes it
 /// may miss its own (harmless outside tests: its reads are waited for, `uncovered`).
 #[cfg(test)]
-static TEST_TURN: Mutex<()> = Mutex::new(());
+pub(super) static TEST_TURN: Mutex<()> = Mutex::new(());
 
 #[test]
 fn small_aligned_cp_writes_are_forwarded() {

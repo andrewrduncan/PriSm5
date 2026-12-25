@@ -120,7 +120,8 @@ fn covered_words(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
         }
         let mut k = j;
         while k < b.len() && b[k].0 < e {
-            n += (e.min(b[k].0 + b[k].1) - s.max(b[k].0)) / 4;
+            // (A later range by start can end before this one starts: nothing shared.)
+            n += e.min(b[k].0 + b[k].1).saturating_sub(s.max(b[k].0)) / 4;
             k += 1;
         }
     }
@@ -322,6 +323,10 @@ pub(super) struct LeanPlan {
     single: RefCell<Vec<Option<(u32, u64, bool)>>>,
     /// The analysis plan, for the words resolved by the full path's rules (`Res::delegate`).
     plan: Arc<Plan>,
+    /// Translations `learn` added (`runs_of` plans again when it moves).
+    learned: Cell<usize>,
+    /// `lean_runs`: the plan's runs (`runs_of`).
+    runs: RefCell<Option<Rc<RunPlan>>>,
 }
 
 // The lean path's coverage switches DS_LEAN_EXPR, DS_LEAN_PAIR and DS_LEAN_RUNTIME were added
@@ -391,7 +396,7 @@ fn slot(key: u64) -> usize {
 /// `DS_LEAN_CHECK=1`: every stage prepared both ways and compared (`compare`).
 pub(super) fn check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2 || lean_learned() == 2
+    *ON.get_or_init(|| std::env::var("DS_LEAN_CHECK").ok().as_deref() == Some("1")) || lean_chains() == 2 || lean_tables() == 2 || lean_learned() == 2 || super::super::tune::lean_runs() == 2
 }
 
 /// The root a pointer comes from, adding its chain's nodes (inner first).
@@ -591,6 +596,8 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
         plan,
+        learned: Cell::new(0),
+        runs: RefCell::new(None),
     });
     PLANS.with(|t| {
         let mut t = t.borrow_mut();
@@ -611,6 +618,13 @@ struct Vals {
     v: Vec<u64>,
     at: Vec<u32>,
     stamp: u32,
+    /// `lean_runs`: the program's runs (None: off), and per run whether this preparation read it
+    /// (`run_at` == stamp: read into `buf` at the run's place; `run_bad` == stamp: refused, its
+    /// pieces read one by one).
+    runs: Option<Rc<RunPlan>>,
+    run_at: Vec<u32>,
+    run_bad: Vec<u32>,
+    buf: Vec<u32>,
 }
 
 impl Vals {
@@ -620,8 +634,11 @@ impl Vals {
         v.stamp = v.stamp.wrapping_add(1);
         if v.stamp == 0 {
             v.at.iter_mut().for_each(|a| *a = 0);
+            v.run_at.iter_mut().for_each(|a| *a = 0);
+            v.run_bad.iter_mut().for_each(|a| *a = 0);
             v.stamp = 1;
         }
+        v.runs = None;
         if v.v.len() < n {
             v.v.resize(n, 0);
             v.at.resize(n, 0);
@@ -639,6 +656,204 @@ impl Vals {
         self.v[i] = x;
         self.at[i] = self.stamp;
     }
+    /// Reads with the program's runs from here on (`lean_runs`).
+    fn use_runs(&mut self, r: Rc<RunPlan>) {
+        let n = r.spans.len();
+        if self.run_at.len() < n {
+            self.run_at.resize(n, 0);
+            self.run_bad.resize(n, 0);
+        }
+        if self.buf.len() < r.words {
+            self.buf.resize(r.words, 0);
+        }
+        self.runs = Some(r);
+    }
+}
+
+/// `lean_runs`: a program's runs, planned once (again when its plan learns nodes or
+/// translations): per base (a root) the byte ranges [lo, hi) from it that its pieces (chain
+/// pointers, descriptor words and blocks, scalar loads of every translation it knows) cover, each
+/// close enough to the next (`RUN_GAP`) and not longer than `RUN_MAX`. A range one piece alone
+/// covers is no run (that piece reads as before).
+#[derive(Default)]
+struct RunPlan {
+    /// The plan's (node count, translations learned) it was made for.
+    version: (usize, usize),
+    /// Per root, the range of `spans` that are its runs: by node, by user-data pair, others.
+    by_node: Vec<(u32, u32)>,
+    by_user: Vec<(u32, u32)>,
+    other: Vec<(Root, u32, u32)>,
+    /// (lo, hi, the run's first dword in a preparation's buffer).
+    spans: Vec<(u32, u32, u32)>,
+    /// The buffer's dwords (all runs).
+    words: usize,
+}
+
+/// Bytes of a gap a run may span (read, never noted).
+const RUN_GAP: u32 = 64;
+/// A run's most bytes.
+const RUN_MAX: u32 = 2048;
+
+/// [pieces read from a run, runs read, runs refused (not readable as a whole, or a forwarded
+/// copy reaches in), pieces compared (`lean_runs` 2), of them differing].
+static RUN_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+impl RunPlan {
+    /// The runs of `pieces` (root, byte offset, bytes).
+    fn new(version: (usize, usize), nodes: usize, mut pieces: Vec<(Root, u32, u32)>) -> RunPlan {
+        let mut p = RunPlan { version, by_node: vec![(0, 0); nodes], ..Default::default() };
+        pieces.retain(|&(_, off, n)| off % 4 == 0 && n % 4 == 0 && n > 0);
+        let key = |r: &Root| match *r {
+            Root::Node(i) => (0u8, i as u64, 0u64),
+            Root::User(k) => (1, k as u64, 0),
+            Root::Pc(o) => (2, o, 0),
+            Root::Pair(lo, hi, c) => (3, (lo as u64) << 16 | hi as u64, c as u64),
+        };
+        pieces.sort_unstable_by_key(|&(r, off, n)| (key(&r), off, n));
+        let mut i = 0;
+        while i < pieces.len() {
+            let root = pieces[i].0;
+            let first = p.spans.len() as u32;
+            while i < pieces.len() && pieces[i].0 == root {
+                let (lo, mut hi) = (pieces[i].1, pieces[i].1 + pieces[i].2);
+                let mut count = 1;
+                i += 1;
+                while i < pieces.len() && pieces[i].0 == root && pieces[i].1 <= hi + RUN_GAP && pieces[i].1.max(hi).saturating_add(pieces[i].2) - lo <= RUN_MAX {
+                    // (A piece inside the run so far counts as one more piece too.)
+                    hi = hi.max(pieces[i].1 + pieces[i].2);
+                    count += 1;
+                    i += 1;
+                }
+                if count > 1 {
+                    p.spans.push((lo, hi, p.words as u32));
+                    p.words += ((hi - lo) / 4) as usize;
+                }
+            }
+            let range = (first, p.spans.len() as u32);
+            if range.0 == range.1 {
+                continue;
+            }
+            match root {
+                Root::Node(k) if (k as usize) < nodes => p.by_node[k as usize] = range,
+                Root::User(k) => {
+                    let k = k as usize;
+                    if p.by_user.len() <= k {
+                        p.by_user.resize(k + 1, (0, 0));
+                    }
+                    p.by_user[k] = range;
+                }
+                _ => p.other.push((root, range.0, range.1)),
+            }
+        }
+        p
+    }
+
+    /// The run that holds `bytes` at `off` from `root`.
+    #[inline]
+    fn find(&self, root: Root, off: u32, bytes: u32) -> Option<usize> {
+        let (a, b) = match root {
+            Root::Node(i) => *self.by_node.get(i as usize)?,
+            Root::User(k) => *self.by_user.get(k as usize)?,
+            _ => self.other.iter().find(|o| o.0 == root).map(|o| (o.1, o.2))?,
+        };
+        (a as usize..b as usize).find(|&k| self.spans[k].0 <= off && off.checked_add(bytes).is_some_and(|e| e <= self.spans[k].1))
+    }
+}
+
+/// The pieces a plan reads from each base: its nodes' pointers and words, its resources' blocks
+/// and words, and the scalar loads of its translations.
+fn run_pieces(nodes: &[(Ptr, Node)], res: &[Res], trs: &[TrEntry]) -> Vec<(Root, u32, u32)> {
+    let mut v = Vec::new();
+    let word = |w: &Word, v: &mut Vec<(Root, u32, u32)>| {
+        if let Word::Mem(r, off) = *w {
+            v.push((r, off, 4));
+        }
+    };
+    for (_, n) in nodes {
+        match &n.words {
+            Some((lo, hi)) => {
+                word(lo, &mut v);
+                word(hi, &mut v);
+            }
+            None => v.push((n.from, n.off, 8)),
+        }
+    }
+    for r in res {
+        if let Some((root, off)) = r.first {
+            if r.block {
+                v.push((root, off, 4 * r.n as u32));
+            }
+        }
+        r.words[..r.n as usize].iter().for_each(|w| word(w, &mut v));
+    }
+    for e in trs {
+        v.extend(e.loads.iter().map(|l| (l.from, l.off, 4 * l.dwords)));
+    }
+    v
+}
+
+/// The plan's runs, made again when its nodes or translations changed (`lean_runs`).
+fn runs_of(lp: &LeanPlan) -> Rc<RunPlan> {
+    let version = (lp.nodes.borrow().v.len(), lp.learned.get());
+    if let Some(r) = lp.runs.borrow().as_ref().filter(|r| r.version == version) {
+        return r.clone();
+    }
+    let r = Rc::new(RunPlan::new(version, version.0, run_pieces(&lp.nodes.borrow().v, &lp.res, &lp.trs.borrow())));
+    *lp.runs.borrow_mut() = Some(r.clone());
+    r
+}
+
+/// `out.len()` dwords at `off` from `root` (whose value is `b`), as `rd.read_into(b + off, out)`
+/// reads and notes them: from the run that holds them when `lean_runs` gives the preparation
+/// runs (read at the first of its pieces asked for), else, or when the run was refused, as
+/// before.
+#[inline]
+fn piece(rd: &mut Reader, vals: &mut Vals, root: Root, b: u64, off: u32, out: &mut [u32]) -> bool {
+    let Some(runs) = vals.runs.as_ref() else {
+        return rd.read_into(b.wrapping_add(off as u64), out);
+    };
+    let Some(k) = runs.find(root, off, 4 * out.len() as u32) else {
+        return rd.read_into(b.wrapping_add(off as u64), out);
+    };
+    let (lo, hi, at) = runs.spans[k];
+    let stamp = vals.stamp;
+    if vals.run_bad[k] == stamp {
+        return rd.read_into(b.wrapping_add(off as u64), out);
+    }
+    let at = at as usize;
+    if vals.run_at[k] != stamp {
+        let n = ((hi - lo) / 4) as usize;
+        if b.checked_add(hi as u64).is_none() || !rd.fill_run(b + lo as u64, &mut vals.buf[at..at + n]) {
+            vals.run_bad[k] = stamp;
+            RUN_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return rd.read_into(b.wrapping_add(off as u64), out);
+        }
+        vals.run_at[k] = stamp;
+        RUN_STATS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    let from = at + ((off - lo) / 4) as usize;
+    out.copy_from_slice(&vals.buf[from..from + out.len()]);
+    let addr = b + off as u64;
+    if super::super::tune::lean_runs() == 2 {
+        // (The run was clear of forwarded copies: a piece on its own reads guest memory as it is.)
+        let differ = out.iter().enumerate().any(|(i, &w)| w != unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) });
+        RUN_STATS[3].fetch_add(1, Ordering::Relaxed);
+        if differ {
+            RUN_STATS[4].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    RUN_STATS[0].fetch_add(1, Ordering::Relaxed);
+    rd.note_words(addr, out);
+    true
+}
+
+/// The status line of `lean_runs`.
+fn runs_line() -> String {
+    let [pieces, read, refused, compared, differing] = RUN_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if pieces + refused == 0 {
+        return String::new();
+    }
+    format!("    lean runs (`tune lean_runs`): {pieces} pieces read from {read} runs, {refused} runs refused (read piece by piece); compared on their own {compared}, differing {differing}\n")
 }
 
 thread_local! {
@@ -679,11 +894,12 @@ fn node_val<'a>(i: usize, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Re
         vals.set(i, v);
         return Some(v);
     }
-    let base = root_val(n.from, nodes, vals, rd, user, code_base)? + n.off as u64;
+    let b = root_val(n.from, nodes, vals, rd, user, code_base)?;
+    let base = b + n.off as u64;
     // (The pointer's two words in one read: the full path's two reads of consecutive words make
     // the same range and words.)
     let mut w = [0u32; 2];
-    if base % 4 != 0 || !rd.read_into(base, &mut w) {
+    if base % 4 != 0 || !piece(rd, vals, n.from, b, n.off, &mut w) {
         return None;
     }
     let v = (w[0] as u64 | (w[1] as u64) << 32) & n.mask;
@@ -706,7 +922,12 @@ fn eval_word<'a>(w: Word, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Re
         Word::Const(c) => Some(c),
         Word::Mem(r, off) => {
             let b = root_val(r, nodes, vals, rd, user, code_base)?;
-            rd.u32(b + off as u64)
+            if vals.runs.is_none() {
+                return rd.u32(b + off as u64);
+            }
+            // (As `Reader::u32`: one aligned word.)
+            let mut w = [0u32; 1];
+            ((b + off as u64) % 4 == 0 && piece(rd, vals, r, b, off, &mut w)).then_some(w[0])
         }
         Word::PtrLo(r, b) => Some((root_val(r, nodes, vals, rd, user, code_base)? + b as u64) as u32),
         Word::PtrHi(r, b) => Some(((root_val(r, nodes, vals, rd, user, code_base)? + b as u64) >> 32) as u32),
@@ -959,11 +1180,18 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         pool::put_addrs(res_addrs);
         STATS[3].fetch_add(1, Ordering::Relaxed);
     };
+    if super::super::tune::lean_runs() != 0 {
+        vals.use_runs(runs_of(&lp));
+    }
+    let mut first_base = 0u64;
     for (i, r) in lp.res.iter().enumerate() {
         let mut w = [0u32; 8];
         let src = match r.first {
             Some((root, off)) => match root_val(root, nodes, &mut vals, &mut rd, user, code_base) {
-                Some(b) => Some(b + off as u64),
+                Some(b) => {
+                    first_base = b;
+                    Some(b + off as u64)
+                }
                 None => {
                     FAIL_AT[0].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
@@ -974,7 +1202,12 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         };
         res_addrs.push(src);
         let n = r.n as usize;
-        let block = r.block && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
+        let block = r.block
+            && match (src, r.first) {
+                (Some(a), Some((root, off))) => a % 4 == 0 && piece(&mut rd, &mut vals, root, first_base, off, &mut w[..n]),
+                (Some(a), None) => rd.read_into(a, &mut w[..n]),
+                _ => false,
+            };
         if !block && r.delegate {
             if super::resource_words(&mut rd, &lp.plan, i, Some(r.whole), user, &mut w).is_err() {
                 FAIL_AT[1].fetch_add(1, Ordering::Relaxed);
@@ -1207,7 +1440,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             return None;
         };
         let word = rd.words.len();
-        if !rd.read_into(b + l.off as u64, &mut sgpr_data[start..]) {
+        if !piece(&mut rd, &mut vals, l.from, b, l.off, &mut sgpr_data[start..]) {
             for k in 0..l.dwords as usize {
                 sgpr_data[start + k] = rd.u32(b + l.off as u64 + 4 * k as u64).unwrap_or(0);
             }
@@ -1619,6 +1852,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         res_info: translate::res_info_offset(&p.tr.plan) as usize,
         nres: p.tr.plan.resources.len(),
     };
+    lp.learned.set(lp.learned.get() + 1);
     if trs.len() < TRS_PER_PLAN {
         trs.push(e);
     } else {
@@ -1779,7 +2013,7 @@ pub fn status() -> String {
                 p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
-    let timing = pixel_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
+    let timing = pixel_line() + &costs_line() + &runs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
     if s.iter().all(|&x| x == 0) {
         return timing;
@@ -1854,6 +2088,79 @@ mod tests {
     }
 
     #[test]
+    fn runs_join_close_pieces_of_one_base_and_leave_lone_ones() {
+        use super::{RunPlan, RUN_GAP};
+        let p = RunPlan::new((0, 0), 2, vec![
+            (Root::Node(0), 8, 4),
+            (Root::Node(0), 0, 8),
+            (Root::Node(0), 200, 4),
+            (Root::User(2), 0, 16),
+            (Root::User(2), 16 + RUN_GAP, 8),
+            (Root::User(4), 0, 4),
+            (Root::User(4), 4 + RUN_GAP + 4, 4),
+            (Root::Pc(0x40), 0, 4),
+            (Root::Node(1), 2, 4),
+            (Root::Node(1), 6, 4),
+        ]);
+        // Node 0: [0, 12) a run, 200 alone; user pair 2: one run across a gap of RUN_GAP; user
+        // pair 4: too far apart; the program's own data: one piece; node 1: not aligned.
+        assert_eq!(p.spans, vec![(0, 12, 0), (0, 16 + RUN_GAP + 8, 3)]);
+        assert_eq!(p.words, 3 + (24 + RUN_GAP as usize) / 4);
+        assert_eq!(p.find(Root::Node(0), 4, 8), Some(0));
+        assert_eq!(p.find(Root::Node(0), 8, 8), None, "past the run's end");
+        assert_eq!(p.find(Root::Node(0), 200, 4), None);
+        assert_eq!(p.find(Root::User(2), 16 + RUN_GAP, 8), Some(1));
+        assert_eq!(p.find(Root::User(4), 0, 4), None);
+        assert_eq!(p.find(Root::Pc(0x40), 0, 4), None);
+    }
+
+    /// Values reading with the runs of `pieces`.
+    fn run_vals(pieces: Vec<(Root, u32, u32)>) -> ValsBack {
+        let mut vals = ValsBack(Vals::take(1));
+        vals.use_runs(Rc::new(super::RunPlan::new((0, 0), 1, pieces)));
+        vals
+    }
+
+    #[test]
+    fn pieces_read_from_a_run_note_only_their_own_words() {
+        let mut vals = run_vals(vec![(Root::User(0), 0, 8), (Root::User(0), 8, 4), (Root::User(0), 32, 4)]);
+        // (The chain tests' records: words 0, 1 of record k are 3k + 1, 3k + 2.)
+        let b = memory() + 0x1000;
+        let mut rd = Reader::lean(0, [0; 3]);
+        let mut one = Reader::lean(0, [0; 3]);
+        let (mut w, mut w1) = ([0u32; 2], [0u32; 1]);
+        assert!(super::piece(&mut rd, &mut vals, Root::User(0), b, 0, &mut w));
+        assert!(super::piece(&mut rd, &mut vals, Root::User(0), b, 32, &mut w1));
+        assert_eq!((w, w1), ([1, 2], [7]));
+        assert_eq!(vals.run_at[0], vals.stamp, "read as a run");
+        assert!(one.read_into(b, &mut [0; 2]) && one.read_into(b + 32, &mut [0; 1]));
+        // The gap between them (bytes 8-32) was read with the run but is not noted.
+        assert_eq!((rd.reads.clone(), rd.words.clone()), (one.reads.clone(), one.words.clone()));
+        assert_eq!(rd.reads, vec![(b, 8), (b + 32, 4)]);
+    }
+
+    #[test]
+    fn a_forwarded_copy_in_a_run_has_its_pieces_read_one_by_one() {
+        let mut vals = run_vals(vec![(Root::User(0), 0, 8), (Root::User(0), 16, 16), (Root::User(0), 32, 4)]);
+        // (A page of the chain tests' memory nothing else reads: zeros.)
+        let b = memory() + 0x3000;
+        let _turn = crate::gpu::forward::TEST_TURN.lock();
+        crate::gpu::forward::enable_here();
+        let id = crate::gpu::forward::add_cp(b + 16, vec![7, 8, 9, 10], "test");
+        let mut rd = Reader::lean(0, [0; 3]);
+        let (mut a, mut c, mut d) = ([0u32; 2], [0u32; 4], [0u32; 1]);
+        let ok = super::piece(&mut rd, &mut vals, Root::User(0), b, 0, &mut a)
+            && super::piece(&mut rd, &mut vals, Root::User(0), b, 16, &mut c)
+            && super::piece(&mut rd, &mut vals, Root::User(0), b, 32, &mut d);
+        crate::gpu::forward::drop_entries(&[id]);
+        assert!(ok);
+        assert_eq!(vals.run_bad[0], vals.stamp, "the run refused");
+        // Each piece as `read_into` reads it: the forwarded words where the copy lies, guest
+        // memory beside it.
+        assert_eq!((a, c, d), ([0, 0], [7, 8, 9, 10], [0]));
+    }
+
+    #[test]
     fn data_loads_merge_into_guest_runs_and_into_copies_only_when_both_sides_follow_on() {
         use super::data_runs;
         // (SGPR dword, guest address, dwords): two loads consecutive on both sides are one copy.
@@ -1876,6 +2183,8 @@ mod tests {
         assert_eq!(covered_words(&[(0x1000, 16), (0x2000, 8)], &[(0x0ff0, 0x20), (0x2004, 4), (0x3000, 4)]), 5);
         assert_eq!(covered_words(&[(0x1000, 16)], &[]), 0);
         assert_eq!(covered_words(&[(0x1000, 4), (0x1010, 4)], &[(0x1000, 0x20)]), 2);
+        // A long range first, then a short one inside it that ends before the next read starts.
+        assert_eq!(covered_words(&[(0x1100, 4)], &[(0x1000, 0x200), (0x1010, 4)]), 1);
     }
 
     #[test]
