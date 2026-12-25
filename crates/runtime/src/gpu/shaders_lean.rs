@@ -242,6 +242,8 @@ struct Load {
 /// A translation this thread found for a template (by its content key) and resource
 /// specializations, with its own plan's scalar loads compiled against the plan's nodes.
 struct TrEntry {
+    /// Its last use (the plan's `next` as a clock, `tune lean_trs`).
+    used: Cell<u32>,
     tkey: u64,
     resources: Vec<ResSpec>,
     tr: Arc<Local<Translated>>,
@@ -278,6 +280,8 @@ pub(super) struct LeanPlan {
     next: Cell<usize>,
     /// The translations `trs` gave up (`tr_id`): a later miss of one is a miss the table caused.
     dropped_trs: RefCell<std::collections::HashSet<(u64, u64)>>,
+    /// `tune lean_trs`: `trs` may hold `TRS_GROWN`.
+    grown: Cell<bool>,
     /// `DS_LEAN_REPEATS=1`: the last preparation's user data and words read (a census of
     /// preparations that repeat the one before on this thread).
     last: RefCell<(Vec<u32>, Vec<u32>, u64)>,
@@ -331,8 +335,15 @@ static WHY_ALL: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static WHY_ONLY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const WHY_NAMES: [&str; 12] = ["-", "plan errors", "image table", "runtime resource", "open resource", "pointer chain", "scalar loads", "picked buffer", "pointer of computed words", "more chain nodes than the cap", "pointer of words without a rule", "learned image table"];
 
-/// Translations kept per plan (round robin).
+/// Translations kept per plan (round robin; least recently used with `tune lean_trs`, which grows
+/// a plan that misses one it gave up to `TRS_GROWN`).
 const TRS_PER_PLAN: usize = 16;
+const TRS_GROWN: usize = 32;
+
+/// Of entries last used at `used`, the one used longest ago by `clock` (wrapping stamps).
+fn least_recent(used: impl Iterator<Item = u32>, clock: u32) -> usize {
+    used.enumerate().max_by_key(|&(_, u)| clock.wrapping_sub(u)).map_or(0, |(i, _)| i)
+}
 
 /// Direct-mapped slots of compiled plans per thread.
 const PLAN_SLOTS: usize = 1024;
@@ -426,13 +437,14 @@ impl<T: Clone> Table<T> {
 /// [plans compiled, of them keys this thread's table had dropped (compiled again), plans dropped
 /// for another key, translations not found, of them a combination its plan had dropped,
 /// translations dropped for another].
-pub static MEMO: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-static MEMO_AT_WINDOW: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// [6]: plans grown to `TRS_GROWN` translations (`tune lean_trs`).
+pub static MEMO: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static MEMO_AT_WINDOW: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn memo_text(v: &[u64]) -> String {
     format!(
-        "lean memos: plans compiled {} (again after their slot went to another: {}), dropped {}; translations not found {} (one its plan had dropped: {}), dropped {}",
-        v[0], v[1], v[2], v[3], v[4], v[5]
+        "lean memos: plans compiled {} (again after their slot went to another: {}), dropped {}; translations not found {} (one its plan had dropped: {}), dropped {}; plans grown to {TRS_GROWN} translations {}",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6]
     )
 }
 
@@ -773,6 +785,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         trs: RefCell::new(Vec::new()),
         next: Cell::new(0),
         dropped_trs: RefCell::new(std::collections::HashSet::new()),
+        grown: Cell::new(false),
         last: RefCell::new((Vec::new(), Vec::new(), 0)),
         single: RefCell::new(vec![None; n]),
         plan,
@@ -1476,6 +1489,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         MEMO[3].fetch_add(1, Ordering::Relaxed);
         if lp.dropped_trs.borrow().contains(&tr_id(tkey, specs)) {
             MEMO[4].fetch_add(1, Ordering::Relaxed);
+            if super::super::tune::lean_trs() && !lp.grown.replace(true) {
+                MEMO[6].fetch_add(1, Ordering::Relaxed);
+            }
         }
         fail(resources, res_addrs);
         STATS[3].fetch_sub(1, Ordering::Relaxed);
@@ -1486,6 +1502,11 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     mark(2);
     let trs = lp.trs.borrow();
     let te = &trs[ti];
+    if super::super::tune::lean_trs() {
+        let c = lp.next.get().wrapping_add(1);
+        lp.next.set(c);
+        te.used.set(c as u32);
+    }
     let tr = te.tr.clone();
     // Scalar-load data.
     let mut sgpr_data = pool::words(te.sgpr_dwords.max(translate::SGPR_DATA_USER as usize));
@@ -1905,6 +1926,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         }
     };
     let e = TrEntry {
+        used: Cell::new(lp.next.get() as u32),
         tkey,
         resources: spec.resources.clone(),
         tr: p.found.tr.clone(),
@@ -1914,11 +1936,18 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         res_info: translate::res_info_offset(&p.tr.plan) as usize,
         nres: p.tr.plan.resources.len(),
     };
-    if trs.len() < TRS_PER_PLAN {
+    let lru = super::super::tune::lean_trs();
+    let cap = if lru && lp.grown.get() { TRS_GROWN } else { TRS_PER_PLAN };
+    if trs.len() < cap {
         trs.push(e);
     } else {
-        let k = lp.next.get() % TRS_PER_PLAN;
-        lp.next.set(k + 1);
+        let k = if lru {
+            least_recent(trs.iter().map(|t| t.used.get()), lp.next.get() as u32)
+        } else {
+            let k = lp.next.get() % TRS_PER_PLAN;
+            lp.next.set(k + 1);
+            k
+        };
         MEMO[5].fetch_add(1, Ordering::Relaxed);
         lp.dropped_trs.borrow_mut().insert(tr_id(trs[k].tkey, &trs[k].resources));
         trs[k] = e;
@@ -2279,6 +2308,15 @@ mod tests {
         assert_eq!(t.put(k[0], 4, 7), None, "the same key replaced in place");
         assert_eq!(t.get(k[0], 4, |&v| v == 7), Some(7));
         assert_eq!(t.get(k[0], 4, |&v| v == 0), None, "`ok` refuses");
+    }
+
+    /// The translation given up under `tune lean_trs` is the one used longest ago, across the
+    /// stamps' wrap.
+    #[test]
+    fn the_least_recently_used_translation_is_given_up() {
+        assert_eq!(least_recent([5u32, 3, 9, 4].into_iter(), 10), 1);
+        assert_eq!(least_recent([u32::MAX - 1, 2, u32::MAX].into_iter(), 3), 0, "stamps across the wrap");
+        assert_eq!(least_recent(std::iter::empty(), 0), 0);
     }
 
 

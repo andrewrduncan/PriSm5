@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 270] = [
+    static ALL: [Tunable; 271] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -323,6 +323,7 @@ pub mod tune {
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_trs", env: "DS_LEAN_TRS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -622,6 +623,15 @@ pub mod tune {
     #[inline]
     pub fn lean_ways() -> u64 {
         get(LEAN_WAYS)
+    }
+
+    /// The translations a compiled lean plan keeps (`shaders_lean::learn`): 0 sixteen, replaced
+    /// round robin (as before); 1 the least recently used replaced, and a plan grown to 32 when it
+    /// misses one it had given up (a working set past 16: shared programs meeting many texture
+    /// kinds). Live.
+    #[inline]
+    pub fn lean_trs() -> bool {
+        get(LEAN_TRS) != 0
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -924,6 +934,7 @@ pub mod tune {
     const TEX_CENSUS: usize = 267;
     const FIRST_TEX: usize = 268;
     const LEAN_WAYS: usize = 269;
+    const LEAN_TRS: usize = 270;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1550,6 +1561,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
+        assert_eq!(ALL[LEAN_TRS].name, "lean_trs");
     }
 
     #[cfg(test)]
