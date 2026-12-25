@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 268] = [
+    static ALL: [Tunable; 269] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,6 +320,7 @@ pub mod tune {
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -601,6 +602,18 @@ pub mod tune {
     #[inline]
     pub fn lean_ways() -> u64 {
         get(LEAN_WAYS)
+    }
+
+    /// Commands that ask the image cache whether block copies are due for their textures
+    /// (`Exec::sync_block_textures`) or HTILE blocks wait to be marked for their depth target
+    /// (`Exec::expand_htile`) answered without its lock when nothing is due there
+    /// (`images::block_copies_due`, `images::htile_waits_for`): 0 the lock each time (the old
+    /// way), 1 the lock only when something may be due, 2 compare: the lock each time, and the
+    /// answers the lock-free check would have given counted against it ('lock-free due:' on
+    /// the status line). Live.
+    #[inline]
+    pub fn lockfree_due() -> u64 {
+        get(LOCKFREE_DUE)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -901,6 +914,7 @@ pub mod tune {
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
     const LEAN_WAYS: usize = 267;
+    const LOCKFREE_DUE: usize = 268;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1525,6 +1539,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
+        assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
     }
 
     #[cfg(test)]
