@@ -16811,7 +16811,9 @@ impl Images {
     /// reload submitted. One that a write covered since it was listed stays marked: the reload may
     /// have read its bytes before that write.
     pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey], list: &[GpuReload]) {
-        for k in keys {
+        // (A dispatch may name an image twice: its second mention would find the mark this very
+        // reload took off, and be counted as another executor's.)
+        for k in first_mentions(keys) {
             if let Some(r) = list.iter().find(|r| r.base == k.base) {
                 use std::sync::atomic::Ordering::Relaxed;
                 RELOAD_RACES[0].fetch_add(1, Relaxed);
@@ -19935,6 +19937,16 @@ pub(super) struct SnapCheck {
 /// Who took the mark off an overwritten image last, for those of 1 MiB of texels and more: (key,
 /// how, the thread, when). For the report of a reload that finds its mark gone (`RELOAD_RACES`).
 static MARK_TAKEN: parking_lot::Mutex<Vec<(ImageKey, &'static str, String, std::time::Instant)>> = parking_lot::Mutex::new(Vec::new());
+
+fn first_mentions<T: PartialEq>(all: &[T]) -> impl Iterator<Item = &T> {
+    all.iter().enumerate().filter(|&(i, x)| !all[..i].contains(x)).map(|(_, x)| x)
+}
+
+#[test]
+fn an_image_named_twice_is_reloaded_once() {
+    assert_eq!(first_mentions(&[3, 5, 3, 3, 7, 5]).copied().collect::<Vec<_>>(), [3, 5, 7]);
+    assert_eq!(first_mentions::<u32>(&[]).count(), 0);
+}
 
 fn note_mark_taken(k: &ImageKey, how: &'static str) {
     if (k.width as u64) * (k.height as u64) < 1 << 20 {
