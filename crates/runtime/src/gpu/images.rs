@@ -1794,21 +1794,29 @@ fn gpu_bases_are_published_on_change_only() {
 /// Whether block copies may be pending for `keys` (`block_copies_possible`, from this thread's
 /// memo of GPU-written bases, or the published set: never under the image cache's lock).
 pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
-    published_any(keys, &GPU_BASES_PUB, &GPU_BASES_GEN, |m| (&mut m.gpu_base_gen, &mut m.gpu_base))
+    published_any(keys, &GPU_BASES_PUB, &GPU_BASES_GEN, gpu_base_memo)
 }
 
 /// Whether block copies may be due for `keys` (`tune lockfree_due`): one of their compressed
 /// textures' bases is in `BLOCK_DUE_PUB`. False: `Images::block_copies` finds none for them.
 pub fn block_copies_due(keys: &[ImageKey]) -> bool {
-    published_any(keys, &BLOCK_DUE_PUB, &BLOCK_DUE_GEN, |m| (&mut m.due_base_gen, &mut m.due_base))
+    published_any(keys, &BLOCK_DUE_PUB, &BLOCK_DUE_GEN, due_base_memo)
+}
+
+fn gpu_base_memo(t: &mut Tls) -> (&mut u64, &mut HashMap<u64, bool>) {
+    (&mut t.gpu_base_gen, &mut t.gpu_base)
+}
+
+fn due_base_memo(t: &mut Tls) -> (&mut u64, &mut HashMap<u64, bool>) {
+    (&mut t.due_base_gen, &mut t.due_base)
 }
 
 /// Whether the base of one of the compressed 2D textures among `keys` is in the published set
-/// `set` (changes counted in `gen`), from this thread's memo of it (`memo`) where it holds.
+/// `set` (changes counted in `moves`), from this thread's memo of it (`memo`) where it holds.
 fn published_any(
     keys: &[ImageKey],
     set: &parking_lot::RwLock<super::fx::Set<u64>>,
-    gen: &std::sync::atomic::AtomicU64,
+    moves: &std::sync::atomic::AtomicU64,
     memo: fn(&mut Tls) -> (&mut u64, &mut HashMap<u64, bool>),
 ) -> bool {
     // (No list while the memo answers: nearly every textured draw asks.)
@@ -1816,7 +1824,7 @@ fn published_any(
     if asked().next().is_none() {
         return false;
     }
-    let g = gen.load(std::sync::atomic::Ordering::Acquire);
+    let g = moves.load(std::sync::atomic::Ordering::Acquire);
     let known: Option<bool> = tls(|t| {
         let (mg, m) = memo(t);
         if *mg != g {
@@ -1843,7 +1851,7 @@ fn published_any(
     tls(|t| {
         let (mg, m) = memo(t);
         // (A change since `g` was read: the flags may be of the newer set; not kept.)
-        if *mg == g && gen.load(std::sync::atomic::Ordering::Acquire) == g {
+        if *mg == g && moves.load(std::sync::atomic::Ordering::Acquire) == g {
             for (b, f) in cands.iter().zip(&flags) {
                 m.insert(*b, *f);
             }
@@ -3716,11 +3724,12 @@ mod span_index_tests {
         }
         for _ in 0..3000 {
             let b = 0x1_0000_0000 + rnd(1 << 34);
-            let n = 1 + rnd(1 << (1 + rnd(28)));
+            let e = 1 + rnd(28);
+            let n = 1 + rnd(1 << e);
             let mut got: Vec<u32> = Vec::new();
             index.overlapping(b, n, |k| got.push(k));
             got.sort_unstable();
-            let want: Vec<u32> = all.iter().filter(|(_, &(a, s))| a < b + n && b < a + s).map(|(&k, _)| k).collect();
+            let want: Vec<u32> = all.iter().filter(|(_, (a, s))| *a < b + n && b < *a + *s).map(|(&k, _)| k).collect();
             assert_eq!(got, want, "[{b:#x}, +{n:#x})");
         }
     }
