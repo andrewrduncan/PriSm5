@@ -3132,7 +3132,7 @@ pub fn classes_line() -> String {
     s.push_str(&format!("    its draw packets per flip by origin, timed as the classes (waits apart): {}\n", dt.join("; ")));
     {
         use super::exec::{RELOAD_CPU, RELOAD_GPU_NO};
-        let g: Vec<String> = ["held or parallel recorder", "tune off / no front end 2", "homes", "refused by the image cache", "no mirror place", "no buffers", "recording failed", "done"].iter().zip(RELOAD_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+        let g: Vec<String> = ["held or parallel recorder", "tune off / no front end 2", "homes", "refused by the image cache", "no mirror place", "no buffers", "recording failed", "done", "outside the mirror: tune 3", "outside: gated on the mirror's watch", "outside: shadow merge failed", "outside: not imported whole", "done from the import"].iter().zip(RELOAD_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
         let (ns, n) = (RELOAD_CPU[0].load(Ordering::Relaxed), RELOAD_CPU[1].load(Ordering::Relaxed));
         s.push_str(&format!("    overwritten images' reloads in the command stream per flip: {}; on the CPU after a drain {:.2} a flip, {:.2} ms a flip ({:.0} us each)\n", g.join(", "), n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3));
     }

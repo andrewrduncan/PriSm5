@@ -326,7 +326,9 @@ pub mod tune {
     }
 
     /// Images whose memory GPU buffer writes covered get its bytes in the command stream (0:
-    /// after a drain, through the CPU; 2: a drain after it, diagnosis).
+    /// after a drain, through the CPU; 2: a drain after it, diagnosis; 3: only inside front end
+    /// 2's mirror, the others after a drain, as before 2026-12-25). Outside the mirror the bytes
+    /// are read from the guest memory's own import, as a buffer binding there reads them.
     #[inline]
     pub fn image_reload_gpu() -> u64 {
         get(IMAGE_RELOAD_GPU)

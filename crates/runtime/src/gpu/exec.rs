@@ -7770,9 +7770,11 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// pure parts].
 /// Overwritten images' reloads in the command stream (`reload_on_gpu`), not done by [a held or
 /// parallel recorder, tune off or no front end 2, homes, `gpu_reloads` refused (placed, depth,
-/// layout, mapping...), no place in the mirror, no buffers, recording failed], [7] done.
+/// layout, mapping...), no place in the mirror, no buffers, recording failed], [7] done; outside
+/// the mirror's span [8 tune 3, 9 gated on the mirror's write watch, 10 a resident shadow's merge
+/// failed, 11 not imported whole], [12] images reloaded from the import (of [7]).
 /// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
-pub static RELOAD_GPU_NO: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub static RELOAD_GPU_NO: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -24073,6 +24075,7 @@ impl Exec {
             return false;
         }
         let mut from = Vec::with_capacity(list.len());
+        let mut outside = 0u64;
         let mut need = [0; 3];
         for r in &list {
             if !super::fe2::on() {
@@ -24082,6 +24085,27 @@ impl Exec {
                 match span(r.base, r.size) {
                     Some((buf, start, end)) if end >= r.base + r.size => from.push((buf, r.base - start)),
                     _ => return false,
+                }
+            } else if !super::fe2::in_span(r.base, r.size) {
+                // Outside the mirror's span: read as a buffer binding there reads it, from the
+                // guest memory's own import, which the writers stored into in place (a resident
+                // shadow over it merged back first, in the stream). The mirror's write watch
+                // does not cover it.
+                if super::tune::image_reload_gpu() == 3 {
+                    return no(8);
+                }
+                if r.wants_write_back() {
+                    return no(9);
+                }
+                if self.resident.iter().any(|s| s.guest < r.base + r.size && r.base < s.guest + s.range) && (self.flush_resident(Some(&[(r.base, r.size)])).is_err() || self.stopped) {
+                    return no(10);
+                }
+                match span(r.base, r.size) {
+                    Some((buf, start, end)) if start <= r.base && end >= r.base + r.size => {
+                        from.push((buf, r.base - start));
+                        outside += 1;
+                    }
+                    _ => return no(11),
                 }
             } else {
                 match self.fe2_place(r.base, r.size, false) {
@@ -24113,6 +24137,7 @@ impl Exec {
             }
         }
         RELOAD_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
+        RELOAD_GPU_NO[12].fetch_add(outside, Ordering::Relaxed);
         // Another queue's command processor uses the images as they are once their marks are gone:
         // what it submits then must follow this reload.
         match super::tune::image_reload_gpu() {
