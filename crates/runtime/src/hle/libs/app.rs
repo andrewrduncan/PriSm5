@@ -433,6 +433,10 @@ sysv! {
         };
         0
     }
+    /// The optional chunks wanted: all are, as all are installed.
+    fn scePlayGoGetOptionalChunk(handle: i32, kind: i32, option: *mut u64) -> i32 {
+        scePlayGoGetSupportedOptionalChunk(handle, kind, option)
+    }
     fn scePlayGoGetChunkId(handle: i32, out: *mut u16, n: u32, entries: *mut u32) -> i32 {
         if handle != PLAYGO_HANDLE { return PG_BAD_HANDLE; }
         if entries.is_null() || (n != 0 && out.is_null()) { return PG_BAD_POINTER; }
@@ -486,7 +490,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libScePlayGo", [
         scePlayGoInitialize, scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetChunkId, scePlayGoSetInstallSpeed,
         scePlayGoGetInstallSpeed, scePlayGoGetEta, scePlayGoGetToDoList, scePlayGoSetToDoList, scePlayGoPrefetch, scePlayGoClose, scePlayGoTerminate,
-        scePlayGoGetInstallChunkId, scePlayGoGetSupportedOptionalChunk, scePlayGoGetProgress,
+        scePlayGoGetInstallChunkId, scePlayGoGetSupportedOptionalChunk, scePlayGoGetOptionalChunk, scePlayGoGetProgress,
     ]);
     reg!(r, "libSceIme", [sceImeKeyboardOpen, sceImeKeyboardClose, sceImeUpdate, sceImeKeyboardGetResourceId, sceImeKeyboardGetInfo]);
     let _ = cstr; // shared helper import

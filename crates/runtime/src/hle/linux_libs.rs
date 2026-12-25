@@ -1,5 +1,7 @@
 //! Shared library HLE connected to Linux host services, including AGC and video output.
 
+#[path = "libs/absent.rs"]
+pub mod absent;
 #[path = "libs/acm.rs"]
 pub mod acm;
 #[path = "libs/acm_conv.rs"]
@@ -57,6 +59,8 @@ pub fn register(r: &mut super::Registry) {
     videoout::register(r);
     videodec2::register(r);
     missing::register(r);
+    absent::register(r);
+    http_uri::register(r);
     ime_dialog::register(r);
     font::register(r);
     json2::register(r);
@@ -84,6 +88,8 @@ pub mod videoout;
 #[path = "libs/videodec2.rs"]
 pub mod videodec2;
 
+#[path = "libs/http_uri.rs"]
+pub mod http_uri;
 #[path = "libs/ime_dialog.rs"]
 pub mod ime_dialog;
 #[path = "libs/font.rs"]
@@ -96,3 +102,22 @@ pub mod guest_pool;
 pub mod json2;
 #[path = "libs/json2_tree.rs"]
 pub mod json2_tree;
+
+#[cfg(test)]
+mod tests {
+    /// This list and `libs/mod.rs` (the other systems') name the same libraries: one missing here
+    /// is neither compiled nor tested on Linux, and nothing says so.
+    #[test]
+    fn both_lists_name_the_same_libraries() {
+        let of = |s: &str| {
+            let mut v: Vec<String> = s.lines().filter(|l| l.starts_with("pub") || l.starts_with("mod ")).filter_map(|l| Some(l.strip_suffix(';')?.split_once("mod ")?.1.to_string())).collect();
+            let mut r: Vec<String> = s.lines().filter_map(|l| Some(l.trim().strip_suffix("::register(r);")?.to_string())).collect();
+            v.sort();
+            r.sort();
+            (v, r)
+        };
+        let (linux, others) = (of(include_str!("linux_libs.rs")), of(include_str!("libs/mod.rs")));
+        assert!(linux.0.len() > 30 && linux.1.len() > 20, "{linux:?}");
+        assert_eq!(linux, others);
+    }
+}

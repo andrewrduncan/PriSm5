@@ -205,6 +205,11 @@ sysv! {
         crate::info!("sceHttpCreateRequestWithURL(method {method}, {}) (network is offline)", cstr(url));
         next_id()
     }
+    /// The method by its name.
+    fn sceHttpCreateRequestWithURL2(conn: i32, method: *const u8, url: *const u8, len: u64) -> i32 {
+        crate::info!("sceHttpCreateRequestWithURL2({}, {}) (network is offline)", cstr(method), cstr(url));
+        next_id()
+    }
 
     /// As the WithURL calls, from a server name, scheme and port, and a path.
     fn sceHttpCreateConnection(tmpl: i32, server: *const u8, scheme: *const u8, port: u32, keep: i32) -> i32 {
@@ -231,7 +236,7 @@ sysv! {
                 crate::info!("MsgDialog mode {mode}");
             }
         }
-        0
+        crate::hle::libs::absent::MSG_DIALOG.set(DIALOG_FINISHED)
     }
     fn sceNpProfileDialogGetResult(result: *mut u8) -> i32 {
         if !result.is_null() { std::ptr::write_bytes(result, 0, 4); }
@@ -342,6 +347,7 @@ fixed! {
     sceNetResolverCreate => 1,
     sceNetResolverDestroy => 0,
     sceNetResolverStartNtoa => NET_ERROR_ENETDOWN,
+    sceNetResolverStartNtoaMultipleRecords => NET_ERROR_ENETDOWN,
     sceNetResolverStartAton => NET_ERROR_ENETDOWN,
     sceNetEpollCreate => 1,
     sceNetEpollControl => 0,
@@ -354,6 +360,7 @@ fixed! {
     sceNetRecvfrom => NET_ERROR_EBADF,
     sceNetSend => NET_ERROR_EBADF,
     sceNetSendto => NET_ERROR_EBADF,
+    sceNetSendmsg => NET_ERROR_EBADF,
     sceNetConnect => NET_ERROR_EBADF,
     sceNetBind => NET_ERROR_EBADF,
     sceNetListen => NET_ERROR_EBADF,
@@ -404,9 +411,9 @@ fixed! {
     sceSslTerm => 0,
     // Dialogs
     sceCommonDialogInitialize => 0,
-    sceMsgDialogInitialize => 0,
+    sceMsgDialogInitialize => crate::hle::libs::absent::MSG_DIALOG.set(1),
     sceMsgDialogUpdateStatus => DIALOG_FINISHED,
-    sceMsgDialogTerminate => 0,
+    sceMsgDialogTerminate => crate::hle::libs::absent::MSG_DIALOG.set(0),
     sceNpProfileDialogInitialize => 0,
     sceNpProfileDialogOpen => 0,
     sceNpProfileDialogUpdateStatus => DIALOG_FINISHED,
@@ -480,9 +487,9 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceNet", [
         sceNetErrnoLoc, sceNetHtons, sceNetNtohs, sceNetHtonl, sceNetNtohl, sceNetInetPton, sceNetInetNtop,
         sceNetEpollWait, sceNetInit, sceNetTerm, sceNetPoolCreate, sceNetPoolDestroy, sceNetResolverCreate,
-        sceNetResolverDestroy, sceNetResolverStartNtoa, sceNetResolverStartAton, sceNetEpollCreate,
+        sceNetResolverDestroy, sceNetResolverStartNtoa, sceNetResolverStartNtoaMultipleRecords, sceNetResolverStartAton, sceNetEpollCreate,
         sceNetEpollControl, sceNetEpollDestroy, sceNetEpollAbort, sceNetSocket, sceNetSocketClose,
-        sceNetSocketAbort, sceNetRecv, sceNetRecvfrom, sceNetSend, sceNetSendto, sceNetConnect, sceNetBind,
+        sceNetSocketAbort, sceNetRecv, sceNetRecvfrom, sceNetSend, sceNetSendto, sceNetSendmsg, sceNetConnect, sceNetBind,
         sceNetListen, sceNetAccept, sceNetSetsockopt, sceNetGetsockopt, sceNetGetsockname, sceNetShutdown,
         sceNetGetMacAddress, sceNetEtherNtostr,
     ]);
@@ -493,7 +500,7 @@ pub fn register(r: &mut Registry) {
         sceNetCtlGetNatInfo, sceNetCtlCheckCallback, sceNetCtlUnregisterCallback,
     ]);
     reg!(r, "libSceHttp", [
-        sceHttpCreateEpoll, sceHttpWaitRequest, sceHttpCreateConnectionWithURL, sceHttpCreateRequestWithURL,
+        sceHttpCreateEpoll, sceHttpWaitRequest, sceHttpCreateConnectionWithURL, sceHttpCreateRequestWithURL, sceHttpCreateRequestWithURL2,
         sceHttpCreateConnection, sceHttpCreateRequest, sceHttpGetAllResponseHeaders,
         sceHttpInit, sceHttpTerm, sceHttpCreateTemplate, sceHttpDeleteTemplate, sceHttpSetNonblock,
         sceHttpDestroyEpoll, sceHttpsEnableOption, sceHttpsDisableOption, sceHttpsSetSslCallback, sceHttpAddRequestHeader,
@@ -504,7 +511,7 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceSsl", [sceSslInit, sceSslTerm, sceSslGetCaCerts, sceSslFreeCaCerts]);
     reg!(r, "libScePosix", [
-        socket, bind, listen, accept, connect, getsockname, recv, recvfrom, send, sendto, setsockopt, shutdown, select, fcntl, inet_ntop,
+        socket, bind, listen, accept, connect, getsockname, recv, recvfrom, send, sendto, setsockopt, getsockopt, shutdown, select, fcntl, inet_ntop,
     ]);
     reg!(r, "libSceNpManager", [sceNpGetSandboxInfo]);
     reg!(r, "libSceCommonDialog", [sceCommonDialogInitialize]);
@@ -576,6 +583,7 @@ sysv! {
     fn send(fd: i32, buf: *const u8, n: u64, flags: i32) -> i64 { no_socket(fd) as i64 }
     fn sendto(fd: i32, buf: *const u8, n: u64, flags: i32, to: *const u8, len: u32) -> i64 { no_socket(fd) as i64 }
     fn setsockopt(fd: i32, level: i32, name: i32, val: *const u8, len: u32) -> i32 { no_socket(fd) }
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32 { no_socket(fd) }
     fn shutdown(fd: i32, how: i32) -> i32 { no_socket(fd) }
     /// `select(nfds, read, write, except, timeval*)`: files are always ready to read and write and
     /// have no exceptions, a descriptor that is not open is EBADF. With none named it is a sleep:

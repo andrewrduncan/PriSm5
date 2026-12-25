@@ -225,11 +225,11 @@ fixed! {
     sceErrorDialogTerminate => 0,
     // WebBrowserDialog: closed by the user as soon as it opens (3: finished), so that a title
     // waiting for its end does not wait for good.
-    sceWebBrowserDialogInitialize => 0,
-    sceWebBrowserDialogOpen => 0,
+    sceWebBrowserDialogInitialize => crate::hle::libs::absent::WEB_DIALOG.set(1),
+    sceWebBrowserDialogOpen => crate::hle::libs::absent::WEB_DIALOG.set(3),
     sceWebBrowserDialogUpdateStatus => 3,
     sceWebBrowserDialogGetResult => 0,
-    sceWebBrowserDialogTerminate => 0,
+    sceWebBrowserDialogTerminate => crate::hle::libs::absent::WEB_DIALOG.set(0),
     // The user's use of a paid online feature, told to the system.
     sceNpNotifyPremiumFeature => 0,
     // LibcInternalExt diagnostics hooks.
