@@ -9599,8 +9599,8 @@ struct Bound {
     /// Buffers bound through a VRAM shadow (copied in before, out after).
     shadows: Vec<Shadow>,
     /// Where each buffer binding was placed (DS_PROFILE_GPU): (Placement,
-    /// bound bytes, written).
-    placements: Vec<(Placement, u64, bool)>,
+    /// bound bytes, written, guest base).
+    placements: Vec<(Placement, u64, bool, u64)>,
     /// Buffer bindings read where guest memory (or its video-memory home)
     /// holds the data, with `tune race_checks`: (base, size, kind: 1
     /// written, 2 data-only loads read on the GPU, 4 an unbounded pointer).
@@ -9867,7 +9867,11 @@ fn ps_tests_line() -> Option<String> {
     ))
 }
 
-pub(crate) fn note_placements(addr: u64, groups: [u32; 3], indirect: bool, placements: &[(Placement, u64, bool)]) {
+pub(crate) fn note_placements(addr: u64, groups: [u32; 3], indirect: bool, placements: &[(Placement, u64, bool, u64)]) {
+    use super::writtenranges::{note, Use};
+    for &(k, n, w, base) in placements.iter().filter(|p| p.0 != Placement::None) {
+        note(base, n, if w { Use::Write } else { Use::Read }, addr, k == Placement::Host);
+    }
     let mut g = SHADER_PLACEMENTS.lock();
     let e = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
     e.dispatches += 1;
@@ -9879,7 +9883,7 @@ pub(crate) fn note_placements(addr: u64, groups: [u32; 3], indirect: bool, place
     if e.bindings.len() < placements.len() {
         e.bindings.resize(placements.len(), ([0; 11], 0, 0));
     }
-    for (b, &(k, n, w)) in e.bindings.iter_mut().zip(placements) {
+    for (b, &(k, n, w, _)) in e.bindings.iter_mut().zip(placements) {
         b.0[PLACEMENTS.iter().position(|&x| x == k).unwrap_or(7)] += 1;
         b.1 += n;
         b.2 += w as u64;
@@ -17879,6 +17883,7 @@ pub fn reset_shader_profile() {
     *BARRIER_QUEUE_SITES.lock() = None;
     *CS_CPU.lock() = None;
     *SHADER_PLACEMENTS.lock() = None;
+    super::writtenranges::reset();
     *PS_TESTS.lock() = None;
     *SEG_TIME.lock() = None;
     *SEG_RING.lock() = None;
@@ -18141,6 +18146,12 @@ pub fn shader_profile() -> String {
         s.push_str(&l);
     }
     let top = std::env::var("DS_PROFILE_TOP").ok().and_then(|x| x.parse().ok()).unwrap_or(15);
+    s.push_str(&super::writtenranges::report(
+        profile_flips(),
+        top,
+        &|k| m.get(&k).map(|x| (x[0], x[1] / x[0].max(1))),
+        &|k| format!("{} {:#x}", if k & DRAW_KEY != 0 { "draws" } else { "cs" }, k & !DRAW_KEY),
+    ));
     let code = code_label;
     for (a, x) in v.iter().take(top) {
         let n = x[0].max(1);
@@ -29602,7 +29613,7 @@ impl Exec {
                             }
                         }
                         if profiling() || draw::vs_dump_pending() {
-                            bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
+                            bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written, base));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
                         if super::smalltrack::on() {
@@ -31717,6 +31728,9 @@ impl Exec {
         let (ring, at) = self.bind_sgpr(&p, &mut bound)?;
         if profiling() {
             note_placements(p.addr, groups, indirect.is_some(), &bound.placements);
+            if let Some(at) = indirect {
+                super::writtenranges::note(at, 12, super::writtenranges::Use::Args, p.addr, false);
+            }
         }
         lap.mark(7);
         let t_bind = since(t0);
