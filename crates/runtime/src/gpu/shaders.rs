@@ -4434,6 +4434,19 @@ pub(crate) fn lds_in_device_memory(rsrc2: u32) -> bool {
     bytes > 0 && bytes + 1024 > super::hal::caps().max_workgroup_bytes
 }
 
+#[cfg(test)]
+#[test]
+fn a_spec_difference_is_named_by_its_field() {
+    let a = cs_spec(0x1000, 0, [64, 1, 1], false, 1, 0);
+    let mut b = a.clone();
+    assert_eq!(super::exec::spec_diff(&a, &b), "specs equal");
+    // (One of the fields the old list left out: it read "code_base only".)
+    b.gpu_loads ^= 4;
+    b.code_base = 0x2000;
+    let d = super::exec::spec_diff(&a, &b);
+    assert!(d.contains("gpu_loads") && d.contains("code_base 4096 -> 8192"), "{d}");
+}
+
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
 fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64, holes: u64) -> Spec {

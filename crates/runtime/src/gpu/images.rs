@@ -6207,6 +6207,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
     let own = |buf, mem, ptr, cap| Staging { of: StageMem { buf, mem, range: None }, ptr, cap };
     let Some(k) = staging_class(size) else {
         STAGING_STATS[2].fetch_add(1, Relaxed);
+        FRESH_STAGING.with(|c| c.set(true));
         let (buf, mem, ptr) = hal::host_buffer(size.max(4), hal::BufUsage::TRANSFER_SRC)?;
         return Ok(own(buf, mem, ptr, size.max(4)));
     };
@@ -6225,6 +6226,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
         return Ok(own(buf, mem, ptr as *mut u8, 64 << 10 << c));
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
+    FRESH_STAGING.with(|c| c.set(true));
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
         p.owned.insert(buf, (k, ptr as usize));
@@ -6652,11 +6654,13 @@ thread_local! {
 struct Steps {
     last: std::time::Instant,
     longest: (std::time::Duration, &'static str),
+    /// This thread's minor page faults when the step began (`tune tex_census`; else 0).
+    faults: u64,
 }
 
 impl Steps {
     fn new(now: std::time::Instant) -> Steps {
-        Steps { last: now, longest: (std::time::Duration::ZERO, "") }
+        Steps { last: now, longest: (std::time::Duration::ZERO, ""), faults: if super::tune::tex_census() { thread_minor_faults() } else { 0 } }
     }
 
     /// The step `name` ended now; the next begins.
@@ -6666,6 +6670,11 @@ impl Steps {
             self.longest = (d, name);
         }
         self.last = now;
+        if super::tune::tex_census() {
+            let f = thread_minor_faults();
+            tex_census_note(name, d.as_nanos() as u64, f.saturating_sub(self.faults));
+            self.faults = f;
+        }
     }
 
     /// ", 44 ms of it in ..." for one of a millisecond or more.
@@ -6682,10 +6691,151 @@ thread_local! {
 }
 
 fn steps_begin(now: std::time::Instant) {
+    FRESH_STAGING.with(|c| c.set(false));
     UPLOAD_STEPS.with(|s| s.set(Some(Steps::new(now))));
 }
 
+thread_local! {
+    /// The upload in progress on this thread took staging made for it, not reused (`staging_take`).
+    static FRESH_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's minor page faults so far (Linux: `getrusage(RUSAGE_THREAD)`; elsewhere 0).
+fn thread_minor_faults() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) } == 0 {
+            return u.ru_minflt as u64;
+        }
+    }
+    0
+}
+
+/// `tune tex_census`: by (step, thread class, fresh staging): [steps, ns, minor faults]; the
+/// window's (`frametimes`) and since the start.
+type TexSteps = HashMap<(&'static str, u8, bool), [u64; 3]>;
+static TEX_STEPS: Mutex<[Option<TexSteps>; 2]> = Mutex::new([None, None]);
+/// `tune tex_census`, by thread class: [calls of `finish_refreshes`, its own uploads, ns in them,
+/// waits for other threads' uploads, ns in those, commits, ns waited for the cache's lock at a
+/// commit, jobs handed to the helpers (`tune tex_helpers`), batches whose hand-over waited for a
+/// helper (`handed_wait`), ns of those waits]; the window's and since the start.
+static TEX_OWN: [[[std::sync::atomic::AtomicU64; 10]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 10] }; 4] }; 2];
+
+fn tex_census_note(step: &'static str, ns: u64, faults: u64) {
+    let key = (step, hold_class() as u8, FRESH_STAGING.with(|c| c.get()));
+    let mut g = TEX_STEPS.lock();
+    for m in g.iter_mut() {
+        let e = m.get_or_insert_with(HashMap::default).entry(key).or_insert([0; 3]);
+        e[0] += 1;
+        e[1] += ns;
+        e[2] += faults;
+    }
+}
+
+fn tex_own(i: usize, v: u64) {
+    let c = hold_class();
+    for w in &TEX_OWN {
+        w[c][i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `tune tex_census`: draws that sampled an image while its re-upload was with a background worker
+/// (`remap_background`, the image's old contents): per image, [binds, first frame, last frame,
+/// frames].
+static OLD_SAMPLES: Mutex<Option<HashMap<ImageKey, [u64; 4]>>> = Mutex::new(None);
+
+fn note_old_sample(key: &ImageKey, frame: u64) {
+    if !super::tune::tex_census() {
+        return;
+    }
+    old_sample_into(OLD_SAMPLES.lock().get_or_insert_with(HashMap::default), key, frame);
+}
+
+fn old_sample_into(m: &mut HashMap<ImageKey, [u64; 4]>, key: &ImageKey, frame: u64) {
+    if m.len() >= 4096 && !m.contains_key(key) {
+        return;
+    }
+    let e = m.entry(*key).or_insert([0, frame, frame, 1]);
+    e[0] += 1;
+    if frame != e[2] {
+        e[2] = frame;
+        e[3] += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn old_samples_count_binds_and_frames_apart() {
+    let mut m = HashMap::default();
+    let k = ImageKey { base: 0x1000, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false };
+    for f in [5, 5, 5, 6, 9] {
+        old_sample_into(&mut m, &k, f);
+    }
+    assert_eq!(m[&k], [5, 5, 9, 3]);
+}
+
+/// The census's text: steps by ms, own time, old samples (`window`: since the last `frametimes`,
+/// then reset; else since the start).
+fn tex_census_text(window: bool) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    const CLASSES: [&str; 4] = ["graphics", "its workers", "compute", "other"];
+    let w = !window as usize;
+    let steps = {
+        let mut g = TEX_STEPS.lock();
+        if window { g[0].take() } else { g[1].clone() }
+    };
+    let mut v: Vec<((&'static str, u8, bool), [u64; 3])> = steps.unwrap_or_default().into_iter().collect();
+    v.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+    let steps: Vec<String> = v.iter().take(16).map(|((n, c, f), x)| format!("{n} on {}{} {:.1} ms ({}, {} faults)", CLASSES[*c as usize % 4], if *f { " with fresh staging" } else { "" }, x[1] as f64 / 1e6, x[0], x[2])).collect();
+    let own: Vec<String> = (0..4)
+        .filter_map(|c| {
+            let x: Vec<u64> = TEX_OWN[w][c].iter().map(|a| if window { a.swap(0, Relaxed) } else { a.load(Relaxed) }).collect();
+            (x[0] + x[5] + x[8] > 0).then(|| format!("{}: {} own uploads {:.1} ms, {} waits for others' {:.1} ms, {} commits waited {:.1} ms for the lock, {} handed to the helpers, {} batches waited for them {:.1} ms", CLASSES[c], x[1], x[2] as f64 / 1e6, x[3], x[4] as f64 / 1e6, x[5], x[6] as f64 / 1e6, x[7], x[8], x[9] as f64 / 1e6))
+        })
+        .collect();
+    let old = if window {
+        String::new()
+    } else {
+        let g = OLD_SAMPLES.lock();
+        let mut o: Vec<(&ImageKey, &[u64; 4])> = g.iter().flat_map(|m| m.iter()).collect();
+        o.sort_by(|a, b| b.1[3].cmp(&a.1[3]));
+        let n: u64 = o.iter().map(|x| x.1[0]).sum();
+        if n == 0 {
+            String::new()
+        } else {
+            format!("; draws sampling an image whose re-upload was with a background worker (its old contents): {n} binds of {} images, most frames: {}", o.len(), o.iter().take(6).map(|(k, x)| format!("{:#x} {}x{} {:?}: {} frames ({}..{}), {} binds", k.base, k.width, k.height, k.format, x[3], x[1], x[2], x[0])).collect::<Vec<_>>().join("; "))
+        }
+    };
+    if steps.is_empty() && own.is_empty() && old.is_empty() {
+        return String::new();
+    }
+    // (The window's: the difference since the last window's figures.)
+    static STAGING_SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let st: Vec<u64> = STAGING_STATS.iter().zip(&STAGING_SEEN).map(|(a, seen)| {
+        let v = a.load(Relaxed);
+        if window { v - seen.swap(v, Relaxed).min(v) } else { v }
+    }).collect();
+    format!("texture uploads (`tune tex_census`): steps {}; own {}; staging reused {}, made {}, oversized {}{old}", steps.join(", "), if own.is_empty() { "none".into() } else { own.join("; ") }, st[0], st[1], st[2])
+}
+
+/// The census's status line ("" when off and empty).
+pub fn tex_census_line() -> String {
+    let t = tex_census_text(false);
+    if t.is_empty() { t } else { format!("    {t}\n") }
+}
+
+/// The census's `frametimes` clause since the last ("" when off and empty).
+pub fn tex_census_window() -> String {
+    if !super::tune::tex_census() {
+        return String::new();
+    }
+    let t = tex_census_text(true);
+    if t.is_empty() { t } else { format!("; {t}") }
+}
+
 fn step_ends(now: std::time::Instant, name: &'static str) {
+    helper_at(name);
     UPLOAD_STEPS.with(|c| {
         if let Some(mut s) = c.get() {
             s.end(now, name);
@@ -11997,6 +12147,186 @@ fn note_awaited(refreshing: &HashMap<ImageKey, std::sync::Arc<RefreshWait>>, key
     }
 }
 
+/// `tune tex_helpers` (N > 0): uploads left for after the lock go to N helper threads, which read,
+/// hash, untile and commit them (`run_refresh`, as the remap workers do); the thread that bound
+/// them goes on recording. Their copies land in the shared upload buffer (`record_batched`) that
+/// rides ahead of the next main-queue batch, and every batch's hand-over to the submitter first
+/// waits until all jobs handed so far are committed (`handed_wait`): the card never runs a batch
+/// before the uploads of the textures it binds, and no draw samples an image's old contents. A
+/// later binding of a texture not committed yet waits for THAT job (`refreshing`, `waits_for`).
+/// The jobs handed and not yet committed.
+static HANDED: Mutex<Vec<std::sync::Arc<RefreshWait>>> = Mutex::new(Vec::new());
+/// [jobs handed, run, failed, ns run].
+static HELPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn helper_sender() -> Option<&'static std::sync::mpsc::Sender<RefreshJob>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<RefreshJob>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        // (The count as first asked for; the switch itself stays live: 0 hands nothing over.)
+        let n = super::tune::tex_helpers().clamp(1, 16);
+        let (tx, rx) = std::sync::mpsc::channel::<RefreshJob>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for i in 0..n {
+            let rx = rx.clone();
+            // (A guest signal stack: untiling and hashing read guest memory.)
+            let r = crate::thread::spawn_host(&format!("gpu-tex-help{i}"), 8 << 20, Box::new(move || loop {
+                HELPER_NO.with(|c| c.set(i as u8));
+                helper_at("idle");
+                let job = match rx.lock().recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+                helper_at("starting a job");
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_micros(HELPER_DELAY_US.load(Relaxed)));
+                let wait = job.wait.clone();
+                let t0 = std::time::Instant::now();
+                let r = run_refresh(job);
+                HELPED[if r.is_ok() { 1 } else { 2 }].fetch_add(1, Relaxed);
+                HELPED[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                if let Err(e) = r {
+                    crate::warn!("images: a texture upload on a helper thread failed: {e}");
+                }
+                // (`run_refresh` marks it done on every road; once more for a panic-free
+                // early return that did not.)
+                *wait.done.lock() = true;
+                wait.cv.notify_all();
+            }));
+            if let Err(e) = r {
+                crate::warn!("images: texture helper thread {i} not started ({e}); uploads stay on the thread that binds them");
+                return None;
+            }
+        }
+        Some(tx)
+    })
+    .as_ref()
+}
+
+thread_local! {
+    /// This thread's number among the texture helpers (255: not one).
+    static HELPER_NO: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
+}
+/// Each helper's last step ended ("idle" between jobs), for a batch's long wait (`handed_wait`).
+static HELPER_NOW: Mutex<[&'static str; 16]> = Mutex::new(["idle"; 16]);
+/// [hand-overs that waited 50 ms or more, their ns, the longest ns].
+static HANDED_LONG: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// (Tests: each helper job starts this many us late.)
+#[cfg(test)]
+static HELPER_DELAY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn helper_at(step: &'static str) {
+    let i = HELPER_NO.with(|c| c.get());
+    if i != 255 {
+        HELPER_NOW.lock()[i as usize % 16] = step;
+    }
+}
+
+/// The jobs this thread runs itself: all of them with `tune tex_helpers` 0, else none (the rest
+/// are handed to the helpers, `HANDED`).
+fn hand_over(jobs: Vec<RefreshJob>) -> Vec<RefreshJob> {
+    if jobs.is_empty() || super::tune::tex_helpers() == 0 {
+        return jobs;
+    }
+    let Some(tx) = helper_sender() else { return jobs };
+    let mut own = Vec::new();
+    let mut g = HANDED.lock();
+    for job in jobs {
+        let w = job.wait.clone();
+        match tx.send(job) {
+            Ok(()) => {
+                g.push(w);
+                HELPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if super::tune::tex_census() {
+                    tex_own(7, 1);
+                }
+            }
+            Err(std::sync::mpsc::SendError(job)) => own.push(job),
+        }
+    }
+    own
+}
+
+/// Before a batch goes to the submitter: every upload handed to the helpers so far is committed
+/// (its copy recorded in the upload buffer that rides ahead of the batch). The jobs not done yet
+/// are waited for, one by one; none is passed over (a 5 s warning, then on, as `finish_refreshes`).
+pub fn handed_wait() {
+    if HANDED.lock().is_empty() {
+        return;
+    }
+    let pending: Vec<std::sync::Arc<RefreshWait>> = HANDED.lock().iter().filter(|w| !*w.done.lock()).cloned().collect();
+    if !pending.is_empty() {
+        let t0 = std::time::Instant::now();
+        for w in &pending {
+            let mut g = w.done.lock();
+            while !*g {
+                if w.cv.wait_for(&mut g, std::time::Duration::from_secs(5)).timed_out() && !*g {
+                    crate::warn!("images: a batch waited 5 s for a texture upload on a helper thread; going on");
+                    break;
+                }
+            }
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        if super::tune::tex_census() {
+            tex_own(8, 1);
+            tex_own(9, ns);
+        }
+        if ns >= 50_000_000 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let n = HANDED_LONG[0].fetch_add(1, Relaxed);
+            HANDED_LONG[1].fetch_add(ns, Relaxed);
+            HANDED_LONG[2].fetch_max(ns, Relaxed);
+            if n < 20 {
+                let at = *HELPER_NOW.lock();
+                let k = (super::tune::tex_helpers().clamp(1, 16)) as usize;
+                crate::info!("images: a batch's hand-over waited {} ms for {} texture uploads on helper threads; the helpers' last steps: {}", ns / 1_000_000, pending.len(), at[..k].join("; "));
+            }
+        }
+        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("waiting for {} texture uploads on helper threads", pending.len()));
+    }
+    // (Only those done go: one handed meanwhile is waited for by the next batch.)
+    HANDED.lock().retain(|w| !*w.done.lock());
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_hand_over_waits_for_every_upload_handed_and_keeps_none_done() {
+    use std::sync::Arc;
+    crate::hle::kernel::time::init();
+    let (slow, quick) = (Arc::new(RefreshWait::default()), Arc::new(RefreshWait::default()));
+    *quick.done.lock() = true;
+    HANDED.lock().extend([slow.clone(), quick.clone()]);
+    let s2 = slow.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        *s2.done.lock() = true;
+        s2.cv.notify_all();
+    });
+    let t0 = std::time::Instant::now();
+    handed_wait();
+    // (The one not done was waited for, never passed over.)
+    assert!(*slow.done.lock() && t0.elapsed() >= std::time::Duration::from_millis(25));
+    assert!(!HANDED.lock().iter().any(|w| Arc::ptr_eq(w, &slow) || Arc::ptr_eq(w, &quick)));
+    t.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn no_upload_wakes_no_helper() {
+    assert!(hand_over(Vec::new()).is_empty());
+}
+
+/// The helpers' status part ("" before any job).
+pub fn helpers_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: Vec<u64> = HELPED.iter().map(|a| a.load(Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    let l: Vec<u64> = HANDED_LONG.iter().map(|a| a.load(Relaxed)).collect();
+    format!("    texture helpers (`tune tex_helpers`): {} uploads handed, {} run, {} failed, {:.0} ms on the helpers; hand-overs that waited 50 ms or more {} ({:.0} ms, longest {:.0} ms)\n", v[0], v[1], v[2], v[3] as f64 / 1e6, l[0], l[1] as f64 / 1e6, l[2] as f64 / 1e6)
+}
+
 /// After the lock: this thread's deferred re-uploads (chosen and detiled
 /// outside it, recorded under it), then its waits for those of other
 /// threads whose textures it bound meanwhile; its own come first, so no two
@@ -12006,13 +12336,24 @@ pub fn finish_refreshes() -> Result<(), String> {
     REFRESH_DEFER.with(|d| d.set(false));
     REFRESH_KEEPS.with(|d| d.set(false));
     let jobs = REFRESH_JOBS.with(|j| std::mem::take(&mut *j.borrow_mut()));
+    let census = super::tune::tex_census();
+    let t_jobs = std::time::Instant::now();
+    let n_jobs = jobs.len() as u64;
     let mut err = None;
+    let jobs = hand_over(jobs);
     for job in jobs {
         if let Err(e) = run_refresh(job) {
             err.get_or_insert(e);
         }
     }
     let waits = REFRESH_WAITS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    if census {
+        tex_own(0, 1);
+        tex_own(1, n_jobs);
+        tex_own(2, t_jobs.elapsed().as_nanos() as u64);
+        tex_own(3, waits.len() as u64);
+    }
+    let t_waits = std::time::Instant::now();
     for w in waits {
         let t0 = std::time::Instant::now();
         let mut g = w.done.lock();
@@ -12023,6 +12364,9 @@ pub fn finish_refreshes() -> Result<(), String> {
             }
         }
         REFRESH_OUT[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+    if census {
+        tex_own(4, t_waits.elapsed().as_nanos() as u64);
     }
     match err {
         Some(e) => Err(e),
@@ -12179,7 +12523,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
         }
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
+    let t_lock = std::time::Instant::now();
     let r = with(|im| {
+        if super::tune::tex_census() {
+            tex_own(5, 1);
+            tex_own(6, t_lock.elapsed().as_nanos() as u64);
+        }
         let r = im.commit_refresh(&job, prepared, hashes, t0);
         if coalesced && r.is_err() {
             super::track::force_dirty(job.region);
@@ -12518,6 +12867,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         }
     });
     let asked = holds_on().then(std::time::Instant::now);
+    let ft_asked = super::firsttex::start();
     let requested = super::timeline::mark();
     let mut g = if holder_trace() {
         match IMAGES.try_lock_for(std::time::Duration::from_millis(1)) {
@@ -12531,6 +12881,9 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         super::lockstat::IMAGE_CACHE.lock(&IMAGES)
     };
     let timing = CacheTiming::acquired(requested);
+    if let Some(a) = ft_asked {
+        super::firsttex::lock_wait(a.elapsed().as_nanos() as u64, hold_class());
+    }
     if holder_trace() {
         let l = std::panic::Location::caller();
         *HOLDER_AT.lock() = (crate::log::thread_name(), l.file(), l.line());
@@ -12935,6 +13288,9 @@ impl Images {
                 UPLOAD_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
                 let r = hal::wait_fence_done(fence, 10_000_000_000);
+                if super::firsttex::on() {
+                    super::firsttex::step_ns(super::firsttex::Step::ReapWait, t0.elapsed().as_nanos() as u64);
+                }
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("earlier texture uploads ({} in flight, {} MiB)", self.inflight.len(), bytes >> 20));
                 if let Err(e) = r {
                     if super::exec::lose_device() {
@@ -16192,6 +16548,8 @@ impl Images {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
+            } else if wait.is_some_and(|w| w.background) {
+                note_old_sample(&k, frame);
             }
             if how == "exact" {
                 self.note_layout(k, t);
@@ -16210,6 +16568,7 @@ impl Images {
         }
         let ts = timed();
         let t_first = std::time::Instant::now();
+        let _first = super::firsttex::on().then(super::firsttex::First::new);
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
         if storage && self.only_gpu_zeros(&key, t) {
@@ -16253,7 +16612,9 @@ impl Images {
         let t_up = std::time::Instant::now();
         let uploaded = {
             UPLOAD_STORAGE.with(|c| c.set(storage));
+            let ft = super::firsttex::start();
             let r = self.upload(image, key, t);
+            super::firsttex::end(super::firsttex::Step::Upload, ft);
             UPLOAD_STORAGE.with(|c| c.set(false));
             note_step(3, ts);
             r
@@ -16281,14 +16642,18 @@ impl Images {
         let _ = frame;
         // CPU writes to the source re-upload it (write tracking).
         let ts = timed();
+        let ft = super::firsttex::start();
         let region = source.and_then(|(b, n)| super::track::watch(b, n));
+        super::firsttex::end(super::firsttex::Step::Watch, ft);
         note_step(4, ts);
         if source.is_some() && region.is_none() {
             self.report(format!("texture {:#x} is not write-tracked (read-only or unmapped pages): later CPU updates are not seen", t.base));
         }
         let ts = timed();
         let t_watched = std::time::Instant::now();
+        let ft = super::firsttex::start();
         let hashes = source.map(|(b, n)| all_hashes(b, n)).unwrap_or([0; SLICES]);
+        super::firsttex::end(super::firsttex::Step::Hash, ft);
         note_step(5, ts);
         // First uploads of 30 ms or more: where their time went (diagnosis; the upload's own
         // line, `images: GPU-detiled upload of` or `images: upload of`, splits its part).
@@ -18172,6 +18537,8 @@ impl Images {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
+            } else if w.background {
+                note_old_sample(&key, frame);
             }
             return Ok(());
         }
@@ -18298,8 +18665,10 @@ impl Images {
                     super::track::Why::Remap(rb, rl, op) => Some((rb, rl, op)),
                     _ => None,
                 };
-                // (A large one in order, as under the lock: no draw samples the image as it was.)
-                let background = !large && remap.is_some() && remap_background(n);
+                // (A large one in order, as under the lock: no draw samples the image as it was.
+                // With the texture helpers (`tune tex_helpers`) none goes to the remap workers
+                // either: the helpers run it and every batch waits for it, as for the rest.)
+                let background = !large && remap.is_some() && remap_background(n) && super::tune::tex_helpers() == 0;
                 let wait = std::sync::Arc::new(RefreshWait { background, ..Default::default() });
                 self.refreshing.insert(key, wait.clone());
                 REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -20234,7 +20603,12 @@ impl Images {
         };
         let v = {
             use hal::Backend;
-            hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
+            {
+                let ft = super::firsttex::start();
+                let v = hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"));
+                super::firsttex::end(super::firsttex::Step::View, ft);
+                v?
+            }
         };
         img.views.insert(vkey, v);
         if (no_top || min_lod != 0) && !hal::caps().view_min_lod {
@@ -21020,6 +21394,56 @@ mod promote_tests {
             store(1, 2, 301);
             assert_eq!(read(), [100, 301, 200, 103, 104, 305, 106, 107, 208]);
         }
+    }
+
+    /// A texture's first upload handed to a helper that starts it late (`HELPER_DELAY_US`): the
+    /// batch's hand-over waits for it, and the image holds guest memory's bytes, not what it held
+    /// before (`tune tex_helpers`, `handed_wait`).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_slow_helper_upload_is_in_the_image_before_the_batch() {
+        const N: usize = 32 * 32;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let helpers = super::super::tune::tex_helpers();
+        assert!(super::super::tune::set("tex_helpers", 1));
+        HELPER_DELAY_US.store(40_000, std::sync::atomic::Ordering::Relaxed);
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 75, 9, 32, 32, 1, 9, 0xfac);
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "helper test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, len as usize) };
+        let k = Images::key_of(&t).unwrap();
+        assert!(reupload_on_cpu(&k, &t), "a texture whose upload is left for after the lock");
+        defer_refreshes(false);
+        let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+        let t0 = std::time::Instant::now();
+        finish_refreshes().unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(30), "handed over, not run here");
+        assert!(!HANDED.lock().is_empty(), "one job with the helper");
+        handed_wait();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(40), "the hand-over waited for the slow job");
+        flush_uploads();
+        let (dst, _m, at) = hal::host_buffer((N * 16) as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        with(|im| {
+            im.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: 32, height: 32, depth: 1 } };
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+            });
+        });
+        let got = unsafe { std::slice::from_raw_parts(at as *const u32, N * 4) };
+        assert!(got.iter().all(|&x| x == 0x5a5a_5a5a), "the image holds guest memory's bytes");
+        HELPER_DELAY_US.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::super::tune::set("tex_helpers", helpers));
     }
 
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is

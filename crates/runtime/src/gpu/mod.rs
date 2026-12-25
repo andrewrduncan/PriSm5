@@ -25,6 +25,7 @@ pub mod emucheck;
 pub mod drawring;
 pub mod frameprobe;
 pub mod slotcensus;
+pub mod firsttex;
 pub mod hitch;
 pub mod runprobe;
 pub mod smalltrack;
@@ -43,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 268] = [
+    static ALL: [Tunable; 271] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,6 +321,9 @@ pub mod tune {
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -601,6 +605,35 @@ pub mod tune {
     #[inline]
     pub fn lean_ways() -> u64 {
         get(LEAN_WAYS)
+    }
+
+    /// Helper threads for texture uploads left for after the image cache's lock
+    /// (`images::hand_over`): they read, hash, untile and commit them while the thread that bound
+    /// them records on; each batch's hand-over waits for those not committed yet
+    /// (`images::handed_wait`), a re-upload after a mapping change too (without them its draws
+    /// sample the image's old contents until it is done). 0: none, the binding thread runs them
+    /// itself. The count is taken at the first hand-over; 0 again later stops handing over.
+    #[inline]
+    pub fn tex_helpers() -> u64 {
+        get(TEX_HELPERS)
+    }
+
+    /// Texture uploads' census (`images::tex_census_line`): per step of an upload (as the hitch
+    /// lines name them) ms and minor page faults by thread class, fresh or reused staging; the
+    /// thread's own time in its deferred uploads and its waits for other threads'; the cache
+    /// lock's wait at their commit; draws sampling an image whose re-upload is with a background
+    /// worker. 0: off.
+    #[inline]
+    pub fn tex_census() -> bool {
+        get(TEX_CENSUS) != 0
+    }
+
+    /// Textures met for the first time: their steps under the image cache's lock and the waits
+    /// for that lock, per flip beside frames of 60 ms or more, per window and on the status line
+    /// (`firsttex`). 0: off.
+    #[inline]
+    pub fn first_tex() -> bool {
+        get(FIRST_TEX) != 0
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -901,6 +934,9 @@ pub mod tune {
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
     const LEAN_WAYS: usize = 267;
+    const TEX_CENSUS: usize = 268;
+    const FIRST_TEX: usize = 269;
+    const TEX_HELPERS: usize = 270;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1525,6 +1561,9 @@ pub mod tune {
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
+        assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
+        assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
+        assert_eq!(ALL[FIRST_TEX].name, "first_tex");
     }
 
     #[cfg(test)]
