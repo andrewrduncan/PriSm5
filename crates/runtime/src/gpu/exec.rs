@@ -29629,6 +29629,23 @@ impl Exec {
                                 }
                             }
                         }
+                        // A range past the mirror's end (its offset a guest address's place there)
+                        // reads memory nothing maps, and the device is lost (sh42i-2: 4.2 GiB past
+                        // it): nothing in range instead, counted, the first named (`range_guard`).
+                        let in_mirror = info.buffer != hal::Buffer::default() && super::resident::mirror_buffer().is_some_and(|(m, _)| m == info.buffer);
+                        // (An offset inside the slots' area can still be another range's: counted.)
+                        if in_mirror && super::resident::place_of(base) != Some(info.offset + bias) {
+                            RANGE_GUARDED[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if in_mirror && range_guard_on() && !super::resident::binding_inside(info.offset, info.range) {
+                            range_guarded(&self.name, p.addr, i, base, size, info.offset, info.range);
+                            info = if matches!(b.kind, BindingKind::Address(_)) {
+                                hal::BufferRange { buffer: hal::Buffer::default(), offset: 0, range: 0 }
+                            } else {
+                                hal::BufferRange { buffer: fx.dummy, offset: 0, range: DUMMY_BYTES }
+                            };
+                            (bias, bound_size) = (0, 0);
+                        }
                         let ri = res_info + RES_INFO_DWORDS as usize * i;
                         p.sgpr_data[ri] = bias as u32;
                         p.sgpr_data[ri + 1] = stride;
@@ -32559,8 +32576,35 @@ fn own_lane_line() -> String {
     format!("    vertex-stage first-lane reads as the lane's own value: {n} sites translated (DS_VS_FIRST_LANE=subgroup: the subgroup's first lane)\n")
 }
 
+/// Bindings into the mirror's buffer outside the mirror and its slots bound to nothing instead
+/// (`DS_RANGE_GUARD=0`: off).
+fn range_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RANGE_GUARD").ok().as_deref() != Some("0"))
+}
+
+/// [bindings guarded, the first named, bindings whose offset is not their base's place].
+static RANGE_GUARDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn range_guarded(cp: &str, prog: u64, res: usize, base: u64, size: u64, offset: u64, range: u64) {
+    RANGE_GUARDED[0].fetch_add(1, Ordering::Relaxed);
+    if RANGE_GUARDED[1].swap(1, Ordering::Relaxed) == 0 {
+        crate::warn!("gpu[{cp}]: program {prog:#x} resource {res}: guest {base:#x}+{size:#x} bound at the mirror's byte {offset:#x}+{range:#x}, outside the mirror ({:#x}) and its slots: bound to nothing (the device would be lost; counted on the status line)", rdna::translate::block_zero());
+    }
+}
+
+/// Status: bindings the range guard stopped, and mirror bindings at another place than their
+/// base's (empty when none).
+fn range_guard_line() -> String {
+    let [n, _, other] = RANGE_GUARDED.each_ref().map(|x| x.load(Ordering::Relaxed));
+    if n + other == 0 {
+        return String::new();
+    }
+    format!("    gpu exec: {n} bindings into the mirror's buffer outside the mirror and its slots bound to nothing (`DS_RANGE_GUARD`; the first named in the log); {other} mirror bindings not at their base's place\n")
+}
+
 pub fn status() -> String {
-    own_lane_line() + &heap_window_line() + &format!(
+    own_lane_line() + &range_guard_line() + &heap_window_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),

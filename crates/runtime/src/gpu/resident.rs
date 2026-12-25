@@ -1750,6 +1750,23 @@ pub fn placed_range(base: u64, size: u64) -> bool {
     holds_range(base, size) || size > 0 && matches!((slot_place(base), slot_place(base + size - 1)), (Some(a), Some(b)) if b - a == size - 1) && !holds(base)
 }
 
+/// Whether a binding of the mirror's buffer at its bytes [offset, offset + range) lies wholly in
+/// the mirror ([0, `block_zero`)) or wholly in the slots' area behind the block: anywhere else (the
+/// zero page and page table, between, straddling, past the end, wrapping) it reads what nothing
+/// maps, and the device is lost (`exec`'s range guard).
+#[inline]
+pub fn binding_inside(offset: u64, range: u64) -> bool {
+    let first = SLOT_PLACE.load(Ordering::Relaxed);
+    let slots = (first != u64::MAX).then(|| (first, first + SLOT_COUNT.load(Ordering::Relaxed) as u64 * SLOT_BYTES));
+    inside_parts(offset, range, rdna::translate::block_zero(), slots)
+}
+
+/// `binding_inside` with the mirror's end and the slots' area given.
+fn inside_parts(offset: u64, range: u64, mirror_end: u64, slots: Option<(u64, u64)>) -> bool {
+    let Some(end) = offset.checked_add(range) else { return false };
+    end <= mirror_end || slots.is_some_and(|(s, e)| offset >= s && end <= e)
+}
+
 /// `placed_range` for a placement now: slots only while live (not thrown out, not ended), as
 /// `slot_range` gives them.
 #[inline]
@@ -2287,6 +2304,34 @@ pub fn slots_line() -> String {
         REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), REFUSED_WHY[RF_MIB].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED], written_line(),
         if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else if !super::tune::slots_read() { "; not read now (slots_read 0)" } else { "" }
     )
+}
+
+#[test]
+fn a_binding_inside_the_mirror_or_its_slots_is_told_apart() {
+    let mirror = 84u64 << 30;
+    // (Slots 5 of 64 MiB behind the block: the zero page and the page table between.)
+    let s = mirror + (256 << 20);
+    let slots = Some((s, s + 5 * SLOT_BYTES));
+    for sl in [None, slots] {
+        assert!(inside_parts(0, mirror, mirror, sl));
+        assert!(inside_parts(mirror - 16, 16, mirror, sl));
+        assert!(!inside_parts(mirror - 16, 32, mirror, sl), "straddling the mirror's end");
+        assert!(!inside_parts(mirror, 4096, mirror, sl), "the zero page");
+        assert!(!inside_parts(u64::MAX - 1, 4, mirror, sl), "wrapping");
+    }
+    assert!(inside_parts(s + 4096, 4096, mirror, slots), "inside a slot");
+    assert!(inside_parts(s + SLOT_BYTES - 4096, 8192, mirror, slots), "across two neighbouring slots");
+    assert!(inside_parts(s + 5 * SLOT_BYTES - 1, 1, mirror, slots), "the last byte");
+    assert!(!inside_parts(s + 5 * SLOT_BYTES, 1, mirror, slots), "one past it");
+    assert!(!inside_parts(s + 5 * SLOT_BYTES - 1, 2, mirror, slots), "straddling the slots' end");
+    assert!(!inside_parts(s - 1, 2, mirror, slots), "straddling the slots' start");
+    assert!(!inside_parts(s + 4096, 4096, mirror, None), "slots off");
+    // sh42i-2's offset (guest 0x190ca0b000 less the span's start, 88.2 GiB): past everything
+    // without slots; with enough of them it lands inside their area, where only comparing it with
+    // its own base's place tells it (`exec`'s count of such bindings).
+    let off = 0x190ca0b000u64 - 0x3_0000_0000;
+    assert!(!inside_parts(off, 4096, mirror, None));
+    assert!(inside_parts(off, 4096, mirror, Some((s, s + 512 * SLOT_BYTES))));
 }
 
 /// Slots are given on first use, two chunks get neighbours, places and guest addresses go both
