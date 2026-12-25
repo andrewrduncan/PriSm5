@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 242] = [
+    static ALL: [Tunable; 243] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -294,6 +294,7 @@ pub mod tune {
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -807,6 +808,7 @@ pub mod tune {
     const LEAN_CHAINS: usize = 239;
     const LEAN_TABLES: usize = 240;
     const STORE_ARRAYS: usize = 241;
+    const RUN_MULTI_START: usize = 242;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -863,6 +865,15 @@ pub mod tune {
     /// the last one only; 0: an image for each layer count, the last one copied whole.
     pub fn store_arrays() -> bool {
         get(STORE_ARRAYS) != 0
+    }
+
+    /// Runs for the parallel workers begin at a multi-draw packet too (1; `Cp::begins_run`), and
+    /// their length and shares are their draws, not their packets (2, the default since
+    /// 2026-12-25: a hall of 6,700 draws, many in multi-draws of ten: 140.5 to 121.8 ms a frame).
+    /// 0, as before: a run begins at the next plain draw or dispatch.
+    #[inline]
+    pub fn run_multi_start() -> u64 {
+        get(RUN_MULTI_START)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1211,6 +1222,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
+        assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
     }
 
     #[cfg(test)]

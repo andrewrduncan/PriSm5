@@ -817,6 +817,9 @@ struct Unheld {
 /// flushes or cache actions, its signature (packet headers), why it ends and where.
 struct PlanScan {
     ends: Vec<u64>,
+    /// The draws of each command: a multi-draw's records (its count where memory holds that is
+    /// not read here: 1).
+    draws: Vec<u32>,
     /// `args` has counts or dispatch arguments, which the CPU reads.
     cpu_args: bool,
     args: Vec<(u64, u64)>,
@@ -836,6 +839,29 @@ impl PlanScan {
         self.args.is_empty() && self.passed.is_empty() && self.own_waits.is_empty()
             && self.cp_writes.is_empty() && !self.sync
     }
+}
+
+/// How a run is split whose commands make `draws` draws each: its chunks (`most` at most) and the
+/// fewest commands of one; None: too short to split. `by_draws`: its length is its draws, else its
+/// commands (`tune run_multi_start` 2), and the fewest commands are those that make `chunk_min`
+/// draws on average (21 packets of ten draws each were the command processor's own part of every
+/// run: half of all draws of a view). With plain commands alone the two are the same.
+fn run_chunks(draws: &[u32], by_draws: bool, par_min: usize, chunk_min: usize, most: usize) -> Option<(usize, usize)> {
+    let n = draws.len();
+    let length = if by_draws { draws.iter().map(|&d| d as usize).sum() } else { n };
+    let chunks = most.min(length / chunk_min).min(n);
+    (length >= par_min && chunks >= 2).then(|| (chunks, (chunk_min * n).div_ceil(length).clamp(1, n / chunks)))
+}
+
+/// The first commands that make `share` of all draws: how many, in [min, max].
+fn commands_for_share(draws: &[u32], share: f64, min: usize, max: usize) -> usize {
+    let want = draws.iter().map(|&d| d as f64).sum::<f64>() * share;
+    let mut sum = 0.0;
+    let k = draws.iter().take_while(|&&d| {
+        sum += d as f64;
+        sum <= want + 0.5
+    });
+    k.count().clamp(min, max)
 }
 
 /// Keep the same number of chunks, but queue the main CP's share too. No empty chunks.
@@ -2758,7 +2784,16 @@ fn epoch_wait_lines() -> String {
 static CP_CLASSES: [[AtomicU64; 3]; 10] = [const { [const { AtomicU64::new(0) }; 3] }; 10];
 /// The graphics command processor's serial commands by why they were not in
 /// a parallel run (`tune cp_classes`): `SERIAL_WHY_NAMES`.
-static SERIAL_WHY: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static SERIAL_WHY: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// The same in draws and dispatches: a multi-draw counts its records (the most it may have where
+/// memory holds their number).
+static SERIAL_WHY_DRAWS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Multi-draws among them: [packets, records].
+static SERIAL_MULTI: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The graphics queue's last reason (index 14).
+const SERIAL_WHY_MULTI: &str = "a multi-draw, which begins no run";
+/// Runs handed out that begin at a multi-draw (`tune run_multi_start`).
+pub static RUNS_AT_MULTI: AtomicU64 = AtomicU64::new(0);
 /// The same for the compute queue `tune cp_classes_acb` names, and its
 /// commands recorded in its own chunks of runs (index 14).
 static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -2990,7 +3025,7 @@ pub fn reset_classes() {
         c.store(0, Ordering::Relaxed);
     }
     OP_REFUSED.lock().clear();
-    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
+    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_DRAWS.iter()).chain(SERIAL_MULTI.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     CP_CLASSES_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3087,8 +3122,18 @@ pub fn classes_line() -> String {
         })
         .collect();
     let mut s = format!("    graphics command processor per flip by packet class (waits apart; {:.2} ms in all): {}\n", total as f64 / flips / 1e6, parts.join("; "));
-    let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+    let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI])).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
     s.push_str(&format!("    its serial commands per flip by why they were not in a parallel run: {}\n", why.join(", ")));
+    let per = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / flips;
+    let draws: Vec<String> = SERIAL_WHY_DRAWS.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI])).filter(|(c, _)| c.load(Ordering::Relaxed) > 0).map(|(c, name)| format!("{name} {:.1}", per(c))).collect();
+    s.push_str(&format!(
+        "    the same with a multi-draw's records counted, {:.1} in all: {}; multi-draws among them {:.1} packets, {:.1} records (`tune run_multi_start` {})\n",
+        SERIAL_WHY_DRAWS.iter().map(per).sum::<f64>(),
+        draws.join(", "),
+        per(&SERIAL_MULTI[0]),
+        per(&SERIAL_MULTI[1]),
+        super::tune::run_multi_start()
+    ));
     let re: Vec<u64> = RUN_EPOCHS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     s.push_str(&format!(
         "    its serial runs planned: {:.1} a flip, {:.1} commands a flip run in them, {:.1}% of those at the epoch their run was planned in, {:.0} us after planning on average\n",
@@ -3879,6 +3924,14 @@ impl Cp {
         !self.compute && self.main_gfx && matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)
     }
 
+    /// Whether a run may begin at a packet `opc`: at a draw or dispatch, and (`tune
+    /// run_multi_start`) at a multi-draw, which a run holds anyway (`run_multi`). Without the
+    /// latter all multi-draws after a run's end stayed here up to the next plain command: 97% of
+    /// one title's draws come from such packets, 4.3 each.
+    fn begins_run(&self, opc: u32) -> bool {
+        is_command(opc) || super::tune::run_multi_start() != 0 && self.run_multi(opc)
+    }
+
     /// `run_pass` without preparing the label's read (the scan ahead).
     fn run_pass_here(&self, op: &Op) -> Option<u8> {
         if self.compute || !self.main_gfx {
@@ -4489,6 +4542,7 @@ impl Cp {
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64, max: usize) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
         let mut ends: Vec<u64> = Vec::new();
+        let mut draws: Vec<u32> = Vec::new();
         let mut args: Vec<(u64, u64)> = Vec::new();
         // (A count or a dispatch among them: the CPU reads those.)
         let mut cpu_args = false;
@@ -4565,6 +4619,10 @@ impl Cp {
                 }
                 dispatched |= matches!(node.op, Op::Dispatch(_));
                 ends.push(next);
+                draws.push(match node.op {
+                    Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) => max_count.clamp(1, 1 << 16),
+                    _ => 1,
+                });
                 match node.op {
                     Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
                     Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
@@ -4660,17 +4718,22 @@ impl Cp {
             HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
             HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
         }
-        PlanScan { ends, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, draws, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
     /// their start states and the run's end state (`tune past_runs`; not for a held run).
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
-    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
+    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], draws: Option<&[u32]>, run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
-        let (main_n, m) = recording_split(n, chunks, chunk_min, super::par::main_weight(), whole);
+        let (mut main_n, m) = recording_split(n, chunks, chunk_min, super::par::main_weight(), whole);
+        // (`draws`, a multi-draw's records counted: the shares are of the draws.)
+        if let Some(d) = draws.filter(|_| !whole) {
+            let w = super::par::main_weight();
+            main_n = commands_for_share(d, w / (w + m as f64), chunk_min, n - m * chunk_min);
+        }
         let per = (n - main_n) / m;
         // At equal recording cost when the run was measured before, else at
         // equal command counts.
@@ -4689,10 +4752,11 @@ impl Cp {
                 None
             }
         };
+        let by_draws = || draws.and_then(|d| cost_firsts(&d.iter().map(|&x| x as f32).collect::<Vec<_>>(), main_n, n, m, chunk_min));
         if costed.is_some() {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
-        let firsts: Vec<usize> = costed.unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
+        let firsts: Vec<usize> = costed.or_else(by_draws).unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
         // The state at each chunk's start.
         let mut st = self.chunk_state();
@@ -4803,15 +4867,15 @@ impl Cp {
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
-        let chunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
-        if n < par_min || chunks < 2 {
+        let by_draws = super::tune::run_multi_start() >= 2;
+        let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
             return false;
-        }
+        };
         let start = self.chunk_state();
         let whole = self.main_gfx && !self.compute && super::par::whole_run() && scan.pure_direct();
-        let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
+        let chunks = self.plan_chunks(f, from, &scan.ends, by_draws.then_some(&scan.draws[..]), scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
         self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks }));
         PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
         PLAN_AHEAD[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4873,15 +4937,17 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, draws, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
-        let chunks = ((k + 1) * super::par::split()).min(n / chunk_min);
+        let by_draws = super::tune::run_multi_start() >= 2 && !self.compute;
+        let most = (k + 1) * super::par::split();
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
-        let chunks = if held_run { chunks.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { chunks };
-        if n < par_min || chunks < 2 || (held_run && n < super::tune::held_min()) {
+        let most = if held_run { most.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { most };
+        let split = run_chunks(&draws, by_draws, par_min, chunk_min, most).filter(|_| !held_run || n >= super::tune::held_min());
+        let Some((chunks, chunk_min)) = split else {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
@@ -4892,7 +4958,7 @@ impl Cp {
             lap.mark(0);
             PLAN_PHASES[1].fetch_add(1, Ordering::Relaxed);
             return;
-        }
+        };
         // Held: not planned where planning would stop the stretch (it is recorded by this
         // command processor alone, as before, until its own stop): fast clears pending (a run
         // applies them at its start), indirect arguments its held work writes or that its
@@ -5023,7 +5089,7 @@ impl Cp {
         // The chunks: planned ahead, else now.
         let pc = match ahead {
             Some(pc) => pc,
-            None => self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
+            None => self.plan_chunks(f, from, &ends, by_draws.then_some(&draws[..]), run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
         };
         let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig } = pc;
         lap.mark(4);
@@ -7771,7 +7837,7 @@ impl Cp {
                 break;
             }
             let skip = self.par_skip.0 == end && cur < self.par_skip.1;
-            if self.past.is_some() && self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
+            if self.past.is_some() && self.par.is_none() && !skip && self.begins_run(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
                 // The next parallel run: planned once this one is collected.
                 self.held_stop("next run", cur);
                 match self.past_settle() {
@@ -7782,10 +7848,13 @@ impl Cp {
                     None => break,
                 }
             }
-            if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
+            if self.par.is_none() && !skip && self.begins_run(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
                 let t = class_start(classes);
                 self.par_plan(&f, cur, end);
                 class_end(7, t);
+                if self.par.is_some() && !is_command(opcode) {
+                    RUNS_AT_MULTI.fetch_add(1, Ordering::Relaxed);
+                }
                 // With a whole-run handoff the first packet belongs to worker 0. Return to
                 // the collect/look-ahead path before executing it here (never emit twice).
                 if self.par.as_ref().is_some_and(|p| p.starts[p.next] == cur) {
@@ -7920,7 +7989,16 @@ impl Cp {
                 };
                 SERIAL_WHY_ACB[k].fetch_add(1, Ordering::Relaxed);
             }
-            if classes && command && self.par.is_none() {
+            // (Multi-draws are commands here too; they stood under the effects, their draws nowhere.)
+            let records = if classes && self.run_multi(opcode) {
+                match ir::decode(cur, h, n, &p).op {
+                    Op::Draw(Draw::IndirectMulti { max_count, .. }) => Some(max_count.min(1 << 16) as u64),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if classes && (command || records.is_some()) && self.par.is_none() {
                 let k = if !f.words.is_empty() {
                     0
                 } else if f.live {
@@ -7933,6 +8011,8 @@ impl Cp {
                         32..=127 => 5,
                         _ => 6,
                     }
+                } else if !self.begins_run(opcode) {
+                    14
                 } else if self.past.is_some() {
                     9
                 } else if self.past_wait.is_some() {
@@ -7947,9 +8027,14 @@ impl Cp {
                     7
                 };
                 SERIAL_WHY[k].fetch_add(1, Ordering::Relaxed);
+                SERIAL_WHY_DRAWS[k].fetch_add(records.unwrap_or(1), Ordering::Relaxed);
+                if let Some(r) = records {
+                    SERIAL_MULTI[0].fetch_add(1, Ordering::Relaxed);
+                    SERIAL_MULTI[1].fetch_add(r, Ordering::Relaxed);
+                }
             }
             let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
-            let class = if command {
+            let class = if command || records.is_some() {
                 (if self.par.is_some() { 0 } else { 2 }) + dispatch as usize
             } else if is_state(opcode) {
                 5
@@ -10619,6 +10704,106 @@ mod tests {
 }
 
 #[cfg(test)]
+mod multi_run_tests {
+    use super::*;
+    use crate::mem::{self, MEM, PAGE, VmaKind};
+
+    /// A run may begin at a multi-draw where the switch says so, and only on the graphics queue;
+    /// the scan holds it wherever it stands, with its arguments and count to wait for and its
+    /// draws. (In a child process: it maps guest memory and sets a switch.)
+    #[test]
+    fn a_run_begins_at_a_multi_draw() {
+        const CHILD: &str = "PRISM5_MULTI_RUN_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::multi_run_tests::a_run_begins_at_a_multi_draw", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let base = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "multi run test").unwrap();
+            va
+        };
+        let packet = |opc: u32, body: &[u32]| -> Vec<u32> {
+            let mut p = vec![0xC000_0000 | (body.len() as u32 - 1) << 16 | opc << 8];
+            p.extend_from_slice(body);
+            p
+        };
+        let records = base + 0x800;
+        let count = base + 0xF00;
+        // Offset, base vertex and start instance registers, draw index (bit 30: count from
+        // memory), count, its address, stride, initiator.
+        let multi = |offset: u32, n: u32| packet(op::DRAW_INDEX_INDIRECT_MULTI, &[offset, 0, 0, 0, n, 0, 0, 20, 0]);
+        let counted = |offset: u32, n: u32| packet(op::DRAW_INDEX_INDIRECT_MULTI, &[offset, 0, 0, 1 << 30, n, count as u32, (count >> 32) as u32, 20, 0]);
+        let plain = || packet(op::DRAW_INDEX_AUTO, &[3, 2]);
+        let write = |packets: &[Vec<u32>]| {
+            let mut a = base;
+            for &w in packets.iter().flatten() {
+                unsafe { (a as *mut u32).write(w) };
+                a += 4;
+            }
+            a
+        };
+        let mut gfx = Cp::new("gpu-gfx", false);
+        gfx.draw_indirect_base = records;
+        let compute = Cp::new("test-multi-acb", true);
+        // What may begin a run.
+        assert!(super::super::tune::set("run_multi_start", 0));
+        assert!(gfx.begins_run(op::DRAW_INDEX_AUTO) && !gfx.begins_run(op::DRAW_INDEX_INDIRECT_MULTI));
+        assert!(super::super::tune::set("run_multi_start", 1));
+        assert!(gfx.begins_run(op::DRAW_INDEX_AUTO) && gfx.begins_run(op::DRAW_INDEX_INDIRECT_MULTI) && gfx.begins_run(op::DRAW_INDIRECT_MULTI));
+        assert!(!compute.begins_run(op::DRAW_INDEX_INDIRECT_MULTI) && !gfx.begins_run(op::SET_SH_REG));
+        let mut scan = |end: u64| gfx.plan_scan(&Fetched { base, words: Vec::new(), live: false }, base, end, PAR_MAX);
+        // Two multi-draws around a plain draw.
+        let end = write(&[multi(0, 4), plain(), multi(100, 3)]);
+        let s = scan(end);
+        assert_eq!((s.ends.len(), s.run_end, s.draws), (3, end, vec![4, 1, 3]));
+        assert_eq!(s.args, vec![(records, 80), (records + 100, 60)]);
+        assert!(s.cpu_args);
+        // A count from memory: waited for with the records it may have; its draws are not known.
+        let end = write(&[counted(0, 8), plain()]);
+        let s = scan(end);
+        assert_eq!((s.ends.len(), s.draws), (2, vec![1, 1]));
+        assert_eq!(s.args, vec![(count, 4), (records, 160)]);
+    }
+
+    /// Plain commands split as ever; a multi-draw's records count where asked, and no chunk is empty.
+    #[test]
+    fn a_run_is_as_long_as_its_draws() {
+        let plain = [1u32; 100];
+        for by_draws in [false, true] {
+            assert_eq!(run_chunks(&plain, by_draws, 64, 21, 9), Some((4, 21)));
+            assert_eq!(run_chunks(&plain[..63], by_draws, 64, 21, 9), None);
+        }
+        // Twenty packets of five draws.
+        let multi = [5u32; 20];
+        assert_eq!(run_chunks(&multi, false, 64, 21, 9), None);
+        assert_eq!(run_chunks(&multi, true, 64, 21, 9), Some((4, 5)));
+        // One packet can't be split; two can.
+        assert_eq!(run_chunks(&[500], true, 64, 21, 9), None);
+        assert_eq!(run_chunks(&[500, 1], true, 64, 21, 9), Some((2, 1)));
+        // Forty packets of fifty draws ahead of 160 plain ones: two packets are a chunk's least, and
+        // the main command processor's part is no longer 21 of the large ones.
+        let mixed: Vec<u32> = [50; 40].into_iter().chain([1; 160]).collect();
+        assert_eq!(run_chunks(&mixed, true, 64, 21, 9), Some((9, 2)));
+        assert_eq!(commands_for_share(&mixed, 0.5 / 8.5, 2, 200 - 8 * 2), 2);
+        assert_eq!(run_chunks(&mixed, false, 64, 21, 9), Some((9, 21)));
+        // The main command processor's share is of the draws, within what leaves each chunk its least.
+        assert_eq!(commands_for_share(&multi, 0.25, 5, 5), 5);
+        assert_eq!(commands_for_share(&[10, 1, 1, 1, 1, 1, 1, 1, 1, 2], 0.5, 1, 9), 1);
+        assert_eq!(commands_for_share(&plain, 0.25, 21, 37), 25);
+        assert_eq!(commands_for_share(&[500, 1], 0.5, 1, 1), 1);
+    }
+}
+
+#[cfg(test)]
 mod whole_run_tests {
     use super::*;
     #[test]
@@ -10645,7 +10830,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], draws: vec![1, 1], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();
