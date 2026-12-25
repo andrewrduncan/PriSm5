@@ -2218,6 +2218,48 @@ pub fn async_gfx_idle() -> bool {
 fn inline_late(hkey: u64) -> bool {
     ASYNC_GFX.lock().as_ref().is_some_and(|s| s.inline_late.contains(&hkey))
 }
+/// `tune draw_pairs`: the draws the title issues per flip by (vertex stage, pixel stage, first
+/// index's address): this flip's [draws, indices], the last flip's, and the flip being counted.
+struct DrawPairs {
+    flip: u64,
+    cur: std::collections::HashMap<(u64, u64, u64), (u32, u64)>,
+    prev: std::collections::HashMap<(u64, u64, u64), (u32, u64)>,
+}
+static DRAW_PAIRS: parking_lot::Mutex<Option<DrawPairs>> = parking_lot::Mutex::new(None);
+
+/// `tune draw_pairs`: one draw the title issued (before any is left out or fails), counted in its
+/// flip; at a new flip the last one's draws that came or went against the flip before it are
+/// logged (at most 16 of each; a draw recorded on a worker after the flip counts in the flip before).
+fn note_draw_pair(vs: u64, ps: u64, index: u64, count: u32) {
+    let flip = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    let mut g = DRAW_PAIRS.lock();
+    let st = g.get_or_insert_with(|| DrawPairs { flip, cur: std::collections::HashMap::new(), prev: std::collections::HashMap::new() });
+    if flip > st.flip {
+        let (cur, prev) = (&st.cur, &st.prev);
+        if !prev.is_empty() {
+            let fmt = |m: &std::collections::HashMap<(u64, u64, u64), (u32, u64)>, o: &std::collections::HashMap<(u64, u64, u64), (u32, u64)>| {
+                let mut v: Vec<String> = m.iter().filter(|(k, _)| !o.contains_key(k)).map(|(k, n)| format!("vs {:#x} ps {:#x} ib {:#x} x{} ({} idx)", k.0, k.1, k.2, n.0, n.1)).collect();
+                v.sort();
+                let n = v.len();
+                v.truncate(16);
+                (n, v.join("; "))
+            };
+            let (nn, new) = fmt(cur, prev);
+            let (ng, gone) = fmt(prev, cur);
+            if nn + ng > 0 {
+                let draws = |m: &std::collections::HashMap<(u64, u64, u64), (u32, u64)>| m.values().map(|x| x.0 as u64).sum::<u64>();
+                crate::info!("draw pairs: flip {}: {} draws ({} before); {nn} new: {new}; {ng} gone: {gone}", st.flip, draws(cur), draws(prev));
+            }
+        }
+        st.prev = std::mem::take(&mut st.cur);
+        st.flip = flip;
+    }
+    let m = if flip < st.flip { &mut st.prev } else { &mut st.cur };
+    let e = m.entry((vs, ps, index)).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += count as u64;
+}
+
 static ASYNC_GFX_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static ASYNC_GFX_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// [draws left out, pipelines queued, of them from the store, made, their
@@ -3671,6 +3713,9 @@ impl Exec {
         // Shader stages.
         // (None where the hardware would not run it, whatever program its registers hold.)
         let ps_addr = shaders::ps_addr_run(cp);
+        if super::super::tune::draw_pairs() {
+            note_draw_pair(shaders::ngg_addr(cp), ps_addr, a.index.map_or(0, |i| i.0), a.count);
+        }
         #[cfg(unix)]
         let fg_composite = crate::gpu::framegen::composite(ps_addr);
         #[cfg(windows)]
