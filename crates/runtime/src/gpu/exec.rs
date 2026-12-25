@@ -20193,6 +20193,29 @@ const PENDING: u64 = u64::MAX;
 /// Batch slots a deferred executor may create (16 instead: level at Doran,
 /// FINDINGS.md 2026-11-05 night).
 const DEFERRED_SLOTS: usize = 6;
+/// The same with more chunks than workers (`tune par_steal`): as many times more.
+fn deferred_slots() -> usize {
+    match super::tune::par_steal() as usize {
+        0 => DEFERRED_SLOTS,
+        n => (DEFERRED_SLOTS * n.min(64).div_ceil(super::par::workers().max(1))).clamp(DEFERRED_SLOTS, 4 * DEFERRED_SLOTS),
+    }
+}
+
+/// A parallel worker's chunk recorded before its turn (`Exec::leave_chunk`).
+#[derive(Default)]
+pub struct LeftChunk {
+    pub batches: usize,
+    reads: Vec<(u64, u64)>,
+    slot_reads: Vec<(u64, u64)>,
+    stale_reads: Vec<super::parstale::Read>,
+    stale_writes: Vec<super::parstale::Write>,
+    stop_why: &'static str,
+    stop_image: u64,
+}
+
+/// The batches behind a left chunk while it is checked (`Exec::left_in`).
+#[must_use]
+pub struct LeftBehind(Vec<Closed>);
 /// A held executor's (`Exec::past_begin`): it holds a stretch's batches.
 const HELD_SLOTS: usize = 12;
 /// Writes `Exec::since_barrier` lists (more: any range counts as written).
@@ -20992,7 +21015,7 @@ impl Exec {
                 match next(&free) {
                     Some(k) => self.cur = k,
                     None => {
-                        let made = if n < if self.held { HELD_SLOTS } else { DEFERRED_SLOTS } { Slot::new(self.xqueue, self.cqueue).ok() } else { None };
+                        let made = if n < if self.held { HELD_SLOTS } else { deferred_slots() } { Slot::new(self.xqueue, self.cqueue).ok() } else { None };
                         match made {
                             Some(s) => {
                                 self.slots.push(s);
@@ -29127,6 +29150,69 @@ impl Exec {
         self.submit_closed_list(first)
     }
 
+    /// A chunk recorded before its turn stays closed here while the next one is recorded (`tune
+    /// par_steal`): its batches (those closed after the first `before`) and what its checks at its
+    /// turn need, which the next chunk's start clears.
+    pub fn leave_chunk(&mut self, before: usize) -> LeftChunk {
+        LeftChunk {
+            batches: self.closed.len() - before.min(self.closed.len()),
+            reads: std::mem::take(&mut self.chunk_reads),
+            slot_reads: std::mem::take(&mut self.chunk_slot_reads),
+            stale_reads: std::mem::take(&mut self.stale_reads),
+            stale_writes: std::mem::take(&mut self.stale_writes),
+            stop_why: self.stop_why,
+            stop_image: self.stop_image,
+        }
+    }
+
+    /// The oldest chunk left here (`leave_chunk`) alone, as if just recorded, for its checks
+    /// (`Cp::worker_stale`, `Cp::worker_writes`): the batches of those behind it, given back with
+    /// `left_out`. Nothing may be submitted or dropped in between.
+    pub fn left_in(&mut self, l: &mut LeftChunk) -> LeftBehind {
+        self.chunk_reads = std::mem::take(&mut l.reads);
+        self.chunk_slot_reads = std::mem::take(&mut l.slot_reads);
+        self.stale_reads = std::mem::take(&mut l.stale_reads);
+        self.stale_writes = std::mem::take(&mut l.stale_writes);
+        self.stop_why = l.stop_why;
+        self.stop_image = l.stop_image;
+        LeftBehind(self.closed.split_off(l.batches.min(self.closed.len())))
+    }
+
+    /// See `left_in`.
+    pub fn left_out(&mut self, mut behind: LeftBehind) {
+        self.closed.append(&mut behind.0);
+    }
+
+    /// Drops the first `n` batches this deferred executor closed (a chunk left here whose checks at
+    /// its turn failed): those behind it stay.
+    pub fn discard_closed_first(&mut self, n: usize) {
+        let behind = self.closed.split_off(n.min(self.closed.len()));
+        let first = std::mem::replace(&mut self.closed, behind);
+        for b in first {
+            self.drop_batch(b);
+        }
+        self.open_writes_now();
+        if self.closed.is_empty() && !self.recording {
+            self.open_gen.none_left();
+        }
+    }
+
+    /// A closed batch never submitted: its slot reset for reuse.
+    fn drop_batch(&mut self, b: Closed) {
+        super::forward::drop_checks(&b.forward_ids);
+        super::forward::drop_entries(&b.forward_ids);
+        super::resident::dropped(&b.res_pages);
+        let s = &mut self.slots[b.slot];
+        hal::reset(s.cmd).ok();
+        hal::reset(s.pre).ok();
+        s.reset_pools();
+        s.homes.clear();
+        s.keep.clear();
+        s.give_blocks();
+        s.kept.clear();
+        s.seq = 0;
+    }
+
     /// Drops the batches this deferred executor closed after the first `keep` (a held run's
     /// chunks not taken: cancelled, failed, or their stretch dropped).
     pub fn discard_closed_tail(&mut self, keep: usize) {
@@ -29136,20 +29222,7 @@ impl Exec {
         }
         let tail = self.closed.split_off(keep.min(self.closed.len()));
         for b in tail {
-            super::forward::drop_checks(&b.forward_ids);
-            super::forward::drop_entries(&b.forward_ids);
-            super::resident::dropped(&b.res_pages);
-            let s = &mut self.slots[b.slot];
-            {
-                hal::reset(s.cmd).ok();
-                hal::reset(s.pre).ok();
-                s.reset_pools();
-            }
-            s.homes.clear();
-            s.keep.clear();
-            s.give_blocks();
-            s.kept.clear();
-            s.seq = 0;
+            self.drop_batch(b);
         }
         self.open_writes_now();
     }
@@ -29167,20 +29240,7 @@ impl Exec {
             self.clear_open_writes(None);
         }
         for b in std::mem::take(&mut self.closed) {
-            super::forward::drop_checks(&b.forward_ids);
-            super::forward::drop_entries(&b.forward_ids);
-            super::resident::dropped(&b.res_pages);
-            let s = &mut self.slots[b.slot];
-            {
-                hal::reset(s.cmd).ok();
-                hal::reset(s.pre).ok();
-                s.reset_pools();
-            }
-            s.homes.clear();
-            s.keep.clear();
-            s.give_blocks();
-            s.kept.clear();
-            s.seq = 0;
+            self.drop_batch(b);
         }
         self.open_writes_now();
         self.held_promises.clear();

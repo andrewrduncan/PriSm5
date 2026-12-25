@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 268] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -319,6 +319,7 @@ pub mod tune {
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_steal", env: "DS_PAR_STEAL", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -591,6 +592,15 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// The chunks the workers get of a graphics run (`gpu::par`; at least one each, 64 at most): more
+    /// and smaller ones than workers, and a worker whose chunk is recorded before its turn leaves
+    /// it closed and takes the next one; it submits what it left, in order, between two chunks. 0:
+    /// one chunk each (`par_split`), and a worker sleeps until its chunk's turn.
+    #[inline]
+    pub fn par_steal() -> u64 {
+        get(PAR_STEAL)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -890,6 +900,7 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
+    const PAR_STEAL: usize = 267;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1513,6 +1524,7 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
+        assert_eq!(ALL[PAR_STEAL].name, "par_steal");
     }
 
     #[cfg(test)]
@@ -4939,6 +4951,7 @@ pub fn status_ex(with_stacks: bool) -> String {
         )
     ));
     s.push_str(&cp::shared_line());
+    s.push_str(&par::steal_line());
     s.push_str(&format!(
         "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
         cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))

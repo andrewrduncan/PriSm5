@@ -131,6 +131,23 @@ pub fn split() -> usize {
     (super::tune::par_split() as usize).clamp(1, 16)
 }
 
+/// The chunks a run is split into at most, the command processor's among them: `tune par_steal`'s
+/// for a graphics run, else `split` for each of the `k` workers and it.
+pub fn most_chunks(k: usize, compute: bool) -> usize {
+    most_of(k, compute, super::tune::par_steal() as usize, split())
+}
+
+fn most_of(k: usize, compute: bool, steal: usize, split: usize) -> usize {
+    if compute || steal == 0 { (k + 1) * split } else { steal.min(64).max(k) + 1 }
+}
+
+/// The main command processor's chunk relative to one of the workers' `m`: with more chunks than
+/// workers (`tune par_steal`) its part of the run stays what it is with one chunk each.
+pub fn main_weight_of(m: usize, compute: bool) -> f64 {
+    let more = if compute || super::tune::par_steal() == 0 { 1.0 } else { (m as f64 / workers().max(1) as f64).max(1.0) };
+    main_weight() * more
+}
+
 /// The main command processor's chunk relative to a worker's.
 pub fn main_weight() -> f64 {
     let fixed = super::tune::par_weight();
@@ -380,6 +397,9 @@ pub struct Run {
     main_gate: AtomicU32,
     /// When each chunk was recorded, against what the split expected.
     pub laps: Laps,
+    /// More chunks than workers (`tune par_steal`, as it was when the run was made): a worker
+    /// leaves a chunk recorded before its turn and takes the next (`take_chunks`).
+    pub steal: bool,
 }
 
 /// Sleeps while `word` is `seen` (at most `ms`): false when the time ran out.
@@ -452,6 +472,7 @@ impl Run {
             gates: (0..n).map(|_| AtomicU32::new(0)).collect(),
             main_gate: AtomicU32::new(0),
             laps: Laps::default(),
+            steal: false,
         }
     }
 
@@ -920,17 +941,26 @@ fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usiz
 /// is cancelled.
 fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, enter: &impl Fn(u64, usize) -> G) {
     let mut first = true;
+    let mut left = LeftChunks::default();
     let lap = |k: usize, t: &mut std::time::Instant| {
         let now = std::time::Instant::now();
         PHASE_NS[k].fetch_add((now - *t).as_nanos() as u64, Ordering::Relaxed);
         *t = now;
     };
     loop {
+        if run.steal && !left.settle(w, run, name, false) {
+            return;
+        }
         if run.cancelled.load(Ordering::SeqCst) {
             return;
         }
         let i = run.next.fetch_add(1, Ordering::AcqRel);
-        let Some((state, from, to)) = run.chunks.get(i) else { return };
+        let Some((state, from, to)) = run.chunks.get(i) else {
+            if run.steal {
+                left.settle(w, run, name, true);
+            }
+            return;
+        };
         let recording = enter(run.id, i);
         let Some(state) = state.lock().take() else { return };
         let (from, to) = (*from, *to);
@@ -951,6 +981,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
             cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone(), run.held_fills.clone());
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
+        let before = cp.closed_count();
         lap(1, &mut t);
         let began = (t - run.born).as_nanos() as u64;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
@@ -969,6 +1000,11 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         }
         lap(3, &mut t);
         drop(recording);
+        if run.steal {
+            // (Its turn, come or not, is looked at before the next chunk is taken.)
+            left.push(run, i, &mut cp, before, stopped, failed, state);
+            continue;
+        }
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tl = super::timeline::mark();
@@ -1027,6 +1063,13 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         Done { stopped, state, last, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
     };
     drop(cp);
+    post(run, i, done);
+    lap4(&mut t);
+}
+
+/// Hands chunk `i`, submitted or dropped, to the command processor; one that ran to its end gives
+/// the next its turn. Whether it did.
+fn post(run: &Run, i: usize, done: Done) -> bool {
     let ended = done.stopped.is_none();
     run.post_result(i, done);
     run.posted.store(i + 1, Ordering::Release);
@@ -1048,7 +1091,138 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     } else {
         run.notify();
     }
-    lap4(&mut t);
+    ended
+}
+
+/// `tune par_steal`: [chunks left before their turn, chunks submitted between two others, chunks
+/// dropped because one of the same worker before them was, their commands, commands of the chunks
+/// dropped at their turn].
+static STEAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A chunk recorded before its turn, its batches still closed in its worker's executor.
+struct Left {
+    i: usize,
+    exec: super::exec::LeftChunk,
+    stopped: Option<Place>,
+    failed: bool,
+    /// Its start state (a chunk dropped is recorded again from there), and the one at its end.
+    start: Box<ChunkState>,
+    end: ChunkState,
+    costs: Vec<u32>,
+}
+
+/// The chunks a worker recorded ahead of their turns (`tune par_steal`), oldest first: the order
+/// their batches lie in its executor and their turns come in. Only the worker itself touches the
+/// executor.
+#[derive(Default)]
+struct LeftChunks {
+    q: std::collections::VecDeque<Left>,
+    /// One was dropped: those recorded after it here saw its batches as done.
+    dropped: bool,
+}
+
+impl LeftChunks {
+    /// Chunks a worker leaves at most: then it waits for the oldest's turn.
+    const MOST: usize = 4;
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(&mut self, run: &Run, i: usize, cp: &mut Cp, before: usize, stopped: Option<Place>, failed: bool, start: Box<ChunkState>) {
+        let exec = cp.worker_leave(before);
+        let (end, costs) = (cp.chunk_state(), cp.chunk_costs.take().unwrap_or_default());
+        if run.turn.load(Ordering::Acquire) <= i {
+            STEAL[0].fetch_add(1, Ordering::Relaxed);
+        }
+        self.q.push_back(Left { i, exec, stopped, failed, start, end, costs });
+    }
+
+    /// Submits, in order, the chunks whose turn came (`all`: every one, waiting for each turn).
+    /// False: the run was cancelled, and all left here is dropped.
+    fn settle(&mut self, w: &Worker, run: &Run, name: &str, all: bool) -> bool {
+        while let Some(l) = self.q.front() {
+            let i = l.i;
+            let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
+            if !ready() {
+                if !all && self.q.len() < Self::MOST {
+                    return true;
+                }
+                let tl = super::timeline::mark();
+                TURN_NS.fetch_add(run.wait_until(i, ready), Ordering::Relaxed);
+                super::timeline::end(name, tl, || "wait: chunk turn".into());
+            }
+            if run.turn.load(Ordering::Acquire) <= i {
+                w.cp.lock().worker_discard();
+                self.q.clear();
+                return false;
+            }
+            let l = self.q.pop_front().unwrap();
+            if !all {
+                STEAL[1].fetch_add(1, Ordering::Relaxed);
+            }
+            self.commit(w, run, l);
+        }
+        self.dropped = false;
+        true
+    }
+
+    /// Chunk `l` at its turn: `commit`'s checks, then its batches submitted or dropped, and posted.
+    fn commit(&mut self, w: &Worker, run: &Run, mut l: Left) {
+        let mut t = std::time::Instant::now();
+        let i = l.i;
+        let mut cp = w.cp.lock();
+        let n = l.exec.batches;
+        let behind = cp.worker_left_in(&mut l.exec);
+        let stale = if l.failed {
+            None
+        } else if self.dropped {
+            Some("after a dropped chunk of its worker")
+        } else {
+            let stale = cp.worker_stale(&run.writes.lock());
+            if let (Some(why), true) = (stale, super::parstale::on()) {
+                cp.worker_note_stale(why, &run.stale_writes.lock());
+            }
+            stale
+        };
+        let drop_it = l.failed || stale.is_some();
+        let (writes, stop_why, image) = (cp.worker_writes(), cp.worker_stop_why(), cp.worker_stop_image());
+        let stale_writes = if super::parstale::on() { cp.take_stale_writes() } else { Vec::new() };
+        cp.worker_left_out(behind);
+        let done = if drop_it {
+            cp.worker_discard_first(n);
+            STEAL[4].fetch_add(l.costs.len() as u64, Ordering::Relaxed);
+            if self.dropped {
+                STEAL[2].fetch_add(1, Ordering::Relaxed);
+                STEAL[3].fetch_add(l.costs.len() as u64, Ordering::Relaxed);
+            }
+            self.dropped = true;
+            // (From where the chunk began: its start state.)
+            let why = stale.unwrap_or("failed");
+            let stopped = if l.failed { l.stopped } else { Some(run.chunks[i].1) };
+            Done { stopped, state: *l.start, last: None, why, image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        } else {
+            run.writes.lock().extend(&writes);
+            if super::parstale::on() {
+                run.stale_writes.lock().extend(stale_writes);
+            }
+            let last = cp.worker_submit_first(n);
+            let why = if l.stopped.is_some() { stop_why } else { "" };
+            Done { stopped: l.stopped, state: l.end, last, why, image, costs: l.costs, writes, held: None, worker: 0 }
+        };
+        drop(cp);
+        post(run, i, done);
+        lap4(&mut t);
+    }
+}
+
+/// `tune par_steal`'s status line ("" before any chunk was left).
+pub fn steal_line() -> String {
+    let v = STEAL.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if v[0] == 0 {
+        return String::new();
+    }
+    format!(
+        "    more chunks than workers (`tune par_steal` {}): {} chunks recorded before their turn and left, {} submitted between two chunks; {} dropped after a dropped one of the same worker ({} commands), {} commands dropped at their turn in all\n",
+        super::tune::par_steal(), v[0], v[1], v[2], v[3], v[4]
+    )
 }
 
 /// Chunk `i` of a held run (`Run::held`), recorded in `cp`: posted as recorded with what the
@@ -1299,6 +1473,16 @@ pub fn status() -> String {
 #[cfg(test)]
 mod lap_tests {
     use super::*;
+
+    #[test]
+    fn more_chunks_than_workers_only_where_asked() {
+        // Off: one each and the command processor's own (times `par_split`).
+        assert_eq!((most_of(8, false, 0, 1), most_of(8, false, 0, 2)), (9, 18));
+        // On: the workers' count is the value's, never below one each nor above 64.
+        assert_eq!((most_of(8, false, 24, 1), most_of(8, false, 3, 1), most_of(8, false, 1000, 1)), (25, 9, 65));
+        // Compute queues' runs are left as they are.
+        assert_eq!(most_of(4, true, 24, 1), 5);
+    }
 
     #[test]
     fn the_last_chunk_is_late_by_its_start_or_its_length() {

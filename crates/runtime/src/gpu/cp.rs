@@ -4738,6 +4738,34 @@ impl Cp {
         self.exec.as_mut().and_then(|e| e.submit_closed())
     }
 
+    /// The chunk this worker just recorded is left closed until its turn (`Exec::leave_chunk`).
+    pub fn worker_leave(&mut self, before: usize) -> super::exec::LeftChunk {
+        self.exec.as_mut().map(|e| e.leave_chunk(before)).unwrap_or_default()
+    }
+
+    /// The oldest chunk left here for its checks alone (`Exec::left_in`); then `left_out`.
+    pub fn worker_left_in(&mut self, l: &mut super::exec::LeftChunk) -> Option<super::exec::LeftBehind> {
+        self.exec.as_mut().map(|e| e.left_in(l))
+    }
+
+    pub fn worker_left_out(&mut self, behind: Option<super::exec::LeftBehind>) {
+        if let (Some(e), Some(b)) = (self.exec.as_mut(), behind) {
+            e.left_out(b);
+        }
+    }
+
+    /// Submits the first `n` batches this worker closed; the last one's sequence.
+    pub fn worker_submit_first(&mut self, n: usize) -> Option<u64> {
+        self.exec.as_mut().and_then(|e| e.submit_closed_first(n))
+    }
+
+    /// Drops the first `n` batches this worker closed.
+    pub fn worker_discard_first(&mut self, n: usize) {
+        if let Some(e) = self.exec.as_mut() {
+            e.discard_closed_first(n);
+        }
+    }
+
     /// Drops the batches this worker closed (a cancelled parallel run).
     pub fn worker_discard(&mut self) {
         if let Some(e) = self.exec.as_mut() {
@@ -5139,7 +5167,7 @@ impl Cp {
         }
         let weights = share_weights(&rc.costs, draws);
         let measured = rc.costs.iter().any(|c| c.is_finite());
-        let mut places = share_places(&weights, draws, super::par::main_weight(), m, super::tune::multi_share() as u32);
+        let mut places = share_places(&weights, draws, super::par::main_weight_of(m, self.compute), m, super::tune::multi_share() as u32);
         // (Fewer commands than chunks: cut only inside one, the largest in halves at least.)
         if n <= m && places.iter().all(|p| p.1 == 0) {
             let (i, &d) = draws.iter().enumerate().max_by_key(|d| d.1)?;
@@ -5169,11 +5197,11 @@ impl Cp {
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
         // (Cut inside packets: `share_run` has the places.)
-        let (mut main_n, m) = if shared.is_some() { (0, 1) } else { recording_split(n, chunks, chunk_min, super::par::main_weight(), whole) };
+        let (mut main_n, m) = if shared.is_some() { (0, 1) } else { recording_split(n, chunks, chunk_min, super::par::main_weight_of(chunks - 1, self.compute), whole) };
         let draws = draws.filter(|_| shared.is_none());
         // (`draws`, a multi-draw's records counted: the shares are of the draws.)
         if let Some(d) = draws.filter(|_| !whole) {
-            let w = super::par::main_weight();
+            let w = super::par::main_weight_of(m, self.compute);
             main_n = commands_for_share(d, w / (w + m as f64), chunk_min, n - m * chunk_min);
         }
         let per = (n - main_n) / m;
@@ -5329,7 +5357,7 @@ impl Cp {
         let par_min = super::par::graphics_min();
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
         let by_draws = super::tune::run_multi_start() >= 2;
-        let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
+        let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, super::par::most_chunks(super::par::workers(), false)) else {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
             self.par_skip_from = from;
@@ -5405,7 +5433,7 @@ impl Cp {
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
         let by_draws = super::tune::run_multi_start() >= 2 && !self.compute;
-        let most = (k + 1) * super::par::split();
+        let most = super::par::most_chunks(k, self.compute);
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let most = if held_run { most.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { most };
         // (A held run is not cut inside a packet: its parts' counts are its stretch's.)
@@ -5612,6 +5640,7 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { (run_end, 0) })).collect();
         let mut run = super::par::Run::new(queue);
         run.timed = true;
+        run.steal = !held_run && !self.compute && super::tune::par_steal() != 0;
         run.laps = super::par::Laps::new(est);
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
