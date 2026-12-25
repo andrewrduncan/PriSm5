@@ -519,13 +519,18 @@ const OLD_DONE: &str = "old-list.done";
 /// this store lacks: what the version before an update used, made again ahead
 /// (`precompile::old_list_ahead`). Empty once that pass was through (`old_list_done`).
 pub fn old_list(missing_only: bool) -> Vec<(u64, u64)> {
-    let Some(own) = DIR.get() else { return Vec::new() };
+    old_store().map_or_else(Vec::new, |old| missing_in(&old, |k, s| missing_only && path(k, s).is_some_and(|p| p.exists())))
+}
+
+/// The newest store of another translator version while the pass over its lists isn't through
+/// here (no `OLD_DONE`), else None: then there is nothing to make again, and nothing to say.
+pub fn old_store() -> Option<PathBuf> {
+    let own = DIR.get()?;
     if own.join(OLD_DONE).exists() {
-        return Vec::new();
+        return None;
     }
-    let Some(base) = own.parent() else { return Vec::new() };
-    let newest = std::fs::read_dir(base).ok().and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).max_by_key(|p| last_used(p)));
-    newest.map_or_else(Vec::new, |old| missing_in(&old, |k, s| missing_only && path(k, s).is_some_and(|p| p.exists())))
+    let base = own.parent()?;
+    std::fs::read_dir(base).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).max_by_key(|p| last_used(p))
 }
 
 /// `old_list` of the store `old`, `have` saying what this one holds. Names that are not

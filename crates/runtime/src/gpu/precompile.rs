@@ -550,7 +550,8 @@ fn old_maybe_done() {
 /// through, the other store may be pruned (`trcache::old_list_done`). The setting
 /// `old_list_ahead` (advanced, default on).
 pub fn old_list_ahead() {
-    if !super::tune::old_list_ahead() {
+    // (Through before, or no update: silent.)
+    if !super::tune::old_list_ahead() || super::trcache::old_store().is_none() {
         return;
     }
     let _ = std::thread::Builder::new().name("gpu-old-list".into()).spawn(|| {
