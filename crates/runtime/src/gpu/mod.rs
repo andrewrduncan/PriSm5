@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 249] = [
+    static ALL: [Tunable; 250] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -298,6 +298,7 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 0 } else { 8 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_entries", env: "DS_SLOT_ENTRIES", default: 0, value: AtomicU64::new(UNSET) },
@@ -832,9 +833,10 @@ pub mod tune {
     const RELOAD_LOG: usize = 243;
     const RELOAD_ROWS: usize = 244;
     const RUN_MULTI_START: usize = 245;
-    const SLOTS_READ: usize = 246;
-    const SLOT_CHECK_ALL: usize = 247;
-    const SLOT_ENTRIES: usize = 248;
+    const MULTI_SHARE: usize = 246;
+    const SLOTS_READ: usize = 247;
+    const SLOT_CHECK_ALL: usize = 248;
+    const SLOT_ENTRIES: usize = 249;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -927,6 +929,16 @@ pub mod tune {
     #[inline]
     pub fn run_multi_start() -> u64 {
         get(RUN_MULTI_START)
+    }
+
+    /// A run's chunks begin and end inside multi-draw packets too, at one of their draws: the
+    /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
+    /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
+    /// In play of a title limited by this thread a frame took 69 and 69 ms with 0, 58 and 54 with 8
+    /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
+    #[inline]
+    pub fn multi_share() -> u64 {
+        get(MULTI_SHARE)
     }
 
     /// Chunk table step 3 (`DS_SLOTS_GIB`): placements may read slots; 0: no new placement does
@@ -1303,6 +1315,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
+        assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
         assert_eq!(ALL[SLOTS_READ].name, "slots_read");
         assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
         assert_eq!(ALL[SLOT_ENTRIES].name, "slot_entries");
@@ -4726,6 +4739,11 @@ pub fn status_ex(with_stacks: bool) -> String {
                 String::new()
             }
         )
+    ));
+    s.push_str(&cp::shared_line());
+    s.push_str(&format!(
+        "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
+        cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))
     ));
     #[cfg(target_os = "linux")]
     {

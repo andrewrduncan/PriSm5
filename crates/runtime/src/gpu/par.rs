@@ -256,10 +256,13 @@ fn late_line() -> String {
     s
 }
 
+/// A place in a command stream: a packet's address and, of a multi-draw packet, one of its draws.
+pub type Place = (u64, u32);
+
 /// A chunk as its worker left it.
 pub struct Done {
     /// Where it stopped (None: it ran to its end).
-    pub stopped: Option<u64>,
+    pub stopped: Option<Place>,
     /// The command-processor state where it stopped or ended.
     pub state: ChunkState,
     /// The sequence of its last batch (None: it submitted none).
@@ -312,7 +315,7 @@ static COLLECT_PROFILE: Mutex<[CollectProfile; 2]> = Mutex::new([CollectProfile 
 pub struct Run {
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
-    chunks: Vec<(Mutex<Option<Box<ChunkState>>>, u64, u64)>,
+    chunks: Vec<(Mutex<Option<Box<ChunkState>>>, Place, Place)>,
     /// The next chunk not taken.
     next: AtomicUsize,
     /// Chunks whose turn came: chunk i submits once this exceeds i.
@@ -418,7 +421,7 @@ pub fn new_run_id() -> u64 {
 
 impl Run {
     /// The run of `chunks` ([start state, first packet, end]).
-    pub fn new(chunks: Vec<(Box<ChunkState>, u64, u64)>) -> Run {
+    pub fn new(chunks: Vec<(Box<ChunkState>, Place, Place)>) -> Run {
         let n = chunks.len();
         Run {
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
@@ -940,7 +943,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.set_chunk_state(&state);
         cp.set_hs_seg(run.hs_seg);
         cp.chunk_waits = run.passed_waits.clone();
-        cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
+        cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from.0).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
         cp.chunk_start();
@@ -993,7 +996,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
 /// is one whose descriptors or sizes the CPU read before an earlier chunk's work wrote them.
 /// (Ratchet & Clank's tree builds, whose steps follow each other behind barriers inside one
 /// compute run, 2026-12-16.)
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>) {
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
@@ -1053,7 +1056,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
 /// (`Cp::held_commit`); cancelled, its batches are dropped and it is not posted; failed, they
 /// are dropped and it is posted for the main command processor to record from its start.
 #[allow(clippy::too_many_arguments)]
-fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, held: super::exec::HeldChunk, worker: usize) {
+fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>, held: super::exec::HeldChunk, worker: usize) {
     let mut t = std::time::Instant::now();
     let cancelled = run.cancelled.load(Ordering::SeqCst);
     if failed || cancelled {
