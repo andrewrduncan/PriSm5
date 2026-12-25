@@ -782,9 +782,12 @@ pub const PT_KNOWN: u64 = 2;
 /// [`PT_SLOTS`]'s address + number · 64 MiB + the address's offset in its 64 MiB; stores go to the
 /// entry's address and there too, as for [`PT_IN_MIRROR`].
 pub const PT_IN_SLOT: u64 = 4;
-/// The slot's number in an entry flagged [`PT_IN_SLOT`] (device addresses stay below 2^48).
-pub const PT_SLOT_SHIFT: u32 = 48;
-pub const PT_SLOT_BITS: u64 = 0x3FF << PT_SLOT_SHIFT;
+/// The slot's number in an entry flagged [`PT_IN_SLOT`]: in the page address's free low bits, 512
+/// slots at most (`resident::SLOTS_MAX`). (Not in high bits: a device's addresses may use all 64,
+/// RADV's 0xffff_c001_0020_0000 on the evo; 2e54d8897 had the number in bits 48..57 and cut
+/// every such address there, slots or not: the GPU hung at its first page-table read.)
+pub const PT_SLOT_SHIFT: u32 = 3;
+pub const PT_SLOT_BITS: u64 = 0x1FF << PT_SLOT_SHIFT;
 /// A slot's size, as a shift (64 MiB, the runtime's `resident::SLOT_SHIFT`).
 pub const PT_SLOT_CHUNK_SHIFT: u32 = 26;
 /// The entry's bits that are no address.
@@ -1761,10 +1764,14 @@ pub fn slot_entries() -> bool {
 #[test]
 fn a_slot_entry_keeps_its_address_and_number_apart() {
     // (512 slots at most, behind no address bit; the flags take no address bit either.)
-    assert_eq!(PT_SLOT_BITS >> PT_SLOT_SHIFT, 1023);
-    assert_eq!(PT_FLAGS & 0xFFFF_FFFF_F000 & !PT_SLOT_BITS, 0);
-    let e = 0x7f12_3456_7000 | PT_IN_SLOT | 37 << PT_SLOT_SHIFT;
-    assert_eq!((e & !PT_FLAGS, (e & PT_SLOT_BITS) >> PT_SLOT_SHIFT), (0x7f12_3456_7000, 37));
+    assert_eq!(PT_SLOT_BITS >> PT_SLOT_SHIFT, 511);
+    // (Every flag below the page: an address keeps all its bits, high ones too.)
+    assert_eq!(PT_FLAGS >> PT_PAGE_SHIFT, 0);
+    for a in [0x7f12_3456_7000u64, 0xffff_c001_0020_0000] {
+        let e = a | PT_IN_SLOT | 37 << PT_SLOT_SHIFT;
+        assert_eq!((e & !PT_FLAGS, (e & PT_SLOT_BITS) >> PT_SLOT_SHIFT), (a, 37));
+        assert_eq!((a + 0x1000 | PT_KNOWN) & !PT_FLAGS, a + 0x1000);
+    }
     assert!(PT_SLOTS + 8 <= PT_DIR && PT_SLOTS > PT_MIRROR);
 }
 

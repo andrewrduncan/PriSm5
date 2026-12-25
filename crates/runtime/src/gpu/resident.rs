@@ -1781,6 +1781,8 @@ pub const SLOT_SHIFT: u32 = 26;
 const SLOT_BYTES: u64 = 1 << SLOT_SHIFT;
 /// At most this many (32 GiB).
 pub const SLOTS_MAX: usize = 512;
+// (A slot's number fits in a page-table entry's slot bits, `pagetable::flag_slot_pages`.)
+const _: () = assert!(SLOTS_MAX as u64 <= (rdna::translate::PT_SLOT_BITS >> rdna::translate::PT_SLOT_SHIFT) + 1);
 /// Guest chunks the page table's directory covers: those a slot may hold.
 const GUEST_CHUNKS: usize = (rdna::translate::PT_SPACE >> SLOT_SHIFT) as usize;
 /// The first slot's place (u64::MAX: no slots).

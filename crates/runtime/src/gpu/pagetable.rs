@@ -557,6 +557,11 @@ pub fn map(guest: u64, len: u64, dev: u64) {
     let Some((first, n, lo)) = pages(guest, len) else { return };
     // The device address of page `lo` (import windows start on a page).
     let d = dev.wrapping_add(lo.wrapping_sub(guest));
+    // (An entry's low bits are flags and a slot's number, `PT_FLAGS`: a page's address must be whole.)
+    if d & (PAGE - 1) != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::warn!("page table: guest {guest:#x} mapped at device address {dev:#x}, not on a page: its entries lose the low bits"));
+    }
     let mut p = PENDING.lock();
     p.push(Run::table(first, n, d));
     not_mirrored(first, n);
@@ -907,6 +912,26 @@ const KNOWN_ON: u64 = 3;
 /// submitter alone; address space for the whole table, memory for the pages mapped).
 static ENTRIES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// The entry of page `k` of a run at device address `dev`, with flags `or`: the address whole, any
+/// bit of it (a device's addresses may use all 64), the flags in its low bits.
+#[inline]
+fn entry_word(dev: u64, k: u64, or: u64) -> u64 {
+    (dev + k * PAGE) & !PT_FLAGS | or
+}
+
+#[cfg(test)]
+#[test]
+fn an_entry_keeps_a_high_device_address_whole() {
+    // (RADV's addresses on the evo; the translator's side: rdna's a_slot_entry_keeps_its_address_and_number_apart.)
+    let dev = 0xffff_c001_0020_0000u64;
+    let or = PT_IN_SLOT | 511 << rdna::translate::PT_SLOT_SHIFT;
+    assert_eq!(entry_word(dev, 3, or) & !PT_FLAGS, dev + 3 * PAGE);
+    assert_eq!(entry_word(dev, 3, or) & PT_FLAGS, or);
+    let mut e = [0u64; 2];
+    apply(&mut e, 0, dev);
+    assert_eq!(e.map(|x| x & !PT_FLAGS), [dev, dev + PAGE]);
+}
+
 /// Applies one queued update to `entries`, those of the pages from `first` on.
 fn apply(entries: &mut [u64], first: u64, dev: u64) {
     for (k, x) in entries.iter_mut().enumerate() {
@@ -916,7 +941,7 @@ fn apply(entries: &mut [u64], first: u64, dev: u64) {
             FLAG_ON => *x | PT_IN_MIRROR,
             FLAG_OFF => *x & !PT_IN_MIRROR,
             KNOWN_ON => *x | PT_KNOWN,
-            _ => (dev + k as u64 * PAGE) & !PT_FLAGS | if known(first + k as u64) { PT_KNOWN } else { 0 },
+            _ => entry_word(dev, k as u64, if known(first + k as u64) { PT_KNOWN } else { 0 }),
         };
     }
 }
@@ -1218,7 +1243,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
             // (The directory, or a leaf: no flags but a slot's (`flag_slot_pages`), whose runs it
             // keeps itself.)
             for k in 0..n {
-                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS | or });
+                words.add((at + k) as usize).write(if dev == 0 { 0 } else { entry_word(dev, k, or) });
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;

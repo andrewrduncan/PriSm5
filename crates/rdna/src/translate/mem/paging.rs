@@ -256,7 +256,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         let one = tr.u64c(PT_IN_SLOT);
         let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
         let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
-        let (sh, ten) = (tr.u64c(PT_SLOT_SHIFT as u64), tr.u64c(0x3FF));
+        let (sh, ten) = (tr.u64c(PT_SLOT_SHIFT as u64), tr.u64c(crate::translate::PT_SLOT_BITS >> PT_SLOT_SHIFT));
         let k = e(tr.b.shift_right_logical(u64t, None, entry, sh))?;
         let k = e(tr.b.bitwise_and(u64t, None, k, ten))?;
         let csh = tr.u64c(PT_SLOT_CHUNK_SHIFT as u64);
