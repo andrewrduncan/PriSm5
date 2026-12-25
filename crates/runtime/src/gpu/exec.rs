@@ -12192,6 +12192,17 @@ fn ops_line(ops: &[u64; OPS]) -> String {
 static BATCHES: Mutex<std::collections::VecDeque<Batch>> = Mutex::new(std::collections::VecDeque::new());
 static BATCHES_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Compute dispatches: [entered `dispatch_inner`, returned for no groups, joined into a run
+/// (`join_commit`), recorded (vkCmdDispatch*)] (the card test's evidence: a dispatch that went
+/// out, or not).
+pub static DISPATCH_TRACE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The card test's evidence: `DISPATCH_TRACE`, the next submission's sequence and the last one done.
+pub(crate) fn dispatch_trace() -> [u64; 6] {
+    let t = DISPATCH_TRACE.each_ref().map(|c| c.load(Ordering::Relaxed));
+    [t[0], t[1], t[2], t[3], NEXT_SEQ.load(Ordering::SeqCst), done_seq()]
+}
 /// Highest completed sequence number (all earlier ones completed too).
 static DONE: Mutex<u64> = Mutex::new(0);
 /// Written ranges of submitted batches that may overlap write-tracked
@@ -31612,8 +31623,10 @@ impl Exec {
         // No groups (direct, or arguments the CPU read): nothing runs, so
         // nothing is prepared or waited for (~100,000 in a boot to the gate,
         // ~7 per flip there).
+        DISPATCH_TRACE[0].fetch_add(1, Ordering::Relaxed);
         if indirect.is_none() && groups.contains(&0) {
             ZERO_GROUPS[CPU_INDIRECT.with(|c| c.get()) as usize].fetch_add(1, Ordering::Relaxed);
+            DISPATCH_TRACE[1].fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         let kind = self.cs_kind(indirect.is_some());
@@ -31670,6 +31683,7 @@ impl Exec {
                         self.recycle(bound);
                         if join_mode != 3 {
                             if self.join_commit(&mut run, cs_addr(cp), groups) {
+                                DISPATCH_TRACE[2].fetch_add(1, Ordering::Relaxed);
                                 self.join_cnt[1] += 1;
                                 self.join_fast_done = true;
                                 self.cs_run = Some(run);
@@ -32790,10 +32804,13 @@ impl Exec {
                                 INDIRECT_BARRIERS[1].fetch_add(1, Ordering::Relaxed);
                             }
                             hal::Cmd::raw(self.cmd()).dispatch_indirect(buffer, offset);
+                            DISPATCH_TRACE[3].fetch_add(1, Ordering::Relaxed);
                         } else if start != [0, 0, 0] {
                             hal::Cmd::raw(cmd).dispatch_base(start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
+                            DISPATCH_TRACE[3].fetch_add(1, Ordering::Relaxed);
                         } else {
                             hal::Cmd::raw(cmd).dispatch(groups[0], groups[1], groups[2]);
+                            DISPATCH_TRACE[3].fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -32824,10 +32841,13 @@ impl Exec {
                 }
                 lap.mark(18);
                 hal::Cmd::raw(cmd).dispatch_indirect(buffer, offset);
+                DISPATCH_TRACE[3].fetch_add(1, Ordering::Relaxed);
             } else if start != [0, 0, 0] {
                 hal::Cmd::raw(cmd).dispatch_base(start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
+                DISPATCH_TRACE[3].fetch_add(1, Ordering::Relaxed);
             } else {
                 hal::Cmd::raw(cmd).dispatch(groups[0], groups[1], groups[2]);
+                DISPATCH_TRACE[3].fetch_add(1, Ordering::Relaxed);
             }
         }
         }

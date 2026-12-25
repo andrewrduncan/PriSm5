@@ -744,8 +744,27 @@ mod tests {
                 computes_addresses: false,
                 from: Some(from),
             };
+            // (What went out, for a failure once in ~350 runs: the dispatches the executor saw and
+            // recorded, the submissions, and front end 2's page before and after, its generation
+            // counting reloads of the mirror's copy.)
+            let (t0, page0) = (crate::gpu::exec::dispatch_trace(), crate::gpu::fe2::page_state(from, 0));
             let (bytes, placed) = d.run_placed().unwrap();
+            let t1 = crate::gpu::exec::dispatch_trace();
             let got = super::words(&bytes[0]);
+            eprintln!(
+                "card trace: from {from:#x} at {:#x}: dispatches entered +{}, no groups +{}, joined +{}, recorded +{}; next submission {} -> {}, done {} -> {}; page before [{page0}], after [{}]; stores {}",
+                placed[0],
+                t1[0] - t0[0],
+                t1[1] - t0[1],
+                t1[2] - t0[2],
+                t1[3] - t0[3],
+                t0[4],
+                t1[4],
+                t0[5],
+                t1[5],
+                crate::gpu::fe2::page_state(placed[0], 0),
+                got.iter().take(64).enumerate().filter(|&(i, &w)| w == i as u32).count()
+            );
             let want: Vec<u32> = (0..80).map(|i| if i < 64 { i } else { 0xDEAD }).collect();
             if got != want {
                 // (Once in ~350 runs, 2026-12-25 19:57Z: all 64 stores of the second area missing.
