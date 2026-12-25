@@ -7963,6 +7963,8 @@ fn a_spec_fits_a_plan_only_resource_by_resource() {
 /// an older analysis, its resources shifted by one, fits no plan and fails as the 225 did.
 #[test]
 fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
+    // (The translation reads the clock: started here, not left to a test before it in the run.)
+    crate::hle::kernel::time::init();
     // image_sample_lz v7, [v12], s[16:23], s[24:27]; s_endpgm
     let code = [0xf09c_0108u32, 0x00c4_070c, 0xBF81_0000];
     let h = hash_words(&code);
