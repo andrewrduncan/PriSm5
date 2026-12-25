@@ -191,6 +191,11 @@ impl Dispatch {
 
     /// Runs the dispatch on the GPU; the buffers' contents after it.
     pub fn run(&self) -> Result<Vec<Vec<u8>>, String> {
+        self.run_placed().map(|(bytes, _)| bytes)
+    }
+
+    /// `run`, with the guest address each buffer was placed at.
+    pub fn run_placed(&self) -> Result<(Vec<Vec<u8>>, Vec<u64>), String> {
         if self.user.len() > 16 {
             return Err(format!("{} user-data dwords (USER_DATA holds 16)", self.user.len()));
         }
@@ -256,7 +261,7 @@ impl Dispatch {
         wait_label(label, cb_mem, dwords)?;
         // (The program's copy, last, is not returned.)
         let n = self.buffers.len();
-        Ok(bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(b.at as *const u8, b.len as usize) }.to_vec()).collect())
+        Ok((bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(b.at as *const u8, b.len as usize) }.to_vec()).collect(), bufs[..n].iter().map(|b| b.at).collect()))
     }
 }
 
@@ -687,6 +692,28 @@ mod tests {
     /// What a program stores into a buffer reaches guest memory from both areas of the small block:
     /// in the second one a byte's place in the mirror is not its guest offset, and its marks named
     /// another page, so the write-back left the stores in the mirror.
+    /// Where a buffer's stores were when the test found them missing: guest memory now and 200 ms
+    /// later (late or lost), the mirror's copy (stored there, not written back), the page's state
+    /// in front end 2, its page-table entry as the GPU sees it, the import window over it, and
+    /// the counts of write-backs without an import.
+    fn failure_evidence(at: u64, len: u64) -> String {
+        let guest = || super::words(unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) });
+        let now = guest();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let later = guest();
+        let mirror = crate::gpu::resident::readback_now(at, len).map(|b| super::words(&b));
+        let unimported: Vec<u64> = crate::gpu::fe2::UNIMPORTED_WB.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        format!(
+            "stores missing at {at:#x}: guest memory now {:x?}..., 200 ms later {:x?}...; the mirror {:x?}...; front end 2's page: {}; page-table entry {:x?}; import window {:x?}; write-backs without an import {unimported:?}",
+            &now[..4],
+            &later[..4],
+            mirror.as_ref().map(|m| &m[..4.min(m.len())]),
+            crate::gpu::fe2::page_state(at, 0),
+            crate::gpu::pagetable::read_entry(at),
+            crate::gpu::exec::window_of(at),
+        )
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
@@ -717,8 +744,14 @@ mod tests {
                 computes_addresses: false,
                 from: Some(from),
             };
-            let got = super::words(&d.run().unwrap()[0]);
+            let (bytes, placed) = d.run_placed().unwrap();
+            let got = super::words(&bytes[0]);
             let want: Vec<u32> = (0..80).map(|i| if i < 64 { i } else { 0xDEAD }).collect();
+            if got != want {
+                // (Once in ~350 runs, 2026-12-25 19:57Z: all 64 stores of the second area missing.
+                // What the path held then, so that a gate's failure says where they went.)
+                eprintln!("{}", failure_evidence(placed[0], 80 * 4));
+            }
             assert_eq!(got, want, "buffer from {from:#x}");
         }
     }
