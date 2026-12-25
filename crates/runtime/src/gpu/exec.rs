@@ -12539,6 +12539,10 @@ mod span_lookup_tests {
     fn an_import_over_two_joined_views_is_dropped_with_either() {
         use crate::mem::{MEM, PAGE, VmaKind};
         crate::mem::reserve_guest_range().unwrap();
+        // (Section memory's CPU writes are watched by page protection: the fault handler lifts it,
+        // as at start-up. Without it the test's own first write ended the process.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
         let half = (0x1_0000u64).next_multiple_of(PAGE);
@@ -12575,6 +12579,10 @@ mod span_lookup_tests {
     fn a_cmask_marked_drawn_is_not_read_from_a_copy_made_before() {
         use crate::mem::{MEM, PAGE, VmaKind};
         crate::mem::reserve_guest_range().unwrap();
+        // (Section memory's CPU writes are watched by page protection: the fault handler lifts it,
+        // as at start-up. Without it the test's own first write ended the process.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
         // (What 3840x2160 takes: 4 bits a 8x8 tile, padded to 512x512 blocks.)
@@ -12609,6 +12617,10 @@ mod span_lookup_tests {
     fn a_table_over_4_gib_with_a_hole_is_read() {
         use crate::mem::{MEM, PAGE, VmaKind};
         crate::mem::reserve_guest_range().unwrap();
+        // (Section memory's CPU writes are watched by page protection: the fault handler lifts it,
+        // as at start-up. Without it the test's own first write ended the process.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
         assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
@@ -12695,6 +12707,10 @@ mod span_lookup_tests {
         use rdna::asm::{Asm, Src::*};
         use rdna::translate::tr_set;
         crate::mem::reserve_guest_range().unwrap();
+        // (Section memory's CPU writes are watched by page protection: the fault handler lifts it,
+        // as at start-up. Without it the test's own first write ended the process.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
         assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
@@ -12816,6 +12832,10 @@ mod span_lookup_tests {
     fn a_buffer_past_a_hole_is_in_place_for_the_first_command_after_a_remap() {
         use crate::mem::{MEM, PAGE, VmaKind};
         crate::mem::reserve_guest_range().unwrap();
+        // (Section memory's CPU writes are watched by page protection: the fault handler lifts it,
+        // as at start-up. Without it the test's own first write ended the process.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
         assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
