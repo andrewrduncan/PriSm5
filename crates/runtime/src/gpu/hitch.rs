@@ -415,18 +415,9 @@ pub fn now_us() -> u64 {
 /// Notes work of `kind` from `start` to `end` (us, `now_us`) on this thread
 /// for the hitch reports (kept if at least 2 ms long; `what` is called only
 /// then).
-/// The end of each kind's latest noted wait (us, `now_us`): work done ahead steps back while
-/// the title waits (`precompile::old_list_ahead`).
-static LAST_END: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
-
-/// Whether a wait of `kind` was noted in the last `us` microseconds.
-pub fn waited_within(kind: Kind, us: u64) -> bool {
-    now_us().saturating_sub(LAST_END[kind as usize].load(Ordering::Relaxed)) < us
-}
-
 pub fn note(kind: Kind, start: u64, end: u64, what: impl FnOnce() -> String) {
-    if (kind as usize) < KINDS {
-        LAST_END[kind as usize].fetch_max(end, Ordering::Relaxed);
+    if matches!(kind, Kind::Translate | Kind::Pipeline) && end.saturating_sub(start) >= MIN_US {
+        title_waited_until(end);
     }
     if end.saturating_sub(start) < MIN_US {
         return;
@@ -469,13 +460,6 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
 /// half again as long as the median of the last 60 and at least a vblank
 /// over it is a hitch: logged with the work that overlapped it (from a
 /// median before its start, as work just before a frame delays it too).
-/// Whether a picture was shown yet (`flip`).
-pub fn flipped() -> bool {
-    FLIPPED.load(Ordering::Relaxed)
-}
-
-static FLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub fn flip(n: u64, us: u64) {
     FLIPPED.store(true, Ordering::Relaxed);
     let mut s = STATE.lock();
@@ -592,4 +576,62 @@ pub fn window_report_and_reset() -> String {
     s.by_kind = [0; KINDS + 1];
     s.worst.clear();
     line
+}
+
+/// The end of the title's latest wait of 2 ms or more for a translation, a pipeline or a file
+/// submission (us, `now_us`): work done ahead steps back while the title waits
+/// (`precompile::old_list_ahead`). Waits of threads working ahead (`working_ahead`) don't count.
+static TITLE_WAIT_END: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread works ahead of the title (`working_ahead`).
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks this thread as working ahead: its own waits are not the title's.
+pub fn working_ahead() {
+    AHEAD.with(|a| a.set(true));
+}
+
+/// Notes a title wait that ended at `end` (us), unless this thread works ahead.
+fn title_waited_until(end: u64) {
+    if !AHEAD.with(|a| a.get()) {
+        TITLE_WAIT_END.fetch_max(end, Ordering::Relaxed);
+    }
+}
+
+/// A title thread waited for a file submission since `t0` (counted from 2 ms on).
+pub fn title_waited_file(t0: std::time::Instant) {
+    if t0.elapsed().as_micros() as u64 >= MIN_US {
+        title_waited_until(now_us());
+    }
+}
+
+/// Whether the title waited in the last `us` microseconds (`TITLE_WAIT_END`).
+pub fn title_waited_within(us: u64) -> bool {
+    now_us().saturating_sub(TITLE_WAIT_END.load(Ordering::Relaxed)) < us
+}
+
+/// Whether a picture was shown yet (`flip`).
+pub fn flipped() -> bool {
+    FLIPPED.load(Ordering::Relaxed)
+}
+
+static FLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+#[test]
+fn only_the_titles_waits_hold_work_done_ahead() {
+    let t = std::thread::spawn(|| {
+        working_ahead();
+        let end = now_us() + 3_600_000_000;
+        note(Kind::Pipeline, end - 10_000, end, || "a build of our own".into());
+    });
+    t.join().unwrap();
+    assert!(TITLE_WAIT_END.load(Ordering::Relaxed) < now_us() + 1_000_000_000, "a worker's build held it");
+    let end = now_us();
+    note(Kind::Translate, end - 500, end, || "short".into());
+    assert!(TITLE_WAIT_END.load(Ordering::Relaxed) < end, "under 2 ms");
+    note(Kind::Translate, end - 5_000, end, || "the title's".into());
+    assert!(title_waited_within(1_000_000));
 }

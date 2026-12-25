@@ -799,6 +799,7 @@ fn wait_done(id: u32, file: bool) -> Result<(i32, u32), i32> {
             if let Some(start) = waited {
                 crate::hle::iostat::apr_waited(start.elapsed());
                 crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, start, || format!("a title thread waited for file submission {id}"));
+                crate::gpu::hitch::title_waited_file(start);
             }
             return Ok(r);
         }
