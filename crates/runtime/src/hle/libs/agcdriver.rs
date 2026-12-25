@@ -43,6 +43,9 @@ static EQ_EVENTS: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
 const ERR_EINVAL: i32 = 0x8002_0016u32 as i32;
 const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
 
+/// Interrupts raised so far.
+pub static RAISED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Called by the command processor for RELEASE_MEM interrupts of the queue
 /// whose event id is `source` (0: graphics; a compute queue: its queue id).
 /// The events added under that id are triggered: a title adds one per
@@ -51,6 +54,7 @@ const ERR_EBADF: i32 = 0x8002_0009u32 as i32;
 /// the graphics queue's (its handler recycles labels the other queues have
 /// yet to wait on). With no event under that id, every event is triggered.
 pub fn raise_eop(ctx: u32, source: u32) {
+    RAISED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let list = EQ_EVENTS.lock().clone();
     let routed = list.iter().any(|(_, id, _)| *id as u32 == source);
     for (eq, id, _) in list {
@@ -61,6 +65,7 @@ pub fn raise_eop(ctx: u32, source: u32) {
             q.trigger(id as u64, crate::hle::kernel::equeue::EVFILT_GRAPHICS, Some(ctx as u64), None);
         }
     }
+    crate::gpu::feedwait::delivered(crate::gpu::feedwait::Kind::Interrupt);
 }
 
 /// Whether `raise_eop(_, source)` triggers an event on the equeue `eq`.

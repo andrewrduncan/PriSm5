@@ -36,6 +36,7 @@ pub fn note_flip(n: u64, us: u64) {
     super::pagetable::retry_leaves();
     super::pagetable::note_regions();
     crate::hle::libs::missing::flip_events(n);
+    super::feedwait::delivered(super::feedwait::Kind::Flip);
 }
 
 /// The window's statistics (one line), and a new window.

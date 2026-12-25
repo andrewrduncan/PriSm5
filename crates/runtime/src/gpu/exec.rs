@@ -9633,7 +9633,7 @@ fn flush_site_lines(flips: u64) -> String {
         let who = if gfx { "graphics command processor" } else { "other command processors" };
         s.push_str(&format!("    waits for own batches per flip, {who} ({:.2} ms in all): {}\n", per(total) / 1e6, parts.join(", ")));
     }
-    s + &flush_for_line(flips) + &own_waits_line(flips)
+    s + &flush_for_line(flips) + &own_waits_line(flips) + &super::feedwait::line(super::FRAMES.load(Ordering::Relaxed) as u64)
 }
 
 /// Shadow merges by window (DS_PROFILE_GPU): (guest, range) -> [merges,
@@ -13967,10 +13967,15 @@ fn completion_thread() {
         let n = b.actions.len();
 
         super::cp::set_after_batch(b.seq);
+        let raised = &crate::hle::libs::agcdriver::RAISED;
+        let before = raised.load(Ordering::Relaxed);
         for a in b.actions {
             a();
         }
         super::cp::set_after_batch(0);
+        // (Interrupts another thread raised meanwhile, with nothing outstanding, count here too:
+        // rare, and only the profile's sorting of this batch.)
+        super::feedwait::effects_done(b.seq, n, raised.load(Ordering::Relaxed) - before, !b.gpu_labels.is_empty());
         track_completed(b.seq);
         super::timeline::end("gpu-complete", tl, || format!("{} CP effect(s) of {} #{}", n, b.name, b.seq));
         ACTION_NS.fetch_add(ta.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -17174,6 +17179,9 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     let got_pre = hal::query_ticks(bq, BQ_PRE, &mut pre, false) == Ok(true);
     super::titlestamps::batch_done(bq, seq, got_be.then_some(be), shaders.len() as u32);
     if got_be {
+        if let Some(at) = profiling().then(|| super::hitch::gpu_us(be[1])).flatten() {
+            super::feedwait::batch_ended(seq, at);
+        }
         let start = if got_pre && pre[0] != 0 && pre[0] < be[0] { pre[0] } else { be[0] };
         super::hitch::gpu_batch(queue, seq, start, be[1], shaders.len() as u32, batch_key(shaders), || {
             // Its leading commands and its other operations (copies, fills,
@@ -17392,6 +17400,7 @@ pub fn reset_shader_profile() {
     PRE_NS.store(0, Ordering::Relaxed);
     BATCH_NS.store(0, Ordering::Relaxed);
     IDLE.lock().1 = None;
+    super::feedwait::reset(super::FRAMES.load(Ordering::Relaxed) as u64);
     IDLE_KINDS.lock().1 = [[0; 2]; 4];
     *IDLE_LEADS.lock() = Default::default();
     *IDLE_WAITS.lock() = Default::default();

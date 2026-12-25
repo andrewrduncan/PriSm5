@@ -39,6 +39,8 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
         let batch = {
             let mut g = q.pending.lock();
             let mut idle = None;
+            // (Profiling: what the title went on after, `feedwait`.)
+            let mut empty_from = None;
             #[cfg(gpu_metal)]
             let mut idle_profile = None;
             let mut since: Option<std::time::Instant> = None;
@@ -47,6 +49,9 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
                     break b;
                 }
                 idle = idle.or_else(timeline::mark);
+                if empty_from.is_none() && q.id == GFX && crate::gpu::exec::profiling_on() {
+                    empty_from = Some(crate::gpu::hitch::now_us());
+                }
                 #[cfg(gpu_metal)]
                 if idle_profile.is_none() && crate::gpu::cpu_profile::active() {
                     idle_profile = Some((
@@ -75,6 +80,10 @@ pub(in crate::gpu) fn run(q: &'static Queue, name: &str) {
                 }
             }
             timeline::end(name, idle, || "idle: no title submission".into());
+            drop(g);
+            if let Some(from) = empty_from.filter(|_| b.ctl.is_none()) {
+                crate::gpu::feedwait::waited(from, b.at.elapsed());
+            }
             b
         };
         if let Some(c) = batch.ctl {
