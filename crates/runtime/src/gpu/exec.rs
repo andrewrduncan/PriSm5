@@ -6393,28 +6393,31 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
 }
 
 /// What differs between a spec made ahead and the one of execution
-/// (`DS_COMPILE_TRACE`).
+/// (`DS_COMPILE_TRACE`, `translate stats`). Every field of `Spec` is named here: a field added
+/// to it fails to compile until it is (until 2026-12-25 a fixed list missed 21 fields, and a
+/// difference in any of them read "code_base only").
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
     let mut d: Vec<String> = Vec::new();
+    let rdna::translate::Spec { stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, resources, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh } = a;
     macro_rules! fields {
         ($($f:ident),*) => {
-            $(if a.$f != b.$f {
-                d.push(format!("{} {:?} -> {:?}", stringify!($f), a.$f, b.$f));
+            $(if *$f != b.$f {
+                d.push(format!("{} {:?} -> {:?}", stringify!($f), $f, b.$f));
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo, bvh_hw);
-    if a.resources.len() != b.resources.len() {
-        d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
+    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh);
+    if resources.len() != b.resources.len() {
+        d.push(format!("resources {:?} -> {:?}", resources, b.resources));
     } else {
-        for (i, (x, y)) in a.resources.iter().zip(&b.resources).enumerate() {
+        for (i, (x, y)) in resources.iter().zip(&b.resources).enumerate() {
             if x != y {
                 d.push(format!("resource {i} {x:?} -> {y:?}"));
             }
         }
     }
     if d.is_empty() {
-        d.push(if a == b { "specs equal".to_string() } else { "code_base only".to_string() });
+        d.push("specs equal".to_string());
     }
     d.join(", ")
 }
