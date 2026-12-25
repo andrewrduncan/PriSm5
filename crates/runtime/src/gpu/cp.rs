@@ -11474,6 +11474,14 @@ mod tests {
         let all: u32 = draws.iter().sum();
         assert!(chunks(false, 1).iter().all(|&c| c <= 2 * all / 9 + 1), "{:?}", chunks(false, 1));
         assert!(chunks(false, 2).iter().all(|&c| c <= all / 9 + 9), "{:?}", chunks(false, 2));
+        // As recorded in play: 684 of 1,888 draws at 23 us each, the others at 18, said to cost 5.
+        let mut draws = vec![96u32; 12];
+        draws.resize(12 + 736, 1);
+        let costs: Vec<f64> = draws.iter().map(|&d| if d > 1 { 18.0 * d as f64 } else { 5.0 }).collect();
+        let w = even_weights(&costs, &vec![false; draws.len()], &draws, 8.0, 8, 2);
+        let p = share_places(&w, &draws, 0.0, 8, 8);
+        let ends: Vec<u32> = p.iter().map(|&(i, k)| draws[..i].iter().sum::<u32>() + k).chain([draws.iter().sum()]).collect();
+        assert!(ends.windows(2).all(|w| (w[1] - w[0]) as f64 <= 1.3 * 1888.0 / 8.0), "{ends:?}");
         // Measured to be that cheap: the plain ones may stay together.
         assert!(chunks(true, 1).iter().any(|&c| c > 2 * all / 9), "{:?}", chunks(true, 1));
     }
