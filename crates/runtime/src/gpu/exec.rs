@@ -12815,8 +12815,10 @@ mod span_lookup_tests {
         assert!(u64::from(first + 4) * u64::from(STRIDE) < 4096 && u64::from(first + 5) * u64::from(STRIDE) > 4096);
         assert_eq!(case(&mut exec, "adjacent lanes, a border inside a record", first, 1, None), 0);
         assert_eq!(case(&mut exec, "lanes 97 records apart", 3, 97, None), 0);
-        // A hole: one page out of the heap's middle, which lanes 97 records apart cross.
-        let (lo, hi) = (len / 2, len / 2 + PAGE);
+        // A hole: the page that holds lane 32's record (lanes 97 records apart reach 122 KB).
+        let lo = (3 + 32 * 97) * u64::from(STRIDE) / PAGE * PAGE;
+        let (lo, hi) = (lo, lo + PAGE);
+        assert!(lo > 0 && hi < len);
         MEM.lock().unmap_range(heap + lo, heap + hi);
         assert!((0..LANES as u64).any(|l| (lo..hi).contains(&((3 + l * 97) * u64::from(STRIDE)))), "no lane reads in the hole");
         assert!(case(&mut exec, "lanes 97 records apart, over a hole", 3, 97, Some((lo, hi))) > 0, "the reads in the hole were not reported");
