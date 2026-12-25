@@ -443,10 +443,20 @@ pub mod tune {
     }
 
     /// Batch-start copies of memory outside front end 2's mirror are shared across batches
-    /// (`precache::shares`).
+    /// (`precache::shares`); 2: buffers over `pre_max` too (`precache::big`). A title whose whole
+    /// heap lies out there copied 116 MB a frame, 91% of it a range copied before in the same
+    /// frame: shared, the card's time fell from 41.8 to 36.4 ms a frame, and from 64.2 to 55.1 in
+    /// a heavier view with the larger ones as well (one launch, switched live, 2026-12-24). Off:
+    /// in another launch the card's time fell by 9.6 ms a frame while the scene moved, but a still
+    /// view lost 5.1 ms a frame, not explained yet (2026-12-25).
     #[inline]
     pub fn share_outside() -> bool {
         get(SHARE_OUTSIDE) != 0
+    }
+
+    #[inline]
+    pub fn share_outside_big() -> bool {
+        get(SHARE_OUTSIDE) >= 2 && pre_max() != 0
     }
 
     /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak, 5 its own

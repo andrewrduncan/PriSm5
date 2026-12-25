@@ -6734,6 +6734,7 @@ impl Cp {
         if !valid(a, ZPASS_BYTES) {
             return;
         }
+        ZPASS_DUMPS.fetch_add(1, Ordering::Relaxed);
         let v = next_zpass();
         if self.gpu_cp_store(a, ZPASS_BYTES, v, None, false, |e| e.gpu_cp_counters(a, v)) {
             return;
@@ -10317,6 +10318,16 @@ fn words_around(at: u64) -> String {
 
 /// EVENT_WRITE event type ZPASS_DONE: the render backends store their occlusion counters.
 const ZPASS_DONE: u32 = 0x15;
+/// Occlusion-counter dumps the title asked for (status; which titles query at all).
+static ZPASS_DUMPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn zpass_status() -> String {
+    match ZPASS_DUMPS.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("    occlusion queries: {n} counter dumps\n"),
+    }
+}
+
 /// PIXEL_PIPE_STAT_DUMP: the same dump of the occlusion counters (the form gfx10 titles use,
 /// with PIXEL_PIPE_STAT_CONTROL; Ratchet & Clank: Rift Apart's occlusion queries wait for
 /// every counter's valid bit, and waited forever when only ZPASS_DONE dumped).

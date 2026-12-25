@@ -7435,7 +7435,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
 /// is set for them too) write nothing. Decided from the program each time, not kept with stored
 /// translations. A call is no write of its own: a callee runs only when linked into `insts`
 /// (`link_calls`), where its stores are seen as the program's, and a call with none linked is
-/// skipped (`rdna::pcflow::PcFlow::successors`). (Counted as writing before: NBA's 0x9caa598d2078c2d1,
+/// skipped (`rdna::pcflow::PcFlow::successors`). (Counted as writing before: 0x9caa598d2078c2d1,
 /// whose two calls go through a jump table behind its code and are never linked, turned shared
 /// copies off for the session, and on the evo 102 programs were so marked for calls alone.)
 /// Image stores are no part of it: on Vulkan an image has memory of its own
