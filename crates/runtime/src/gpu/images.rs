@@ -2546,13 +2546,112 @@ fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
     })
 }
 
+/// A held stretch's single-colour clears (`Exec::single_clear_pass`): the images cleared whole in
+/// its batches. A clear takes the image out of the stretch's own overwrites (`over`: the pass's
+/// writes noted there, and any before it in the stretch); a write after it puts it back there.
+/// At the commit the images are settled (`Images::single_settled`) BEFORE the stretch's
+/// overwrites are applied, so a write after the clear still reloads; a dropped stretch leaves
+/// nothing behind, the image cache untouched.
+#[derive(Default, Debug)]
+pub struct HeldSingles(pub Vec<ImageKey>);
+
+impl HeldSingles {
+    /// A clear of `k` recorded in the stretch.
+    pub fn cleared<S: std::hash::BuildHasher>(&mut self, k: ImageKey, over: &mut std::collections::HashSet<ImageKey, S>) {
+        over.remove(&k);
+        if !self.0.contains(&k) {
+            self.0.push(k);
+        }
+    }
+
+    /// Another chunk's clears (`Exec::merge_held_chunk`).
+    pub fn merge(&mut self, other: &HeldSingles) {
+        for &k in &other.0 {
+            if !self.0.contains(&k) {
+                self.0.push(k);
+            }
+        }
+    }
+
+    /// The images to settle at the commit, before the overwrites; empty after.
+    pub fn take(&mut self) -> Vec<ImageKey> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[cfg(test)]
+mod held_singles_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn key(base: u64) -> ImageKey {
+        ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false }
+    }
+
+    /// What a commit applies: (images settled, then images marked overwritten).
+    fn commit(s: &mut HeldSingles, over: &mut HashSet<ImageKey>) -> (Vec<ImageKey>, HashSet<ImageKey>) {
+        (s.take(), std::mem::take(over))
+    }
+
+    #[test]
+    fn a_held_clear_settles_at_the_commit_and_takes_the_pass_out_of_the_overwrites() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1)); // the pass's own writes, noted in the stretch
+        s.cleared(key(1), &mut over);
+        assert_eq!(commit(&mut s, &mut over), (vec![key(1)], HashSet::new()));
+        assert!(s.0.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_stretch_leaves_nothing_to_settle() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1));
+        s.cleared(key(1), &mut over);
+        // (`Exec::past_drop`: the stretch's notes are cleared, nothing reaches the image cache.)
+        s.0.clear();
+        over.clear();
+        assert_eq!(commit(&mut s, &mut over), (vec![], HashSet::new()));
+    }
+
+    #[test]
+    fn two_clears_of_one_image_in_a_stretch_settle_it_once() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1));
+        s.cleared(key(1), &mut over);
+        over.insert(key(1));
+        s.cleared(key(1), &mut over);
+        s.cleared(key(2), &mut over);
+        assert_eq!(commit(&mut s, &mut over), (vec![key(1), key(2)], HashSet::new()));
+    }
+
+    #[test]
+    fn a_write_after_the_clear_still_reloads_and_one_before_it_does_not() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        // Before: another write, then the pass: the clear covers both.
+        over.insert(key(1));
+        s.cleared(key(1), &mut over);
+        // After: a write into the second image after its clear stays an overwrite, applied after
+        // the settling (the reload wins, as without the clear).
+        s.cleared(key(2), &mut over);
+        over.insert(key(2));
+        let (settled, marked) = commit(&mut s, &mut over);
+        assert_eq!(settled, vec![key(1), key(2)]);
+        assert_eq!(marked, HashSet::from([key(2)]));
+        // Two chunks merged keep both.
+        let mut a = HeldSingles(vec![key(1)]);
+        a.merge(&HeldSingles(vec![key(1), key(3)]));
+        assert_eq!(a.0, vec![key(1), key(3)]);
+    }
+}
+
 /// DCC keys all of the single-colour code, as a fill stores them four at a word (GFX9-10.3 0x10:
 /// the block's colour is its first texel; Mesa ac_descriptors.h GFX9_DCC_CLEAR_SINGLE).
 pub const SINGLE_KEYS: u32 = 0x1010_1010;
 
-/// Single-colour clears (`tune single_clears`): [made, logged only (2), refused, images learned
-/// with single-colour keys (`Images::learn_single`)].
-pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Single-colour clears (`tune single_clears`): [made (settled), logged only (2), refused, images
+/// learned with single-colour keys (`Images::learn_single`), recorded in a held stretch that was
+/// dropped].
+pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// The texel words of `element` for an image of `bytes`-byte texels: only an element of exactly
 /// one texel (4 or 8 bytes) is one.
@@ -17099,6 +17198,12 @@ impl Images {
     /// why: an image of more than one level, layer or plane, a block-compressed or depth one,
     /// a pass not over all of it or of another texel size, keys not all that code any more.
     pub fn single_colour(&self, base: u64, bytes: u64, element: &[u8]) -> Result<(ImageKey, hal::ClearColor), &'static str> {
+        self.single_colour_held(base, bytes, element, &[])
+    }
+
+    /// `single_colour` for a held executor: the keys' fill may be one of its own `held` fills
+    /// (recorded in its stretch, not yet the image cache's), the last of them first.
+    pub fn single_colour_held(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill]) -> Result<(ImageKey, hal::ClearColor), &'static str> {
         let &(meta, k) = self.single_meta.get(&base).ok_or("no image read with single-colour keys there")?;
         let img = self.map.get(&k).ok_or("its image is gone")?;
         if !img.gpu_written {
@@ -17111,41 +17216,59 @@ impl Images {
             return Err("the pass does not reach every block");
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
-            Some(f) if f.word == SINGLE_KEYS && !f.doubted && f.len >= img.span.div_ceil(super::verify::DCC_BLOCK_BYTES as u64) => {}
-            Some(f) if f.word == SINGLE_KEYS && !f.doubted => return Err("the keys' fill does not cover every block"),
+        let keys = held.iter().rev().find(|f| f.base == meta).map(|f| (f.word, f.len, f.doubted)).or_else(|| self.loose_fills.get(&meta).filter(|f| f.recent(now)).map(|f| (f.word, f.len, f.doubted)));
+        match keys {
+            Some((SINGLE_KEYS, len, false)) if len >= img.span.div_ceil(super::verify::DCC_BLOCK_BYTES as u64) => {}
+            Some((SINGLE_KEYS, _, false)) => return Err("the keys' fill does not cover every block"),
             _ => return Err("the keys are not all the single-colour code now"),
         }
         let color = single_texel(element, texel_bytes(k.format)).and_then(|t| clear_word_color(k.format, t)).ok_or("the element is not one texel of the image's format")?;
         Ok((k, color))
     }
 
-    /// `single_colour`, the image then taken as cleared whole (`tune single_clears` 1): its
-    /// overwrite mark (the reload of the pass's bytes) goes, as for a fill (`word_filled`).
+    /// The Vulkan image of cached image `k`, if it is cached.
+    pub fn image_of(&self, k: &ImageKey) -> Option<hal::Image> {
+        self.map.get(k).map(|i| i.image)
+    }
+
+    /// `single_colour`, the image then taken as cleared whole (`tune single_clears` 1, an
+    /// executor not held): `single_settled`.
     pub fn single_clear(&mut self, base: u64, bytes: u64, element: &[u8]) -> Result<(hal::Image, hal::Format, hal::ClearColor), &'static str> {
         let (k, color) = self.single_colour(base, bytes, element)?;
-        let why = "a single-colour fast clear";
-        self.unplace(&k, false, why);
-        self.note_filled(&k);
-        let img = self.map.get_mut(&k).ok_or("its image is gone")?;
-        img.written_otherwise();
-        if img.overwritten {
-            img.overwritten = false;
-            note_mark_taken(&k, why);
-            self.overwritten_keys.remove(&k);
-            self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
-        }
-        let image = img.image;
-        self.marked_only.remove(&k);
-        self.pending_change += 1;
-        self.note_gen += 1;
-        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.overwrite_clears += 1;
-        SINGLE_ROADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let image = self.map.get(&k).ok_or("its image is gone")?.image;
+        self.single_settled(&[k]);
         if trace_clears() {
             crate::info!("trace clears: {:#x} ({:?} {}x{}) cleared to {color:?}: its keys single-colour, its block origins stored {element:02x?}", k.base, k.format, k.width, k.height);
         }
         Ok((image, k.format, color))
+    }
+
+    /// Images a single-colour clear covered whole, now or as a held stretch settles
+    /// (`HeldSingles`): each one's overwrite mark (the reload of the pass's bytes) goes, as for a
+    /// fill (`word_filled`), and it is no longer placed or partly written.
+    pub fn single_settled(&mut self, keys: &[ImageKey]) {
+        let why = "a single-colour fast clear";
+        for k in keys {
+            if !self.map.contains_key(k) {
+                continue;
+            }
+            self.unplace(k, false, why);
+            self.note_filled(k);
+            let Some(img) = self.map.get_mut(k) else { continue };
+            img.written_otherwise();
+            if img.overwritten {
+                img.overwritten = false;
+                note_mark_taken(k, why);
+                self.overwritten_keys.remove(k);
+                self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+            }
+            self.marked_only.remove(k);
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.overwrite_clears += 1;
+            SINGLE_ROADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The depth and stencil planes a fill of [base, base+len) with `v` covers, to clear to the
