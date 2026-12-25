@@ -24,7 +24,7 @@ Fix shipped in `fe93eda`, as instruction semantics for every title. `v_cvt_pkrtz
 
 Open link: two compute programs store `pkrtz`-packed records to a buffer (cs 0x70089a6a00 and 0x70089a3b00: 48-byte records of rsq-scaled vectors). No one has shown that the scatter reads their output, so it is not proven that a value over 65520 in them was the run-varying source.
 
-The detector is on by default: interval shots check for a colour channel collapsed in three shots in a row, then log a census once (NaN and infinity per channel, with each image's last writer). If the tint recurs on a build with `fe93eda`, run with `DS_NAN_UPLOAD_SCAN_MIB=256 DS_NAN_CENSUS_SECONDS=65,75` (all default off) to log the first-upload scans and the state at onset. If a run still tints with the fix, the cause is not the f16 path.
+The detector is on by default wherever interval shots are taken (`DS_LINUX_INTERVAL_SHOTS=1`; not by default since 2026-12-25): they check for a colour channel collapsed in three shots in a row, then log a census once (NaN and infinity per channel, with each image's last writer). If the tint recurs on a build with `fe93eda`, run with `DS_NAN_UPLOAD_SCAN_MIB=256 DS_NAN_CENSUS_SECONDS=65,75` (all default off) to log the first-upload scans and the state at onset. If a run still tints with the fix, the cause is not the f16 path.
 
 ## Experiments with unresolved correctness costs
 
