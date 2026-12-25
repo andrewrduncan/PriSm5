@@ -9789,3 +9789,16 @@ mod code_copy_tests {
         assert_eq!(super::copy_words(p as u64, words), None);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_spec_diff_names_the_field_even_one_it_once_left_out() {
+    let a = ps_spec(0x1000, 0, &|_| 0, 0);
+    let mut b = a.clone();
+    assert_eq!(super::exec::spec_diff(&a, &b), "specs equal");
+    b.gpu_loads = 4;
+    b.marks_held = !a.marks_held;
+    let d = super::exec::spec_diff(&a, &b);
+    assert!(d.contains("gpu_loads 0 -> 4") && d.contains("marks_held"), "{d}");
+    assert!(!d.contains("code_base"), "{d}");
+}

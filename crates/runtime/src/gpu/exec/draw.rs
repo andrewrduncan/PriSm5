@@ -2085,12 +2085,14 @@ pub(crate) fn queue_gfx_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>)
 static AHEAD_GFX: parking_lot::Mutex<Option<HashMap<(u64, u64), Vec<(GfxKey, rdna::translate::Spec, Option<rdna::translate::Spec>)>>>> = parking_lot::Mutex::new(None);
 
 /// What differs between a first use's key and the closest key a scan made ahead for the same
-/// programs (None: none made for them, or one equal).
+/// programs; or that no scan met them, or that one made this very key (queued, not yet made).
 fn ahead_gfx_diff(key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Option<String> {
     let g = AHEAD_GFX.lock();
-    let v = g.as_ref()?.get(&(vs.addr, ps.map_or(0, |p| p.addr)))?;
+    let Some(v) = g.as_ref().and_then(|m| m.get(&(vs.addr, ps.map_or(0, |p| p.addr)))) else {
+        return Some("no scan met these programs".into());
+    };
     if v.iter().any(|(k, _, _)| k == key) {
-        return None;
+        return Some("a scan made this key ahead (queued, not made in time)".into());
     }
     let diff = |k: &GfxKey, s: &rdna::translate::Spec, p: &Option<rdna::translate::Spec>| {
         let mut d: Vec<String> = Vec::new();
@@ -4486,7 +4488,8 @@ impl Exec {
                         if compile_trace() {
                             crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x} after {} ms{}", vs.addr, t.elapsed().as_millis(), if created.get() { "" } else { " (made by another thread)" });
                             if let Some(d) = ahead_gfx_diff(&key, &vs, ps.as_ref()) {
-                                crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
+                                let (idle, workers, queued) = crate::gpu::compile::idle_workers();
+                                crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}; compile workers asleep {idle} of {workers}, {queued} jobs queued", vs.addr);
                             }
                         }
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);

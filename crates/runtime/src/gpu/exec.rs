@@ -6395,6 +6395,9 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
 /// What differs between a spec made ahead and the one of execution
 /// (`DS_COMPILE_TRACE`).
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
+    // (Every field: a new one fails to build here until it is named below. Before 2026-12-25
+    // 22 fields went unnamed, and a key split by one of them read 'code_base only'.)
+    let rdna::translate::Spec { stage: _, user_sgprs: _, user_base: _, code_base: _, wave64: _, ps_input_addr: _, ps_inputs: _, barycentric: _, bary_gs: _, mrt: _, cs_local_size: _, cs_rsrc2: _, resources: _, binding_base: _, probe: _, dump: _, force_dispatcher: _, dispatcher_for_loops: _, dom_nest: _, reg_vars: _, lane_guards: _, mip_views: _, lod_stats: _, lod_lean: _, learn: _, early_tests: _, early_ok: _, depth_side: _, per_lane: _, lane_votes: _, lockstep_off: _, tr_set: _, sg_waves: _, sg_appends: _, known_active: _, hw_bounds: _, bvh_miss: _, bvh_hw: _, base_instance_sgpr: _, sgpr_pc: _, addresses: _, batched: _, write_marks: _, marks_untouched: _, touch_test: _, mark_twice: _, touch_twice: _, part_twice: _, dep_loads: _, marks_part: _, marks_held: _, marks_lean: _, sgpr_ubo: _, gpu_loads: _, gpu_res: _, pt_linear: _, lds_device: _, wave_sg64: _, pair_waves: _, partial: _, outlier: _, pos_xform: _, ngg_mesh: _ } = a;
     let mut d: Vec<String> = Vec::new();
     macro_rules! fields {
         ($($f:ident),*) => {
@@ -6403,7 +6406,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo, bvh_hw);
+    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh);
     if a.resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
     } else {
@@ -6414,7 +6417,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
         }
     }
     if d.is_empty() {
-        d.push(if a == b { "specs equal".to_string() } else { "code_base only".to_string() });
+        d.push("specs equal".to_string());
     }
     d.join(", ")
 }

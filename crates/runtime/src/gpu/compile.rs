@@ -53,6 +53,14 @@ static POOL: Pool = Pool { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new()
 /// Translations of the prepared stages queued (`submit_prepared`).
 static QUEUED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+/// Workers asleep on an empty queue (`DS_COMPILE_TRACE`: beside each graphics first use).
+static IDLE: AtomicUsize = AtomicUsize::new(0);
+
+/// (Workers asleep, workers, jobs queued): `DS_COMPILE_TRACE`'s first-use lines.
+pub(crate) fn idle_workers() -> (usize, usize, usize) {
+    let queued = POOL.jobs.lock().len();
+    (IDLE.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed), queued)
+}
 
 /// Statistics: indices into STATS.
 const SCANS: usize = 0;
@@ -160,7 +168,9 @@ fn worker() {
                 if let Some(s) = q.pop_front() {
                     break s;
                 }
+                IDLE.fetch_add(1, Ordering::Relaxed);
                 POOL.cv.wait(&mut q);
+                IDLE.fetch_sub(1, Ordering::Relaxed);
             }
         };
         // A panic must not end the worker (its jobs would wait forever).
