@@ -2513,6 +2513,9 @@ pub(crate) struct T<'a> {
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
     /// mask, and its position in that dword.
     pub own_bit: Option<(Word, Word)>,
+    /// The primitive-ordered pixel shading waits' compares, by pc: their result once every earlier
+    /// wave has left (`pops_waits`).
+    pub pops_passed: crate::HashMap<u32, bool>,
     pub warnings: Vec<String>,
     pub params: u32,
     pub mrt_mask: u32,
@@ -5137,6 +5140,61 @@ impl Spec {
     }
 }
 
+/// The compares of primitive-ordered pixel shading (POPS) waits, with their result once every
+/// earlier overlapping wave has left. A POPS pixel shader waits in a loop until the hardware's
+/// exiting-wave counter (operand `src_pops_exiting_wave_id`) passes its own wave's: it adds the
+/// counter to a base and compares its own id with that sum, unsigned. We have no such counter
+/// and no value read for it ends every wave's wait (the ids wrap), so such a compare reads as
+/// passed: the exiting id taken as infinitely far ahead. Overlapping pixels then run unordered
+/// (possible blending-order artifacts) instead of a possible endless loop. Static: an SGPR holds
+/// such a sum from an `s_add`/`s_sub` reading the counter until another scalar write to it.
+pub(crate) fn pops_waits(code: &[Inst]) -> crate::HashMap<u32, bool> {
+    const EXITING: u16 = 239;
+    let mut sums: u128 = 0;
+    let mut out = crate::HashMap::default();
+    for i in code {
+        let Some(name) = i.name() else { continue };
+        let bit = |r: u16| if r < 128 { 1u128 << r } else { 0 };
+        if let Some(rest) = name.strip_prefix("s_cmp_") {
+            let (cmp, ty) = rest.rsplit_once('_').unwrap_or(("", ""));
+            if ty == "u32" || ty == "i32" {
+                let (a, b) = (sums & bit(i.ssrc0()) != 0, sums & bit(i.ssrc1()) != 0);
+                // own (a) against the sum (b): passed when own < sum; the sum first: when sum > own.
+                let passed = match (a, b, cmp) {
+                    (false, true, "lt" | "le" | "lg") | (true, false, "gt" | "ge" | "lg") => Some(true),
+                    (false, true, "gt" | "ge" | "eq") | (true, false, "lt" | "le" | "eq") => Some(false),
+                    _ => None,
+                };
+                if let Some(v) = passed {
+                    out.insert(i.pc, v);
+                }
+            }
+            continue;
+        }
+        if matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk) {
+            let d = i.sdst();
+            // (A 64-bit result writes the pair d, d+1.)
+            let wide = ["_b64", "_u64", "_i64"].iter().any(|t| name.ends_with(t));
+            let reads = matches!(i.enc, Enc::Sop2) && (i.ssrc0() == EXITING || i.ssrc1() == EXITING);
+            if reads && !wide && (name.starts_with("s_add_") || name.starts_with("s_sub_")) {
+                sums |= bit(d);
+            } else {
+                sums &= !bit(d);
+                if wide {
+                    sums &= !bit(d + 1);
+                }
+            }
+        } else {
+            // Any other write to an SGPR (scalar loads, compares and carries, readlanes; lane
+            // masks as pairs) ends the sum it held.
+            for r in crate::wavemask::scalar_writes_of(i, true) {
+                sums &= !bit(r);
+            }
+        }
+    }
+    out
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     with_tr_set(spec.set_in_force(), || {
         let mut out = translate_as_set(code, plan, spec)?;
@@ -5690,6 +5748,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
+        pops_passed: pops_waits(code),
         warnings: Vec::new(),
         params: 0,
         mrt_mask: 0,
@@ -13717,6 +13776,59 @@ pub(crate) mod tests {
         cs.wave64 = true;
         assert!(!wants_wave_subgroups(&code, &cs));
         assert!(!asks_wave_subgroups(&[]));
+    }
+}
+
+#[cfg(test)]
+mod pops {
+    /// A POPS wait (assembled here, not a title's): s_setreg POPS_PACKER; vcc_lo = s0 + exiting;
+    /// wait while vcc_hi >= vcc_lo (both orders of the add); then vcc_lo overwritten and compared again.
+    const WAIT: [u32; 11] = [
+        0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0004, 0xbf8e_0000, 0x816a_00ef, 0xbf09_6a6b, 0xbf85_fffc, 0xbeea_0380, 0xbf09_6a6b, 0xbf81_0000,
+    ];
+
+    #[test]
+    fn a_pops_wait_reads_as_passed() {
+        let code = crate::decode_program(&WAIT).expect("decodes");
+        let w = super::pops_waits(&code);
+        // Both compares of the sum are 'own >= sum': false, the loop's exit (scc0 out, scc1 back).
+        assert_eq!(w.get(&8), Some(&false));
+        assert_eq!(w.get(&24), Some(&false));
+        // Once vcc_lo is overwritten its compare is an ordinary one.
+        assert_eq!(w.get(&36), None);
+        assert_eq!(w.len(), 2);
+    }
+
+    /// The sum is gone once its SGPR is written otherwise: by a 64-bit scalar result whose pair
+    /// begins one below it, or by a vector instruction writing an SGPR.
+    #[test]
+    fn a_pops_sum_ends_at_any_write_to_its_sgpr() {
+        // s_mov_b64 s[105:106], 0 in place of s_mov_b32 vcc_lo, 0.
+        let mut wide = WAIT;
+        wide[8] = 0xbee9_0480;
+        let w = super::pops_waits(&crate::decode_program(&wide).expect("decodes"));
+        assert_eq!(w.get(&36), None, "the pair's second register held the sum");
+        assert_eq!(w.len(), 2);
+        // v_readfirstlane_b32 vcc_lo, v0.
+        let mut lane = WAIT;
+        lane[8] = 0x7ed4_0500;
+        let code = crate::decode_program(&lane).expect("decodes");
+        assert_eq!(code.iter().find(|i| i.pc == 32).and_then(|i| i.base_name()), Some("v_readfirstlane_b32"));
+        let w = super::pops_waits(&code);
+        assert_eq!(w.get(&36), None, "a vector write to the SGPR");
+        assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn a_pops_wait_in_the_other_order_reads_as_passed() {
+        // s_cmp_lt_u32 vcc_lo, vcc_hi (sum < own: still waiting) is false; s_cmp_gt_u32 vcc_lo, vcc_hi true.
+        let mut lt = WAIT;
+        lt[2] = 0xbf0a_6b6a;
+        lt[6] = 0xbf08_6b6a;
+        let code = crate::decode_program(&lt).expect("decodes");
+        let w = super::pops_waits(&code);
+        assert_eq!(w.get(&8), Some(&false));
+        assert_eq!(w.get(&24), Some(&true));
     }
 }
 

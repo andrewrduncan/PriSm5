@@ -367,6 +367,9 @@ fn sopc(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             nonzero(tr, m)?
         };
         if want_one { set } else { e(tr.b.logical_not(bt, None, set))? }
+    } else if let Some(&passed) = tr.pops_passed.get(&ins.pc) {
+        // A POPS wait's compare: every earlier wave has left (`pops_waits`).
+        tr.bool_c(passed)
     } else if let Some(rest) = name.strip_prefix("s_cmp_") {
         let (cmp, ty) = rest.rsplit_once('_').unwrap_or(("", ""));
         if ty == "u64" {
