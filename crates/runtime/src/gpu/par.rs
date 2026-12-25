@@ -1536,3 +1536,153 @@ mod lap_tests {
         assert!(late_chunk(&[], None).is_none());
     }
 }
+
+#[cfg(all(test, target_os = "linux", gpu_vulkan))]
+mod steal_card_tests {
+    use super::*;
+    use crate::mem::{MEM, PAGE, VmaKind};
+
+    /// Runs whose first chunk comes late: the other worker leaves up to `LeftChunks::MOST` chunks
+    /// closed behind it and submits them at their turns. Every command stored what it read, in
+    /// each round from pages the CPU wrote anew; in every other round one chunk reads what the
+    /// first one writes (dropped at its turn, with those its worker recorded after it, and
+    /// recorded again here). With `DS_NAMES_CHECK=1` nothing submitted names an object that is
+    /// gone.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn chunks_left_behind_a_late_one_read_and_store_as_in_order() {
+        const CHUNKS: usize = 9;
+        const EACH: usize = 12;
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        // (As a title's start does: a CPU write to a page the GPU's stores are tracked on faults.)
+        crate::platform::signals::install(2).unwrap();
+        // (As a title's start does: front end 2 and its mirror with it.)
+        super::super::exec::default_on();
+        assert!(super::super::exec::enabled(), "no GPU execution");
+        let n = CHUNKS * EACH;
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        // (A page of its own for each command's input; outputs, packets and the program apart.)
+        let (inputs, small) = ((n as u64 * 0x1_0000).next_multiple_of(PAGE), 0x1_0000u64.next_multiple_of(PAGE));
+        let at = crate::mem::MMAP_BASE + 0x9000_0000;
+        let (input, out, code, packets) = (at, at + 0x1000_0000, at + 0x2000_0000, at + 0x3000_0000);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, inputs + 3 * small, PAGE, 3).unwrap();
+        for (a, len, off) in [(input, inputs, 0), (out, small, inputs), (code, small, inputs + small), (packets, small, inputs + 2 * small)] {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + off, 0, "left chunks test").unwrap();
+        }
+        let put = |a: u64, v: u32| unsafe { (a as *mut u32).write_volatile(v) };
+        let get = |a: u64| unsafe { (a as *const u32).read_volatile() };
+        // buffer_load_dword v2, off, s[0:3], 0; s_waitcnt 0; buffer_store_dword v2, off, s[4:7], 0; s_endpgm
+        for (k, w) in [0xE030_0000u32, 0x8000_0200, 0xBF8C_0000, 0xE070_0000, 0x8001_0200, 0xBF81_0000].into_iter().enumerate() {
+            put(code + 4 * k as u64, w);
+        }
+        let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        let (from, to) = (|c: usize| input + c as u64 * 0x1_0000, |c: usize| out + 256 * c as u64);
+        // Command `c` reads its own input, or (`c` = `late`) what command 0 stores.
+        let late = 4 * EACH;
+        let write_packets = |crossed: bool| {
+            let mut a = packets;
+            let mut starts = Vec::new();
+            for c in 0..n {
+                if c % EACH == 0 {
+                    starts.push(a);
+                    // SET_SH_REG (compute): the group's size, the program and its RSRC1 and 2.
+                    for (r, v) in [(0x207, [1, 1]), (0x209, [1, 0]), (0x20C, [(code >> 8) as u32, (code >> 40) as u32]), (0x212, [0, 8 << 1])] {
+                        for w in [3 << 30 | 2 << 16 | 0x76 << 8 | 2, r, v[0], v[1]] {
+                            put(a, w);
+                            a += 4;
+                        }
+                    }
+                }
+                let src = if crossed && c == late { to(0) } else { from(c) };
+                // SET_SH_REG (compute): the eight user registers; DISPATCH_DIRECT 1x1x1.
+                let words = [3 << 30 | 8 << 16 | 0x76 << 8 | 2, 0x240].into_iter().chain(raw(src, 256)).chain(raw(to(c), 256)).chain([3 << 30 | 3 << 16 | 0x15 << 8 | 2, 1, 1, 1, 1 | 1 << 15]);
+                for w in words {
+                    put(a, w);
+                    a += 4;
+                }
+            }
+            starts.push(a);
+            starts
+        };
+        let mut main = Cp::new("left-main", false);
+        main.make_worker_exec().unwrap();
+        let workers: Vec<Worker> = (0..2)
+            .map(|idx| {
+                let mut cp = Cp::new(&format!("left-par{idx}"), false);
+                cp.make_worker_exec().unwrap();
+                Worker { idx, cp: Mutex::new(cp), job: Default::default(), has_job: AtomicBool::new(false), wake: Default::default() }
+            })
+            .collect();
+        let (left0, dropped0) = (STEAL[0].load(Ordering::Relaxed), STEAL[2].load(Ordering::Relaxed));
+        let mut again = 0;
+        const ROUNDS: u32 = 200;
+        // (Rounds count from the first whose every command stored: until then its pipeline is made.)
+        let (t0, mut round, mut warm) = (std::time::Instant::now(), 0u32, None);
+        while warm.is_none_or(|w| round < w + ROUNDS) {
+            round += 1;
+            let crossed = round % 2 == 0;
+            let starts = write_packets(crossed);
+            for c in 0..n {
+                put(from(c), round << 16 | c as u32);
+                put(to(c), 0xDEAD);
+            }
+            // (A title's submission starts: pages are checked again for what the CPU wrote since.)
+            super::super::precache::end_scope(0);
+            let place = |k: usize| (starts[k], 0);
+            let mut run = Run::new((0..CHUNKS).map(|k| (Box::new(main.chunk_state()), place(k), place(k + 1))).collect());
+            run.steal = true;
+            run.timed = true;
+            let run = run;
+            std::thread::scope(|s| {
+                for w in &workers {
+                    let run = &run;
+                    run.active.fetch_add(1, Ordering::SeqCst);
+                    s.spawn(move || {
+                        super::super::forward::enable_here();
+                        take_chunks(w, run, "left-par", 0, false, &|_, i| {
+                            if i == 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(6));
+                            }
+                        });
+                        run.leave();
+                    });
+                }
+                run.grant(0);
+                for k in 0..CHUNKS {
+                    let (d, _) = run.collect(k, "test", String::new);
+                    // (What a chunk left is recorded here, as the main command processor does.)
+                    if let Some(at) = d.stopped {
+                        again += 1;
+                        main.set_chunk_state(&d.state);
+                        main.chunk_start();
+                        assert_eq!(main.run_chunk(at, place(k + 1)), None, "round {round}: chunk {k} stops here too ({})", d.why);
+                        main.chunk_finish();
+                        main.worker_submit();
+                        run.grant(k + 1);
+                    }
+                }
+            });
+            for w in &workers {
+                w.cp.lock().wait_submitted();
+            }
+            main.wait_submitted();
+            if warm.is_none() {
+                assert!(t0.elapsed().as_secs() < 20, "the commands never stored");
+                if (0..n).all(|c| get(to(c)) != 0xDEAD) {
+                    warm = Some(round);
+                }
+                continue;
+            }
+            for c in 0..n {
+                let want = if crossed && c == late { round << 16 } else { round << 16 | c as u32 };
+                assert_eq!(get(to(c)), want, "round {round}, command {c} (chunk {})", c / EACH);
+            }
+            assert_eq!(super::super::vk::alive::found(), 0, "round {round}: a submitted command buffer names what is gone");
+        }
+        let (left, dropped) = (STEAL[0].load(Ordering::Relaxed) - left0, STEAL[2].load(Ordering::Relaxed) - dropped0);
+        println!("{ROUNDS} rounds: {left} chunks left before their turn, {again} recorded again, {dropped} of them behind a dropped one\n{}", super::super::vk::alive::status());
+        assert!(left >= 3 * ROUNDS as u64, "too few chunks left behind: {left}, nothing tested");
+        assert!(dropped > 0, "no chunk dropped behind another: nothing tested");
+    }
+}

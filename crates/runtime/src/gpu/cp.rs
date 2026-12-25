@@ -3959,6 +3959,12 @@ impl Cp {
         Ok(())
     }
 
+    /// Waits for what its executor submitted (tests).
+    #[cfg(all(test, target_os = "linux", gpu_vulkan))]
+    pub fn wait_submitted(&self) {
+        self.exec.as_ref().unwrap().wait_own();
+    }
+
     /// Whether the shape trace logs now (`DS_CB_SHAPE`).
     fn shape(&self) -> bool {
         self.main_gfx && super::FRAMES.load(Ordering::Relaxed) == cb_shape_flip() && CB_SHAPE_LINES.fetch_add(1, Ordering::Relaxed) < 30_000

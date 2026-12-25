@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod clocks;
+pub mod alive;
 pub mod defer;
 pub mod pushkeep;
 pub mod hostmem;
@@ -1563,6 +1564,8 @@ fn init_inner() -> Result<(), String> {
         let device = defer::install(device);
         // (Above it, the pushes and begins that unsettle pushed start values: `pushkeep`.)
         let device = pushkeep::install(device);
+        // (Outermost, off by default: whether all that a submitted command buffer names is still there.)
+        let device = alive::install(device);
         init_stage(4);
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
@@ -1755,6 +1758,7 @@ impl Ctx {
     /// vkCmdPushDescriptorSetKHR, into `cmd`'s list when this thread
     /// claimed it (`defer`).
     pub unsafe fn push_descriptors(&self, cmd: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, writes: &[vk::WriteDescriptorSet]) {
+        alive::pushed(cmd, writes);
         if !defer::push_descriptors(cmd, bp, layout, set, writes) {
             defer::direct(cmd);
             unsafe { self.push_desc.cmd_push_descriptor_set(cmd, bp, layout, set, writes) }
