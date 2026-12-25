@@ -1988,6 +1988,11 @@ pub fn slot_entry_slot(base: u64) -> Option<u32> {
     (k != 0 && k & SLOT_OUT == 0).then(|| k - 1)
 }
 
+/// Guest chunk `base`'s MiB marked out (`slots_written`), a bit each.
+pub fn out_mib(base: u64) -> u64 {
+    OUT_MIB.get((base >> SLOT_SHIFT) as usize).map_or(u64::MAX, |m| m.load(Ordering::SeqCst))
+}
+
 /// The device address of the first slot's place (0: no slots or no mirror).
 pub fn slot_area_address() -> u64 {
     let (first, va) = (SLOT_PLACE.load(Ordering::Relaxed), mirror_address());
@@ -2121,7 +2126,7 @@ pub fn unmarked_write(base: u64, len: u64, site: &std::panic::Location<'static>)
 }
 
 /// A placement's pages to compare (its first, middle and last; at most 4096 waiting).
-fn slot_check_note(base: u64, end: u64) {
+pub(super) fn slot_check_note(base: u64, end: u64) {
     let mut q = SLOT_CHECK.lock();
     if q.len() < 4096 {
         for p in [base, base + (end - base) / 2, end - 1] {
@@ -2212,13 +2217,20 @@ pub fn slots_written(base: u64, len: u64) {
                 WRITTEN_MIB[((k & !SLOT_OUT) - 1) as usize].fetch_or(mask, Ordering::Relaxed);
                 if k & SLOT_OUT == 0 {
                     super::fe2::invalidate(base.max(cb), end.min(cb + SLOT_BYTES) - base.max(cb));
-                    // (Table entries pointing at the slot there: back to guest memory, queued now,
-                    // before the writer's batch is submitted.)
-                    super::pagetable::slot_entries_off(base.max(cb), end.min(cb + SLOT_BYTES));
                 }
             }
             let new = mask & !had;
             if new != 0 {
+                // (Table entries pointing at the slot over the MiB marked now: back to guest memory,
+                // all of each MiB, queued before the writer's batch is submitted. A later write in
+                // the same MiB finds it out already and does nothing more; the look flags no page
+                // of a MiB out, `pagetable::flag_slot_pages`.)
+                let mut m = new;
+                while m != 0 {
+                    let i = m.trailing_zeros() as u64;
+                    m &= m - 1;
+                    super::pagetable::slot_entries_off(cb + (i << 20), cb + ((i + 1) << 20));
+                }
                 MIB_MARKS.fetch_add(1, Ordering::AcqRel);
                 let n = MIB_OUT.fetch_add(new.count_ones() as u64, Ordering::Relaxed);
                 if n < 64 && k & !SLOT_OUT != 0 {
@@ -2307,6 +2319,7 @@ pub fn slots_line() -> String {
 /// the table's space, which no other test uses; the session's slots off again after.)
 #[test]
 fn slots_are_given_kept_and_thrown_out() {
+    let _serial = super::pagetable::SLOT_TESTS.lock();
     let first = with_slots(super::block::bytes(), 5).1;
     SLOT_COUNT.store(5, Ordering::Release);
     SLOT_PLACE.store(first, Ordering::Release);
@@ -2334,9 +2347,19 @@ fn slots_are_given_kept_and_thrown_out() {
     // (Asked again with nothing changed: the memo's answer, counted the same.)
     assert!(!slot_range(g + SLOT_BYTES - 0x1000, 0x2000));
     assert_eq!(why(RF_NEIGHBOURS), nb + 2);
+    // (Its MiB 0 and 1 flagged in the page table, as a look leaves them.)
+    let p0 = g >> rdna::translate::PT_PAGE_SHIFT;
+    super::pagetable::test_flag(g, 0, p0, 512);
     // Written (known size): its MiB out, read the old way from then on; the slot and its other
     // MiB stay.
     slots_written(g + 0x10, 4);
+    // (The table's entries of all of MiB 0 turned back at the mark, not only the written page's;
+    // MiB 1's stay. A later write elsewhere in MiB 0 finds it out and queues nothing.)
+    assert_eq!(super::pagetable::test_take_pending(), vec![(p0 % 512, 256, 0)]);
+    slots_written(g + 0x9_0000, 8);
+    assert!(super::pagetable::test_take_pending().is_empty());
+    super::pagetable::slot_entries_off(g, g + SLOT_BYTES);
+    assert_eq!(super::pagetable::test_take_pending(), vec![(p0 % 512 + 256, 256, 0)]);
     assert!(place_of(g + 0x1234) == Some(first + 0x1234) && !slot_range(g, PAGE) && !placed_live(g, PAGE));
     assert!(slot_range(g + (2 << 20), PAGE) && placed_live(g + (2 << 20), PAGE), "its other MiB stay");
     assert!(!slot_range(g + (1 << 20) - 0x100, 0x200), "a range reaching into the written MiB");

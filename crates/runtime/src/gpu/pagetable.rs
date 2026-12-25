@@ -770,6 +770,9 @@ fn flag_slot_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS
             }
             let page0 = base >> PT_PAGE_SHIFT;
             let pages = 64 * super::fe2::WORDS as u64;
+            // (No page of a MiB marked out: read under the queue's lock, so a mark after it queues
+            // its turning back behind what this queues.)
+            let bits = &unmarked(bits, super::resident::out_mib(*base));
             // (Another slot's runs left: all turned back first.)
             if s.get(base).is_some_and(|e| e.0 != k) {
                 slot_off(&mut p, &mut s, *base, base + pages * PAGE);
@@ -822,6 +825,12 @@ fn flag_slot_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS
                 }
             }
             if !made.is_empty() {
+                // (DS_SLOT_CHECK=1: pages flagged are compared with guest memory too.)
+                if super::resident::slot_check_on() {
+                    for r in &made {
+                        super::resident::slot_check_note(r.page << PT_PAGE_SHIFT, (r.page + r.n) << PT_PAGE_SHIFT);
+                    }
+                }
                 s.entry(*base).or_insert((k, Vec::new())).1.extend(made);
             }
             SEEN[super::fe2::chunk_no(*base)].store(seen.word(), Ordering::Release);
@@ -830,9 +839,44 @@ fn flag_slot_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS
     })
 }
 
+/// A slot chunk's page bits without the pages of MiB marked out (`out`, a bit per MiB of 256 pages).
+fn unmarked(bits: &[u64; super::fe2::WORDS], out: u64) -> [u64; super::fe2::WORDS] {
+    let per = super::fe2::WORDS / 64;
+    std::array::from_fn(|w| if out >> (w / per) & 1 != 0 { 0 } else { bits[w] })
+}
+
+#[cfg(test)]
+#[test]
+fn no_page_of_a_mib_out_is_flagged() {
+    const { assert!(super::fe2::WORDS == 256) };
+    let all = [u64::MAX; super::fe2::WORDS];
+    let u = unmarked(&all, 1 << 2 | 1 << 63);
+    // (MiB 2: words 8..12; MiB 63: the last four.)
+    assert!(u[..8].iter().all(|&w| w == u64::MAX) && u[8..12].iter().all(|&w| w == 0) && u[12..252].iter().all(|&w| w == u64::MAX) && u[252..].iter().all(|&w| w == 0));
+}
+
+/// Tests that use `SLOT_ON` and `PENDING` (they run apart).
+#[cfg(test)]
+pub(super) static SLOT_TESTS: Mutex<()> = Mutex::new(());
+
+/// Test: pages [page, page+n) of guest chunk `base` flagged for slot `k` (as a look leaves them).
+#[cfg(test)]
+pub(super) fn test_flag(base: u64, k: u32, page: u64, n: u64) {
+    let _p = PENDING.lock();
+    SLOT_ON.lock().entry(base).or_insert((k, Vec::new())).1.push(SlotRun { page, n, dev: 0x66_0000_0000, buf: 1, first: page % LEAF });
+    SLOT_ON_ANY.store(true, Ordering::Release);
+}
+
+/// Test: the queued updates taken, as (first entry, entries, the bits set in them).
+#[cfg(test)]
+pub(super) fn test_take_pending() -> Vec<(u64, u64, u64)> {
+    std::mem::take(&mut *PENDING.lock()).into_iter().map(|r| (r.first, r.n, r.or)).collect()
+}
+
 #[cfg(test)]
 #[test]
 fn a_written_slot_range_is_turned_back_at_once() {
+    let _serial = SLOT_TESTS.lock();
     // A look flagged pages 0x8_0040_0000.. of a chunk; a write's mark during a later chunk's
     // recording queues their entries back to guest memory at once (the writer's batch, submitted
     // after it, takes them then), and only the written part's.
