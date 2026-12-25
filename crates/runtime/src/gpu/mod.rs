@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 242] = [
+    static ALL: [Tunable; 243] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -294,6 +294,7 @@ pub mod tune {
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "run_images", env: "DS_RUN_IMAGES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -801,6 +802,7 @@ pub mod tune {
     const LEAN_CHAINS: usize = 239;
     const LEAN_TABLES: usize = 240;
     const STORE_ARRAYS: usize = 241;
+    const RUN_IMAGES: usize = 242;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -857,6 +859,15 @@ pub mod tune {
     /// the last one only; 0: an image for each layer count, the last one copied whole.
     pub fn store_arrays() -> bool {
         get(STORE_ARRAYS) != 0
+    }
+
+    /// Diagnosis (#21, #45): the chunks of parallel runs, at their turn, check whether they sample
+    /// an image an earlier part of their run writes (attachments, storage images), by queue
+    /// (`par::RUN_IMAGES`, the runs' status line, the first cases in the log). Workers change the
+    /// image cache's state in recording order, not program order: such a chunk may have
+    /// decided its texture before the writer's part noted the write. 0: off.
+    pub fn run_images() -> bool {
+        get(RUN_IMAGES) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1194,6 +1205,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
+        assert_eq!(ALL[RUN_IMAGES].name, "run_images");
     }
 
     #[cfg(test)]

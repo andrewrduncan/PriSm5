@@ -13991,6 +13991,73 @@ fn completion_thread() {
 /// copy pending, under one image-cache lock (a lock per texture and per
 /// query took ~0.9 us per draw, run 20261011-135122).
 pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
+    let extra = v.len();
+    let r = image_hazards_inner(stages, v);
+    if super::tune::run_images() {
+        note_chunk_images(stages, v, extra);
+    }
+    r
+}
+
+thread_local! {
+    /// `tune run_images`: the images the chunk of a parallel run this thread records writes
+    /// (attachments, storage images) and samples, by base (None: not tracking).
+    static CHUNK_IMAGES: std::cell::RefCell<Option<(Vec<u64>, Vec<u64>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `tune run_images`: this thread starts noting a run's chunk's images (`CHUNK_IMAGES`).
+pub(crate) fn chunk_images_begin() {
+    CHUNK_IMAGES.with(|c| *c.borrow_mut() = Some((Vec::new(), Vec::new())));
+}
+
+/// The images noted since `chunk_images_begin` (written, sampled), and the noting ends.
+pub(crate) fn chunk_images_take() -> Option<(Vec<u64>, Vec<u64>)> {
+    CHUNK_IMAGES.with(|c| c.borrow_mut().take())
+}
+
+/// A command's images into `CHUNK_IMAGES`: `v[..extra]` its attachments (written), then its
+/// stages' images, storage ones (their resource written) also written, the rest sampled.
+fn note_chunk_images(stages: &[&Prepared], v: &[super::images::ImageKey], extra: usize) {
+    CHUNK_IMAGES.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some((w, r)) = c.as_mut() else { return };
+        let mut stored: Vec<u64> = Vec::new();
+        for p in stages {
+            for (i, res) in p.resources.iter().enumerate() {
+                if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) {
+                    continue;
+                }
+                let ts: Vec<&_> = match res {
+                    Resolved::Image(t) => vec![t],
+                    Resolved::ImageTable(e) => e.iter().flatten().collect(),
+                    _ => continue,
+                };
+                for t in ts {
+                    if let Some(k) = super::images::key_hit(t, true) {
+                        stored.extend(k.into_iter().map(|k| k.base));
+                    }
+                }
+            }
+        }
+        let add = |l: &mut Vec<u64>, b: u64| {
+            if !l.contains(&b) {
+                l.push(b);
+            }
+        };
+        for k in &v[..extra.min(v.len())] {
+            add(w, k.base);
+        }
+        for k in v.get(extra..).unwrap_or(&[]) {
+            if stored.contains(&k.base) {
+                add(w, k.base);
+            } else {
+                add(r, k.base);
+            }
+        }
+    });
+}
+
+fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     // This thread's memos first (no lock); the cache's lock only on a miss
     // or when a fast clear or overwrite is pending somewhere. `v` holds the
     // attachments' keys (kept); the stages' images are added.

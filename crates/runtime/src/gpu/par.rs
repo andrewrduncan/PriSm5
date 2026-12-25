@@ -192,7 +192,48 @@ static COLLECT_PROFILE: Mutex<[CollectProfile; 2]> = Mutex::new([CollectProfile 
 
 /// The chunks of a parallel run that the workers record (all but the main
 /// command processor's), in program order.
+/// `tune run_images`: chunks of parallel runs checked at their turn, by queue (graphics,
+/// compute): [chunks checked, chunks sampling an image an earlier part of their run writes,
+/// such images], and the first few such cases noted in the log.
+pub static RUN_IMAGES: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+static RUN_IMAGES_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// `tune run_images`: chunk `i` of `run` at its turn (`commit` order): its sampled images
+/// against what the run's earlier parts wrote (the command processor's own first part
+/// included), then its own writes added.
+fn check_run_images(run: &Run, i: usize, compute: bool, imgs: (Vec<u64>, Vec<u64>)) {
+    let (w, r) = imgs;
+    let mut g = run.img_writes.lock();
+    let hits: Vec<u64> = r.iter().copied().filter(|b| g.contains(b)).collect();
+    let q = &RUN_IMAGES[compute as usize];
+    q[0].fetch_add(1, Ordering::Relaxed);
+    if !hits.is_empty() {
+        q[1].fetch_add(1, Ordering::Relaxed);
+        q[2].fetch_add(hits.len() as u64, Ordering::Relaxed);
+        if RUN_IMAGES_LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
+            crate::info!("run images: {} run {} chunk {i} of {} samples images an earlier part of its run writes: {:x?}", if compute { "compute" } else { "graphics" }, run.id, run.chunks.len(), &hits[..hits.len().min(4)]);
+        }
+    }
+    for b in w {
+        if !g.contains(&b) {
+            g.push(b);
+        }
+    }
+}
+
+/// `tune run_images`: the command processor's own part of `run` (before its chunk 0) wrote `w`.
+pub fn run_images_own(run: &Run, w: Vec<u64>) {
+    let mut g = run.img_writes.lock();
+    for b in w {
+        if !g.contains(&b) {
+            g.push(b);
+        }
+    }
+}
+
 pub struct Run {
+    /// `tune run_images`: the images its parts wrote so far, in program order.
+    img_writes: Mutex<Vec<u64>>,
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
     chunks: Vec<(Mutex<Option<Box<ChunkState>>>, u64, u64)>,
@@ -329,6 +370,7 @@ impl Run {
             direct: super::tune::par_wake(),
             gates: (0..n).map(|_| AtomicU32::new(0)).collect(),
             main_gate: AtomicU32::new(0),
+            img_writes: Mutex::new(Vec::new()),
         }
     }
 
@@ -825,11 +867,16 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
             cp.held_chunk_begin(run.held_writes.clone(), run.held_keys.clone(), run.held_fills.clone());
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
+        let track = super::tune::run_images() && !run.held;
+        if track {
+            super::exec::chunk_images_begin();
+        }
         lap(1, &mut t);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         lap(2, &mut t);
+        let imgs = if track { super::exec::chunk_images_take() } else { None };
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);
         if run.held {
@@ -850,6 +897,9 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
                 IDLE[k][3].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
             }
             super::timeline::end(name, tl, || "wait: chunk turn".into());
+        }
+        if let Some(imgs) = imgs.filter(|_| !failed && !run.cancelled.load(Ordering::Acquire)) {
+            check_run_images(run, i, k == 1, imgs);
         }
         commit(run, i, cp, stopped, failed, state);
     }

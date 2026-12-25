@@ -1286,9 +1286,9 @@ pub static RUN_PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub fn run_passed_line() -> String {
     let v: Vec<u64> = RUN_PASSED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if v.iter().all(|&x| x == 0) {
-        return String::new();
+        return run_images_part();
     }
-    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part() + &gfx_handshakes_part()
+    run_images_part() + &format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part() + &gfx_handshakes_part()
 }
 
 /// `tune gfx_handshakes` (off by default): the graphics queue's runs go on through
@@ -1364,6 +1364,15 @@ fn gfx_handshakes_part() -> String {
     }
     let v: Vec<u64> = HS_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!("; graphics runs through handshakes (`DS_GFX_HANDSHAKES`): own-label waits held when planned {}, passed by workers {}, not passed by a worker {}; acquires and events held {}; runs ended before an indirect draw at arguments read too early before {} ({} pages known)", v[0], v[1], v[2], v[3], v[4], HS_ARG_COUNT.load(Ordering::Relaxed))
+}
+
+/// The runs' status line's part for `tune run_images` (empty while it checked nothing).
+fn run_images_part() -> String {
+    let v: Vec<Vec<u64>> = super::par::RUN_IMAGES.iter().map(|q| q.iter().map(|c| c.load(Ordering::Relaxed)).collect()).collect();
+    if v.iter().all(|q| q[0] == 0) {
+        return String::new();
+    }
+    format!("; chunks sampling an image an earlier part of their run writes (`DS_RUN_IMAGES`): graphics {} of {} ({} images), compute {} of {} ({} images)", v[0][1], v[0][0], v[0][2], v[1][1], v[1][0], v[1][2])
 }
 
 /// The runs' status line's part for `PLAN_AHEAD` (empty while none was made).
@@ -5139,6 +5148,9 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
+        if super::tune::run_images() && !held_run {
+            super::exec::chunk_images_begin();
+        }
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
@@ -5172,6 +5184,11 @@ impl Cp {
         if super::parstale::on() {
             let w = self.take_stale_writes();
             run.stale_writes.lock().extend(w);
+        }
+        if i == 0 && super::tune::run_images() {
+            if let Some((w, _)) = super::exec::chunk_images_take() {
+                super::par::run_images_own(&run, w);
+            }
         }
         run.grant(i);
         let (done, waited) = run.collect(i, &self.name, || "wait: parallel chunk".into());
