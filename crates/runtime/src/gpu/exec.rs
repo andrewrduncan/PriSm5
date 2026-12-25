@@ -21683,6 +21683,9 @@ impl Exec {
         self.slots[i].seq = seq;
         // (Its blocks of the batch-start copies' supply go back once this batch is done.)
         super::copysupply::retire(self.slots[i].on_c, seq, &mut self.slots[i].pre_blocks);
+        // (Closed batches left would name images with no number out: none here, `held_commit`
+        // submits them in one go.)
+        debug_assert!(self.closed.is_empty(), "submit_for with closed batches left");
         self.open_gen.none_left();
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
