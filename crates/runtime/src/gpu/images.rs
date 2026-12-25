@@ -11970,7 +11970,8 @@ impl Images {
                     OLD_AGAIN[rule as usize][c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     OLD_AGAIN[rule as usize][c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
                     // (Its guest bytes as at its upload: the drop bought nothing.)
-                    if sums.is_some_and(|(b, n, h)| crate::mem::host_readable(b, n) && all_hashes(b, n) == h) {
+                    // (Hashed only with `tune image_ages`, a measurement.)
+                    if super::tune::image_ages() && sums.is_some_and(|(b, n, h)| crate::mem::host_readable(b, n) && all_hashes(b, n) == h) {
                         OLD_SAME[rule as usize][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         OLD_SAME[rule as usize][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
                     }
