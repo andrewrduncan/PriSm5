@@ -4,15 +4,21 @@
 # Watches a PriSm5 test run on a Mac and kills it (SIGKILL) before it can take the machine down.
 # On a Mac the GPU and memory belong to the whole system: Madden 27's GPU hangs with video memory
 # over budget froze one after a few runs and it had to be restarted (2026-12-24). The game's own
-# hang guard (DS_HANG_GUARD, on with Metal) exits at a batch still running after 2 s; this is the
+# hang guard (DS_HANG_GUARD, on with Metal) reports a batch still running after 2 s; this is the
 # outside check for what the game can't see or can no longer act on.
+#
+# Never during a GPU hang: a process killed while its GPU work hung stayed in the kernel's exit,
+# its ~10 GB wired, for an hour and more (2026-12-24). A hang is left to the GPU's own timeout
+# and the device loss after it, at which the game ends itself.
 #
 # Kills when, checked every second:
 #   - swap in use grows SWAP_GROW_MIB (default 1024) over what it was at the start;
 #   - macOS reports critical memory pressure (kern.memorystatus_vm_pressure_level 4) for
 #     PRESSURE_S seconds (default 3) in a row;
-#   - the log shows no new heartbeat line for STALE_S seconds (default 30) once one was seen;
-#   - the log reports a hang ("still running after 2 s", "hang guard") or a device loss.
+#   - the log shows no new heartbeat line for STALE_S seconds (default 60) once one was seen;
+#   - the process is still there LOST_S seconds (default 30) after the log reported a device loss.
+# None of these while a hang is reported ("still running after 2 s", "hang guard") and no device
+# loss yet, up to HANG_MAX_S seconds (default 60): the GPU gives such a batch up in ~10 s.
 # Then it writes OUT (default: watchdog.txt beside LOG): why, memory, swap, pressure, the last
 # log lines. It exits when the process does. Run one per game run, started right after it.
 set -u
@@ -21,7 +27,9 @@ log=${2:?usage: mac-watchdog.sh PID LOG [OUT]}
 out=${3:-$(dirname "$log")/watchdog.txt}
 SWAP_GROW_MIB=${SWAP_GROW_MIB:-1024}
 PRESSURE_S=${PRESSURE_S:-3}
-STALE_S=${STALE_S:-30}
+STALE_S=${STALE_S:-60}
+LOST_S=${LOST_S:-30}
+HANG_MAX_S=${HANG_MAX_S:-60}
 
 swap_mib() { sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9.]+)M.*/\1/' | cut -d. -f1; }
 pressure() { sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 0; }
@@ -36,6 +44,8 @@ hot=0
 last_beat=0
 beats=0
 lines=0
+hung=0
+lost=0
 
 snapshot() {
   {
@@ -60,11 +70,14 @@ while kill -0 "$pid" 2>/dev/null; do
       new=$(sed -n "$((lines + 1)),${n}p" "$log")
       lines=$n
       if print -r -- "$new" | grep -q 'heartbeat: '; then last_beat=$SECONDS; beats=1; fi
-      hit=$(print -r -- "$new" | grep -m1 -oE 'still running after 2 s|hang guard|device was lost')
-      if [[ -n "$hit" ]]; then why="log: $hit"; fi
+      if (( !hung )) && print -r -- "$new" | grep -qE 'still running after 2 s|hang guard'; then hung=$SECONDS; fi
+      if (( !lost )) && print -r -- "$new" | grep -q 'device was lost'; then lost=$SECONDS; fi
     fi
     if (( beats && SECONDS - last_beat >= STALE_S )); then why="no heartbeat for $((SECONDS - last_beat)) s"; fi
   fi
+  if (( lost && SECONDS - lost >= LOST_S )); then why="still running ${LOST_S} s after the device loss"; fi
+  # (A hang without its device loss yet: no kill, up to HANG_MAX_S.)
+  if [[ -n "$why" ]] && (( hung && !lost && SECONDS - hung < HANG_MAX_S )); then why=""; fi
   if [[ -n "$why" ]]; then
     kill -9 "$pid" 2>/dev/null
     snapshot "$why"

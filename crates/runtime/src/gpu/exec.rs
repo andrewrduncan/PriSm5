@@ -11151,13 +11151,12 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         return (true, String::new());
     }
     if let Ok(false) = first {
-        // (With the hang guard the process ends now: no time for the whole batch's programs, whose
-        // disassembly took 18 s of a hung GPU in Madden 27, `hang_guard`.)
+        // (With the hang guard, its short report at once, instead of every program of the batch,
+        // whose disassembly took 18 s of a hung GPU in Madden 27, `hang_guard`.)
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
         if hang_guard_on() {
             hang_guard(r);
-        }
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
+        } else if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
             crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
             if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
@@ -11206,8 +11205,8 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
     }
 }
 
-/// `DS_HANG_GUARD`: a batch still running after 2 s ends the process (`hang_guard`). On by
-/// default with Metal, off elsewhere (`1` turns it on, `0` off).
+/// `DS_HANG_GUARD`: a batch still running after 2 s is reported at once, shortly (`hang_guard`).
+/// On by default with Metal, off elsewhere (`1` turns it on, `0` off).
 fn hang_guard_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DS_HANG_GUARD").ok().as_deref() {
@@ -11238,16 +11237,18 @@ fn swap_use_is_read_on_macos() {
     assert!(used <= total);
 }
 
-/// A batch still running after 2 s (`wait_release_done`): with the guard on, the process exits
-/// now, after a report of the batch and of the machine's memory (with `DS_CRUMBS=1`, how far the
-/// GPU got and the program it is in), instead of waiting for the kernel's GPU timeout (~10 s
-/// more) and the device loss after it.
+/// A batch still running after 2 s (`wait_release_done`): with the guard on, a report of the
+/// batch and of the machine's memory (with `DS_CRUMBS=1`, how far the GPU got, the commands that
+/// may be running and the program it is in), at once and in a second or so. The process ends at
+/// the device loss (`lose_device`), once the GPU has given the batch up.
 ///
-/// Why: on a Mac the GPU and memory are the whole machine's. Madden 27's 12 s batches, each
-/// followed by device loss with video memory over budget, froze the Mac after a few runs and it
-/// had to be restarted (2026-12-24). In 40 runs, every batch still running after 2 s ended so
-/// (11 of 11) and no run that completed one survived it. A running Metal command buffer can't be
-/// cancelled: exiting stops new work and gives the memory back at once.
+/// Why: Madden 27's 12 s batches, each followed by device loss with video memory over budget,
+/// froze the Mac after a few runs (2026-12-24); in 40 runs every batch still running after 2 s
+/// ended so (11 of 11). The full report (every program of the batch) took 18 s of the hang.
+/// The guard first ended the process here too, but one ended while its GPU work hung stayed in the
+/// kernel's exit, its ~10 GB of memory wired, for an hour and more: several such would take the
+/// machine's memory. A running Metal command buffer can't be cancelled; the GPU's own timeout
+/// is what ends it.
 fn hang_guard(r: &Release) {
     if !hang_guard_on() {
         return;
@@ -11259,7 +11260,7 @@ fn hang_guard(r: &Release) {
     let vram = hal::device_budget().map_or(String::new(), |(used, budget)| format!("; GPU side {} of {} MiB budget", mib(used), mib(budget)));
     let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
     crate::error!(
-        "gpu[{}]: hang guard: batch #{} of {} command(s) still running after 2 s, exiting (DS_HANG_GUARD=0 waits for the device loss); {mem}{vram}; shaders {}; {}",
+        "gpu[{}]: hang guard: batch #{} of {} command(s) still running after 2 s; the process ends at the device loss; {mem}{vram}; shaders {}; {}",
         r.name,
         r.seq,
         r.shaders.len(),
@@ -11283,8 +11284,9 @@ fn hang_guard(r: &Release) {
         }
     }
     crate::log::flush();
-    // (Not `process::exit`: other threads hold locks and wait on the GPU; nothing more is to run.)
-    unsafe { libc::_exit(0x48) }
+    // (Not ended here: a process ended while its GPU work hung stayed in the kernel's exit with its
+    // memory wired, ~10 GB, 50 minutes and more after the kill (Madden 27, 2026-12-24). The
+    // device loss ends it once the GPU has given the batch up, `lose_device`.)
 }
 
 /// Batches waited for past 10 s while other GPU work completed (`wait_release_done`).
