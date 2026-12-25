@@ -724,6 +724,8 @@ impl super::Backend for Vulkan {
             max_workgroup_bytes: c.limits.max_compute_shared_memory_size as u64,
             viewport_clamp: c.depth_clip_control,
             cheap_batches: true,
+            // (Off: unchanged for Vulkan. An integrated GPU could turn it on once measured.)
+            shared_memory: false,
             import_align: {
                 let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut host);

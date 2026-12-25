@@ -208,6 +208,12 @@ pub struct Caps {
     /// the recording thread ~65 us under Rosetta: Demon's Souls ran 2-3 ms more GPU time a frame
     /// with the feeding on (2026-12-18: 24.2/21.7 fps vs 25.2-25.9 without).
     pub cheap_batches: bool,
+    /// The CPU and the GPU share one memory (Apple silicon; an integrated GPU): the GPU reads
+    /// guest memory through an import as fast as from its own buffers, so the core reads it in
+    /// place instead of copying it first (`Images::upload_gpu`). Decided once with the device.
+    /// Off where guest memory is across a bus from the GPU (a discrete GPU), where one copy on
+    /// the copy queue beats the detiling's scattered reads over it.
+    pub shared_memory: bool,
 }
 
 /// How shaders are translated for the device (chosen when it opened; readable before that, as
