@@ -2054,6 +2054,8 @@ fn latest_wrote(c: usize, out: u64) -> u32 {
 thread_local! {
     /// Test: runs between `mib_back`'s judgement and its clearing (a write racing it).
     static BACK_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    /// Test: runs in `give_slots` between reading the chunk's stamp and the slot showing.
+    static GIVE_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 /// Guest [base, end)'s MiB out in chunks c0..=c1 come back in, if `tune slot_mib_back` (N flips)
@@ -2481,16 +2483,29 @@ fn give_slots(c0: usize, c1: usize, base: u64, end: u64) -> bool {
     for (i, c) in (c0..=c1).enumerate() {
         let k = *given + i as u32;
         SLOT_GUEST[k as usize].store((c as u64) << SLOT_SHIFT, Ordering::Release);
-        // (A write marking the chunk out meanwhile wins: the slot stays unused.)
-        // (Its MiB's stamps from the chunk's, before the slot shows: a write after that stamps both.)
+        // (Its MiB's stamps from the chunk's, before the slot shows. A write between this read and
+        // the slot showing stamps the chunk but finds no slot, so no MiB of it: the chunk's stamp is
+        // read again once the slot shows, and the MiB's raised to it (`mib_back`'s rule 1 sees the
+        // write). A write after that stamps both.)
         let w = CHUNK_WROTE[c].load(Ordering::SeqCst);
         for m in &SLOT_MIB_WROTE[k as usize] {
             m.store(w, Ordering::SeqCst);
         }
-        if SLOT_OF[c].compare_exchange(0, k + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        #[cfg(test)]
+        if let Some(h) = GIVE_HOOK.with(|h| h.get()) {
+            h();
+        }
+        // (A write marking the chunk out meanwhile wins: the slot stays unused.)
+        if SLOT_OF[c].compare_exchange(0, k + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             *given += i as u32 + 1;
             slot_refused(RF_RACED, base, end);
             return false;
+        }
+        let now = CHUNK_WROTE[c].load(Ordering::SeqCst);
+        if now != w {
+            for m in &SLOT_MIB_WROTE[k as usize] {
+                m.fetch_max(now, Ordering::SeqCst);
+            }
         }
     }
     *given += n;
@@ -2631,7 +2646,19 @@ fn slots_are_given_kept_and_thrown_out() {
     };
     assert!(!slot_range(MIRROR_BASE, PAGE), "the span is no slot's");
     assert_eq!(slot_answer(g + 0x1000, 0x2000), "no slot yet");
+    // (A write into the chunk while its slot is being given: between the stamp's read and the slot
+    // showing it finds no slot and stamps the chunk alone; the MiB's stamps are raised to it.)
+    fn write_while_giving() {
+        super::FRAMES.fetch_add(1, Ordering::Relaxed);
+        slots_written(rdna::translate::PT_SPACE - 8 * SLOT_BYTES + (9 << 20), 4);
+    }
+    GIVE_HOOK.with(|h| h.set(Some(write_while_giving)));
     assert!(slot_range(g + 0x1000, 0x2000));
+    GIVE_HOOK.with(|h| h.set(None));
+    let gc = (g >> SLOT_SHIFT) as usize;
+    let gk = (SLOT_OF[gc].load(Ordering::SeqCst) - 1) as usize;
+    assert_eq!(SLOT_MIB_WROTE[gk][9].load(Ordering::SeqCst), CHUNK_WROTE[gc].load(Ordering::SeqCst), "the MiB's stamp is the racing write's");
+    assert!(CHUNK_WROTE[gc].load(Ordering::SeqCst) != 0);
     assert_eq!(slot_answer(g + 0x1000, 0x2000), "given");
     assert_eq!(place_of(g + 0x1234), Some(first + 0x1234));
     assert_eq!(guest_at(first + 0x1234), g + 0x1234);

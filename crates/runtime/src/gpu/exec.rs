@@ -28959,6 +28959,9 @@ impl Exec {
         }
         let tail = self.closed.split_off(keep.min(self.closed.len()));
         for b in tail {
+            if let Some(f) = b.began {
+                open_ended(f);
+            }
             super::forward::drop_checks(&b.forward_ids);
             super::forward::drop_entries(&b.forward_ids);
             super::resident::dropped(&b.res_pages);
@@ -28990,6 +28993,10 @@ impl Exec {
             self.clear_open_writes(None);
         }
         for b in std::mem::take(&mut self.closed) {
+            // (Dropped, never handed over: no longer open, or `oldest_open_flip` stands still.)
+            if let Some(f) = b.began {
+                open_ended(f);
+            }
             super::forward::drop_checks(&b.forward_ids);
             super::forward::drop_entries(&b.forward_ids);
             super::resident::dropped(&b.res_pages);
@@ -32624,6 +32631,16 @@ impl Exec {
 impl Drop for Exec {
     fn drop(&mut self) {
         self.flush();
+        // (What a flush left open, a deferred one or a batch begun with nothing in it, is no
+        // longer open once the executor is gone: `oldest_open_flip`, `resident::mib_back`.)
+        if let Some(f) = self.began.take() {
+            open_ended(f);
+        }
+        for b in &self.closed {
+            if let Some(f) = b.began {
+                open_ended(f);
+            }
+        }
         {
             for s in &self.slots {
                 // The completion thread must not reset what is destroyed.
