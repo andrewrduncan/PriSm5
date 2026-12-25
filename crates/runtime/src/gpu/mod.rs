@@ -306,6 +306,7 @@ pub mod tune {
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
+        Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -845,6 +846,7 @@ pub mod tune {
     const OLD_DROP_L2: usize = 251;
     const OLD_DROP_L2_OVER: usize = 252;
     const OLD_DROP_CAP_MIB: usize = 253;
+    const SYSTEM_STOCK: usize = 254;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -977,6 +979,13 @@ pub mod tune {
     /// `old_drop`: at most this many MiB of textures dropped a flip.
     pub fn old_drop_cap_mib() -> u64 {
         get(OLD_DROP_CAP_MIB)
+    }
+
+    /// How many pieces of system memory (32 MiB) a thread of its own keeps ready for images that
+    /// leave video memory, with the next staging buffer beside them (`sysstock`). 0: each is
+    /// allocated by the thread that needs it.
+    pub fn system_stock() -> u64 {
+        get(SYSTEM_STOCK)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1353,6 +1362,7 @@ pub mod tune {
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
         assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
+        assert_eq!(ALL[SYSTEM_STOCK].name, "system_stock");
     }
 
     #[cfg(test)]
@@ -3376,6 +3386,8 @@ pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;
+#[cfg(gpu_vulkan)]
+mod sysstock;
 mod segreserve;
 pub mod timeline;
 pub mod titlestamps;

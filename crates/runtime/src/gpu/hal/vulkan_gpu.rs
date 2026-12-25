@@ -708,7 +708,7 @@ impl GpuBackend for Vulkan {
         crate::gpu::vk::try_ctx()?.calibrate()
     }
     fn image_memory_status() -> String {
-        format!("{}\n{}", crate::gpu::slab::status(), crate::gpu::slab::holes_line().trim_end())
+        format!("{}\n{}{}", crate::gpu::slab::status(), crate::gpu::slab::holes_line().trim_end(), crate::gpu::sysstock::status())
     }
     fn labels_on() -> bool {
         crate::gpu::vk::labels_on()

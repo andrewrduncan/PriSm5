@@ -1121,7 +1121,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         // its VkImage behind, and while memory was out every draw sampling a texture not made
         // yet failed again.)
         let mem = match purpose {
-            super::GuestImageUse::MovedOut => crate::gpu::slab::system_only(req),
+            super::GuestImageUse::MovedOut => crate::gpu::slab::system_only(req, requires),
             super::GuestImageUse::Moved => crate::gpu::slab::free_room_only(req),
             _ => crate::gpu::slab::alloc(req, requires, prefers, system_first, purpose == super::GuestImageUse::Texture),
         };

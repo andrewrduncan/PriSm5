@@ -2862,6 +2862,13 @@ pub fn ctx_types() -> String {
     (0..p.memory_type_count as usize).map(|i| format!("{i}: heap {} {:?}", p.memory_types[i].heap_index, p.memory_types[i].property_flags)).collect::<Vec<_>>().join("; ")
 }
 
+/// The memory type bits of an image that has a type for the fallback (`note_image_bits`; 0: none yet).
+static IMAGE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn image_bits() -> u32 {
+    IMAGE_BITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The system-memory fallback (2026-11-22): when video memory is full, an image or a block of the
 /// mirror's pages goes to a memory type outside the device-local heaps, system memory the GPU
 /// reaches across the bus (slower to draw from, the picture right), instead of being left out or
@@ -3335,6 +3342,7 @@ impl Ctx {
             return;
         }
         IMAGE_SYSTEM_TYPE.store(if self.system_type(bits).is_some() { 1 } else { 2 }, Relaxed);
+        IMAGE_BITS.store(bits, Relaxed);
     }
 
     /// Memory of `size` bytes from the system-memory fallback for requirements' type bits `bits`
