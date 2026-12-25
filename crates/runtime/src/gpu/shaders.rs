@@ -2701,7 +2701,7 @@ impl RegRead for DrawStageRegs<'_> {
 pub(super) fn draw_cache_gens(vs: u64) -> Option<[u64; 3]> {
     static PROBE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *PROBE_ENV.get_or_init(|| std::env::var_os("DS_PROBE").is_some())
-        || PROBE_ON.load(std::sync::atomic::Ordering::Acquire)
+        || probes_set()
         || super::capture::vs_dump_for(vs).is_some()
         || ps_tests_census()
         || mrtz_census()
@@ -5099,7 +5099,7 @@ pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 }
 
 fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    if super::tune::r2() && !probes_set() && !ps_tests_census() && !mrtz_census() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
         return prepare_ps_r2(cp);
     }
     prep_warm(|| prepare_ps_once(cp));
@@ -5670,6 +5670,13 @@ fn reg_name(r: u32) -> String {
     } else {
         format!("v{}", r & 0xFFF)
     }
+}
+
+/// A register probe or a pixel probe is set: pixel programs are then prepared on the full path,
+/// whose spec asks for them (the quick path reuses its program's template, whose key holds
+/// neither).
+fn probes_set() -> bool {
+    PROBE_ON.load(std::sync::atomic::Ordering::Acquire) || super::capture::PIXPROBE_ON.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// `probe <shader>:<pc>:<vgpr>[:<n>]` / `probe off` (control command).
@@ -9609,6 +9616,14 @@ fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
 
 #[cfg(test)]
 mod front_face_tests {
+
+    #[test]
+    fn a_pixel_probe_takes_the_full_preparation_path() {
+        set_pixprobe("80119013d00:10,20:8=v0").unwrap();
+        assert!(probes_set(), "a pixel probe set leaves the quick path, whose template has no probe in its key");
+        set_pixprobe("off").unwrap();
+        assert!(!crate::gpu::capture::PIXPROBE_ON.load(std::sync::atomic::Ordering::Relaxed));
+    }
 
     #[test]
     fn a_pixel_probe_reads_its_pairs() {
