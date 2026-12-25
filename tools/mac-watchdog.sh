@@ -16,7 +16,8 @@
 #   - macOS reports critical memory pressure (kern.memorystatus_vm_pressure_level 4) for
 #     PRESSURE_S seconds (default 3) in a row;
 #   - the log shows no new heartbeat line for STALE_S seconds (default 60) once one was seen;
-#   - the process is still there LOST_S seconds (default 30) after the log reported a device loss.
+#   - (KILL_AFTER_LOSS=1 only) the process is still there LOST_S seconds (default 30) after a device loss.
+# Nothing is killed once a GPU hang or a device loss has been logged.
 # None of these while a hang is reported ("still running after 2 s", "hang guard") and no device
 # loss yet, up to HANG_MAX_S seconds (default 60): the GPU gives such a batch up in ~10 s.
 # Then it writes OUT (default: watchdog.txt beside LOG): why, memory, swap, pressure, the last
@@ -29,6 +30,8 @@ SWAP_GROW_MIB=${SWAP_GROW_MIB:-1024}
 PRESSURE_S=${PRESSURE_S:-3}
 STALE_S=${STALE_S:-60}
 LOST_S=${LOST_S:-30}
+KILL_AFTER_LOSS=${KILL_AFTER_LOSS:-0}
+told=0
 HANG_MAX_S=${HANG_MAX_S:-60}
 
 swap_mib() { sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9.]+)M.*/\1/' | cut -d. -f1; }
@@ -75,9 +78,15 @@ while kill -0 "$pid" 2>/dev/null; do
     fi
     if (( beats && SECONDS - last_beat >= STALE_S )); then why="no heartbeat for $((SECONDS - last_beat)) s"; fi
   fi
-  if (( lost && SECONDS - lost >= LOST_S )); then why="still running ${LOST_S} s after the device loss"; fi
-  # (A hang without its device loss yet: no kill, up to HANG_MAX_S.)
-  if [[ -n "$why" ]] && (( hung && !lost && SECONDS - hung < HANG_MAX_S )); then why=""; fi
+  # (Once the GPU hangs or the device is lost, never a kill: two runs killed after a hang or a
+  # loss stayed in the kernel's exit with ~10 GB wired, one of them for over an hour (12-24).
+  # The process ends itself at the device loss; it is only reported here. KILL_AFTER_LOSS=1 kills
+  # LOST_S s after the loss as before.)
+  if (( lost && KILL_AFTER_LOSS && SECONDS - lost >= LOST_S )); then why="still running ${LOST_S} s after the device loss"; fi
+  if [[ -n "$why" ]] && (( hung || lost )) && ! (( lost && KILL_AFTER_LOSS )); then
+    (( told )) || echo "watchdog: not killing $pid after a GPU hang or device loss ($why)"
+    told=1; why=""
+  fi
   if [[ -n "$why" ]]; then
     kill -9 "$pid" 2>/dev/null
     snapshot "$why"
