@@ -9850,6 +9850,64 @@ fn trace_place() -> (u64, u64) {
     })
 }
 
+/// Ranges a zero fill left out of guest memory under GPU-written images (`tune fill_partial`):
+/// (start, end, flip), the last 64 (diagnosis, `note_left_out_read`).
+static LEFT_OUT: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+static LEFT_OUT_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes the ranges a zero fill leaves out (`Images::gpu_written_spans`).
+fn note_left_out(spans: &[(u64, u64)]) {
+    if spans.is_empty() {
+        return;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = LEFT_OUT.lock();
+    for &(a, b) in spans {
+        g.retain(|x| !(x.0 == a && x.1 == b));
+        if g.len() >= 64 {
+            g.remove(0);
+        }
+        g.push((a, b, flip));
+    }
+    LEFT_OUT_N.store(g.len(), Ordering::Relaxed);
+}
+
+/// A buffer binding whose data comes from guest memory (not the residency mirror, which a
+/// partial fill fills whole, nor a home or an image) over bytes a zero fill of this or the last
+/// flip left out there: it reads what they held before the fill (the premise of `fill_partial`
+/// is that nothing does). Logged once per program and resource, with how many of 64 sampled
+/// dwords of the overlap are not zero now (diagnosis).
+fn note_left_out_read(queue: &str, program: u64, res: usize, base: u64, size: u64, placement: Placement, written: bool) {
+    if !matches!(placement, Placement::Host | Placement::Snapshot | Placement::PreCopy | Placement::Shadow | Placement::ShadowReused) || size == 0 {
+        return;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let hit = LEFT_OUT.lock().iter().filter(|x| flip.saturating_sub(x.2) <= 1).find(|x| x.0 < base + size && base < x.1).copied();
+    let Some((a, b, at)) = hit else { return };
+    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    {
+        let mut s = SEEN.lock();
+        if s.len() >= 64 || s.contains(&(program, res)) {
+            return;
+        }
+        s.push((program, res));
+    }
+    let (lo, hi) = (a.max(base), b.min(base + size));
+    let step = ((hi - lo) / 64).max(4) & !3;
+    let (mut n, mut nonzero) = (0, 0);
+    let mut x = (lo + 3) & !3;
+    while x + 4 <= hi && n < 64 {
+        if super::cp::guest_readable(x, 4) {
+            n += 1;
+            if unsafe { std::ptr::read_volatile(x as *const u32) } != 0 {
+                nonzero += 1;
+            }
+        }
+        x += step;
+    }
+    crate::warn!("gpu[{queue}]: program {program:#x} resource {res} binds {base:#x}+{size:#x} from guest memory ({placement:?}, written {written}) over {lo:#x}..{hi:#x}, which a zero fill of flip {at} left out under a GPU-written image: {nonzero} of {n} sampled dwords not zero there now (flip {flip})");
+}
+
 fn trace_bind(queue: &str, shader: u64, base: u64, size: u64, written: bool, unbounded: bool, placement: Placement) {
     let (at, end) = trace_binds();
     if at == 0 || base >= end || base.saturating_add(size) <= at {
@@ -29897,6 +29955,9 @@ impl Exec {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
+                        if LEFT_OUT_N.load(Ordering::Relaxed) != 0 {
+                            note_left_out_read(&self.name, p.addr, i, base, size, placement, found.tr.plan.resources[i].written);
+                        }
                         if super::smalltrack::on() {
                             let k = PLACEMENTS.iter().position(|&x| x == placement).unwrap_or(7);
                             super::smalltrack::bound(base, size, found.tr.plan.resources[i].written, k, &self.name, p.addr, matches!(*res_i, Resolved::Global(_, None)));
@@ -31906,6 +31967,7 @@ impl Exec {
                 // `tune fill_skip` leaves out of a fill over images alone.)
                 let parts = if !skip && v == 0 && len >= FILL_SKIP_MIN && super::tune::zero_fill_clears() && super::tune::fill_partial() && super::fe2::on() {
                     let covered = super::images::with(|im| im.gpu_written_spans(base, len));
+                    note_left_out(&covered);
                     (!covered.is_empty()).then(|| {
                         let mut out = Vec::with_capacity(covered.len() + 1);
                         let mut at = base;
