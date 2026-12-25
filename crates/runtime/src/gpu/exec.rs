@@ -9813,18 +9813,41 @@ fn trace_place() -> (u64, u64) {
     })
 }
 
+/// Read-only bindings of at least 1 MiB under front end 2 that `note_host_read` named: (base,
+/// size) → the flip it named them at, and whether a slot has served them since (at most 4096).
+static HOST_READS: Mutex<Option<HashMap<(u64, u64), (u64, bool)>>> = Mutex::new(None);
+
+thread_local! {
+    /// The bindings this thread asked `HOST_READS` about (false: across PCIe, true: from a slot):
+    /// the global lock once per thread and binding.
+    static HOST_ASKED: std::cell::RefCell<HashSet<(u64, u64, bool)>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// Whether this thread asks about (base, size, slot) for the first time (at most 8192 a thread).
+fn host_first_ask(base: u64, size: u64, slot: bool) -> bool {
+    HOST_ASKED.with(|h| {
+        let mut h = h.borrow_mut();
+        h.len() < 8192 && h.insert((base, size, slot))
+    })
+}
+
 /// A read-only binding of at least 1 MiB served from imported guest memory across PCIe under front
-/// end 2 (the mirror's span does not hold it, no slot was given): once per program and resource,
-/// why no slot (`resident::slot_refusal`) and who wrote the range (`journal_writers`, with
-/// DS_WRITE_JOURNAL=1) (diagnosis).
+/// end 2 (the mirror's span does not hold it, no slot was given): once per binding (base, size),
+/// play included, why no slot (`resident::slot_refusal`) and who wrote the range
+/// (`journal_writers`, with DS_WRITE_JOURNAL=1) (diagnosis).
 fn note_host_read(queue: &str, stage: impl std::fmt::Debug, program: u64, res: usize, base: u64, size: u64) {
-    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    // (Read across PCIe again: a later slot is asked about anew.)
+    HOST_ASKED.with(|h| h.borrow_mut().remove(&(base, size, true)));
+    if !host_first_ask(base, size, false) {
+        return;
+    }
     {
-        let mut s = SEEN.lock();
-        if s.len() >= 48 || s.contains(&(program, res)) {
+        let mut g = HOST_READS.lock();
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= 4096 || m.contains_key(&(base, size)) {
             return;
         }
-        s.push((program, res));
+        m.insert((base, size), (super::FRAMES.load(Ordering::Relaxed), false));
     }
     let why = super::resident::slot_refusal(base, size).unwrap_or("none now (a slot may be given)");
     let who = journal_writers(base, size);
@@ -9832,6 +9855,29 @@ fn note_host_read(queue: &str, stage: impl std::fmt::Debug, program: u64, res: u
         "gpu[{queue}]: {stage:?} program {program:#x} resource {res} reads {base:#x}+{size:#x} from guest memory across PCIe: no slot because {why}; writers {} (flip {})",
         if who.is_empty() { if write_journal_on() { "none journaled".to_string() } else { "not journaled (DS_WRITE_JOURNAL=1)".to_string() } } else { who.join(", ") },
         super::FRAMES.load(Ordering::Relaxed)
+    );
+}
+
+/// A binding `note_host_read` named, now served from a slot (`resident::in_slot`): once, with the
+/// flip it was read across PCIe at (diagnosis: slot-back's check, `tune slot_mib_back`).
+fn note_slot_read(queue: &str, stage: impl std::fmt::Debug, program: u64, res: usize, base: u64, size: u64) {
+    if !host_first_ask(base, size, true) {
+        return;
+    }
+    let at = {
+        let mut g = HOST_READS.lock();
+        match g.as_mut().and_then(|m| m.get_mut(&(base, size))) {
+            Some(e) if !e.1 => {
+                e.1 = true;
+                e.0
+            }
+            _ => return,
+        }
+    };
+    crate::info!(
+        "gpu[{queue}]: {stage:?} program {program:#x} resource {res} reads {base:#x}+{size:#x} from a slot now (read across PCIe at flip {at}; flip {}, tune slot_mib_back {})",
+        super::FRAMES.load(Ordering::Relaxed),
+        super::tune::slot_mib_back()
     );
 }
 
@@ -29696,8 +29742,12 @@ impl Exec {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
-                        if placement == Placement::Host && !found.tr.plan.resources[i].written && size >= 1 << 20 && super::fe2::on() {
-                            note_host_read(&self.name, p.stage, p.addr, i, base, size);
+                        if !found.tr.plan.resources[i].written && size >= 1 << 20 && super::fe2::on() {
+                            if placement == Placement::Host {
+                                note_host_read(&self.name, p.stage, p.addr, i, base, size);
+                            } else if placement == Placement::Mirrored && super::resident::in_slot(base) {
+                                note_slot_read(&self.name, p.stage, p.addr, i, base, size);
+                            }
                         }
                         if super::smalltrack::on() {
                             let k = PLACEMENTS.iter().position(|&x| x == placement).unwrap_or(7);

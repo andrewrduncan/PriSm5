@@ -1971,6 +1971,59 @@ static SLOT_MIB_WROTE: [[AtomicU32; 64]; SLOTS_MAX] = [const { [const { AtomicU3
 /// MiB come back in (`mib_back`): [comebacks, MiB, refused for their age, for a batch open since
 /// before the write, for an unfinished batch writing them, for a write racing the refresh].
 pub static MIB_BACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// By guest chunk: its MiB that came back in under the value of `tune slot_mib_back` now
+/// (`BACK_VALUE`): a change of the value marks exactly these out again (`back_epoch`).
+static BACK_MIB: [AtomicU64; GUEST_CHUNKS] = [const { AtomicU64::new(0) }; GUEST_CHUNKS];
+/// The value of `tune slot_mib_back` the MiB in `BACK_MIB` came back under (`u64::MAX`: none
+/// seen yet).
+static BACK_VALUE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Changes of `tune slot_mib_back` seen (epochs ended) and MiB marked out again at them.
+pub static BACK_EPOCHS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// An epoch of `tune slot_mib_back` per value: when the value read now (`n`) is not the one the
+/// MiB that came back came back under, those MiB are marked out again the way a write marks
+/// them (`slots_written`: invalidated, out, stamped now), so that each value starts from the
+/// marks the writes left (a switch 8 → 0 leaves nothing in that 8 brought back). Cheap when the
+/// value is unchanged (one load); asked at every slot answer (`slot_range`).
+#[inline]
+fn back_epoch(n: u64) {
+    if BACK_VALUE.load(Ordering::Relaxed) != n {
+        back_epoch_end(n);
+    }
+}
+
+#[cold]
+fn back_epoch_end(n: u64) {
+    let old = BACK_VALUE.swap(n, Ordering::SeqCst);
+    if old == n {
+        return;
+    }
+    if old != u64::MAX {
+        BACK_EPOCHS[0].fetch_add(1, Ordering::Relaxed);
+    }
+    let mut mib = 0u64;
+    for (c, w) in BACK_MIB.iter().enumerate() {
+        if w.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        mib += back_out(c, w.swap(0, Ordering::SeqCst));
+    }
+    if mib > 0 {
+        BACK_EPOCHS[1].fetch_add(mib, Ordering::Relaxed);
+        crate::info!("resident: tune slot_mib_back {old} -> {n}: {mib} MiB that came back under {old} marked out again");
+    }
+}
+
+/// Marks chunk `c`'s MiB `m` out as a write would; how many.
+fn back_out(c: usize, m: u64) -> u64 {
+    let cb = (c as u64) << SLOT_SHIFT;
+    let mut left = m;
+    while left != 0 {
+        slots_written(cb + ((left.trailing_zeros() as u64) << 20), 1 << 20);
+        left &= left - 1;
+    }
+    m.count_ones() as u64
+}
 
 /// The flip a write recorded now belongs to, + 1 (0 means none).
 #[inline]
@@ -2077,6 +2130,23 @@ fn mib_back(c0: usize, c1: usize, base: u64, end: u64) -> bool {
             continue;
         }
         mib += out.count_ones() as u64;
+        BACK_MIB[c].fetch_or(out, Ordering::SeqCst);
+        // (The value changed while judging: its epoch ended without these; out again now.)
+        if BACK_VALUE.load(Ordering::SeqCst) != n {
+            back_out(c, BACK_MIB[c].swap(0, Ordering::SeqCst));
+        }
+        // (The audit compares their pages with guest memory once refreshed: `DS_SLOT_CHECK=1`.)
+        if slot_check_on() {
+            let mut m = out;
+            while m != 0 {
+                let a = cb + ((m.trailing_zeros() as u64) << 20);
+                let mut q = SLOT_CHECK.lock();
+                if q.len() < 4096 {
+                    q.extend((0..16).map(|i| a + i * (1 << 16)));
+                }
+                m &= m - 1;
+            }
+        }
     }
     if raced {
         MIB_BACK[5].fetch_add(1, Ordering::Relaxed);
@@ -2130,7 +2200,7 @@ fn back_flush() {
 fn back_line() -> String {
     back_flush();
     let v: Vec<u64> = MIB_BACK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    format!("; MiB back in (tune slot_mib_back {}): {} comebacks, {} MiB; refused for their age {}, a batch open since before the write {}, an unfinished batch writing them {}, a write racing it {}", super::tune::slot_mib_back(), v[0], v[1], v[2], v[3], v[4], v[5])
+    format!("; MiB back in (tune slot_mib_back {}): {} comebacks, {} MiB; refused for their age {}, a batch open since before the write {}, an unfinished batch writing them {}, a write racing it {}; values of it changed {} times, MiB marked out again at those changes {}", super::tune::slot_mib_back(), v[0], v[1], v[2], v[3], v[4], v[5], BACK_EPOCHS[0].load(Ordering::Relaxed), BACK_EPOCHS[1].load(Ordering::Relaxed))
 }
 /// Times MiB were marked out (each write that marked a new one): with `slots_out` what placements'
 /// memos are keyed by.
@@ -2202,6 +2272,7 @@ pub fn slot_range(base: u64, size: u64) -> bool {
     if size == 0 || !slots_on() || !super::tune::slots_read() {
         return false;
     }
+    back_epoch(super::tune::slot_mib_back());
     let end = base.saturating_add(size);
     let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
     if c1 >= GUEST_CHUNKS || holds(base) || holds(end - 1) || base < MIRROR_END && end > MIRROR_BASE {
@@ -2653,6 +2724,26 @@ fn slots_are_given_kept_and_thrown_out() {
     assert!(mib_out(g, g + PAGE) && !placed_live(g, PAGE) && MIB_BACK[5].load(Ordering::Relaxed) == raced + 1);
     flips(4);
     assert!(slot_range(g, PAGE), "and comes back once old");
+    // (An epoch per value: switched to 0, exactly what came back is out again, the way a write
+    // marks it; its other MiB, never out, stay in. Switched on again: N flips from that mark.)
+    let (epochs, again) = (BACK_EPOCHS[0].load(Ordering::Relaxed), BACK_EPOCHS[1].load(Ordering::Relaxed));
+    assert!(super::tune::set("slot_mib_back", 0));
+    assert!(!slot_range(g, PAGE) && mib_out(g, g + PAGE) && !placed_live(g, PAGE), "0 leaves nothing in that 4 brought back");
+    assert_eq!(BACK_EPOCHS[0].load(Ordering::Relaxed), epochs + 1);
+    assert!(BACK_EPOCHS[1].load(Ordering::Relaxed) > again);
+    assert!(slot_range(g + (2 << 20), PAGE), "never out: stays in");
+    flips(8);
+    assert!(!slot_range(g, PAGE), "0: stays out however old");
+    // (Its age counts from the mark at the switch: 8 flips under 0 are old enough for 4.)
+    assert!(super::tune::set("slot_mib_back", 4));
+    assert!(slot_range(g, PAGE), "back under the new epoch, quiet since the switch");
+    let again = BACK_EPOCHS[1].load(Ordering::Relaxed);
+    assert!(super::tune::set("slot_mib_back", 0));
+    assert!(!slot_range(g, PAGE) && BACK_EPOCHS[1].load(Ordering::Relaxed) > again);
+    assert!(super::tune::set("slot_mib_back", 4));
+    assert!(!slot_range(g, PAGE), "marked at the switch this very flip: young under 4");
+    flips(4);
+    assert!(slot_range(g, PAGE));
     // (Its other MiB untouched throughout; out again for what follows, switched off.)
     assert!(slot_range(g + (2 << 20), PAGE));
     slots_written(g + 0x10, 4);
