@@ -23,7 +23,7 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     }
     .transpose();
     let r = within.and_then(|w| {
-        smem_inner(tr, ins)?;
+        smem_inner(tr, ins, w)?;
         let Some(w) = w else { return Ok(()) };
         let (u, z) = (tr.t.u32, tr.u(0));
         for j in 0..smem_dwords(ins.name().unwrap_or("")) {
@@ -50,7 +50,9 @@ fn load_within(tr: &mut T, ins: &Inst, (reg, k, le): (u16, u32, bool)) -> R<Word
     e(if le { tr.b.u_less_than_equal(b, None, q, n) } else { tr.b.u_less_than(b, None, q, n) })
 }
 
-pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
+/// `within`: `load_within`'s decision for a bounded load; past the bound its offset register
+/// counts as 0, before any address is made of it.
+pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
     let d = ins.sdst() as u32;
@@ -85,6 +87,13 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst) -> R<()> {
         let mut dynamic = None;
         if ins.smem_soffset() != crate::OP_NULL {
             let so = tr.operand(ins, ins.smem_soffset())?;
+            let so = match within {
+                Some(w) => {
+                    let z = tr.u(0);
+                    e(tr.b.select(u, None, w, so, z))?
+                }
+                None => so,
+            };
             dynamic = Some(so);
             off = e(tr.b.i_add(u, None, off, so))?;
         }

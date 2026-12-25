@@ -4097,8 +4097,9 @@ mod tests {
     }
 
     /// An s_load at a record's offset behind `s_cmp_ge_u32 index, count; s_cbranch_scc1`, with the
-    /// count's register and the scale in `Plan::load_bounds`: the translation compares the offset
-    /// with it (one OpUDiv more than without), the load's destination being that register.
+    /// count's register and the scale in `Plan::load_bounds`: the offset past the bound is 0
+    /// before the load's address is made of it, through a buffer binding and through a raw
+    /// address alike; the load's destination is the count's own register.
     #[test]
     fn a_branch_bounded_record_load_reads_zero_past_the_count() {
         let sopp = |name: &str, imm: u32| 0xbf80_0000 | op_of(crate::tables::SOPP, name) << 16 | imm;
@@ -4121,20 +4122,50 @@ mod tests {
         let load = code.iter().find(|i| i.name() == Some("s_load_dword") && i.smem_soffset() != crate::OP_NULL).unwrap().pc;
         assert!(plan.inst_res.contains_key(&load) && !plan.inst_load.contains_key(&load));
         plan.load_bounds.insert(load, (13, 0x60, false));
-        let spec = crate::translate::Spec::compute([64, 1, 1]);
-        let udivs = |plan: &Plan| {
+        // Whether a select decided by the bound's compare (of an OpUDiv) reaches an address: an
+        // access chain, a load or a pointer made of an integer, through values only.
+        let bounded_address = |plan: &Plan, addresses: bool| {
+            let mut spec = crate::translate::Spec::compute([64, 1, 1]);
+            spec.addresses = addresses;
             let out = crate::translate::translate(&code, plan, &spec).unwrap();
             assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-            let (mut n, mut i) = (0, 5);
+            // (Opcodes with a result type and id: loads, access chains, conversions, arithmetic,
+            // compares, selects.)
+            const VALUE: [u32; 20] = [61, 65, 66, 67, 113, 114, 120, 124, 128, 130, 132, 134, 169, 170, 176, 178, 194, 196, 197, 199];
+            let mut ops: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+            let mut i = 5;
             while i < out.spirv.len() {
-                n += (out.spirv[i] & 0xFFFF == 134) as u32; // OpUDiv
-                i += ((out.spirv[i] >> 16) as usize).max(1);
+                let (op, n) = (out.spirv[i] & 0xFFFF, ((out.spirv[i] >> 16) as usize).max(1));
+                if VALUE.contains(&op) && n >= 3 {
+                    ops.push((op, out.spirv[i + 2], out.spirv[i + 3..i + n].to_vec()));
+                }
+                i += n;
             }
-            n
+            let def = |id: u32| ops.iter().find(|o| o.1 == id).map(|o| o.0);
+            let cmps: Vec<u32> = ops.iter().filter(|o| matches!(o.0, 176 | 178) && o.2.iter().any(|&a| def(a) == Some(134))).map(|o| o.1).collect();
+            let mut reach: Vec<u32> = ops.iter().filter(|o| o.0 == 169 && cmps.contains(&o.2[0])).map(|o| o.1).collect();
+            let mut k = 0;
+            while k < reach.len() {
+                let id = reach[k];
+                for o in ops.iter().filter(|o| o.2.contains(&id)) {
+                    if matches!(o.0, 61 | 65 | 66 | 67 | 120) {
+                        return true;
+                    }
+                    if !reach.contains(&o.1) {
+                        reach.push(o.1);
+                    }
+                }
+                k += 1;
+            }
+            false
         };
         let mut unbounded = plan.clone();
         unbounded.load_bounds.clear();
-        assert_eq!(udivs(&plan), udivs(&unbounded) + 1);
+        // Through a buffer binding and through a raw address (`Spec::addresses`).
+        for addresses in [false, true] {
+            assert!(bounded_address(&plan, addresses), "addresses {addresses}");
+            assert!(!bounded_address(&unbounded, addresses), "addresses {addresses}");
+        }
     }
 
     /// A ring of descriptors that moves each frame: the T#'s offset is a word of a record that
