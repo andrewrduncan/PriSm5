@@ -2905,10 +2905,15 @@ thread_local! {
     static WINDOWS_KEPT: std::cell::Cell<[(u64, u64, u64, u64, u64); 32]> = const { std::cell::Cell::new([(0, 0, u64::MAX, 0, 0); 32]) };
 }
 
+/// (flip, `CACHE_GEN`, `SPAN_GEN`) now, as `WINDOWS_KEPT` keys them.
+fn window_gens() -> (u64, u64, u64) {
+    (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire))
+}
+
 /// Whether a window holding guest [base, base+size) was used this flip by a slot placement on
 /// this thread, with nothing remapped since.
 fn window_kept(base: u64, size: u64) -> bool {
-    let (flip, cgen, sgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire));
+    let (flip, cgen, sgen) = window_gens();
     let k = ((base >> 21) % 32) as usize;
     WINDOWS_KEPT.with(|w| {
         let (st, e, f, g, sg) = w.get()[k];
@@ -2916,9 +2921,8 @@ fn window_kept(base: u64, size: u64) -> bool {
     })
 }
 
-/// Notes window [start, end) as used this flip (`window_kept`).
-fn window_keep(start: u64, end: u64) {
-    let (flip, cgen, sgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire));
+/// Notes window [start, end) as used at `gens` (`window_gens`, taken before the use was stamped).
+fn window_keep(start: u64, end: u64, (flip, cgen, sgen): (u64, u64, u64)) {
     WINDOWS_KEPT.with(|w| {
         let mut v = w.get();
         for b in (start >> 21..=(end - 1) >> 21).take(32) {
@@ -2933,14 +2937,19 @@ fn window_keep(start: u64, end: u64) {
 fn a_window_is_asked_once_a_flip() {
     let (a, n) = (0x87e_0000_0000u64, 0x1000);
     assert!(!window_kept(a, n));
-    window_keep(a - (1 << 20), a + (4 << 20));
+    window_keep(a - (1 << 20), a + (4 << 20), window_gens());
     assert!(window_kept(a, n) && window_kept(a + (3 << 20), n), "inside it, this flip");
     assert!(!window_kept(a + (4 << 20), n), "beyond it");
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     assert!(!window_kept(a, n), "remapped since");
-    window_keep(a - (1 << 20), a + (4 << 20));
+    window_keep(a - (1 << 20), a + (4 << 20), window_gens());
     SPAN_GEN.fetch_add(1, Ordering::AcqRel);
     assert!(!window_kept(a, n), "a batch begun since: its use stamped again");
+    // (Generations taken before a use raised in between: the note is the older one, asked again.)
+    let before = window_gens();
+    SPAN_GEN.fetch_add(1, Ordering::AcqRel);
+    window_keep(a - (1 << 20), a + (4 << 20), before);
+    assert!(!window_kept(a, n));
 }
 
 /// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
@@ -21964,8 +21973,11 @@ impl Exec {
             // slots. A start had a menu's players vanish without it.) Once per window and flip
             // (`window_kept`): ~3 k such placements a flip each asked span() on the PC.
             if !window_kept(base, size) {
+                // (The generations before span() stamps the use: one raised in between then
+                // makes the note older than the stamp, never newer.)
+                let gens = window_gens();
                 if let Some((_, st, e)) = span(base, size) {
-                    window_keep(st, e);
+                    window_keep(st, e, gens);
                 }
             }
         }
