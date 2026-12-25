@@ -16518,6 +16518,21 @@ impl Images {
         Some(out)
     }
 
+    /// `tune reload_check`: image `k`, just reloaded in the command stream and drained, read back,
+    /// made again the old way (`upload` from guest memory, as `reload_overwritten`) and read back
+    /// again: (bytes differing, bytes compared). Level 0 of plain 2D colour images only.
+    pub(super) fn check_reload(&mut self, k: &ImageKey) -> Result<(u64, u64), String> {
+        let img = self.map.get(k).ok_or("not in the cache")?;
+        let (image, layout) = (img.image, img.layout.ok_or("no layout")?);
+        if k.levels != 1 || k.layers != 1 || k.ty3d || is_depth(k.format) {
+            return Err("not a plain 2D colour image".into());
+        }
+        let a = self.read_back_level(image, k.format, aspects(k.format), k.width, k.height, 0)?;
+        self.upload(image, *k, &layout)?;
+        let b = self.read_back_level(image, k.format, aspects(k.format), k.width, k.height, 0)?;
+        Ok((a.iter().zip(&b).filter(|(x, y)| x != y).count() as u64 + a.len().abs_diff(b.len()) as u64, a.len() as u64))
+    }
+
     /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`).
     pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey]) {
         for k in keys {

@@ -7776,6 +7776,27 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
 pub static RELOAD_GPU_NO: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `tune reload_check`: [images checked, of them differing, bytes compared, bytes differing,
+/// not checkable].
+pub static RELOAD_CHECK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// At most one reload check a second (`tune reload_check`).
+fn reload_check_due() -> bool {
+    static NEXT: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut n = NEXT.lock();
+    if n.is_some_and(|t| now < t) {
+        return false;
+    }
+    *n = Some(now + std::time::Duration::from_secs(1));
+    true
+}
+/// Fast clears decided in the command stream (`clear_on_gpu`) not done there, past its first
+/// checks (`images::CLEARS_LEFT`), by [none gated, a stop resolving overwrites, recording /
+/// pipeline / regions, no mirror place, outside the mirror's span: tune image_reload_gpu 3, a
+/// resident shadow's merge failed, not imported whole], [7] done, [8] metadata read from the
+/// import (clears of [7]).
+pub static CLEAR_GPU_NO: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// Consecutive parts of one run in a fused group left apart (`seamless_replay`):
@@ -23591,21 +23612,26 @@ impl Exec {
             super::images::CLEARS_LEFT[if self.deferred { 0 } else if self.batch_c { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
+        let no = |k: usize| {
+            CLEAR_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return no(0) };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
         self.resolve_overwrites(&over);
         if self.stopped {
-            return false;
+            return no(1);
         }
         self.begin();
         if !self.recording {
-            return false;
+            return no(2);
         }
-        let Ok(pipe) = super::images::clear_gate_pipe() else { return false };
+        let Ok(pipe) = super::images::clear_gate_pipe() else { return no(2) };
         let region = 4 * CLEAR_REGION as u64;
-        let Some(buf) = self.clear_regions(region * list.len() as u64) else { return false };
+        let Some(buf) = self.clear_regions(region * list.len() as u64) else { return no(2) };
         let mut from = Vec::with_capacity(list.len());
+        let mut outside = 0u64;
         for g in &list {
             if !super::fe2::on() {
                 // (Metal, without front end 2: the metadata's words where the GPU reads guest
@@ -23618,11 +23644,33 @@ impl Exec {
                 }
                 continue;
             }
-            match self.fe2_place(g.meta, super::images::CLEAR_SAMPLE, false) {
-                Some((b, at, n)) if n >= super::images::CLEAR_SAMPLE && !self.stopped => from.push((b, at)),
-                _ => return false,
+            let n = super::images::CLEAR_SAMPLE;
+            if !super::fe2::in_span(g.meta, n) {
+                // Outside the mirror's span: the metadata's words in the guest memory's own import,
+                // which shader stores bound there write in place (as `reload_on_gpu`; a resident
+                // shadow over them merged back first, in the stream).
+                if super::tune::image_reload_gpu() == 3 {
+                    return no(4);
+                }
+                if self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
+                    return no(5);
+                }
+                match span(g.meta, n) {
+                    Some((b, start, end)) if start <= g.meta && end >= g.meta + n => {
+                        from.push((b, g.meta - start));
+                        outside += 1;
+                    }
+                    _ => return no(6),
+                }
+                continue;
+            }
+            match self.fe2_place(g.meta, n, false) {
+                Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
+                _ => return no(3),
             }
         }
+        CLEAR_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
+        CLEAR_GPU_NO[8].fetch_add(outside, Ordering::Relaxed);
         self.begin();
         if !self.recording {
             return false;
@@ -24076,6 +24124,7 @@ impl Exec {
         }
         let mut from = Vec::with_capacity(list.len());
         let mut outside = 0u64;
+        let mut outside_at: Vec<u64> = Vec::new();
         let mut need = [0; 3];
         for r in &list {
             if !super::fe2::on() {
@@ -24104,6 +24153,7 @@ impl Exec {
                     Some((buf, start, end)) if start <= r.base && end >= r.base + r.size => {
                         from.push((buf, r.base - start));
                         outside += 1;
+                        outside_at.push(r.base);
                     }
                     _ => return no(11),
                 }
@@ -24145,6 +24195,27 @@ impl Exec {
             _ => self.fixed_here(keys.iter().copied(), "image reload"),
         }
         super::images::with(|im| im.reloaded_on_gpu(keys));
+        if outside > 0 && super::tune::reload_check() && reload_check_due() {
+            self.flush_for("reload check");
+            if !self.stopped {
+                for k in keys.iter().filter(|k| outside_at.contains(&k.base)) {
+                    match super::images::with(|im| im.check_reload(k)) {
+                        Ok((diff, n)) => {
+                            RELOAD_CHECK[0].fetch_add(1, Ordering::Relaxed);
+                            RELOAD_CHECK[2].fetch_add(n, Ordering::Relaxed);
+                            if diff > 0 {
+                                RELOAD_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                                RELOAD_CHECK[3].fetch_add(diff, Ordering::Relaxed);
+                                crate::warn!("reload check: image {:#x} {}x{} {:?} reloaded from the import differs from guest memory in {diff} of {n} bytes", k.base, k.width, k.height, k.format);
+                            }
+                        }
+                        Err(_) => {
+                            RELOAD_CHECK[4].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
         true
     }
 

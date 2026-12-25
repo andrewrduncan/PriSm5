@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 241] = [
+    static ALL: [Tunable; 242] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -293,6 +293,7 @@ pub mod tune {
         Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_check", env: "DS_RELOAD_CHECK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -328,7 +329,8 @@ pub mod tune {
     /// Images whose memory GPU buffer writes covered get its bytes in the command stream (0:
     /// after a drain, through the CPU; 2: a drain after it, diagnosis; 3: only inside front end
     /// 2's mirror, the others after a drain, as before 2026-12-25). Outside the mirror the bytes
-    /// are read from the guest memory's own import, as a buffer binding there reads them.
+    /// are read from the guest memory's own import, as a buffer binding there reads them (also
+    /// the metadata words a fast clear decided in the stream reads, `Exec::clear_on_gpu`).
     #[inline]
     pub fn image_reload_gpu() -> u64 {
         get(IMAGE_RELOAD_GPU)
@@ -801,6 +803,7 @@ pub mod tune {
     const CHAIN_STATS: usize = 238;
     const LEAN_CHAINS: usize = 239;
     const LEAN_TABLES: usize = 240;
+    const RELOAD_CHECK: usize = 241;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -850,6 +853,15 @@ pub mod tune {
     /// table has not met yet; and any preparation whose descriptor or pointer cannot be read.
     pub fn lean_tables() -> u64 {
         get(LEAN_TABLES)
+    }
+
+    /// Checked mode for overwritten images reloaded in the command stream from the guest memory's
+    /// own import (`Exec::reload_on_gpu`, outside front end 2's mirror): at most once a second,
+    /// a drain after the reload, the image read back, made again the old way (uploaded from guest
+    /// memory, as after a drain) and read back again; differing texels counted
+    /// (`exec::RELOAD_CHECK`, the `cp_classes` lines) and the image named. 0: off.
+    pub fn reload_check() -> bool {
+        get(RELOAD_CHECK) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1186,6 +1198,7 @@ pub mod tune {
         assert_eq!(ALL[CHAIN_STATS].name, "chain_stats");
         assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
+        assert_eq!(ALL[RELOAD_CHECK].name, "reload_check");
     }
 
     #[cfg(test)]
