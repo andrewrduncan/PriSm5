@@ -2543,6 +2543,9 @@ pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 /// a counter's value, gone past].
 pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// Workers' stops at a multi-draw packet: [all, after some of its draws were recorded (drawn again
+/// by the main command processor), those draws, of the stops and of the draws with blending].
+pub static MDI_STOPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
@@ -7640,12 +7643,35 @@ impl Cp {
             let t = super::multilaps::draw_begins();
             self.draw(args);
             super::multilaps::draw_ends(t);
+            // A worker stopped at this draw: the rest is the main command processor's.
+            if self.exec.as_ref().is_some_and(|e| e.stopped) {
+                self.note_multi_stop(drawn);
+                break;
+            }
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
             outcome = std::mem::take(&mut self.last_draw).into_owned();
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
+    }
+
+    /// A worker's chunk stopped at a multi-draw packet's draw after `before` of its draws were
+    /// recorded: those are drawn again when the main command processor executes the packet.
+    fn note_multi_stop(&self, before: u32) {
+        let c = &MDI_STOPS;
+        c[0].fetch_add(1, Ordering::Relaxed);
+        if before == 0 {
+            return;
+        }
+        c[1].fetch_add(1, Ordering::Relaxed);
+        c[2].fetch_add(before as u64, Ordering::Relaxed);
+        // (CB_TARGET_MASK's nibble and CB_BLENDn_CONTROL's enable.)
+        let mask = self.reg(Space::Ctx, 0x8E);
+        if (0..8).any(|i| mask >> (4 * i) & 0xF != 0 && self.reg(Space::Ctx, 0x1E0 + i) >> 30 & 1 != 0) {
+            c[3].fetch_add(1, Ordering::Relaxed);
+            c[4].fetch_add(before as u64, Ordering::Relaxed);
+        }
     }
 
     /// Smallest and largest index of `count` indices from `start` of the
