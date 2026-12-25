@@ -4889,6 +4889,10 @@ pub fn status_ex(with_stacks: bool) -> String {
         cp::LABEL_SUBMITS[0].load(Ordering::Relaxed),
         cp::LABEL_SUBMITS[1].load(Ordering::Relaxed)
     ));
+    if cp::mdi_probe_on() {
+        let [n, same, differ, records, empty] = cp::MDI_PROBE.each_ref().map(|x| x.load(Ordering::Relaxed));
+        s.push_str(&format!("    multi-draw probe: {n} packets, records binding the same descriptors in {same}, different in {differ} (the first named in the log); {records} records, {empty} with no vertices or instances\n"));
+    }
     s.push_str(&format!(
         "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later, {} empty ones dropped at once, {} of those drawing at the flip's end (DS_DROP_EMPTY_ARGS=check: read again, unmapped, over the cap {:?})), {} dispatches ({} indirect skipped, their sizes absurd after their writers completed), {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
         SUBMITS.load(Ordering::Relaxed),
