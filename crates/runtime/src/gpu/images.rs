@@ -6207,6 +6207,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
     let own = |buf, mem, ptr, cap| Staging { of: StageMem { buf, mem, range: None }, ptr, cap };
     let Some(k) = staging_class(size) else {
         STAGING_STATS[2].fetch_add(1, Relaxed);
+        FRESH_STAGING.with(|c| c.set(true));
         let (buf, mem, ptr) = hal::host_buffer(size.max(4), hal::BufUsage::TRANSFER_SRC)?;
         return Ok(own(buf, mem, ptr, size.max(4)));
     };
@@ -6225,6 +6226,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
         return Ok(own(buf, mem, ptr as *mut u8, 64 << 10 << c));
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
+    FRESH_STAGING.with(|c| c.set(true));
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
         p.owned.insert(buf, (k, ptr as usize));
@@ -6651,11 +6653,13 @@ thread_local! {
 struct Steps {
     last: std::time::Instant,
     longest: (std::time::Duration, &'static str),
+    /// This thread's minor page faults when the step began (`tune tex_census`; else 0).
+    faults: u64,
 }
 
 impl Steps {
     fn new(now: std::time::Instant) -> Steps {
-        Steps { last: now, longest: (std::time::Duration::ZERO, "") }
+        Steps { last: now, longest: (std::time::Duration::ZERO, ""), faults: if super::tune::tex_census() { thread_minor_faults() } else { 0 } }
     }
 
     /// The step `name` ended now; the next begins.
@@ -6665,6 +6669,11 @@ impl Steps {
             self.longest = (d, name);
         }
         self.last = now;
+        if super::tune::tex_census() {
+            let f = thread_minor_faults();
+            tex_census_note(name, d.as_nanos() as u64, f.saturating_sub(self.faults));
+            self.faults = f;
+        }
     }
 
     /// ", 44 ms of it in ..." for one of a millisecond or more.
@@ -6681,7 +6690,146 @@ thread_local! {
 }
 
 fn steps_begin(now: std::time::Instant) {
+    FRESH_STAGING.with(|c| c.set(false));
     UPLOAD_STEPS.with(|s| s.set(Some(Steps::new(now))));
+}
+
+thread_local! {
+    /// The upload in progress on this thread took staging made for it, not reused (`staging_take`).
+    static FRESH_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's minor page faults so far (Linux: `getrusage(RUSAGE_THREAD)`; elsewhere 0).
+fn thread_minor_faults() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) } == 0 {
+            return u.ru_minflt as u64;
+        }
+    }
+    0
+}
+
+/// `tune tex_census`: by (step, thread class, fresh staging): [steps, ns, minor faults]; the
+/// window's (`frametimes`) and since the start.
+type TexSteps = HashMap<(&'static str, u8, bool), [u64; 3]>;
+static TEX_STEPS: Mutex<[Option<TexSteps>; 2]> = Mutex::new([None, None]);
+/// `tune tex_census`, by thread class: [calls of `finish_refreshes`, its own uploads, ns in them,
+/// waits for other threads' uploads, ns in those, commits, ns waited for the cache's lock at a
+/// commit]; the window's and since the start.
+static TEX_OWN: [[[std::sync::atomic::AtomicU64; 7]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 7] }; 4] }; 2];
+
+fn tex_census_note(step: &'static str, ns: u64, faults: u64) {
+    let key = (step, hold_class() as u8, FRESH_STAGING.with(|c| c.get()));
+    let mut g = TEX_STEPS.lock();
+    for m in g.iter_mut() {
+        let e = m.get_or_insert_with(HashMap::default).entry(key).or_insert([0; 3]);
+        e[0] += 1;
+        e[1] += ns;
+        e[2] += faults;
+    }
+}
+
+fn tex_own(i: usize, v: u64) {
+    let c = hold_class();
+    for w in &TEX_OWN {
+        w[c][i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `tune tex_census`: draws that sampled an image while its re-upload was with a background worker
+/// (`remap_background`, the image's old contents): per image, [binds, first frame, last frame,
+/// frames].
+static OLD_SAMPLES: Mutex<Option<HashMap<ImageKey, [u64; 4]>>> = Mutex::new(None);
+
+fn note_old_sample(key: &ImageKey, frame: u64) {
+    if !super::tune::tex_census() {
+        return;
+    }
+    old_sample_into(OLD_SAMPLES.lock().get_or_insert_with(HashMap::default), key, frame);
+}
+
+fn old_sample_into(m: &mut HashMap<ImageKey, [u64; 4]>, key: &ImageKey, frame: u64) {
+    if m.len() >= 4096 && !m.contains_key(key) {
+        return;
+    }
+    let e = m.entry(*key).or_insert([0, frame, frame, 1]);
+    e[0] += 1;
+    if frame != e[2] {
+        e[2] = frame;
+        e[3] += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn old_samples_count_binds_and_frames_apart() {
+    let mut m = HashMap::default();
+    let k = ImageKey { base: 0x1000, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false };
+    for f in [5, 5, 5, 6, 9] {
+        old_sample_into(&mut m, &k, f);
+    }
+    assert_eq!(m[&k], [5, 5, 9, 3]);
+}
+
+/// The census's text: steps by ms, own time, old samples (`window`: since the last `frametimes`,
+/// then reset; else since the start).
+fn tex_census_text(window: bool) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    const CLASSES: [&str; 4] = ["graphics", "its workers", "compute", "other"];
+    let w = !window as usize;
+    let steps = {
+        let mut g = TEX_STEPS.lock();
+        if window { g[0].take() } else { g[1].clone() }
+    };
+    let mut v: Vec<((&'static str, u8, bool), [u64; 3])> = steps.unwrap_or_default().into_iter().collect();
+    v.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+    let steps: Vec<String> = v.iter().take(16).map(|((n, c, f), x)| format!("{n} on {}{} {:.1} ms ({}, {} faults)", CLASSES[*c as usize % 4], if *f { " with fresh staging" } else { "" }, x[1] as f64 / 1e6, x[0], x[2])).collect();
+    let own: Vec<String> = (0..4)
+        .filter_map(|c| {
+            let x: Vec<u64> = TEX_OWN[w][c].iter().map(|a| if window { a.swap(0, Relaxed) } else { a.load(Relaxed) }).collect();
+            (x[0] + x[5] > 0).then(|| format!("{}: {} own uploads {:.1} ms, {} waits for others' {:.1} ms, {} commits waited {:.1} ms for the lock", CLASSES[c], x[1], x[2] as f64 / 1e6, x[3], x[4] as f64 / 1e6, x[5], x[6] as f64 / 1e6))
+        })
+        .collect();
+    let old = if window {
+        String::new()
+    } else {
+        let g = OLD_SAMPLES.lock();
+        let mut o: Vec<(&ImageKey, &[u64; 4])> = g.iter().flat_map(|m| m.iter()).collect();
+        o.sort_by(|a, b| b.1[3].cmp(&a.1[3]));
+        let n: u64 = o.iter().map(|x| x.1[0]).sum();
+        if n == 0 {
+            String::new()
+        } else {
+            format!("; draws sampling an image whose re-upload was with a background worker (its old contents): {n} binds of {} images, most frames: {}", o.len(), o.iter().take(6).map(|(k, x)| format!("{:#x} {}x{} {:?}: {} frames ({}..{}), {} binds", k.base, k.width, k.height, k.format, x[3], x[1], x[2], x[0])).collect::<Vec<_>>().join("; "))
+        }
+    };
+    if steps.is_empty() && own.is_empty() && old.is_empty() {
+        return String::new();
+    }
+    // (The window's: the difference since the last window's figures.)
+    static STAGING_SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let st: Vec<u64> = STAGING_STATS.iter().zip(&STAGING_SEEN).map(|(a, seen)| {
+        let v = a.load(Relaxed);
+        if window { v - seen.swap(v, Relaxed).min(v) } else { v }
+    }).collect();
+    format!("texture uploads (`tune tex_census`): steps {}; own {}; staging reused {}, made {}, oversized {}{old}", steps.join(", "), if own.is_empty() { "none".into() } else { own.join("; ") }, st[0], st[1], st[2])
+}
+
+/// The census's status line ("" when off and empty).
+pub fn tex_census_line() -> String {
+    let t = tex_census_text(false);
+    if t.is_empty() { t } else { format!("    {t}\n") }
+}
+
+/// The census's `frametimes` clause since the last ("" when off and empty).
+pub fn tex_census_window() -> String {
+    if !super::tune::tex_census() {
+        return String::new();
+    }
+    let t = tex_census_text(true);
+    if t.is_empty() { t } else { format!("; {t}") }
 }
 
 fn step_ends(now: std::time::Instant, name: &'static str) {
@@ -11912,6 +12060,9 @@ pub fn finish_refreshes() -> Result<(), String> {
     REFRESH_DEFER.with(|d| d.set(false));
     REFRESH_KEEPS.with(|d| d.set(false));
     let jobs = REFRESH_JOBS.with(|j| std::mem::take(&mut *j.borrow_mut()));
+    let census = super::tune::tex_census();
+    let t_jobs = std::time::Instant::now();
+    let n_jobs = jobs.len() as u64;
     let mut err = None;
     for job in jobs {
         if let Err(e) = run_refresh(job) {
@@ -11919,6 +12070,13 @@ pub fn finish_refreshes() -> Result<(), String> {
         }
     }
     let waits = REFRESH_WAITS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    if census {
+        tex_own(0, 1);
+        tex_own(1, n_jobs);
+        tex_own(2, t_jobs.elapsed().as_nanos() as u64);
+        tex_own(3, waits.len() as u64);
+    }
+    let t_waits = std::time::Instant::now();
     for w in waits {
         let t0 = std::time::Instant::now();
         let mut g = w.done.lock();
@@ -11929,6 +12087,9 @@ pub fn finish_refreshes() -> Result<(), String> {
             }
         }
         REFRESH_OUT[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+    if census {
+        tex_own(4, t_waits.elapsed().as_nanos() as u64);
     }
     match err {
         Some(e) => Err(e),
@@ -12085,7 +12246,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
         }
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
+    let t_lock = std::time::Instant::now();
     let r = with(|im| {
+        if super::tune::tex_census() {
+            tex_own(5, 1);
+            tex_own(6, t_lock.elapsed().as_nanos() as u64);
+        }
         let r = im.commit_refresh(&job, prepared, hashes, t0);
         if coalesced && r.is_err() {
             super::track::force_dirty(job.region);
@@ -16076,6 +16242,8 @@ impl Images {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
+            } else if wait.is_some_and(|w| w.background) {
+                note_old_sample(&k, frame);
             }
             if how == "exact" {
                 self.note_layout(k, t);
@@ -18056,6 +18224,8 @@ impl Images {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
+            } else if w.background {
+                note_old_sample(&key, frame);
             }
             return Ok(());
         }
