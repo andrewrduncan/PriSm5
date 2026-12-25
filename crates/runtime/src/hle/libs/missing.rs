@@ -297,8 +297,8 @@ fixed! {
     scePsmlMfsrRequestCapture => 0,
     scePsmlMfsrIsCaptureInProgress => 0,
     scePsmlMfsrSelectConfig => 0,
-    scePsmlMfsr2Init => 0x80B0_0001u32,
-    scePsmlMfsr2CreateContext => 0x80B0_0001u32,
+    scePsmlMfsr2Init => 0x8A8A_0012u32, // the console has no upscaler (its later calls: `absent`)
+    scePsmlMfsr2CreateContext => 0x8A8A_0001u32,
     // Rudp (offline: contexts are made, nothing is sent or received).
     sceRudpCreateContext => 1,
     sceRudpWrite => 0x8077_0013u32,

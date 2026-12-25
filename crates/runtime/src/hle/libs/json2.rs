@@ -454,6 +454,9 @@ sysv! {
     fn json_init_param2_set_file_buffer_size(this: *mut u64, size: u64) {
         if !this.is_null() { *this.add(2) = size; }
     }
+    fn json_init_param2_set_special_float_format(this: *mut u64, format: u32) {
+        if !this.is_null() { *(this.add(3) as *mut u32) = format; }
+    }
     /// The base constructor: the derived class sets its own vtable after it.
     fn json_mem_allocator_ctor(this: u64) { *(this as *mut u64) = 0; }
 }
@@ -550,6 +553,7 @@ pub fn register(r: &mut Registry) {
         ("_ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E", json_initializer_initialize as _),
         ("_ZN3sce4Json14InitParameter212setAllocatorEPNS0_12MemAllocatorEPv", json_init_param2_set_allocator as _),
         ("_ZN3sce4Json14InitParameter217setFileBufferSizeEm", json_init_param2_set_file_buffer_size as _),
+        ("_ZN3sce4Json14InitParameter225setSpecialFloatFormatTypeENS0_22SpecialFloatFormatTypeE", json_init_param2_set_special_float_format as _),
         ("_ZN3sce4Json11Initializer9terminateEv", json_initializer_terminate as _),
     ] {
         r.func(L, name, addr as u64);

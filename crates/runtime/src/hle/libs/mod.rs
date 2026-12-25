@@ -1,5 +1,6 @@
 //! HLE for PS5 system libraries other than libkernel.
 
+pub mod absent;
 pub mod acm;
 pub mod acm_conv;
 pub mod acm_fft;
@@ -13,6 +14,7 @@ pub mod audio2;
 pub mod app;
 pub mod devices;
 pub mod fiber;
+pub mod http_uri;
 pub mod ime_dialog;
 pub mod font;
 pub mod font_raster;
@@ -62,4 +64,6 @@ pub fn register(r: &mut Registry) {
     videoout::register(r);
     videodec2::register(r);
     missing::register(r);
+    absent::register(r);
+    http_uri::register(r);
 }
