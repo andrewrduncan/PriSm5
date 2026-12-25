@@ -2704,6 +2704,14 @@ fn shared_binding(bindings: &[hal::BindingDesc]) -> Option<u32> {
 
 #[cfg(test)]
 #[test]
+fn a_stage_is_named_by_its_code_hash_too() {
+    // (What DS_PIPELINE_ISA picks by: prepared ahead the address is 0, the hash still names it.)
+    assert_eq!(stage_name("ps", 0, 0x9300_f984_8e4a_d3a6), "ps 0x0 9300f9848e4ad3a6");
+    assert_eq!(stage_name("vs", 0x1_2340, 0xab), "vs 0x12340 00000000000000ab");
+}
+
+#[cfg(test)]
+#[test]
 fn stages_share_no_binding() {
     let stage = |base: u32, n: u32, stages| (base..base + n).map(move |binding| hal::BindingDesc { binding, kind: hal::DescKind::StorageBuffer, count: 1, stages });
     let pair = |base| stage(0, 36, hal::ShaderStages::VERTEX).chain(stage(base, 8, hal::ShaderStages::FRAGMENT)).collect::<Vec<_>>();
@@ -2752,6 +2760,13 @@ fn a_source1_blend_is_left_out_while_untranslated() {
     assert!(!source1_untranslated(&at(1, src1), &one, false));
 }
 
+/// A stage's name in pipeline reports (`DS_PIPELINE_STATS`, `DS_PIPELINE_ISA`): its guest address and
+/// its code's hash, the name the pass tables use. (Prepared ahead, `precompile`, the address is 0:
+/// the hash alone names it.)
+fn stage_name(stem: &str, address: u64, program_hash: u64) -> String {
+    format!("{stem} {address:#x} {program_hash:016x}")
+}
+
 fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool) -> Result<Pipe, String> {
     let bound: [bool; MAX_RT] = std::array::from_fn(|i| key.colors[i] != hal::Format::UNDEFINED.as_raw());
     if source1_untranslated(&key.blend, &bound, ps.is_some_and(|p| p.0.spec.mrt[1].source1())) {
@@ -2792,10 +2807,10 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
     // (The fragment stage's module: inflated once here when its translation keeps it packed.)
     let ps_spirv = ps.map(|p| p.0.spirv());
-    let mut stages = vec![hal::GfxStage { kind: if mesh { hal::StageKind::Mesh } else { hal::StageKind::Vertex }, spirv: &linked_vs, name: format!("vs {:#x}", vs.1) }];
+    let mut stages = vec![hal::GfxStage { kind: if mesh { hal::StageKind::Mesh } else { hal::StageKind::Vertex }, spirv: &linked_vs, name: stage_name("vs", vs.1, vs.0.program_hash) }];
     stages.extend(generated.iter().map(|(k, code, name)| hal::GfxStage { kind: *k, spirv: code, name: name.clone() }));
     if let (Some(p), Some(code)) = (ps, &ps_spirv) {
-        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: code, name: format!("ps {:#x}", p.1) });
+        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: code, name: stage_name("ps", p.1, p.0.program_hash) });
     }
     let mut bindings: Vec<hal::BindingDesc> = Vec::new();
     let geo_stage = if mesh { hal::ShaderStages::MESH } else { hal::ShaderStages::VERTEX };
