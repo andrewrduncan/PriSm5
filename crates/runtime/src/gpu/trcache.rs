@@ -510,6 +510,61 @@ fn last_used(store: &std::path::Path) -> std::time::SystemTime {
     time(store).max(time(&store.join(USED_FILE)))
 }
 
+/// Written in a store once the pass over the newest other store's lists is through
+/// (`old_list_missing`): until then that store is not pruned.
+const OLD_DONE: &str = "old-list.done";
+
+/// (plan key, spec hash) of each translation the newest store of another translator version
+/// loaded in its runs (its load lists, the newest first, in order) that this store lacks: what
+/// the version before an update used, made again ahead (`precompile::old_list_ahead`). Empty once
+/// that pass was through (`old_list_done`).
+pub fn old_list_missing() -> Vec<(u64, u64)> {
+    let Some(own) = DIR.get() else { return Vec::new() };
+    if own.join(OLD_DONE).exists() {
+        return Vec::new();
+    }
+    let Some(base) = own.parent() else { return Vec::new() };
+    let newest = std::fs::read_dir(base).ok().and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).max_by_key(|p| last_used(p)));
+    newest.map_or_else(Vec::new, |old| missing_in(&old, |k, s| path(k, s).is_some_and(|p| p.exists())))
+}
+
+/// `old_list_missing` of the store `old`, `have` saying what this one holds. Names that are not
+/// a store file's are passed.
+fn missing_in(old: &std::path::Path, have: impl Fn(u64, u64) -> bool) -> Vec<(u64, u64)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut v = Vec::new();
+    for f in ORDER_FILES.iter().chain(&["order.new"]) {
+        let Ok(s) = std::fs::read_to_string(old.join(f)) else { continue };
+        for k in s.lines().filter_map(|l| keys_of(l.trim())) {
+            if seen.insert(k) && !have(k.0, k.1) {
+                v.push(k);
+            }
+        }
+    }
+    v
+}
+
+/// The pass over the other store's lists is through: it may be pruned from now on.
+pub fn old_list_done() {
+    if let Some(own) = DIR.get() {
+        let _ = std::fs::write(own.join(OLD_DONE), b"");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_old_lists_name_what_this_store_lacks_once_in_order() {
+    let d = std::env::temp_dir().join(format!("trcache-old-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    let n = |k: u64, s: u64| format!("{k:016x}-{s:016x}.tr");
+    std::fs::write(d.join("order.lst"), format!("{}\nnot a name\n{}\n{}\n", n(1, 2), n(3, 4), n(1, 2))).unwrap();
+    std::fs::write(d.join("order.1"), format!("{}\nforeign-zz.tr\n{}\n", n(5, 6), n(3, 4))).unwrap();
+    // (This store holds 3/4 already.)
+    assert_eq!(missing_in(&d, |k, s| (k, s) == (3, 4)), vec![(1, 2), (5, 6)]);
+    assert!(missing_in(&d.join("none"), |_, _| false).is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Removes the stores under `base` of other translator versions than `own`'s, the longest unused
 /// first, until the rest take at most `budget` bytes. One that another session has in use stays
 /// whatever it takes. (kept, removed).
@@ -522,8 +577,15 @@ fn prune_others(base: &std::path::Path, own: &std::path::Path, budget: u64) -> (
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).map(|p| (last_used(&p), p)).collect())
         .unwrap_or_default();
     others.sort_by(|a, b| b.cmp(a));
+    // (The newest stays while its lists are being made again here, `old_list_missing`.)
+    let hold = if own.join(OLD_DONE).exists() { None } else { others.first().map(|o| o.1.clone()) };
     let (mut kept, mut removed, mut bytes) = (0, 0, 0u64);
     for (_, store) in others {
+        if hold.as_ref() == Some(&store) {
+            kept += 1;
+            bytes += size(&store);
+            continue;
+        }
         // (Past the first that doesn't fit, all are older: they go too.)
         if bytes <= budget {
             bytes += size(&store);
@@ -849,6 +911,10 @@ pub fn status() -> String {
         s[5],
         super::shaders::RELEASED[0].load(Ordering::Relaxed),
         super::shaders::RELEASED[1].load(Ordering::Relaxed)
+    ) + &format!(
+        "    translation store loads over 5 ms at a draw or dispatch (not read ahead): {} ({} ms; the first named in the log)\n",
+        super::shaders::SLOW_LOADS[0].load(Ordering::Relaxed),
+        super::shaders::SLOW_LOADS[1].load(Ordering::Relaxed)
     )
 }
 
