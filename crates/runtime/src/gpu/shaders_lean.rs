@@ -110,10 +110,13 @@ thread_local! {
     static LAST_READS: std::cell::RefCell<super::super::fx::Map<u64, Vec<(u64, u64)>>> = std::cell::RefCell::new(Default::default());
 }
 
-/// Words in ranges `a` (sorted, as `(address, bytes)`) that ranges `b` (sorted) also cover.
+/// Words in ranges `a` (as `(address, bytes)`) that ranges `b` also cover, each word once (a
+/// preparation's reads may overlap: a word read twice).
 fn covered_words(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let disjoint = |r: &[(u64, u64)]| -> Vec<(u64, u64)> { covered(r).into_iter().map(|(s, e)| (s, e - s)).collect() };
+    let (a, b) = (disjoint(a), disjoint(b));
     let (mut j, mut n) = (0, 0u64);
-    for &(s, len) in a {
+    for &(s, len) in &a {
         let e = s + len;
         while j < b.len() && b[j].0 + b[j].1 <= s {
             j += 1;
@@ -2192,6 +2195,8 @@ mod tests {
         assert_eq!(covered_words(&[(0x1000, 4), (0x1010, 4)], &[(0x1000, 0x20)]), 2);
         // A long range first, then a short one inside it that ends before the next read starts.
         assert_eq!(covered_words(&[(0x1100, 4)], &[(0x1000, 0x200), (0x1010, 4)]), 1);
+        // Overlapping reads on either side: each word once (never more than the words read).
+        assert_eq!(covered_words(&[(0x1000, 16), (0x1004, 8)], &[(0x1000, 8), (0x1000, 16)]), 4);
     }
 
     #[test]
