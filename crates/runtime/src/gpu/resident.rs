@@ -1969,8 +1969,8 @@ static CHUNK_WROTE: [AtomicU32; GUEST_CHUNKS] = [const { AtomicU32::new(0) }; GU
 /// out); a slot given starts from its chunk's.
 static SLOT_MIB_WROTE: [[AtomicU32; 64]; SLOTS_MAX] = [const { [const { AtomicU32::new(0) }; 64] }; SLOTS_MAX];
 /// MiB come back in (`mib_back`): [comebacks, MiB, refused for their age, for a batch open since
-/// before the write, for an unfinished batch writing them].
-pub static MIB_BACK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// before the write, for an unfinished batch writing them, for a write racing the refresh].
+pub static MIB_BACK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The flip a write recorded now belongs to, + 1 (0 means none).
 #[inline]
@@ -1996,27 +1996,38 @@ fn stamp(w: &AtomicU32, f: u32) {
 /// Then their slot pages are invalidated first and their marks cleared after: a reader that sees a
 /// MiB in finds its pages invalid and uploads them from guest memory in queue order. A write racing
 /// this marks it out again (`slots_written`: SeqCst, invalidating anew). False: any stays out.
+/// The latest write stamp of chunk `c`'s MiB `out` (by MiB where it has a slot, else the chunk's).
+fn latest_wrote(c: usize, out: u64) -> u32 {
+    let k = SLOT_OF[c].load(Ordering::SeqCst);
+    if k != 0 && k & SLOT_OUT == 0 {
+        let w = &SLOT_MIB_WROTE[(k - 1) as usize];
+        (0..64).filter(|m| out >> m & 1 != 0).map(|m| w[m].load(Ordering::SeqCst)).max().unwrap_or(0)
+    } else {
+        CHUNK_WROTE[c].load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test: runs between `mib_back`'s judgement and its clearing (a write racing it).
+    static BACK_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
 fn mib_back(c0: usize, c1: usize, base: u64, end: u64) -> bool {
     let n = super::tune::slot_mib_back();
     if n == 0 {
         return false;
     }
     let now = wrote_stamp();
-    let mut todo: [(usize, u64); 2] = [(0, 0); 2];
+    let mut todo: [(usize, u64, u32); 2] = [(0, 0, 0); 2];
     for (i, c) in (c0..=c1).enumerate() {
         let cb = (c as u64) << SLOT_SHIFT;
         let out = OUT_MIB[c].load(Ordering::SeqCst) & mib_mask(cb, base, end);
         if out == 0 {
             continue;
         }
-        let k = SLOT_OF[c].load(Ordering::SeqCst);
         // (Rule 1, by MiB where the chunk has a slot, else by chunk.)
-        let latest = if k != 0 && k & SLOT_OUT == 0 {
-            let w = &SLOT_MIB_WROTE[(k - 1) as usize];
-            (0..64).filter(|m| out >> m & 1 != 0).map(|m| w[m].load(Ordering::SeqCst)).max().unwrap_or(0)
-        } else {
-            CHUNK_WROTE[c].load(Ordering::SeqCst)
-        };
+        let latest = latest_wrote(c, out);
         if latest != 0 && (now.wrapping_sub(latest) as u64) < n {
             tally_back(2);
             return false;
@@ -2032,10 +2043,15 @@ fn mib_back(c0: usize, c1: usize, base: u64, end: u64) -> bool {
             tally_back(4);
             return false;
         }
-        todo[i] = (c, out);
+        todo[i] = (c, out, latest);
+    }
+    #[cfg(test)]
+    if let Some(h) = BACK_HOOK.with(|h| h.get()) {
+        h();
     }
     let mut mib = 0u64;
-    for &(c, out) in todo.iter().filter(|t| t.1 != 0) {
+    let mut raced = false;
+    for &(c, out, latest) in todo.iter().filter(|t| t.1 != 0) {
         let cb = (c as u64) << SLOT_SHIFT;
         let k = SLOT_OF[c].load(Ordering::SeqCst);
         if k != 0 && k & SLOT_OUT == 0 {
@@ -2047,7 +2063,24 @@ fn mib_back(c0: usize, c1: usize, base: u64, end: u64) -> bool {
             }
         }
         OUT_MIB[c].fetch_and(!out, Ordering::SeqCst);
+        // (A write that stamped after the judgement and found the MiB still out took the early
+        // return in `slots_written`: its stamp shows now (SeqCst: either this load sees it or its
+        // own load of the mark sees it cleared and marks it itself). Marked out again by the
+        // write's own path, MiB by MiB.)
+        if latest_wrote(c, out) != latest {
+            let mut m = out;
+            while m != 0 {
+                slots_written(cb + ((m.trailing_zeros() as u64) << 20), 1 << 20);
+                m &= m - 1;
+            }
+            raced = true;
+            continue;
+        }
         mib += out.count_ones() as u64;
+    }
+    if raced {
+        MIB_BACK[5].fetch_add(1, Ordering::Relaxed);
+        return false;
     }
     if mib == 0 {
         return false;
@@ -2097,7 +2130,7 @@ fn back_flush() {
 fn back_line() -> String {
     back_flush();
     let v: Vec<u64> = MIB_BACK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    format!("; MiB back in (tune slot_mib_back {}): {} comebacks, {} MiB; refused for their age {}, a batch open since before the write {}, an unfinished batch writing them {}", super::tune::slot_mib_back(), v[0], v[1], v[2], v[3], v[4])
+    format!("; MiB back in (tune slot_mib_back {}): {} comebacks, {} MiB; refused for their age {}, a batch open since before the write {}, an unfinished batch writing them {}, a write racing it {}", super::tune::slot_mib_back(), v[0], v[1], v[2], v[3], v[4], v[5])
 }
 /// Times MiB were marked out (each write that marked a new one): with `slots_out` what placements'
 /// memos are keyed by.
@@ -2456,11 +2489,11 @@ pub fn slots_written(base: u64, len: u64) {
     }
 }
 
-/// How many times slots were thrown out (chunks, and all of them once): what memos of
-/// placements are kept under (`exec::place_gen`).
+/// How many times slots were thrown out (chunks, and all of them once) or a MiB came back in: what
+/// memos of placements are kept under (`exec::place_gen`), so a comeback is seen there too.
 #[inline]
 pub fn slots_out() -> u64 {
-    SLOT_STATS[SL_OUT].load(Ordering::Acquire) + SLOTS_ENDED.load(Ordering::Acquire) as u64 + MIB_MARKS.load(Ordering::Acquire)
+    SLOT_STATS[SL_OUT].load(Ordering::Acquire) + SLOTS_ENDED.load(Ordering::Acquire) as u64 + MIB_MARKS.load(Ordering::Acquire) + MIB_BACK[0].load(Ordering::Acquire)
 }
 
 /// A program that stores where no binding lists was recorded: no slot is read again (what it
@@ -2579,7 +2612,24 @@ fn slots_are_given_kept_and_thrown_out() {
     super::exec::open_began(f);
     assert!(!slot_range(g, PAGE) && back(3) == open + 1);
     super::exec::open_ended(f);
+    let memo = slots_out();
     assert!(slot_range(g, PAGE));
+    assert!(slots_out() != memo, "placement memos see a comeback");
+    // (A write racing the refresh: it stamps after the judgement and finds the MiB still out, so it
+    // marks nothing; the refresh sees its stamp after clearing and marks it out again.)
+    slots_written(g + 0x10, 4);
+    flips(4);
+    fn racing_write() {
+        super::FRAMES.fetch_add(1, Ordering::Relaxed);
+        slots_written(rdna::translate::PT_SPACE - 8 * SLOT_BYTES + 0x18, 4);
+    }
+    let raced = MIB_BACK[5].load(Ordering::Relaxed);
+    BACK_HOOK.with(|h| h.set(Some(racing_write)));
+    assert!(!slot_range(g, PAGE), "the racing write keeps it out");
+    BACK_HOOK.with(|h| h.set(None));
+    assert!(mib_out(g, g + PAGE) && !placed_live(g, PAGE) && MIB_BACK[5].load(Ordering::Relaxed) == raced + 1);
+    flips(4);
+    assert!(slot_range(g, PAGE), "and comes back once old");
     // (Its other MiB untouched throughout; out again for what follows, switched off.)
     assert!(slot_range(g + (2 << 20), PAGE));
     slots_written(g + 0x10, 4);
