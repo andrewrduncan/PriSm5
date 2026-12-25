@@ -288,7 +288,8 @@ struct RunClaims {
     words: [AtomicU64; WORDS],
 }
 
-/// One zeroed word a page of a chunk (only the memory pages touched become resident).
+/// One zeroed word a page of a chunk: 128 KiB, made with the chunk's first claim or upload. (From
+/// the heap once larger blocks were freed: then resident as a whole, not only what is touched.)
 fn page_words() -> Box<[AtomicU64]> {
     // SAFETY: an AtomicU64 of zero bytes is a valid one.
     unsafe { Box::<[AtomicU64]>::new_zeroed_slice(CHUNK_PAGES).assume_init() }
