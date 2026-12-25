@@ -542,6 +542,18 @@ pub fn htile_waits_for(key: &ImageKey) -> bool {
 /// check, of those found waiting under the lock].
 pub(crate) static LOCKFREE_DUE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// `tune fill_index` 2: [range walks compared, answers that differed from the index's].
+pub(crate) static FILL_INDEX: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// 'fill index:' on the status line while `tune fill_index` compares.
+pub fn fill_index_line() -> String {
+    if super::tune::fill_index() != 2 {
+        return String::new();
+    }
+    let n: Vec<u64> = FILL_INDEX.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!("    fill index (compare): range walks {}, the index's answer different {}\n", n[0], n[1])
+}
+
 /// 'lock-free due:' on the status line while `tune lockfree_due` is on.
 pub fn lockfree_due_line() -> String {
     let v = super::tune::lockfree_due();
@@ -3545,6 +3557,25 @@ impl<K: Copy + PartialEq> SpanIndex<K> {
         }
     }
 
+    /// Every entry over [b, b+n) (one that begins before b+n and ends after b).
+    pub fn overlapping(&self, b: u64, n: u64, mut f: impl FnMut(K)) {
+        let end = b.saturating_add(n);
+        for (class, entries) in self.by_size.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            // (Spans here are under 2 << class.)
+            let start = b.saturating_sub((1u64 << class).saturating_mul(2));
+            for (&base, candidates) in entries.range(start..end) {
+                for &(span, key) in candidates {
+                    if b < base.saturating_add(span) {
+                        f(key);
+                    }
+                }
+            }
+        }
+    }
+
     /// First overlapping entry accepted by the caller. Each size class bounds
     /// how far before the query a candidate can begin.
     fn find_overlap(&self, b: u64, n: u64, mut accepts: impl FnMut(K) -> bool) -> Option<K> {
@@ -3647,6 +3678,53 @@ mod retire_tests {
 #[cfg(test)]
 mod span_index_tests {
     use super::SpanIndex;
+
+    /// `overlapping` finds what a look at each entry finds (`tune fill_index`), spans changed and
+    /// entries removed on the way, a span of 1 for an unknown one as `Images::spans` keeps it.
+    #[test]
+    fn overlapping_as_by_a_look_at_each() {
+        let mut x = 11u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let mut index = SpanIndex::default();
+        let mut all: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
+        for k in 0..2000u32 {
+            let base = 0x1_0000_0000 + rnd(1 << 26) * 256;
+            let span = match rnd(4) {
+                0 => 1,
+                1 => 1 + rnd(1 << 12),
+                2 => 1 + rnd(1 << 20),
+                _ => 1 + rnd(1 << 27),
+            };
+            index.insert(base, span, k);
+            all.insert(k, (base, span));
+            if rnd(5) == 0 {
+                // (Its span learned later, or the image gone.)
+                let j = rnd(k as u64 + 1) as u32;
+                if let Some(&(b, _)) = all.get(&j) {
+                    if rnd(2) == 0 {
+                        let s = 1 + rnd(1 << 22);
+                        index.insert(b, s, j);
+                        all.insert(j, (b, s));
+                    } else {
+                        index.remove(b, &j);
+                        all.remove(&j);
+                    }
+                }
+            }
+        }
+        for _ in 0..3000 {
+            let b = 0x1_0000_0000 + rnd(1 << 34);
+            let n = 1 + rnd(1 << (1 + rnd(28)));
+            let mut got: Vec<u32> = Vec::new();
+            index.overlapping(b, n, |k| got.push(k));
+            got.sort_unstable();
+            let want: Vec<u32> = all.iter().filter(|(_, &(a, s))| a < b + n && b < a + s).map(|(&k, _)| k).collect();
+            assert_eq!(got, want, "[{b:#x}, +{n:#x})");
+        }
+    }
 
     #[test]
     fn covered_as_by_a_look_at_each() {
@@ -7251,6 +7329,9 @@ pub struct Images {
     // translated image use does not pay for a second span index.
     #[cfg(target_os = "linux")]
     native_buffer_spans: Option<SpanIndex<ImageKey>>,
+    /// Every image by its guest base and span (at least 1, as the walks over `map` take it):
+    /// those over a range found without looking at the others (`tune fill_index`).
+    spans: SpanIndex<ImageKey>,
     /// Addresses with a GPU-written image (render targets, storage images,
     /// stencil planes).
     gpu_bases: GpuBases,
@@ -13097,7 +13178,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -16903,6 +16984,7 @@ impl Images {
         if let Some(lay) = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, is_block(t.format)) {
             img.span = lay.size(k.layers);
             img.layout = Some(*t);
+            self.spans.insert(k.base, img.span.max(1), k);
             #[cfg(target_os = "linux")]
             if let Some(index) = self.native_buffer_spans.as_mut() {
                 index.insert(k.base, img.native_overlap_span(), k);
@@ -17026,15 +17108,44 @@ impl Images {
     pub fn gpu_written_spans(&self, base: u64, len: u64) -> Vec<(u64, u64)> {
         #[cfg(target_os = "linux")]
         if native_image_buffer_writes_conflict(&[(base, len)]) { return Vec::new(); }
+        if len == 0 || self.owned.is_empty() {
+            return Vec::new();
+        }
+        self.by_range(base, len, |it| Self::gpu_written_spans_of(it, base, len))
+    }
+
+    /// The images over [base, base+len) given to `f`: every image looked at, as before, or those
+    /// the index finds (`tune fill_index` 1: a walk over all 32,000 of NBA's held the lock 0.4 ms
+    /// a fill, 16 s in hold131's 11 minutes), or both, the answers compared (2: the walk's taken).
+    fn by_range<'a, R: PartialEq>(&'a self, base: u64, len: u64, f: impl Fn(&mut dyn Iterator<Item = (&'a ImageKey, &'a Image)>) -> R) -> R {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mode = super::tune::fill_index();
+        let indexed = || {
+            let mut keys: Vec<ImageKey> = Vec::new();
+            self.spans.overlapping(base, len, |k| keys.push(k));
+            f(&mut keys.iter().filter_map(|k| self.map.get_key_value(k)))
+        };
+        match mode {
+            0 => f(&mut self.map.iter()),
+            1 => indexed(),
+            _ => {
+                let walked = f(&mut self.map.iter());
+                FILL_INDEX[0].fetch_add(1, Relaxed);
+                if indexed() != walked {
+                    FILL_INDEX[1].fetch_add(1, Relaxed);
+                }
+                walked
+            }
+        }
+    }
+
+    fn gpu_written_spans_of<'a>(images: &mut dyn Iterator<Item = (&'a ImageKey, &'a Image)>, base: u64, len: u64) -> Vec<(u64, u64)> {
         const FILL_FRESH: u64 = 8;
         let mut plus: Vec<(u64, u64)> = Vec::new();
         let mut minus: Vec<(u64, u64)> = Vec::new();
-        if len == 0 || self.owned.is_empty() {
-            return plus;
-        }
         let end = base.saturating_add(len);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        for (k, img) in self.map.iter() {
+        for (k, img) in images {
             if k.base >= end || k.base.saturating_add(img.span.max(1)) <= base {
                 continue;
             }
@@ -17647,6 +17758,7 @@ impl Images {
         made?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.volume_guest_span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, volume, layout, mip_gens, block_gen, overwritten, writer);
+        self.spans.insert(key.base, span.max(1), key);
         (i.gpu_parts, i.part_gens, i.layer_gens) = (parts, part_gens, layer_gens);
         // (When draws last wrote it says what is newer than what; and on the way out its age stays,
         // or it would look used now.)
@@ -18375,9 +18487,13 @@ impl Images {
         if len == 0 || self.owned.is_empty() {
             return false;
         }
+        self.by_range(base, len, |it| Self::fill_covered_of(it, base, len))
+    }
+
+    fn fill_covered_of<'a>(images: &mut dyn Iterator<Item = (&'a ImageKey, &'a Image)>, base: u64, len: u64) -> bool {
         let end = base.saturating_add(len);
         let mut spans: Vec<(u64, u64)> = Vec::new();
-        for (k, img) in self.map.iter() {
+        for (k, img) in images {
             let (a, b) = (k.base, k.base.saturating_add(img.span.max(1)));
             if b <= base || a >= end {
                 continue;
@@ -19056,6 +19172,7 @@ impl Images {
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.insert(key.base, img.native_overlap_span(), key);
         }
+        self.spans.insert(key.base, img.span.max(1), key);
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
@@ -19090,6 +19207,7 @@ impl Images {
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.remove(key.base, key);
         }
+        self.spans.remove(key.base, key);
         self.placed.remove(key);
         self.copied.remove(key);
         self.rewritten.remove(key);

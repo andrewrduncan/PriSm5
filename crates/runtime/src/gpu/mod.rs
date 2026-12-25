@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 272] = [
+    static ALL: [Tunable; 273] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -325,6 +325,7 @@ pub mod tune {
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -649,6 +650,16 @@ pub mod tune {
         get(LOCKFREE_DUE)
     }
 
+    /// The images over a fill's range, for whether its stores can be left out or cut
+    /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
+    /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock:
+    /// 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken, the index's
+    /// counted against it ('fill index:' on the status line). Live.
+    #[inline]
+    pub fn fill_index() -> u64 {
+        get(FILL_INDEX)
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -951,6 +962,7 @@ pub mod tune {
     const FIRST_TEX: usize = 269;
     const TEX_HELPERS: usize = 270;
     const LOCKFREE_DUE: usize = 271;
+    const FILL_INDEX: usize = 272;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1579,6 +1591,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
+        assert_eq!(ALL[FILL_INDEX].name, "fill_index");
     }
 
     #[cfg(test)]
