@@ -353,12 +353,18 @@ fn own(req: vk::MemoryRequirements, alone: bool) -> Result<Mem, String> {
         STATS[3].fetch_add(m.size, Relaxed);
         return Ok(m);
     }
-    // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
+    // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27. An image
+    // that keeps video memory past it is not refused by the window its own question opened, nor
+    // by another's request past the budget (2e2d4c97d): before, it went to system memory every
+    // time and stayed there as long as it lived.)
+    let keeps = !super::images::past_budget_to_system(req.size);
+    let mut past = false;
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
         if ctx().lacks_room(ty, req.size, image_class()) {
             WANTED[class_of(req.size)][1].fetch_add(1, Relaxed);
         }
-        if ctx().past_budget(ty, req.size, image_class()) && super::images::past_budget_to_system(req.size) {
+        past = ctx().past_budget(ty, req.size, image_class());
+        if past && !keeps {
             let m = system(req, alone);
             // (No room there either: the last of video memory rather than an image not made. Not
             // through `Ctx::refuse_alloc`: the request past the budget has just opened its window,
@@ -376,8 +382,14 @@ fn own(req: vk::MemoryRequirements, alone: bool) -> Result<Mem, String> {
             return r;
         }
     }
-    let memory = match ctx().alloc_as(req, vk::MemoryPropertyFlags::DEVICE_LOCAL, image_class()) {
-        Ok(m) => m,
+    let memory = match ctx().alloc_as_keeping(req, vk::MemoryPropertyFlags::DEVICE_LOCAL, image_class(), keeps) {
+        Ok(m) => {
+            if past {
+                KEPT_PAST[0].fetch_add(1, Relaxed);
+                KEPT_PAST[1].fetch_add(req.size, Relaxed);
+            }
+            m
+        }
         Err(e) => return system(req, alone).ok_or(e),
     };
     STATS[9].fetch_add(1, Relaxed);
@@ -387,6 +399,9 @@ fn own(req: vk::MemoryRequirements, alone: bool) -> Result<Mem, String> {
     let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
     Ok(Mem { memory, offset: 0, size: req.size, slab: OWN, ty, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
 }
+
+/// [images that kept video memory past this process's budget (`Ctx::alloc_as_keeping`), their bytes].
+static KEPT_PAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [images made out of video memory's floor, their bytes, refused there].
 static IN_FLOOR: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -981,7 +996,7 @@ pub fn status() -> String {
         DEDICATED[0].load(Relaxed),
         DEDICATED[1].load(Relaxed),
         IN_FLOOR.each_ref().map(|c| c.load(Relaxed))
-    )
+    ) + &format!("; images that kept video memory past the budget {} ({} MiB)", KEPT_PAST[0].load(Relaxed), KEPT_PAST[1].load(Relaxed) >> 20)
 }
 
 #[cfg(test)]
