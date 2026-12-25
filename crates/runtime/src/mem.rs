@@ -225,6 +225,58 @@ pub fn mtype_at(a: u64) -> Option<i32> {
     g.dmem.range(..=phys).next_back().filter(|(s, b)| phys < **s + b.size).map(|(_, b)| b.mtype)
 }
 
+/// Direct memory mapped at more than one guest address (chunk table, condition (c): whether the
+/// mirror's slots may go by guest address): over mappings (start, bytes, direct offset), the
+/// pages mapped once, twice and more, and of the twice-or-more those whose mappings lie all in
+/// [lo, hi), all outside it, or both.
+fn aliased_pages(maps: &[(u64, u64, u64)], lo: u64, hi: u64) -> [u64; 6] {
+    // (Every 4 KiB of direct memory: the edges of the mappings over it, a sweep by offset.)
+    let mut ev: Vec<(u64, i64, bool)> = Vec::with_capacity(2 * maps.len());
+    for &(start, bytes, phys) in maps {
+        let inside = start >= lo && start + bytes <= hi;
+        ev.push((phys, 1, inside));
+        ev.push((phys + bytes, -1, inside));
+    }
+    ev.sort_by_key(|e| (e.0, e.1));
+    let (mut n, mut n_in, mut at) = (0i64, 0i64, 0u64);
+    let mut out = [0u64; 6];
+    for (x, d, inside) in ev {
+        let pages = (x - at) / PAGE;
+        match n {
+            0 => {}
+            1 => out[0] += pages,
+            2 => out[1] += pages,
+            _ => out[2] += pages,
+        }
+        if n >= 2 {
+            out[if n_in == n { 3 } else if n_in == 0 { 4 } else { 5 }] += pages;
+        }
+        n += d;
+        n_in += if inside { d } else { 0 };
+        at = x;
+    }
+    out
+}
+
+#[test]
+fn direct_memory_mapped_twice_is_counted_by_where_its_mappings_lie() {
+    let p = PAGE;
+    // Offsets 0-4 pages once inside; 2-4 again outside; 10-12 twice outside; 20-21 three times inside.
+    let maps = [(0x1000_0000, 4 * p, 0), (0x9000_0000, 2 * p, 2 * p), (0x9100_0000, 2 * p, 10 * p), (0x9200_0000, 2 * p, 10 * p), (0x1100_0000, p, 20 * p), (0x1200_0000, p, 20 * p), (0x1300_0000, p, 20 * p)];
+    assert_eq!(aliased_pages(&maps, 0x1000_0000, 0x2000_0000), [2, 4, 1, 1, 2, 2]);
+}
+
+/// `aliased_pages` of the guest's direct memory now, against the mirror's span: one line.
+pub fn alias_census(lo: u64, hi: u64) -> String {
+    let maps: Vec<(u64, u64, u64)> = MEM.lock().vmas.values().filter(|v| v.kind == VmaKind::Direct).map(|v| (v.start, v.size, v.phys)).collect();
+    let [one, two, more, inside, outside, both] = aliased_pages(&maps, lo, hi);
+    let mib = |p: u64| p * PAGE >> 20;
+    format!(
+        "direct memory mapped at more than one address: {} MiB once, {} MiB twice, {} MiB more often ({} mappings); of the twice or more, all in the mirror's span {} MiB, all outside it {} MiB, both {} MiB",
+        mib(one), mib(two), mib(more), maps.len(), mib(inside), mib(outside), mib(both)
+    )
+}
+
 /// Guest mappings by kind, access class and memory type (MiB, mappings;
 /// status report). The memory type is the one the title asked for (direct
 /// memory: `sceKernelAllocateDirectMemory`'s), which says how it means to

@@ -7437,18 +7437,8 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
 /// Image stores are no part of it: on Vulkan an image has memory of its own
 /// (`exec::IMAGES_IN_GUEST_MEMORY`), elsewhere they are a kind of unseen work of their own.
 fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
-    use rdna::Enc;
-    !plan.calls.is_empty()
-        || plan.resources.iter().any(|r| r.runtime && r.written)
-        || insts.iter().any(|i| {
-            let writes = || i.name().is_none_or(|n| n.contains("_store") || n.contains("_atomic"));
-            match i.enc {
-                Enc::Flat => writes(),
-                // (Bound by the plan: its range is on the write lists.)
-                Enc::Global | Enc::Mubuf | Enc::Mtbuf | Enc::Smem => !plan.inst_res.contains_key(&i.pc) && writes(),
-                _ => false,
-            }
-        })
+    // (Bound by the plan: its range is on the write lists.)
+    !plan.calls.is_empty() || plan.resources.iter().any(|r| r.runtime && r.written) || !unbound_stores(insts, plan).is_empty()
 }
 
 /// Loads through computed addresses alone are no writes; each way to store there is one.
@@ -7474,6 +7464,65 @@ fn only_stores_at_computed_addresses_are_unbound_writes() {
     assert!(of(&[0xdc708000, 0x007d0200, 0xbf810000], "global_store_dword"));
     assert!(of(&[0xdcc98000, 0x047d0200, 0xbf810000], "global_atomic_add"));
     assert!(of(&[0xdc700000, 0x007d0200, 0xbf810000], "flat_store_dword"));
+}
+
+/// The instructions that make a program `writes_unbound`: stores and atomics no binding of the
+/// plan lists (FLAT, and GLOBAL/MUBUF/MTBUF/SMEM without `inst_res`).
+fn unbound_stores<'a>(insts: &'a [rdna::Inst], plan: &Plan) -> Vec<&'a rdna::Inst> {
+    use rdna::Enc;
+    insts
+        .iter()
+        .filter(|i| {
+            let writes = i.name().is_none_or(|n| n.contains("_store") || n.contains("_atomic"));
+            match i.enc {
+                Enc::Flat => writes,
+                Enc::Global | Enc::Mubuf | Enc::Mtbuf | Enc::Smem => !plan.inst_res.contains_key(&i.pc) && writes,
+                _ => false,
+            }
+        })
+        .collect()
+}
+
+/// `DS_UNBOUND_DUMP=1` (diagnosis; the chunk table's step 3 and shared copies, #21): a program that
+/// stores where no binding lists is logged once with what makes it so, and its decoded instructions
+/// go to `unbound-<program>.txt` in the run directory.
+fn note_unbound(program: u64, insts: &[rdna::Inst], plan: &Plan) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("DS_UNBOUND_DUMP").ok().as_deref() == Some("1")) || !SEEN.lock().get_or_insert_with(Default::default).insert(program) {
+        return;
+    }
+    let stores = unbound_stores(insts, plan);
+    let runtime_written = plan.resources.iter().enumerate().filter(|(_, r)| r.runtime && r.written).map(|(k, _)| k).collect::<Vec<_>>();
+    crate::info!(
+        "unbound writes: program {program:#x}: {} instructions, {} calls, resources written known only at run time {runtime_written:?}; stores no binding lists: {}",
+        insts.len(),
+        plan.calls.len(),
+        stores.iter().map(|i| format!("{}@{:#x}", i.name().unwrap_or("?"), i.pc)).collect::<Vec<_>>().join(", ")
+    );
+    if let Some(dir) = crate::run_dir() {
+        let text: String = insts.iter().map(|i| format!("{:#06x} {:<28} {:?}\n", i.pc, i.name().unwrap_or("?"), i)).collect();
+        let _ = std::fs::write(dir.join(format!("unbound-{program:016x}.txt")), text);
+    }
+}
+
+/// `DS_UNBOUND_DUMP=1`: a dispatch of a program that stores where no binding lists, logged at its
+/// program's 1st, 2nd, 4th, 8th... dispatch with the flip (how often such programs run).
+pub(crate) fn count_unbound(program: u64, addr: u64, queue: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COUNT: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("DS_UNBOUND_DUMP").ok().as_deref() == Some("1")) {
+        return;
+    }
+    let n = {
+        let mut g = COUNT.lock();
+        let c = g.get_or_insert_with(Default::default).entry(program).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n.is_power_of_two() {
+        crate::info!("unbound writes: program {program:#x} (cs {addr:#x}) on {queue}: dispatch {n} at flip {}", super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+    }
 }
 
 /// A translation's record: its output, plan, key and the resources its
@@ -7520,7 +7569,11 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     } else {
         0
     };
-    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: writes_unbound(insts, plan), spec: key_spec, packed, spirv_words }
+    let unbound = writes_unbound(insts, plan);
+    if unbound {
+        note_unbound(program_hash, insts, plan);
+    }
+    Translated { program_hash, binding_facts, #[cfg(gpu_metal)] vsharp_candidates, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, atomic64_res, atomic_float_res, atomic64_fallbacks, writes_unbound: unbound, spec: key_spec, packed, spirv_words }
 }
 
 /// Programs with 64-bit atomics the device has no instruction for (`Translated::atomic64_fallbacks`),

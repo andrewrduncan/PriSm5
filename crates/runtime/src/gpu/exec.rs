@@ -30772,6 +30772,9 @@ impl Exec {
         let unknown = reaches_computed(&p.tr.out) || p.tr.spec.gpu_loads != 0 || p.tr.spec.gpu_res != 0 || !bound.shadows.is_empty() || !bound.linear_stores.is_empty();
         // (Marked once it is recorded: its own clamp comes before it, wherever it goes.)
         let why = unseen_by(&p.tr, &bound);
+        if p.tr.writes_unbound {
+            shaders::count_unbound(p.tr.program_hash, p.addr, &self.name);
+        }
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));
             job_note_reads(p.addr, false, bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))).collect());
