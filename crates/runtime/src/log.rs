@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -24,7 +24,17 @@ pub static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 /// When set, every HLE call is logged with its arguments and result.
 pub static TRACE_HLE: AtomicBool = AtomicBool::new(false);
 
-static SINK: Mutex<Option<BufWriter<File>>> = Mutex::new(None);
+/// Lines not yet in the file (None before `init`). Held only to add a line or to take them all,
+/// never while the file is written: a disk that makes its writer wait must not hold up every
+/// thread that logs (one title's play stood still for 13.6 s, 2026-12-25; its cause not seen, a
+/// writer stuck under this lock is one that fits).
+static PENDING: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// The file, and the empty buffer the lines are swapped with. Taken before `PENDING`: the lines
+/// reach the file in the order they were added.
+static SINK: Mutex<Option<(File, Vec<u8>)>> = Mutex::new(None);
+/// Bytes waiting for the file at which a thread that logs writes them itself, so a disk that
+/// never answers can't fill the memory.
+const PENDING_MAX: usize = 64 << 20;
 static START: OnceLock<Instant> = OnceLock::new();
 /// The log file (`init`): the port's host adds a line there when the game ends at an exception
 /// nothing handled (`hosted`).
@@ -75,7 +85,8 @@ pub fn init(path: &Path) -> std::io::Result<()> {
     START.get_or_init(Instant::now);
     let _ = PATH.set(path.to_path_buf());
     let f = File::create(path)?;
-    *SINK.lock() = Some(BufWriter::with_capacity(1 << 20, f));
+    *SINK.lock() = Some((f, Vec::with_capacity(1 << 20)));
+    *PENDING.lock() = Some(Vec::with_capacity(1 << 20));
     // Buffered lines reach the file within a quarter second (warnings are not flushed where they
     // are logged: one arrivals boot logs ~9,000 of them, many on the command processors).
     let _ = std::thread::Builder::new().name("log-flush".into()).spawn(|| loop {
@@ -202,29 +213,52 @@ pub fn write(level: Level, args: fmt::Arguments) {
     if echo {
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
-    let mut sink = SINK.lock();
-    if let Some(w) = sink.as_mut() {
-        let _ = w.write_all(line.as_bytes());
-        if level == Level::Error {
-            let _ = w.flush();
+    let waiting = PENDING.lock().as_mut().map(|p| {
+        p.extend_from_slice(line.as_bytes());
+        p.len()
+    });
+    match waiting {
+        Some(n) if level == Level::Error || n >= PENDING_MAX => flush(),
+        Some(_) => {}
+        None if !echo => {
+            let _ = std::io::stderr().write_all(line.as_bytes());
         }
-    } else if !echo {
-        let _ = std::io::stderr().write_all(line.as_bytes());
+        None => {}
     }
 }
 
+/// Writes the waiting lines to the file; waits for a thread that is writing.
 pub fn flush() {
-    if let Some(w) = SINK.lock().as_mut() {
-        let _ = w.flush();
+    if let Some((f, spare)) = SINK.lock().as_mut() {
+        if let Some(p) = PENDING.lock().as_mut() {
+            std::mem::swap(p, spare);
+        }
+        put(f, spare);
     }
 }
 
-/// Flush without blocking if another thread holds the sink (used from crash handlers).
+/// `flush` without blocking if another thread writes the file or adds a line (used from crash
+/// handlers, whose thread may hold either lock).
 pub fn try_flush() {
-    if let Some(mut g) = SINK.try_lock() {
-        if let Some(w) = g.as_mut() {
-            let _ = w.flush();
+    let Some(mut g) = SINK.try_lock() else { return };
+    let Some((f, spare)) = g.as_mut() else { return };
+    match PENDING.try_lock() {
+        Some(mut p) => {
+            if let Some(p) = p.as_mut() {
+                std::mem::swap(p, spare);
+            }
         }
+        None => return,
+    }
+    put(f, spare);
+}
+
+/// `lines` to `f`, emptied for its next use (one that grew far is given back).
+fn put(f: &mut impl Write, lines: &mut Vec<u8>) {
+    if !lines.is_empty() {
+        let _ = f.write_all(lines);
+        lines.clear();
+        lines.shrink_to(4 << 20);
     }
 }
 
@@ -241,6 +275,33 @@ macro_rules! trace { ($($t:tt)*) => { if $crate::log::enabled($crate::log::Level
 
 #[cfg(test)]
 mod tests {
+    /// Lines are taken and logged on while the file's writer is held up, and reach the file whole
+    /// and in order.
+    #[test]
+    fn a_stuck_file_holds_up_no_one_who_logs() {
+        let path = std::env::temp_dir().join(format!("prism5-log-{}.txt", std::process::id()));
+        super::init(&path).unwrap();
+        let ours = |t: String| -> Vec<u32> { t.lines().filter_map(|l| l.split("stuck file test ").nth(1)?.parse().ok()).collect() };
+        let held = super::SINK.lock();
+        // (As the disk would: the file's lock taken, for as long as the lines need.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for i in 0..100 {
+                super::write(super::Level::Info, format_args!("stuck file test {i}"));
+            }
+            let _ = tx.send(());
+        });
+        let went_on = rx.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+        let before = ours(std::fs::read_to_string(&path).unwrap());
+        drop(held);
+        super::flush();
+        let after = ours(std::fs::read_to_string(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(went_on, "a thread that logs waited for the file");
+        assert!(before.is_empty());
+        assert_eq!(after, (0..100).collect::<Vec<_>>());
+    }
+
     #[test]
     fn redaction() {
         let user = std::env::var("USERNAME").unwrap_or_default();
