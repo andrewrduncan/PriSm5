@@ -8616,6 +8616,9 @@ impl Drop for PlanRecGuard {
 /// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
 /// translations are kept per linked program. Programs without calls come back unchanged (the
 /// check cached per program hash). (An R2 template keeps the callee linked when it was made.)
+/// Calls `link_calls` left out (skipped when the program runs), once per program and call site.
+pub(crate) static CALLS_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &Spec) -> (Arc<Local<Vec<rdna::Inst>>>, u64) {
     use std::cell::RefCell;
     type Calls = std::rc::Rc<Vec<(u32, Prov, Prov)>>;
@@ -8646,16 +8649,34 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
     };
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
     let mut key = code_hash;
+    // A call left out is said once per program and call site, with why: it is skipped
+    // (`rdna::pcflow`: the program runs on past it), its callee's work not done.
+    let left_out = |pc: u32, why: String| {
+        if NOTED.lock().get_or_insert_with(Default::default).insert((addr, 1 << 63 | pc as u64)) {
+            CALLS_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::warn!("{:?} shader {addr:#x} (code {code_hash:016x}): s_swappc_b64 at {pc:#x} not linked, the call is skipped: {why}", spec.stage);
+        }
+    };
     for (pc, lo, hi) in calls.iter() {
         let target = match (eval(lo), eval(hi)) {
             (Some(l), Some(h)) => l as u64 | (h as u64) << 32,
-            _ => continue,
+            _ => {
+                left_out(*pc, format!("target not known when the draw is prepared (low {lo:?}, high {hi:?}; {} user SGPRs from {})", spec.user_sgprs, spec.user_base));
+                continue;
+            }
         };
         let off = target.wrapping_sub(addr) as i64;
-        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
+        if parts.iter().any(|p| p.0 == off) {
             continue;
         }
-        let Some(words) = code_slice(target) else { continue };
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) {
+            left_out(*pc, format!("target {target:#x} more than 2 GiB from the program"));
+            continue;
+        }
+        let Some(words) = code_slice(target) else {
+            left_out(*pc, format!("no program readable at the target {target:#x} (shader object size {:?})", crate::hle::libs::agc::shader_code_size(target)));
+            continue;
+        };
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
