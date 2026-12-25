@@ -260,12 +260,8 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
         return 0;
     };
     let end = if size == 0 {
-        maps.regions
-            .values()
-            .filter(|v| v.allocation == r.allocation)
-            .map(|r| r.end)
-            .max()
-            .unwrap_or(r.end)
+        // (Its records that follow one another from `a`: `view_end`.)
+        view_end(&maps, a, r.allocation, false).max(r.end)
     } else {
         let Some((_, e)) = bounds(a, size) else {
             return 0;
@@ -686,6 +682,23 @@ unsafe fn empty_view(a: usize, end: usize) {
     }
 }
 
+/// The end of the view that starts at `a` (of `allocation`): its records from `a` on, while they
+/// follow one another and are pieces of that allocation (mapped ones, when `mapped`; `VirtualProtect`
+/// and `Maps::split` cut one view or allocation into several). Never the furthest record anywhere with that
+/// allocation: a placeholder that an unmap left keeps the allocation of the view it replaced, so a
+/// new view mapped at that view's address shares its allocation with the placeholder's remains,
+/// and the views mapped into those remains lay between: the unmap of that one view took them all
+/// out with it, and the title's next read of their pages faulted (Madden 27 on macOS, 12-25).
+fn view_end(maps: &Maps, a: usize, allocation: usize, mapped: bool) -> usize {
+    let mut end = a;
+    for (&s, r) in maps.regions.range(a..) {
+        if s != end || r.allocation != allocation || (mapped && !r.mapped) {
+            break;
+        }
+        end = r.end;
+    }
+    end
+}
 pub unsafe fn UnmapViewOfFile2(
     _process: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
@@ -699,13 +712,7 @@ pub unsafe fn UnmapViewOfFile2(
     if a != s {
         return 0;
     }
-    r.end = maps
-        .regions
-        .values()
-        .filter(|v| v.allocation == r.allocation)
-        .map(|v| v.end)
-        .max()
-        .unwrap_or(r.end);
+    r.end = view_end(&maps, a, r.allocation, true);
     unsafe { empty_view(a, r.end) };
     if flags & MEM_PRESERVE_PLACEHOLDER != 0 {
         let p = unsafe {
@@ -1375,6 +1382,36 @@ mod tests {
             for a in [base, mid, tail] {
                 assert_eq!(VirtualFree(a as _, 0, MEM_RELEASE), 1);
             }
+            CloseHandle(section);
+        }
+    }
+
+    /// A placeholder an unmap left keeps the allocation of the view it replaced: a view mapped at
+    /// that address again shares it with the placeholder's remains, and its unmap must not take
+    /// out a view mapped into those remains (`view_end`).
+    #[test]
+    fn unmapping_a_view_leaves_the_views_past_it() {
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 8 * PAGE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let base = VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), 8 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null(), 0, || true) as usize;
+            assert_ne!(base, 0);
+            let map = |at: usize, len: usize| {
+                let v = MapViewOfFile3(section, GetCurrentProcess(), at as _, (at - base) as u64, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null(), 0);
+                assert_eq!(v.Value as usize, at);
+            };
+            let unmap = |at: usize| UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as _ }, MEM_PRESERVE_PLACEHOLDER);
+            map(base, 8 * PAGE);
+            assert_eq!(unmap(base), 1);
+            let later = base + 4 * PAGE;
+            map(later, 2 * PAGE);
+            *(later as *mut u32) = 0x5eed;
+            map(base, PAGE);
+            assert_eq!(unmap(base), 1);
+            assert!(!mapping_allows(base, false));
+            assert!(mapping_allows(later, true), "the view past it is still mapped");
+            assert_eq!(*(later as *const u32), 0x5eed);
+            assert_eq!(unmap(later), 1);
             CloseHandle(section);
         }
     }
