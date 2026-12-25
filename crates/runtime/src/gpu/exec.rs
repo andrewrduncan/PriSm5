@@ -21564,6 +21564,8 @@ impl Exec {
         if let Some(w) = &self.par_writes {
             w.lock().extend(&self.pending);
         }
+        // (Texture uploads handed to the helpers are committed first: `images::handed_wait`.)
+        super::images::handed_wait();
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), move |seq| {
@@ -29033,6 +29035,7 @@ impl Exec {
             } else {
                 (b.xq.0, b.xq.1)
             };
+            super::images::handed_wait();
             let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
@@ -33087,6 +33090,7 @@ pub fn status() -> String {
         + &super::images::scrub_status()
         + &super::images::stream_status()
         + &super::images::tex_census_line()
+        + &super::images::helpers_status()
         + &super::firsttex::status_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()

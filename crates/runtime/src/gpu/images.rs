@@ -6717,8 +6717,9 @@ type TexSteps = HashMap<(&'static str, u8, bool), [u64; 3]>;
 static TEX_STEPS: Mutex<[Option<TexSteps>; 2]> = Mutex::new([None, None]);
 /// `tune tex_census`, by thread class: [calls of `finish_refreshes`, its own uploads, ns in them,
 /// waits for other threads' uploads, ns in those, commits, ns waited for the cache's lock at a
-/// commit]; the window's and since the start.
-static TEX_OWN: [[[std::sync::atomic::AtomicU64; 7]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 7] }; 4] }; 2];
+/// commit, jobs handed to the helpers (`tune tex_helpers`), batches whose hand-over waited for a
+/// helper (`handed_wait`), ns of those waits]; the window's and since the start.
+static TEX_OWN: [[[std::sync::atomic::AtomicU64; 10]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 10] }; 4] }; 2];
 
 fn tex_census_note(step: &'static str, ns: u64, faults: u64) {
     let key = (step, hold_class() as u8, FRESH_STAGING.with(|c| c.get()));
@@ -6789,7 +6790,7 @@ fn tex_census_text(window: bool) -> String {
     let own: Vec<String> = (0..4)
         .filter_map(|c| {
             let x: Vec<u64> = TEX_OWN[w][c].iter().map(|a| if window { a.swap(0, Relaxed) } else { a.load(Relaxed) }).collect();
-            (x[0] + x[5] > 0).then(|| format!("{}: {} own uploads {:.1} ms, {} waits for others' {:.1} ms, {} commits waited {:.1} ms for the lock", CLASSES[c], x[1], x[2] as f64 / 1e6, x[3], x[4] as f64 / 1e6, x[5], x[6] as f64 / 1e6))
+            (x[0] + x[5] + x[8] > 0).then(|| format!("{}: {} own uploads {:.1} ms, {} waits for others' {:.1} ms, {} commits waited {:.1} ms for the lock, {} handed to the helpers, {} batches waited for them {:.1} ms", CLASSES[c], x[1], x[2] as f64 / 1e6, x[3], x[4] as f64 / 1e6, x[5], x[6] as f64 / 1e6, x[7], x[8], x[9] as f64 / 1e6))
         })
         .collect();
     let old = if window {
@@ -12051,6 +12052,150 @@ fn note_awaited(refreshing: &HashMap<ImageKey, std::sync::Arc<RefreshWait>>, key
     }
 }
 
+/// `tune tex_helpers` (N > 0): uploads left for after the lock go to N helper threads, which read,
+/// hash, untile and commit them (`run_refresh`, as the remap workers do); the thread that bound
+/// them goes on recording. Their copies land in the shared upload buffer (`record_batched`) that
+/// rides ahead of the next main-queue batch, and every batch's hand-over to the submitter first
+/// waits until all jobs handed so far are committed (`handed_wait`): the card never runs a batch
+/// before the uploads of the textures it binds, and no draw samples an image's old contents. A
+/// later binding of a texture not committed yet waits for THAT job (`refreshing`, `waits_for`).
+/// The jobs handed and not yet committed.
+static HANDED: Mutex<Vec<std::sync::Arc<RefreshWait>>> = Mutex::new(Vec::new());
+/// [jobs handed, run, failed, ns run].
+static HELPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn helper_sender() -> Option<&'static std::sync::mpsc::Sender<RefreshJob>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<RefreshJob>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        // (The count as first asked for; the switch itself stays live: 0 hands nothing over.)
+        let n = super::tune::tex_helpers().clamp(1, 16);
+        let (tx, rx) = std::sync::mpsc::channel::<RefreshJob>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for i in 0..n {
+            let rx = rx.clone();
+            // (A guest signal stack: untiling and hashing read guest memory.)
+            let r = crate::thread::spawn_host(&format!("gpu-tex-help{i}"), 8 << 20, Box::new(move || loop {
+                let job = match rx.lock().recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+                let wait = job.wait.clone();
+                let t0 = std::time::Instant::now();
+                let r = run_refresh(job);
+                HELPED[if r.is_ok() { 1 } else { 2 }].fetch_add(1, Relaxed);
+                HELPED[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                if let Err(e) = r {
+                    crate::warn!("images: a texture upload on a helper thread failed: {e}");
+                }
+                // (`run_refresh` marks it done on every road; once more for a panic-free
+                // early return that did not.)
+                *wait.done.lock() = true;
+                wait.cv.notify_all();
+            }));
+            if let Err(e) = r {
+                crate::warn!("images: texture helper thread {i} not started ({e}); uploads stay on the thread that binds them");
+                return None;
+            }
+        }
+        Some(tx)
+    })
+    .as_ref()
+}
+
+/// The jobs this thread runs itself: all of them with `tune tex_helpers` 0, else none (the rest
+/// are handed to the helpers, `HANDED`).
+fn hand_over(jobs: Vec<RefreshJob>) -> Vec<RefreshJob> {
+    if jobs.is_empty() || super::tune::tex_helpers() == 0 {
+        return jobs;
+    }
+    let Some(tx) = helper_sender() else { return jobs };
+    let mut own = Vec::new();
+    let mut g = HANDED.lock();
+    for job in jobs {
+        let w = job.wait.clone();
+        match tx.send(job) {
+            Ok(()) => {
+                g.push(w);
+                HELPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if super::tune::tex_census() {
+                    tex_own(7, 1);
+                }
+            }
+            Err(std::sync::mpsc::SendError(job)) => own.push(job),
+        }
+    }
+    own
+}
+
+/// Before a batch goes to the submitter: every upload handed to the helpers so far is committed
+/// (its copy recorded in the upload buffer that rides ahead of the batch). The jobs not done yet
+/// are waited for, one by one; none is passed over (a 5 s warning, then on, as `finish_refreshes`).
+pub fn handed_wait() {
+    if HANDED.lock().is_empty() {
+        return;
+    }
+    let pending: Vec<std::sync::Arc<RefreshWait>> = HANDED.lock().iter().filter(|w| !*w.done.lock()).cloned().collect();
+    if !pending.is_empty() {
+        let t0 = std::time::Instant::now();
+        for w in &pending {
+            let mut g = w.done.lock();
+            while !*g {
+                if w.cv.wait_for(&mut g, std::time::Duration::from_secs(5)).timed_out() && !*g {
+                    crate::warn!("images: a batch waited 5 s for a texture upload on a helper thread; going on");
+                    break;
+                }
+            }
+        }
+        if super::tune::tex_census() {
+            tex_own(8, 1);
+            tex_own(9, t0.elapsed().as_nanos() as u64);
+        }
+        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("waiting for {} texture uploads on helper threads", pending.len()));
+    }
+    // (Only those done go: one handed meanwhile is waited for by the next batch.)
+    HANDED.lock().retain(|w| !*w.done.lock());
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_hand_over_waits_for_every_upload_handed_and_keeps_none_done() {
+    use std::sync::Arc;
+    let (slow, quick) = (Arc::new(RefreshWait::default()), Arc::new(RefreshWait::default()));
+    *quick.done.lock() = true;
+    HANDED.lock().extend([slow.clone(), quick.clone()]);
+    let s2 = slow.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        *s2.done.lock() = true;
+        s2.cv.notify_all();
+    });
+    let t0 = std::time::Instant::now();
+    handed_wait();
+    // (The one not done was waited for, never passed over.)
+    assert!(*slow.done.lock() && t0.elapsed() >= std::time::Duration::from_millis(25));
+    assert!(!HANDED.lock().iter().any(|w| Arc::ptr_eq(w, &slow) || Arc::ptr_eq(w, &quick)));
+    t.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn without_helpers_the_binding_thread_keeps_its_uploads() {
+    // (`tune tex_helpers` is 0 by default: nothing is handed over.)
+    assert!(hand_over(Vec::new()).is_empty());
+    assert_eq!(super::tune::tex_helpers(), 0);
+}
+
+/// The helpers' status part ("" before any job).
+pub fn helpers_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: Vec<u64> = HELPED.iter().map(|a| a.load(Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    format!("    texture helpers (`tune tex_helpers`): {} uploads handed, {} run, {} failed, {:.0} ms on the helpers\n", v[0], v[1], v[2], v[3] as f64 / 1e6)
+}
+
 /// After the lock: this thread's deferred re-uploads (chosen and detiled
 /// outside it, recorded under it), then its waits for those of other
 /// threads whose textures it bound meanwhile; its own come first, so no two
@@ -12064,6 +12209,7 @@ pub fn finish_refreshes() -> Result<(), String> {
     let t_jobs = std::time::Instant::now();
     let n_jobs = jobs.len() as u64;
     let mut err = None;
+    let jobs = hand_over(jobs);
     for job in jobs {
         if let Err(e) = run_refresh(job) {
             err.get_or_insert(e);

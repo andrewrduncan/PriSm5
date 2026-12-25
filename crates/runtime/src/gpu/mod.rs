@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 269] = [
+    static ALL: [Tunable; 270] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -322,6 +322,7 @@ pub mod tune {
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -594,6 +595,16 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// Helper threads for texture uploads left for after the image cache's lock
+    /// (`images::hand_over`): they read, hash, untile and commit them while the thread that bound
+    /// them records on; each batch's hand-over waits for those not committed yet
+    /// (`images::handed_wait`). 0: none, the binding thread runs them itself. The count is taken
+    /// at the first hand-over; 0 again later stops handing over.
+    #[inline]
+    pub fn tex_helpers() -> u64 {
+        get(TEX_HELPERS)
     }
 
     /// Texture uploads' census (`images::tex_census_line`): per step of an upload (as the hitch
@@ -913,6 +924,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const TEX_CENSUS: usize = 267;
     const FIRST_TEX: usize = 268;
+    const TEX_HELPERS: usize = 269;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1537,6 +1549,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
+        assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
     }
 
