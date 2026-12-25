@@ -12023,6 +12023,57 @@ pub fn done_atomic_addr() -> u64 {
     &DONE_ATOMIC as *const AtomicU64 as u64
 }
 
+/// Batches begun and not handed over yet, by the flip they began at: (flip, count). A write recorded
+/// into one has no sequence yet (`resident::mib_back`'s rule 2).
+static OPEN_BATCHES: parking_lot::Mutex<std::collections::BTreeMap<u64, u32>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// `OPEN_BATCHES`' first flip + 1 (0: none open), read without the lock.
+static OLDEST_OPEN: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn open_began(flip: u64) {
+    let mut g = OPEN_BATCHES.lock();
+    *g.entry(flip).or_insert(0) += 1;
+    OLDEST_OPEN.store(g.keys().next().map_or(0, |f| f + 1), Ordering::SeqCst);
+}
+
+pub(super) fn open_ended(flip: u64) {
+    let mut g = OPEN_BATCHES.lock();
+    if let std::collections::btree_map::Entry::Occupied(mut e) = g.entry(flip) {
+        *e.get_mut() -= 1;
+        if *e.get() == 0 {
+            e.remove();
+        }
+    }
+    OLDEST_OPEN.store(g.keys().next().map_or(0, |f| f + 1), Ordering::SeqCst);
+}
+
+/// The flip the oldest batch still open (begun, not handed over) began at; None: none open.
+pub fn oldest_open_flip() -> Option<u64> {
+    OLDEST_OPEN.load(Ordering::SeqCst).checked_sub(1)
+}
+
+/// Whether a submitted, unfinished batch may write guest [a, a + n) (`INFLIGHT`: coarse, so true
+/// may be a neighbour's write).
+pub fn written_unfinished(a: u64, n: u64) -> bool {
+    INFLIGHT.may_overlap(&[(a, n)], done_seq())
+}
+
+#[test]
+fn open_batches_say_the_oldest_flip() {
+    // (Flips far past any a running test's batches use.)
+    let (a, b) = (u64::MAX / 2, u64::MAX / 2 + 5);
+    open_began(b);
+    open_began(a);
+    open_began(a);
+    assert!(oldest_open_flip().is_some_and(|f| f <= a));
+    open_ended(a);
+    assert!(oldest_open_flip().is_some_and(|f| f <= a), "one of two begun at a still open");
+    open_ended(a);
+    assert!(oldest_open_flip().is_some_and(|f| f <= b));
+    open_ended(b);
+    open_ended(b);
+    assert!(OPEN_BATCHES.lock().range(a..).next().is_none(), "an end without a begin changes nothing");
+}
+
 /// Highest completed batch sequence (all earlier ones completed too).
 pub fn completed_seq() -> u64 {
     done_seq()
@@ -16061,7 +16112,7 @@ fn pre_big_line() -> String {
         .take(12)
         .map(|((b, s), e)| {
             let whys: Vec<String> = super::precache::GONE_NAMES.iter().zip(&e[5..15]).filter(|&(_, &c)| c > 0).map(|(n, c)| format!("{n} {c}")).collect();
-            format!("{b:#x}+{s:#x} {:.1}/flip {:.1} MB/flip (repeated in the frame {}, first-in-frame unchanged {} / changed {}; why: {})", e[0] as f64 / flips, e[1] as f64 / flips / 1e6, e[2], e[3], e[4], whys.join(", "))
+            format!("{b:#x}+{s:#x} {:.1}/flip {:.1} MB/flip (repeated in the frame {}, first-in-frame unchanged {} / changed {}; why: {}; slot now: {})", e[0] as f64 / flips, e[1] as f64 / flips / 1e6, e[2], e[3], e[4], whys.join(", "), super::resident::slot_answer(*b, *s))
         })
         .collect();
     format!("    batch-start copies of 1 MiB or more ({:.1} MB/flip in {} ranges), the largest: {}\n", total as f64 / flips / 1e6, m.len(), parts.join("; "))
@@ -18625,6 +18676,8 @@ pub struct Exec {
     open_writes: std::sync::Arc<OpenWrites>,
     race_id: u64,
     race_name: std::sync::Arc<str>,
+    /// The flip its open batch began at, until handed over (`open_began`).
+    began: Option<u64>,
     /// Forwarded copies recorded into the batch being recorded (`gpu::forward`).
     forward_ids: Vec<u64>,
     /// The compute queue id in this executor's name (`gpu-acb<id>`; 0: none,
@@ -19960,6 +20013,8 @@ struct Closed {
     pre_on_c: bool,
     /// `SubmitSpec::pre_reads`.
     pre_reads: bool,
+    /// The flip it began at (`Exec::began`), ended when it is handed over.
+    began: Option<u64>,
 }
 
 /// Slot sequence of a batch closed but not yet submitted.
@@ -20474,6 +20529,7 @@ impl Exec {
                 open_writes: OpenWrites::listed(),
                 race_id: RACE_IDS.fetch_add(1, Ordering::Relaxed),
                 race_name: name.into(),
+                began: None,
                 forward_ids: Vec::new(),
                 alt_id,
                 compute_cp: name.starts_with("gpu-acb"),
@@ -20784,6 +20840,12 @@ impl Exec {
                 }
             }
         }
+        // (Open from here until handed over: `oldest_open_flip`. One begun and never handed over,
+        // dropped with nothing executed, ends now.)
+        if let Some(f) = self.began.replace(super::FRAMES.load(Ordering::Relaxed)) {
+            open_ended(f);
+        }
+        open_began(self.began.unwrap_or(0));
         self.ensure_slot();
         // The slot's previous batch must have been released before reuse: its
         // GPU work completed and the slot reset by its queue's releaser
@@ -21256,7 +21318,7 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads });
+            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), copied: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c, pre_reads, began: self.began.take() });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
@@ -21419,6 +21481,10 @@ impl Exec {
             for (a, n) in writes.iter() {
                 super::resident::slots_written(a, n);
             }
+        }
+        // (Handed over, its writes noted: no longer open.)
+        if let Some(f) = self.began.take() {
+            open_ended(f);
         }
         crate::cullread::note_submitted(seq, &writes);
         note_track_writes(seq, writes.iter());
@@ -28758,6 +28824,9 @@ impl Exec {
             super::precache::submitted(&b.shared, seq);
             super::resident::submitted(&b.res_pages, seq);
             INFLIGHT.note_ranges(seq, &b.writes);
+            if let Some(f) = b.began {
+                open_ended(f);
+            }
             crate::cullread::note_submitted(seq, &b.writes);
             note_track_writes(seq, b.writes.iter());
             drop(note_gate);
