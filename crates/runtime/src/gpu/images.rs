@@ -18551,8 +18551,10 @@ impl Images {
                     super::track::Why::Remap(rb, rl, op) => Some((rb, rl, op)),
                     _ => None,
                 };
-                // (A large one in order, as under the lock: no draw samples the image as it was.)
-                let background = !large && remap.is_some() && remap_background(n);
+                // (A large one in order, as under the lock: no draw samples the image as it was.
+                // With the texture helpers (`tune tex_helpers`) none goes to the remap workers
+                // either: the helpers run it and every batch waits for it, as for the rest.)
+                let background = !large && remap.is_some() && remap_background(n) && super::tune::tex_helpers() == 0;
                 let wait = std::sync::Arc::new(RefreshWait { background, ..Default::default() });
                 self.refreshing.insert(key, wait.clone());
                 REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
