@@ -3021,7 +3021,7 @@ pub fn reset_classes() {
     }
     OP_REFUSED.lock().clear();
     *STOP_PLACES.lock() = None;
-    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(DRAW_ORIGIN.iter()).chain(DRAW_ORIGIN_NS.iter().flatten()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
+    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(DRAW_ORIGIN.iter()).chain(DRAW_ORIGIN_NS.iter().flatten()).chain(super::exec::RELOAD_GPU_NO.iter()).chain(super::exec::RELOAD_CPU.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     CP_CLASSES_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3130,6 +3130,12 @@ pub fn classes_line() -> String {
         })
         .collect();
     s.push_str(&format!("    its draw packets per flip by origin, timed as the classes (waits apart): {}\n", dt.join("; ")));
+    {
+        use super::exec::{RELOAD_CPU, RELOAD_GPU_NO};
+        let g: Vec<String> = ["held or parallel recorder", "tune off / no front end 2", "homes", "refused by the image cache", "no mirror place", "no buffers", "recording failed", "done"].iter().zip(RELOAD_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+        let (ns, n) = (RELOAD_CPU[0].load(Ordering::Relaxed), RELOAD_CPU[1].load(Ordering::Relaxed));
+        s.push_str(&format!("    overwritten images' reloads in the command stream per flip: {}; on the CPU after a drain {:.2} a flip, {:.2} ms a flip ({:.0} us each)\n", g.join(", "), n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3));
+    }
     let mut places: Vec<(StopPlace, [u64; 3])> = STOP_PLACES.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
     let stops: u64 = places.iter().map(|p| p.1[0]).sum();
     places.sort_by_key(|p| std::cmp::Reverse(p.1[0]));

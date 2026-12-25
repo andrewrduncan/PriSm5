@@ -7768,6 +7768,13 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// fast clears, home write-backs, completion actions, promises, mirror
 /// mode's work, held, past a wait or segment stamps], then [parts checked,
 /// pure parts].
+/// Overwritten images' reloads in the command stream (`reload_on_gpu`), not done by [a held or
+/// parallel recorder, tune off or no front end 2, homes, `gpu_reloads` refused (placed, depth,
+/// layout, mapping...), no place in the mirror, no buffers, recording failed], [7] done.
+/// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
+pub static RELOAD_GPU_NO: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// Consecutive parts of one run in a fused group left apart (`seamless_replay`):
 /// [the earlier impure, the later impure, the later's leading barrier not
@@ -24047,10 +24054,20 @@ impl Exec {
     fn reload_on_gpu(&mut self, keys: &[super::images::ImageKey]) -> bool {
         // (A parallel recorder's earlier neighbours may still be recording uses of the image: it
         // stops at the drain, and the reload is done in order.)
-        if self.held || self.deferred || super::tune::image_reload_gpu() == 0 || !(super::fe2::on() || cfg!(gpu_metal)) || super::homes::any() {
-            return false;
+        let no = |k: usize| {
+            RELOAD_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        if self.held || self.deferred {
+            return no(0);
         }
-        let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
+        if super::tune::image_reload_gpu() == 0 || !(super::fe2::on() || cfg!(gpu_metal)) {
+            return no(1);
+        }
+        if super::homes::any() {
+            return no(2);
+        }
+        let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return no(3) };
         self.begin();
         if !self.recording {
             return false;
@@ -24069,13 +24086,13 @@ impl Exec {
             } else {
                 match self.fe2_place(r.base, r.size, false) {
                     Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
-                    _ => return false,
+                    _ => return no(4),
                 }
             }
             let (t, l) = r.buffer_sizes();
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
         }
-        let Some(bufs) = self.reload_buffers(need) else { return false };
+        let Some(bufs) = self.reload_buffers(need) else { return no(5) };
         self.begin();
         if !self.recording {
             return false;
@@ -24092,9 +24109,10 @@ impl Exec {
                     self.dyncache.cs_pipeline = pipe;
                     self.dyncache.pushed[1] = PushedSet::default();
                 }
-                Err(_) => return false,
+                Err(_) => return no(6),
             }
         }
+        RELOAD_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
         // Another queue's command processor uses the images as they are once their marks are gone:
         // what it submits then must follow this reload.
         match super::tune::image_reload_gpu() {
@@ -24163,7 +24181,10 @@ impl Exec {
         if self.stopped {
             return;
         }
+        let t = std::time::Instant::now();
         super::images::with(|im| im.reload_overwritten(keys));
+        RELOAD_CPU[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        RELOAD_CPU[1].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Copies blocks that GPU work stored through an uncompressed view into
