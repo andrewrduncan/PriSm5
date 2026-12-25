@@ -7975,9 +7975,10 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// layout, mapping...), no place in the mirror, no buffers, recording failed], [7] done; outside
 /// the mirror's span [8 tune 3, 9 gated on the mirror's write watch, 10 a resident shadow's merge
 /// failed, 11 not imported whole], [12] images reloaded from the import (of [7]),
-/// [13] outside the span with CPU writes of ours still to run (`Exec::cpu_writes_to_come`).
+/// [13] outside the span with a CPU write of ours still to run that reaches the image
+/// (`Exec::cpu_write_to_come_at`), [14] asked there while any CPU write was to come (not a refusal).
 /// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
-pub static RELOAD_GPU_NO: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+pub static RELOAD_GPU_NO: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `tune reload_check`: [images checked, of them differing from the source the card read beside
 /// the reload, bytes compared, bytes differing, not checkable, images whose source moved after
@@ -8180,8 +8181,9 @@ fn reload_check_due() -> bool {
 /// pipeline / regions, no mirror place, outside the mirror's span: tune image_reload_gpu 3, a
 /// resident shadow's merge failed, not imported whole], [7] done, [8] metadata read from the
 /// import (clears of [7]), [9] outside the span under a home (`tune clear_outside`),
-/// [10] there with CPU writes of ours still to run (`Exec::cpu_writes_to_come`).
-pub static CLEAR_GPU_NO: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// [10] there with a CPU write of ours still to run that reaches the metadata
+/// (`Exec::cpu_write_to_come_at`), [11] asked there while any CPU write was to come (not a refusal).
+pub static CLEAR_GPU_NO: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// `tune clear_outside` 2: one gate decided by its words, against the CPU's decision from the words
 /// read back after a drain (`images::read_clear_code`, the conditions the gate opened by): counted,
 /// the first differences named with their target, metadata and words.
@@ -13380,6 +13382,52 @@ pub(crate) fn gpu_written_pages(a: u64, n: u64) -> (u64, u64) {
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
 
+/// The guest ranges CPU writes of ours still to run will change, on any queue: (the batch they
+/// follow, address, bytes). A write of unknown reach is noted as reaching everything. Noted
+/// before that batch is handed over, as following `u64::MAX` until its number is known, so
+/// that no other queue finds the batch without them.
+static CPU_WRITES: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// The CPU will write `w` (None: unknown) after a batch about to be handed over; forgets the
+/// writes performed.
+fn open_cpu_write(w: Option<(u64, u64)>) {
+    let done = done_seq();
+    let (a, n) = w.unwrap_or((0, u64::MAX));
+    let mut g = CPU_WRITES.lock();
+    g.retain(|e| e.0 > done);
+    g.push((u64::MAX, a, n));
+}
+
+/// That batch is `seq`.
+fn cpu_write_follows(list: &mut [(u64, u64, u64)], seq: u64, w: Option<(u64, u64)>) {
+    let (a, n) = w.unwrap_or((0, u64::MAX));
+    if let Some(e) = list.iter_mut().find(|e| **e == (u64::MAX, a, n)) {
+        e.0 = seq;
+    }
+}
+
+/// Whether one of `list` later than `done` reaches into [a, a+n).
+fn cpu_write_hits(list: &[(u64, u64, u64)], done: u64, a: u64, n: u64) -> bool {
+    list.iter().any(|&(seq, b, m)| seq > done && b < a.saturating_add(n) && a < b.saturating_add(m))
+}
+
+#[test]
+fn only_a_cpu_write_to_come_that_reaches_the_range_refuses_a_read_of_it() {
+    let l = [(5, 0x1000, 0x100), (7, 0x3000, 8)];
+    assert!(cpu_write_hits(&l, 4, 0x10F0, 0x100), "to come, overlapping");
+    assert!(!cpu_write_hits(&l, 5, 0x10F0, 0x100), "performed");
+    assert!(!cpu_write_hits(&l, 4, 0x1100, 0x1F00), "between the two, touching both");
+    assert!(cpu_write_hits(&l, 6, 0x2F00, 0x101), "the later one's first byte");
+    assert!(cpu_write_hits(&[(9, 0, u64::MAX)], 8, 0x7F00_0000_0000, 4), "of unknown reach");
+    // Its batch not handed over yet: to come, whatever is done; then as its number says.
+    let mut l = [(u64::MAX, 0x1000, 8), (u64::MAX, 0x1000, 8)];
+    assert!(cpu_write_hits(&l, 1 << 40, 0x1000, 8));
+    cpu_write_follows(&mut l, 9, Some((0x1000, 8)));
+    assert_eq!(l, [(9, 0x1000, 8), (u64::MAX, 0x1000, 8)], "one write, one batch");
+    cpu_write_follows(&mut l, 10, Some((0x1000, 8)));
+    assert!(cpu_write_hits(&l, 9, 0x1000, 8) && !cpu_write_hits(&l, 10, 0x1000, 8));
+}
+
 /// Whether a deferred CP write into [a, a+n) has not happened yet, on any queue.
 pub(super) fn cp_write_pending(a: u64, n: u64) -> bool {
     CP_WRITES.latest(&[(a, n)]).is_some_and(|s| s > done_seq())
@@ -18495,6 +18543,8 @@ pub struct Exec {
     /// Of the recording batch's `actions`, those that only raise an interrupt
     /// (`raise_after_gpu`).
     raises: usize,
+    /// Of the recording batch's `actions`, the labels the CPU writes (`write_late_labels`).
+    cpu_labels: Vec<(u64, u64)>,
     cpu_dep_seq: u64,
     /// The recording batch's GPU-performed CP writes follow the deferred
     /// effects of this batch: it waits for them on the GPU (`order_after_cpu`).
@@ -20523,6 +20573,7 @@ impl Exec {
                 last_gpu_write_seq: 0,
                 cpu_action_seq: 0,
                 raises: 0,
+                cpu_labels: Vec::new(),
                 cpu_dep_seq: 0,
                 cpu_wait: 0,
                 barrier_wanted: false,
@@ -21631,6 +21682,9 @@ impl Exec {
         if has_actions {
             self.last_action_seq = seq;
         }
+        for w in self.cpu_labels.drain(..) {
+            cpu_write_follows(&mut CPU_WRITES.lock(), seq, Some(w));
+        }
         if from_cpu {
             self.cpu_action_seq = seq;
         }
@@ -21665,6 +21719,10 @@ impl Exec {
         hal::end(self.cmd()).ok();
         self.actions.clear();
         self.raises = 0;
+        // (Never handed over: its labels follow no batch, and nobody waits for them.)
+        for w in self.cpu_labels.drain(..) {
+            cpu_write_follows(&mut CPU_WRITES.lock(), 0, Some(w));
+        }
         self.late_labels.clear();
         self.passed_labels.clear();
         self.gpu_writes_open = false;
@@ -24501,7 +24559,9 @@ impl Exec {
                 if self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
                     return no(5);
                 }
-                if self.cpu_writes_to_come() {
+                let (hit, any) = self.cpu_write_to_come_at(g.meta, n);
+                CLEAR_GPU_NO[11].fetch_add(any as u64, Ordering::Relaxed);
+                if hit {
                     return no(10);
                 }
                 match span(g.meta, n) {
@@ -24644,6 +24704,16 @@ impl Exec {
         cpu_writes_pending(self.actions.len(), self.raises, self.cpu_action_seq.max(self.cpu_dep_seq), done_seq())
     }
 
+    /// Whether one of them reaches into [a, a+n), as (that, whether any is to come at all): the
+    /// recording batch's own count as reaching it, earlier batches' by their ranges (`CPU_WRITES`).
+    /// (A write-back the CPU stores is of front end 2's span only: not asked for ranges in it.)
+    fn cpu_write_to_come_at(&self, a: u64, n: u64) -> (bool, bool) {
+        if !self.cpu_writes_to_come() {
+            return (false, false);
+        }
+        (self.actions.len() > self.raises || cpu_write_hits(&CPU_WRITES.lock(), done_seq(), a, n), true)
+    }
+
     /// Where GPU work recorded now reads guest [base, base + size) without front end 2 (Metal):
     /// the import holding all of it, as (buffer, offset), where shader stores bound in place
     /// land. None, and the caller drains and reads on the CPU, when:
@@ -24653,8 +24723,8 @@ impl Exec {
     ///   (those that only raise an interrupt aside), or an earlier batch's not yet performed.
     ///   They land after this batch reads, and it would read the old bytes.
     /// Used by `clear_on_gpu`, `reload_on_gpu` and `gds_load`. (`gpu_cp_store`'s copies order
-    /// themselves after those writes instead.) (With front end 2 those two ask `cpu_writes_to_come`
-    /// themselves for what lies outside its span.)
+    /// themselves after those writes instead.) (With front end 2 the first two ask
+    /// `cpu_write_to_come_at` for what lies outside its span.)
     fn guest_import_place(&self, base: u64, size: u64) -> Option<(hal::Buffer, u64)> {
         if !cfg!(gpu_metal) || size == 0 || self.cpu_writes_to_come() || super::homes::overlaps(base, size) {
             return None;
@@ -25083,7 +25153,9 @@ impl Exec {
                 if self.resident.iter().any(|s| s.guest < r.base + r.size && r.base < s.guest + s.range) && (self.flush_resident(Some(&[(r.base, r.size)])).is_err() || self.stopped) {
                     return no(10);
                 }
-                if self.cpu_writes_to_come() {
+                let (hit, any) = self.cpu_write_to_come_at(r.base, r.size);
+                RELOAD_GPU_NO[14].fetch_add(any as u64, Ordering::Relaxed);
+                if hit {
                     return no(13);
                 }
                 match span(r.base, r.size) {
@@ -25903,7 +25975,13 @@ impl Exec {
             self.actions.push(f);
             self.raises += raise as usize;
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            if !raise {
+                open_cpu_write(write);
+            }
             self.submit_for("effect");
+            if !raise {
+                cpu_write_follows(&mut CPU_WRITES.lock(), self.last_seq, write);
+            }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
                 INFLIGHT.note(self.last_seq, w);
@@ -25919,12 +25997,16 @@ impl Exec {
             drop(note_gate);
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
+            if !raise {
+                open_cpu_write(write);
+            }
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             if writes_from_cpu(1, raise as usize, false) {
                 self.cpu_action_seq = seq;
+                cpu_write_follows(&mut CPU_WRITES.lock(), seq, write);
             }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
@@ -27011,6 +27093,8 @@ impl Exec {
             }
             // (Not by the GPU: by the CPU once the batch completed.)
             LATE_LABELS[2].fetch_add(1, Ordering::Relaxed);
+            open_cpu_write(Some((a, bytes as u64)));
+            self.cpu_labels.push((a, bytes as u64));
             self.actions.push(Box::new(move || {
                 unsafe {
                     match bytes {
