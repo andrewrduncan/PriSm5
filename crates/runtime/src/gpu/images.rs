@@ -5781,69 +5781,12 @@ static UPLOAD_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// waits for.
 struct Batched {
     pool: hal::CmdPool,
-    /// The open command buffer, its fence, what it reads, its bytes.
-    open: Option<(hal::CmdBuffer, hal::Fence, BatchedHeld, u64)>,
+    /// The open command buffer, its fence, the staging it reads, its bytes.
+    open: Option<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
     /// In flight: as `open`, and the main queue's batch it went first in (`uploads_for`; None: a
     /// submission of its own, done when its fence is).
-    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, BatchedHeld, u64, Option<u64>)>,
+    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
-}
-
-/// What a command buffer of batched uploads reads, let go of once it completed.
-#[derive(Default)]
-struct BatchedHeld {
-    /// Staging buffers of uploads.
-    staging: Vec<(hal::Buffer, hal::Memory)>,
-    /// Images copied to new memory (`swap_texture`), buried only then: the grave waits for the
-    /// batches submitted by a burial and for the recordings open at it, and knows nothing of this
-    /// command buffer, which is submitted only with a later batch.
-    images: Vec<HeldImage>,
-}
-
-struct HeldImage {
-    image: Evicted,
-    /// When the grave would have let it go had it been buried at once, and whether it did while
-    /// the copy out of it was still open (`HELD_IMAGES`).
-    buried_at_once: super::exec::QuietTicket,
-    counted: bool,
-}
-
-/// Images held for the copy out of them, and those among them the grave would have destroyed
-/// before that copy was even submitted.
-static HELD_IMAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// Buries `gone` once the uploads recorded by now are done: the open command buffer, or one
-/// submitted since, may copy from it or into it.
-fn bury_after_uploads(gone: Evicted) {
-    let mut g = BATCHED.lock();
-    let held = g.as_mut().and_then(|b| match b.open.as_mut() {
-        Some(o) => Some(&mut o.2),
-        None => b.inflight.back_mut().map(|x| &mut x.2),
-    });
-    match held {
-        Some(h) => {
-            HELD_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            h.images.push(HeldImage { image: gone, buried_at_once: super::exec::quiet_ticket(), counted: false });
-        }
-        None => super::exec::bury_images(vec![gone]),
-    }
-}
-
-/// At each pass of the grave's reaper: counts the held images it would have destroyed in that pass,
-/// the copy out of them not submitted (`HELD_IMAGES`).
-pub(super) fn count_held_images() {
-    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return;
-    }
-    // (Whoever has the uploads is recording or submitting some: the next pass looks again.)
-    let Some(mut g) = BATCHED.try_lock() else { return };
-    let Some(o) = g.as_mut().and_then(|b| b.open.as_mut()) else { return };
-    for h in o.2.images.iter_mut().filter(|h| !h.counted) {
-        if super::exec::quiet_done(&mut h.buried_at_once) {
-            h.counted = true;
-            HELD_IMAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
 }
 
 static BATCHED: Mutex<Option<Batched>> = Mutex::new(None);
@@ -5860,12 +5803,10 @@ const BATCHED_MAX_BYTES: u64 = 256 << 20;
 /// submitted at once (no batch submitted meanwhile: level loads).
 const BATCHED_OPEN_BYTES: u64 = 64 << 20;
 
-fn free_batched(held: BatchedHeld) {
-    for (buf, mem) in held.staging {
+fn free_batched(held: Vec<(hal::Buffer, hal::Memory)>) {
+    for (buf, mem) in held {
         staging_free(buf, mem);
     }
-    // (Batches that looked one up before it was copied may still read it: the grave waits for them.)
-    super::exec::bury_images(held.images.into_iter().map(|h| h.image).collect());
 }
 
 /// Staging buffers of CPU-detiled uploads kept mapped for reuse, by size
@@ -5992,6 +5933,8 @@ impl Batched {
                 }
                 free_batched(held);
                 hal::reset(cmd).ok();
+                // (Never submitted: nothing of it is waited for. The device is lost, so nothing buried is freed.)
+                UPLOADS_NUMBERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.spare.push((cmd, fence));
                 BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -6029,6 +5972,9 @@ impl Batched {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
             let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
+            // (Done, and with it every one opened before those still here.)
+            let left = self.inflight.len() as u64 + self.open.is_some() as u64;
+            UPLOADS_NUMBERED.fetch_max(UPLOADS_OPENED.load(std::sync::atomic::Ordering::SeqCst) - left, std::sync::atomic::Ordering::SeqCst);
             free_batched(held);
             {
                 hal::reset_fence(fence).ok();
@@ -6038,6 +5984,19 @@ impl Batched {
             BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Command buffers of batched uploads opened so far, and how many of them no longer need watching:
+/// each went first in a numbered batch's submission (`uploads_for`), which `exec::done_seq` tells
+/// the end of, or was submitted by itself and is done. An image dropped while one of the others
+/// names it (a copy out of it, an upload into it) must outlive that one (`exec::GraveView`): it
+/// is submitted only with a later batch.
+static UPLOADS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UPLOADS_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `UPLOADS_OPENED` and `UPLOADS_NUMBERED`.
+pub(super) fn upload_buffers() -> (u64, u64) {
+    (UPLOADS_OPENED.load(std::sync::atomic::Ordering::SeqCst), UPLOADS_NUMBERED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Records an upload (`f`) into the shared open command buffer; its staging
@@ -6059,12 +6018,13 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
             },
         };
         hal::begin(cmd, true).ok();
-        b.open = Some((cmd, fence, BatchedHeld::default(), 0));
+        b.open = Some((cmd, fence, Vec::new(), 0));
+        UPLOADS_OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
     f(o.0);
-    o.2.staging.extend(staging);
+    o.2.extend(staging);
     o.3 += bytes;
     BATCHED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if o.3 >= BATCHED_OPEN_BYTES {
@@ -6103,6 +6063,8 @@ pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
         hal::end(cmd).ok();
         super::exec::sent_unstamped();
         b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
+        // (`seq` was given out before this: whoever sees the store counts it among the submissions.)
+        UPLOADS_NUMBERED.store(UPLOADS_OPENED.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cmd
@@ -15942,12 +15904,12 @@ impl Images {
     /// that is known of it kept: the new image. The copy goes with the batched uploads, after those
     /// recorded before it and ahead of the next batch submitted, so whatever looks the texture up
     /// from now on finds the new image filled; batches that looked it up before read the old one,
-    /// which nothing writes any more, and it is destroyed once they and the copy are done. None: no such memory
+    /// which nothing writes any more, and it is destroyed once they are done. None: no such memory
     /// was had, it stays as it was.
     fn swap_texture(&mut self, key: ImageKey, out: bool) -> Result<Option<hal::Image>, String> {
         let _texture = TextureAlloc::new();
         let (image, mem, bytes) = self.create_in_mode(key, out, if out { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Texture })?;
-        let unused = |image, mem| bury_after_uploads(Evicted { image, mem, views: Vec::new(), bytes });
+        let unused = |image, mem| super::exec::bury_copied(Evicted { image, mem, views: Vec::new(), bytes });
         if <hal::B as hal::Backend>::in_system(&mem) != out {
             unused(image, mem);
             return Ok(None);
@@ -15982,8 +15944,7 @@ impl Images {
         self.last_note = None;
         self.note_gen += 1;
         NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
-        // (Not at once: the copy out of it waits for the next batch's submission.)
-        bury_after_uploads(gone);
+        super::exec::bury_copied(gone);
         Ok(Some(image))
     }
 
@@ -15995,9 +15956,9 @@ impl Images {
         let here = |gpu: bool| used_last_flip(self.map.values().filter(|i| i.gpu_written == gpu && <hal::B as hal::Backend>::in_system(&i.mem)).map(|i| (i.bytes, i.used.get())), frame);
         let (t, g) = (here(false), here(true));
         format!(
-            "    in system memory, used in the last flip: textures {} ({} MiB), images the GPU writes {} ({} MiB); textures copied back to video memory (`tune textures_back` {}) {} ({} MiB), not now for other work on them {}, for want of room {}, to system memory again {}; old images held for the copy out of them {}, {} of them past the grave before that copy was submitted\n",
+            "    in system memory, used in the last flip: textures {} ({} MiB), images the GPU writes {} ({} MiB); textures copied back to video memory (`tune textures_back` {}) {} ({} MiB), not now for other work on them {}, for want of room {}, to system memory again {}; dropped images kept until uploads recorded before were done, no batch needing them any more {}, {} of them with a copy out of them among those uploads\n",
             t.0, t.1 >> 20, g.0, g.1 >> 20, super::tune::textures_back(), n(0), n(1) >> 20, n(2), n(3), n(4),
-            HELD_IMAGES[0].load(std::sync::atomic::Ordering::Relaxed), HELD_IMAGES[1].load(std::sync::atomic::Ordering::Relaxed)
+            super::exec::HELD_FOR_UPLOADS[0].load(std::sync::atomic::Ordering::Relaxed), super::exec::HELD_FOR_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed)
         )
     }
 
