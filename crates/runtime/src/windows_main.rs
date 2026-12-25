@@ -1114,7 +1114,9 @@ This happens when other software takes that range. Restart the PC and try again.
     if cfg.compile_bench.is_some() || cfg.precompile_all.is_some() {
         gpu::fe2::specs_as_hosted();
     } else if cfg.pb_check.is_none() {
-        // After an update: what the version before loaded, translated again ahead.
+        // The last sessions' pipelines made ahead (as the Linux main does), and after an
+        // update what the version before loaded.
+        gpu::precompile::pipelines_ahead();
         gpu::precompile::old_list_ahead();
     }
     if let Some(a) = &cfg.compile_bench {
