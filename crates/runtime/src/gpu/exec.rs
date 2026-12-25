@@ -15052,8 +15052,8 @@ pub(super) fn slot_mem_note(bytes: i64) {
 }
 
 impl Slot {
-    /// Gives the blocks of the batch-start copies' supply its batch held back (`copysupply`): its
-    /// fence has passed, or the batch was never submitted.
+    /// Gives the blocks of the batch-start copies' supply its batch held back (`copysupply`): a batch
+    /// never submitted (a submitted one's went to `copysupply::retire`, back once it is done).
     fn give_blocks(&mut self) {
         for r in self.pre_blocks.drain(..) {
             super::copysupply::give(r);
@@ -21212,6 +21212,8 @@ impl Exec {
         }
         (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
         self.slots[i].seq = seq;
+        // (Its blocks of the batch-start copies' supply go back once this batch is done.)
+        super::copysupply::retire(self.slots[i].on_c, seq, &mut self.slots[i].pre_blocks);
         self.open_gen.none_left();
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
@@ -28527,6 +28529,7 @@ impl Exec {
                 l.push_back((seq, cpu_wait));
             }
             self.slots[b.slot].seq = seq;
+            super::copysupply::retire(self.slots[b.slot].on_c, seq, &mut self.slots[b.slot].pre_blocks);
             if let Some(id) = fb_id {
                 super::fe2::fallback_pushed(id, seq);
                 self.cpu_action_seq = self.cpu_action_seq.max(seq);

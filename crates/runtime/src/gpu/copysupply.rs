@@ -1,6 +1,8 @@
 //! One supply of video memory for batch-start copies (`tune copy_blocks`): pieces of `PIECE` bytes of
-//! which a batch takes blocks as its copies need them (`Exec::pre_block`), given back once its slot's
-//! fence has passed (or its batch is discarded). In place of a segment per batch slot, each grown to
+//! which a batch takes blocks as its copies need them (`Exec::pre_block`), given back once its batch
+//! is done on the GPU (`retire`, its timeline value; or at once when it is discarded unsubmitted).
+//! (Until the evo pair of 2026-12-25 they went back only when the slot was used again: ~95 slots
+//! kept finished batches' blocks, the supply was full at its cap and 622,599 copies were refused.) In place of a segment per batch slot, each grown to
 //! the largest batch it held: NBA's 91 slots held 1,312 MiB so on the PC (2026-12-25), the batches
 //! using under 128 KiB nearly all. A copy finds room or is not made (the batch reads in place, as
 //! with a full segment): never a wait or an allocation while recording. Pieces are made at a batch's
@@ -24,6 +26,9 @@ struct Piece {
 }
 
 static PIECES: Mutex<Vec<Piece>> = Mutex::new(Vec::new());
+/// Blocks of submitted batches: (on the compute timeline, the batch's value there, the block); given
+/// back once the timeline has reached it (`reclaim`). Lock order: `PIECES`, then this.
+static RETIRED: Mutex<Vec<(bool, u64, Range)>> = Mutex::new(Vec::new());
 /// More room is wanted (set by a take, cleared by `top_up`).
 static LOW: AtomicBool = AtomicBool::new(true);
 /// [pieces, bytes in use, the most in use, blocks taken, copies refused for want of room, pieces
@@ -49,8 +54,16 @@ fn most_pieces() -> u64 {
 
 /// At a batch's submission (no recording waits on it): a piece more when the room ran low.
 pub(super) fn top_up() {
-    if !on() || !LOW.swap(false, Relaxed) || COUNTS[0].load(Relaxed) >= most_pieces() {
+    if !on() || !LOW.swap(false, Relaxed) {
         return;
+    }
+    // (Room back from batches done first: a piece only if that leaves it low.)
+    {
+        let mut g = PIECES.lock();
+        reclaim(&mut g, timeline_done);
+        if g.iter().map(|p| p.room.free()).sum::<u64>() >= PIECE / 4 || COUNTS[0].load(Relaxed) >= most_pieces() {
+            return;
+        }
     }
     match hal::device_buffer(PIECE, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX) {
         Ok((buf, mem)) => {
@@ -65,11 +78,48 @@ pub(super) fn top_up() {
     }
 }
 
+/// A submitted batch's blocks (`ranges`, emptied): given back once its timeline value `seq` (on the
+/// compute timeline: `compute`) is reached.
+pub(super) fn retire(compute: bool, seq: u64, ranges: &mut Vec<Range>) {
+    if ranges.is_empty() {
+        return;
+    }
+    RETIRED.lock().extend(ranges.drain(..).map(|r| (compute, seq, r)));
+}
+
+/// Gives back the retired blocks whose batches are done (`done`: whether a timeline has reached a
+/// value); how many.
+fn reclaim(g: &mut [Piece], done: impl Fn(bool, u64) -> bool) -> usize {
+    let mut r = RETIRED.lock();
+    let before = r.len();
+    r.retain(|&(c, seq, x)| {
+        if done(c, seq) {
+            g[x.piece].room.give(x.at, x.size);
+            COUNTS[1].fetch_sub(x.size, Relaxed);
+            false
+        } else {
+            true
+        }
+    });
+    before - r.len()
+}
+
+/// Whether the batches' (`compute`: the compute queue's) timeline has reached `seq`.
+fn timeline_done(compute: bool, seq: u64) -> bool {
+    let tl = hal::timelines();
+    let line = if compute { tl.compute.unwrap_or(tl.batches) } else { tl.batches };
+    hal::timeline_value(line) >= seq
+}
+
 /// `size` bytes for a batch's copies: the piece's buffer and the range; None: no room now (the copy
 /// is not made; a piece more is wanted).
 pub(super) fn take(size: u64) -> Option<(hal::Buffer, Range)> {
     let mut g = PIECES.lock();
-    let got = g.iter_mut().enumerate().find_map(|(i, p)| p.room.take(size).map(|r| (i, r)));
+    let mut got = g.iter_mut().enumerate().find_map(|(i, p)| p.room.take(size).map(|r| (i, r)));
+    // (No room: the blocks of batches done since go back first; the timelines are read only then.)
+    if got.is_none() && reclaim(&mut g, timeline_done) > 0 {
+        got = g.iter_mut().enumerate().find_map(|(i, p)| p.room.take(size).map(|r| (i, r)));
+    }
     // (Under a quarter of a piece left after it: the next submission makes one.)
     let left: u64 = g.iter().map(|p| p.room.free()).sum();
     if left < PIECE / 4 {
@@ -126,6 +176,23 @@ mod tests {
         assert_eq!(r.take(PIECE), Some((0, PIECE)));
         assert_eq!(r.take(1), None);
     }
+    #[test]
+    fn a_retired_block_comes_back_once_its_batch_is_done_not_before() {
+        let mut g = vec![Piece { buf: hal::Buffer::default(), mem: hal::Memory::default(), room: Room::stepped(PIECE, STEP) }];
+        let (at, n) = g[0].room.take(BLOCK).unwrap();
+        COUNTS[1].fetch_add(n, Relaxed);
+        let mut v = vec![Range { piece: 0, at, size: n }];
+        // (A test timeline value no real batch reaches, so the other tests' blocks stay out of it.)
+        const SEQ: u64 = u64::MAX - 7;
+        retire(true, SEQ, &mut v);
+        assert!(v.is_empty());
+        let mine = |c: bool, s: u64| c && s == SEQ;
+        assert_eq!(reclaim(&mut g, |c, s| mine(c, s) && false), 0);
+        assert_eq!(g[0].room.free(), PIECE - n);
+        assert_eq!(reclaim(&mut g, |c, s| mine(c, s)), 1);
+        assert_eq!(g[0].room.free(), PIECE);
+    }
+
     #[test]
     fn a_copy_without_room_is_refused_at_once_and_asks_for_a_piece() {
         // (No piece made: the supply is empty in tests unless a batch made one.)
