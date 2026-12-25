@@ -2803,7 +2803,7 @@ thread_local! {
     /// What the batches unfinished right after it write (`DS_MDI_PROBE=1` only: a copy). At the
     /// consumer the ring has waited for the label, so those batches are done by then and the live
     /// log no longer holds them.
-    static LABEL_WRITES: std::cell::RefCell<super::ranges::Ranges> = std::cell::RefCell::new(super::ranges::Ranges::default());
+    static SUBMIT_WRITES: std::cell::RefCell<super::ranges::Ranges> = std::cell::RefCell::new(super::ranges::Ranges::default());
 }
 
 /// Counts a label-forced submit (one before it whose consumer never came: `Nothing`).
@@ -2816,7 +2816,7 @@ fn label_submitted_with(writes: impl FnOnce() -> Option<super::ranges::Ranges>) 
     if AFTER_LABEL.with(|a| a.replace(true)) {
         LABEL_NEXT[LabelNext::Nothing as usize][0].fetch_add(1, Ordering::Relaxed);
     }
-    LABEL_WRITES.with(|w| *w.borrow_mut() = writes().unwrap_or_default());
+    SUBMIT_WRITES.with(|w| *w.borrow_mut() = writes().unwrap_or_default());
 }
 
 /// The consumer kind of a packet, if it is one.
@@ -2833,14 +2833,14 @@ fn label_consumer(opcode: u32) -> Option<LabelNext> {
 
 /// Whether a packet after a label-forced submit is its consumer: then counted, with `reads` (the
 /// range the CPU reads for it, if any) checked against what the batches unfinished at the submit
-/// write (`LABEL_WRITES`, with the probe on; else every one counts as not reading them).
+/// write (`SUBMIT_WRITES`, with the probe on; else every one counts as not reading them).
 fn after_label(opcode: u32, reads: impl FnOnce() -> Option<(u64, u64)>) {
     if !AFTER_LABEL.with(|a| a.get()) {
         return;
     }
     let Some(k) = label_consumer(opcode) else { return };
     AFTER_LABEL.with(|a| a.set(false));
-    let pending = reads().is_some_and(|(a, n)| LABEL_WRITES.with(|w| w.borrow().overlaps(a, n)));
+    let pending = reads().is_some_and(|(a, n)| SUBMIT_WRITES.with(|w| w.borrow().overlaps(a, n)));
     LABEL_NEXT[k as usize][pending as usize].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -2975,12 +2975,6 @@ pub fn mdi_probe_programs() -> String {
     v.iter().take(16).map(|(a, n)| format!("vertex {:#x} pixel {:#x} {:.1} %", a[0], a[1], **n as f64 * 100.0 / all.max(1) as f64)).collect::<Vec<_>>().join(", ")
 }
 
-/// The next command after a label-forced submit: counted when its arguments come from memory.
-fn after_label(opcode: u32) {
-    if AFTER_LABEL.with(|a| a.replace(false)) && matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI | op::DISPATCH_INDIRECT) {
-        LABEL_SUBMITS[1].fetch_add(1, Ordering::Relaxed);
-    }
-}
 /// Waits passed on a GPU queue's write that ended no copy-cache epoch
 /// (`Cp::last_wait_gpu`).
 pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
