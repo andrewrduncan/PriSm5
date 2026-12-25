@@ -4146,6 +4146,7 @@ impl Exec {
                 super::texture_ranges_into(p, &mut textures);
             }
             super::note_block_pass_reads(&self.name, "draw ps", ps.as_ref().map_or(vs.addr, |p| p.addr), &textures);
+            super::note_single_reads(&textures);
             let waited = self.sync_textures(&textures, SYNC_DRAW_TEXTURES);
             self.tex_scratch = textures;
             if waited && expect.is_some() {
