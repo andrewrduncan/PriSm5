@@ -12590,6 +12590,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         }
     });
     let asked = holds_on().then(std::time::Instant::now);
+    let ft_asked = super::firsttex::start();
     let requested = super::timeline::mark();
     let mut g = if holder_trace() {
         match IMAGES.try_lock_for(std::time::Duration::from_millis(1)) {
@@ -12603,6 +12604,9 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         super::lockstat::IMAGE_CACHE.lock(&IMAGES)
     };
     let timing = CacheTiming::acquired(requested);
+    if let Some(a) = ft_asked {
+        super::firsttex::lock_wait(a.elapsed().as_nanos() as u64);
+    }
     if holder_trace() {
         let l = std::panic::Location::caller();
         *HOLDER_AT.lock() = (crate::log::thread_name(), l.file(), l.line());
@@ -13007,6 +13011,9 @@ impl Images {
                 UPLOAD_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
                 let r = hal::wait_fence_done(fence, 10_000_000_000);
+                if super::firsttex::on() {
+                    super::firsttex::step_ns(super::firsttex::Step::ReapWait, t0.elapsed().as_nanos() as u64);
+                }
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("earlier texture uploads ({} in flight, {} MiB)", self.inflight.len(), bytes >> 20));
                 if let Err(e) = r {
                     if super::exec::lose_device() {
@@ -16262,6 +16269,7 @@ impl Images {
         }
         let ts = timed();
         let t_first = std::time::Instant::now();
+        let _first = super::firsttex::on().then(super::firsttex::First::new);
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
         if storage && self.only_gpu_zeros(&key, t) {
@@ -16305,7 +16313,9 @@ impl Images {
         let t_up = std::time::Instant::now();
         let uploaded = {
             UPLOAD_STORAGE.with(|c| c.set(storage));
+            let ft = super::firsttex::start();
             let r = self.upload(image, key, t);
+            super::firsttex::end(super::firsttex::Step::Upload, ft);
             UPLOAD_STORAGE.with(|c| c.set(false));
             note_step(3, ts);
             r
@@ -16333,14 +16343,18 @@ impl Images {
         let _ = frame;
         // CPU writes to the source re-upload it (write tracking).
         let ts = timed();
+        let ft = super::firsttex::start();
         let region = source.and_then(|(b, n)| super::track::watch(b, n));
+        super::firsttex::end(super::firsttex::Step::Watch, ft);
         note_step(4, ts);
         if source.is_some() && region.is_none() {
             self.report(format!("texture {:#x} is not write-tracked (read-only or unmapped pages): later CPU updates are not seen", t.base));
         }
         let ts = timed();
         let t_watched = std::time::Instant::now();
+        let ft = super::firsttex::start();
         let hashes = source.map(|(b, n)| all_hashes(b, n)).unwrap_or([0; SLICES]);
+        super::firsttex::end(super::firsttex::Step::Hash, ft);
         note_step(5, ts);
         // First uploads of 30 ms or more: where their time went (diagnosis; the upload's own
         // line, `images: GPU-detiled upload of` or `images: upload of`, splits its part).
@@ -20288,7 +20302,12 @@ impl Images {
         };
         let v = {
             use hal::Backend;
-            hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
+            {
+                let ft = super::firsttex::start();
+                let v = hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"));
+                super::firsttex::end(super::firsttex::Step::View, ft);
+                v?
+            }
         };
         img.views.insert(vkey, v);
         if (no_top || min_lod != 0) && !hal::caps().view_min_lod {

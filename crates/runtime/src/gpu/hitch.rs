@@ -465,6 +465,7 @@ pub fn flip(n: u64, us: u64) {
         return;
     }
     let d = us - prev;
+    super::firsttex::flip(n, d);
     let median = {
         let mut v: Vec<u32> = s.recent.iter().copied().collect();
         v.sort_unstable();
