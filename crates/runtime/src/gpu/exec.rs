@@ -23982,14 +23982,20 @@ impl Exec {
                 }
                 let stored = super::tune::store_arrays() && p.tr.plan.resources.get(i).is_some_and(|x| x.written);
                 if let Some(old) = stored.then(|| super::images::store_to_grow(&k)).flatten() {
+                    let t0 = std::time::Instant::now();
                     self.end_rendering();
                     self.flush_for("array growth");
                     if self.stopped {
                         return;
                     }
+                    let waited = t0.elapsed().as_nanos() as u64;
                     if let Err(e) = super::images::with(|im| im.grow_stored(t, old, super::FRAMES.load(Ordering::Relaxed))) {
                         self.report(format!("images: growing stored array {:#x}: {e}", k.base));
                     }
+                    let all = t0.elapsed().as_nanos() as u64;
+                    super::images::ARRAY_GROW_NS[0].fetch_add(all, Ordering::Relaxed);
+                    super::images::ARRAY_GROW_NS[1].fetch_max(all, Ordering::Relaxed);
+                    super::images::ARRAY_GROW_NS[2].fetch_add(waited, Ordering::Relaxed);
                     continue;
                 }
                 let fam = super::images::Images::depth_family(k.format);
