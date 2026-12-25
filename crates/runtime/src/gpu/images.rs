@@ -2151,12 +2151,30 @@ pub fn take_nan_census_request() -> bool {
 
 /// NaN components per channel of a float format's texels (`first_upload_float_check`).
 fn channel_nan_counts(f: ash::vk::Format, bytes: &[u8]) -> Vec<u64> {
-    channel_nan_inf_counts(f, bytes).0
+    channel_nan_inf_counts(f, bytes).0 .0
 }
 
 /// NaN and infinite components per channel of a float image's texels (empty
 /// for other formats).
-fn channel_nan_inf_counts(f: ash::vk::Format, bytes: &[u8]) -> (Vec<u64>, Vec<u64>) {
+/// NaN and infinite components per channel of float texels `bytes` of format `f`, and the first
+/// texel (by index) that holds either.
+fn channel_nan_inf_counts(f: ash::vk::Format, bytes: &[u8]) -> ((Vec<u64>, Vec<u64>), Option<usize>) {
+    if f == ash::vk::Format::B10G11R11_UFLOAT_PACK32 {
+        // (R: bits 0-10, G: 11-21, each 5 exponent bits over 6 mantissa bits; B: 22-31, 5 over 5.)
+        let (mut nans, mut infs, mut first) = (vec![0u64; 3], vec![0u64; 3], None);
+        for (i, t) in bytes.chunks_exact(4).enumerate() {
+            let w = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+            for (c, (shift, mant)) in [(0u32, 6u32), (11, 6), (22, 5)].into_iter().enumerate() {
+                let v = w >> shift;
+                let (m, e) = (v & ((1 << mant) - 1), v >> mant & 0x1f);
+                if e == 0x1f {
+                    if m != 0 { nans[c] += 1 } else { infs[c] += 1 }
+                    first.get_or_insert(i);
+                }
+            }
+        }
+        return ((nans, infs), first);
+    }
     let (bytes_per, channels) = match f {
         ash::vk::Format::R16_SFLOAT => (2, 1),
         ash::vk::Format::R16G16_SFLOAT => (2, 2),
@@ -2164,11 +2182,12 @@ fn channel_nan_inf_counts(f: ash::vk::Format, bytes: &[u8]) -> (Vec<u64>, Vec<u6
         ash::vk::Format::R32_SFLOAT => (4, 1),
         ash::vk::Format::R32G32_SFLOAT => (4, 2),
         ash::vk::Format::R32G32B32A32_SFLOAT => (4, 4),
-        _ => return (Vec::new(), Vec::new()),
+        _ => return ((Vec::new(), Vec::new()), None),
     };
     let mut nans = vec![0u64; channels];
     let mut infs = vec![0u64; channels];
-    for texel in bytes.chunks_exact(bytes_per * channels) {
+    let mut first = None;
+    for (i, texel) in bytes.chunks_exact(bytes_per * channels).enumerate() {
         for c in 0..channels {
             let v = &texel[c * bytes_per..(c + 1) * bytes_per];
             let (nan, inf) = if bytes_per == 2 {
@@ -2180,9 +2199,26 @@ fn channel_nan_inf_counts(f: ash::vk::Format, bytes: &[u8]) -> (Vec<u64>, Vec<u6
             };
             nans[c] += nan as u64;
             infs[c] += inf as u64;
+            if nan || inf {
+                first.get_or_insert(i);
+            }
         }
     }
-    (nans, infs)
+    ((nans, infs), first)
+}
+
+#[test]
+fn packed_float_targets_count_their_nan_and_infinities_per_channel() {
+    let f = ash::vk::Format::B10G11R11_UFLOAT_PACK32;
+    // 1.0 in every channel (exponent 15), then R infinite, G NaN, B infinite.
+    let one = 15 << 6 | (15 << 6) << 11 | (15 << 5) << 22;
+    let odd = 0x1f << 6 | (0x1f << 6 | 1) << 11 | (0x1f << 5) << 22;
+    let bytes: Vec<u8> = [one, one, odd].iter().flat_map(|w: &u32| w.to_le_bytes()).collect();
+    let ((nan, inf), first) = channel_nan_inf_counts(f, &bytes);
+    assert_eq!((nan, inf, first), (vec![0, 1, 0], vec![1, 0, 1], Some(2)));
+    // Half floats: the first texel holding either, by index.
+    let h: Vec<u8> = [0x3c00u16, 0, 0, 0, 0x3c00, 0x7e00, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(channel_nan_inf_counts(ash::vk::Format::R16G16B16A16_SFLOAT, &h), ((vec![0, 1, 0, 0], vec![0; 4]), Some(1)));
 }
 
 pub fn elem_log2(fmt: u16) -> Option<u32> {
@@ -12221,7 +12257,7 @@ impl Images {
             .filter(|i| {
                 matches!(
                     i.key.format,
-                    hal::Format::R16G16B16A16_SFLOAT | hal::Format::R16G16_SFLOAT | hal::Format::R16_SFLOAT | hal::Format::R32G32B32A32_SFLOAT | hal::Format::R32G32_SFLOAT | hal::Format::R32_SFLOAT
+                    hal::Format::R16G16B16A16_SFLOAT | hal::Format::R16G16_SFLOAT | hal::Format::R16_SFLOAT | hal::Format::R32G32B32A32_SFLOAT | hal::Format::R32G32_SFLOAT | hal::Format::R32_SFLOAT | hal::Format::B10G11R11_UFLOAT_PACK32
                 )
             })
             .map(|i| (i.image, i.key, i.writer))
@@ -12229,11 +12265,15 @@ impl Images {
         imgs.sort_by_key(|(_, k, _)| (k.base, k.width, k.height));
         let mut found: Vec<(u64, String)> = Vec::new();
         let (mut looked, mut skipped, mut total) = (0usize, 0usize, 0u64);
+        // `DS_NAN_CENSUS_MIB`: the largest image looked at (32 MiB by default; a 4K render
+        // target of four half floats is 64).
+        static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let most = *MIB.get_or_init(|| std::env::var("DS_NAN_CENSUS_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(32)) << 20;
         for (image, k, writer) in imgs {
             let bpp = texel_bytes(k.format) as u64;
             let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
             let size = bpp * k.width as u64 * k.height as u64 * (layers * depth) as u64;
-            if size == 0 || size > 32 << 20 || total + size > 1 << 30 {
+            if size == 0 || size > most || total + size > 1 << 30 {
                 skipped += 1;
                 continue;
             }
@@ -12255,13 +12295,15 @@ impl Images {
             });
             // SAFETY: the host-visible staging buffer of `size` bytes the copy above filled.
             let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
-            let (per, inf) = channel_nan_inf_counts(ash::vk::Format::from_raw(k.format.as_raw()), raw);
+            let ((per, inf), first) = channel_nan_inf_counts(ash::vk::Format::from_raw(k.format.as_raw()), raw);
+            let plane = (k.width as usize * k.height as usize).max(1);
+            let at = first.map_or(String::new(), |i| format!(", the first at ({}, {}) of layer {}", i % plane % k.width.max(1) as usize, i % plane / k.width.max(1) as usize, i / plane));
             let n: u64 = per.iter().sum::<u64>() + inf.iter().sum::<u64>();
             if n > 0 {
                 found.push((
                     n,
                     format!(
-                        "{:#x} {}x{}x{}{} {:?}: NaN per channel {per:?}, infinite per channel {inf:?} of {} texels (last writer shader {writer:#x})",
+                        "{:#x} {}x{}x{}{} {:?}: NaN per channel {per:?}, infinite per channel {inf:?} of {} texels{at} (last writer shader {writer:#x})",
                         k.base,
                         k.width,
                         k.height,
@@ -12274,7 +12316,7 @@ impl Images {
             }
         }
         found.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut out = vec![format!("NaN census: {} of {looked} GPU-written float images hold NaN or infinities ({skipped} not looked at: over 32 MiB or the 1 GiB total)", found.len())];
+        let mut out = vec![format!("NaN census: {} of {looked} GPU-written float images hold NaN or infinities ({skipped} not looked at: over {} MiB or the 1 GiB total)", found.len(), most >> 20)];
         out.extend(found.into_iter().take(40).map(|f| f.1));
         out
     }
