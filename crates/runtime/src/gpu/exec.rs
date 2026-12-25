@@ -10809,9 +10809,65 @@ fn shadow_max() -> u64 {
     SHADOW_BYTES.min(slot_seg_cap()).max(SHADOW_INIT)
 }
 
-/// The largest shadow space of a slot of the executor `name` (`shadow_bytes` for `gpu-gfx`).
-fn shadow_max_of(name: &str) -> u64 {
+/// `DS_SHADOW_LARGE=1` (diagnosis, default off): `tune shadow_max` may be raised to 56 MiB, and a
+/// slot of a command processor's own executor (not of the graphics recording threads) may grow its
+/// shadow space to 128 MiB, a working and a pristine copy of that. For a list of tens of MiB that
+/// one program writes and later ones of the same queue read, all across PCIe today: what does it
+/// cost from video memory, its copies beside it? Costs up to 128 MiB of video memory a slot.
+pub(super) fn shadow_large() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SHADOW_LARGE").ok().as_deref() == Some("1"))
+}
+
+/// The largest shadow space of a slot of the executor `name` (`shadow_bytes` for `gpu-gfx`;
+/// `large`: `shadow_large`).
+fn shadow_space(name: &str, large: bool) -> u64 {
+    if large && (name == "gpu-gfx" || name.starts_with("gpu-acb")) {
+        return LARGE_SHADOW_SPACE;
+    }
     if name == "gpu-gfx" { shadow_bytes().max(SHADOW_INIT) } else { shadow_max() }
+}
+
+const LARGE_SHADOW_SPACE: u64 = 128 << 20;
+
+/// Buffers over 12 MiB and within `tune shadow_max` under `shadow_large`: [written ones given a
+/// shadow (or sharing one), written across PCIe, reads served by a shadow, reads across PCIe].
+static LARGE_SHADOWS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_large(placement: Placement, bytes: u64, written: bool) {
+    if !shadow_large() || bytes <= 12 << 20 || bytes > super::tune::shadow_max() {
+        return;
+    }
+    let place = match placement {
+        Placement::Shadow | Placement::ShadowReused | Placement::Resident => 0,
+        Placement::Host => 1,
+        _ => return,
+    };
+    LARGE_SHADOWS[2 * !written as usize + place].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Status (empty unless `shadow_large`).
+fn large_shadow_status() -> String {
+    if !shadow_large() {
+        return String::new();
+    }
+    let [w, wh, r, rh] = LARGE_SHADOWS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("    large shadows (`DS_SHADOW_LARGE`, `tune shadow_max` {}): {} taken, {} refused; written {w} in a shadow, {wh} across PCIe; read {r} from one, {rh} across PCIe\n", super::tune::shadow_max(), w + r, wh + rh)
+}
+
+fn shadow_max_of(name: &str) -> u64 {
+    shadow_space(name, shadow_large())
+}
+
+#[test]
+fn large_shadows_are_only_for_the_command_processors_own_executors() {
+    for name in ["gpu-gfx", "gpu-acb0x20"] {
+        assert_eq!(shadow_space(name, true), LARGE_SHADOW_SPACE);
+        assert!(shadow_space(name, false) <= SHADOW_BYTES.max(shadow_bytes()));
+    }
+    assert_eq!(shadow_space("gpu-gfx-par0", true), shadow_max());
+    // (Both copies of the largest binding fit, `Exec::bind_stage`.)
+    assert!(2 * (56u64 << 20) <= LARGE_SHADOW_SPACE);
 }
 
 /// The largest batch-start copy segment of a slot (`PRE_SEG`, `slot_seg_cap`).
@@ -29601,6 +29657,7 @@ impl Exec {
                                 }
                             }
                         }
+                        note_large(placement, bound_size, found.tr.plan.resources[i].written);
                         if profiling() || draw::vs_dump_pending() {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
@@ -32616,7 +32673,7 @@ pub fn status() -> String {
         FLUSHES.load(Ordering::Relaxed),
         verify::status(),
         super::cp::sync_summary()
-    ) + &super::images::IMAGES.try_lock().and_then(|g| g.as_ref().map(|i| i.status())).unwrap_or_default()
+    ) + &large_shadow_status() + &super::images::IMAGES.try_lock().and_then(|g| g.as_ref().map(|i| i.status())).unwrap_or_default()
         + &slot_mem_line()
         + &format!("    batch slots' {}\n", seg_pool_part())
         + &clear_pass_line()

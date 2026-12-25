@@ -2960,10 +2960,11 @@ pub mod tune {
     /// at its batch's end, its working copy then shared with later readers,
     /// `tune shadow_share`); larger ones are written in place across PCIe and
     /// copied back for every batch that reads them (`exec::SHADOW_MAX`, at
-    /// most 12 MiB: both copies fit a segment of `SHADOW_BYTES`).
+    /// most 12 MiB: both copies fit a segment of `SHADOW_BYTES`; with
+    /// `DS_SHADOW_LARGE=1` at most 56 MiB, `exec::shadow_large`).
     #[inline]
     pub fn shadow_max() -> u64 {
-        get(SHADOW_MAX).min(12 << 20)
+        get(SHADOW_MAX).min(if super::exec::shadow_large() { 56 << 20 } else { 12 << 20 })
     }
 
     /// Logical CPUs the compute queues' command processors run on (`prio`):
