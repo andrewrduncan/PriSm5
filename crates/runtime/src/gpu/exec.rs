@@ -14417,7 +14417,7 @@ pub static RUN_HOLDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// What a submission to the main queue still had to wait for when it was handed over, a bit each:
 /// 1 compute work (`xwait`), 2 the copy queue (`wait`), 4 a batch's effects on the CPU (`cpu_wait`).
 fn waits_open(xwait: u64, wait: u64, cpu_wait: u64) -> u8 {
-    if !profiling() {
+    if !gap_records() {
         return 0;
     }
     let t = hal::timelines();
@@ -14434,7 +14434,7 @@ static SUBMITTED_WAITS: Mutex<std::collections::VecDeque<(u64, u8)>> = Mutex::ne
 static IDLE_WAITS: Mutex<[[u64; 2]; 8]> = Mutex::new([[0; 2]; 8]);
 
 fn note_main_submission(last: u64, waits: u8) {
-    if profiling() {
+    if gap_records() {
         let mut g = SUBMITTED_WAITS.lock();
         if g.len() >= 4096 {
             g.pop_front();
@@ -17642,9 +17642,62 @@ static IDLE: Mutex<(u64, Option<HashMap<String, [u64; 3]>>)> = Mutex::new((0, No
 /// handed over (`hitch::now_us`), in order.
 static SUBMITTED_AT: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 
-/// `IDLE`'s gaps by what they lie between ([`gap_kind`]): the batch that ended last, then
-/// [ns, gaps] of each kind.
+/// The card's gaps by what they lie between ([`gap_kind`], [`note_gap`]): an unused word (it
+/// held the batch that ended last), then [ns, gaps] of each kind.
 static IDLE_KINDS: Mutex<(u64, [[u64; 2]; 4])> = Mutex::new((0, [[0; 2]; 4]));
+
+/// Whether the submission records the gaps are named by are kept (`SUBMITTED_AT`,
+/// `SUBMITTED_WAITS`, `UNSTAMPED`): with the profiler, or `tune gap_census`.
+fn gap_records() -> bool {
+    profiling() || super::tune::gap_census()
+}
+
+/// `GAP_LEADS`' classes by name.
+const LEAD_NAMES: [&str; GAP_LEADS.len() + 1] = ["under 0.1 ms before", "0.1-0.3 ms before", "0.3-1 ms before", "1-3 ms before", "over 3 ms before"];
+
+/// A gap on the card from `ended` (us, `hitch::now_us`) to batch `seq`, after batch `prev`:
+/// its kind (`gap_kind`), when its submission was handed over if before (`LEAD_NAMES`; "" when
+/// not), and what that submission still waited for (`waits_open`).
+pub(super) fn gap_cause(prev: u64, seq: u64, ended: u64) -> (usize, &'static str, u8) {
+    let subs = SUBMITTED_AT.lock();
+    let k = gap_kind(&subs, prev, seq, Some(ended));
+    if k != 1 {
+        return (k, "", 0);
+    }
+    let lead = gap_lead(&subs, seq, ended).map_or("", |c| LEAD_NAMES[c]);
+    drop(subs);
+    let w = SUBMITTED_WAITS.lock();
+    let waits = w.get(w.partition_point(|&(last, _)| last < seq)).map_or(0, |&(_, w)| w);
+    (k, lead, waits)
+}
+
+/// A gap of `ns` on the card from `ended` (us) to batch `seq` after `prev` (`hitch`, from the
+/// batch spans every run has): into the profile's gaps by kind, lead and open waits
+/// (`IDLE_KINDS`, `IDLE_LEADS`, `IDLE_WAITS`).
+pub(super) fn note_gap(prev: u64, seq: u64, ended: u64, ns: u64) {
+    if !profiling() {
+        return;
+    }
+    let subs = SUBMITTED_AT.lock();
+    let k = gap_kind(&subs, prev, seq, Some(ended));
+    if let (1, Some(c)) = (k, gap_lead(&subs, seq, ended)) {
+        let mut leads = IDLE_LEADS.lock();
+        leads[c][0] += ns;
+        leads[c][1] += 1;
+    }
+    drop(subs);
+    if k == 1 {
+        let w = SUBMITTED_WAITS.lock();
+        if let Some(&(_, w)) = w.get(w.partition_point(|&(last, _)| last < seq)) {
+            let mut g = IDLE_WAITS.lock();
+            g[w as usize & 7][0] += ns;
+            g[w as usize & 7][1] += 1;
+        }
+    }
+    let mut kinds = IDLE_KINDS.lock();
+    kinds.1[k][0] += ns;
+    kinds.1[k][1] += 1;
+}
 
 /// What the gap between batch `prev`, which ended at `ended` (us), and `seq` lies between:
 /// 0 batches of one submission, 1 two submissions, the later handed over before the gap began,
@@ -17687,7 +17740,7 @@ pub(super) fn sent_unstamped() {
 /// Batch `seq` is next on the main queue: work without timestamps goes ahead of it if `any`, or
 /// if some was sent since the batch before (`sent_unstamped`).
 fn note_unstamped(seq: u64, any: bool) {
-    if (UNSTAMPED_SENT.swap(false, Ordering::Relaxed) || any) && profiling() {
+    if (UNSTAMPED_SENT.swap(false, Ordering::Relaxed) || any) && gap_records() {
         let mut g = UNSTAMPED.lock();
         if g.len() >= 4096 {
             g.pop_front();
@@ -17857,26 +17910,7 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
                 e[0] += ns;
                 e[1] += 1;
                 e[2] += (ns >= 1_000_000) as u64;
-                let ended = super::hitch::gpu_us(g.0);
-                let mut kinds = IDLE_KINDS.lock();
-                let subs = SUBMITTED_AT.lock();
-                let k = gap_kind(&subs, kinds.0, seq, ended);
-                if let (1, Some(c)) = (k, ended.and_then(|t| gap_lead(&subs, seq, t))) {
-                    let mut leads = IDLE_LEADS.lock();
-                    leads[c][0] += ns;
-                    leads[c][1] += 1;
-                }
-                drop(subs);
-                if k == 1 {
-                    let w = SUBMITTED_WAITS.lock();
-                    if let Some(&(_, w)) = w.get(w.partition_point(|&(last, _)| last < seq)) {
-                        let mut g = IDLE_WAITS.lock();
-                        g[w as usize & 7][0] += ns;
-                        g[w as usize & 7][1] += 1;
-                    }
-                }
-                kinds.1[k][0] += ns;
-                kinds.1[k][1] += 1;
+                // (Its kind, lead and open waits: `note_gap`, from `hitch`'s batch spans.)
                 let (in_pre, rest) = gap_parts(g.0, be[0], (got_pre && pre[0] != 0).then_some(pre));
                 let rest = (rest as f64 * period) as u64;
                 let mut parts = IDLE_PARTS.lock();
@@ -17892,7 +17926,6 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
         }
         if be[1] > g.0 {
             g.0 = be[1];
-            IDLE_KINDS.lock().0 = seq;
         }
         drop(g);
         if seg_stamps() {
