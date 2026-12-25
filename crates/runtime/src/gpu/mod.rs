@@ -3545,6 +3545,7 @@ pub mod tablelearn;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;
+pub(crate) mod writtenranges;
 pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]

@@ -1413,7 +1413,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
             }
         }
         use crate::gpu::hal::AsRaw;
-        let places: Vec<String> = b.placements.iter().map(|(pl, n, w)| format!("{pl:?}/{n}{}", if *w { "w" } else { "" })).collect();
+        let places: Vec<String> = b.placements.iter().map(|(pl, n, w, _)| format!("{pl:?}/{n}{}", if *w { "w" } else { "" })).collect();
         let bound: Vec<String> = b.bufs.iter().map(|(bn, inf)| format!("b{bn}={:x}+{:#x}/{:#x}", inf.buffer.as_raw(), inf.offset, inf.range)).collect();
         crate::info!(
             "trace rec {:#x} flip {}: idx {} count {} inst {} first {} user {:x?} {} places [{}] bound [{}]",
@@ -1446,7 +1446,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
         _ => None,
     }).collect();
     if !bufs.is_empty() {
-        let places: Vec<String> = b.placements.iter().map(|(pl, n, w)| format!("{pl:?}/{n}{}", if *w { "w" } else { "" })).collect();
+        let places: Vec<String> = b.placements.iter().map(|(pl, n, w, _)| format!("{pl:?}/{n}{}", if *w { "w" } else { "" })).collect();
         crate::info!("trace ps {:#x} buffers at flip {}: {} places [{}]", p.addr, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, bufs.join(" | "), places.join(" "));
     }
     let imgs: Vec<String> = b.imgs.iter().filter(|e| e.1 != hal::DescKind::Sampler).map(|e| format!("b{}={:x}", e.0, hal::binding_view(&e.2).as_raw())).collect();
@@ -4740,7 +4740,15 @@ impl Exec {
             // Buffer placements of the draw's stages (vertex stage first), under
             // the draw's profile key.
             let all: Vec<_> = bounds.iter().flat_map(|b| b.placements.iter().copied()).collect();
-            super::note_placements(super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr }, [0; 3], false, &all);
+            let key = super::DRAW_KEY | if ps_addr != 0 { ps_addr } else { vs.addr };
+            super::note_placements(key, [0; 3], false, &all);
+            use crate::gpu::writtenranges::{note, Use};
+            if let Some((first, size)) = a.index {
+                note(first, a.count as u64 * size as u64, Use::Index, key, false);
+            }
+            if let Some(at) = a.gpu {
+                note(at, 20, Use::Args, key, false);
+            }
         }
         let set = if push { None } else { Some(self.alloc_set(set_layout)?) };
         lap.mark(12);
