@@ -8856,6 +8856,22 @@ pub fn reset_locked_binds() {
     }
 }
 
+/// `DS_IMAGE_HOLDS`: stages bound under the image cache's lock a flip by cause, and storage
+/// binds with their repeats (`images::STORE_BINDS`), on the status line.
+pub fn bind_census_line() -> String {
+    if !super::images::holds_on() {
+        return String::new();
+    }
+    let flips = super::FRAMES.load(Ordering::Relaxed).max(1) as f64;
+    let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed) as f64 / flips);
+    let st = super::images::STORE_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!(
+        "    stages bound under the image lock a flip (DS_IMAGE_HOLDS): sampled view {:.0}, null view {:.0}, sampler {:.0}, texture table {:.0}, storage image {:.0}, cube faces {:.0}, image array {:.0}, floor {:.0}; storage binds {} ({:.0} a flip), repeats of the last at their address {} ({:.0} %)\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        st[0], st[0] as f64 / flips, st[1], st[1] as f64 * 100.0 / st[0].max(1) as f64
+    )
+}
+
 /// The census of `LOCKED_BINDS`, for the status.
 pub fn locked_binds_line() -> String {
     let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -30401,7 +30417,7 @@ impl Exec {
             }
             all && floored
         };
-        if !memo && profiling_on() {
+        if !memo && (profiling_on() || super::images::holds_on()) {
             LOCKED_BINDS[cause as usize].fetch_add(1, Ordering::Relaxed);
         }
         self.bind_note = Some((gens, memo));
@@ -33375,6 +33391,7 @@ pub fn status() -> String {
         + &super::firsttex::status_line()
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
+        + &bind_census_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::resident::slots_line()
