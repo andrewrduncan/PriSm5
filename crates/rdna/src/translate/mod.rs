@@ -6000,7 +6000,21 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage, depth: false, mips: false });
                 tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
             }
-            (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
+            (ResKind::Image | ResKind::ImageTable, _) => {
+                // (With the spec's and the plan's resources around it: a spec made for another plan
+                // of the program shows as a shifted list, recipes of learned tables, 2026-12-25.)
+                let around = |k: usize| format!("{:?}/{:?}", spec.resources.get(k), plan.resources.get(k).map(|r| r.kind));
+                return Err(format!(
+                    "image resource {i} has no specialization (spec {} resources, plan {}; spec/plan at {}: {}, at {i}: {}, at {}: {})",
+                    spec.resources.len(),
+                    plan.resources.len(),
+                    i.saturating_sub(1),
+                    around(i.saturating_sub(1)),
+                    around(i),
+                    i + 1,
+                    around(i + 1)
+                ));
+            }
         }
     }
     // Function.
