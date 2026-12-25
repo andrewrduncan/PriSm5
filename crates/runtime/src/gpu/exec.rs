@@ -24359,6 +24359,16 @@ impl Exec {
             return no(2);
         }
         let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return no(3) };
+        // (On the main queue: a batch of the compute family's queue follows all of the main queue's
+        // work before it, but a main-queue batch that samples the image once its mark is gone would
+        // not wait for a reload over there.)
+        self.xq_image_work();
+        if xq_tracking() {
+            let from: Vec<(u64, u64)> = list.iter().map(|r| (r.base, r.size)).collect();
+            if let Some(w) = XC_WRITES.latest(&from) {
+                self.xq_need(w, XR_UPLOAD);
+            }
+        }
         self.begin();
         if !self.recording {
             return false;
@@ -24419,7 +24429,7 @@ impl Exec {
             }
         }
         self.begin();
-        if !self.recording {
+        if !self.recording || self.batch_c {
             return false;
         }
         // (The write-back counts the pages it lists; it is a full barrier of its own.)
