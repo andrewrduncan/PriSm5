@@ -1282,11 +1282,24 @@ fn kernel_copy(from: &[u8], dest: u64) -> std::io::Result<usize> {
 /// out, and behind the first of those everyone who looks at guest memory (a read of 64 KiB took
 /// 370 ms, and so did the frame, 2026-12-25). So the file is read without the lock into memory of
 /// the thread's own, a piece at a time, and only copied under it. A mapping change meanwhile is met
-/// as by a read that began after it: where the memory is gone, the copy fails with EFAULT.
+/// as by a read that began after it: where the memory is gone, the copy fails with EFAULT. Where the
+/// kernel refuses such copies altogether (a sandbox), reads go on as `kernel_read_at`'s.
 #[cfg(target_os = "linux")]
 pub fn file_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
-    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    file_read_through(observer, what, buf, offset, read, kernel_copy, &REFUSED)
+}
+
+/// `file_read_at` with its copy into guest memory and the note that the kernel refuses it (tests).
+#[cfg(target_os = "linux")]
+pub fn file_read_through(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>, copy: impl Fn(&[u8], u64) -> std::io::Result<usize>,
+    refused: &std::sync::atomic::AtomicBool) -> std::io::Result<usize> {
     use std::sync::atomic::Ordering::Relaxed;
+    if refused.load(Relaxed) {
+        return kernel_read_at(observer, what, buf, offset, read);
+    }
     thread_local!(static PIECE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) });
     // (Taken while in use; an early return only costs the next read a new one.)
     let mut piece = PIECE.take();
@@ -1320,12 +1333,19 @@ pub fn file_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, bu
         while from < n {
             let base = buf.as_ptr() as u64 + done as u64;
             let label = || what(done as u64);
-            let result = kernel_io(observer, &label, base, (n - from) as u64, true, || kernel_copy(&piece[from..n], base));
+            let result = kernel_io(observer, &label, base, (n - from) as u64, true, || copy(&piece[from..n], base));
             observer.note_kernel_read(base, (n - from) as u64, offset + done as u64, &result, &label);
             match result {
                 Ok(0) => return Err(failed(done, std::io::Error::from_raw_os_error(libc::EFAULT))),
                 Ok(copied) => (from, done) = (from + copied, done + copied),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)) => {
+                    if !refused.swap(true, Relaxed) {
+                        observer.log_memory(MemoryLogLevel::Warn, format_args!("mem: the kernel refuses copies into this process's memory ({e}): file reads hold guest memory's readers from now on"));
+                    }
+                    let rest = |at| what(done as u64 + at);
+                    return kernel_read_at(observer, &rest, &mut buf[done..], offset + done as u64, read).map(|n| done + n);
+                }
                 Err(e) => return Err(failed(done, e)),
             }
         }
