@@ -455,6 +455,46 @@ pub fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool 
 /// `table_view_held` after.
 pub static GUEST_READERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
+/// A holder of `GUEST_READERS`, or a wait to hold it alone, this long says so: everyone who
+/// uploads from guest memory waits meanwhile (one frame waited 366 ms, 2026-12-25).
+const LONG_HOLD_MS: u128 = 20;
+static LONG_HOLDS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_long_hold(observer: &impl VmObserver, what: std::fmt::Arguments<'_>) {
+    if LONG_HOLDS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+        observer.log_memory(MemoryLogLevel::Warn, format_args!("mem: guest memory's readers' lock: {what} (thread {})", std::thread::current().name().unwrap_or("?")));
+    }
+}
+
+/// `GUEST_READERS` alone, for a mapping change of [addr, addr+size); said when the wait for it or
+/// the hold was long.
+pub(crate) struct ReadersOut<'a, O: VmObserver> {
+    guard: Option<parking_lot::RwLockWriteGuard<'static, ()>>,
+    observer: &'a O,
+    what: (&'static str, u64, u64),
+    waited: std::time::Duration,
+    since: std::time::Instant,
+}
+
+pub(crate) fn readers_out<'a, O: VmObserver>(observer: &'a O, what: &'static str, addr: u64, size: u64) -> ReadersOut<'a, O> {
+    let t = std::time::Instant::now();
+    let guard = Some(GUEST_READERS.write());
+    let since = std::time::Instant::now();
+    ReadersOut { guard, observer, what: (what, addr, size), waited: since - t, since }
+}
+
+impl<O: VmObserver> Drop for ReadersOut<'_, O> {
+    fn drop(&mut self) {
+        // (Released first: nobody waits for the log.)
+        self.guard = None;
+        let (waited, held) = (self.waited, self.since.elapsed());
+        if waited.as_millis() >= LONG_HOLD_MS || held.as_millis() >= LONG_HOLD_MS {
+            let (what, addr, size) = self.what;
+            note_long_hold(self.observer, format_args!("a {what} of {addr:#x}+{size:#x} waited {waited:.1?} for the readers and held it {held:.1?}"));
+        }
+    }
+}
+
 /// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
 /// holder (a decommit or protection change): [count, total us].
 pub static GUEST_READER_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1011,7 +1051,7 @@ pub fn section_release(observer: &impl VmObserver, v: &Vma) {
     repaged(v.start, v.size);
     let mut t = crate::memlock::begin();
     {
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(observer, "release", v.start, v.size);
         crate::memlock::step(&mut t, "release: readers out");
         let _arm = observer.changing(v.start, v.size);
         crate::memlock::step(&mut t, "release: arming guard");
@@ -1096,7 +1136,7 @@ pub fn section_split(observer: &impl VmObserver, hooks: crate::sections::Section
     }
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
     observer.track_remapped(v.start, v.size, ChangeKind::Protect);
-    let _readers_out = GUEST_READERS.write();
+    let _readers_out = readers_out(observer, "split", v.start, v.size);
     let _arm = observer.changing(v.start, v.size);
     sec::split_begin(v.start, v.end(), why, elapsed_ms, splitting);
     let lo = at - v.start;
@@ -1125,8 +1165,14 @@ pub fn is_memory_fault(e: &std::io::Error) -> bool {
 pub fn with_kernel_io_pages<T>(observer: &impl VmObserver, base: u64, len: u64, into_guest: bool, op: impl FnOnce() -> T) -> T {
     #[cfg(unix)]
     let _pages = GUEST_READERS.read_recursive();
+    let t = std::time::Instant::now();
     observer.prepare_kernel_io(base, len, into_guest);
-    op()
+    let r = op();
+    let took = t.elapsed();
+    if took.as_millis() >= LONG_HOLD_MS {
+        note_long_hold(observer, format_args!("a file {} of {base:#x}+{len:#x} held it {took:.1?}", if into_guest { "read" } else { "write" }));
+    }
+    r
 }
 
 /// Kernel-mode accesses of guest memory that failed and were retried
@@ -1280,7 +1326,7 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
     }
 
     #[inline]
-    pub fn starting_in(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+    pub fn starting_in(&self, a: u64, e: u64) -> impl DoubleEndedIterator<Item = &Vma> {
         self.state().vmas.range(a..e).map(|(_, v)| v)
     }
 }

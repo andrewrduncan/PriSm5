@@ -141,16 +141,136 @@ pub fn main_weight() -> f64 {
     }
 }
 
+/// When a run's chunks were recorded, against what the split expected of each: which chunk ends
+/// last, and whether it began late or took long.
+#[derive(Default)]
+pub struct Laps {
+    /// What the split went by (0 measured costs, 1 draws, 2 commands) and each chunk's share of it.
+    by: usize,
+    est: Vec<f64>,
+    /// The chunks recorded so far, and when the command processor was through with its own part.
+    got: Mutex<(Vec<Lap>, Option<u64>)>,
+}
+
+/// A chunk recorded: from and to (ns since the run was planned), what was expected of it, its
+/// dearest command's share of its commands' time and whether that was its first.
+#[derive(Clone, Copy)]
+struct Lap {
+    from: u64,
+    to: u64,
+    est: f64,
+    dearest: f64,
+    first: bool,
+}
+
+/// By what the split went by, held runs after the others: [runs, chunks, mean start, the last
+/// chunk's start, mean length, its length, the length expected of it, mean end, its end, the
+/// command processor's own part done, that before the last chunk's end by, its dearest command's
+/// time, that being its first command (runs)] (ns, summed over the runs).
+static LATE: Mutex<[[f64; 13]; 6]> = Mutex::new([[0.0; 13]; 6]);
+
+/// `LATE`'s values of one run.
+fn late_chunk(laps: &[Lap], main: Option<u64>) -> Option<[f64; 13]> {
+    let last = laps.iter().max_by_key(|l| l.to)?;
+    let n = laps.len() as f64;
+    let mean = |f: &dyn Fn(&Lap) -> f64| laps.iter().map(f).sum::<f64>() / n;
+    let len = |l: &Lap| (l.to - l.from) as f64;
+    let (est, mean_len) = (mean(&|l| l.est), mean(&len));
+    Some([
+        1.0,
+        n,
+        mean(&|l| l.from as f64),
+        last.from as f64,
+        mean_len,
+        len(last),
+        if est > 0.0 { mean_len * last.est / est } else { mean_len },
+        mean(&|l| l.to as f64),
+        last.to as f64,
+        main.unwrap_or(0) as f64,
+        main.map_or(0.0, |m| last.to.saturating_sub(m) as f64),
+        last.dearest * len(last),
+        last.first as u64 as f64,
+    ])
+}
+
+impl Laps {
+    pub fn new((by, est): (usize, Vec<f64>)) -> Laps {
+        Laps { by, est, got: Default::default() }
+    }
+
+    fn main_done(&self, at: u64, held: bool) {
+        let mut g = self.got.lock();
+        if g.1.is_none() {
+            g.1 = Some(at);
+            self.count(&g, held);
+        }
+    }
+
+    fn chunk(&self, i: usize, from: u64, to: u64, costs: &[u32], held: bool) {
+        let Some(&est) = self.est.get(i) else { return };
+        let sum: u64 = costs.iter().map(|&c| c as u64).sum();
+        let (at, &most) = costs.iter().enumerate().max_by_key(|c| c.1).unwrap_or((0, &0));
+        let mut g = self.got.lock();
+        g.0.push(Lap { from, to, est, dearest: most as f64 / sum.max(1) as f64, first: at == 0 });
+        self.count(&g, held);
+    }
+
+    /// Counted once all is known (a held run's own part has no end of its own).
+    fn count(&self, g: &(Vec<Lap>, Option<u64>), held: bool) {
+        if g.0.len() != self.est.len() || (g.1.is_none() && !held) {
+            return;
+        }
+        if let Some(v) = late_chunk(&g.0, g.1.filter(|_| !held)) {
+            let mut l = LATE.lock();
+            for (a, b) in l[self.by.min(2) + 3 * held as usize].iter_mut().zip(v) {
+                *a += b;
+            }
+        }
+    }
+}
+
+fn late_line() -> String {
+    let names = ["split at measured costs", "split by draws", "split by commands", "held, at measured costs", "held, by draws", "held, by commands"];
+    let l = *LATE.lock();
+    let mut s = String::new();
+    for (name, v) in names.iter().zip(l.iter()).filter(|(_, v)| v[0] > 0.0) {
+        let us = |k: usize| v[k] / v[0] / 1e3;
+        s.push_str(&format!(
+            "    the chunk that ends last, {name}: {} runs of {:.1} chunks, {:.1} ms from the mean chunk's end to its end in all; a run: it began {:.0} us after the plan (mean {:.0}), took {:.0} us (mean {:.0}, expected of it {:.0}), ended at {:.0} (mean {:.0}); its dearest command {:.0} us (its first in {:.0}%); the command processor's own part done at {:.0}, before that end by {:.0}\n",
+            v[0],
+            v[1] / v[0],
+            (v[8] - v[7]) / 1e6,
+            us(3),
+            us(2),
+            us(5),
+            us(4),
+            us(6),
+            us(8),
+            us(7),
+            us(11),
+            100.0 * v[12] / v[0],
+            us(9),
+            us(10)
+        ));
+    }
+    s
+}
+
+/// A place in a command stream: a packet's address and, of a multi-draw packet, one of its draws.
+pub type Place = (u64, u32);
+
 /// A chunk as its worker left it.
 pub struct Done {
     /// Where it stopped (None: it ran to its end).
-    pub stopped: Option<u64>,
+    pub stopped: Option<Place>,
     /// The command-processor state where it stopped or ended.
     pub state: ChunkState,
     /// The sequence of its last batch (None: it submitted none).
     pub last: Option<u64>,
     /// Why it stopped ("" when it ran to its end).
     pub why: &'static str,
+    /// The image whose overwrite stopped it (`tune cp_classes`; else 0).
+    pub image: u64,
     /// TSC cycles each command recorded took, in order (`tune par_cost`;
     /// the first one with the chunk's setup).
     pub costs: Vec<u32>,
@@ -195,7 +315,7 @@ static COLLECT_PROFILE: Mutex<[CollectProfile; 2]> = Mutex::new([CollectProfile 
 pub struct Run {
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
-    chunks: Vec<(Mutex<Option<Box<ChunkState>>>, u64, u64)>,
+    chunks: Vec<(Mutex<Option<Box<ChunkState>>>, Place, Place)>,
     /// The next chunk not taken.
     next: AtomicUsize,
     /// Chunks whose turn came: chunk i submits once this exceeds i.
@@ -258,6 +378,8 @@ pub struct Run {
     direct: bool,
     gates: Vec<AtomicU32>,
     main_gate: AtomicU32,
+    /// When each chunk was recorded, against what the split expected.
+    pub laps: Laps,
 }
 
 /// Sleeps while `word` is `seen` (at most `ms`): false when the time ran out.
@@ -299,7 +421,7 @@ pub fn new_run_id() -> u64 {
 
 impl Run {
     /// The run of `chunks` ([start state, first packet, end]).
-    pub fn new(chunks: Vec<(Box<ChunkState>, u64, u64)>) -> Run {
+    pub fn new(chunks: Vec<(Box<ChunkState>, Place, Place)>) -> Run {
         let n = chunks.len();
         Run {
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
@@ -329,6 +451,7 @@ impl Run {
             direct: super::tune::par_wake(),
             gates: (0..n).map(|_| AtomicU32::new(0)).collect(),
             main_gate: AtomicU32::new(0),
+            laps: Laps::default(),
         }
     }
 
@@ -474,6 +597,9 @@ impl Run {
     /// Chunk `i` may submit (the main command processor's work before it went
     /// to the GPU).
     pub fn grant(&self, i: usize) {
+        if i == 0 {
+            self.laps.main_done(self.born.elapsed().as_nanos() as u64, self.held);
+        }
         if self.turn.fetch_max(i + 1, Ordering::AcqRel) <= i {
             if self.direct {
                 self.wake_chunk(i);
@@ -817,7 +943,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.set_chunk_state(&state);
         cp.set_hs_seg(run.hs_seg);
         cp.chunk_waits = run.passed_waits.clone();
-        cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from).map(|w| (w.1, w.2)).collect());
+        cp.set_run_writes(run.cp_writes.iter().filter(|w| w.0 < from.0).map(|w| (w.1, w.2)).collect());
         cp.fe2_set_view(run.fe2_view);
         cp.fe2_set_run(run.id, if run.held { run.part_base as usize + i + 1 } else { i + 1 });
         cp.chunk_start();
@@ -826,10 +952,12 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         }
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);
+        let began = (t - run.born).as_nanos() as u64;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         lap(2, &mut t);
+        run.laps.chunk(i, began, (t - run.born).as_nanos() as u64, cp.chunk_costs.as_deref().unwrap_or_default(), run.held);
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);
         if run.held {
@@ -868,7 +996,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
 /// is one whose descriptors or sizes the CPU read before an earlier chunk's work wrote them.
 /// (Ratchet & Clank's tree builds, whose steps follow each other behind barriers inside one
 /// compute run, 2026-12-16.)
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>) {
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
@@ -884,9 +1012,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         return;
     }
     let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else if let Some(why) = stale {
-        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
     } else {
         run.writes.lock().extend(&cp.worker_writes());
         if super::parstale::on() {
@@ -896,7 +1024,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         let last = cp.worker_submit();
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
-        Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
+        Done { stopped, state, last, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
     };
     drop(cp);
     let ended = done.stopped.is_none();
@@ -928,7 +1056,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
 /// (`Cp::held_commit`); cancelled, its batches are dropped and it is not posted; failed, they
 /// are dropped and it is posted for the main command processor to record from its start.
 #[allow(clippy::too_many_arguments)]
-fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, held: super::exec::HeldChunk, worker: usize) {
+fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>, held: super::exec::HeldChunk, worker: usize) {
     let mut t = std::time::Instant::now();
     let cancelled = run.cancelled.load(Ordering::SeqCst);
     if failed || cancelled {
@@ -939,11 +1067,11 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
         }
     }
     let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker }
+        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker }
     } else {
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
-        Done { stopped, state, last: None, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker }
+        Done { stopped, state, last: None, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker }
     };
     drop(cp);
     run.post_result(i, done);
@@ -990,6 +1118,7 @@ pub fn reset_stats() {
         c.store(0, Ordering::Relaxed);
     }
     STOP_WHY.lock().clear();
+    *LATE.lock() = [[0.0; 13]; 6];
     super::parstale::reset();
     for c in &PAST {
         c.store(0, Ordering::Relaxed);
@@ -1114,7 +1243,8 @@ pub fn status() -> String {
     };
     let whole = format!("    whole-run recording: enabled {}, runs {}, commands {} (first chunk handed to workers; ordered primary batches)\n",
         whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed));
-    past + &whole + &format!(
+    let multi = format!("    runs begun at a multi-draw: {} (`tune run_multi_start` {})\n", super::cp::RUNS_AT_MULTI.load(Ordering::Relaxed), super::tune::run_multi_start());
+    past + &whole + &multi + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled, {} cut where a chunk was dropped before ({} such places noted); main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),
@@ -1141,7 +1271,8 @@ pub fn status() -> String {
         lens_c.join(", "),
         ends_c.join(", "),
         super::cp::run_passed_line()
-    ) + &super::parstale::line()
+    ) + &late_line()
+        + &super::parstale::line()
         + &super::hscensus::line()
         + &idle_line()
         + &{
@@ -1163,4 +1294,21 @@ pub fn status() -> String {
                 )
             }
         }
+}
+
+#[cfg(test)]
+mod lap_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_chunk_is_late_by_its_start_or_its_length() {
+        let lap = |from, to, est| Lap { from, to, est, dearest: 0.5, first: false };
+        // Began late: its start differs, its length does not.
+        let v = late_chunk(&[lap(0, 100, 1.0), lap(300, 400, 1.0)], Some(150)).unwrap();
+        assert_eq!((v[3] - v[2], v[5] - v[4], v[10]), (150.0, 0.0, 250.0));
+        // Took long: half of it expected by the split.
+        let v = late_chunk(&[lap(0, 100, 1.0), lap(0, 300, 1.5)], Some(400)).unwrap();
+        assert_eq!((v[3] - v[2], v[5], v[6], v[10], v[11]), (0.0, 300.0, 240.0, 0.0, 150.0));
+        assert!(late_chunk(&[], None).is_none());
+    }
 }

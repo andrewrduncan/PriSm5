@@ -812,6 +812,10 @@ impl super::Backend for Vulkan {
         memory.in_system()
     }
 
+    fn own_memory(memory: &crate::gpu::slab::Mem) -> bool {
+        !memory.in_system() && memory.slab().is_none()
+    }
+
     fn destroy_image(image: vk::Image, memory: crate::gpu::slab::Mem) {
         unsafe { crate::gpu::vk::ctx().device.destroy_image(image, None) };
         crate::gpu::slab::free(memory);
@@ -930,7 +934,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type())
         && !crate::gpu::vk::fits_in_floor(top)
         && !crate::gpu::vk::fits_the_limit(top)
-        && !crate::gpu::slab::has_room(top)
+        && !crate::gpu::slab::has_room(None, top)
         && crate::gpu::vk::gate_refuses(least, crate::gpu::vk::limit::Class::Frame)
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
@@ -1116,7 +1120,11 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
         // its VkImage behind, and while memory was out every draw sampling a texture not made
         // yet failed again.)
-        let mem = if purpose == super::GuestImageUse::MovedOut { crate::gpu::slab::system_only(req) } else { crate::gpu::slab::alloc(req, requires, prefers, system_first) };
+        let mem = match purpose {
+            super::GuestImageUse::MovedOut => crate::gpu::slab::system_only(req, requires),
+            super::GuestImageUse::Moved => crate::gpu::slab::free_room_only(req),
+            _ => crate::gpu::slab::alloc(req, requires, prefers, system_first, purpose == super::GuestImageUse::Texture),
+        };
         let mem = match mem {
             Ok(m) => m,
             Err(e) => {

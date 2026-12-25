@@ -94,6 +94,9 @@ pub enum GuestImageUse {
     Storage,
     /// To leave video memory: made in system memory or not at all, also where a slab has room.
     MovedOut,
+    /// A texture that changes its place in video memory: made in free room the slabs have, or not
+    /// at all.
+    Moved,
 }
 
 /// An image: always optimally tiled and single-sampled.
@@ -308,6 +311,10 @@ pub trait Backend: Sized + 'static {
     /// Whether an image's memory is system memory the GPU reaches over the bus (a texture moved
     /// out of video memory under pressure); false where there is one pool.
     fn in_system(memory: &Self::ImageMemory) -> bool;
+    /// Whether an image's memory is an allocation of its own, no range of a slab (status lines).
+    fn own_memory(_memory: &Self::ImageMemory) -> bool {
+        false
+    }
     /// Whether `set_purgeable` does anything (the image cache parks cold textures by default only
     /// then: `images::purgeable`).
     const PURGEABLE: bool = false;
@@ -401,6 +408,8 @@ pub fn init() -> Result<(), String> {
     // (Pages are flagged as held by the mirror only with front end 2: without it translations
     // leave the mirror out, `rdna::translate::set_mirror_pages`.)
     rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
+    // (Diagnosis: lookups through the guest page table counted by chunk, `pagetable::count_lookups`.)
+    rdna::translate::set_pt_count(std::env::var("DS_PT_COUNT").ok().as_deref() == Some("1"));
     super::B::init()
 }
 

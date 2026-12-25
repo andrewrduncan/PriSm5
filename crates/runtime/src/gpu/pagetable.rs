@@ -45,7 +45,8 @@ pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_REGIONS + 4 * REGIONS as u64;
+const FEEDBACK_BYTES: u64 = rdna::translate::PT_CHUNK_READS + 4 * rdna::translate::PT_COUNT_CHUNKS;
+const _: () = assert!(rdna::translate::PT_CHUNK_READS == PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -55,6 +56,101 @@ static KNOWN: [AtomicU64; REGIONS.div_ceil(64)] = [const { AtomicU64::new(0) }; 
 fn known(page: u64) -> bool {
     let r = (page / REGION_PAGES) as usize;
     KNOWN[r / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0
+}
+
+/// Whether programs were found to read any region of guest [start, end) through the table
+/// (`KNOWN`, from the feedback words). No binding names such memory, so no use of it stamps its
+/// import window (`exec::read_through_table` asks here as well as after misses).
+pub(super) fn programs_read(start: u64, end: u64) -> bool {
+    let (a, b) = (start.max(PT_BASE), end.min(PT_END));
+    a < b && ((a - PT_BASE) >> PT_REGION_SHIFT..=(b - 1 - PT_BASE) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0)
+}
+
+/// The regions programs were found to read, as ranges of guest memory.
+pub(super) fn regions_read() -> Vec<(u64, u64)> {
+    let region = |r: u64| (PT_BASE + (r << PT_REGION_SHIFT), PT_BASE + ((r + 1) << PT_REGION_SHIFT));
+    let bits = |(k, w): (usize, &AtomicU64)| {
+        let w = w.load(Ordering::Relaxed);
+        (0..64u64).filter(move |b| w >> b & 1 != 0).map(move |b| region(64 * k as u64 + b))
+    };
+    KNOWN.iter().enumerate().flat_map(bits).collect()
+}
+
+/// Forgets `regions` (`regions_read`'s), which the title has nothing mapped in: their entries are
+/// empty, and those made there later ask `known` again. The feedback word first, or the next flip
+/// would take the old report for a new one (`note_regions`).
+pub(super) fn forget_regions(regions: &[(u64, u64)]) {
+    let table = TABLE.get().and_then(|t| t.as_ref());
+    for &(a, _) in regions {
+        let r = ((a - PT_BASE) >> PT_REGION_SHIFT) as usize;
+        if let Some(t) = table {
+            // SAFETY: the region's host-visible word, as `note_regions` reads it.
+            unsafe { std::ptr::write_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r), 0) };
+        }
+        let _p = PENDING.lock();
+        KNOWN[r / 64].fetch_and(!(1 << (r % 64)), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_region_programs_reported_is_read_and_no_other() {
+    // (A region near the span's end, which no other test uses.)
+    let size = 1u64 << PT_REGION_SHIFT;
+    let a = PT_END - 3 * size;
+    let r = ((a - PT_BASE) >> PT_REGION_SHIFT) as usize;
+    assert!(!programs_read(a, a + size));
+    KNOWN[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
+    assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && programs_read(a + size - 1, a + 4 * size));
+    assert!(!programs_read(a + size, a + 2 * size) && !programs_read(a - size, a), "beside it");
+    assert!(!programs_read(a, a) && !programs_read(PT_END, PT_END + size) && !programs_read(0, PT_BASE), "empty, or outside the table");
+    assert!(regions_read().contains(&(a, a + size)));
+    forget_regions(&[(a, a + size)]);
+    assert!(!programs_read(a, a + size) && !regions_read().contains(&(a, a + size)), "forgotten");
+}
+
+/// Diagnosis (`DS_PT_COUNT=1`, `rdna::translate::pt_count`): lookups through the table by 64 MiB
+/// chunk of guest memory, as programs counted them, read once a flip (`count_lookups`): [all, in
+/// chunks a slot holds now (chunk table step 3), in chunks whose slot was thrown out].
+pub static LOOKUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Adds what programs counted since the last flip (`DS_PT_COUNT=1`); every 30 flips a line with the
+/// totals, by which a screen's flips are told apart.
+pub fn count_lookups() {
+    if !rdna::translate::pt_count() {
+        return;
+    }
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock();
+    let n = rdna::translate::PT_COUNT_CHUNKS as usize;
+    if last.len() != n {
+        *last = vec![0; n];
+    }
+    let mut sum = [0u64; 3];
+    for c in 0..n {
+        // SAFETY: host-visible u32s the shaders add to (`PT_CHUNK_READS`).
+        let now = unsafe { std::ptr::read_volatile(t.feedback.add(rdna::translate::PT_CHUNK_READS as usize / 4 + c)) };
+        let d = now.wrapping_sub(last[c]) as u64;
+        last[c] = now;
+        if d == 0 {
+            continue;
+        }
+        sum[0] += d;
+        match super::resident::chunk_slot((c as u64) << rdna::translate::PT_COUNT_SHIFT) {
+            Some(true) => sum[1] += d,
+            Some(false) => sum[2] += d,
+            None => {}
+        }
+    }
+    for (c, v) in LOOKUPS.iter().zip(sum) {
+        c.fetch_add(v, Ordering::Relaxed);
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    if flip % 30 == 0 {
+        let v: Vec<u64> = LOOKUPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        crate::info!("gpu: guest page table lookups at flip {flip} (a sample: one page in {}): {} in all, {} in chunks a slot holds, {} in chunks thrown out of their slot", rdna::translate::PT_COUNT_SAMPLE, v[0], v[1], v[2]);
+    }
 }
 
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and

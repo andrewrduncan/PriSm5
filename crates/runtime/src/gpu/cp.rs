@@ -355,6 +355,10 @@ pub struct Cp {
     ctx_stack: Vec<Vec<u32>>,
     /// Address of the packet being executed / address being polled.
     cur_packet: u64,
+    /// Where execution goes on inside a multi-draw packet: the packet and its first draw not
+    /// executed yet (`multi_draw_at`), and the draw the packet being executed ends before.
+    multi_first: super::par::Place,
+    multi_to: u32,
     /// Opcode of the packet being executed (private packets: 0x100 + op).
     cur_opcode: u32,
     waiting_on: u64,
@@ -457,9 +461,14 @@ pub struct Cp {
     /// The stretch `handshake_census` scanned last: its buffer's end and
     /// its end.
     hs_until: (u64, u64),
+    /// The rest of a chunk of a run its worker stopped, which this command processor records
+    /// (`tune cp_classes`: `DRAW_ORIGIN`).
+    stop_rest: (u64, u64),
     /// Per-command recording costs of the parallel runs seen, by run
     /// signature (`tune par_cost`).
     run_costs: HashMap<u64, RunCost>,
+    /// What a draw of each program costs to record, in cycles (`tune cost_by_program`).
+    prog_costs: HashMap<u64, f32>,
     /// The frame `run_costs` was last pruned in (at most once a frame: a
     /// vista's runs keep it above its bound).
     run_costs_pruned: u64,
@@ -510,7 +519,148 @@ pub struct Cp {
 /// measured yet), and the frame it was last planned in.
 struct RunCost {
     costs: Vec<f32>,
+    /// The draws of each command (`tune multi_share`; else empty): a chunk that executed a part of
+    /// a multi-draw measured that part's share.
+    draws: Vec<u32>,
+    /// Each command's program (`PlanScan::progs`).
+    progs: Vec<u64>,
     seen: u64,
+}
+
+/// `tune cost_by_program`: [runs seen for the first time, their commands given a cost by their
+/// program, those without].
+static BY_PROGRAM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The costs a run begins with: each command's draws at what one of its program's costs in other
+/// runs (`known`, cycles), NaN for a program not measured yet.
+fn costs_by_program(known: &HashMap<u64, f32>, progs: &[u64], draws: Option<&[u32]>) -> Vec<f32> {
+    let one = |i: usize| draws.and_then(|d| d.get(i)).map_or(1, |&d| d.max(1)) as f32;
+    progs.iter().enumerate().map(|(i, p)| known.get(p).map_or(f32::NAN, |&c| c * one(i))).collect()
+}
+
+/// A program's cost of a draw with one more command of it measured.
+fn note_program_cost(known: &mut HashMap<u64, f32>, prog: u64, each: f32) {
+    if known.len() > 4096 {
+        known.clear();
+    }
+    // (A large packet comes a few times a frame, a program's single draws by the thousand.)
+    let share = if prog & LARGE != 0 { 0.5 } else { 0.1 };
+    known.entry(prog).and_modify(|c| *c += share * (each - *c)).or_insert(each);
+}
+
+/// `tune cost_by_program` 2: marks the key of a program's multi-draw packets large enough to be cut
+/// (`large_packet`). Their draws each bring other resources, while the program's single draws mostly
+/// repeat the one before at a tenth of the cost: one mean for both says a tenth for the packet, and
+/// it stays whole. (Bit 63: no program address has it, `PlanScan::progs`.)
+const LARGE: u64 = 1 << 63;
+
+/// Whether a packet of `d` draws can be cut (`share_places`, `min`: `tune multi_share`).
+fn large_packet(d: u32, min: u32) -> bool {
+    min != 0 && d >= 2 * min
+}
+
+/// Whether what command `at` of a chunk cost says what it costs elsewhere: its first whole one
+/// carries the chunk's setup, which only a large packet outweighs (`LARGE`; else a large packet
+/// that always begins a chunk would never be measured).
+fn teaches(first_whole: bool, prog: Option<&u64>) -> bool {
+    !first_whole || prog.is_some_and(|p| p & LARGE != 0)
+}
+
+#[test]
+fn a_large_packet_has_a_cost_of_its_own() {
+    let (single, large) = (7, 7 | LARGE);
+    let mut known = HashMap::new();
+    for _ in 0..50 {
+        note_program_cost(&mut known, single, 10.0);
+    }
+    note_program_cost(&mut known, large, 100.0);
+    // 40 single draws and the packet of 60: its cost is 6,000 of 6,400, and it's cut in all chunks.
+    let progs: Vec<u64> = [large].into_iter().chain([single; 40]).collect();
+    let draws: Vec<u32> = [60].into_iter().chain([1; 40]).collect();
+    let costs = costs_by_program(&known, &progs, Some(&draws));
+    assert!((costs[0] - 6000.0).abs() < 1.0 && (costs[1] - 10.0).abs() < 0.1);
+    let places = share_places(&share_weights(&costs, &draws), &draws, 1.0, 3, 8);
+    assert!(places.iter().all(|p| p.0 == 0 && p.1 != 0) && places.len() == 3, "{places:?}");
+    assert!(large_packet(16, 8) && !large_packet(15, 8) && !large_packet(400, 0));
+    // A chunk's first whole command teaches only as a large packet.
+    assert!(teaches(true, Some(&large)) && !teaches(true, Some(&single)) && !teaches(true, None) && teaches(false, Some(&single)));
+}
+
+/// The value a SET_SH_REG packet's `n` payload words give register `r`, if they reach it.
+fn sh_value(r: u32, n: u64, word: impl Fn(u64) -> u32) -> Option<u32> {
+    let first = word(0) & 0xFFFF;
+    (r >= first && ((r - first) as u64) + 1 < n).then(|| word(1 + (r - first) as u64))
+}
+
+#[test]
+fn a_new_run_begins_with_its_programs_costs() {
+    let mut known = HashMap::new();
+    note_program_cost(&mut known, 7, 100.0);
+    note_program_cost(&mut known, 7, 200.0);
+    assert!((known[&7] - 110.0).abs() < 1e-3);
+    note_program_cost(&mut known, 8, 10.0);
+    let c = costs_by_program(&known, &[8, 7, 9], Some(&[1, 50, 4]));
+    assert!(c[0] == 10.0 && (c[1] - 5500.0).abs() < 0.1 && c[2].is_nan());
+    // The dear packet is cut, not the row of cheap ones around it.
+    let (progs, draws) = ([8, 8, 7, 8, 8], [1, 1, 60, 1, 1]);
+    let w = share_weights(&costs_by_program(&known, &progs, Some(&draws)), &draws);
+    assert_eq!(share_places(&w, &draws, 1.0, 2, 8), [(2, 20), (2, 40)]);
+    // A packet of registers 0x8 and 0x9 (payload: the first's number, two values).
+    let words = [8, 0xAA, 0xBB];
+    assert_eq!(sh_value(9, 3, |i| words[i as usize]), Some(0xBB));
+    assert_eq!((sh_value(10, 3, |i| words[i as usize]), sh_value(7, 3, |i| words[i as usize])), (None, None));
+}
+
+/// Where the command processor goes on after its own part of a multi-draw packet, up to the part
+/// `next` that a worker has: there, unless it stopped at a draw before it (`reached`, past the one
+/// it `entered` at): no draw is passed over, and each time some draw is done.
+fn after_cut(next: super::par::Place, entered: u32, reached: u32) -> super::par::Place {
+    if reached > entered && reached < next.1 { (next.0, reached) } else { next }
+}
+
+/// `tune multi_share`: where `m` workers' chunks begin, cut inside multi-draw packets too: command
+/// and draw. `weights` and `draws` of each command; the command processor's own part before them
+/// weighs `main` of a chunk's. No part of a packet makes fewer than `min` draws. Chunks that would
+/// begin at the same place are one.
+fn share_places(weights: &[f64], draws: &[u32], main: f64, m: usize, min: u32) -> Vec<(usize, u32)> {
+    let total: f64 = weights.iter().sum();
+    let mut out: Vec<(usize, u32)> = Vec::with_capacity(m);
+    let (mut i, mut before) = (0, 0.0);
+    for j in 0..m {
+        let target = total * (main + j as f64) / (main + m as f64);
+        while i < weights.len() && before + weights[i] <= target {
+            before += weights[i];
+            i += 1;
+        }
+        if i == weights.len() {
+            break;
+        }
+        let (part, d) = ((target - before) / weights[i], draws[i]);
+        let k = (part * d as f64).round() as u32;
+        let at = if d < 2 * min {
+            (i + (part >= 0.5) as usize, 0)
+        } else if k < min {
+            (i, 0)
+        } else if d - k < min {
+            (i + 1, 0)
+        } else {
+            (i, k)
+        };
+        let last = out.last().copied().unwrap_or((0, 0));
+        if at.0 < weights.len() && at > last && (at.0 > last.0 || last.1 == 0 || at.1 - last.1 >= min) {
+            out.push(at);
+        }
+    }
+    out
+}
+
+/// Each command's weight for `share_places`: its measured cost; not measured (the command
+/// processor's own part is not), its draws at the mean measured cost of one.
+fn share_weights(costs: &[f32], draws: &[u32]) -> Vec<f64> {
+    let known = || costs.iter().zip(draws).filter(|(c, _)| c.is_finite());
+    let (sum, n) = known().fold((0.0, 0.0), |(s, n), (&c, &d)| (s + c as f64, n + d as f64));
+    let each = if sum > 0.0 && n > 0.0 { sum / n } else { 1.0 };
+    costs.iter().zip(draws).map(|(&c, &d)| if c.is_finite() { (c as f64).max(1e-3) } else { each * d.max(1) as f64 }).collect()
 }
 
 /// Splits commands [main_n, n) into `m` chunks of about equal summed cost
@@ -763,7 +913,7 @@ impl ChunkState {
 /// chunk i of `run` (the workers'); it ends where the next starts (the last
 /// at `end`). `next`: the chunk to collect next.
 struct ParRun {
-    starts: Vec<u64>,
+    starts: Vec<super::par::Place>,
     end: u64,
     next: usize,
     run: Arc<super::par::Run>,
@@ -795,6 +945,17 @@ struct ParRun {
     /// The signature of the whole run it is, or is the first part of (`tune par_cut`; 0: its
     /// dropped chunks are not noted).
     cut_sig: u64,
+    /// Its first command (`tune cp_classes`: the stops' places).
+    from: u64,
+}
+
+impl ParRun {
+    /// The draw chunk `i` begins at, and the command it ends in with the draw it ends before
+    /// (`Cp::note_chunk_costs`; 0: at the packets' own bounds).
+    fn parts(&self, i: usize) -> (u32, (usize, u32)) {
+        let end = self.firsts.get(i + 1).zip(self.starts.get(i + 1)).map_or((0, 0), |(&c, s)| (c, s.1));
+        (self.starts.get(i).map_or(0, |s| s.1), end)
+    }
 }
 
 /// How many frames a run's cut is kept (`Cp::run_cuts`).
@@ -817,6 +978,13 @@ struct Unheld {
 /// flushes or cache actions, its signature (packet headers), why it ends and where.
 struct PlanScan {
     ends: Vec<u64>,
+    /// The commands' packets.
+    ats: Vec<u64>,
+    /// The draws of each command: a multi-draw's records (its count where memory holds that is
+    /// not read here: 1).
+    draws: Vec<u32>,
+    /// The program of each command: a draw's pixel and vertex shader, a dispatch's.
+    progs: Vec<u64>,
     /// `args` has counts or dispatch arguments, which the CPU reads.
     cpu_args: bool,
     args: Vec<(u64, u64)>,
@@ -838,6 +1006,52 @@ impl PlanScan {
     }
 }
 
+/// Whether a run of commands that make `draws` draws each is cut inside its multi-draw packets
+/// (`min`, `tune multi_share`: the fewest draws of a part; 0: never).
+fn shares(draws: &[u32], min: u32) -> bool {
+    draws.iter().any(|&d| large_packet(d, min))
+}
+
+/// `tune multi_share`: [runs cut inside a packet, the packets, chunks that begin inside one].
+static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Status part of `tune multi_share`.
+pub fn shared_line() -> String {
+    let v = SHARED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let p = BY_PROGRAM.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let by = format!("    parallel runs seen for the first time {}: commands given a cost by their program {} (`tune cost_by_program` {}), without one {}\n", p[0], p[1], super::tune::cost_by_program() as u8 + super::tune::large_packet_costs() as u8, p[2]);
+    by + &format!("    multi-draw packets shared among the workers (`tune multi_share` {}): {} in {} runs, {} chunks begun inside one\n", super::tune::multi_share(), v[1], v[0], v[2])
+}
+
+/// How a run is split whose commands make `draws` draws each: its chunks (`most` at most) and the
+/// fewest commands of one; None: too short to split. `by_draws`: its length is its draws, else its
+/// commands (`tune run_multi_start` 2), and the fewest commands are those that make `chunk_min`
+/// draws on average (21 packets of ten draws each were the command processor's own part of every
+/// run: half of all draws of a view). With plain commands alone the two are the same.
+/// `share`: `tune multi_share`.
+fn run_chunks(draws: &[u32], by_draws: bool, share: u32, par_min: usize, chunk_min: usize, most: usize) -> Option<(usize, usize)> {
+    let n = draws.len();
+    let length = if by_draws { draws.iter().map(|&d| d as usize).sum() } else { n };
+    // (Cut inside its packets, `share_places`: more chunks than commands.)
+    if by_draws && shares(draws, share) {
+        let chunks = most.min(length / chunk_min);
+        return (length >= par_min && chunks >= 2).then_some((chunks, 1));
+    }
+    let chunks = most.min(length / chunk_min).min(n);
+    (length >= par_min && chunks >= 2).then(|| (chunks, (chunk_min * n).div_ceil(length).clamp(1, n / chunks)))
+}
+
+/// The first commands that make `share` of all draws: how many, in [min, max].
+fn commands_for_share(draws: &[u32], share: f64, min: usize, max: usize) -> usize {
+    let want = draws.iter().map(|&d| d as f64).sum::<f64>() * share;
+    let mut sum = 0.0;
+    let k = draws.iter().take_while(|&&d| {
+        sum += d as f64;
+        sum <= want + 0.5
+    });
+    k.count().clamp(min, max)
+}
+
 /// Keep the same number of chunks, but queue the main CP's share too. No empty chunks.
 fn recording_split(n: usize, chunks: usize, min: usize, weight: f64, whole: bool) -> (usize, usize) {
     if whole { (0, chunks) }
@@ -854,11 +1068,13 @@ fn recording_split(n: usize, chunks: usize, min: usize, weight: f64, whole: bool
 struct PlanChunks {
     main_n: usize,
     firsts: Vec<usize>,
-    starts: Vec<u64>,
+    starts: Vec<super::par::Place>,
     states: Vec<Box<ChunkState>>,
     end_state: Option<ChunkState>,
     end_unknown: Vec<u32>,
     sig: u64,
+    /// What the split went by and each chunk's share of it (`par::Laps`).
+    est: (usize, Vec<f64>),
 }
 
 /// The next parallel run planned before the run recorded past is collected (`Cp::plan_ahead`,
@@ -1420,6 +1636,61 @@ fn start_instance_register(named: u32, sh: &[u32], ctx: &[u32]) -> u32 {
 /// later CP writes after the GPU work; the graphics queue's end its runs).
 fn par_event(op: u32, compute: bool) -> bool {
     compute && matches!(op, op::EVENT_WRITE | op::ACQUIRE_MEM) && super::fe2::on()
+}
+
+/// Whether a compute queue's packet orders the work after it behind the work before it, or may
+/// (`tune title_order`). Listed are the packets that surely order nothing; every other one counts
+/// as ordering, known to or not:
+/// - registers set from the packet's own words, index state, a dispatch, a NOP, a marker: the
+///   hardware goes on without waiting for earlier dispatches;
+/// - not registers loaded from memory: the title must have waited for whoever wrote them;
+/// - ACQUIRE_MEM, EVENT_WRITE of any event (partial flushes, cache actions), PFP_SYNC_ME: they are
+///   what the title orders with;
+/// - RELEASE_MEM with or without a cache action: a label another queue or the CPU may wait for;
+/// - WAIT_REG_MEM: what it waited for may be this queue's own work;
+/// - WRITE_DATA, COPY_DATA, DMA: the CP's own writes, which later work may be told by;
+/// - branches, buffers, predicates, flips: the CP reads memory there, or the frame ends.
+///
+/// (A queue's end needs no entry: each batch writes its shadows back when it is submitted.)
+fn orders(op: &Op) -> bool {
+    use ir::State;
+    match op {
+        Op::State(s) => matches!(s, State::Load { .. }),
+        Op::Dispatch(_) | Op::Nop | Op::Marker(_) => false,
+        _ => true,
+    }
+}
+
+#[test]
+fn every_kind_of_packet_that_may_order_does() {
+    let kind = |opcode: u32, words: &[u32]| {
+        let h = 3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8;
+        orders(&ir::decode(0x1000, h, words.len() as u64, &|i| words.get(i as usize).copied().unwrap_or(0)).op)
+    };
+    // The title's own ordering.
+    assert!(kind(op::ACQUIRE_MEM, &[0; 7]));
+    assert!(kind(op::EVENT_WRITE, &[0x407]), "CS_PARTIAL_FLUSH");
+    assert!(kind(op::EVENT_WRITE, &[0x16]), "a cache event");
+    assert!(kind(op::EVENT_WRITE, &[0x3f]), "an event of no known meaning");
+    assert!(kind(op::PFP_SYNC_ME, &[0]));
+    // Labels: with a cache action, and a plain one another queue may wait for.
+    assert!(kind(op::RELEASE_MEM, &[0x528 | 1 << 12, 1 << 29, 0x1000, 1, 7, 0, 0]));
+    assert!(kind(op::RELEASE_MEM, &[0x528, 1 << 29, 0x1000, 1, 7, 0, 0]));
+    assert!(kind(op::WAIT_REG_MEM, &[0x13, 0x1000, 1, 1, 0xffff_ffff, 4]));
+    assert!(kind(op::WAIT_REG_MEM64, &[0x13, 0x1000, 1, 1, 0, 0xffff_ffff, 0xffff_ffff, 4]));
+    // The CP's own writes and reads.
+    assert!(kind(op::WRITE_DATA, &[5 << 8, 0x1000, 1, 7]));
+    assert!(kind(op::COPY_DATA, &[1 | 1 << 8, 0x1000, 1, 0x2000, 1]));
+    assert!(kind(op::DMA_DATA, &[0; 6]));
+    assert!(kind(op::LOAD_SH_REG_INDEX, &[0x1000, 1, 0, 2]));
+    assert!(kind(op::INDIRECT_BUFFER, &[0x1000, 1, 16]));
+    assert!(kind(op::COND_EXEC, &[0x1000, 1, 0, 4]));
+    assert!(kind(0xF1, &[0]), "an opcode nobody knows");
+    // What orders nothing.
+    assert!(!kind(op::DISPATCH_DIRECT, &[1, 1, 1, 1]));
+    assert!(!kind(op::DISPATCH_INDIRECT, &[0, 1]));
+    assert!(!kind(op::SET_SH_REG, &[0x240, 1, 2]));
+    assert!(!kind(op::NOP, &[0]));
 }
 
 /// Parallel workers of a compute queue's command processor for its
@@ -2508,6 +2779,9 @@ pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 /// a counter's value, gone past].
 pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// Stops at a multi-draw packet (`Cp::note_multi_stop`): [all, after some of its draws were
+/// recorded (not drawn again), those draws, of the stops and of the draws with blending].
+pub static MDI_STOPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again, dropped at once
@@ -2758,7 +3032,16 @@ fn epoch_wait_lines() -> String {
 static CP_CLASSES: [[AtomicU64; 3]; 10] = [const { [const { AtomicU64::new(0) }; 3] }; 10];
 /// The graphics command processor's serial commands by why they were not in
 /// a parallel run (`tune cp_classes`): `SERIAL_WHY_NAMES`.
-static SERIAL_WHY: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static SERIAL_WHY: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// The same in draws and dispatches: a multi-draw counts its records (the most it may have where
+/// memory holds their number).
+static SERIAL_WHY_DRAWS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Multi-draws among them: [packets, records].
+static SERIAL_MULTI: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The graphics queue's last reason (index 14).
+const SERIAL_WHY_MULTI: &str = "a multi-draw, which begins no run";
+/// Runs handed out that begin at a multi-draw (`tune run_multi_start`).
+pub static RUNS_AT_MULTI: AtomicU64 = AtomicU64::new(0);
 /// The same for the compute queue `tune cp_classes_acb` names, and its
 /// commands recorded in its own chunks of runs (index 14).
 static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -2767,6 +3050,31 @@ static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// (`Cp::handshake_census`): stretches scanned, their commands, commands in
 /// stretches long enough to split, the ends met (other packets, buffer ends).
 static HS_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The graphics command processor's own draws (`tune cp_classes`) by where they come from: [a
+/// run's first chunk, the rest of a chunk its worker stopped, a run too short to split, other].
+/// [4]: the packet a worker stopped at, where the command processor resumes (else counted in
+/// [1]). `DRAW_ORIGIN_NS`: their time as `cp_classes` takes it, [ns, waits ns].
+static DRAW_ORIGIN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static DRAW_ORIGIN_NS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// Where the graphics queue's runs' chunks stopped (`tune cp_classes`): (run's signature, chunk,
+/// bytes from the run's first command, why, image) -> [stops, last frame, frames seen].
+type StopPlace = (u64, usize, u64, &'static str, u64);
+static STOP_PLACES: parking_lot::Mutex<Option<HashMap<StopPlace, [u64; 3]>>> = parking_lot::Mutex::new(None);
+
+fn note_stop_place(k: StopPlace) {
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let mut m = STOP_PLACES.lock();
+    let m = m.get_or_insert_with(HashMap::new);
+    if m.len() > 4096 && !m.contains_key(&k) {
+        return;
+    }
+    let e = m.entry(k).or_insert([0, u64::MAX, 0]);
+    e[0] += 1;
+    if e[1] != frame {
+        e[1] = frame;
+        e[2] += 1;
+    }
+}
 /// The graphics CP's serial runs (`tune cp_classes`): [runs planned and left
 /// serial, commands executed in them, of those with the epoch unchanged since
 /// the run was planned, ns from planning to each command summed].
@@ -2990,7 +3298,8 @@ pub fn reset_classes() {
         c.store(0, Ordering::Relaxed);
     }
     OP_REFUSED.lock().clear();
-    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
+    *STOP_PLACES.lock() = None;
+    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_DRAWS.iter()).chain(SERIAL_MULTI.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(DRAW_ORIGIN.iter()).chain(DRAW_ORIGIN_NS.iter().flatten()).chain(super::exec::RELOAD_GPU_NO.iter()).chain(super::exec::RELOAD_CPU.iter()).chain(super::exec::CLEAR_GPU_NO.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     CP_CLASSES_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3087,8 +3396,52 @@ pub fn classes_line() -> String {
         })
         .collect();
     let mut s = format!("    graphics command processor per flip by packet class (waits apart; {:.2} ms in all): {}\n", total as f64 / flips / 1e6, parts.join("; "));
-    let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+    let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI])).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
     s.push_str(&format!("    its serial commands per flip by why they were not in a parallel run: {}\n", why.join(", ")));
+    let d: Vec<f64> = DRAW_ORIGIN.iter().map(|c| c.load(Ordering::Relaxed) as f64 / flips).collect();
+    let dt: Vec<String> = ["a run's first chunk", "the rest of a stopped chunk", "runs too short to split", "other", "the packet a worker stopped at"]
+        .iter()
+        .zip(DRAW_ORIGIN.iter().zip(&DRAW_ORIGIN_NS))
+        .map(|(name, (n, t))| {
+            let (n, ns, w) = (n.load(Ordering::Relaxed), t[0].load(Ordering::Relaxed), t[1].load(Ordering::Relaxed));
+            format!("{name} {:.1} packets {:.2} ms ({:.1} us each; waits {:.2} ms, {:.1} us each)", n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3, w as f64 / flips / 1e6, w as f64 / n.max(1) as f64 / 1e3)
+        })
+        .collect();
+    s.push_str(&format!("    its draw packets per flip by origin, timed as the classes (waits apart): {}\n", dt.join("; ")));
+    {
+        use super::exec::{RELOAD_CPU, RELOAD_GPU_NO};
+        let g: Vec<String> = ["held or parallel recorder", "tune off / no front end 2", "homes", "refused by the image cache", "no mirror place", "no buffers", "recording failed", "done", "outside the mirror: tune 3", "outside: gated on the mirror's watch", "outside: shadow merge failed", "outside: not imported whole", "done from the import"].iter().zip(RELOAD_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+        let c: Vec<String> = ["none gated", "stopped", "recording", "no mirror place", "outside: tune 3", "outside: shadow merge failed", "outside: not imported whole", "done", "metadata from the import"].iter().zip(super::exec::CLEAR_GPU_NO.iter()).map(|(n, c)| format!("{n} {:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+        let left: Vec<String> = super::images::CLEARS_LEFT.iter().map(|c| format!("{:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+        let k: Vec<u64> = super::exec::RELOAD_CHECK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        if k[0] + k[4] > 0 {
+            s.push_str(&format!("    reload check (images reloaded from the import): {} checked, {} differing from the source the card read beside the reload ({} of {} bytes), {} not checkable; sources moved after the reload read them {} ({} bytes)\n", k[0], k[1], k[3], k[2], k[4], k[5], k[6]));
+        }
+        if k[7] > 0 {
+            s.push_str(&format!("    reload check, old way (tune image_reload_gpu 3): {} checked, sources moved by the next drain after the CPU read them {} ({} bytes)\n", k[7], k[8], k[9]));
+        }
+        s.push_str(&format!("    fast clears decided in the command stream per flip: {}; left before (parallel recorder, compute batch, off/other) [{}]\n", c.join(", "), left.join(", ")));
+        let (ns, n) = (RELOAD_CPU[0].load(Ordering::Relaxed), RELOAD_CPU[1].load(Ordering::Relaxed));
+        s.push_str(&format!("    overwritten images' reloads in the command stream per flip: {}; on the CPU after a drain {:.2} a flip, {:.2} ms a flip ({:.0} us each)\n", g.join(", "), n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3));
+    }
+    let mut places: Vec<(StopPlace, [u64; 3])> = STOP_PLACES.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
+    let stops: u64 = places.iter().map(|p| p.1[0]).sum();
+    places.sort_by_key(|p| std::cmp::Reverse(p.1[0]));
+    let top: Vec<String> = places.iter().take(10).map(|((sig, i, off, why, img), v)| format!("run {sig:#x} chunk {i} +{off:#x} {why} image {img:#x}: {:.2} a flip, in {} flips", v[0] as f64 / flips, v[2])).collect();
+    s.push_str(&format!(
+        "    its draws per flip by origin: a run's first chunk {:.1}, the rest of a chunk its worker stopped {:.1}, runs too short to split {:.1}, other {:.1}; chunks stopped {:.1} a flip at {} places, the most: {}\n",
+        d[0], d[1], d[2], d[3], stops as f64 / flips, places.len(), top.join("; ")
+    ));
+    let per = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / flips;
+    let draws: Vec<String> = SERIAL_WHY_DRAWS.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI])).filter(|(c, _)| c.load(Ordering::Relaxed) > 0).map(|(c, name)| format!("{name} {:.1}", per(c))).collect();
+    s.push_str(&format!(
+        "    the same with a multi-draw's records counted, {:.1} in all: {}; multi-draws among them {:.1} packets, {:.1} records (`tune run_multi_start` {})\n",
+        SERIAL_WHY_DRAWS.iter().map(per).sum::<f64>(),
+        draws.join(", "),
+        per(&SERIAL_MULTI[0]),
+        per(&SERIAL_MULTI[1]),
+        super::tune::run_multi_start()
+    ));
     let re: Vec<u64> = RUN_EPOCHS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     s.push_str(&format!(
         "    its serial runs planned: {:.1} a flip, {:.1} commands a flip run in them, {:.1}% of those at the epoch their run was planned in, {:.0} us after planning on average\n",
@@ -3441,6 +3794,8 @@ impl Cp {
             markers: Vec::new(),
             ctx_stack: Vec::new(),
             cur_packet: 0,
+            multi_first: (0, 0),
+            multi_to: u32::MAX,
             cur_opcode: 0,
             waiting_on: 0,
             wait_flag: None,
@@ -3476,7 +3831,9 @@ impl Cp {
             chunk_costs: None,
             chunk_waits: std::sync::Arc::from(Vec::new()),
             hs_until: (0, 0),
+            stop_rest: (0, 0),
             run_costs: HashMap::new(),
+            prog_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
             run_cuts: HashMap::new(),
             last_wait_gpu: false,
@@ -3732,6 +4089,7 @@ impl Cp {
             e.stopped = false;
             e.stop_why = "";
             e.chunk_reads.clear();
+            e.chunk_slot_reads.clear();
             e.stale_reads.clear();
             e.stale_writes.clear();
         }
@@ -3744,15 +4102,43 @@ impl Cp {
         }
     }
 
+    /// The first draw not executed yet of the multi-draw packet at `packet`.
+    fn multi_draw_at(&self, packet: u64) -> u32 {
+        if self.multi_first.0 == packet { self.multi_first.1 } else { 0 }
+    }
+
+    /// Execution goes on at `p`, inside a multi-draw packet if it names a draw. Returns the packet.
+    fn go_on_at(&mut self, p: super::par::Place) -> u64 {
+        self.multi_first = p;
+        p.0
+    }
+
     /// Executes the packets in [from, to) of a run (a parallel worker):
-    /// returns the address of the packet where the executor stopped (it
+    /// returns the place where the executor stopped (the command there
     /// and the rest are left to the main command processor), or None.
-    pub fn run_chunk(&mut self, from: u64, to: u64) -> Option<u64> {
+    pub fn run_chunk(&mut self, from: super::par::Place, to: super::par::Place) -> Option<super::par::Place> {
+        self.multi_first = from;
+        let stopped = self.run_chunk_packets(from.0, to);
+        self.multi_to = u32::MAX;
+        stopped.map(|at| (at, self.multi_draw_at(at)))
+    }
+
+    /// Counts a compute queue's packet that orders later work after earlier work, or may
+    /// (`orders`, `tune title_order`): on the queue's own thread and in a run's chunks alike.
+    fn note_order(&mut self, op: &Op) {
+        if self.compute && orders(op) {
+            if let Some(e) = self.exec.as_mut() {
+                e.title_ordered();
+            }
+        }
+    }
+
+    fn run_chunk_packets(&mut self, from: u64, to: super::par::Place) -> Option<u64> {
         let f = Fetched::new(from, 0);
         let mut cur = from;
         let mut commands = 0u64;
         let mut last = crate::hostarch::cycles();
-        while cur < to {
+        while (cur, self.multi_draw_at(cur)) < to {
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
             }
@@ -3771,7 +4157,7 @@ impl Cp {
             let kept = if self.compute { matches!(opcode, op::WRITE_DATA | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) } else { matches!(opcode, op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64) };
             // (Multi-draws: in a run only where it holds them, `run_multi`.)
             let multi = matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && !self.compute;
-            if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || (!self.compute && gfx_run_event(opcode, n, f.rd(cur + 4)))) {
+            if (next > to.0 && cur != to.0) || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || (!self.compute && gfx_run_event(opcode, n, f.rd(cur + 4)))) {
                 return Some(cur);
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -3785,6 +4171,8 @@ impl Cp {
             // and the rest go to the main command processor.
             if kept {
                 let node = ir::decode(cur, h, n, &p);
+                // (They don't come by `packet`, and count as ordering all the same.)
+                self.note_order(&node.op);
                 let ok = match node.op {
                     Op::Memory(Memory::Write { destination, fixed_address, address, data }) => self.chunk_write_data(destination, fixed_address, address, data, &p),
                     op => self.chunk_pass(&op, cur),
@@ -3813,9 +4201,10 @@ impl Cp {
             // first visit froze 11.1 s, ~15 particle programs of ~0.7 s on
             // one of queue 0x50's workers, 2026-11-01 night).
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
-                self.compile_ctx.set(Some((f.base, next, to)));
+                self.compile_ctx.set(Some((f.base, next, to.0)));
             }
             let node = ir::decode(cur, h, n, &p);
+            self.multi_to = if cur == to.0 { to.1 } else { u32::MAX };
             let flow = self.packet(&node, &p);
             self.compile_ctx.set(None);
             if command {
@@ -3828,6 +4217,7 @@ impl Cp {
                 self.drop_ahead();
                 return Some(cur);
             }
+            self.multi_first = (0, 0);
             if !matches!(flow, Flow::Next) {
                 self.drop_ahead();
                 return Some(next);
@@ -3877,6 +4267,14 @@ impl Cp {
     /// such writes).
     fn run_multi(&self, opc: u32) -> bool {
         !self.compute && self.main_gfx && matches!(opc, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI)
+    }
+
+    /// Whether a run may begin at a packet `opc`: at a draw or dispatch, and (`tune
+    /// run_multi_start`) at a multi-draw, which a run holds anyway (`run_multi`). Without the
+    /// latter all multi-draws after a run's end stayed here up to the next plain command: 97% of
+    /// one title's draws come from such packets, 4.3 each.
+    fn begins_run(&self, opc: u32) -> bool {
+        is_command(opc) || super::tune::run_multi_start() != 0 && self.run_multi(opc)
     }
 
     /// `run_pass` without preparing the label's read (the scan ahead).
@@ -4097,6 +4495,11 @@ impl Cp {
         self.exec.as_ref().map_or("", |e| e.stop_why)
     }
 
+    /// The image whose overwrite stopped this worker's chunk (`tune cp_classes`; else 0).
+    pub fn worker_stop_image(&self) -> u64 {
+        self.exec.as_ref().map_or(0, |e| e.stop_image)
+    }
+
     /// After a label wait of the graphics queue: the CPU may have written
     /// data before releasing it, so shared batch-start copies are dropped
     /// (`gpu::precache`), unless the label holds what a GPU queue's CP wrote
@@ -4287,11 +4690,16 @@ impl Cp {
     }
 
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
-    /// copy such pages into the mirror, or the CPU read them for it (`par::commit`).
+    /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
+    /// them for it (`par::commit`).
     pub fn worker_stale(&self, writes: &super::ranges::Ranges) -> Option<&'static str> {
         let e = self.exec.as_ref().filter(|_| !writes.is_empty())?;
         if e.closed_uploads_over(writes) {
             Some("uploads over earlier writes")
+        } else if e.closed_copies_over(writes) {
+            Some("copies of earlier writes")
+        } else if e.chunk_slot_reads_over(writes) {
+            Some("slot reads of earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {
                 // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)
@@ -4486,6 +4894,13 @@ impl Cp {
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64, max: usize) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
         let mut ends: Vec<u64> = Vec::new();
+        let mut ats: Vec<u64> = Vec::new();
+        let mut draws: Vec<u32> = Vec::new();
+        // (Its programs, followed through the register writes: pixel, vertex, compute.)
+        let mut progs: Vec<u64> = Vec::new();
+        let (by_program, large_own) = (super::tune::cost_by_program(), super::tune::large_packet_costs());
+        const PROGS: [u32; 3] = [0x008, 0x0C8, 0x20C];
+        let mut prog = PROGS.map(|r| self.reg(Space::Sh, r));
         let mut args: Vec<(u64, u64)> = Vec::new();
         // (A count or a dispatch among them: the CPU reads those.)
         let mut cpu_args = false;
@@ -4546,6 +4961,13 @@ impl Cp {
             }
             // (Register writes, most of a run's packets, are state that no check below takes.)
             if matches!(opc, op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX | op::SET_SH_REG | op::SET_SH_REG_INDEX | op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX) {
+                if by_program && matches!(opc, op::SET_SH_REG | op::SET_SH_REG_INDEX) {
+                    for (v, r) in prog.iter_mut().zip(PROGS) {
+                        if let Some(x) = sh_value(r, n, |i| f.rd(c + 4 * (1 + i))) {
+                            *v = x;
+                        }
+                    }
+                }
                 c = next;
                 continue;
             }
@@ -4562,6 +4984,16 @@ impl Cp {
                 }
                 dispatched |= matches!(node.op, Op::Dispatch(_));
                 ends.push(next);
+                ats.push(at);
+                progs.push(if matches!(node.op, Op::Dispatch(_)) { prog[2] as u64 } else { (prog[0] as u64 | (prog[1] as u64) << 32) & !LARGE });
+                draws.push(match node.op {
+                    Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) => max_count.clamp(1, 1 << 16),
+                    _ => 1,
+                });
+                if large_own && large_packet(draws[draws.len() - 1], super::tune::multi_share() as u32) {
+                    let last = progs.len() - 1;
+                    progs[last] |= LARGE;
+                }
                 match node.op {
                     Op::Draw(Draw::Indirect { indexed, offset, .. }) => args.push((draw_base + offset as u64, Draw::record_bytes(indexed))),
                     Op::Draw(Draw::IndirectMulti { indexed, offset, max_count, count_address, stride, .. }) => {
@@ -4657,17 +5089,86 @@ impl Cp {
             HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
             HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
         }
-        PlanScan { ends, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, ats, draws, progs, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+    }
+
+    /// The costs of the run `sig` of `n` commands, planned now; one seen for the first time begins
+    /// with its programs' (`tune cost_by_program`).
+    fn run_cost<'a>(all: &'a mut HashMap<u64, RunCost>, known: &HashMap<u64, f32>, sig: u64, n: usize, frame: u64, progs: &[u64], draws: Option<&[u32]>) -> &'a mut RunCost {
+        let on = super::tune::cost_by_program();
+        let rc = all.entry(sig).or_insert_with(|| {
+            let costs = if on { costs_by_program(known, progs, draws) } else { vec![f32::NAN; n] };
+            let with = costs.iter().filter(|c| c.is_finite()).count() as u64;
+            BY_PROGRAM[0].fetch_add(1, Ordering::Relaxed);
+            BY_PROGRAM[1].fetch_add(with, Ordering::Relaxed);
+            BY_PROGRAM[2].fetch_add(n as u64 - with, Ordering::Relaxed);
+            RunCost { costs, draws: Vec::new(), progs: Vec::new(), seen: frame }
+        });
+        rc.seen = frame;
+        if on {
+            // (Each time: the same headers may come with other programs.)
+            rc.progs.clear();
+            rc.progs.extend_from_slice(progs);
+            if let Some(d) = draws.filter(|d| rc.draws != *d) {
+                rc.draws = d.to_vec();
+            }
+        }
+        rc
+    }
+
+    /// `tune multi_share`: where `m` workers' chunks of a run begin (command, draw), and what each
+    /// was expected to cost, by what the split went by (`par::Laps`). None: not cut inside a packet.
+    fn share_run(&mut self, draws: &[u32], progs: &[u64], m: usize, sig: u64) -> Option<(Vec<(usize, u32)>, (usize, Vec<f64>))> {
+        let n = draws.len();
+        // (`plan_chunks`' key and entry.)
+        let sig = (sig ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let rc = Self::run_cost(&mut self.run_costs, &self.prog_costs, sig, n, frame, progs, Some(draws));
+        if rc.costs.len() != n {
+            return None;
+        }
+        if rc.draws != draws {
+            rc.draws = draws.to_vec();
+        }
+        let weights = share_weights(&rc.costs, draws);
+        let measured = rc.costs.iter().any(|c| c.is_finite());
+        let mut places = share_places(&weights, draws, super::par::main_weight(), m, super::tune::multi_share() as u32);
+        // (Fewer commands than chunks: cut only inside one, the largest in halves at least.)
+        if n <= m && places.iter().all(|p| p.1 == 0) {
+            let (i, &d) = draws.iter().enumerate().max_by_key(|d| d.1)?;
+            places = vec![(i, d / 2)];
+        }
+        let inside = places.iter().filter(|p| p.1 != 0);
+        if inside.clone().next().is_none() {
+            return None;
+        }
+        let mut packets: Vec<usize> = inside.clone().map(|p| p.0).collect();
+        SHARED[2].fetch_add(packets.len() as u64, Ordering::Relaxed);
+        packets.dedup();
+        SHARED[1].fetch_add(packets.len() as u64, Ordering::Relaxed);
+        SHARED[0].fetch_add(1, Ordering::Relaxed);
+        let before = |&(i, k): &(usize, u32)| weights[..i].iter().sum::<f64>() + if k == 0 { 0.0 } else { weights[i] * k as f64 / draws[i] as f64 };
+        let at: Vec<f64> = places.iter().map(before).chain([weights.iter().sum()]).collect();
+        let est = at.windows(2).map(|w| w[1] - w[0]).collect();
+        Some((places, (if measured { 0 } else { 1 }, est)))
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
     /// their start states and the run's end state (`tune past_runs`; not for a held run).
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
-    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
+    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], ats: &[u64], draws: Option<&[u32]>, progs: &[u64], run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
+        let shared = draws.filter(|d| !whole && shares(d, super::tune::multi_share() as u32)).and_then(|d| self.share_run(d, progs, chunks - 1, sig));
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
-        let (main_n, m) = recording_split(n, chunks, chunk_min, super::par::main_weight(), whole);
+        // (Cut inside packets: `share_run` has the places.)
+        let (mut main_n, m) = if shared.is_some() { (0, 1) } else { recording_split(n, chunks, chunk_min, super::par::main_weight(), whole) };
+        let draws = draws.filter(|_| shared.is_none());
+        // (`draws`, a multi-draw's records counted: the shares are of the draws.)
+        if let Some(d) = draws.filter(|_| !whole) {
+            let w = super::par::main_weight();
+            main_n = commands_for_share(d, w / (w + m as f64), chunk_min, n - m * chunk_min);
+        }
         let per = (n - main_n) / m;
         // At equal recording cost when the run was measured before, else at
         // equal command counts.
@@ -4678,19 +5179,39 @@ impl Cp {
                 self.run_costs_pruned = frame;
                 self.run_costs.retain(|_, r| r.seen + 120 >= frame);
             }
-            let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], seen: frame });
-            rc.seen = frame;
+            let rc = Self::run_cost(&mut self.run_costs, &self.prog_costs, sig, n, frame, progs, draws);
             if rc.costs.len() == n {
                 cost_firsts(&rc.costs, main_n, n, m, chunk_min)
             } else {
                 None
             }
         };
+        let by_draws = || draws.and_then(|d| cost_firsts(&d.iter().map(|&x| x as f32).collect::<Vec<_>>(), main_n, n, m, chunk_min));
         if costed.is_some() {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
-        let firsts: Vec<usize> = costed.unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
-        let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
+        let by_cost = costed.is_some();
+        let firsts: Vec<usize> = costed.or_else(by_draws).unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
+        // What each chunk was expected to cost, by what the split went by (`par::Laps`).
+        let est = {
+            let costs = self.run_costs.get(&sig).filter(|_| by_cost).map(|r| &r.costs);
+            let sum = |a: usize, b: usize| match (costs, draws) {
+                (Some(c), _) => c[a..b].iter().map(|&x| x as f64).sum(),
+                (None, Some(d)) => d[a..b].iter().map(|&x| x as f64).sum(),
+                (None, None) => (b - a) as f64,
+            };
+            let each = (0..firsts.len()).map(|i| sum(firsts[i], firsts.get(i + 1).copied().unwrap_or(n))).collect();
+            (if by_cost { 0 } else if draws.is_some() { 1 } else { 2 }, each)
+        };
+        let mut starts: Vec<super::par::Place> = firsts.iter().map(|&i| (if i == 0 { from } else { ends[i - 1] }, 0)).collect();
+        let (mut firsts, mut est) = (firsts, est);
+        if let Some((places, shares)) = shared {
+            // (A part of the first command is the command processor's: its part is not empty.)
+            main_n = places[0].0.max(1);
+            starts = places.iter().map(|&(i, k)| if k != 0 { (ats[i], k) } else { (if i == 0 { from } else { ends[i - 1] }, 0) }).collect();
+            firsts = places.iter().map(|p| p.0).collect();
+            est = shares;
+        }
         // The state at each chunk's start.
         let mut st = self.chunk_state();
         let mut states: Vec<Box<ChunkState>> = Vec::new();
@@ -4699,7 +5220,7 @@ impl Cp {
         let mut c = from;
         // (`tune plan_check`: the same a register at a time.)
         let mut check = super::tune::plan_check().then(|| self.chunk_state());
-        for &s in &starts {
+        for &(s, _) in &starts {
             while c < s {
                 let h = f.rd(c);
                 let header = Header::new(h);
@@ -4781,7 +5302,7 @@ impl Cp {
             }
             st
         });
-        PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig }
+        PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est }
     }
 
     /// The stop "next run" of a stretch recorded past a run: the next run planned now, before
@@ -4800,15 +5321,15 @@ impl Cp {
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
-        let chunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
-        if n < par_min || chunks < 2 {
+        let by_draws = super::tune::run_multi_start() >= 2;
+        let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
             return false;
-        }
+        };
         let start = self.chunk_state();
         let whole = self.main_gfx && !self.compute && super::par::whole_run() && scan.pure_direct();
-        let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
+        let chunks = self.plan_chunks(f, from, &scan.ends, &scan.ats, by_draws.then_some(&scan.draws[..]), &scan.progs, scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
         self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks }));
         PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
         PLAN_AHEAD[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -4870,15 +5391,19 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, ats, draws, progs, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
-        let chunks = ((k + 1) * super::par::split()).min(n / chunk_min);
+        let by_draws = super::tune::run_multi_start() >= 2 && !self.compute;
+        let most = (k + 1) * super::par::split();
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
-        let chunks = if held_run { chunks.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { chunks };
-        if n < par_min || chunks < 2 || (held_run && n < super::tune::held_min()) {
+        let most = if held_run { most.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { most };
+        // (A held run is not cut inside a packet: its parts' counts are its stretch's.)
+        let by_draws = by_draws && !(held_run && shares(&draws, super::tune::multi_share() as u32));
+        let split = run_chunks(&draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, most).filter(|_| !held_run || n >= super::tune::held_min());
+        let Some((chunks, chunk_min)) = split else {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
@@ -4889,7 +5414,7 @@ impl Cp {
             lap.mark(0);
             PLAN_PHASES[1].fetch_add(1, Ordering::Relaxed);
             return;
-        }
+        };
         // Held: not planned where planning would stop the stretch (it is recorded by this
         // command processor alone, as before, until its own stop): fast clears pending (a run
         // applies them at its start), indirect arguments its held work writes or that its
@@ -5020,9 +5545,9 @@ impl Cp {
         // The chunks: planned ahead, else now.
         let pc = match ahead {
             Some(pc) => pc,
-            None => self.plan_chunks(f, from, &ends, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
+            None => self.plan_chunks(f, from, &ends, &ats, by_draws.then_some(&draws[..]), &progs, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
         };
-        let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig } = pc;
+        let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est } = pc;
         lap.mark(4);
         let mut workers = Vec::new();
         for i in 0..k.min(starts.len()) {
@@ -5074,9 +5599,10 @@ impl Cp {
             }
         }
         lap.mark(8);
-        let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
+        let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { (run_end, 0) })).collect();
         let mut run = super::par::Run::new(queue);
         run.timed = true;
+        run.laps = super::par::Laps::new(est);
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
         run.passed_waits = std::sync::Arc::from(approved);
@@ -5136,7 +5662,7 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -5163,7 +5689,7 @@ impl Cp {
             if pr.sync {
                 self.fence_pending = true;
             }
-            (pr.run.clone(), i, if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len())
+            (pr.run.clone(), i, if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { (pr.end, 0) }, pr.next == pr.starts.len())
         };
         self.submit_gpu("par");
         if super::parstale::on() {
@@ -5172,11 +5698,16 @@ impl Cp {
         }
         run.grant(i);
         let (done, waited) = run.collect(i, &self.name, || "wait: parallel chunk".into());
+        self.stop_rest = (0, 0);
+        if let (Some(s), Some(pr), true) = (done.stopped, self.par.as_ref(), self.main_gfx && super::tune::cp_classes()) {
+            note_stop_place((pr.sig, i, s.0.wrapping_sub(pr.from), done.why, done.image));
+            self.stop_rest = (s.0, to.0);
+        }
         // (Before the run ends below.)
-        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?, p.parts(i))));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
         // it from now on.
-        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "CPU reads of earlier writes")) {
+        if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "copies of earlier writes" | "CPU reads of earlier writes")) {
             if let Some(&first) = pr.firsts.get(i).filter(|&&c| c > 0) {
                 let frame = super::FRAMES.load(Ordering::Relaxed);
                 if self.run_cuts.len() > 1024 {
@@ -5209,8 +5740,8 @@ impl Cp {
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
         }
-        if let Some((sig, n, first)) = cost_key {
-            self.note_chunk_costs(sig, n, first, &done.costs);
+        if let Some((sig, n, first, parts)) = cost_key {
+            self.note_chunk_costs(sig, n, first, &done.costs, parts);
         }
         // This queue's later work and CP effects follow the chunk's batches
         // (a label written after the run must wait for them).
@@ -5221,9 +5752,9 @@ impl Cp {
         match done.stopped {
             Some(s) => {
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
-                s
+                self.go_on_at(s)
             }
-            None => to,
+            None => self.go_on_at(to),
         }
     }
 
@@ -5238,7 +5769,7 @@ impl Cp {
             let pr = self.par.as_mut().unwrap();
             let i = pr.next;
             pr.next += 1;
-            (pr.run.clone(), i, pr.starts[i], if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len(), pr.unheld.is_some())
+            (pr.run.clone(), i, pr.starts[i], if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { (pr.end, 0) }, pr.next == pr.starts.len(), pr.unheld.is_some())
         };
         // Its own work before the chunk: closed, a segment of the stretch's commit (or, the
         // stretch settled, to the GPU).
@@ -5252,15 +5783,15 @@ impl Cp {
         let (done, waited) = run.collect_held(i);
         tw.end(&self.name, || "wait: held chunk".into());
         HELD_RUNS[4].fetch_add(waited, Ordering::Relaxed);
-        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?, p.parts(i))));
         let mut taken: Option<Box<Unheld>> = None;
         if last {
             taken = self.par.take().and_then(|p| p.unheld);
         } else if let Some(pr) = self.par.as_mut() {
             pr.waited_ns += waited;
         }
-        if let Some((sig, n, first)) = cost_key {
-            self.note_chunk_costs(sig, n, first, &done.costs);
+        if let Some((sig, n, first, parts)) = cost_key {
+            self.note_chunk_costs(sig, n, first, &done.costs, parts);
         }
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
@@ -5282,7 +5813,7 @@ impl Cp {
             } else {
                 self.held_cancelled();
             }
-            return from;
+            return self.go_on_at(from);
         }
         let failed = done.held.is_none();
         if let Some(w) = self.past_wait.as_deref_mut() {
@@ -5312,8 +5843,8 @@ impl Cp {
         self.fe2_set_run(share, part as usize);
         self.set_chunk_state(&done.state);
         match done.stopped {
-            Some(s) => s,
-            None => to,
+            Some(s) => self.go_on_at(s),
+            None => self.go_on_at(to),
         }
     }
 
@@ -5324,7 +5855,7 @@ impl Cp {
     /// the image cache); else they are dropped, the rest of the run cancelled (later chunks may
     /// have left pages to its uploads), and the chunk is recorded here from its start (`from`).
     /// `taken`: the run's state when this was its last chunk. Returns where to continue.
-    fn unheld_collect(&mut self, run: &super::par::Run, i: usize, from: u64, to: u64, done: super::par::Done, taken: Option<Box<Unheld>>) -> u64 {
+    fn unheld_collect(&mut self, run: &super::par::Run, i: usize, from: super::par::Place, to: super::par::Place, done: super::par::Done, taken: Option<Box<Unheld>>) -> u64 {
         HELD_RUNS[13].fetch_add(1, Ordering::Relaxed);
         let mut verdict: Result<Vec<(u64, u64)>, &'static str> = Err("failed");
         if let Some(h) = done.held.as_deref() {
@@ -5371,8 +5902,8 @@ impl Cp {
                 self.fe2_set_run(if self.par.is_some() { run.id } else { 0 }, part as usize);
                 self.set_chunk_state(&done.state);
                 match done.stopped {
-                    Some(s) => s,
-                    None => to,
+                    Some(s) => self.go_on_at(s),
+                    None => self.go_on_at(to),
                 }
             }
             (r, _) => {
@@ -5389,7 +5920,7 @@ impl Cp {
                     self.held_truncate(&[]);
                 }
                 self.fe2_set_run(0, 0);
-                from
+                self.go_on_at(from)
             }
         }
     }
@@ -5589,6 +6120,8 @@ impl Cp {
     /// on at the stop; else it is dropped (`Exec::past_drop`) and execution
     /// goes back to the wait, which passes now. Returns where.
     fn past_wait_settle(&mut self) -> Option<u64> {
+        // (As in `past_settle`.)
+        let first = std::mem::replace(&mut self.multi_first, (0, 0));
         // (A run held planning passed over, `tune held_runs`, may be planned once the stretch
         // settled: its label passed, its clears applied at its start.)
         if super::tune::held_runs() {
@@ -5804,6 +6337,7 @@ impl Cp {
         if why == "label" {
             self.submit_gpu("label");
         }
+        self.multi_first = first;
         Some(at)
     }
 
@@ -5838,7 +6372,7 @@ impl Cp {
             self.fence_pending = true;
         }
         if self.shape() {
-            crate::info!("cb shape: past a run of {} chunks from {:#x} to {:#x}, depth {}", pr.starts.len(), pr.starts.first().copied().unwrap_or(0), pr.end, self.depth);
+            crate::info!("cb shape: past a run of {} chunks from {:#x} to {:#x}, depth {}", pr.starts.len(), pr.starts.first().map_or(0, |s| s.0), pr.end, self.depth);
         }
         self.submit_gpu("par");
         pr.run.grant(0);
@@ -5847,7 +6381,7 @@ impl Cp {
         let end = pr.end;
         self.set_chunk_state(&end_state);
         let region = self.region;
-        let across = self.depth == 1 && pr.starts.iter().chain([&pr.end]).all(|&a| Self::in_region(region, a));
+        let across = self.depth == 1 && pr.starts.iter().map(|s| s.0).chain([pr.end]).all(|a| Self::in_region(region, a));
         self.past = Some(Box::new(Past { pr, end_state, end_unknown, across, region, stack: self.ctx_stack.clone(), markers: self.markers.clone(), pred: self.pred.clone(), fence_pending: self.fence_pending, began: Instant::now() }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         if let Some(e) = self.exec.as_mut() {
@@ -5867,16 +6401,18 @@ impl Cp {
     /// dropped (`Exec::past_drop`) and execution goes on from the run's end
     /// (or a stopped chunk's stop, as `par_collect` would). Returns where.
     fn past_settle(&mut self) -> Option<u64> {
+        // (The stop inside a multi-draw packet: only where what was recorded is kept.)
+        let first = std::mem::replace(&mut self.multi_first, (0, 0));
         let past = self.past.take().unwrap();
         let region = past.region;
         let held = self.held.take();
         let (why, at) = held.as_ref().and_then(|h| h.stop).unwrap_or(("stopped", past.pr.end));
         let t = Instant::now();
-        let first_start = past.pr.starts.first().copied().unwrap_or(0);
+        let first_start = past.pr.starts.first().map_or(0, |s| s.0);
         let mut pr = past.pr;
         let mut writes = super::ranges::Ranges::new();
         let mut end_state: Option<ChunkState> = None;
-        let mut stopped: Option<(u64, ChunkState)> = None;
+        let mut stopped: Option<(super::par::Place, ChunkState)> = None;
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
@@ -5889,7 +6425,7 @@ impl Cp {
             if pr.sig != 0 && !done.costs.is_empty() {
                 if let Some(&first) = pr.firsts.get(i) {
                     let (sig, n) = (pr.sig, pr.n);
-                    self.note_chunk_costs(sig, n, first, &done.costs);
+                    self.note_chunk_costs(sig, n, first, &done.costs, pr.parts(i));
                 }
             }
             writes.extend(&done.writes);
@@ -5930,6 +6466,7 @@ impl Cp {
             if why == "label" {
                 self.submit_gpu("label");
             }
+            self.multi_first = first;
             return Some(at);
         }
         e.past_drop();
@@ -5956,7 +6493,7 @@ impl Cp {
                 if pr.next < pr.starts.len() {
                     self.par = Some(pr);
                 }
-                s
+                self.go_on_at(s)
             }
             None => {
                 if let Some(st) = &end_state {
@@ -5988,15 +6525,51 @@ impl Cp {
     /// `first`) into its run's costs (`tune par_cost`): smoothed; a chunk's
     /// first command (it carries the chunk's setup) only when unknown, as
     /// the mean of the others.
-    fn note_chunk_costs(&mut self, sig: u64, n: usize, first: usize, costs: &[u32]) {
+    /// `parts`: the draw its first command began at, and the command its end lies in with the draw
+    /// it ended before (`tune multi_share`).
+    fn note_chunk_costs(&mut self, sig: u64, n: usize, first: usize, costs: &[u32], parts: (u32, (usize, u32))) {
         let Some(rc) = self.run_costs.get_mut(&sig) else { return };
-        if rc.costs.len() != n || costs.len() < 2 {
+        let (from, (last, to)) = parts;
+        if rc.costs.len() == n && (from != 0 || to != 0) {
+            // A packet's part stands for the packet by its share of the draws.
+            let RunCost { costs: known, draws, progs, .. } = rc;
+            for (j, &c) in costs.iter().enumerate() {
+                let at = first + j;
+                let (Some(slot), Some(&d)) = (known.get_mut(at), draws.get(at)) else { break };
+                let lo = if j == 0 { from } else { 0 };
+                let hi = if at == last && to != 0 { to } else { d };
+                if hi <= lo || !teaches(j == 0 && from == 0 && hi == d, progs.get(at)) {
+                    continue;
+                }
+                let v = c as f32 * d as f32 / (hi - lo) as f32;
+                if let Some(&p) = progs.get(at) {
+                    note_program_cost(&mut self.prog_costs, p, c as f32 / (hi - lo) as f32);
+                }
+                *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
+            }
+            return;
+        }
+        if rc.costs.len() != n {
+            return;
+        }
+        // (A chunk that begins with a large packet, `teaches`.)
+        let d = rc.draws.get(first).map_or(1, |&d| d.max(1));
+        if let (Some(&p), Some(&c), Some(slot)) = (rc.progs.get(first).filter(|p| teaches(true, Some(p))), costs.first(), rc.costs.get_mut(first)) {
+            let v = c as f32;
+            note_program_cost(&mut self.prog_costs, p, v / d as f32);
+            *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
+        }
+        if costs.len() < 2 {
             return;
         }
         let mut sum = 0.0f64;
         for (j, &c) in costs.iter().enumerate().skip(1) {
             let Some(slot) = rc.costs.get_mut(first + j) else { break };
             let v = c as f32;
+            if let Some(&p) = rc.progs.get(first + j) {
+                let d = rc.draws.get(first + j).map_or(1, |&d| d.max(1));
+                note_program_cost(&mut self.prog_costs, p, v / d as f32);
+            }
             *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
             sum += c as f64;
         }
@@ -6597,6 +7170,11 @@ impl Cp {
     /// path (switch off, nothing outstanding, or earlier CPU-side effects
     /// still pending, which it must not overtake).
     fn gpu_cp_write(&mut self, a: u64, data: &[u32], label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
+        self.gpu_cp_store(a, 4 * data.len() as u64, data[0] as u64, label, end_of_pipe, |e| e.gpu_cp_write(a, data, label, end_of_pipe))
+    }
+
+    /// `gpu_cp_write` of `bytes` bytes that `store` records, the first of them `first` (for the diagnosis).
+    fn gpu_cp_store(&mut self, a: u64, bytes: u64, first: u64, label: Option<(u64, u8)>, end_of_pipe: bool, store: impl FnOnce(&mut super::exec::Exec) -> bool) -> bool {
         // Writes recorded into held batches follow the work before them:
         // always recorded into its batch.
         let held = self.held.is_some();
@@ -6611,14 +7189,14 @@ impl Cp {
             return false;
         }
         if !held {
-            super::replay::note_cp_write(a, 4 * data.len() as u64);
+            super::replay::note_cp_write(a, bytes);
         }
         let needs_prior = end_of_pipe || self.fence_pending;
         let Some(e) = self.exec.as_mut() else { return false };
         // Nothing outstanding to follow: the CPU performs the write now.
         let refused = if !held && !(e.busy() && (needs_prior || e.deferred_pending())) {
             Some(0)
-        } else if !e.gpu_cp_write(a, data, label, end_of_pipe) {
+        } else if !store(e) {
             Some(2)
         } else {
             None
@@ -6645,8 +7223,29 @@ impl Cp {
         if m.len() > 1 << 16 {
             m.clear();
         }
-        m.insert(a & !7, (self.name.clone(), label.map(|l| l.0).unwrap_or(data[0] as u64), self.cur_packet, a));
+        m.insert(a & !7, (self.name.clone(), label.map(|l| l.0).unwrap_or(first), self.cur_packet, a));
         true
+    }
+
+    /// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`, in order with the CP
+    /// writes before it: a title clears a query's counters with a WRITE_DATA right before the first
+    /// dump, and where that is left to the GPU, counters stored at once were cleared after it. Such
+    /// a query read "hidden", and what it stood for was drawn in shadow maps only.
+    fn zpass_dump(&mut self, a: u64) {
+        if !valid(a, ZPASS_BYTES) {
+            return;
+        }
+        ZPASS_DUMPS.fetch_add(1, Ordering::Relaxed);
+        let v = next_zpass();
+        if self.gpu_cp_store(a, ZPASS_BYTES, v, None, false, |e| e.gpu_cp_counters(a, v)) {
+            return;
+        }
+        let write = move || {
+            for rb in 0..16u64 {
+                unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
+            }
+        };
+        self.effect(false, Some((a, ZPASS_BYTES)), Box::new(write));
     }
 
     fn effect(&mut self, end_of_pipe: bool, write: Option<(u64, u64)>, f: Box<dyn FnOnce() + Send>) -> Option<u64> {
@@ -6675,6 +7274,7 @@ impl Cp {
             Some((a, n)) if super::fe2::on() => Box::new(move || {
                 f();
                 super::fe2::invalidate(a, n);
+                super::resident::slots_written(a, n);
             }) as Box<dyn FnOnce() + Send>,
             _ => f,
         };
@@ -7401,7 +8001,7 @@ impl Cp {
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
-        for i in 0..count.min(1 << 16) {
+        for i in self.multi_draw_at(self.cur_packet)..count.min(1 << 16).min(self.multi_to) {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !guest_readable(a, rec) {
                 break;
@@ -7439,12 +8039,37 @@ impl Cp {
                 continue;
             }
             self.draw(args);
+            // Stopped at this draw (a worker, or a stretch recorded past a wait or a run): it and
+            // the rest are executed once more, by the main command processor; not those before it.
+            if self.exec.as_ref().is_some_and(|e| e.stopped) {
+                self.note_multi_stop(drawn);
+                self.multi_first = (self.cur_packet, i);
+                break;
+            }
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
             outcome = std::mem::take(&mut self.last_draw).into_owned();
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
         format!("{drawn} of {count} draws ({}){detail}", if drawn > 0 { outcome } else { "none".into() })
+    }
+
+    /// Recording stopped at a multi-draw packet's draw after `before` of its draws were
+    /// recorded: execution goes on at that draw (`multi_first`).
+    fn note_multi_stop(&self, before: u32) {
+        let c = &MDI_STOPS;
+        c[0].fetch_add(1, Ordering::Relaxed);
+        if before == 0 {
+            return;
+        }
+        c[1].fetch_add(1, Ordering::Relaxed);
+        c[2].fetch_add(before as u64, Ordering::Relaxed);
+        // (CB_TARGET_MASK's nibble and CB_BLENDn_CONTROL's enable.)
+        let mask = self.reg(Space::Ctx, 0x8E);
+        if (0..8).any(|i| mask >> (4 * i) & 0xF != 0 && self.reg(Space::Ctx, 0x1E0 + i) >> 30 & 1 != 0) {
+            c[3].fetch_add(1, Ordering::Relaxed);
+            c[4].fetch_add(before as u64, Ordering::Relaxed);
+        }
     }
 
     /// Smallest and largest index of `count` indices from `start` of the
@@ -7474,9 +8099,11 @@ impl Cp {
     fn pred_value(&self) -> Option<(bool, String)> {
         let pr = self.pred?;
         let (visible, what) = match pr.op {
-            1 | 2 => {
+            // (Not from memory: its counters may still be on their way there, `zpass_dump`.)
+            1 => (true, "zpass: every query reads visible".into()),
+            2 => {
                 if !guest_readable(pr.addr, 16 * 16) {
-                    return Some((true, format!("zpass {:#x} unreadable", pr.addr)));
+                    return Some((true, format!("primitive counts {:#x} unreadable", pr.addr)));
                 }
                 let (mut sum, mut valid) = (0u64, 0);
                 for rb in 0..16u64 {
@@ -7486,7 +8113,7 @@ impl Cp {
                         sum += (e & !(1 << 63)).wrapping_sub(b & !(1 << 63));
                     }
                 }
-                (sum > 0, format!("zpass {sum} ({valid} valid pairs)"))
+                (sum > 0, format!("primitive counts {sum} ({valid} valid pairs)"))
             }
             3 => {
                 let v = if guest_readable(pr.addr, 8) { unsafe { rd64(pr.addr) } } else { 0 };
@@ -7670,13 +8297,14 @@ impl Cp {
             }
             // The next chunk of a parallel run: collected here.
             if let Some(pr) = &self.par {
-                if pr.starts[pr.next] == cur {
+                let here = (cur, self.multi_draw_at(cur));
+                if pr.starts[pr.next] == here {
                     let t = class_start(classes);
                     cur = self.par_collect();
                     class_end(8, t);
                     continue;
                 }
-                if cur > pr.starts[pr.next] {
+                if here > pr.starts[pr.next] {
                     // Execution left the run's packets.
                     self.par_cancel();
                 }
@@ -7740,8 +8368,9 @@ impl Cp {
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);
                 break;
             }
-            let skip = self.par_skip.0 == end && cur < self.par_skip.1;
-            if self.past.is_some() && self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
+            // (The rest of a multi-draw packet begins no run.)
+            let skip = self.par_skip.0 == end && cur < self.par_skip.1 || self.multi_draw_at(cur) != 0;
+            if self.past.is_some() && self.par.is_none() && !skip && self.begins_run(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
                 // The next parallel run: planned once this one is collected.
                 self.held_stop("next run", cur);
                 match self.past_settle() {
@@ -7752,13 +8381,16 @@ impl Cp {
                     None => break,
                 }
             }
-            if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
+            if self.par.is_none() && !skip && self.begins_run(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
                 let t = class_start(classes);
                 self.par_plan(&f, cur, end);
                 class_end(7, t);
+                if self.par.is_some() && !is_command(opcode) {
+                    RUNS_AT_MULTI.fetch_add(1, Ordering::Relaxed);
+                }
                 // With a whole-run handoff the first packet belongs to worker 0. Return to
                 // the collect/look-ahead path before executing it here (never emit twice).
-                if self.par.as_ref().is_some_and(|p| p.starts[p.next] == cur) {
+                if self.par.as_ref().is_some_and(|p| p.starts[p.next] == (cur, 0)) {
                     continue;
                 }
                 // (Held: planning stopped the stretch before this command.)
@@ -7890,7 +8522,16 @@ impl Cp {
                 };
                 SERIAL_WHY_ACB[k].fetch_add(1, Ordering::Relaxed);
             }
-            if classes && command && self.par.is_none() {
+            // (Multi-draws are commands here too; they stood under the effects, their draws nowhere.)
+            let records = if classes && self.run_multi(opcode) {
+                match ir::decode(cur, h, n, &p).op {
+                    Op::Draw(Draw::IndirectMulti { max_count, .. }) => Some(max_count.min(1 << 16) as u64),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if classes && (command || records.is_some()) && self.par.is_none() {
                 let k = if !f.words.is_empty() {
                     0
                 } else if f.live {
@@ -7903,6 +8544,8 @@ impl Cp {
                         32..=127 => 5,
                         _ => 6,
                     }
+                } else if !self.begins_run(opcode) {
+                    14
                 } else if self.past.is_some() {
                     9
                 } else if self.past_wait.is_some() {
@@ -7917,9 +8560,32 @@ impl Cp {
                     7
                 };
                 SERIAL_WHY[k].fetch_add(1, Ordering::Relaxed);
+                SERIAL_WHY_DRAWS[k].fetch_add(records.unwrap_or(1), Ordering::Relaxed);
+                if let Some(r) = records {
+                    SERIAL_MULTI[0].fetch_add(1, Ordering::Relaxed);
+                    SERIAL_MULTI[1].fetch_add(r, Ordering::Relaxed);
+                }
             }
             let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
-            let class = if command {
+            let mut origin: Option<usize> = None;
+            if classes && command && !dispatch && self.main_gfx {
+                let k = if self.stop_rest.0 == cur {
+                    // (The packet its worker stopped at: the command processor resumes there.)
+                    4
+                } else if self.stop_rest.0 <= cur && cur < self.stop_rest.1 {
+                    1
+                } else if self.par.is_some() {
+                    0
+                } else if self.par_skip.0 == end && cur < self.par_skip.1 {
+                    2
+                } else {
+                    3
+                };
+                DRAW_ORIGIN[k].fetch_add(1, Ordering::Relaxed);
+                origin = Some(k);
+            }
+            let t_origin = class_start(origin.is_some());
+            let class = if command || records.is_some() {
                 (if self.par.is_some() { 0 } else { 2 }) + dispatch as usize
             } else if is_state(opcode) {
                 5
@@ -7966,13 +8632,23 @@ impl Cp {
             if call {
                 self.callers.push((!f.live).then_some((next, end)));
             }
+            // (The run's next chunk begins inside this packet: up to its draw here.)
+            let cut = self.par.as_ref().map(|p| p.starts[p.next]).filter(|s| s.0 == cur && s.1 != 0);
+            self.multi_to = cut.map_or(u32::MAX, |s| s.1);
+            let entered = self.multi_draw_at(cur);
             let flow = self.packet(&node, &p);
+            self.multi_to = u32::MAX;
             if call {
                 self.callers.pop();
             }
             self.wait_ctx = None;
             self.compile_ctx.set(None);
             class_end(class, t);
+            if let (Some(k), Some((t0, w0))) = (origin, t_origin) {
+                let waited = super::timeline::waited_ns().saturating_sub(w0);
+                DRAW_ORIGIN_NS[k][0].fetch_add((t0.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
+                DRAW_ORIGIN_NS[k][1].fetch_add(waited, Ordering::Relaxed);
+            }
             acb_op_end(opcode, ta);
             stretch_op_end(opcode, tw);
             if self.held.is_some() {
@@ -8028,6 +8704,17 @@ impl Cp {
                 f = Fetched::new(next, 0);
                 f.live = true;
             }
+            if let Some(p) = cut {
+                self.multi_first = after_cut(p, entered, self.multi_draw_at(cur));
+                // (A stop is a stretch's, settled above: none comes here.)
+                debug_assert!(self.multi_first == p && !self.exec.as_ref().is_some_and(|e| e.stopped));
+                if self.multi_first != p {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| crate::warn!("gpu: the command processor's own part of a multi-draw packet stopped at a draw with no stretch to settle: it goes on there"));
+                }
+                continue;
+            }
+            self.multi_first = (0, 0);
             match flow {
                 Flow::Next => cur = next,
                 Flow::Skip(d) => cur = next + 4 * d as u64,
@@ -8108,6 +8795,7 @@ impl Cp {
             }
             reads
         });
+        self.note_order(&node.op);
         let flow = if self.ir_check.is_some() { self.packet_checked(node, p) } else { self.packet_counted(node, p) };
         if let Some(reads) = reads {
             let result = match flow {
@@ -8244,7 +8932,7 @@ impl Cp {
                 self.fence_kind = match sync {
                     IrSync::Event { event, counters } => {
                         if let Some(a) = counters {
-                            zpass_dump(a);
+                            self.zpass_dump(a);
                         }
                         (event & 0x3F) as u8
                     }
@@ -9158,6 +9846,7 @@ impl Cp {
                         super::resident::cp_wrote(dst_a, n);
                     } else if super::fe2::on() {
                         super::fe2::invalidate(dst_a, n);
+                        super::resident::slots_written(dst_a, n);
                     }
                     super::replay::note_cp_write(dst_a, n);
                     super::forward::written(dst_a, n);
@@ -9411,6 +10100,7 @@ impl Cp {
                 // `effect` says for the other forms.)
                 if super::fe2::on() {
                     super::fe2::invalidate(dst, if daic { 4 } else { bytes });
+                    super::resident::slots_written(dst, if daic { 4 } else { bytes });
                 }
                 cpw_note(&self.name, dst, if daic { 4 } else { bytes }, self.cur_packet, self.cur_opcode);
             }
@@ -10196,6 +10886,16 @@ fn words_around(at: u64) -> String {
 
 /// EVENT_WRITE event type ZPASS_DONE: the render backends store their occlusion counters.
 const ZPASS_DONE: u32 = 0x15;
+/// Occlusion-counter dumps the title asked for (status; which titles query at all).
+static ZPASS_DUMPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn zpass_status() -> String {
+    match ZPASS_DUMPS.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => format!("    occlusion queries: {n} counter dumps\n"),
+    }
+}
+
 /// PIXEL_PIPE_STAT_DUMP: the same dump of the occlusion counters (the form gfx10 titles use,
 /// with PIXEL_PIPE_STAT_CONTROL; Ratchet & Clank: Rift Apart's occlusion queries wait for
 /// every counter's valid bit, and waited forever when only ZPASS_DONE dumped).
@@ -10214,27 +10914,75 @@ fn trace_set_base() -> bool {
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
 
-/// An occlusion-counter dump (ZPASS_DONE, PIXEL_PIPE_STAT_DUMP) at `a`: each of 16 render backends' 64-bit counter
-/// (bit 63 valid) at 16-byte steps. The samples drawn are not counted; the counter only grows
-/// (by a large step per dump), so every begin/end pair reads "visible": queries never hide
-/// geometry, and predication on them always draws.
-fn zpass_dump(a: u64) {
+/// The value of the next occlusion-counter dump (bit 63: valid). The samples drawn are not counted;
+/// the counter only grows, by a large step per dump, so every begin/end pair reads "visible":
+/// queries never hide geometry, and predication on them always draws (`Cp::pred_value`).
+fn next_zpass() -> u64 {
     static COUNT: AtomicU64 = AtomicU64::new(1 << 20);
-    if !valid(a, 16 * 16) {
-        return;
-    }
-    let v = COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63;
-    for rb in 0..16u64 {
-        unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
-    }
-    super::replay::note_cp_write(a, 16 * 16);
+    COUNT.fetch_add(1 << 20, Ordering::Relaxed) | 1 << 63
 }
+
+/// Bytes from an occlusion-counter dump's address to the end of its last counter: 16 render
+/// backends' 64-bit counters at 16-byte steps (the other half of each step is the other dump's of
+/// the pair).
+const ZPASS_BYTES: u64 = 16 * 15 + 8;
 
 enum Flow {
     Next,
     Skip(u32),
     Chain(u64, u32),
     Stop,
+}
+
+#[cfg(all(test, target_os = "linux", gpu_vulkan))]
+mod occlusion_tests {
+    /// A query as titles write it: its counters cleared by a CP write that is left to the GPU, then
+    /// dumped before and after what it counts. Every pair is valid and counted something, and the
+    /// memory behind the counters is as it was.
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_query_cleared_by_the_gpu_reads_visible() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let a = crate::mem::MMAP_BASE + 0x9000_0000;
+        MEM.lock().map(a, len, VmaKind::Direct, prot, phys, 0, "occlusion query test").unwrap();
+        let words = a as *mut u32;
+        (0..68).for_each(|k| unsafe { words.add(k).write_volatile(0xDEAD) });
+        let mut cp = super::Cp::new("occlusion-query", true);
+        let mut exec = super::super::exec::Exec::new("occlusion-query").unwrap();
+        exec.begin();
+        cp.exec = Some(Box::new(exec));
+        let mut send = |op: u32, body: &[u32]| {
+            let p = |i: u64| body[i as usize];
+            let h = 3 << 30 | (body.len() as u32 - 1) << 16 | op << 8;
+            let node = super::ir::decode(0, h, body.len() as u64, &p);
+            cp.packet(&node, &p);
+        };
+        let at = |a: u64| [a as u32, (a >> 32) as u32];
+        // (A partial flush: the write after it follows the GPU work before it.)
+        send(super::op::EVENT_WRITE, &[0x407]);
+        let clear: Vec<u32> = [1 << 30 | 1 << 20 | 2 << 8].into_iter().chain(at(a)).chain([0; 64]).collect();
+        send(super::op::WRITE_DATA, &clear);
+        assert_eq!(unsafe { words.read_volatile() }, 0xDEAD, "the clearing was not left to the GPU: nothing tested");
+        for d in [a, a + 8] {
+            send(super::op::EVENT_WRITE, &[super::PIXEL_PIPE_STAT_DUMP, at(d)[0], at(d)[1]]);
+        }
+        let e = cp.exec.as_mut().unwrap();
+        e.submit_for("occlusion query test");
+        e.wait_own();
+        for rb in 0..16u64 {
+            let c = |x: u64| unsafe { ((a + 16 * rb + x) as *const u64).read_volatile() };
+            assert!(c(0) >> 63 == 1 && c(8) >> 63 == 1 && c(8) > c(0), "render backend {rb}: {:#x} {:#x}", c(0), c(8));
+        }
+        (64..68).for_each(|k| assert_eq!(unsafe { words.add(k).read_volatile() }, 0xDEAD, "past the counters"));
+        drop(cp);
+        MEM.lock().unmap_range(a, a + len);
+    }
 }
 
 #[cfg(test)]
@@ -10541,6 +11289,113 @@ mod tests {
 }
 
 #[cfg(test)]
+mod multi_run_tests {
+    use super::*;
+    use crate::mem::{self, MEM, PAGE, VmaKind};
+
+    /// A run may begin at a multi-draw where the switch says so, and only on the graphics queue;
+    /// the scan holds it wherever it stands, with its arguments and count to wait for and its
+    /// draws. (In a child process: it maps guest memory and sets a switch.)
+    #[test]
+    fn a_run_begins_at_a_multi_draw() {
+        const CHILD: &str = "PRISM5_MULTI_RUN_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::multi_run_tests::a_run_begins_at_a_multi_draw", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let base = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "multi run test").unwrap();
+            va
+        };
+        let packet = |opc: u32, body: &[u32]| -> Vec<u32> {
+            let mut p = vec![0xC000_0000 | (body.len() as u32 - 1) << 16 | opc << 8];
+            p.extend_from_slice(body);
+            p
+        };
+        let records = base + 0x800;
+        let count = base + 0xF00;
+        // Offset, base vertex and start instance registers, draw index (bit 30: count from
+        // memory), count, its address, stride, initiator.
+        let multi = |offset: u32, n: u32| packet(op::DRAW_INDEX_INDIRECT_MULTI, &[offset, 0, 0, 0, n, 0, 0, 20, 0]);
+        let counted = |offset: u32, n: u32| packet(op::DRAW_INDEX_INDIRECT_MULTI, &[offset, 0, 0, 1 << 30, n, count as u32, (count >> 32) as u32, 20, 0]);
+        let plain = || packet(op::DRAW_INDEX_AUTO, &[3, 2]);
+        let write = |packets: &[Vec<u32>]| {
+            let mut a = base;
+            for &w in packets.iter().flatten() {
+                unsafe { (a as *mut u32).write(w) };
+                a += 4;
+            }
+            a
+        };
+        let mut gfx = Cp::new("gpu-gfx", false);
+        gfx.draw_indirect_base = records;
+        let compute = Cp::new("test-multi-acb", true);
+        // What may begin a run.
+        assert!(super::super::tune::set("run_multi_start", 0));
+        assert!(gfx.begins_run(op::DRAW_INDEX_AUTO) && !gfx.begins_run(op::DRAW_INDEX_INDIRECT_MULTI));
+        assert!(super::super::tune::set("run_multi_start", 1));
+        assert!(gfx.begins_run(op::DRAW_INDEX_AUTO) && gfx.begins_run(op::DRAW_INDEX_INDIRECT_MULTI) && gfx.begins_run(op::DRAW_INDIRECT_MULTI));
+        assert!(!compute.begins_run(op::DRAW_INDEX_INDIRECT_MULTI) && !gfx.begins_run(op::SET_SH_REG));
+        let mut scan = |end: u64| gfx.plan_scan(&Fetched { base, words: Vec::new(), live: false }, base, end, PAR_MAX);
+        // Two multi-draws around a plain draw.
+        let end = write(&[multi(0, 4), plain(), multi(100, 3)]);
+        let s = scan(end);
+        assert_eq!((s.ends.len(), s.run_end, s.draws), (3, end, vec![4, 1, 3]));
+        assert_eq!(s.args, vec![(records, 80), (records + 100, 60)]);
+        assert!(s.cpu_args);
+        // A count from memory: waited for with the records it may have; its draws are not known.
+        let end = write(&[counted(0, 8), plain()]);
+        let s = scan(end);
+        assert_eq!((s.ends.len(), s.draws), (2, vec![1, 1]));
+        assert_eq!(s.args, vec![(count, 4), (records, 160)]);
+    }
+
+    /// Plain commands split as ever; a multi-draw's records count where asked, and no chunk is empty.
+    #[test]
+    fn a_run_is_as_long_as_its_draws() {
+        let plain = [1u32; 100];
+        for by_draws in [false, true] {
+            assert_eq!(run_chunks(&plain, by_draws, 0, 64, 21, 9), Some((4, 21)));
+            assert_eq!(run_chunks(&plain[..63], by_draws, 0, 64, 21, 9), None);
+        }
+        // Twenty packets of five draws.
+        let multi = [5u32; 20];
+        assert_eq!(run_chunks(&multi, false, 0, 64, 21, 9), None);
+        assert_eq!(run_chunks(&multi, true, 0, 64, 21, 9), Some((4, 5)));
+        // One packet can't be split; two can.
+        assert_eq!(run_chunks(&[500], true, 0, 64, 21, 9), None);
+        assert_eq!(run_chunks(&[500, 1], true, 0, 64, 21, 9), Some((2, 1)));
+        // Forty packets of fifty draws ahead of 160 plain ones: two packets are a chunk's least, and
+        // the main command processor's part is no longer 21 of the large ones.
+        let mixed: Vec<u32> = [50; 40].into_iter().chain([1; 160]).collect();
+        assert_eq!(run_chunks(&mixed, true, 0, 64, 21, 9), Some((9, 2)));
+        assert_eq!(commands_for_share(&mixed, 0.5 / 8.5, 2, 200 - 8 * 2), 2);
+        assert_eq!(run_chunks(&mixed, false, 0, 64, 21, 9), Some((9, 21)));
+        // The main command processor's share is of the draws, within what leaves each chunk its least.
+        assert_eq!(commands_for_share(&multi, 0.25, 5, 5), 5);
+        assert_eq!(commands_for_share(&[10, 1, 1, 1, 1, 1, 1, 1, 1, 2], 0.5, 1, 9), 1);
+        assert_eq!(commands_for_share(&plain, 0.25, 21, 37), 25);
+        assert_eq!(commands_for_share(&[500, 1], 0.5, 1, 1), 1);
+        // With packets shared, one large enough for two parts is cut inside: as many chunks as its
+        // draws give. Smaller packets and plain commands split as before.
+        assert_eq!(run_chunks(&[500], true, 8, 64, 21, 9), Some((9, 1)));
+        assert_eq!(run_chunks(&[500, 1], true, 8, 64, 21, 9), Some((9, 1)));
+        assert_eq!(run_chunks(&[500], false, 8, 64, 21, 9), None);
+        assert_eq!(run_chunks(&multi, true, 8, 64, 21, 9), run_chunks(&multi, true, 0, 64, 21, 9));
+        assert_eq!(run_chunks(&plain, true, 8, 64, 21, 9), run_chunks(&plain, true, 0, 64, 21, 9));
+    }
+}
+
+#[cfg(test)]
 mod whole_run_tests {
     use super::*;
     #[test]
@@ -10567,7 +11422,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], ats: vec![0, 4], draws: vec![1, 1], progs: vec![0, 0], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();
@@ -10969,6 +11824,87 @@ mod ir_check_tests {
         packet(&mut gfx, op::DRAW_INDIRECT, &[0, 0, 0, 2]);
         packet(&mut gfx, op::DRAW_INDEX_INDIRECT, &[0, 0, 0, 0]);
         packet(&mut gfx, op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0, 0, 0, 2, 0, 0, 20, 0]);
+    }
+
+    /// A run's chunks that begin and end inside a multi-draw packet execute each of its draws once,
+    /// with the draw's own registers. (In a child process: it reserves guest memory.)
+    #[test]
+    fn a_multi_draw_is_executed_in_parts() {
+        use crate::mem::{self, VmaKind, MEM, PAGE};
+        const CHILD: &str = "PRISM5_MULTI_PARTS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::ir_check_tests::a_multi_draw_is_executed_in_parts", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_GPU", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let at = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, PAGE, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, PAGE, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "multi-draw test").unwrap();
+            va
+        };
+        let mut end = at;
+        let mut put = |words: &[u32]| {
+            let from = end;
+            words.iter().for_each(|&w| {
+                unsafe { (end as *mut u32).write(w) };
+                end += 4;
+            });
+            from
+        };
+        // Ten records: indices, instances, first index, base vertex, start instance.
+        let records = put(&(0..10u32).flat_map(|i| [3, 1, 0, 100 + i, 200 + i]).collect::<Vec<_>>());
+        let head = |op: u32, n: usize| 3 << 30 | (n as u32 - 1) << 16 | op << 8;
+        let mut packet = |op: u32, words: &[u32]| {
+            let from = put(&[head(op, words.len())]);
+            put(words);
+            from
+        };
+        let first = packet(op::INDEX_TYPE, &[1]);
+        packet(op::SET_BASE, &[1, records as u32, (records >> 32) as u32]);
+        packet(op::INDEX_BUFFER_SIZE, &[1 << 20]);
+        let multi = packet(op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0x8C, 0x8D, 1 << 31 | 0x8E, 10, 0, 0, 20, 0]);
+        let after = packet(op::INDEX_TYPE, &[0]);
+        let last = packet(op::NUM_INSTANCES, &[1]);
+        let mut cp = Cp::new("test-parts", false);
+        let mut part = |cp: &mut Cp, from: (u64, u32), to: (u64, u32)| {
+            let before = MDI_DRAWS.load(Ordering::Relaxed);
+            assert_eq!(cp.run_chunk(from, to), None);
+            (MDI_DRAWS.load(Ordering::Relaxed) - before, [0x8C, 0x8D, 0x8E].map(|r| cp.reg(Space::Sh, r)))
+        };
+        assert_eq!(part(&mut cp, (first, 0), (multi, 4)), (4, [103, 203, 3]));
+        assert_eq!(part(&mut cp, (multi, 4), (multi, 7)), (3, [106, 206, 6]));
+        assert_eq!(part(&mut cp, (multi, 7), (last, 0)), (3, [109, 209, 9]));
+        assert_eq!(part(&mut cp, (multi, 0), (after, 0)), (10, [109, 209, 9]));
+        // A part past what the packet draws draws nothing.
+        assert_eq!(part(&mut cp, (multi, 10), (after, 0)).0, 0);
+    }
+
+    #[test]
+    fn a_dear_packet_is_shared_at_its_draws() {
+        // One packet of 100 draws among cheap commands, four equal parts (this processor's first).
+        let draws = [1, 1, 100, 1, 1];
+        assert_eq!(share_places(&[1.0, 1.0, 96.0, 1.0, 1.0], &draws, 1.0, 3, 8), [(2, 24), (2, 50), (2, 76)]);
+        // A packet alone; more parts than its draws allow: none under eight.
+        assert_eq!(share_places(&[1.0], &[32], 1.0, 3, 8), [(0, 8), (0, 16), (0, 24)]);
+        assert_eq!(share_places(&[1.0], &[20], 1.0, 7, 8), [(0, 8)]);
+        // Small packets are not cut, and no two chunks begin at one place.
+        assert_eq!(share_places(&[1.0, 1.0, 1.0], &[4, 4, 4], 1.0, 5, 8), [(1, 0), (2, 0)]);
+        // This processor's part ran to the worker's; stopped inside it; entered at a later draw.
+        assert_eq!(after_cut((64, 24), 0, 0), (64, 24));
+        assert_eq!(after_cut((64, 24), 0, 9), (64, 9));
+        assert_eq!(after_cut((64, 24), 9, 9), (64, 24));
+        assert_eq!(after_cut((64, 24), 9, 15), (64, 15));
+        // Not measured: at the mean cost of a measured draw.
+        assert_eq!(share_weights(&[f32::NAN, 20.0], &[4, 10]), [8.0, 20.0]);
+        assert_eq!(share_weights(&[f32::NAN, f32::NAN], &[4, 10]), [4.0, 10.0]);
     }
 
     /// The planner's and the walk's state (`Cp::apply_state`) and the scan ahead's are the command

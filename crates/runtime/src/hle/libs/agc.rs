@@ -254,18 +254,57 @@ pub fn instance_offset_slot(addr: u64) -> Option<u32> {
     guest_gpu::shader_metadata::instance_offset_slot(addr, crate::gpu::tune::plan_fast)
 }
 
-/// Draw-modifier bit of primitive shaders that take an instance offset in
-/// a user SGPR (the modifier's layout is otherwise unknown; in this title
-/// it comes with bit 2 set as well: 0x40100004 against 0x40000000).
-const DRAW_MODIFIER_INSTANCE_OFFSET: u64 = 1 << 20;
+/// The user-data slot in which a primitive shader takes the start instance of a draw, from its draw
+/// modifier: bit 0 says that it takes the base vertex, bit 2 the start instance, bit 3 the draw's
+/// index in a multi draw, and [13:9], [23:19] and [29:24] are their slots. (0x5390220d: 17, 18, 19;
+/// 0x40100004: 2.) Until 2026-12-24 bit 20, a bit of the slot itself, was taken for the flag and the
+/// range's last dword for the slot: right only where the start instance comes last. With a draw
+/// index behind it the start instance went there, was written over by the index, and every copy of
+/// a draw read the first copies' data.
+fn start_instance_slot(modifier: u64) -> Option<u8> {
+    (modifier & 1 << 2 != 0).then_some((modifier >> 19 & 0x1F) as u8)
+}
 
-/// The instance-offset slot of a primitive shader object: the last dword of
-/// its user-data range. In PPSA01341 every shader with the flag has a range
-/// one dword longer than its declared resources (ShaderUserData +0x2A), and
-/// its code adds the low half of that SGPR to the instance id (s10 in the
-/// GPU-driven static meshes' vertex shaders). On hardware an indirect draw
-/// has the command processor write its start instance there
-/// (START_INST_LOC), and the instance id VGPR counts from 0.
+#[cfg(test)]
+#[test]
+fn the_draw_modifier_names_the_start_instances_slot() {
+    // (Modifiers of shader objects seen, with the slots of the base vertex and the draw index beside it.)
+    let seen: [(u64, u64, Option<u64>); 20] = [
+        (0x40080005, 0, None),
+        (0x40180405, 2, None),
+        (0x40280805, 4, None),
+        (0x40380c05, 6, None),
+        (0x40400e05, 7, None),
+        (0x40481005, 8, None),
+        (0x40501205, 9, None),
+        (0x40581405, 10, None),
+        (0x40601605, 11, None),
+        (0x40681805, 12, None),
+        (0x40801e05, 15, None),
+        (0x40902205, 17, None),
+        (0x40a02605, 19, None),
+        (0x40c02e05, 23, None),
+        (0x4e68180d, 12, Some(14)),
+        (0x4f701a0d, 13, Some(15)),
+        (0x51801e0d, 15, Some(17)),
+        (0x5390220d, 17, Some(19)),
+        (0x5498240d, 18, Some(20)),
+        (0x57b02a0d, 21, Some(23)),
+    ];
+    for (m, vertex, index) in seen {
+        // The three stand one behind the other, which no wrong reading of the fields gives.
+        assert_eq!((m & 1, m >> 9 & 0x1F), (1, vertex), "{m:#x}");
+        assert_eq!(start_instance_slot(m), Some(vertex as u8 + 1), "{m:#x}");
+        assert_eq!((m & 8 != 0).then_some(m >> 24 & 0x3F), index, "{m:#x}");
+        assert!(index.is_none_or(|i| i == vertex + 2), "{m:#x}");
+    }
+    assert_eq!(start_instance_slot(0x40100004), Some(2), "a start instance alone");
+    assert_eq!((start_instance_slot(0x40000000), start_instance_slot(0x4c000008)), (None, None), "none, and a draw index alone");
+}
+
+/// The start-instance slot of a primitive shader object (`start_instance_slot`). On hardware an
+/// indirect draw has the command processor write its start instance there (START_INST_LOC), the
+/// program adds it to the instance id, and the instance id VGPR counts from 0.
 unsafe fn instance_offset_slot_of(h: u64, stage: u8) -> Option<u8> {
     use shader::*;
     let sp = unsafe { rd64(h + SPECIALS) };
@@ -274,7 +313,7 @@ unsafe fn instance_offset_slot_of(h: u64, stage: u8) -> Option<u8> {
     }
     let modifier = unsafe { rd64(sp + specials::DRAW_MODIFIER) };
     let end = unsafe { *((sp + specials::USER_DATA_RANGE + 2) as *const u16) };
-    let slot = (modifier & DRAW_MODIFIER_INSTANCE_OFFSET != 0 && (1..=32).contains(&end)).then(|| (end - 1) as u8);
+    let slot = start_instance_slot(modifier).filter(|&s| (s as u16) < end);
     static SEEN: Mutex<Option<std::collections::HashSet<(u64, Option<u8>)>>> = Mutex::new(None);
     if SEEN.lock().get_or_insert_with(Default::default).insert((modifier, slot)) {
         crate::info!("agc: primitive shaders with draw modifier {modifier:#x}: start instance in user-data slot {slot:?} (shader {h:#x})");

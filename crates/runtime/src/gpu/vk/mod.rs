@@ -624,6 +624,7 @@ fn init_inner() -> Result<(), String> {
             seen.join(", ")
         );
         let (pdev, qf, props) = chosen.or(fallback).ok_or("no Vulkan device with graphics+compute")?;
+        OWN_MEMORY.store(props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU, std::sync::atomic::Ordering::Relaxed);
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
         // (The design decides the translation's subgroup modes: `shaders::plain_modes`.)
         let checked = modes_checked_on(props.vendor_id, props.device_id);
@@ -1944,9 +1945,20 @@ impl Ctx {
         if past {
             note_budget_refusal(std::panic::Location::caller());
             BUDGET_GATE.open(size);
-            super::images::note_pressure();
+            super::images::note_refused_alloc();
+            super::slab::note_refused(ty, size, class);
         }
         past
+    }
+
+    /// `past_budget` asked beforehand: no refusal, so nothing noted and nobody else refused for it.
+    pub fn lacks_room(&self, ty: u32, size: u64, class: limit::Class) -> bool {
+        self.in_main_heap(ty) && self.over_budget(size, class)
+    }
+
+    /// `lacks_room` in the heap images live in.
+    pub fn budget_lacks(&self, size: u64, class: limit::Class) -> bool {
+        self.over_budget(size, class)
     }
 
     /// Whether `size` more bytes of video memory would pass this process's budget, by its reading
@@ -2044,7 +2056,7 @@ impl Ctx {
             NoMemory::Limit => {
                 note_budget_refusal(at);
                 BUDGET_GATE.open(size);
-                super::images::note_pressure();
+                super::images::note_refused_alloc();
             }
         }
     }
@@ -2058,7 +2070,7 @@ impl Ctx {
         DRIVER_FAILED_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
         GATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note_refused_by(at, 0);
-        super::images::note_pressure();
+        super::images::note_refused_alloc();
     }
 
     /// The size of the largest device-local heap, bytes (at most
@@ -2098,6 +2110,9 @@ pub unsafe fn timed_alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo, class: l
         limit::LEDGER.answered(class, ai.allocation_size, r.is_ok());
     }
     mem_time("alloc", ai.allocation_size, t0);
+    if CTX.get().is_some_and(|c| !c.is_local(ai.memory_type_index)) {
+        super::sysstock::note_asked(t0.elapsed().as_nanos() as u64);
+    }
     note_slow_alloc(ai.allocation_size, ai.memory_type_index, std::panic::Location::caller(), t0);
     r.map_err(NoMemory::Driver)
 }
@@ -3324,6 +3339,7 @@ impl Ctx {
             return;
         }
         IMAGE_SYSTEM_TYPE.store(if self.system_type(bits).is_some() { 1 } else { 2 }, Relaxed);
+        super::sysstock::prepare(bits);
     }
 
     /// Memory of `size` bytes from the system-memory fallback for requirements' type bits `bits`
@@ -3667,6 +3683,29 @@ impl Ctx {
                 }
             };
             self.bind_map(buf, mem, size)
+        }
+    }
+
+    /// `n` buffers as `host_buffer` makes them, all in one allocation that stays for good: its memory
+    /// is not given out, so no owner of one can free the others'.
+    pub fn host_buffers(&self, n: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<Vec<(vk::Buffer, *mut u8)>, String> {
+        unsafe {
+            let (first, mem, ptr) = self.host_buffer(n * size, usage)?;
+            // (The large one only chose the memory and mapped it.)
+            self.device.destroy_buffer(first, None);
+            let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
+            let mut out = Vec::new();
+            for at in (0..n).map(|i| i * size) {
+                let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+                let req = self.device.get_buffer_memory_requirements(buf);
+                if req.size > size || at % req.alignment != 0 {
+                    self.device.destroy_buffer(buf, None);
+                    return Err(format!("a buffer of {size} bytes needs {} at multiples of {}", req.size, req.alignment));
+                }
+                self.device.bind_buffer_memory(buf, mem, at).map_err(|e| format!("bind buffer: {e}"))?;
+                out.push((buf, ptr.add(at as usize)));
+            }
+            Ok(out)
         }
     }
 
@@ -4134,3 +4173,10 @@ mod validation_switch_tests {
 pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the device has fillModeNonSolid (line and point polygon modes; enabled when present).
 pub static FILL_NON_SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device taken has video memory of its own (a discrete card): the mirror's slots
+/// are on by default there alone (`resident::slots_wanted`).
+static OWN_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn own_memory() -> bool {
+    OWN_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}

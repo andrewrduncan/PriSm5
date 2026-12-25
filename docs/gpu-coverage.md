@@ -86,7 +86,7 @@ What is missing, by size:
 | Tiling modes, 2D | Partial | Linear, and the standard, display, depth and render-target modes listed in the code. The other modes have no layout yet. | [tiling](../crates/runtime/src/gpu/tiling.rs) (`pattern_table`) |
 | Tiling modes, 3D | Partial | Linear, standard and thin (display and render-target) layouts, with mips. | [tiling](../crates/runtime/src/gpu/tiling.rs), test `thick_3d_mip_chain` |
 | Multisampling (MSAA) | Partial | Drawn with one sample. A resolve is a copy. | [draw](../crates/runtime/src/gpu/exec/draw.rs) (`resolve_msaa`) |
-| Occlusion queries | Partial | Always answer "visible", so nothing is hidden by mistake and nothing is saved. | [cp](../crates/runtime/src/gpu/cp.rs) (`zpass_dump`) |
+| Occlusion queries | Partial | Always answer "visible", so nothing is hidden by mistake and nothing is saved. | [cp](../crates/runtime/src/gpu/cp.rs) (`Cp::zpass_dump`) |
 | Predicated draws | Partial | Values in memory work. Occlusion results always draw. | [cp](../crates/runtime/src/gpu/cp.rs) (`pred_value`) |
 | Global data share (GDS) | Partial | Counters, appends and ordered appends work. Global wave sync is ignored. | [mem](../crates/rdna/src/translate/mem.rs) (`gds`) |
 | Partly resident textures | Partial | Pages without memory read as zero. Shaders that ask whether a texel was there get no answer. | [ampr](../crates/runtime/src/hle/libs/ampr.rs), [mem](../crates/rdna/src/translate/mem.rs) |

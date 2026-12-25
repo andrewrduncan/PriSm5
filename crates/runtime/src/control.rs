@@ -27,6 +27,7 @@ pub mod rpc;
 ///   shot <name>              screenshot of the next presented flip -> <name>.png (the run directory)
 ///   burst <name> <n> [x y w h] [half]  shots of the next n flips, each one (cropped, at half size) -> <name>_NNN.png
 ///   dump                     dump all GPU images at the next flip
+///   aliases                  direct memory mapped at more than one guest address (`mem::alias_census`)
 ///   trace                    log every draw/dispatch of an upcoming flip (FRAME lines)
 ///   loglevel trace|debug|info  change logging at run time (trace = every HLE call)
 ///   textreset                log text-hook strings again (`DS_TEXT_HOOK`)
@@ -86,7 +87,7 @@ pub fn run_line(line: &str) -> Result<Vec<String>, (String, Vec<String>)> {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
-    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
+    "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
@@ -206,6 +207,10 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             "shot" => {
                 let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
+                Ok(())
+            }
+            "aliases" => {
+                info!("control: {}", crate::mem::alias_census(gpu::resident::MIRROR_BASE, gpu::resident::MIRROR_END));
                 Ok(())
             }
             "framewatch" => {

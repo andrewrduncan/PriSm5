@@ -135,10 +135,11 @@ pub fn mapped_behind(run_end: u64, end: u64, mappings: impl IntoIterator<Item = 
 }
 
 /// The bytes of [`base`, `base + size`) up to the end of the last usable mapping in it
-/// (`mappings` as in `mapped_behind`); 0 when none is.
-pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64, u64, bool)>) -> u64 {
+/// (`mappings` as in `mapped_behind`); 0 when none is. Looked for from the end: a table's declared
+/// range is gigabytes, thousands of mappings, and is asked for again at each change of any.
+pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64, u64, bool), IntoIter: DoubleEndedIterator>) -> u64 {
     let end = base.saturating_add(size);
-    mappings.into_iter().filter(|&(s, e, usable)| usable && s < end && e > base).map(|(_, e, _)| e.min(end) - base).max().unwrap_or(0)
+    mappings.into_iter().rev().find(|&(s, e, usable)| usable && s < end && e > base).map_or(0, |(_, e, _)| e.min(end) - base)
 }
 
 thread_local! {
@@ -321,6 +322,11 @@ mod tests {
         assert_eq!(mapped_len(base, 0x40000000u64 * 32, pieces), 0x10a_0000);
         assert_eq!(mapped_len(base, 0x1000, pieces), 0x1000, "inside the first piece");
         assert_eq!(mapped_len(base, 1 << 30, pieces[1..2].iter().copied()), 0, "a reservation alone");
+        // Of many mappings only those at the end are looked at.
+        let looked = std::cell::Cell::new(0);
+        let many = (0..10_000u64).map(|i| (base + i * 0x1_0000, base + (i + 1) * 0x1_0000, i < 9_998)).inspect(|_| looked.set(looked.get() + 1));
+        assert_eq!(mapped_len(base, 0x40000000u64 * 32, many), 9_998 * 0x1_0000);
+        assert_eq!(looked.get(), 3);
     }
 
     #[test]

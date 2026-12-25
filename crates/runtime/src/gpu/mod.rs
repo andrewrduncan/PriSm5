@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 239] = [
+    static ALL: [Tunable; 263] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -222,7 +222,7 @@ pub mod tune {
         Tunable { name: "submit_fuse", env: "DS_SUBMIT_FUSE", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "behind_quiet", env: "DS_BEHIND_QUIET", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "behind_us", env: "DS_BEHIND_US", default: 300, value: AtomicU64::new(UNSET) },
-        Tunable { name: "async_gfx", env: "DS_ASYNC_GFX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_gfx", env: "DS_ASYNC_GFX", default: if cfg!(target_os = "macos") { 1 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_gfx_workers", env: "DS_ASYNC_GFX_WORKERS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "held_runs", env: "DS_HELD_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "past_repair", env: "DS_PAST_REPAIR", default: 1, value: AtomicU64::new(UNSET) },
@@ -291,6 +291,30 @@ pub mod tune {
         Tunable { name: "feed_by", env: "DS_FEED_BY", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_numbers", env: "DS_CHAIN_NUMBERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_check", env: "DS_RELOAD_CHECK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: if cfg!(target_os = "macos") { 0 } else { 8 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
+        Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
+        Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -313,18 +337,28 @@ pub mod tune {
         ALL.iter().find(|t| t.name == name).is_some_and(|t| t.value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| if v != UNSET && v > 0 { Some(v - 1) } else { None }).is_ok())
     }
 
-    /// The first read of a switch: its environment variable or default.
+    /// The first read of a switch: its environment variable, else the player's choice where the
+    /// advanced settings list a setting of its name (`dsconfig::advanced`, numeric keys), else its
+    /// default.
     #[cold]
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
-        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
+        let chosen = || {
+            let s = dsconfig::advanced::CATALOGUE.iter().find(|s| s.id == t.name)?;
+            s.chosen(&dsconfig::paths::Paths::current())?.parse().ok()
+        };
+        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).or_else(chosen).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
     }
 
     /// Images whose memory GPU buffer writes covered get its bytes in the command stream (0:
-    /// after a drain, through the CPU; 2: a drain after it, diagnosis).
+    /// after a drain, through the CPU; 1: in a batch submitted at once; 2: a drain after it, 4: the
+    /// batch left open, both diagnosis; 3: only inside front end
+    /// 2's mirror, the others after a drain, as before 2026-12-25). Outside the mirror the bytes
+    /// are read from the guest memory's own import, as a buffer binding there reads them (also
+    /// the metadata words a fast clear decided in the stream reads, `Exec::clear_on_gpu`).
     #[inline]
     pub fn image_reload_gpu() -> u64 {
         get(IMAGE_RELOAD_GPU)
@@ -432,10 +466,20 @@ pub mod tune {
     }
 
     /// Batch-start copies of memory outside front end 2's mirror are shared across batches
-    /// (`precache::shares`).
+    /// (`precache::shares`); 2: buffers over `pre_max` too (`precache::big`). A title whose whole
+    /// heap lies out there copied 116 MB a frame, 91% of it a range copied before in the same
+    /// frame: shared, the card's time fell from 41.8 to 36.4 ms a frame, and from 64.2 to 55.1 in
+    /// a heavier view with the larger ones as well (one launch, switched live, 2026-12-24). Off:
+    /// in another launch the card's time fell by 9.6 ms a frame while the scene moved, but a still
+    /// view lost 5.1 ms a frame, not explained yet (2026-12-25).
     #[inline]
     pub fn share_outside() -> bool {
         get(SHARE_OUTSIDE) != 0
+    }
+
+    #[inline]
+    pub fn share_outside_big() -> bool {
+        get(SHARE_OUTSIDE) >= 2 && pre_max() != 0
     }
 
     /// A steady power state asked of an AMD card (`vk::clocks`): 0 its own, 1 standard, 4 peak, 5 its own
@@ -795,6 +839,30 @@ pub mod tune {
     const FEED_BY: usize = 236;
     const CHAIN_NUMBERS: usize = 237;
     const CHAIN_STATS: usize = 238;
+    const LEAN_CHAINS: usize = 239;
+    const LEAN_TABLES: usize = 240;
+    const STORE_ARRAYS: usize = 241;
+    const RELOAD_CHECK: usize = 242;
+    const RELOAD_LOG: usize = 243;
+    const RELOAD_ROWS: usize = 244;
+    const RUN_MULTI_START: usize = 245;
+    const MULTI_SHARE: usize = 246;
+    const TEXTURES_BACK: usize = 247;
+    const EMPTY_SLABS: usize = 248;
+    const IMAGE_AGES: usize = 249;
+    const OLD_DROP: usize = 250;
+    const OLD_DROP_L1: usize = 251;
+    const OLD_DROP_L2: usize = 252;
+    const OLD_DROP_L2_OVER: usize = 253;
+    const OLD_DROP_CAP_MIB: usize = 254;
+    const SYSTEM_STOCK: usize = 255;
+    const STAGING_MIB: usize = 256;
+    const COPY_BLOCKS: usize = 257;
+    const COPY_BLOCKS_MIB: usize = 258;
+    const TITLE_ORDER: usize = 259;
+    const SLOTS_READ: usize = 260;
+    const SLOT_CHECK_ALL: usize = 261;
+    const COST_BY_PROGRAM: usize = 262;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -823,6 +891,190 @@ pub mod tune {
     #[inline]
     pub fn chain_stats() -> u64 {
         get(CHAIN_STATS)
+    }
+
+    /// `tune lean_chains` (#21, default 1; `shaders::lean`): 1 the lean lane takes plans of up to
+    /// 8,192 pointer chain nodes and pointers made of two computed words, an expression's or a
+    /// record's word made by the full path's own evaluator (0: 48 nodes, none such); 2 as 1, every
+    /// lean preparation checked against the full path's. NBA's hall checked: 0 differing in 6.3 M.
+    pub fn lean_chains() -> u64 {
+        get(LEAN_CHAINS)
+    }
+
+    /// `tune lean_tables` (#21, default 1; `shaders::lean`): 1 the lean lane takes read-only image
+    /// tables (`shaders::table_entries`, the full path's own loop); 2 as 1, every lean preparation
+    /// checked against the full path's. NBA's hall checked: 0 wrong in 3.1 M.
+    ///
+    /// What stays on the full path either way: written image tables; learned or pooled ones
+    /// (`spec.learn`, `tablelearn`); tables whose entries the draw's records pick and that are not
+    /// listed whole (`record_picks`, its group memo); runtime, open and picked buffers; pointers of
+    /// words without a value here (unknown, a table's); plans with errors; a translation the lane's
+    /// table has not met yet; and any preparation whose descriptor or pointer cannot be read.
+    pub fn lean_tables() -> u64 {
+        get(LEAN_TABLES)
+    }
+
+    /// An array stored a layer at a time through views that name one layer more each keeps one
+    /// image, which grows (`Images::grow_stored`), and a block copy takes the layers stored since
+    /// the last one only; 0: an image for each layer count, the last one copied whole.
+    pub fn store_arrays() -> bool {
+        get(STORE_ARRAYS) != 0
+    }
+
+    /// Checked mode for overwritten images reloaded in the command stream from the guest memory's
+    /// own import (`Exec::reload_on_gpu`, outside front end 2's mirror): at most once a second the
+    /// card copies the reload's source into a snapshot beside it; after a drain the image is
+    /// compared with the snapshot detiled (a fault of the reload itself), and the snapshot with
+    /// guest memory then (bytes that moved after the read, their box and the writers seen);
+    /// with `image_reload_gpu` 3 the CPU's source likewise (`exec::RELOAD_CHECK`, the
+    /// `cp_classes` lines). 0: off.
+    pub fn reload_check() -> bool {
+        get(RELOAD_CHECK) != 0
+    }
+
+    /// Diagnosis (#21): every reload of an image that buffer writes covered is logged (flip,
+    /// queue, batch, image, path: on the GPU from the import or the mirror, on the CPU), and
+    /// after it each new reader of that image (program, thread, the attachments it draws to).
+    /// 0: off.
+    pub fn reload_log() -> bool {
+        get(RELOAD_LOG) != 0
+    }
+
+    /// Diagnosis: a sample of the source of every image reloaded from the import, as the CPU reads
+    /// it at recording, as the card reads it beside the reload and as it is once the card is
+    /// through, compared without a wait (`exec::RowCheck`).
+    #[inline]
+    pub fn reload_rows() -> bool {
+        get(RELOAD_ROWS) != 0
+    }
+
+    /// Runs for the parallel workers begin at a multi-draw packet too (1; `Cp::begins_run`), and
+    /// their length and shares are their draws, not their packets (2, the default since
+    /// 2026-12-25: a hall of 6,700 draws, many in multi-draws of ten: 140.5 to 121.8 ms a frame).
+    /// 0, as before: a run begins at the next plain draw or dispatch.
+    #[inline]
+    pub fn run_multi_start() -> u64 {
+        get(RUN_MULTI_START)
+    }
+
+    /// A run's chunks begin and end inside multi-draw packets too, at one of their draws: the
+    /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
+    /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
+    /// In play of a title limited by this thread a frame took 69 and 69 ms with 0, 58 and 54 with 8
+    /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
+    #[inline]
+    pub fn multi_share() -> u64 {
+        get(MULTI_SHARE)
+    }
+
+    /// Measurement: the images status line counts the cached images' MiB by kind (GPU-written,
+    /// in system memory, textures whose guest memory is unmapped, remapped, written since their
+    /// upload, as uploaded) and by last use (2 flips, 1 s, 10 s, 60 s, longer):
+    /// `Images::age_census`. 0: off.
+    pub fn image_ages() -> bool {
+        get(IMAGE_AGES) != 0
+    }
+
+    /// Old textures leave video memory before it is full (`images::old_verdict`, a slice of the
+    /// cache a flip): 1 those whose guest memory is unmapped or remapped, and those written since
+    /// their upload, unused `old_drop_l1` s; 2 also those as uploaded unused `old_drop_l2` s
+    /// (`old_drop_l2_over` s with video memory over half the budget; instead of `DS_IMAGE_AGE_S`'s
+    /// ageing). Never GPU-written images, block views' textures, what was used in the last 3 flips;
+    /// GPU-written images whose memory is unmapped and unused `old_drop_l2` s are counted (how
+    /// often their address comes back within 60 s), not dropped. 0: off.
+    pub fn old_drop() -> u64 {
+        get(OLD_DROP)
+    }
+
+    /// `old_drop`'s age for textures whose guest memory is unmapped or remapped, or that were
+    /// written since their upload, seconds.
+    pub fn old_drop_l1() -> u64 {
+        get(OLD_DROP_L1)
+    }
+
+    /// `old_drop` 2's age for textures as uploaded, seconds.
+    pub fn old_drop_l2() -> u64 {
+        get(OLD_DROP_L2)
+    }
+
+    /// `old_drop` 2's age for textures as uploaded with video memory over half the budget, seconds.
+    pub fn old_drop_l2_over() -> u64 {
+        get(OLD_DROP_L2_OVER)
+    }
+
+    /// `old_drop`: at most this many MiB of textures dropped a flip.
+    pub fn old_drop_cap_mib() -> u64 {
+        get(OLD_DROP_CAP_MIB)
+    }
+
+    /// How many pieces of system memory (32 MiB) a thread of its own keeps ready from the first
+    /// image on for images that leave video memory, with a block of ready batch rings beside them
+    /// (`sysstock`): 192 MiB of system memory at 4. 0: each is allocated by the thread that needs it.
+    pub fn system_stock() -> u64 {
+        get(SYSTEM_STOCK)
+    }
+
+    /// 1: on compute queues, a program that reads memory at addresses of its own waits only for the
+    /// shadows whose writes the title itself ordered before it (`cp::orders`): the others stay in
+    /// their working copies, so the title's unordered dispatches overlap on the card as on its own.
+    /// A parallel worker's new shadows then get the guest data in its batch's prologue, not between
+    /// barriers of their own. 0: every shadow is written back before each such program.
+    #[inline]
+    pub fn title_order() -> bool {
+        get(TITLE_ORDER) != 0
+    }
+
+    /// 1: a parallel run seen for the first time is split at what its programs' draws cost to record
+    /// in other runs; 0: every draw of it counts alike until its workers have measured it. (A run
+    /// is known by its packets' headers, so one state packet more makes it a new one.)
+    #[inline]
+    pub fn cost_by_program() -> bool {
+        get(COST_BY_PROGRAM) != 0
+    }
+
+    /// `cost_by_program` 2: a program's large multi-draw packets have a cost of their own, apart
+    /// from its single draws', and one that begins a chunk is measured too (`cp::LARGE`).
+    #[inline]
+    pub fn large_packet_costs() -> bool {
+        get(COST_BY_PROGRAM) >= 2
+    }
+
+    /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
+    /// an upload that finds no room there waits for earlier ones instead of asking the driver.
+    /// 0: a buffer an upload, kept by size.
+    pub fn staging_mib() -> u64 {
+        get(STAGING_MIB)
+    }
+
+    /// Batch-start copies into blocks of one supply of video memory, given back after their batch's
+    /// fence (`copysupply`), in place of a segment per batch slot. On by default since 2026-12-25
+    /// (NBA on the PC: ~1 GB less video memory, pictures clean); 0: a segment per slot as before.
+    #[inline]
+    pub fn copy_blocks() -> bool {
+        get(COPY_BLOCKS) != 0
+    }
+
+    /// The most video memory the batch-start copies' supply takes (`copysupply`), MiB (384 since
+    /// 2026-12-25: NBA's evo boot peaked at 260 with 256).
+    #[inline]
+    pub fn copy_blocks_mib() -> u64 {
+        get(COPY_BLOCKS_MIB)
+    }
+
+    /// Chunk table step 3 (`DS_SLOTS_GIB`): placements may read slots; 0: no new placement does
+    /// (`resident::slot_range`, `placed_live`), the slots stay filled and writes still throw them out,
+    /// so pairs run on and off within one start.
+    #[inline]
+    pub fn slots_read() -> bool {
+        get(SLOTS_READ) != 0
+    }
+
+    /// Diagnosis, live (`tune slot_check_all 1`, with `DS_SLOT_CHECK=1`): every slot placement's
+    /// pages are compared, not one in 16, and writes fe2 is told of into a held chunk whose MiB
+    /// are not out are logged (`resident::unmarked_write`).
+    #[inline]
+    pub fn slot_check_all() -> bool {
+        get(SLOT_CHECK_ALL) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -863,6 +1115,26 @@ pub mod tune {
     #[inline]
     pub fn tr_set() -> u32 {
         get(TR_SET) as u32
+    }
+
+    /// Textures in system memory that every flip uses are copied back to video memory on the card
+    /// once it has room (1; `Images::swap_texture`): the way of the others, dropped and made again,
+    /// takes none that is in use. 2, to compare the two in one place: those it brought back go to
+    /// system memory again. 0: they stay there.
+    #[inline]
+    pub fn textures_back() -> u64 {
+        get(TEXTURES_BACK)
+    }
+
+    /// Half-empty slabs of image memory are emptied and given back to the driver, whatever the
+    /// budget says (`Images::empty_slabs`), and images the GPU writes, which cannot be moved so,
+    /// get slabs apart from the textures'. 1: only textures no open batch looked up are moved; 2:
+    /// also those in use, which the way they are moved allows (`Images::swap_texture`: a batch that
+    /// looked one up before reads its old image, kept until it is done). 0: a slab stays while
+    /// anything is in it.
+    #[inline]
+    pub fn empty_slabs() -> u64 {
+        get(EMPTY_SLABS)
     }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
@@ -1089,6 +1361,17 @@ pub mod tune {
         assert_eq!(ALL[BEHIND_QUIET].name, "behind_quiet");
         assert_eq!(ALL[BEHIND_US].name, "behind_us");
         assert_eq!(ALL[ASYNC_GFX].name, "async_gfx");
+        // #42: a draw left out while its pipeline compiles costs picture (a player's jersey
+        // missing for two flips at a camera cut): waiting is the default, leaving out opt-in.
+        assert_eq!(ALL[ASYNC_GFX].default, if cfg!(target_os = "macos") { 1 } else { 0 });
+        // A setting the player can choose has the switch's name, numeric keys, and the switch's
+        // default as its automatic value, on the systems that list it.
+        for s in dsconfig::advanced::CATALOGUE.iter().filter(|s| s.systems.contains(&std::env::consts::OS)) {
+            if let Some(t) = ALL.iter().find(|t| t.name == s.id) {
+                assert!(s.choices.iter().all(|c| c.key.parse::<u64>().is_ok()), "{}", s.id);
+                assert_eq!(s.automatic.parse::<u64>().ok(), Some(t.default), "{}", s.id);
+            }
+        }
         assert_eq!(ALL[ASYNC_GFX_WORKERS].name, "async_gfx_workers");
         assert_eq!(ALL[HELD_RUNS].name, "held_runs");
         assert_eq!(ALL[PAST_REPAIR].name, "past_repair");
@@ -1157,6 +1440,26 @@ pub mod tune {
         assert_eq!(ALL[FEED_BY].name, "feed_by");
         assert_eq!(ALL[CHAIN_NUMBERS].name, "chain_numbers");
         assert_eq!(ALL[CHAIN_STATS].name, "chain_stats");
+        assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
+        assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
+        assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
+        assert_eq!(ALL[RELOAD_CHECK].name, "reload_check");
+        assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
+        assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
+        assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
+        assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
+        assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
+        assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
+        assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
+        assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
+        assert_eq!(ALL[SYSTEM_STOCK].name, "system_stock");
+        assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
+        assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
+        assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
+        assert_eq!(ALL[TITLE_ORDER].name, "title_order");
+        assert_eq!(ALL[SLOTS_READ].name, "slots_read");
+        assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
+        assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
     }
 
     #[cfg(test)]
@@ -2352,10 +2655,15 @@ pub mod tune {
     }
 
     /// Graphics pipelines missing at a draw compiled in the background
-    /// (`exec::draw` `async_gfx`): 1 (default) a draw that may be left out
-    /// meanwhile is (no memory writes, no depth or stencil clear, every target
-    /// it writes drawn into in 3 of the 4 frames before); 0 every draw waits
-    /// for its pipeline (as before 2026-11-13). Live.
+    /// (`exec::draw` `async_gfx`): 1 a draw that may be left out meanwhile is
+    /// (no memory writes, no depth or stencil clear, every target it writes
+    /// drawn into in 3 of the 4 frames before); 0 (default since 2026-12-25; macOS keeps 1, and
+    /// its app doesn't list the setting)
+    /// every draw waits for its pipeline, and the first wait scans the draws
+    /// after it so their missing pipelines are made in parallel meanwhile
+    /// (`gfx_ahead`). Leaving out costs picture: #42, NBA 2K27's menu scene
+    /// lost a player's jersey, shorts and shoes for two flips at a camera cut
+    /// (11 and 15 draws left out; 0 left out and whole with 0). Live.
     #[inline]
     pub fn async_gfx() -> u64 {
         get(ASYNC_GFX)
@@ -3175,7 +3483,11 @@ pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]
 pub mod slab;
+#[cfg(gpu_vulkan)]
+mod sysstock;
 mod segreserve;
+mod stagesupply;
+mod copysupply;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
@@ -4573,6 +4885,11 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         )
     ));
+    s.push_str(&cp::shared_line());
+    s.push_str(&format!(
+        "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
+        cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))
+    ));
     #[cfg(target_os = "linux")]
     {
         let native = backend_amd::queue::native_submits();
@@ -4630,6 +4947,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     if merged != 0 {
         s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
     }
+    s.push_str(&exec::title_order_line());
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));

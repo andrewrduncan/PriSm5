@@ -513,8 +513,29 @@ pub fn image_bytes() -> Option<u64> {
 pub fn idle_image_bytes() -> u64 {
     G::idle_image_bytes()
 }
+pub fn image_fits(mem: &super::ImageMemory, size: u64, texture: bool) -> bool {
+    G::image_fits(mem, size, texture)
+}
+pub fn refusal_answered() -> bool {
+    G::refusal_answered()
+}
 pub fn keeps_image_memory() -> bool {
     G::keeps_image_memory()
+}
+pub fn image_memory_ahead(full: bool) {
+    G::image_memory_ahead(full)
+}
+pub fn image_slab(mem: &super::ImageMemory) -> Option<u32> {
+    G::image_slab(mem)
+}
+pub fn slab_worth_emptying() -> bool {
+    G::slab_worth_emptying()
+}
+pub fn empty_a_slab(movable: &std::collections::HashMap<u32, u64>) -> Option<u32> {
+    G::empty_a_slab(movable)
+}
+pub fn slab_stays(slab: u32) {
+    G::slab_stays(slab)
 }
 pub fn trim_image_memory(excess: u64) {
     G::trim_image_memory(excess)
