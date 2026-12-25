@@ -1028,6 +1028,13 @@ pub mod tune {
         get(COST_BY_PROGRAM) != 0
     }
 
+    /// `cost_by_program` 2: a program's large multi-draw packets have a cost of their own, apart
+    /// from its single draws', and one that begins a chunk is measured too (`cp::LARGE`).
+    #[inline]
+    pub fn large_packet_costs() -> bool {
+        get(COST_BY_PROGRAM) >= 2
+    }
+
     /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
     /// an upload that finds no room there waits for earlier ones instead of asking the driver.
     /// 0: a buffer an upload, kept by size.
