@@ -7573,7 +7573,7 @@ fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuff
     };
     // (Texture uploads first, as when they were submitted ahead of the batch; with a compute queue,
     // which `on_c` implies, still by themselves: `images::uploads_for`.)
-    let uploads = super::images::uploads_for(seq);
+    let uploads = super::images::uploads_for(seq, !on_c);
     note_unstamped(seq, table.is_some());
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let tl = hal::timelines();
@@ -8309,7 +8309,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                     return;
                 }
             };
-            let uploads = super::images::uploads_for(specs[j - 1].0);
+            let uploads = super::images::uploads_for(specs[j - 1].0, true);
             note_unstamped(specs[i].0, table.is_some());
             let cdone = hal::timelines().compute.map_or(0, hal::timeline_value);
             let cmds: Vec<hal::CmdBuffer> = match group_pre {
@@ -8346,7 +8346,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         };
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
-        let uploads = super::images::uploads_for(specs[j - 1].0);
+        let uploads = super::images::uploads_for(specs[j - 1].0, true);
         note_unstamped(specs[i].0, table.is_some());
         let mut cmds: Vec<Vec<hal::CmdBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         if let Some(t) = table {

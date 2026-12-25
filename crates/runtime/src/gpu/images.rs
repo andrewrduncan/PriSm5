@@ -6049,16 +6049,22 @@ fn upload_ride() -> bool {
 /// The open batched uploads as a command buffer to go first in the main queue's submission of batch
 /// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
 /// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
+/// `main`: that batch itself goes to the main queue.
 /// (The copy queue's part of a batch never waited for the main queue's uploads, then or now: it
 /// copies into the batch's own buffers. A parallel run's batches are submitted by the same paths,
 /// `exec::submit_specs`: review GH-42.)
-pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
+pub fn uploads_for(seq: u64, main: bool) -> Option<hal::CmdBuffer> {
+    // (The untiling's submissions the main queue has already run ahead of a batch there: its end is
+    // theirs too. Not only as the next untiling finds them done (`Images::reap`): a scene without
+    // new large textures would keep every image and import window dropped since. A batch on the
+    // compute queue ends whatever the main one is at.)
+    if main {
+        OWN_NUMBERED.fetch_max(OWN_SUBMITTED.load(SeqCst), SeqCst);
+    }
     if !upload_ride() || hal::timelines().compute.is_some() {
         flush_uploads();
         return None;
     }
-    // (The untiling's submissions the queue has already run ahead of this batch: its end is theirs too.)
-    OWN_NUMBERED.fetch_max(OWN_SUBMITTED.load(SeqCst), SeqCst);
     let _trace = super::timeline::section("submit uploads");
     if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return None;
@@ -19448,6 +19454,29 @@ mod promote_tests {
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);
         assert_eq!(im.promote_image(k), Ok(false));
+    }
+
+    /// An untiling, a drop, and no untiling after it, where uploads never ride in a batch
+    /// (`DS_UPLOAD_RIDE=0`, or a compute queue): the next batch on the main queue tells the
+    /// untiling's end, one on the compute queue does not.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn what_was_dropped_after_an_untiling_goes_without_another_one() {
+        // (Before anything reads it: this test has the process to itself.)
+        unsafe { std::env::set_var("DS_UPLOAD_RIDE", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(!upload_ride());
+        with(|im| im.submit_held(Held { dev: Vec::new(), copy_cmd: None }, DETILE_INFLIGHT, None, |_| {}));
+        let dropped = Uploads::opened();
+        assert!(dropped.own >= 1);
+        assert!(!Uploads::settled().cover(dropped), "no batch after it yet");
+        assert!(uploads_for(1, false).is_none());
+        assert!(!Uploads::settled().cover(dropped), "a batch on the compute queue may end before it");
+        assert!(uploads_for(2, true).is_none());
+        assert!(Uploads::settled().cover(dropped), "batch 2 ends after it: with that the image goes");
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
