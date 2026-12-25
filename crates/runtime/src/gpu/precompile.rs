@@ -313,7 +313,7 @@ fn live_jobs() -> Vec<(u32, Job)> {
             }
         }
     }
-    OLD[5].store(jobs.iter().filter(|j| j.0 & OLD_RANK != 0).count() as u64, Ordering::Relaxed);
+
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().filter(|(_, (_, r))| codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps))).map(|(i, (_, r))| (i, r.clone())).collect());
     let rects = std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2");
@@ -335,6 +335,9 @@ fn live_jobs() -> Vec<(u32, Job)> {
             jobs.push((OLD_RANK | o, Job::Gfx(i)));
         }
     }
+    // (Counted once every job is pushed, the recipes' too: the pass is through only with them.)
+    PARTS.listed(jobs.iter().filter(|j| j.0 & OLD_RANK != 0).count() as u64);
+    old_maybe_done();
     jobs
 }
 
@@ -461,30 +464,73 @@ fn old_pace() {
     }
 }
 
-/// Whether both parts are through: the translations, and every pipelines' job queued.
-fn parts_through(translations: bool, jobs_done: u64, jobs: u64) -> bool {
-    translations && jobs_done >= jobs
+/// The two parts of the pass over the old lists: its translations, and the pipelines' jobs
+/// `live_jobs` queued from them. Through only when the translations are, the jobs were listed
+/// (with pipelines ahead on) and every one of them is done, in whatever order these come.
+struct OldParts {
+    translations: std::sync::atomic::AtomicBool,
+    listed: std::sync::atomic::AtomicBool,
+    jobs: AtomicU64,
+    done: AtomicU64,
 }
+
+impl OldParts {
+    const fn new() -> Self {
+        Self { translations: std::sync::atomic::AtomicBool::new(false), listed: std::sync::atomic::AtomicBool::new(false), jobs: AtomicU64::new(0), done: AtomicU64::new(0) }
+    }
+
+    /// `live_jobs` queued `jobs` of them (all its jobs pushed).
+    fn listed(&self, jobs: u64) {
+        self.jobs.store(jobs, Ordering::Relaxed);
+        self.listed.store(true, Ordering::Release);
+    }
+
+    /// `live`: whether pipelines ahead run (else there are no jobs to wait for).
+    fn through(&self, live: bool) -> bool {
+        self.translations.load(Ordering::Acquire) && (!live || self.listed.load(Ordering::Acquire)) && self.done.load(Ordering::Relaxed) >= self.jobs.load(Ordering::Relaxed)
+    }
+}
+
+static PARTS: OldParts = OldParts::new();
 
 #[cfg(test)]
 #[test]
-fn the_old_lists_are_done_only_with_their_pipelines() {
-    // (Translations through, pipelines not: the next start ranks them again.)
-    assert!(!parts_through(true, 3, 5));
-    assert!(!parts_through(false, 5, 5));
-    assert!(parts_through(true, 5, 5));
-    assert!(parts_through(true, 0, 0));
+fn the_old_lists_are_done_only_with_their_pipelines_in_any_order() {
+    // Translations through before the jobs were listed: not yet (was 0 of 0 = done).
+    let p = OldParts::new();
+    p.translations.store(true, Ordering::Release);
+    assert!(!p.through(true));
+    p.listed(2);
+    assert!(!p.through(true));
+    p.done.fetch_add(2, Ordering::Relaxed);
+    assert!(p.through(true));
+    // Jobs listed and done first, translations last.
+    let p = OldParts::new();
+    p.listed(1);
+    p.done.fetch_add(1, Ordering::Relaxed);
+    assert!(!p.through(true));
+    p.translations.store(true, Ordering::Release);
+    assert!(p.through(true));
+    // Nothing missing to translate (a start resuming the pipelines), no jobs left: through.
+    let p = OldParts::new();
+    p.translations.store(true, Ordering::Release);
+    p.listed(0);
+    assert!(p.through(true));
+    // Without pipelines ahead, the translations alone.
+    let p = OldParts::new();
+    p.translations.store(true, Ordering::Release);
+    assert!(p.through(false));
 }
 
 /// One of the old lists' pipelines' jobs done; the parts through, the other store may go.
 fn old_job_done() {
-    OLD[8].fetch_add(1, Ordering::Relaxed);
+    PARTS.done.fetch_add(1, Ordering::Relaxed);
     old_maybe_done();
 }
 
 /// Writes the done marker once the translations and every pipelines' job queued are through.
 fn old_maybe_done() {
-    if parts_through(OLD[9].load(Ordering::Acquire) != 0, OLD[8].load(Ordering::Relaxed), OLD[5].load(Ordering::Relaxed)) {
+    if PARTS.through(LIVE_ONLY.load(Ordering::Relaxed)) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             super::trcache::old_list_done();
@@ -511,6 +557,9 @@ pub fn old_list_ahead() {
         super::hitch::working_ahead();
         let list = super::trcache::old_list(true);
         if list.is_empty() {
+            // (No translation missing: a start going on with the pipelines, or none to make.)
+            PARTS.translations.store(true, Ordering::Release);
+            old_maybe_done();
             return;
         }
         lower();
@@ -549,14 +598,15 @@ pub fn old_list_ahead() {
             crate::info!("{}", old_line());
             return;
         }
-        OLD[9].store(1, Ordering::Release);
+        PARTS.translations.store(true, Ordering::Release);
         old_maybe_done();
     });
 }
 
 /// The pass's line (log at its end, status).
 fn old_line() -> String {
-    let [n, made, there, no_code, refused, jobs, ms, back, done, _] = OLD.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let [n, made, there, no_code, refused, _, ms, back, _, _] = OLD.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let (jobs, done) = (PARTS.jobs.load(Ordering::Relaxed), PARTS.done.load(Ordering::Relaxed));
     let played = super::hitch::flipped();
     format!(
         "gpu: after an update: {n} translations the version before loaded: {made} made again, {there} there already (a draw's or earlier), skipped {no_code} (no code or spec kept) and {refused} (no longer translate), in {:.1} s, {} the first picture; pipelines' jobs {done} of {jobs} done; stood back {:.1} s while the title waited (`old_list_ahead`)",
