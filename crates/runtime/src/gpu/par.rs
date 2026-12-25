@@ -367,6 +367,8 @@ pub struct Run {
     pub writes: Arc<Mutex<super::ranges::Ranges>>,
     /// Diagnosis (`gpu::parstale`): the same by program.
     pub stale_writes: Mutex<Vec<super::parstale::Write>>,
+    /// `tune short_census`: the images its parts wrote and sampled (`shortcensus`).
+    pub census: Mutex<super::shortcensus::Images>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
     /// Its steps wake the thread they are for (`tune par_wake`, as it was when the run was
@@ -447,6 +449,7 @@ impl Run {
             held_fills: Arc::from([]),
             writes: Default::default(),
             stale_writes: Default::default(),
+            census: Default::default(),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
             direct: super::tune::par_wake(),
             gates: (0..n).map(|_| AtomicU32::new(0)).collect(),
@@ -744,6 +747,18 @@ static ENDS_C: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
 /// The graphics queue's runs of fewer than 32 commands by what ended them.
 static ENDS_SHORT: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
 
+/// What ended a run (`Cp::plan_scan`'s `why`), as the status line names it.
+pub fn end_name(w: usize) -> String {
+    match w {
+        0x130 => "buffer end".to_string(),
+        0x131 => "limit".to_string(),
+        0x133 => "predicated".to_string(),
+        w if w >= 0x200 => format!("event {:#x}", w - 0x200),
+        w if w >= 0x100 => format!("private {:#x}", w - 0x100),
+        w => format!("{w:#x}"),
+    }
+}
+
 /// A run of `n` commands ended by `why` (planner statistics); `compute`: of
 /// a compute queue.
 pub fn note_run(n: usize, why: usize, compute: bool) {
@@ -953,9 +968,17 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);
         let began = (t - run.born).as_nanos() as u64;
+        // (`tune short_census`: the chunk's images join its run's.)
+        let note = !run.held && super::shortcensus::on();
+        if note {
+            super::shortcensus::begin();
+        }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
+        if let Some(i) = super::shortcensus::take().filter(|_| note) {
+            run.census.lock().join(i);
+        }
         lap(2, &mut t);
         run.laps.chunk(i, began, (t - run.born).as_nanos() as u64, cp.chunk_costs.as_deref().unwrap_or_default(), run.held);
         cp.chunk_finish();
@@ -1205,14 +1228,6 @@ pub fn status() -> String {
     ends_c.sort_by(|a, b| b.2.cmp(&a.2));
     let mut ends_s = ENDS_SHORT.lock().clone();
     ends_s.sort_by(|a, b| b.2.cmp(&a.2));
-    let end_name = |w: usize| match w {
-        0x130 => "buffer end".to_string(),
-        0x131 => "limit".to_string(),
-        0x133 => "predicated".to_string(),
-        w if w >= 0x200 => format!("event {:#x}", w - 0x200),
-        w if w >= 0x100 => format!("private {:#x}", w - 0x100),
-        w => format!("{w:#x}"),
-    };
     let ends: Vec<String> = ends.iter().take(10).map(|(w, r, c)| format!("{} {r}/{c}", end_name(*w))).collect();
     let ends_c: Vec<String> = ends_c.iter().take(10).map(|(w, r, c)| format!("{} {r}/{c}", end_name(*w))).collect();
     let ends_s: Vec<String> = ends_s.iter().take(10).map(|(w, r, c)| format!("{} {r}/{c}", end_name(*w))).collect();
@@ -1270,7 +1285,7 @@ pub fn status() -> String {
         ends_s.join(", "),
         lens_c.join(", "),
         ends_c.join(", "),
-        super::cp::run_passed_line()
+        super::cp::run_passed_line() + &super::shortcensus::part(super::FRAMES.load(Ordering::Relaxed))
     ) + &late_line()
         + &super::parstale::line()
         + &super::hscensus::line()

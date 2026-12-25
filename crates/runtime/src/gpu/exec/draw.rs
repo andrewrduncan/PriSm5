@@ -4817,6 +4817,7 @@ impl Exec {
             if super::super::passmap::armed() {
                 super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
             }
+            super::super::shortcensus::note_draw(&vs, ps.as_ref(), colors.iter().chain([&depth]).flatten().map(|t| t.key.base));
             if (!same || feedback) && !ended && expect.is_some() {
                 delta_mismatch(3, vs.addr, ps_addr);
             }

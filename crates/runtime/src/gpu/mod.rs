@@ -27,6 +27,7 @@ pub mod frameprobe;
 pub mod slotcensus;
 pub mod hitch;
 pub mod runprobe;
+pub mod shortcensus;
 pub mod smalltrack;
 /// Run-time switches for A/B measurements within one run (`tune <name>
 /// <value>`; slowly varying load from other GPU users cancels out), each
@@ -43,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 259] = [
+    static ALL: [Tunable; 260] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -311,6 +312,7 @@ pub mod tune {
         Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
+        Tunable { name: "short_census", env: "DS_SHORT_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -855,6 +857,7 @@ pub mod tune {
     const STAGING_MIB: usize = 256;
     const COPY_BLOCKS: usize = 257;
     const COPY_BLOCKS_MIB: usize = 258;
+    const SHORT_CENSUS: usize = 259;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1026,6 +1029,13 @@ pub mod tune {
     #[inline]
     pub fn copy_blocks_mib() -> u64 {
         get(COPY_BLOCKS_MIB)
+    }
+
+    /// Diagnosis: the graphics runs an event or acquire ended and the short stretch after
+    /// them, counted on the runs' status line (`shortcensus`); 0: off.
+    #[inline]
+    pub fn short_census() -> bool {
+        get(SHORT_CENSUS) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1407,6 +1417,7 @@ pub mod tune {
         assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
         assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
         assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
+        assert_eq!(ALL[SHORT_CENSUS].name, "short_census");
     }
 
     #[cfg(test)]

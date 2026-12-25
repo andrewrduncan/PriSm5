@@ -451,6 +451,8 @@ pub struct Cp {
     /// The serial run being watched (`RUN_EPOCHS`): its end, its epoch when
     /// planned, when.
     run_watch: Option<(u64, u32, Instant)>,
+    /// `tune short_census`: the border open after a run an event ended (`shortcensus`).
+    short_border: Option<Box<super::shortcensus::Border>>,
     /// This command processor's chunk workers.
     par_pool: super::par::Pool,
     /// A worker's per-command recording cost in its chunk (`tune par_cost`).
@@ -859,6 +861,8 @@ struct ParRun {
     cut_sig: u64,
     /// Its first command (`tune cp_classes`: the stops' places).
     from: u64,
+    /// What ended it (`plan_scan`'s `why`; `tune short_census`).
+    end_why: usize,
 }
 
 impl ParRun {
@@ -3680,6 +3684,7 @@ impl Cp {
             par_skip_n: 0,
             pre_plan: None,
             run_watch: None,
+            short_border: None,
             par_pool: super::par::Pool::new(),
             chunk_costs: None,
             chunk_waits: std::sync::Arc::from(Vec::new()),
@@ -5123,6 +5128,7 @@ impl Cp {
         let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
+            self.short_plan(n, true, false);
             return false;
         };
         let start = self.chunk_state();
@@ -5144,6 +5150,52 @@ impl Cp {
         } else {
             PLAN_AHEAD[2].fetch_add(1, Ordering::Relaxed);
             None
+        }
+    }
+
+    /// `tune short_census`: a run of `n` commands planned on the graphics command processor
+    /// (`short`: too short to share; `held`: in held work): the border open before it learns
+    /// what follows it, or is judged once the short stretch after it is recorded; a run shared
+    /// notes its own part's images (part 0).
+    fn short_plan(&mut self, n: usize, short: bool, held: bool) {
+        use super::shortcensus as sc;
+        if !self.main_gfx || self.compute || !sc::on() {
+            return;
+        }
+        if let Some(mut b) = self.short_border.take() {
+            match b.next {
+                _ if held => {
+                    sc::take();
+                    sc::other(b.why);
+                }
+                None if short => {
+                    b.next = Some(n);
+                    self.short_border = Some(b);
+                }
+                None => sc::next_long(b.why),
+                Some(_) => sc::judged(&b, &sc::take().unwrap_or_default()),
+            }
+        }
+        if !short && !held {
+            sc::begin();
+        }
+    }
+
+    /// `tune short_census`: the run `run` was collected whole (`why`: what ended it, `n` its
+    /// commands, `wait_ns` the wait for its chunks; or gone past, `past_start`, its wait added
+    /// when it settles): a border opens after it if an event or an acquire ended it, and the
+    /// stretch after it is noted from here.
+    fn short_opened(&mut self, run: &Arc<super::par::Run>, why: usize, n: usize, wait_ns: u64) {
+        use super::shortcensus as sc;
+        if let Some(b) = self.short_border.take() {
+            sc::other(b.why);
+        }
+        if why >= 0x200 || why == op::ACQUIRE_MEM as usize {
+            sc::opened(why);
+            self.short_border = Some(Box::new(sc::Border { why, n, wait_ns, run: run.clone(), next: None }));
+            sc::begin();
+        } else {
+            sc::take();
         }
     }
 
@@ -5205,6 +5257,7 @@ impl Cp {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
+            self.short_plan(n, true, held_run);
             if self.main_gfx && super::tune::cp_classes() {
                 self.run_watch = Some((run_end, super::precache::epoch() as u32, Instant::now()));
                 RUN_EPOCHS[0].fetch_add(1, Ordering::Relaxed);
@@ -5224,6 +5277,7 @@ impl Cp {
             if skip {
                 self.par_skip = (end, run_end);
                 self.par_skip_n = n;
+                self.short_plan(n, true, true);
                 HELD_RUNS[10].fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -5460,7 +5514,8 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from, end_why: why });
+        self.short_plan(n, false, held_run);
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
     }
@@ -5494,8 +5549,16 @@ impl Cp {
             let w = self.take_stale_writes();
             run.stale_writes.lock().extend(w);
         }
+        // (`tune short_census`: its own part, 0, recorded: its images join the run's.)
+        let census = self.main_gfx && !self.compute && super::shortcensus::on();
+        if census && i == 0 {
+            if let Some(im) = super::shortcensus::take() {
+                run.census.lock().join(im);
+            }
+        }
         run.grant(i);
         let (done, waited) = run.collect(i, &self.name, || "wait: parallel chunk".into());
+        let border = (census && last).then(|| self.par.as_ref().map(|p| (p.end_why, p.n, p.waited_ns + waited))).flatten();
         self.stop_rest = (0, 0);
         if let (Some(s), Some(pr), true) = (done.stopped, self.par.as_ref(), self.main_gfx && super::tune::cp_classes()) {
             note_stop_place((pr.sig, i, s.0.wrapping_sub(pr.from), done.why, done.image));
@@ -5537,6 +5600,10 @@ impl Cp {
         }
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
+        }
+        if let Some((why, n, wait_ns)) = border {
+            // (A chunk that stopped: the command processor records the rest, as a short stretch.)
+            self.short_opened(&run, if done.stopped.is_some() { 0 } else { why }, n, wait_ns);
         }
         if let Some((sig, n, first, parts)) = cost_key {
             self.note_chunk_costs(sig, n, first, &done.costs, parts);
@@ -6166,6 +6233,13 @@ impl Cp {
     /// end.
     fn past_start(&mut self) -> u64 {
         let mut pr = self.par.take().unwrap();
+        // (`tune short_census`: its own part's images join the run's; the border after it opens.)
+        if self.main_gfx && !self.compute && super::shortcensus::on() {
+            if let Some(im) = super::shortcensus::take() {
+                pr.run.census.lock().join(im);
+            }
+            self.short_opened(&pr.run.clone(), pr.end_why, pr.n, 0);
+        }
         if pr.sync {
             self.fence_pending = true;
         }
@@ -6258,6 +6332,15 @@ impl Cp {
             None
         };
         super::par::note_past(why, dropped);
+        // (`tune short_census`: the border after the run has its wait; a stopped chunk leaves
+        // the rest of the run to this command processor, as a short stretch: not a border.)
+        if let Some(b) = self.short_border.as_mut().filter(|b| Arc::ptr_eq(&b.run, &pr.run)) {
+            b.wait_ns += pr.waited_ns;
+            if stopped.is_some() {
+                let b = self.short_border.take().unwrap();
+                super::shortcensus::other(b.why);
+            }
+        }
         if dropped.is_none() {
             e.past_commit();
             super::par::PAST[1].fetch_add(1, Ordering::Relaxed);
