@@ -152,6 +152,8 @@ pub struct Ctx {
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+    /// VK_KHR_performance_query for its profiling lock alone (`clock_hold`), where it was asked for.
+    pub profiling: Option<ash::khr::performance_query::Device>,
     /// VK_EXT_device_fault: the device's own account of a loss (`fault_report`).
     pub fault: Option<ash::ext::device_fault::Device>,
     /// VK_EXT_full_screen_exclusive (`present`): exclusive fullscreen acquired by the
@@ -785,6 +787,16 @@ fn init_inner() -> Result<(), String> {
                 .is_ok_and(|d| d.contains(&vk::TimeDomainEXT::DEVICE) && d.contains(&window::time_domain()));
         if calibrated {
             dexts.push(ash::ext::calibrated_timestamps::NAME.as_ptr());
+        }
+        // (`tune clock_hold`: the extension's lock, none of its queries, so its feature stays off.)
+        let profiling = std::env::var_os("DS_CLOCK_HOLD").is_some()
+            && instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::performance_query::NAME);
+        if profiling {
+            dexts.push(ash::khr::performance_query::NAME.as_ptr());
         }
         // Device faults: the faulting addresses and the driver's description
         // after a device loss.
@@ -1674,6 +1686,7 @@ fn init_inner() -> Result<(), String> {
             conditional: conditional.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
+            profiling: profiling.then(|| ash::khr::performance_query::Device::new(&instance, &device)),
             fault: has_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
             fse: has_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &device)),
             colorspaces,
@@ -4145,3 +4158,39 @@ mod validation_switch_tests {
 pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the device has fillModeNonSolid (line and point polygon modes; enabled when present).
 pub static FILL_NON_SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `tune clock_hold`, looked at once a flip: takes Vulkan's profiling lock or gives it back when the
+/// setting changed. The lock promises stable clocks; the drivers here answer it with a fixed level
+/// of the card's clocks, which ends with the lock or with the device that holds it, also when the
+/// program dies.
+pub fn clock_hold() {
+    // (0: given back; 1: held; 2: asked for and refused, not asked again until it was off.)
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    let on = super::tune::clock_hold() != 0;
+    let held = HELD.load(Ordering::Relaxed);
+    if on == (held != 0) {
+        return;
+    }
+    let Some(profiling) = ctx().profiling.as_ref() else {
+        HELD.store(2 * on as u64, Ordering::Relaxed);
+        if on {
+            crate::warn!("gpu: clock_hold: not possible, the program was started without DS_CLOCK_HOLD or the driver has no profiling lock");
+        }
+        return;
+    };
+    if !on {
+        if held == 1 {
+            unsafe { profiling.release_profiling_lock() };
+            crate::info!("gpu: clock_hold: the card's clocks are the driver's again");
+        }
+        HELD.store(0, Ordering::Relaxed);
+        return;
+    }
+    let info = vk::AcquireProfilingLockInfoKHR::default().timeout(1_000_000_000);
+    let r = unsafe { profiling.acquire_profiling_lock(&info) };
+    HELD.store(if r.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
+    match r {
+        Ok(()) => crate::info!("gpu: clock_hold: the driver holds the card's clocks at its profiling level"),
+        Err(e) => crate::warn!("gpu: clock_hold: refused ({e}): the card's clocks stay the driver's"),
+    }
+}

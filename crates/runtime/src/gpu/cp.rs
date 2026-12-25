@@ -10234,6 +10234,8 @@ impl Cp {
             let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
             if super::capture::needs_boundary_sync(n) { self.sync(); }
             note_flip_clock();
+            #[cfg(gpu_vulkan)]
+            super::vk::clock_hold();
             super::capture::on_flip(n);
             if !self.compute {
                 super::note_run_ahead();

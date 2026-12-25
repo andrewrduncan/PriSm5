@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 246] = [
+    static ALL: [Tunable; 247] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -298,6 +298,7 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clock_hold", env: "DS_CLOCK_HOLD", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -829,6 +830,7 @@ pub mod tune {
     const RELOAD_LOG: usize = 243;
     const RELOAD_ROWS: usize = 244;
     const RUN_MULTI_START: usize = 245;
+    const CLOCK_HOLD: usize = 246;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -921,6 +923,16 @@ pub mod tune {
     #[inline]
     pub fn run_multi_start() -> u64 {
         get(RUN_MULTI_START)
+    }
+
+    /// 1: the driver is asked to hold the card's clocks at its profiling level for as long as this
+    /// is on (`vk::clock_hold`, Vulkan's profiling lock); 0, the default: they are left to it.
+    /// Diagnosis: with a frame's work reaching the card in pieces its own control was seen to run
+    /// the card at 1.4 GHz of 3.1. A setting of the whole card, not of this program alone. Only
+    /// where `DS_CLOCK_HOLD` was given at the start (0 or 1), which has the device made for it.
+    #[inline]
+    pub fn clock_hold() -> u64 {
+        get(CLOCK_HOLD)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1273,6 +1285,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
+        assert_eq!(ALL[CLOCK_HOLD].name, "clock_hold");
     }
 
     #[cfg(test)]
