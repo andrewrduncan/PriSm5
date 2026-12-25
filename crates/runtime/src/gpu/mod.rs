@@ -375,8 +375,9 @@ pub mod tune {
     }
 
     /// Indirect draws whose arguments GPU work is still to write take them on the GPU
-    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them). Off by default: the
-    /// waits it saves have not made frames shorter where it was measured (the GPU was the limit).
+    /// (`Exec::args_pending`; 0: the CPU waits for that work and reads them). On by default; only
+    /// arguments in the mirror (front end 2), single indirect draws. Where it was measured first,
+    /// the waits it saved did not make frames shorter (the GPU was the limit).
     #[inline]
     pub fn draw_args_gpu() -> bool {
         get(DRAW_ARGS_GPU) != 0
