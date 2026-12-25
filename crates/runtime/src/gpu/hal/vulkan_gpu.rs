@@ -639,6 +639,13 @@ impl GpuBackend for Vulkan {
     fn idle_image_bytes() -> u64 {
         crate::gpu::slab::idle_bytes()
     }
+    fn image_fits(size: u64, texture: bool) -> bool {
+        use crate::gpu::vk::limit::Class;
+        crate::gpu::slab::takes(size, if texture { Class::Texture } else { Class::Frame })
+    }
+    fn refusal_answered() -> bool {
+        crate::gpu::slab::refusal_answered()
+    }
     fn keeps_image_memory() -> bool {
         crate::gpu::slab::keeping()
     }
@@ -686,7 +693,7 @@ impl GpuBackend for Vulkan {
         crate::gpu::vk::try_ctx()?.calibrate()
     }
     fn image_memory_status() -> String {
-        crate::gpu::slab::status()
+        format!("{}\n{}", crate::gpu::slab::status(), crate::gpu::slab::holes_line().trim_end())
     }
     fn labels_on() -> bool {
         crate::gpu::vk::labels_on()

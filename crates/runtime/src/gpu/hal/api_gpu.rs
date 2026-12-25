@@ -646,6 +646,14 @@ pub trait GpuBackend: super::Backend {
     fn image_bytes() -> Option<u64>;
     /// Bytes held for images but used by none (free for new ones).
     fn idle_image_bytes() -> u64;
+    /// Whether an image of `size` bytes gets video memory now, a texture's or one the GPU writes.
+    fn image_fits(_size: u64, _texture: bool) -> bool {
+        true
+    }
+    /// Whether what this process's budget refused lately would be granted now.
+    fn refusal_answered() -> bool {
+        false
+    }
     /// Whether freed images' memory is kept for new ones (counted in `idle_image_bytes`).
     fn keeps_image_memory() -> bool {
         false

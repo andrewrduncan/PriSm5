@@ -78,7 +78,16 @@ struct Slab {
     free: Vec<(u64, u64)>,
 }
 
+/// The alignment `has_room` counts on, a large image's: a piece with room for it only from an
+/// address it cannot start at is none.
+const IMAGE_ALIGN: u64 = 1 << 16;
+
 impl Slab {
+    /// Whether `carve` would find room.
+    fn fits(&self, size: u64, align: u64) -> bool {
+        self.free.iter().any(|&(o, n)| o.next_multiple_of(align) + size <= o + n)
+    }
+
     /// First fit of `size` bytes aligned to `align`.
     fn carve(&mut self, size: u64, align: u64) -> Option<u64> {
         let i = self.free.iter().position(|&(o, n)| o.next_multiple_of(align) + size <= o + n)?;
@@ -313,6 +322,7 @@ fn allocate(ty: u32, size: u64) -> Result<ash::vk::DeviceMemory, super::vk::NoMe
 /// (`system`).
 fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     let t0 = std::time::Instant::now();
+    WANTED[class_of(req.size)][0].fetch_add(1, Relaxed);
     if let Some(m) = take_kept(&req) {
         STATS[2].fetch_add(1, Relaxed);
         STATS[3].fetch_add(m.size, Relaxed);
@@ -320,6 +330,9 @@ fn own(req: vk::MemoryRequirements) -> Result<Mem, String> {
     }
     // (Past this process's budget: system memory at once, `Ctx::past_budget`; issue #27.)
     if let Some(ty) = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+        if ctx().lacks_room(ty, req.size, image_class()) {
+            WANTED[class_of(req.size)][1].fetch_add(1, Relaxed);
+        }
         if ctx().past_budget(ty, req.size, image_class()) && super::images::past_budget_to_system(req.size) {
             let m = system(req);
             // (No room there either: the last of video memory rather than an image not made. Not
@@ -458,6 +471,18 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     }
     // (With slabs, a slab's free room costs no new memory: taken before system memory, below.)
     let slabbed = on() && !requires_own && req.size <= slab_size() / 8;
+    // (A larger image too, where it would have no video memory of its own: `in_a_hole`.)
+    if on() && !requires_own && !slabbed {
+        let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        if system_first || ty.is_some_and(|ty| ctx().lacks_room(ty, req.size, image_class())) {
+            if let Some(m) = take_kept(&req).inspect(|m| {
+                STATS[2].fetch_add(1, Relaxed);
+                STATS[3].fetch_add(m.size, Relaxed);
+            }).or_else(|| in_a_hole(&req)) {
+                return Ok(m);
+            }
+        }
+    }
     if system_first && !slabbed {
         if let Some(m) = system(req) {
             return Ok(m);
@@ -550,10 +575,95 @@ fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Optio
 
 /// Whether some slab has `size` bytes free in one piece, or that much was kept of a freed image
 /// (`KEPT`): an image of about that size costs no new video memory, whatever was refused moments
-/// ago.
+/// ago. (Also one over an eighth of a slab: `in_a_hole`.)
 pub fn has_room(size: u64) -> bool {
-    let slab = on() && size <= slab_size() / 8 && STATE.lock().slabs.iter().flatten().any(|s| s.free.iter().any(|&(_, n)| n >= size));
+    let slab = on() && STATE.lock().slabs.iter().flatten().any(|s| s.fits(size, IMAGE_ALIGN));
     slab || keeping() && KEPT.lock().iter().any(|k| k.size >= size)
+}
+
+/// Whether an image of `size` bytes gets video memory now: free room in the slabs or kept memory
+/// that takes it whole, or new memory within this process's budget. The one answer for whoever
+/// asks before making or moving an image. (Until 2026-12-25 the moves back from system memory took
+/// all the slabs' free room as room for any image, and the budget's check none of it: with 4.8 GB
+/// in holes of at most 98 MiB images over 32 MiB were asked for again every few seconds, refused
+/// each time, and each refusal held the images' cache under pressure for seconds.)
+pub fn takes(size: u64, class: super::vk::limit::Class) -> bool {
+    has_room(size) || !ctx().budget_lacks(size, class)
+}
+
+/// The largest request the budget refused since the last that was answered (`refusal_answered`).
+static REFUSED: Mutex<Option<(u64, super::vk::limit::Class)>> = Mutex::new(None);
+
+pub fn note_refused(size: u64, class: super::vk::limit::Class) {
+    let mut g = REFUSED.lock();
+    if g.is_none_or(|(n, _)| n < size) {
+        *g = Some((size, class));
+    }
+}
+
+/// Whether what the budget refused lately would be granted now (`takes`): nothing has to be freed
+/// for it any more. False where the driver itself refused, or nothing is known.
+pub fn refusal_answered() -> bool {
+    let Some((size, class)) = *REFUSED.lock() else { return false };
+    let answered = !super::vk::driver_failed_lately() && takes(size, class);
+    if answered {
+        *REFUSED.lock() = None;
+    }
+    answered
+}
+
+/// A slab's free room for an image over an eighth of a slab, which has memory of its own while the
+/// budget has room for that: asked for where it has none. (Such an image parts a slab for long;
+/// system memory costs it more each frame.)
+fn in_a_hole(req: &vk::MemoryRequirements) -> Option<Mem> {
+    let ty = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+    let (i, memory, at) = carve_in(&mut STATE.lock().slabs, ty, req.size, req.alignment.max(1))?;
+    WANTED[class_of(req.size)][2].fetch_add(1, Relaxed);
+    Some(placed(i, memory, at, req.size))
+}
+
+/// The size classes of the status line's figures: up to 1, 8, 32, 64, 128 MiB, and over.
+const CLASSES: [u64; 5] = [1 << 20, 8 << 20, 32 << 20, 64 << 20, 128 << 20];
+
+fn class_of(size: u64) -> usize {
+    CLASSES.iter().position(|&c| size <= c).unwrap_or(CLASSES.len())
+}
+
+/// By size class: images that asked for memory of their own; those the budget had no room for;
+/// images over an eighth of a slab that took a slab's free room instead (`in_a_hole`).
+static WANTED: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
+/// The slabs' free ranges by size class (number, bytes), and the slabs by how full they are, in
+/// quarters (number, bytes free in them).
+fn holes_of<'a>(slabs: impl Iterator<Item = &'a Slab>) -> ([(u64, u64); 6], [(u64, u64); 4]) {
+    let (mut holes, mut fill) = ([(0, 0); 6], [(0, 0); 4]);
+    for s in slabs {
+        for &(_, n) in &s.free {
+            let h = &mut holes[class_of(n)];
+            *h = (h.0 + 1, h.1 + n);
+        }
+        let f = &mut fill[(s.used * 4 / s.size.max(1)).min(3) as usize];
+        *f = (f.0 + 1, f.1 + s.size - s.used);
+    }
+    (holes, fill)
+}
+
+/// Status line: what the slabs' free room looks like, and what was refused beside it.
+pub fn holes_line() -> String {
+    if !on() {
+        return String::new();
+    }
+    let (holes, fill) = holes_of(STATE.lock().slabs.iter().flatten());
+    let names = ["to 1 MiB", "to 8", "to 32", "to 64", "to 128", "over"];
+    let h: Vec<String> = names.iter().zip(holes).map(|(n, (c, b))| format!("{n} {c} ({} MiB)", b >> 20)).collect();
+    let f: Vec<String> = ["under 25 %", "to 50", "to 75", "over"].iter().zip(fill).map(|(n, (c, b))| format!("{n} {c} ({} MiB free)", b >> 20)).collect();
+    let w: Vec<String> = names.iter().zip(&WANTED).map(|(n, c)| format!("{n} {}/{}/{}", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed))).collect();
+    format!(
+        "      free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
+        h.join(", "),
+        f.join(", "),
+        w.join(", ")
+    )
 }
 
 fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
@@ -716,6 +826,30 @@ mod tests {
 
     fn slab(size: u64) -> Slab {
         Slab { memory: ash::vk::DeviceMemory::default(), ty: 0, size, used: 0, free: vec![(0, size)] }
+    }
+
+    /// An image over an eighth of a slab finds a hole that takes it whole, never two that would
+    /// together; the figures name both.
+    #[test]
+    fn a_large_image_takes_a_hole_that_fits_it_whole() {
+        let mib = |n: u64| n << 20;
+        let mut slabs = [Some(slab(mib(254))), Some(slab(mib(254)))];
+        for s in slabs.iter_mut().flatten() {
+            s.carve(mib(254), 1).unwrap();
+        }
+        slabs[0].as_mut().unwrap().release(0, mib(30));
+        slabs[0].as_mut().unwrap().release(mib(100), mib(30));
+        slabs[1].as_mut().unwrap().release(mib(50), mib(200));
+        assert_eq!(holes_of(slabs.iter().flatten()), ([(0, 0), (0, 0), (2, mib(60)), (0, 0), (0, 0), (1, mib(200))], [(1, mib(200)), (0, 0), (0, 0), (1, mib(60))]));
+        assert_eq!(carve_in(&mut slabs, 0, mib(48), 1 << 16).map(|f| (f.0, f.2)), Some((1, mib(50))), "60 MiB in two pieces are none");
+        assert!(carve_in(&mut slabs, 0, mib(160), 1 << 16).is_none());
+        let mut odd = slab(mib(4));
+        odd.carve(1 << 12, 1).unwrap();
+        let left = mib(4) - (1 << 12);
+        assert!(odd.fits(left, 1 << 12) && !odd.fits(left, IMAGE_ALIGN), "the room as the placement counts it");
+        assert!(odd.carve(left, IMAGE_ALIGN).is_none());
+        assert_eq!(class_of(mib(32)), 2);
+        assert_eq!(class_of(mib(32) + 1), 3);
     }
 
     #[test]

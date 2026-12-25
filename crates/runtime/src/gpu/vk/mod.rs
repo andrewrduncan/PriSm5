@@ -1945,8 +1945,19 @@ impl Ctx {
             note_budget_refusal(std::panic::Location::caller());
             BUDGET_GATE.open(size);
             super::images::note_pressure();
+            super::slab::note_refused(size, class);
         }
         past
+    }
+
+    /// `past_budget` asked beforehand: no refusal, so nothing noted and nobody else refused for it.
+    pub fn lacks_room(&self, ty: u32, size: u64, class: limit::Class) -> bool {
+        self.in_main_heap(ty) && self.over_budget(size, class)
+    }
+
+    /// `lacks_room` in the heap images live in.
+    pub fn budget_lacks(&self, size: u64, class: limit::Class) -> bool {
+        self.over_budget(size, class)
     }
 
     /// Whether `size` more bytes of video memory would pass this process's budget, by its reading

@@ -5440,7 +5440,9 @@ pub fn maybe_evict() {
     // other processes' on RADV, which reports the whole heap. A GiB at a check.)
     // (With the video memory limit a refusal is our own, its room this process's: down to the lower
     // mark and no further, `limit::to_free`.)
-    let pressed = budget > 0 && used <= high && under_pressure();
+    // (Nothing for a request that fits by now: the room is counted as the request itself is
+    // answered, `slab::takes`.)
+    let pressed = budget > 0 && used <= high && under_pressure() && !hal::refusal_answered();
     if (budget == 0 || used <= high) && !pressed {
         return;
     }
@@ -15591,7 +15593,9 @@ impl Images {
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
         let (mut out, mut moved) = (Vec::new(), 0u64);
         for (_, k, bytes) in cands {
-            if moved + bytes > room {
+            // (Dropped, one too large for any piece of the free room would be made in system memory
+            // again: `slab::takes`.)
+            if moved + bytes > room || !hal::image_fits(bytes, true) {
                 continue;
             }
             if let Some((e, b, _)) = self.drop_image(&k) {
@@ -15617,6 +15621,8 @@ impl Images {
                 <hal::B as hal::Backend>::in_system(&i.mem) && i.gpu_written && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
             })
             .filter(|(k, i)| !lent(k, i))
+            // (Room for one its size: what is free in pieces too small is none, `slab::takes`.)
+            .filter(|(_, i)| hal::image_fits(i.bytes, false))
             .max_by_key(|(_, i)| i.bytes)
             .map(|(k, _)| *k)
     }
