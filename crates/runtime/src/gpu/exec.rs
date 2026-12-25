@@ -29823,10 +29823,10 @@ impl Exec {
         let mut seen_in_lock = SeenViews::default();
         // (New large textures' import windows, before the lock: `images::preimport`.)
         for b in &found.tr.out.bindings {
-            if let (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) = (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
-                if t.raw != [0; 8] {
-                    super::images::preimport(t);
-                }
+            match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
+                (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => super::images::preimport(t),
+                (BindingKind::ImageArray(_), Some(Resolved::ImageTable(e))) => e.iter().flatten().for_each(super::images::preimport),
+                _ => {}
             }
         }
         super::images::defer_refreshes(p.stage == rdna::translate::Stage::Compute);

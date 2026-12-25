@@ -1382,41 +1382,115 @@ fn preimport_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_TEX_PREIMPORT").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Before a stage's lock for its images (`Exec::bind_stage`): a texture this thread has not
-/// bound since its memo was last cleared (`key_hit`), large enough to be detiled on the GPU
-/// (`choose_2d`: `tune gpu_detile` MiB, a host layout the same and a swizzle pattern), has the
-/// import windows over its bytes made now (`exec::import_window`, cached for every thread), so
-/// that its first upload under the lock finds them. At the office (cw2, 2026-12-20) 4096x4096
-/// BC1 first uploads held the lock 9-27 ms each, 7-24 ms of it in those imports, 13 ms a flip,
-/// while the other recorders, the remap uploaders and the texture scrubber waited for it
-/// (30 ms a flip). The upload itself is unchanged: it asks for the same windows.
+/// Before a stage's lock for its images (`Exec::bind_stage`): a texture the cache has no image of
+/// yet, or whose bytes changed since (`LARGE_MADE`: without the cache's lock), large enough to be
+/// detiled on the GPU (`choose_2d`: `tune gpu_detile` MiB, a host layout the same and a swizzle
+/// pattern), has the import windows over its bytes made now
+/// (`exec::import_window`, cached for every thread), so that its first upload under the lock finds
+/// them. At the office (cw2, 2026-12-20) 4096x4096 BC1 first uploads held the lock 9-27 ms each,
+/// 7-24 ms of it in those imports, 13 ms a flip, while the other recorders, the remap uploaders and
+/// the texture scrubber waited for it (30 ms a flip). The upload itself is unchanged: it asks for
+/// the same windows. (Whether the thread's memo knows the T#'s key doesn't say that it was bound:
+/// the hazard check before every binding, `exec::image_hazards`, puts it there. Taken for that,
+/// this step left out every texture a draw binds, 2026-12-25.)
 pub fn preimport(t: &Tsharp) {
-    let wb = super::exec::window_bytes();
     let threshold = super::tune::gpu_detile();
-    if threshold == 0 || !preimport_on() || t.base == 0 {
-        return;
-    }
-    if tls(|m| m.keys.get(&(memo_raw(t), false)).is_some_and(|e| e.1 == GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire) && e.2 == base_gen(t.base).load(std::sync::atomic::Ordering::Acquire))) {
+    if threshold == 0 || !preimport_on() || t.base == 0 || t.raw == [0; 8] {
         return;
     }
     let Some(key) = Images::key_of(t) else { return };
-    if key.ty3d || !host_bits_same(t.format) {
+    // (Read through another image, one the GPU wrote: no upload.)
+    if matches!(key_hit(t, false), Some(Some(k)) if k != key) {
         return;
     }
     let Some(el) = elem_log2(t.format) else { return };
-    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return };
-    let size = lay.size(key.layers);
-    if size < threshold << 20 || tiling::pattern(lay.sw, lay.elem_log2).is_none() || !super::cp::guest_readable(t.base, 1) {
+    let least = (threshold << 20).max(LARGE);
+    if key.ty3d || !host_bits_same(t.format) || too_small(&key, el, is_block(t.format), least) {
         return;
     }
+    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return };
+    let size = lay.size(key.layers);
+    if size < least || tiling::pattern(lay.sw, lay.elem_log2).is_none() || !super::cp::guest_readable(t.base, 1) {
+        return;
+    }
+    // (Its image is made, and its bytes are those it was made from: no upload.)
+    if !LARGE_MADE.read().get(&key).is_none_or(Made::rewritten) {
+        return;
+    }
+    let wb = super::exec::window_bytes();
     let (mut x, end) = (t.base, t.base.saturating_add(size));
     while x < end {
         let e = ((x & !(wb - 1)) + wb).min(end);
-        match super::exec::import_window(x, e - x) {
+        match window_timed(x, e - x, true) {
             Some((_, ws, we)) if ws <= x && e <= we => x = we.min(end),
             _ => break,
         }
     }
+}
+
+/// The cache's images of [`LARGE`] bytes or more, published for `preimport`, which asks before the
+/// cache's lock: they change only when such an image is made or dropped (`Images::map_insert`,
+/// `map_remove`).
+static LARGE_MADE: std::sync::LazyLock<parking_lot::RwLock<super::fx::Map<ImageKey, Made>>> = std::sync::LazyLock::new(Default::default);
+
+/// Below every useful `tune gpu_detile`; smaller images aren't published, nor looked for.
+const LARGE: u64 = 1 << 20;
+
+/// An image in [`LARGE_MADE`]: its write tracking's generation, and that at the last look.
+struct Made {
+    tracked: Option<&'static std::sync::atomic::AtomicU32>,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl Made {
+    fn new(tracked: Option<&'static std::sync::atomic::AtomicU32>) -> Self {
+        Made { tracked, seen: tracked.map_or(0, |g| g.load(std::sync::atomic::Ordering::Acquire)).into() }
+    }
+
+    /// Whether its guest bytes may have changed since the last look (written, or mapped anew):
+    /// its next use may upload them again. True once a change.
+    fn rewritten(&self) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.tracked.is_some_and(|g| {
+            let now = g.load(Acquire);
+            self.seen.load(Acquire) != now && self.seen.swap(now, AcqRel) != now
+        })
+    }
+}
+
+/// Whether a texture is surely below `least` bytes: all its texels, with twice the room for its
+/// mips and the tiling's padding (a quick no before the layout is worked out).
+fn too_small(key: &ImageKey, elem_log2: u32, block: bool, least: u64) -> bool {
+    let elems = |n: u32| if block { n.div_ceil(4) } else { n }.max(1) as u64;
+    ((elems(key.width) * elems(key.height) * key.layers.max(1) as u64) << elem_log2).saturating_mul(2) < least
+}
+
+/// Import windows made for texture uploads that took 0.1 ms or longer, [before the image cache's
+/// lock (`preimport`), under it]: [windows, ns, the longest ns].
+static WINDOWS_MADE: [[std::sync::atomic::AtomicU64; 3]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
+
+/// `exec::import_window` for a texture upload, counted in [`WINDOWS_MADE`].
+fn window_timed(base: u64, size: u64, ahead: bool) -> Option<(hal::Buffer, u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    let r = super::exec::import_window(base, size);
+    let ns = t0.elapsed().as_nanos() as u64;
+    if ns >= 100_000 {
+        let c = &WINDOWS_MADE[usize::from(!ahead)];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(ns, Relaxed);
+        c[2].fetch_max(ns, Relaxed);
+    }
+    r
+}
+
+/// The status line of [`WINDOWS_MADE`].
+fn windows_made_line() -> String {
+    let part = |i: usize| {
+        let [n, ns, most] = [0, 1, 2].map(|k| WINDOWS_MADE[i][k].load(std::sync::atomic::Ordering::Relaxed));
+        format!("{n} ({:.1} ms, the longest {:.1})", ns as f64 / 1e6, most as f64 / 1e6)
+    };
+    format!("    import windows for texture uploads of 0.1 ms or longer: before the image cache's lock {}, under it {}\n", part(0), part(1))
 }
 
 /// `Images::target`, from this thread's memo when it holds.
@@ -10830,7 +10904,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
                     continue;
                 }
                 let e = ((x & !(super::exec::window_bytes() - 1)) + super::exec::window_bytes()).min(end);
-                match super::exec::import_window(x, e - x) {
+                match window_timed(x, e - x, false) {
                     Some((b, ws, we)) if ws <= x && e <= we => {
                         windows.push((ws, we, b));
                         x = we.min(end);
@@ -18033,6 +18107,9 @@ impl Images {
         }
         let card = img.gpu_written;
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
+        if img.bytes >= LARGE {
+            LARGE_MADE.write().insert(key, Made::new(img.source_gen));
+        }
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "linux")]
         if let Some(index) = self.native_buffer_spans.as_mut() {
@@ -18066,6 +18143,9 @@ impl Images {
             return None;
         }
         let img = self.map.remove(key)?;
+        if LARGE_MADE.read().contains_key(key) {
+            LARGE_MADE.write().remove(key);
+        }
         #[cfg(target_os = "linux")]
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.remove(key.base, key);
@@ -20130,7 +20210,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &windows_made_line() + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -23936,6 +24016,38 @@ mod export_lease_tests {
         unsafe { c.device.destroy_semaphore(blocker, None) };
         assert!(submitted_outstanding && refused);
         assert!(effect.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// A made image's bytes count as changed once per change of its write tracking.
+    #[test]
+    fn a_made_image_is_rewritten_once_a_change() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static GEN: AtomicU32 = AtomicU32::new(7);
+        let made = Made::new(Some(&GEN));
+        assert!(!made.rewritten());
+        GEN.store(9, Relaxed);
+        assert!(made.rewritten() && !made.rewritten());
+        assert!(!Made::new(None).rewritten());
+    }
+
+    /// The quick no of `preimport` never drops a texture the layout finds large enough.
+    #[test]
+    fn a_texture_called_too_small_is_below_the_limit() {
+        for (el, block) in [(3u32, true), (4, true), (2, false), (0, false)] {
+            for side in [64u32, 512, 1000, 2048, 4096, 8192] {
+                for sw in [0u32, 9, 27] {
+                    let levels = 32 - side.leading_zeros();
+                    let Some(lay) = tiling::layout(sw as _, el, side, side, levels, block) else { continue };
+                    let key = ImageKey { base: 1 << 20, format: hal::Format::R8_UNORM, width: side, height: side, layers: 1, levels, ty3d: false, cube: false };
+                    for least in [1u64 << 20, 8 << 20, 32 << 20] {
+                        assert!(!(too_small(&key, el, block, least) && lay.size(1) >= least), "{side} el {el} sw {sw} least {least}: {}", lay.size(1));
+                    }
+                }
+            }
+        }
+        let big = ImageKey { base: 1 << 20, format: hal::Format::R8_UNORM, width: 4096, height: 4096, layers: 1, levels: 13, ty3d: false, cube: false };
+        assert!(!too_small(&big, 3, true, 8 << 20) && !too_small(&big, 4, true, 8 << 20));
+        assert!(too_small(&ImageKey { width: 1024, height: 1024, ..big }, 4, true, 8 << 20));
     }
 
     fn storage_fixture(base: u64, width: u32, height: u32) -> (ImageKey, Tsharp) {
