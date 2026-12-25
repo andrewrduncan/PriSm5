@@ -409,7 +409,7 @@ unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64
     let _w = crate::platform::file_hooks::host_write(buf as u64, size);
     out.fill(0);
     let what = |done| format!("save data memory read [{:#x}+{size:#x}] into {:#x}", offset as u64 + done, buf as u64 + done);
-    if let Err(e) = crate::mem::kernel_read_at(&what, out, offset as u64, |buf, at| f.seek_read(buf, at)) {
+    if let Err(e) = crate::mem::file_read_at(&what, out, offset as u64, |buf, at| f.seek_read(buf, at)) {
         crate::warn!("save data memory read failed: {e}");
         return ERR_INTERNAL;
     }

@@ -629,7 +629,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
     crate::platform::file_hooks::trace_writes(|| format!("apr read of {} [{offset:#x}]", f.path), dest, size);
     let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
     let what = |done| format!("apr: read {} [{:#x}] into {:#x}", f.path, offset + done, dest + done);
-    match crate::mem::kernel_read_at(&what, buf, offset, |buf, at| h.seek_read(buf, at)) {
+    match crate::mem::file_read_at(&what, buf, offset, |buf, at| h.seek_read(buf, at)) {
         Ok(n) if n == buf.len() => {}
         Ok(n) => {
             crate::warn!("apr: read {} reached EOF after {n} of {} bytes", f.path, buf.len());
