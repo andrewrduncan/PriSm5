@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 248] = [
+    static ALL: [Tunable; 254] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -300,6 +300,12 @@ pub mod tune {
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -833,6 +839,12 @@ pub mod tune {
     const RUN_MULTI_START: usize = 245;
     const TEXTURES_BACK: usize = 246;
     const EMPTY_SLABS: usize = 247;
+    const IMAGE_AGES: usize = 248;
+    const OLD_DROP: usize = 249;
+    const OLD_DROP_L1: usize = 250;
+    const OLD_DROP_L2: usize = 251;
+    const OLD_DROP_L2_OVER: usize = 252;
+    const OLD_DROP_CAP_MIB: usize = 253;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -925,6 +937,46 @@ pub mod tune {
     #[inline]
     pub fn run_multi_start() -> u64 {
         get(RUN_MULTI_START)
+    }
+
+    /// Measurement: the images status line counts the cached images' MiB by kind (GPU-written,
+    /// in system memory, textures whose guest memory is unmapped, remapped, written since their
+    /// upload, as uploaded) and by last use (2 flips, 1 s, 10 s, 60 s, longer):
+    /// `Images::age_census`. 0: off.
+    pub fn image_ages() -> bool {
+        get(IMAGE_AGES) != 0
+    }
+
+    /// Old textures leave video memory before it is full (`images::old_verdict`, a slice of the
+    /// cache a flip): 1 those whose guest memory is unmapped or remapped, and those written since
+    /// their upload, unused `old_drop_l1` s; 2 also those as uploaded unused `old_drop_l2` s
+    /// (`old_drop_l2_over` s with video memory over half the budget; instead of `DS_IMAGE_AGE_S`'s
+    /// ageing). Never GPU-written images, block views' textures, what was used in the last 3 flips;
+    /// GPU-written images whose memory is unmapped and unused `old_drop_l2` s are counted (how
+    /// often their address comes back within 60 s), not dropped. 0: off.
+    pub fn old_drop() -> u64 {
+        get(OLD_DROP)
+    }
+
+    /// `old_drop`'s age for textures whose guest memory is unmapped or remapped, or that were
+    /// written since their upload, seconds.
+    pub fn old_drop_l1() -> u64 {
+        get(OLD_DROP_L1)
+    }
+
+    /// `old_drop` 2's age for textures as uploaded, seconds.
+    pub fn old_drop_l2() -> u64 {
+        get(OLD_DROP_L2)
+    }
+
+    /// `old_drop` 2's age for textures as uploaded with video memory over half the budget, seconds.
+    pub fn old_drop_l2_over() -> u64 {
+        get(OLD_DROP_L2_OVER)
+    }
+
+    /// `old_drop`: at most this many MiB of textures dropped a flip.
+    pub fn old_drop_cap_mib() -> u64 {
+        get(OLD_DROP_CAP_MIB)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1299,6 +1351,8 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
+        assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
+        assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
     }
 
     #[cfg(test)]
