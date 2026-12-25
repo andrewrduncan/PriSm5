@@ -31,6 +31,7 @@ impl LockStat {
         #[cfg(gpu_metal)]
         drop(profile);
         self.note_contention(ns);
+        super::timeline::note_locked(ns);
         g
     }
 
@@ -48,6 +49,7 @@ impl LockStat {
         #[cfg(gpu_metal)]
         drop(profile);
         self.note_contention(ns);
+        super::timeline::note_locked(ns);
         g
     }
 
@@ -65,6 +67,7 @@ impl LockStat {
         #[cfg(gpu_metal)]
         drop(profile);
         self.note_contention(ns);
+        super::timeline::note_locked(ns);
         g
     }
 

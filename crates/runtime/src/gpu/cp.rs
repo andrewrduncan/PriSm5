@@ -451,6 +451,8 @@ pub struct Cp {
     par_pool: super::par::Pool,
     /// A worker's per-command recording cost in its chunk (`tune par_cost`).
     pub chunk_costs: Option<Vec<u32>>,
+    /// Its dearest command so far, while profiling (`par::Dearest`).
+    pub chunk_dearest: Option<super::par::Dearest>,
     /// A parallel worker: the label waits its run holds (`par::Run::
     /// passed_waits`).
     pub chunk_waits: std::sync::Arc<[u64]>,
@@ -2930,7 +2932,7 @@ pub(super) fn packet_clock_top() -> String {
     })
 }
 
-fn op_name(opcode: u32) -> String {
+pub(super) fn op_name(opcode: u32) -> String {
     let n = match opcode {
         op::NOP => "NOP",
         op::SET_BASE => "SET_BASE",
@@ -3586,6 +3588,7 @@ impl Cp {
             run_watch: None,
             par_pool: super::par::Pool::new(),
             chunk_costs: None,
+            chunk_dearest: None,
             chunk_waits: std::sync::Arc::from(Vec::new()),
             hs_until: (0, 0),
             stop_rest: (0, 0),
@@ -3865,6 +3868,8 @@ impl Cp {
         let mut cur = from;
         let mut commands = 0u64;
         let mut last = crate::hostarch::cycles();
+        self.chunk_dearest = None;
+        let mut clocks = (self.chunk_costs.is_some() && super::exec::profiling()).then(super::par::Clocks::start);
         while cur < to {
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
@@ -3947,6 +3952,13 @@ impl Cp {
             }
             commands += command as u64;
             if command {
+                if let Some(c) = clocks.as_mut() {
+                    let (prog, held) = self.exec.as_ref().map_or((0, 0), |e| e.last_program());
+                    let d = c.command(opcode, prog, held);
+                    if self.chunk_dearest.is_none_or(|x| d.wall > x.wall) {
+                        self.chunk_dearest = Some(d);
+                    }
+                }
                 if let Some(v) = self.chunk_costs.as_mut() {
                     let now = crate::hostarch::cycles();
                     v.push(now.wrapping_sub(last).min(u32::MAX as u64) as u32);

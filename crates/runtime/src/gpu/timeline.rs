@@ -131,6 +131,20 @@ pub fn waited_ns() -> u64 {
     WAITED.with(|w| w.get())
 }
 
+thread_local! {
+    /// Nanoseconds the calling thread waited for counted locks (`lockstat`, the memory table's).
+    static LOCKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn note_locked(ns: u64) {
+    LOCKED.with(|w| w.set(w.get() + ns));
+}
+
+/// Nanoseconds the calling thread has waited for counted locks so far.
+pub fn locked_ns() -> u64 {
+    LOCKED.with(|w| w.get())
+}
+
 /// A wait of the calling thread: always timed (`waited_ns`), a span when the
 /// timeline records.
 pub struct Wait {

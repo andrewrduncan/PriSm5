@@ -152,6 +152,86 @@ pub struct Laps {
     got: Mutex<(Vec<Lap>, Option<u64>)>,
 }
 
+/// A chunk's dearest command: its packet, the program of what it recorded last, the commands the
+/// batch held more after it (a multi-draw's draws; 0 where it ended the batch), and its time (ns):
+/// all, on the CPU, in named waits (the card, labels, copies), for counted locks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dearest {
+    pub op: u32,
+    pub prog: u64,
+    pub made: usize,
+    pub wall: u64,
+    pub cpu: u64,
+    pub waited: u64,
+    pub locked: u64,
+}
+
+impl Dearest {
+    /// Its time in [named waits, locks, off the CPU for anything else, computing] (ns).
+    fn parts(&self) -> [u64; 4] {
+        let off = self.wall.saturating_sub(self.cpu);
+        let waited = self.waited.min(off);
+        let locked = self.locked.min(off - waited);
+        [waited, locked, off - waited - locked, self.wall - off]
+    }
+}
+
+/// The clocks a chunk's commands are taken apart by, as they stood after the last one.
+pub struct Clocks {
+    wall: std::time::Instant,
+    cpu: u64,
+    waited: u64,
+    locked: u64,
+    held: usize,
+}
+
+impl Clocks {
+    pub fn start() -> Clocks {
+        Clocks { wall: std::time::Instant::now(), cpu: super::threadcpu::own_cycles(), waited: super::timeline::waited_ns(), locked: super::timeline::locked_ns(), held: 0 }
+    }
+
+    /// The command just recorded, the open batch holding `held` commands now.
+    pub fn command(&mut self, op: u32, prog: u64, held: usize) -> Dearest {
+        let now = Clocks { held, ..Clocks::start() };
+        let d = Dearest {
+            op,
+            prog,
+            made: held.saturating_sub(self.held),
+            wall: (now.wall - self.wall).as_nanos() as u64,
+            cpu: (super::threadcpu::ms(now.cpu.saturating_sub(self.cpu)) * 1e6) as u64,
+            waited: now.waited - self.waited,
+            locked: now.locked - self.locked,
+        };
+        *self = now;
+        d
+    }
+}
+
+/// The dearest commands of the chunks that ended last, by packet and program: [runs, commands made,
+/// ns in all, in named waits, for locks, off the CPU otherwise, computing].
+static DEAREST: Mutex<std::collections::BTreeMap<(u32, u64), [u64; 7]>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn dearest_line() -> String {
+    let g = DEAREST.lock();
+    if g.is_empty() {
+        return String::new();
+    }
+    let mut all = [0u64; 7];
+    for v in g.values() {
+        for (a, b) in all.iter_mut().zip(v) {
+            *a += b;
+        }
+    }
+    let show = |v: &[u64; 7]| {
+        let p = |k: usize| 100.0 * v[k] as f64 / v[2].max(1) as f64;
+        format!("{} runs, {:.0} us each, {:.0} commands made: computing {:.0} %, named waits {:.0} %, locks {:.0} %, off the CPU otherwise {:.0} %", v[0], v[2] as f64 / v[0].max(1) as f64 / 1e3, v[1] as f64 / v[0].max(1) as f64, p(6), p(3), p(4), p(5))
+    };
+    let mut v: Vec<_> = g.iter().collect();
+    v.sort_by_key(|(_, c)| std::cmp::Reverse(c[2]));
+    let list: Vec<String> = v.iter().take(10).map(|((op, prog), c)| format!("{} {prog:#x}: {}", super::cp::op_name(*op), show(c))).collect();
+    format!("    the dearest command of the chunk that ends last: {}; by packet and program, most time first: {}\n", show(&all), list.join("; "))
+}
+
 /// A chunk recorded: from and to (ns since the run was planned), what was expected of it, its
 /// dearest command's share of its commands' time and whether that was its first.
 #[derive(Clone, Copy)]
@@ -161,6 +241,7 @@ struct Lap {
     est: f64,
     dearest: f64,
     first: bool,
+    what: Option<Dearest>,
 }
 
 /// By what the split went by, held runs after the others: [runs, chunks, mean start, the last
@@ -206,12 +287,12 @@ impl Laps {
         }
     }
 
-    fn chunk(&self, i: usize, from: u64, to: u64, costs: &[u32], held: bool) {
+    fn chunk(&self, i: usize, (from, to): (u64, u64), costs: &[u32], what: Option<Dearest>, held: bool) {
         let Some(&est) = self.est.get(i) else { return };
         let sum: u64 = costs.iter().map(|&c| c as u64).sum();
         let (at, &most) = costs.iter().enumerate().max_by_key(|c| c.1).unwrap_or((0, &0));
         let mut g = self.got.lock();
-        g.0.push(Lap { from, to, est, dearest: most as f64 / sum.max(1) as f64, first: at == 0 });
+        g.0.push(Lap { from, to, est, dearest: most as f64 / sum.max(1) as f64, first: at == 0, what });
         self.count(&g, held);
     }
 
@@ -224,6 +305,14 @@ impl Laps {
             let mut l = LATE.lock();
             for (a, b) in l[self.by.min(2) + 3 * held as usize].iter_mut().zip(v) {
                 *a += b;
+            }
+            drop(l);
+            if let Some(d) = g.0.iter().max_by_key(|l| l.to).and_then(|l| l.what) {
+                let [waited, locked, off, cpu] = d.parts();
+                let mut by = DEAREST.lock();
+                for (a, b) in by.entry((d.op, d.prog)).or_default().iter_mut().zip([1, d.made as u64, d.wall, waited, locked, off, cpu]) {
+                    *a += b;
+                }
             }
         }
     }
@@ -954,7 +1043,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         lap(2, &mut t);
-        run.laps.chunk(i, began, (t - run.born).as_nanos() as u64, cp.chunk_costs.as_deref().unwrap_or_default(), run.held);
+        run.laps.chunk(i, (began, (t - run.born).as_nanos() as u64), cp.chunk_costs.as_deref().unwrap_or_default(), cp.chunk_dearest, run.held);
         cp.chunk_finish();
         cp.fe2_set_run(0, 0);
         if run.held {
@@ -1116,6 +1205,7 @@ pub fn reset_stats() {
     }
     STOP_WHY.lock().clear();
     *LATE.lock() = [[0.0; 13]; 6];
+    DEAREST.lock().clear();
     super::parstale::reset();
     for c in &PAST {
         c.store(0, Ordering::Relaxed);
@@ -1269,6 +1359,7 @@ pub fn status() -> String {
         ends_c.join(", "),
         super::cp::run_passed_line()
     ) + &late_line()
+        + &dearest_line()
         + &super::parstale::line()
         + &super::hscensus::line()
         + &idle_line()
@@ -1299,7 +1390,7 @@ mod lap_tests {
 
     #[test]
     fn the_last_chunk_is_late_by_its_start_or_its_length() {
-        let lap = |from, to, est| Lap { from, to, est, dearest: 0.5, first: false };
+        let lap = |from, to, est| Lap { from, to, est, dearest: 0.5, first: false, what: None };
         // Began late: its start differs, its length does not.
         let v = late_chunk(&[lap(0, 100, 1.0), lap(300, 400, 1.0)], Some(150)).unwrap();
         assert_eq!((v[3] - v[2], v[5] - v[4], v[10]), (150.0, 0.0, 250.0));
@@ -1307,5 +1398,14 @@ mod lap_tests {
         let v = late_chunk(&[lap(0, 100, 1.0), lap(0, 300, 1.5)], Some(400)).unwrap();
         assert_eq!((v[3] - v[2], v[5], v[6], v[10], v[11]), (0.0, 300.0, 240.0, 0.0, 150.0));
         assert!(late_chunk(&[], None).is_none());
+    }
+
+    #[test]
+    fn a_commands_time_is_split_without_counting_any_twice() {
+        let d = |wall, cpu, waited, locked| Dearest { op: 0, prog: 0, made: 0, wall, cpu, waited, locked }.parts();
+        assert_eq!(d(100, 40, 30, 20), [30, 20, 10, 40]);
+        // A named wait inside which a lock was waited for, a clock ahead of the other: never over the whole.
+        assert_eq!(d(100, 40, 50, 30), [50, 10, 0, 40]);
+        assert_eq!(d(100, 120, 5, 5), [0, 0, 0, 100]);
     }
 }

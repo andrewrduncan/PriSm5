@@ -23785,6 +23785,11 @@ impl Exec {
         self.fixes_here = true;
     }
 
+    /// The program of the last command recorded in the open batch (0: none), and how many it holds.
+    pub(super) fn last_program(&self) -> (u64, usize) {
+        (self.batch_shaders.last().copied().unwrap_or(0), self.batch_shaders.len())
+    }
+
     /// Whether the batch being recorded holds fixes other executors may ask for.
     pub fn fixes_recorded(&self) -> bool {
         self.fixes_here
