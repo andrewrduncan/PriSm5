@@ -15627,6 +15627,7 @@ impl Images {
             img.written_otherwise();
             if img.overwritten {
                 img.overwritten = false;
+                note_mark_taken(&k, "a fill of its memory");
                 self.overwritten_keys.remove(&k);
                 self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
             }
@@ -16615,11 +16616,6 @@ impl Images {
         keys.iter().filter_map(|k| self.map.get(k).filter(|i| i.overwritten && i.span > 0).map(|i| (k.base, i.span))).collect()
     }
 
-    /// Those of `keys` that were overwritten through a buffer.
-    pub fn overwritten_among(&self, keys: &[ImageKey]) -> Vec<ImageKey> {
-        keys.iter().filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)).copied().collect()
-    }
-
     /// Whether any of `keys` was overwritten through a buffer.
     pub fn overwrites_pending(&self, keys: &[ImageKey]) -> bool {
         self.pending_overwrites > 0 && keys.iter().any(|k| self.map.get(k).is_some_and(|i| i.overwritten))
@@ -16636,6 +16632,7 @@ impl Images {
             trace_image_event(k, format_args!("overwrite superseded by a whole-surface fast clear"));
         }
         img.overwritten = false;
+        note_mark_taken(k, "a whole-surface fast clear");
         self.overwritten_keys.remove(k);
         self.pending_change += 1;
         self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -16750,7 +16747,7 @@ impl Images {
                 let (again, gone) = (over_notes(k.base) != r.notes, self.map.get(k).is_some_and(|i| i.image == r.image && !i.overwritten));
                 for (c, hit) in RELOAD_RACES[1..].iter().zip([again, gone]) {
                     if hit && c.fetch_add(1, Relaxed) < 20 {
-                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { "another executor reloaded it meanwhile" } else { "covered by another write since the reload was listed" });
+                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { mark_taken_by(k) } else { "covered by another write since the reload was listed" });
                     }
                 }
             }
@@ -16759,6 +16756,7 @@ impl Images {
             }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
+            note_mark_taken(k, "a reload in the command stream");
             if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
                 let mut by = RELOADS_BY.lock();
@@ -16814,6 +16812,7 @@ impl Images {
                 trace_image_event(k, format_args!("{} (overwritten)", if unwritten { "kept: the write-back stored none of its pages" } else { "reloaded from guest memory" }));
             }
             img.overwritten = false;
+            note_mark_taken(k, "a reload through the CPU");
             self.overwritten_keys.remove(k);
             self.pending_change += 1;
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -19860,6 +19859,28 @@ pub(super) struct SnapCheck {
     pub moved: u64,
     pub bytes: u64,
     pub boxed: Option<[u32; 4]>,
+}
+
+/// Who took the mark off an overwritten image last, for those of 1 MiB of texels and more: (key,
+/// how, the thread, when). For the report of a reload that finds its mark gone (`RELOAD_RACES`).
+static MARK_TAKEN: parking_lot::Mutex<Vec<(ImageKey, &'static str, String, std::time::Instant)>> = parking_lot::Mutex::new(Vec::new());
+
+fn note_mark_taken(k: &ImageKey, how: &'static str) {
+    if (k.width as u64) * (k.height as u64) < 1 << 20 {
+        return;
+    }
+    let who = std::thread::current().name().unwrap_or("?").to_string();
+    let now = std::time::Instant::now();
+    let mut g = MARK_TAKEN.lock();
+    match g.iter_mut().find(|x| x.0 == *k) {
+        Some(x) => (x.1, x.2, x.3) = (how, who, now),
+        None if g.len() < 256 => g.push((*k, how, who, now)),
+        None => {}
+    }
+}
+
+fn mark_taken_by(k: &ImageKey) -> String {
+    MARK_TAKEN.lock().iter().find(|x| x.0 == *k).map_or("its mark was taken off meanwhile".into(), |x| format!("its mark was taken off meanwhile, {:.2} ms ago by {} on {}", x.3.elapsed().as_secs_f64() * 1e3, x.1, x.2))
 }
 
 /// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).

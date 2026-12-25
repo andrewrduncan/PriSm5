@@ -24708,15 +24708,17 @@ impl Exec {
         let claim = if self.held || self.deferred {
             None
         } else {
-            match ReloadClaim::now(super::images::with(|im| im.overwritten_among(keys)), &self.submit_request) {
+            // (All of `keys`, marked or not: until 2026-12-25 05:00Z only the marked ones, and one
+            // marked between that look and the list of the reloads was reloaded without a claim.)
+            match ReloadClaim::now(keys.to_vec(), &self.submit_request) {
                 Ok(c) => Some(c),
-                Err(marked) => {
+                Err(keys) => {
                     // (Not with a batch open: the other one may wait for what it holds.)
                     self.submit_for("another's image reload");
                     if self.stopped {
                         return;
                     }
-                    ReloadClaim::after(marked, &self.submit_request, RELOADING_WAIT)
+                    ReloadClaim::after(keys, &self.submit_request, RELOADING_WAIT)
                 }
             }
         };
