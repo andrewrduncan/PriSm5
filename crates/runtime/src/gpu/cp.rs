@@ -8934,6 +8934,9 @@ impl Cp {
                 let replaced = false;
                 // A watched pixel's target first used by this draw: its value before the draw
                 // (the work before it completed first; captures only).
+                if args.is_some() && !replaced {
+                    super::capture::ps_log(self);
+                }
                 if args.is_some() && !replaced && super::capture::watch_needs_seed(self) {
                     if let Some(e) = self.exec.as_mut() {
                         e.flush();

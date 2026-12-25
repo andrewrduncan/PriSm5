@@ -245,6 +245,62 @@ fn more_than_saved(saved: &mut std::collections::HashMap<u64, u64>, a: u64, n: u
 
 /// Saves `n` guest bytes at `a` as `buffers/<address>.bin` in the run folder, once per address, and
 /// again for more bytes of it (`DS_CAPTURE_BUFFERS`).
+/// `pslog <ps> [draws]` (diagnosis): the pixel program whose draws' buffers are saved, and how
+/// many draws are left (0: off).
+static PS_LOG: AtomicU64 = AtomicU64::new(0);
+static PS_LOG_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Saves, at each of the next `draws` draws with pixel program `ps`, the bytes of the buffers it
+/// binds (whole up to 64 KiB) and the first 4 KiB behind its plain pointers, as
+/// `pslog/f<flip>-<draw>-<resource>-<address>.bin`: what a frame gave that program, frame by
+/// frame, without capturing the frame. `ps` 0 turns it off.
+pub fn set_ps_log(ps: u64, draws: u64) {
+    PS_LOG_LEFT.store(if ps == 0 { 0 } else { draws }, Ordering::Relaxed);
+    PS_LOG.store(ps, Ordering::Relaxed);
+}
+
+/// The draw path's hook (one load when off).
+pub fn ps_log(cp: &super::cp::Cp) {
+    let want = PS_LOG.load(Ordering::Relaxed);
+    if want == 0 || super::shaders::ps_addr(cp) != want {
+        return;
+    }
+    let Ok(k) = PS_LOG_LEFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)) else { return };
+    if k == 1 {
+        PS_LOG.store(0, Ordering::Relaxed);
+    }
+    static DRAW: AtomicU64 = AtomicU64::new(0);
+    let d = DRAW.fetch_add(1, Ordering::Relaxed);
+    let (Ok(p), Some(dir)) = (super::shaders::prepare_ps(cp), crate::run_dir().map(|d| d.join("pslog"))) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let flip = flips();
+    for (i, r) in p.resources.iter().enumerate() {
+        let (a, n) = match r {
+            super::shaders::Resolved::Buffer(v) => match v.byte_size().filter(|&n| n > 0) {
+                Some(n) => (v.base, n.min(64 << 10)),
+                None => continue,
+            },
+            super::shaders::Resolved::Global(a, n) => (*a, n.unwrap_or(4096).min(4096)),
+            _ => continue,
+        };
+        // (Less where the mapping ends before.)
+        let Some(n) = (0..).map(|k| n >> k).take_while(|&m| m >= 4).find(|&m| crate::gpu::cp::guest_readable(a, m)) else { continue };
+        let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+        let _ = std::fs::write(dir.join(format!("f{flip}-{d}-{i}-{a:x}.bin")), bytes);
+    }
+}
+
+/// `DS_CAPTURE_CONSTANTS_MAX=<bytes>` (default 256): buffers up to this size are printed whole
+/// in the capture, each frame (larger than 256 bytes as hex words).
+fn constants_max() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| parse_constants_max(std::env::var("DS_CAPTURE_CONSTANTS_MAX").ok().as_deref()))
+}
+
+fn parse_constants_max(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map(|n| n.clamp(4, 1 << 20)).unwrap_or(256)
+}
+
 fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
     static SAVED: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
     if !crate::gpu::cp::guest_readable(a, n) || !more_than_saved(SAVED.lock().get_or_insert_with(Default::default), a, n) {
@@ -1141,11 +1197,13 @@ pub fn draw(cp: &Cp, what: &str) {
                 // transform), as floats.
                 for (i, r) in p.resources.iter().enumerate() {
                     let super::shaders::Resolved::Buffer(v) = r else { continue };
-                    let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 256) else { continue };
+                    let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= constants_max()) else { continue };
                     if !crate::gpu::cp::guest_readable(v.base, n) {
                         continue;
                     }
-                    let words: Vec<String> = (0..n / 4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile((v.base + 4 * k) as *const u32) })).map(|x| format!("{x}")).collect();
+                    // (Past 256 bytes, such as a table of records holding integers too: hex words.)
+                    let word = |k: u64| unsafe { std::ptr::read_volatile((v.base + 4 * k) as *const u32) };
+                    let words: Vec<String> = (0..n / 4).map(|k| if n > 256 { format!("{:08x}", word(k)) } else { format!("{}", f32::from_bits(word(k))) }).collect();
                     let _ = writeln!(s, "      {name} {i} constants @{:#x}: {}", v.base, words.join(" "));
                 }
                 // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 2 MiB, such as a
@@ -1425,6 +1483,16 @@ mod saved_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn constants_max_has_a_default_and_bounds() {
+        assert_eq!(super::parse_constants_max(None), 256);
+        assert_eq!(super::parse_constants_max(Some("4096")), 4096);
+        assert_eq!(super::parse_constants_max(Some("x")), 256);
+        assert_eq!(super::parse_constants_max(Some("1")), 4);
+        assert_eq!(super::parse_constants_max(Some("99999999")), 1 << 20);
+    }
+
     use super::{seed_texel, watch_line};
 
     #[test]
