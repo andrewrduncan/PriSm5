@@ -3285,7 +3285,7 @@ static FED_INSIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// render pass, so only to a card that has been empty for `DRY_US`, after `DRAWS` draws at least,
 /// and `SENDS` times a packet at most.
 #[derive(Default)]
-struct Between {
+pub struct Between {
     /// When the card was first seen empty, of the checks since it last had work (us).
     dry_since: Option<u64>,
     /// Draws since the packet began or its last send, and its sends.
@@ -4171,8 +4171,14 @@ impl Cp {
     /// returns the place where the executor stopped (the command there
     /// and the rest are left to the main command processor), or None.
     pub fn run_chunk(&mut self, from: super::par::Place, to: super::par::Place) -> Option<super::par::Place> {
+        self.run_chunk_in_parts(from, to, &mut |_, _| ())
+    }
+
+    /// `run_chunk`, with `part` called after each command with the packet that follows it: the
+    /// chunk may be cut there (`par::PartSent`).
+    pub fn run_chunk_in_parts(&mut self, from: super::par::Place, to: super::par::Place, part: &mut dyn FnMut(&mut Cp, u64)) -> Option<super::par::Place> {
         self.multi_first = from;
-        let stopped = self.run_chunk_packets(from.0, to);
+        let stopped = self.run_chunk_packets(from.0, to, part);
         self.multi_to = u32::MAX;
         stopped.map(|at| (at, self.multi_draw_at(at)))
     }
@@ -4187,7 +4193,7 @@ impl Cp {
         }
     }
 
-    fn run_chunk_packets(&mut self, from: u64, to: super::par::Place) -> Option<u64> {
+    fn run_chunk_packets(&mut self, from: u64, to: super::par::Place, part: &mut dyn FnMut(&mut Cp, u64)) -> Option<u64> {
         let f = Fetched::new(from, 0);
         let mut cur = from;
         let mut commands = 0u64;
@@ -4282,6 +4288,10 @@ impl Cp {
                     let now = crate::hostarch::cycles();
                     v.push(now.wrapping_sub(last).min(u32::MAX as u64) as u32);
                     last = now;
+                }
+                // (Not where the packet goes on in the next chunk.)
+                if next <= to.0 {
+                    part(self, next);
                 }
             }
             cur = next;
@@ -7471,6 +7481,12 @@ impl Cp {
             FED_INSIDE[1].fetch_add(pass as u64, Ordering::Relaxed);
             self.submit_gpu("between draws");
         }
+    }
+
+    /// `tune feed_inside` 2, on a parallel worker whose chunk has its turn: whether what it has
+    /// recorded should go to the card now (`Between`, by commands).
+    pub fn part_due(&self, between: &mut Between) -> bool {
+        self.exec.as_ref().is_some_and(|e| between.send(e.open_and_dry(), super::hitch::now_us()))
     }
 
     /// Profiling: the main graphics command processor asks whether its batch should be sent now,
@@ -11992,6 +12008,23 @@ mod ir_check_tests {
         assert_eq!(part(&mut cp, (multi, 0), (after, 0)), (10, [109, 209, 9]));
         // A part past what the packet draws draws nothing.
         assert_eq!(part(&mut cp, (multi, 10), (after, 0)).0, 0);
+        // `tune feed_inside` 2: a chunk cut after its first command and dropped after that: another
+        // command processor goes on behind the part, and each draw is executed once.
+        let from = cp.chunk_state();
+        let mut sent = None;
+        let before = MDI_DRAWS.load(Ordering::Relaxed);
+        assert_eq!(cp.run_chunk_in_parts((multi, 0), (last, 0), &mut |cp, next| sent = Some(crate::gpu::par::PartSent { place: (next, 0), state: Box::new(cp.chunk_state()), last: Some(7), writes: Default::default() })), None);
+        assert_eq!(MDI_DRAWS.load(Ordering::Relaxed) - before, 10);
+        let (place, state, seq, _) = crate::gpu::par::go_on_from(sent, Some((multi, 0)), Box::new(from));
+        assert_eq!((place, seq), (Some((after, 0)), Some(7)));
+        let mut rest = Cp::new("test-parts-rest", false);
+        rest.set_chunk_state(&state);
+        assert_eq!(part(&mut rest, place.unwrap(), (last, 0)), (0, [109, 209, 9]));
+        // Nothing sent: from the chunk's start.
+        let (place, state, seq, _) = crate::gpu::par::go_on_from(None, Some((multi, 0)), Box::new(cp.chunk_state()));
+        rest.set_chunk_state(&state);
+        assert_eq!((place, seq), (Some((multi, 0)), None));
+        assert_eq!(part(&mut rest, place.unwrap(), (last, 0)), (10, [109, 209, 9]));
         // `tune feed_inside`: a packet of 100 draws whose batch goes to an empty card between them,
         // at most four times: each draw once, with its own registers, as without.
         let base = packet(op::SET_BASE, &[1, many as u32, (many >> 32) as u32]);

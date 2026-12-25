@@ -884,7 +884,9 @@ pub mod tune {
     /// Where, besides after each packet, a queue's own command processor asks whether the recording
     /// batch should go to the card now (`Exec::submit_requested`). 1: between the draws of a
     /// multi-draw packet, which holds hundreds: without it the card stood empty until the whole
-    /// packet was recorded. 0: after the packet only. Live.
+    /// packet was recorded. 2: on a parallel run's workers, after each command of a chunk that has
+    /// its turn (`par::send_part`): else a chunk is sent whole. 3: both. 0: after the packet only,
+    /// and chunks whole. Live.
     #[inline]
     pub fn feed_inside() -> u64 {
         get(FEED_INSIDE)
@@ -4701,6 +4703,7 @@ pub fn profile_report() -> String {
     s.push_str(&cp::classes_line());
     s.push_str(&cp::op_census_line());
     s.push_str(&cp::unasked_line());
+    s.push_str(&par::parts_line());
     s.push_str(&cp::cb_census_line());
     s.push_str(&exec::write_logs_line());
     s.push_str(&exec::f3_regions_line());

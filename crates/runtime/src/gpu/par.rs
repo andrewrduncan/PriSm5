@@ -953,7 +953,16 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);
         let began = (t - run.born).as_nanos() as u64;
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+        // `tune feed_inside` 2: once the chunk has its turn, an empty card gets what is recorded.
+        let mut sent: Option<PartSent> = None;
+        let mut between = super::cp::Between::default();
+        let in_parts = !run.held && super::tune::feed_inside() & 2 != 0;
+        let mut part = |cp: &mut Cp, next: u64| {
+            if in_parts && run.turn.load(Ordering::Acquire) > i && cp.part_due(&mut between) {
+                send_part(run, cp, next, &mut sent);
+            }
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk_in_parts(from, to, &mut part)));
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         lap(2, &mut t);
@@ -979,8 +988,53 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
             }
             super::timeline::end(name, tl, || "wait: chunk turn".into());
         }
-        commit(run, i, cp, stopped, failed, state);
+        commit(run, i, cp, stopped, failed, state, sent);
     }
+}
+
+/// What a chunk has sent before its end (`tune feed_inside` 2): the place after it and the state
+/// there, its last batch, what it writes. If the rest of the chunk is dropped (`commit`), the main
+/// command processor goes on from here: from the chunk's start it would execute this part twice.
+pub(super) struct PartSent {
+    pub(super) place: Place,
+    pub(super) state: Box<ChunkState>,
+    pub(super) last: Option<u64>,
+    pub(super) writes: super::ranges::Ranges,
+}
+
+/// Where the main command processor goes on in a chunk whose recording is dropped, with which
+/// state, after which batch, and what that wrote: after the part sent, else at `start`.
+pub(super) fn go_on_from(sent: Option<PartSent>, start: Option<Place>, state: Box<ChunkState>) -> (Option<Place>, Box<ChunkState>, Option<u64>, super::ranges::Ranges) {
+    match sent {
+        Some(s) => (Some(s.place), s.state, s.last, s.writes),
+        None => (start, state, None, Default::default()),
+    }
+}
+
+/// Parts of chunks sent before the chunk's end, and chunks whose rest was dropped after one.
+static PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Status part of `tune feed_inside` 2.
+pub fn parts_line() -> String {
+    let [n, dropped] = PARTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("    parts of parallel chunks sent before the chunk's end (`tune feed_inside` 2) {n}, chunks whose rest was dropped after one {dropped}\n")
+}
+
+/// Sends what `cp` has recorded of its chunk, which has its turn, up to the packet at `next`: as
+/// if the chunk ended there (`commit`), but that nothing is posted yet. Not if it is stale: the
+/// chunk's end decides then.
+fn send_part(run: &Run, cp: &mut Cp, next: u64, sent: &mut Option<PartSent>) {
+    cp.chunk_finish();
+    if cp.worker_stale(&run.writes.lock()).is_some() {
+        return;
+    }
+    // (Its own writes go to the run's at the chunk's end: until then they would make the rest of
+    // the chunk stale, and no later chunk has its turn before.)
+    let mut writes = sent.take().map(|s| s.writes).unwrap_or_default();
+    writes.extend(&cp.worker_writes());
+    let last = cp.worker_submit();
+    PARTS[0].fetch_add(1, Ordering::Relaxed);
+    *sent = Some(PartSent { place: (next, 0), state: Box::new(cp.chunk_state()), last, writes });
 }
 
 /// Chunk `i` of `run` at its turn, recorded in `cp` (or the run cancelled
@@ -996,7 +1050,7 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
 /// is one whose descriptors or sizes the CPU read before an earlier chunk's work wrote them.
 /// (Ratchet & Clank's tree builds, whose steps follow each other behind barriers inside one
 /// compute run, 2026-12-16.)
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>) {
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>, sent: Option<PartSent>) {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     let stale = if granted && !failed { cp.worker_stale(&run.writes.lock()) } else { None };
@@ -1011,17 +1065,26 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     if !granted {
         return;
     }
-    let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
-    } else if let Some(why) = stale {
-        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+    if let Some(s) = &sent {
+        run.writes.lock().extend(&s.writes);
+    }
+    let done = if failed || stale.is_some() {
+        PARTS[1].fetch_add(sent.is_some() as u64, Ordering::Relaxed);
+        let why = stale.unwrap_or("failed");
+        let start = if failed { stopped } else { Some(run.chunks[i].1) };
+        let (stopped, state, last, writes) = go_on_from(sent, start, state);
+        Done { stopped, state: *state, last, why, image: 0, costs: Vec::new(), writes, held: None, worker: 0 }
     } else {
         run.writes.lock().extend(&cp.worker_writes());
         if super::parstale::on() {
             run.stale_writes.lock().extend(cp.take_stale_writes());
         }
-        let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
-        let last = cp.worker_submit();
+        let mut writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+        let mut last = cp.worker_submit();
+        if let Some(s) = &sent {
+            writes.extend(&s.writes);
+            last = last.or(s.last);
+        }
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
         Done { stopped, state, last, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
