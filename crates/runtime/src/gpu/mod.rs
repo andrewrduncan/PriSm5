@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 268] = [
+    static ALL: [Tunable; 271] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,6 +320,9 @@ pub mod tune {
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_mib_back", env: "DS_SLOT_MIB_BACK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gpu_released", env: "DS_GPU_RELEASED", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slot_stamps", env: "DS_SLOT_STAMPS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_steps", env: "DS_TEX_STEPS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -601,6 +604,30 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// GPU-written images over direct memory the title unmapped and then RELEASED (an unmap alone
+    /// keeps the physical pages' contents): 1, dropped once still unmapped and unused since
+    /// (`images::released_slice`); 2, only counted; 0: kept for the session, as before, nothing
+    /// noted (set before the start: events before it are not seen).
+    #[inline]
+    pub fn gpu_released() -> u64 {
+        get(GPU_RELEASED)
+    }
+
+    /// Diagnostics: who keeps the ranges refused a slot "for their age" young: the write stamps
+    /// into their chunks, by caller, program and range, per flip (`resident::stamps_line`); 0: off.
+    #[inline]
+    pub fn slot_stamps() -> u64 {
+        get(SLOT_STAMPS)
+    }
+
+    /// Diagnostics: each flip's texture work by step (the image cache's lock, creating, uploading,
+    /// write watch, hashes, re-uploads after the lock, waits for another thread's) on the graphics
+    /// thread and on its workers, beside every hitch line (`images::flip_steps_line`); 0: off.
+    #[inline]
+    pub fn tex_steps() -> bool {
+        get(TEX_STEPS) != 0
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -901,6 +928,9 @@ pub mod tune {
     const TEX_LARGE: usize = 265;
     const SLOT_MIB_BACK: usize = 266;
     const CLEAR_OUTSIDE: usize = 267;
+    const GPU_RELEASED: usize = 268;
+    const SLOT_STAMPS: usize = 269;
+    const TEX_STEPS: usize = 270;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1525,6 +1555,9 @@ pub mod tune {
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[SLOT_MIB_BACK].name, "slot_mib_back");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
+        assert_eq!(ALL[GPU_RELEASED].name, "gpu_released");
+        assert_eq!(ALL[SLOT_STAMPS].name, "slot_stamps");
+        assert_eq!(ALL[TEX_STEPS].name, "tex_steps");
     }
 
     #[cfg(test)]

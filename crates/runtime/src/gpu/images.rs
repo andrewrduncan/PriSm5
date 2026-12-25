@@ -3419,6 +3419,20 @@ impl<K: Copy + PartialEq> SpanIndex<K> {
         None
     }
 
+    /// Every span wholly inside [b, b+n), whatever its size (`covered` without its size limit).
+    pub fn inside(&self, b: u64, n: u64, mut f: impl FnMut(K)) {
+        let end = b.saturating_add(n);
+        for m in self.by_size.iter().filter(|m| !m.is_empty()) {
+            for (&base, v) in m.range(b..end) {
+                for &(span, k) in v {
+                    if base.saturating_add(span) <= end {
+                        f(k);
+                    }
+                }
+            }
+        }
+    }
+
     /// Those [b, b+n) covers whole, unless it is much larger (over twice the span and 64 KiB).
     pub fn covered(&self, b: u64, n: u64, mut f: impl FnMut(K)) {
         let end = b.saturating_add(n);
@@ -3504,6 +3518,21 @@ mod retire_tests {
 #[cfg(test)]
 mod span_index_tests {
     use super::SpanIndex;
+
+    #[test]
+    fn inside_finds_every_span_within_a_range_whatever_its_size() {
+        let mut ix: SpanIndex<u32> = SpanIndex::default();
+        ix.insert(0x1000, 0x1000, 1);
+        ix.insert(0x10_0000, 0x40_0000, 2);
+        ix.insert(0x80_0000, 0x10_0000, 3);
+        let mut got = Vec::new();
+        ix.inside(0, 0x80_0000, |k| got.push(k));
+        got.sort();
+        assert_eq!(got, vec![1, 2], "3 reaches past the end");
+        let mut none = Vec::new();
+        ix.covered(0, 0x80_0000, |k| none.push(k));
+        assert!(!none.contains(&1), "covered leaves small ones in a large range out");
+    }
 
     #[test]
     fn covered_as_by_a_look_at_each() {
@@ -5624,6 +5653,7 @@ pub fn maybe_evict() {
     st.mark(4);
     age_out(frame, ms, used > budget / 2);
     old_drop_tick(frame, used > budget / 2);
+    released_tick();
     st.mark(5);
     hal::image_memory_ahead(budget > 0 && raw_used > high);
     // (Those every flip uses are copied, `tune textures_back`: up to the mark where the clean-up
@@ -5964,6 +5994,147 @@ pub static OLD_DROPPED: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const
 pub static OLD_SAME: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
 /// `tune old_drop`, by rule and `AGAIN_SECS`: [made again, bytes].
 pub static OLD_AGAIN: [[[std::sync::atomic::AtomicU64; 2]; 3]; 3] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3] }; 3];
+
+/// A direct-memory event for `tune gpu_released`, kept in the order the memory manager made them
+/// (`DMEM_EVENTS`: one queue, so an unmap, a release and a new mapping at the same address are
+/// seen as they happened).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmemEvent {
+    /// A direct mapping [va, va+size) of physical `phys` went away.
+    Unmap { va: u64, size: u64, phys: u64 },
+    /// Physical [phys, phys+len) was released.
+    Release { phys: u64, len: u64 },
+    /// A mapping of any kind was made at [va, va+size).
+    Map { va: u64, size: u64 },
+}
+
+/// `DmemEvent`s not yet looked at (`Images::apply_dmem`), at most `DMEM_CAP`; past it they are
+/// lost and every record is forgotten (`DMEM_LOST`): nothing is dropped on a partial history.
+static DMEM_EVENTS: parking_lot::Mutex<Vec<DmemEvent>> = parking_lot::Mutex::new(Vec::new());
+const DMEM_CAP: usize = 1 << 16;
+static DMEM_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `tune gpu_released`: [images recorded over an unmap, bytes; their memory released, bytes;
+/// dropped, bytes; mapped again first, bytes; used or written since their record, bytes; event
+/// queues lost].
+pub static RELEASED: [[std::sync::atomic::AtomicU64; 2]; 6] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 6];
+
+/// Notes a direct-memory event (the memory manager's threads; `tune gpu_released` 0: nothing).
+pub fn note_dmem(e: DmemEvent) {
+    if super::tune::gpu_released() == 0 {
+        return;
+    }
+    let mut q = DMEM_EVENTS.lock();
+    if q.len() >= DMEM_CAP {
+        q.clear();
+        DMEM_LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    q.push(e);
+}
+
+/// What `Images::released` holds of an image: its physical span, its last use when recorded, and
+/// whether that span has been released since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleasedRec {
+    phys: u64,
+    len: u64,
+    used: u64,
+    released: bool,
+}
+
+/// `tune gpu_released` 1 or 2: one slice a flip, the cache's lock free (`Images::released_slice`).
+fn released_tick() {
+    let mode = super::tune::gpu_released();
+    if mode == 0 {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock() else { return };
+    let Some(im) = g.as_mut() else { return };
+    let m = crate::mem::try_mapping_read();
+    let unmapped = |base: u64| m.as_ref().map(|m| m.find(base).is_none_or(|v| v.kind == crate::mem::VmaKind::Reserved));
+    let out = im.released_slice(mode, unmapped);
+    drop(m);
+    drop(g);
+    super::exec::bury_images(out);
+}
+
+/// `tune gpu_released`'s counts for the images line.
+fn released_part() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = |i: usize| (RELEASED[i][0].load(Relaxed), RELEASED[i][1].load(Relaxed) >> 20);
+    let (a, b, c, d, e) = (r(0), r(1), r(2), r(3), r(4));
+    format!(
+        "; GPU-written images over unmapped direct memory (`tune gpu_released` {}): {} recorded ({} MiB), of them released {} ({} MiB), dropped {} ({} MiB), mapped again first {} ({} MiB), used since their record {} ({} MiB); event queues lost {}",
+        super::tune::gpu_released(), a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1, e.0, e.1, RELEASED[5][0].load(Relaxed)
+    )
+}
+
+#[cfg(test)]
+mod released_tests {
+    use super::*;
+
+    fn add(im: &mut Images, base: u64, written: bool) -> ImageKey {
+        let key = ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 256, height: 256, layers: 1, levels: 1, ty3d: false, cube: false };
+        im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(base), key, views: HashMap::default(), gpu_written: written,
+            source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+            write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+            mip_gens: Vec::new(), span: 0x40000, volume_guest_span: 0, layout: None, overwritten: false,
+            writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0x40000, used: UseStamp::new(1) });
+        im.owned.insert(base, 0x40000, key);
+        key
+    }
+
+    /// Only a GPU-written image whose whole physical span was released goes; one only unmapped,
+    /// one mapped again before the release, and a texture from guest memory stay.
+    #[test]
+    fn only_released_direct_memory_lets_a_gpu_written_image_go() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let (a, b, c, t) = (add(&mut im, 0x1000_0000, true), add(&mut im, 0x2000_0000, true), add(&mut im, 0x3000_0000, true), add(&mut im, 0x4000_0000, false));
+        im.apply_dmem_events(vec![
+            DmemEvent::Unmap { va: 0x1000_0000, size: 0x10_0000, phys: 0x50_0000 },
+            DmemEvent::Unmap { va: 0x2000_0000, size: 0x10_0000, phys: 0x70_0000 },
+            DmemEvent::Unmap { va: 0x3000_0000, size: 0x10_0000, phys: 0x90_0000 },
+            DmemEvent::Unmap { va: 0x4000_0000, size: 0x10_0000, phys: 0xb0_0000 },
+            DmemEvent::Map { va: 0x3000_0000, size: 0x10_0000 },
+            DmemEvent::Release { phys: 0x50_0000, len: 0x10_0000 },
+            DmemEvent::Release { phys: 0x90_0000, len: 0x10_0000 },
+            DmemEvent::Release { phys: 0xb0_0000, len: 0x10_0000 },
+            // (Part of b's span only: not all of it released.)
+            DmemEvent::Release { phys: 0x70_0000, len: 0x2_0000 },
+        ]);
+        assert!(!im.released.contains_key(&t), "not GPU-written");
+        assert!(!im.released.contains_key(&c), "mapped again before its release");
+        assert_eq!(im.released_due(|_| Some(true)), vec![a]);
+        assert!(im.released.contains_key(&b), "b stays recorded, unreleased");
+    }
+
+    /// The hole: unmap, release, a new mapping at the same address and a new image under the same
+    /// key, all before the slice. The new mapping forgets the record; and should it be missed, the
+    /// checks under the lock (still unmapped, not used since) keep the image.
+    #[test]
+    fn a_new_image_under_the_same_key_after_release_and_map_is_kept() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let a = add(&mut im, 0x1000_0000, true);
+        im.apply_dmem_events(vec![
+            DmemEvent::Unmap { va: 0x1000_0000, size: 0x10_0000, phys: 0x50_0000 },
+            DmemEvent::Release { phys: 0x50_0000, len: 0x10_0000 },
+            DmemEvent::Map { va: 0x1000_0000, size: 0x10_0000 },
+        ]);
+        add(&mut im, 0x1000_0000, true);
+        im.map[&a].used.stamp_drawn(7);
+        assert_eq!(im.released_due(|_| Some(true)), Vec::<ImageKey>::new(), "the map forgot it");
+        // (The map event missed: the checks under the lock decide.)
+        im.apply_dmem_events(vec![DmemEvent::Unmap { va: 0x1000_0000, size: 0x10_0000, phys: 0x50_0000 }, DmemEvent::Release { phys: 0x50_0000, len: 0x10_0000 }]);
+        im.map[&a].used.stamp_drawn(9);
+        assert_eq!(im.released_due(|_| Some(true)), Vec::<ImageKey>::new(), "used since its record");
+        im.apply_dmem_events(vec![DmemEvent::Unmap { va: 0x1000_0000, size: 0x10_0000, phys: 0x50_0000 }, DmemEvent::Release { phys: 0x50_0000, len: 0x10_0000 }]);
+        assert_eq!(im.released_due(|_| Some(false)), Vec::<ImageKey>::new(), "mapped again now");
+        assert!(im.released.is_empty());
+        im.apply_dmem_events(vec![DmemEvent::Unmap { va: 0x1000_0000, size: 0x10_0000, phys: 0x50_0000 }, DmemEvent::Release { phys: 0x50_0000, len: 0x10_0000 }]);
+        assert_eq!(im.released_due(|_| None), Vec::<ImageKey>::new(), "the mapping table busy: asked again later");
+        assert_eq!(im.released_due(|_| Some(true)), vec![a]);
+    }
+}
 
 /// `tune old_drop`'s counts for the images line.
 fn old_drop_part() -> String {
@@ -7105,6 +7276,8 @@ pub struct Images {
     rewritten: HashMap<ImageKey, Rewrites>,
     /// Cold uploaded textures out of the cache, their memory purgeable (`DS_PURGEABLE`).
     parked: HashMap<ImageKey, Parked>,
+    /// GPU-written images over direct memory the title unmapped (`tune gpu_released`).
+    released: HashMap<ImageKey, ReleasedRec>,
 }
 
 unsafe impl Send for Images {}
@@ -10212,10 +10385,62 @@ static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sy
 /// watch, hashes; each [count, ns, count of 200 us or more].
 static STEPS: [[std::sync::atomic::AtomicU64; 3]; 6] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 6];
 
+/// `tune tex_steps`: this flip's texture work, [graphics thread, its workers][step]: `STEPS`'
+/// six (refresh under the lock, create, upload prepared, upload, write watch, hashes), then the
+/// cache's lock waited for, re-uploads after the lock, waits for another thread's re-upload; ns.
+/// And [first uploads, re-uploads after the lock, lock waits].
+static FLIP_TEX: [[std::sync::atomic::AtomicU64; 9]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 9] }; 2];
+static FLIP_TEX_N: [[std::sync::atomic::AtomicU64; 3]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
+
+/// `tune tex_steps`: `ns` of step `k` on this thread (graphics thread or workers; others not).
+fn flip_tex(k: usize, ns: u64) {
+    if !super::tune::tex_steps() {
+        return;
+    }
+    let c = hold_class();
+    if c > 1 {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    FLIP_TEX[c][k].fetch_add(ns, Relaxed);
+    match k {
+        1 => FLIP_TEX_N[c][0].fetch_add(1, Relaxed),
+        7 => FLIP_TEX_N[c][1].fetch_add(1, Relaxed),
+        6 => FLIP_TEX_N[c][2].fetch_add(1, Relaxed),
+        _ => 0,
+    };
+}
+
+/// `tune tex_steps`: the flip's texture work, taken (zeroed for the next); the hitch line's
+/// companion when the flip was one (`hitch::flip`), else nothing.
+pub fn flip_steps_line(hitch: bool) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !super::tune::tex_steps() {
+        return None;
+    }
+    const NAMES: [&str; 9] = ["refresh under the lock", "create", "upload prepared", "upload", "write watch", "hashes", "waiting for the cache's lock", "re-uploads after the lock", "waiting for another thread's re-upload"];
+    let rows: Vec<String> = ["graphics thread", "workers"]
+        .iter()
+        .enumerate()
+        .map(|(c, who)| {
+            let v: Vec<u64> = FLIP_TEX[c].iter().map(|a| a.swap(0, Relaxed)).collect();
+            let n: Vec<u64> = FLIP_TEX_N[c].iter().map(|a| a.swap(0, Relaxed)).collect();
+            let all: u64 = v.iter().sum();
+            let parts: Vec<String> = (0..9).filter(|&k| v[k] >= 100_000).map(|k| format!("{} {:.1}", NAMES[k], v[k] as f64 / 1e6)).collect();
+            format!(
+                "{who} {:.1} ms for {} first uploads and {} re-uploads ({:.2} ms a texture; {} lock waits): {}",
+                all as f64 / 1e6, n[0], n[1], all as f64 / 1e6 / (n[0] + n[1]).max(1) as f64, n[2], parts.join(", ")
+            )
+        })
+        .collect();
+    hitch.then(|| rows.join("; "))
+}
+
 fn note_step(k: usize, t: Option<std::time::Instant>) {
     use std::sync::atomic::Ordering::Relaxed;
     if let Some(t) = t {
         let ns = t.elapsed().as_nanos() as u64;
+        flip_tex(k, ns);
         STEPS[k][0].fetch_add(1, Relaxed);
         STEPS[k][1].fetch_add(ns, Relaxed);
         if ns >= 200_000 {
@@ -11914,9 +12139,11 @@ pub fn finish_refreshes() -> Result<(), String> {
     let jobs = REFRESH_JOBS.with(|j| std::mem::take(&mut *j.borrow_mut()));
     let mut err = None;
     for job in jobs {
+        let t0 = std::time::Instant::now();
         if let Err(e) = run_refresh(job) {
             err.get_or_insert(e);
         }
+        flip_tex(7, t0.elapsed().as_nanos() as u64);
     }
     let waits = REFRESH_WAITS.with(|w| std::mem::take(&mut *w.borrow_mut()));
     for w in waits {
@@ -11929,6 +12156,7 @@ pub fn finish_refreshes() -> Result<(), String> {
             }
         }
         REFRESH_OUT[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        flip_tex(8, t0.elapsed().as_nanos() as u64);
     }
     match err {
         Some(e) => Err(e),
@@ -12423,7 +12651,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
             crate::warn!("images: no texture scrubber thread ({e})");
         }
     });
-    let asked = holds_on().then(std::time::Instant::now);
+    let asked = (holds_on() || super::tune::tex_steps()).then(std::time::Instant::now);
     let requested = super::timeline::mark();
     let mut g = if holder_trace() {
         match IMAGES.try_lock_for(std::time::Duration::from_millis(1)) {
@@ -12442,10 +12670,13 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         *HOLDER_AT.lock() = (crate::log::thread_name(), l.file(), l.line());
         HOLDER.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Release);
     }
-    let held_from = holds_on().then(std::time::Instant::now);
+    let held_from = asked.map(|_| std::time::Instant::now());
     if let (Some(a), Some(b)) = (asked, held_from) {
         let ns = (b - a).as_nanos() as u64;
         if ns >= 1000 {
+            flip_tex(6, ns);
+        }
+        if ns >= 1000 && holds_on() {
             let w = &WAITS[hold_class()];
             w[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             w[1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -12480,7 +12711,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         *PENDING_META_SET.lock() = Some(std::sync::Arc::new(metas));
         PENDING_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-    if let Some(t) = held_from {
+    if let Some(t) = held_from.filter(|_| holds_on()) {
         let ns = t.elapsed().as_nanos() as u64;
         if ns >= holds_floor() {
             use std::sync::atomic::Ordering::Relaxed;
@@ -12506,7 +12737,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), released: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -16038,7 +16269,7 @@ impl Images {
             if mode == LookupMode::Dry { return Err("dry lookup needs whole image".into()); }
             self.make_whole(&key, "the GPU writes it");
         }
-        let timed = || holds_on().then(std::time::Instant::now);
+        let timed = || (holds_on() || super::tune::tex_steps()).then(std::time::Instant::now);
         if let Some((k, how)) = self.lookup(&key, storage) {
             #[cfg(target_os = "linux")]
             if key_range_reserved(&k, self.map.get(&k).map_or(0, |i| i.span)) {
@@ -20328,6 +20559,120 @@ impl Images {
 
     /// `tune old_drop`: the next slice of the cache looked at (`OLD_SLICE` keys of a snapshot of
     /// its keys taken once a sweep), dropping what `old_verdict` lets go: the images to bury.
+    /// `tune gpu_released`: the direct-memory events so far, in their order. An unmap records each
+    /// GPU-written image wholly inside it with its physical span and last use; a release marks the
+    /// records whose whole span it covers; a new mapping at a recorded image's address forgets it.
+    fn apply_dmem(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let events = std::mem::take(&mut *DMEM_EVENTS.lock());
+        if DMEM_LOST.swap(false, Relaxed) {
+            self.released.clear();
+            RELEASED[5][0].fetch_add(1, Relaxed);
+            return;
+        }
+        self.apply_dmem_events(events);
+    }
+
+    /// `apply_dmem` for `events`, in their order.
+    fn apply_dmem_events(&mut self, events: Vec<DmemEvent>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for e in events {
+            match e {
+                DmemEvent::Unmap { va, size, phys } => {
+                    let mut found = Vec::new();
+                    self.owned.inside(va, size, |k| found.push(k));
+                    for k in found {
+                        let Some(i) = self.map.get(&k) else { continue };
+                        let span = i.span.max(i.bytes);
+                        if !i.gpu_written || k.base < va || k.base + span > va + size || self.released.contains_key(&k) {
+                            continue;
+                        }
+                        let used = i.used.get().max(i.used.last_written().unwrap_or(0));
+                        self.released.insert(k, ReleasedRec { phys: phys + (k.base - va), len: span, used, released: false });
+                        RELEASED[0][0].fetch_add(1, Relaxed);
+                        RELEASED[0][1].fetch_add(i.bytes, Relaxed);
+                    }
+                }
+                DmemEvent::Release { phys, len } => {
+                    for (k, r) in self.released.iter_mut().filter(|(_, r)| !r.released && r.phys >= phys && r.phys + r.len <= phys + len) {
+                        r.released = true;
+                        RELEASED[1][0].fetch_add(1, Relaxed);
+                        RELEASED[1][1].fetch_add(self.map.get(k).map_or(0, |i| i.bytes), Relaxed);
+                    }
+                }
+                DmemEvent::Map { va, size } => {
+                    let map = &self.map;
+                    self.released.retain(|k, _| {
+                        let again = k.base < va + size && va < k.base + map.get(k).map_or(1, |i| i.span.max(1));
+                        if again {
+                            RELEASED[3][0].fetch_add(1, Relaxed);
+                            RELEASED[3][1].fetch_add(map.get(k).map_or(0, |i| i.bytes), Relaxed);
+                        }
+                        !again
+                    });
+                }
+            }
+        }
+    }
+
+    /// `tune gpu_released` (1 drops, 2 counts): the events applied, then each image whose
+    /// memory was released is checked once more, under this lock, before it is let go: still
+    /// cached, its address still unmapped now (`unmapped`, None: the mapping table was busy, so
+    /// it is asked again at a later slice), and not used or written by any batch since its record
+    /// (else forgotten: a new image may have been made under the same key). Mode 2 forgets it
+    /// after counting it; mode 1 drops it through `drop_image` (buried once no open batch can name
+    /// it; nothing is written back to unmapped memory).
+    pub fn released_slice(&mut self, mode: u64, unmapped: impl Fn(u64) -> Option<bool>) -> Vec<Evicted> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.apply_dmem();
+        let mut out = Vec::new();
+        for k in self.released_due(unmapped) {
+            if mode != 1 {
+                continue;
+            }
+            if let Some((e, bytes, _)) = self.drop_image(&k) {
+                RELEASED[2][0].fetch_add(1, Relaxed);
+                RELEASED[2][1].fetch_add(bytes, Relaxed);
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    /// `released_slice`'s checks: the images whose memory was released that may go now, their
+    /// records forgotten; records of images used since, or mapped again, forgotten too.
+    fn released_due(&mut self, unmapped: impl Fn(u64) -> Option<bool>) -> Vec<ImageKey> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ready: Vec<(ImageKey, ReleasedRec)> = self.released.iter().filter(|(_, r)| r.released).map(|(k, r)| (*k, *r)).collect();
+        let mut out = Vec::new();
+        for (k, r) in ready {
+            let Some(i) = self.map.get(&k) else {
+                self.released.remove(&k);
+                continue;
+            };
+            let used = i.used.get().max(i.used.last_written().unwrap_or(0));
+            if used != r.used {
+                RELEASED[4][0].fetch_add(1, Relaxed);
+                RELEASED[4][1].fetch_add(i.bytes, Relaxed);
+                self.released.remove(&k);
+                continue;
+            }
+            match unmapped(k.base) {
+                None => continue,
+                Some(false) => {
+                    RELEASED[3][0].fetch_add(1, Relaxed);
+                    RELEASED[3][1].fetch_add(i.bytes, Relaxed);
+                    self.released.remove(&k);
+                    continue;
+                }
+                Some(true) => {}
+            }
+            self.released.remove(&k);
+            out.push(k);
+        }
+        out
+    }
+
     fn old_drop_slice(&mut self, frame: u64, mode: u64, over_mark: bool) -> Vec<Evicted> {
         let flips = |s: u64| super::exec::flips_in(s).unwrap_or(30 * s).max(ROOM_AGE);
         let limits = OldLimits { l1: flips(super::tune::old_drop_l1()), l2: flips(super::tune::old_drop_l2()), l2_over: flips(super::tune::old_drop_l2_over()) };
@@ -20403,6 +20748,7 @@ impl Images {
         use std::sync::atomic::Ordering::Relaxed;
         let ages = if super::tune::image_ages() { self.age_census() + &self.held_census() } else { String::new() };
         let ages = if super::tune::old_drop() != 0 { format!("{ages}{}", old_drop_part()) } else { ages };
+        let ages = if super::tune::gpu_released() != 0 { format!("{ages}{}", released_part()) } else { ages };
         let remaps: Vec<String> = ["commit", "decommit", "protection"]
             .iter()
             .zip(&REMAP_UPLOADS)

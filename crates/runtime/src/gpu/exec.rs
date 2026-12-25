@@ -29359,7 +29359,9 @@ impl Exec {
                                     crate::info!("gpu[{}]: slots: program {:#x} ({:?} {:#x}) binds {base:#x}+{size:#x} written, of it {wb:#x}+{wn:#x} for slots: resource {i} {:?}", self.name, found.tr.program_hash, p.stage, p.addr, res_i);
                                 }
                             }
+                            super::resident::stamper(p.addr, i as u32);
                             super::resident::slots_written(wb, wn);
+                            super::resident::stamper(0, 0);
                         }
                         // (A program storing where no binding lists, a draw's too: no slot is read again.)
                         if found.tr.writes_unbound {
@@ -29384,7 +29386,12 @@ impl Exec {
                                 }
                             }
                             self.mirror_place(base, size, found.tr.plan.resources[i].written)
-                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size)) {
+                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && {
+                            super::resident::stamper(p.addr, i as u32);
+                            let r = super::resident::slot_range(base, size);
+                            super::resident::stamper(0, 0);
+                            r
+                        }) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
                             // logged: every thread's large written bindings took it).

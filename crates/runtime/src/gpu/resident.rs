@@ -2039,6 +2039,150 @@ fn stamp(w: &AtomicU32, f: u32) {
     }
 }
 
+thread_local! {
+    /// `tune slot_stamps`: the program and resource whose binding this thread is placing or
+    /// marking written now (`stamper`), named in the counts; (0, 0) elsewhere (the command
+    /// processor, effects, journals: their caller names them).
+    static STAMPER: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// `tune slot_stamps`: names program `program`'s resource `res` as this thread's current
+/// binding, for the stamps and refusals counted meanwhile; (0, 0) ends it.
+pub fn stamper(program: u64, res: u32) {
+    STAMPER.with(|s| s.set((program, res)));
+}
+
+/// One range refused a slot for its age (`tune slot_stamps`): its program and resource, the
+/// refusals judged by its chunk's one stamp (no slot) or by its MiB's own, and the flip first seen.
+#[derive(Clone, Copy, Default)]
+struct Young {
+    end: u64,
+    program: u64,
+    res: u32,
+    by_chunk: u64,
+    by_mib: u64,
+    first: u64,
+}
+
+/// One writer of a watched chunk: [stamps, of them over a watched range's MiB].
+type Stampers = std::collections::HashMap<(&'static str, u32, u64, u32, u64, u64), [u64; 2]>;
+
+/// `tune slot_stamps`' counts: ranges by base (at most `YOUNG_MAX`, 1 MiB to a chunk), and for
+/// the chunks of the most refused (`WATCHED`) the writes that stamp them.
+struct Stamps {
+    young: std::collections::HashMap<u64, Young>,
+    stampers: std::collections::HashMap<u64, Stampers>,
+    /// [stamps into the chunk, of them over a watched range's MiB, flip watched from].
+    chunk: std::collections::HashMap<u64, [u64; 3]>,
+    lost: u64,
+}
+static STAMPS: parking_lot::Mutex<Option<Stamps>> = parking_lot::Mutex::new(None);
+const YOUNG_MAX: usize = 256;
+/// The chunks watched for stamps (0: free), at most 8: those of the most refused ranges.
+static WATCHED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// `tune slot_stamps`: a refusal of [base, end) for its age in chunk `c`, judged by MiB stamps
+/// (`by_mib`) or the chunk's one. Ranges of 1 MiB up are counted; the chunks of the eight most
+/// refused are watched.
+fn young_seen(base: u64, end: u64, c: usize, by_mib: bool) {
+    if end - base < 1 << 20 {
+        return;
+    }
+    let (program, res) = STAMPER.with(|s| s.get());
+    let mut g = STAMPS.lock();
+    let s = g.get_or_insert_with(|| Stamps { young: Default::default(), stampers: Default::default(), chunk: Default::default(), lost: 0 });
+    if !s.young.contains_key(&base) && s.young.len() >= YOUNG_MAX {
+        s.lost += 1;
+        return;
+    }
+    let y = s.young.entry(base).or_insert(Young { end, program, res, first: super::FRAMES.load(Ordering::Relaxed), ..Default::default() });
+    y.end = y.end.max(end);
+    if by_mib { y.by_mib += 1 } else { y.by_chunk += 1 }
+    let n = y.by_mib + y.by_chunk;
+    // (Every 4096th refusal: the eight most refused ranges' chunks are the watched ones.)
+    if n % 4096 == 1 {
+        let mut top: Vec<(u64, u64)> = s.young.iter().map(|(b, y)| (y.by_mib + y.by_chunk, *b)).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        let mut cs: Vec<u64> = top.iter().map(|t| (t.1 >> SLOT_SHIFT) + 1).collect();
+        cs.dedup();
+        let f = super::FRAMES.load(Ordering::Relaxed);
+        for (i, w) in WATCHED.iter().enumerate() {
+            let want = cs.get(i).copied().unwrap_or(0);
+            if w.swap(want, Ordering::Relaxed) != want && want != 0 {
+                s.chunk.entry(want - 1).or_insert([0, 0, f]);
+            }
+        }
+    }
+    let _ = c;
+}
+
+/// `tune slot_stamps`: a write stamp over [base, base+len) from `at`; counted where it reaches a
+/// watched chunk.
+fn stamp_seen(base: u64, len: u64, at: &'static std::panic::Location<'static>) {
+    let end = base.saturating_add(len);
+    let (c0, c1) = (base >> SLOT_SHIFT, (end - 1) >> SLOT_SHIFT);
+    let hit = WATCHED.iter().map(|w| w.load(Ordering::Relaxed)).any(|w| w != 0 && w - 1 >= c0 && w - 1 <= c1);
+    if !hit {
+        return;
+    }
+    let (program, res) = STAMPER.with(|s| s.get());
+    let mut g = STAMPS.lock();
+    let Some(s) = g.as_mut() else { return };
+    let watched: Vec<u64> = WATCHED.iter().map(|w| w.load(Ordering::Relaxed)).filter(|&w| w != 0 && w - 1 >= c0 && w - 1 <= c1).map(|w| w - 1).collect();
+    for c in watched {
+        // (Over a watched range's own MiB: a write of its MiB, not a neighbour's.)
+        let own = s.young.iter().any(|(b, y)| b >> SLOT_SHIFT == c && base < (y.end + (1 << 20) - 1) & !((1 << 20) - 1) && end > b & !((1 << 20) - 1));
+        let e = s.chunk.entry(c).or_insert([0, 0, super::FRAMES.load(Ordering::Relaxed)]);
+        e[0] += 1;
+        e[1] += own as u64;
+        let st = s.stampers.entry(c).or_default();
+        let key = (at.file().rsplit('/').next().unwrap_or(""), at.line(), program, res, base, len);
+        if st.len() < 512 || st.contains_key(&key) {
+            let v = st.entry(key).or_insert([0, 0]);
+            v[0] += 1;
+            v[1] += own as u64;
+        } else {
+            s.lost += 1;
+        }
+    }
+}
+
+/// `tune slot_stamps`' status part: the four ranges refused for their age most often, each with
+/// its program, how it was judged, and its chunk's stamps per flip with the five writers that
+/// stamped it most.
+pub fn stamps_line() -> String {
+    if super::tune::slot_stamps() == 0 {
+        return String::new();
+    }
+    let g = STAMPS.lock();
+    let Some(s) = g.as_ref() else { return "; slot stamps: no range refused for its age yet".into() };
+    let f = super::FRAMES.load(Ordering::Relaxed);
+    let mut top: Vec<(&u64, &Young)> = s.young.iter().collect();
+    top.sort_unstable_by_key(|(_, y)| std::cmp::Reverse(y.by_mib + y.by_chunk));
+    let parts: Vec<String> = top
+        .iter()
+        .take(4)
+        .map(|(b, y)| {
+            let c = **b >> SLOT_SHIFT;
+            let ch = s.chunk.get(&c).copied();
+            let flips = ch.map_or(1, |x| f.saturating_sub(x[2]).max(1));
+            let mut w: Vec<(&(&str, u32, u64, u32, u64, u64), &[u64; 2])> = s.stampers.get(&c).map(|m| m.iter().collect()).unwrap_or_default();
+            w.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[0]));
+            let who: Vec<String> = w
+                .iter()
+                .take(5)
+                .map(|((file, line, p, r, wb, wn), v)| format!("{file}:{line} program {p:#x} res {r} {wb:#x}+{wn:#x} x{} ({:.1} a flip, over its own MiB {})", v[0], v[0] as f64 / flips as f64, v[1]))
+                .collect();
+            format!(
+                "{b:#x}..{:#x} (program {:#x} res {}, since flip {}): refused {} (by the chunk's one stamp {}, by its MiB's {}); chunk {c:#x}: {} stamps over {} flips ({:.1} a flip; over the range's own MiB {}); by [{}]",
+                y.end, y.program, y.res, y.first, y.by_chunk + y.by_mib, y.by_chunk, y.by_mib,
+                ch.map_or(0, |x| x[0]), flips, ch.map_or(0, |x| x[0]) as f64 / flips as f64, ch.map_or(0, |x| x[1]), who.join("; ")
+            )
+        })
+        .collect();
+    format!("; slot stamps (tune slot_stamps): {} ranges refused for their age, {} not counted; {}", s.young.len(), s.lost, parts.join(" | "))
+}
+
 /// The latest write stamp of chunk `c`'s MiB `out` (by MiB where it has a slot, else the chunk's).
 fn latest_wrote(c: usize, out: u64) -> u32 {
     let k = SLOT_OF[c].load(Ordering::SeqCst);
@@ -2085,6 +2229,10 @@ fn mib_back(c0: usize, c1: usize, base: u64, end: u64) -> bool {
         let latest = latest_wrote(c, out);
         if latest != 0 && (now.wrapping_sub(latest) as u64) < n {
             tally_back(2);
+            if super::tune::slot_stamps() != 0 {
+                let k = SLOT_OF[c].load(Ordering::SeqCst);
+                young_seen(base, end, c, k != 0 && k & SLOT_OUT == 0);
+            }
             return false;
         }
         // (Rule 2: a batch begun at the write's flip or before may hold it.)
@@ -2202,7 +2350,7 @@ fn back_flush() {
 fn back_line() -> String {
     back_flush();
     let v: Vec<u64> = MIB_BACK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    format!("; MiB back in (tune slot_mib_back {}): {} comebacks, {} MiB; refused for their age {}, a batch open since before the write {}, an unfinished batch writing them {}, a write racing it {}; values of it changed {} times, MiB marked out again at those changes {}", super::tune::slot_mib_back(), v[0], v[1], v[2], v[3], v[4], v[5], BACK_EPOCHS[0].load(Ordering::Relaxed), BACK_EPOCHS[1].load(Ordering::Relaxed))
+    format!("; MiB back in (tune slot_mib_back {}): {} comebacks, {} MiB; refused for their age {}, a batch open since before the write {}, an unfinished batch writing them {}, a write racing it {}; values of it changed {} times, MiB marked out again at those changes {}", super::tune::slot_mib_back(), v[0], v[1], v[2], v[3], v[4], v[5], BACK_EPOCHS[0].load(Ordering::Relaxed), BACK_EPOCHS[1].load(Ordering::Relaxed)) + &stamps_line()
 }
 /// Times MiB were marked out (each write that marked a new one): with `slots_out` what placements'
 /// memos are keyed by.
@@ -2520,9 +2668,13 @@ fn give_slots(c0: usize, c1: usize, base: u64, end: u64) -> bool {
 /// Guest [base, base+len) is written by anyone but the CPU (a written binding, the command
 /// processor): chunks of it in slots are thrown out for the session (their places stay theirs,
 /// nothing reads them again) and read the old way. The check that step 3 only reads.
+#[track_caller]
 pub fn slots_written(base: u64, len: u64) {
     if len == 0 || SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX {
         return;
+    }
+    if super::tune::slot_stamps() != 0 {
+        stamp_seen(base, len, std::panic::Location::caller());
     }
     let end = base.saturating_add(len);
     for c in (base >> SLOT_SHIFT) as usize..=(((end - 1) >> SLOT_SHIFT) as usize).min(GUEST_CHUNKS - 1) {

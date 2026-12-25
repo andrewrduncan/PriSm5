@@ -480,8 +480,12 @@ pub fn flip(n: u64, us: u64) {
     // Its GPU time once its batches are in (`take_pending`).
     s.pending.push_back(Pending { n, start: prev, end: us, median, hitch });
     take_pending(&mut s);
+    let tex = super::images::flip_steps_line(hitch);
     if !hitch {
         return;
+    }
+    if let Some(t) = tex {
+        crate::info!("hitch textures: flip {n}: {t}");
     }
     let lo = prev.saturating_sub(median);
     // Per kind the time any of its work ran (concurrent work on several

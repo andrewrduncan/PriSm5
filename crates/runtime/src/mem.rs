@@ -2906,6 +2906,7 @@ impl GuestMemoryHooks for RuntimeMemoryHooks {
         if kind == VmaKind::Direct && phys_carry() && !crate::sections::on() {
             unpark(addr, phys, size, prot);
         }
+        crate::gpu::images::note_dmem(crate::gpu::images::DmemEvent::Map { va: addr, size });
         Ok((slots, off))
     }
 
@@ -2947,6 +2948,9 @@ impl GuestMemoryHooks for RuntimeMemoryHooks {
 
     fn release_host_mapping(&self, v: &Vma) {
         if v.kind == VmaKind::Direct {
+            crate::gpu::images::note_dmem(crate::gpu::images::DmemEvent::Unmap { va: v.start, size: v.size, phys: v.phys });
+        }
+        if v.kind == VmaKind::Direct {
             let mut r = REMAP.lock();
             if r.released.len() > 1 << 16 {
                 r.released.clear();
@@ -2976,6 +2980,7 @@ impl GuestMemoryHooks for RuntimeMemoryHooks {
     }
 
     fn physical_released(&self, start: u64, len: u64) {
+        crate::gpu::images::note_dmem(crate::gpu::images::DmemEvent::Release { phys: start, len });
         if phys_carry() {
             drop_parked(start, start + len);
         }
