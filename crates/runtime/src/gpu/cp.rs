@@ -3941,6 +3941,7 @@ impl Cp {
             e.stopped = false;
             e.stop_why = "";
             e.chunk_reads.clear();
+            e.chunk_slot_reads.clear();
             e.stale_reads.clear();
             e.stale_writes.clear();
         }
@@ -4537,6 +4538,8 @@ impl Cp {
             Some("uploads over earlier writes")
         } else if e.closed_copies_over(writes) {
             Some("copies of earlier writes")
+        } else if e.chunk_slot_reads_over(writes) {
+            Some("slot reads of earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {
                 // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)
@@ -7056,6 +7059,7 @@ impl Cp {
             Some((a, n)) if super::fe2::on() => Box::new(move || {
                 f();
                 super::fe2::invalidate(a, n);
+                super::resident::slots_written(a, n);
             }) as Box<dyn FnOnce() + Send>,
             _ => f,
         };
@@ -9626,6 +9630,7 @@ impl Cp {
                         super::resident::cp_wrote(dst_a, n);
                     } else if super::fe2::on() {
                         super::fe2::invalidate(dst_a, n);
+                        super::resident::slots_written(dst_a, n);
                     }
                     super::replay::note_cp_write(dst_a, n);
                     super::forward::written(dst_a, n);
@@ -9879,6 +9884,7 @@ impl Cp {
                 // `effect` says for the other forms.)
                 if super::fe2::on() {
                     super::fe2::invalidate(dst, if daic { 4 } else { bytes });
+                    super::resident::slots_written(dst, if daic { 4 } else { bytes });
                 }
                 cpw_note(&self.name, dst, if daic { 4 } else { bytes }, self.cur_packet, self.cur_opcode);
             }
