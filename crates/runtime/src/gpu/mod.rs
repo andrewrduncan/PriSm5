@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 271] = [
+    static ALL: [Tunable; 272] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -324,6 +324,7 @@ pub mod tune {
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -634,6 +635,16 @@ pub mod tune {
     #[inline]
     pub fn first_tex() -> bool {
         get(FIRST_TEX) != 0
+    /// The fill kernel (`verify::FILL`) through a buffer format that converts its value: 1, its
+    /// element as the formatted store packs it (`rdna::emu::buffer_store_element`) is its value when
+    /// that element repeats one 32-bit word over the stride, so the dispatch becomes a buffer fill
+    /// in place and a GPU-written colour image it covers whole is cleared to that texel
+    /// (`Images::word_filled`) instead of reloaded; 0: such a fill stays a dispatch, its writes
+    /// reload what they cover, as before; 2: as 0, and each such dispatch's output is compared
+    /// with that element once it has run (`verify::fill`; differences warned).
+    #[inline]
+    pub fn fill_formats() -> u64 {
+        get(FILL_FORMATS)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -937,6 +948,7 @@ pub mod tune {
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
     const TEX_HELPERS: usize = 270;
+    const FILL_FORMATS: usize = 271;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1564,6 +1576,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
+        assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
     }
 
     #[cfg(test)]
