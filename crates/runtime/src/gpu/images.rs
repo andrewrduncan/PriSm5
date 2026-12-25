@@ -11548,6 +11548,16 @@ struct RefreshJob {
     large: bool,
 }
 
+impl RefreshJob {
+    /// Whether its copy is still recorded into `img`, the image of its key now. Not once the image
+    /// was replaced. One the GPU writes meanwhile takes a first upload, and a re-upload that the
+    /// writer waits for: the image follows guest memory no more, so the bytes the CPU wrote would
+    /// be lost for good where that work writes only a part of it, or reads it first.
+    fn lands(&self, img: &Image) -> bool {
+        img.image == self.image && (self.first || !img.gpu_written || self.wait.awaited.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
 /// Set once a deferred re-upload is recorded or dropped: threads that bound
 /// its texture meanwhile wait for it after their lock, before their work
 /// can be submitted.
@@ -11558,6 +11568,9 @@ struct RefreshWait {
     /// Run by a background worker (`remap_background`): draws meanwhile use
     /// the image as it is, without waiting; dispatches wait (`waits_for`).
     background: bool,
+    /// Work that writes the image as a storage image waits for this re-upload: it is recorded
+    /// although the image is the GPU's by then, before that work (`RefreshJob::lands`).
+    awaited: std::sync::atomic::AtomicBool,
 }
 
 /// Whether the re-upload of a texture of `n` guest bytes after a mapping change (the title's
@@ -11839,6 +11852,14 @@ pub fn defer_refreshes(keeps: bool) {
 /// a draw does not for one in the background (`remap_background`), a dispatch does.
 fn waits_for(w: &RefreshWait) -> bool {
     REFRESH_DEFER.with(|d| d.get()) && (!w.background || REFRESH_KEEPS.with(|k| k.get()) && remap_async() != Some(true))
+}
+
+/// This thread binds the image of `key` as a storage image: an upload of it left for after the lock
+/// lands before that work, when the binding waits for it (`RefreshJob::lands`).
+fn note_awaited(refreshing: &HashMap<ImageKey, std::sync::Arc<RefreshWait>>, key: &ImageKey) {
+    if let Some(w) = refreshing.get(key).filter(|w| waits_for(w)) {
+        w.awaited.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// After the lock: this thread's deferred re-uploads (chosen and detiled
@@ -12190,7 +12211,7 @@ fn place_large(job: &RefreshJob) -> Option<Result<Prepared, String>> {
         let done = with(|im| {
             let t_locked = std::time::Instant::now();
             // (Its image dropped or written by the GPU meanwhile: nothing to copy, `commit_refresh`.)
-            if !im.map.get(&job.key).is_some_and(|i| i.image == job.image && (job.first || !i.gpu_written)) {
+            if !im.map.get(&job.key).is_some_and(|i| job.lands(i)) {
                 return Some(Ok(false));
             }
             let mut sources = Vec::with_capacity(windows.len());
@@ -18182,7 +18203,19 @@ impl Images {
         // (A first upload lands even when GPU work bound the image for
         // writing meanwhile, e.g. as a storage image in the same stage: that
         // work was recorded after it and waits for its copy.)
-        let live = self.map.get(&job.key).is_some_and(|i| i.image == job.image && (job.first || !i.gpu_written));
+        // (So does a re-upload, when that work waits for it: `RefreshJob::lands`.)
+        let live = self.map.get(&job.key).is_some_and(|i| job.lands(i));
+        if !live {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 32 {
+                let now = match self.map.get(&job.key).filter(|i| i.image == job.image) {
+                    // (No storage writer: a render target, or written otherwise.)
+                    Some(i) => format!("written by the GPU meanwhile (storage writer {:#x})", i.writer),
+                    None => "replaced or gone".to_string(),
+                };
+                crate::info!("images: a deferred upload of {:#x} {}x{}x{} {:?} ({} bytes) dropped at flip {}: its image is {now}", job.key.base, job.key.width, job.key.height, job.key.layers, job.key.format, job.range.1, super::FRAMES.load(Relaxed));
+            }
+        }
         let unchanged = p.copy.is_none() && hashes.is_none();
         if let Some((st, regions, _)) = p.copy {
             if !live {
@@ -19968,6 +20001,10 @@ impl Images {
                     crate::info!("images: {:#x} {}x{} {:?} becomes a storage image (was uploaded: {}; shader {:#x}; swizzle mode {}; layers {}..{} of {})", key.base, key.width, key.height, key.format, img.source.is_some(), BINDING_SHADER.with(|s| s.get()), t.sw_mode, base_layer, base_layer + layer_count, key.layers);
                     LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                     gpu_images_changed(8);
+                    // (A re-upload of it left for after the lock, this thread's or another's: this
+                    // binding waits for it, so it is recorded still. Not where the GPU wrote the
+                    // image before: the older bytes would go over that.)
+                    note_awaited(&self.refreshing, &key);
                 }
                 img.gpu_written = true;
                 img.source = None;
@@ -21141,6 +21178,41 @@ mod refresh_completion_tests {
             done.send(()).unwrap();
         });
         returned.recv_timeout(Duration::from_secs(3)).expect("sender re-entered the image mutex or lost the retry");
+    }
+
+    /// Chosen, then bound as a storage image before its copy is recorded: it lands when that binding
+    /// waits for it, and is dropped (counted) when the GPU wrote the image without waiting. A first
+    /// upload always lands, none in an image that replaced its own.
+    #[test]
+    fn a_reupload_its_writer_waits_for_still_lands() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut im, mut job) = pending(0x7654_0000);
+        job.wait = Arc::new(RefreshWait::default());
+        im.refreshing.insert(job.key, job.wait.clone());
+        assert!(job.lands(&im.map[&job.key]));
+        // Written by work that waits for nothing (its thread leaves no upload for after the lock).
+        note_awaited(&im.refreshing, &job.key);
+        im.map.get_mut(&job.key).unwrap().gpu_written = true;
+        assert!(!job.lands(&im.map[&job.key]), "written without waiting");
+        let dropped = REFRESH_OUT[2].load(Relaxed);
+        im.commit_refresh(&job, Ok(Prepared { copy: None, size: 4096, notes: vec![] }), Some([7; SLICES]), Instant::now()).unwrap();
+        assert!(REFRESH_OUT[2].load(Relaxed) > dropped);
+        assert_eq!(im.map[&job.key].hashes, Some([42; SLICES]), "nothing committed");
+        // Bound as a storage image by a dispatch's binding step.
+        im.refreshing.insert(job.key, job.wait.clone());
+        let previous = REFRESH_DEFER.with(|d| d.replace(true));
+        note_awaited(&im.refreshing, &job.key);
+        REFRESH_DEFER.with(|d| d.set(previous));
+        assert!(job.lands(&im.map[&job.key]));
+        im.commit_refresh(&job, Ok(Prepared { copy: None, size: 4096, notes: vec![] }), Some([7; SLICES]), Instant::now()).unwrap();
+        assert_eq!(im.map[&job.key].hashes, Some([7; SLICES]), "committed");
+        im.map.get_mut(&job.key).unwrap().image = <hal::Image as hal::AsRaw>::from_raw(2);
+        assert!(!job.lands(&im.map[&job.key]), "replaced");
+        job.wait = Arc::new(RefreshWait::default());
+        job.first = true;
+        im.map.get_mut(&job.key).unwrap().image = job.image;
+        assert!(job.lands(&im.map[&job.key]), "a first upload");
+        super::super::track::unwatch(job.region);
     }
 
     #[test]
