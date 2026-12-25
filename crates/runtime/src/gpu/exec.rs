@@ -11176,7 +11176,12 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             None => Err("no compute queue".to_string()),
         };
         match res {
-            Ok(true) => return (true, String::new()),
+            Ok(true) => {
+                // (The end of a batch reported as still running: an outside watchdog,
+                // tools/mac-watchdog.sh, guards the machine again from this line on.)
+                crate::warn!("gpu[{}]: batch #{} finished after {} ms", r.name, r.seq, t0.elapsed().as_millis());
+                return (true, String::new());
+            }
             Ok(false) => {
                 let waited = t0.elapsed().as_secs();
                 let after = progress();

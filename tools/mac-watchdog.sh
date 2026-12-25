@@ -17,9 +17,11 @@
 #     PRESSURE_S seconds (default 3) in a row;
 #   - the log shows no new heartbeat line for STALE_S seconds (default 60) once one was seen;
 #   - (KILL_AFTER_LOSS=1 only) the process is still there LOST_S seconds (default 30) after a device loss.
-# Nothing is killed once a GPU hang or a device loss has been logged.
-# None of these while a hang is reported ("still running after 2 s", "hang guard") and no device
-# loss yet, up to HANG_MAX_S seconds (default 60): the GPU gives such a batch up in ~10 s.
+# Nothing is killed after a device loss is logged (unless KILL_AFTER_LOSS=1), nor while a batch
+# is reported still running ("still running after 2 s", "hang guard"). That hold ends when the
+# game logs the batch finished ("batch #N finished after"), or HANG_MAX_S seconds (default 60)
+# after the report with no device loss (the GPU gives a hung batch up in ~10 s): then every
+# check applies again, so one slow batch doesn't leave the rest of the run unguarded.
 # Then it writes OUT (default: watchdog.txt beside LOG): why, memory, swap, pressure, the last
 # log lines. It exits when the process does. Run one per game run, started right after it.
 set -u
@@ -74,6 +76,7 @@ while kill -0 "$pid" 2>/dev/null; do
       lines=$n
       if print -r -- "$new" | grep -q 'heartbeat: '; then last_beat=$SECONDS; beats=1; fi
       if (( !hung )) && print -r -- "$new" | grep -qE 'still running after 2 s|hang guard'; then hung=$SECONDS; fi
+      if (( hung )) && print -r -- "$new" | grep -qE 'batch #[0-9]+ finished after'; then hung=0; told=0; echo "watchdog: the slow batch finished; guarding again"; fi
       if (( !lost )) && print -r -- "$new" | grep -q 'device was lost'; then lost=$SECONDS; fi
     fi
     if (( beats && SECONDS - last_beat >= STALE_S )); then why="no heartbeat for $((SECONDS - last_beat)) s"; fi
@@ -82,6 +85,7 @@ while kill -0 "$pid" 2>/dev/null; do
   # loss stayed in the kernel's exit with ~10 GB wired, one of them for over an hour (12-24).
   # The process ends itself at the device loss; it is only reported here. KILL_AFTER_LOSS=1 kills
   # LOST_S s after the loss as before.)
+  if (( hung && !lost && SECONDS - hung >= HANG_MAX_S )); then hung=0; told=0; echo "watchdog: no device loss ${HANG_MAX_S} s after the hang report; guarding again"; fi
   if (( lost && KILL_AFTER_LOSS && SECONDS - lost >= LOST_S )); then why="still running ${LOST_S} s after the device loss"; fi
   if [[ -n "$why" ]] && (( hung || lost )) && ! (( lost && KILL_AFTER_LOSS )); then
     (( told )) || echo "watchdog: not killing $pid after a GPU hang or device loss ($why)"
