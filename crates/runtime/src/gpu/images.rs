@@ -21364,7 +21364,9 @@ mod promote_tests {
     /// Block copies due for a compressed texture without the lock (`block_copies_due`, `tune
     /// lockfree_due`): none before GPU work stores into its blocks' view; due after each store,
     /// before the store's lock is let go; none again once the copy was taken under the lock, and
-    /// none after a check that found nothing (`settle_block_due`).
+    /// none after a check that found nothing (`settle_block_due`). (A settle moves no generation:
+    /// the thread that asked keeps 'due' in its memo, which costs it the lock only; a thread
+    /// without the memo reads the published set.)
     #[cfg(gpu_vulkan)]
     #[test]
     #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
@@ -21398,7 +21400,9 @@ mod promote_tests {
             c
         });
         assert_eq!(taken.len(), 1);
-        assert!(!block_copies_due(&[k]), "copied");
+        let fresh = move || std::thread::spawn(move || block_copies_due(&[k])).join().unwrap();
+        assert!(!fresh(), "copied");
+        assert!(block_copies_due(&[k]), "this thread's memo: the lock, no more");
         assert!(with(|im| im.block_copies(&[k]).is_empty()));
         store();
         assert!(block_copies_due(&[k]), "stored again");
@@ -21409,7 +21413,7 @@ mod promote_tests {
             im.take_block_copies(&[k]);
             im.settle_block_due(&[k]);
         });
-        assert!(!block_copies_due(&[k]));
+        assert!(!fresh());
     }
 
     /// An array of blocks stored a layer at a time, each through a view that names one layer more,
