@@ -148,6 +148,21 @@ thread_local! {
     static EXTENT: std::cell::RefCell<((u64, u64), HashMap<(u64, u64), u64>)> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
 }
 
+/// `mapped_extent` where nothing was kept: [times, ns waiting for the mappings' lock, ns looking,
+/// mappings looked at]; the most of one [wait, look, mappings]. Diagnosis.
+static EXTENT_COST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static EXTENT_MOST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Status part (sums since the start).
+pub fn extent_line() -> String {
+    let c = EXTENT_COST.each_ref().map(|v| v.load(Ordering::Relaxed));
+    let m = EXTENT_MOST.each_ref().map(|v| v.load(Ordering::Relaxed));
+    format!(
+        "    mapped length of a table looked up anew: {} times; waiting for the mappings' lock {} us (most {}), looking {} us (most {}), {} mappings looked at (most {})\n",
+        c[0], c[1] / 1000, m[0] / 1000, c[2] / 1000, m[1] / 1000, c[3], m[2]
+    )
+}
+
 /// `mapped_len` from the guest's mapping table, for the CP-write wait of a GPU-resolved buffer's
 /// draw-time snapshot; kept per thread while the mappings (`generation`) stand.
 pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
@@ -158,11 +173,22 @@ pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
         return v;
     }
     use crate::mem::VmaKind;
+    let t = std::time::Instant::now();
     let st = crate::mem::mapping_read();
+    let waited = t.elapsed();
     let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
     let first = st.find(base).map(usable);
-    let n = mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)));
+    let looked = std::cell::Cell::new(0u64);
+    let pieces = first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)).inspect(|_| looked.set(looked.get() + 1));
+    let n = mapped_len(base, size, pieces);
     drop(st);
+    let all = t.elapsed();
+    for (c, v) in EXTENT_COST.iter().zip([1, waited.as_nanos() as u64, (all - waited).as_nanos() as u64, looked.get()]) {
+        c.fetch_add(v, Ordering::Relaxed);
+    }
+    EXTENT_MOST[0].fetch_max(waited.as_nanos() as u64, Ordering::Relaxed);
+    EXTENT_MOST[1].fetch_max((all - waited).as_nanos() as u64, Ordering::Relaxed);
+    EXTENT_MOST[2].fetch_max(looked.get(), Ordering::Relaxed);
     EXTENT.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation || c.1.len() >= 4096 {
