@@ -7446,7 +7446,6 @@ impl Cp {
         self.sync();
     }
 
-    /// Hands recorded GPU work to the device without waiting.
     /// `tune feed_inside` 1, after a draw of a multi-draw packet with more to come: sends the
     /// recording batch if the card has had nothing left for a while (`Between`). The packet goes on
     /// at its next draw as if nothing had happened: only the batch and the render pass end. Not on
@@ -7491,6 +7490,7 @@ impl Cp {
         }
     }
 
+    /// Hands recorded GPU work to the device without waiting.
     fn submit_gpu(&mut self, why: &'static str) {
         if let Some(e) = self.exec.as_mut() {
             e.submit_for(why);
