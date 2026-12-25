@@ -309,6 +309,8 @@ pub(super) fn emit_function(tr: &mut T) -> R<()> {
     let Some(func) = tr.bvh_fn else { return Ok(()) };
     let (u, f, u64t, v3f, v4u, b) = (tr.t.u32, tr.t.f32, tr.t.u64, tr.t.v3f, tr.t.v4u, tr.t.bool_);
     e(tr.b.begin_function(v4u, Some(func.id), spirv::FunctionControl::NONE, func.ty))?;
+    // (The program's variables are not this function's.)
+    tr.page_memo = None;
     let mut p = [0; 10];
     for (x, t) in p.iter_mut().zip([u64t, u, f, v3f, v3f, v3f, b, b, u64t, u64t]) {
         *x = e(tr.b.function_parameter(t))?;

@@ -12679,6 +12679,128 @@ mod span_lookup_tests {
         }
     }
 
+    /// A vertex program's fetches through a V# over a whole heap (NUM_RECORDS -1, made of a plain
+    /// address: read through the guest page table) read the same with each lane's page remembered
+    /// (`rdna::translate::page_memo`, `tr_set` bit PAGE_MEMO) as without: five fields of 20-byte
+    /// records, adjacent lanes whose records cross a page border in the middle, lanes 97 records
+    /// apart, and with a hole in the heap (0 read there, the hole reported).
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn fetches_over_a_heap_read_the_same_with_the_page_remembered() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        use rdna::asm::{Asm, Src::*};
+        use rdna::translate::tr_set;
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        assert!(super::super::pagetable::address() != 0, "a device without the guest page table");
+        const STRIDE: u32 = 20;
+        const FIELDS: usize = 5;
+        const LANES: usize = 64;
+        let len = 0x4_0000u64.next_multiple_of(PAGE);
+        let small = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len + 2 * small, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xD000_0000;
+        let (heap, code, out) = (at, at + 0x1000_0000, at + 0x2000_0000);
+        for (a, n, p) in [(heap, len, phys), (code, small, phys + len), (out, small, phys + len + small)] {
+            MEM.lock().map(a, n, VmaKind::Direct, prot, p, 0, "heap fetch test").unwrap();
+        }
+        let word = |o: u64| 0x5A00_0000 | (o / 4) as u32;
+        for o in (0..len).step_by(4) {
+            unsafe { ((heap + o) as *mut u32).write_volatile(word(o)) };
+        }
+        let mut cp = super::super::cp::Cp::new("heap-fetch", true);
+        // The out V#: raw, as the other tests'.
+        let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        let user: Vec<u32> = [heap as u32, (heap >> 32) as u32, 0, 0].into_iter().chain(raw(out, small)).collect();
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, LANES as u32), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        for (k, v) in user.into_iter().enumerate() {
+            cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+        }
+        let mut exec = super::Exec::new("heap-fetch").unwrap();
+        // Lane l reads record first + l * apart, field by field, and stores them at l * 20 of the out buffer.
+        let program = |first: u32, apart: u32| {
+            let mut a = Asm::new();
+            a.sop1("s_mov_b32", 8, S(0));
+            a.sop2("s_and_b32", 9, S(1), L(0xFFFF));
+            a.sop2("s_or_b32", 9, S(9), L(STRIDE << 16));
+            a.sop1("s_mov_b32", 10, I(-1));
+            a.sop1("s_mov_b32", 11, L(3 << 28 | 20 << 12 | 0xFAC));
+            a.vop2("v_mul_u32_u24", 1, L(apart), 0);
+            a.vop2("v_add_u32", 1, L(first), 1);
+            for j in 0..FIELDS as u16 {
+                a.mubuf("buffer_load_dword", 2 + j, 1, 8, I(0), 4 * j, false, true);
+            }
+            a.sopp("s_waitcnt", 0);
+            a.vop2("v_mul_u32_u24", 7, L(STRIDE), 0);
+            for j in 0..FIELDS as u16 {
+                a.mubuf("buffer_store_dword", 2 + j, 7, 4, I(0), 4 * j, true, false);
+            }
+            a.end();
+            a.words()
+        };
+        let mut case = |exec: &mut super::Exec, how: &str, first: u32, apart: u32, hole: Option<(u64, u64)>| {
+            for (k, w) in program(first, apart).into_iter().enumerate() {
+                unsafe { (code as *mut u32).add(k).write_volatile(w) };
+            }
+            let want: Vec<u32> = (0..LANES * FIELDS)
+                .map(|i| {
+                    let o = u64::from(first + (i / FIELDS) as u32 * apart) * u64::from(STRIDE) + 4 * (i % FIELDS) as u64;
+                    if hole.is_some_and(|(lo, hi)| (lo..hi).contains(&o)) { 0 } else { word(o) }
+                })
+                .collect();
+            let mut missed = Vec::new();
+            for set in [tr_set::GIVEN, tr_set::GIVEN | tr_set::PAGE_MEMO] {
+                assert!(super::super::tune::set("tr_set", u64::from(set)));
+                let mut read = || {
+                    (0..LANES * FIELDS).for_each(|k| unsafe { (out as *mut u32).add(k).write_volatile(0xDEAD) });
+                    exec.begin();
+                    exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+                    exec.submit_for("heap fetch test");
+                    exec.wait_own();
+                    (0..LANES * FIELDS).map(|k| unsafe { (out as *mut u32).add(k).read_volatile() }).collect::<Vec<u32>>()
+                };
+                // Until its pipeline is made; then some more.
+                let t0 = std::time::Instant::now();
+                while read() != want {
+                    let got = read();
+                    let bad = got.iter().zip(&want).position(|(g, w)| g != w);
+                    assert!(t0.elapsed().as_secs() < 20, "{how}, set {set:#x}: first wrong word {bad:?} (lane, field): {:x?}", bad.map(|i| (i / FIELDS, i % FIELDS, got[i], want[i])));
+                }
+                for _ in 0..4 {
+                    assert_eq!(read(), want, "{how}, set {set:#x}");
+                }
+                // The reads through unmapped pages one dispatch reports.
+                let n0 = super::super::pagetable::misses().0;
+                assert_eq!(read(), want, "{how}, set {set:#x}");
+                missed.push(super::super::pagetable::misses().0.wrapping_sub(n0));
+            }
+            assert_eq!(missed[0], missed[1], "{how}: reads through unmapped pages reported, without and with the page remembered");
+            missed[0]
+        };
+        // (Lane 4's record, 4080..4100, crosses the first 4 KiB border.)
+        let first = 200;
+        assert!(u64::from(first + 4) * u64::from(STRIDE) < 4096 && u64::from(first + 5) * u64::from(STRIDE) > 4096);
+        assert_eq!(case(&mut exec, "adjacent lanes, a border inside a record", first, 1, None), 0);
+        assert_eq!(case(&mut exec, "lanes 97 records apart", 3, 97, None), 0);
+        // A hole: one page out of the heap's middle, which lanes 97 records apart cross.
+        let (lo, hi) = (len / 2, len / 2 + PAGE);
+        MEM.lock().unmap_range(heap + lo, heap + hi);
+        assert!((0..LANES as u64).any(|l| (lo..hi).contains(&((3 + l * 97) * u64::from(STRIDE)))), "no lane reads in the hole");
+        assert!(case(&mut exec, "lanes 97 records apart, over a hole", 3, 97, Some((lo, hi))) > 0, "the reads in the hole were not reported");
+        assert!(super::super::tune::set("tr_set", 0));
+        MEM.lock().unmap_range(heap, heap + lo);
+        MEM.lock().unmap_range(heap + hi, heap + len);
+        for a in [code, out] {
+            MEM.lock().unmap_range(a, a + small);
+        }
+    }
+
     /// A buffer that goes on past a hole in the guest's mappings is read through the page table, and
     /// a command that reads it finds its memory there: also the first one after the title mapped
     /// that memory anew when nothing had used its window for long, with no missed read brought back.

@@ -216,12 +216,32 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let at = e(tr.b.u_convert(u64t, None, at))?;
     let ea = e(tr.b.i_add(u64t, None, pt, at))?;
     let n = if tr.next_page.is_some() { 2 } else { 1 };
-    let first = load_entries(tr, ea, n)?;
-    let found = first[0];
-    let known = tr.u64c(PT_KNOWN);
-    let known = e(tr.b.bitwise_and(u64t, None, found, known))?;
-    let rare = e(tr.b.i_equal(b, None, known, z64))?;
-    let entries = either(tr, rare, &vec![u64t; n], &mut |tr| rare_entry(tr, pt, a, rel, inside, &first, direct), &mut |_| Ok(first.clone()))?;
+    let mut look = |tr: &mut T| -> R<Vec<Word>> {
+        let first = load_entries(tr, ea, n)?;
+        let found = first[0];
+        let known = tr.u64c(PT_KNOWN);
+        let known = e(tr.b.bitwise_and(u64t, None, found, known))?;
+        let rare = e(tr.b.i_equal(b, None, known, z64))?;
+        either(tr, rare, &vec![u64t; n], &mut |tr| rare_entry(tr, pt, a, rel, inside, &first, direct), &mut |_| Ok(first.clone()))
+    };
+    // (`page_memo`: the page this invocation looked up last gives its entry again; another is
+    // looked up and remembered. Not for a pair of entries, a directory's, or counted lookups.)
+    let memo = tr.page_memo.filter(|_| n == 1 && !direct && !crate::translate::pt_count());
+    let entries = match memo {
+        None => look(tr)?,
+        Some([last, kept]) => {
+            let sh = tr.u64c(PT_PAGE_SHIFT as u64);
+            let key = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+            let was = e(tr.b.load(u64t, None, last, None, []))?;
+            let same = e(tr.b.i_equal(b, None, key, was))?;
+            either(tr, same, &[u64t], &mut |tr| Ok(vec![e(tr.b.load(u64t, None, kept, None, []))?]), &mut |tr| {
+                let v = look(tr)?;
+                ok(tr.b.store(last, key, None, []))?;
+                ok(tr.b.store(kept, v[0], None, []))?;
+                Ok(v)
+            })?
+        }
+    };
     let entry = entries[0];
     if let Some(&next) = entries.get(1) {
         tr.next_page = Some(follows(tr, entry, next)?);

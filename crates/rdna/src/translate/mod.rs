@@ -1086,6 +1086,8 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// [`super::page_memo`].
+    pub const PAGE_MEMO: u32 = 4096;
 }
 
 thread_local! {
@@ -1165,6 +1167,19 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Translation variable ([`tr_set::PAGE_MEMO`] of a given set; off otherwise; without a given set
+/// `DS_PAGE_MEMO=1`): an invocation remembers the guest page it last looked up in the page table
+/// and that page's entry, and a lookup on the same page takes the entry from there
+/// (`mem::paging::pt_lookup`). NBA 2K27's vertex programs read every vertex through the table
+/// (a V# over a whole heap), each fetch with a lookup of its own: the fields of one vertex lie on
+/// one page, so all but the first are on the page before. The table does not change while a
+/// program runs, and a lookup of a page this invocation looked up already reports nothing new,
+/// so the result is the same. Part of every spec's hash.
+pub fn page_memo() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    tr_set_says(tr_set::PAGE_MEMO).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_PAGE_MEMO").ok().as_deref() == Some("1")))
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1274,6 +1289,9 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if page_memo() {
+            0x5047_4d4f_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -2368,6 +2386,10 @@ pub(crate) struct T<'a> {
     /// With [`mark_runs`]: the invocation's variables for the map word it marked last, the bits
     /// it knows set there and the page it last saw touched (`mem::marks`).
     pub mark_last: Option<[Word; 3]>,
+    /// With [`page_memo`]: the invocation's variables for the guest page it last looked up in
+    /// the page table (u64, its number; none: `u64::MAX`) and that page's entry (u64)
+    /// (`mem::paging::pt_lookup`). None outside the program's own function.
+    pub page_memo: Option<[Word; 2]>,
     /// With [`info_once`]: the words about resources loaded at the program's start, by their
     /// index in the SGPR data (`T::info_word`).
     pub info_words: HashMap<u32, Word>,
@@ -5629,6 +5651,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         gds: None,
         marks: None,
         mark_last: None,
+        page_memo: None,
         info_words: HashMap::default(),
         info_at: None,
         lane_id: None,
@@ -6043,6 +6066,12 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let z = tr.u(0);
         let v = [none, z, none].map(|init| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(init)));
         tr.mark_last = Some(v);
+    }
+    if page_memo() && !tr.spec.pt_linear {
+        // (No page yet: the first lookup loads its entry.)
+        let p_u64 = tr.b.type_pointer(None, StorageClass::Function, tr.t.u64);
+        let (none, z) = (tr.u64c(u64::MAX), tr.u64c(0));
+        tr.page_memo = Some([none, z].map(|init| tr.b.variable(p_u64, None, StorageClass::Function, Some(init))));
     }
     if tr.watchdog.is_some() {
         let z = tr.u(0);
@@ -11379,7 +11408,7 @@ pub(crate) mod tests {
         // (Scalar reads only where the bases are handed in, which this thread's test setting
         // doesn't say: the given bit alone changes nothing.)
         assert!(base_push().is_some() || h(tr_set::GIVEN | tr_set::SCALAR_READS) == seen[0]);
-        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE] {
+        for bit in [tr_set::NATIVE_WAVES, tr_set::NATIVE_MASKS, tr_set::UNDEF_REGS, tr_set::NO_WATCHDOG_SGPRS, tr_set::NATIVE_FLOAT, tr_set::BUF_RUNS, tr_set::BUF_RUNS * 2, tr_set::BUF_RUNS * 3, tr_set::MARK_RUNS, tr_set::INFO_ONCE, tr_set::PAGE_MEMO] {
             let x = h(tr_set::GIVEN | bit);
             assert!(!seen.contains(&x), "bit {bit}");
             seen.push(x);
@@ -11523,6 +11552,49 @@ pub(crate) mod tests {
             assert_eq!(out.warnings.iter().any(|w| w.contains("over a whole heap")), window, "named");
             assert_eq!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(_) | BindingKind::Address(_))), !window, "{:?}", out.bindings);
         }
+    }
+
+    /// With `page_memo` a heap window's reads remember the page they looked up (two u64 variables
+    /// of the invocation, a load of each and a store of each) and the module stays valid; the
+    /// spec's hash differs by the switch, so the two translations are kept apart.
+    #[test]
+    fn a_heap_windows_reads_remember_their_page() {
+        use std::hash::{Hash, Hasher};
+        // s_mov_b32 s4, s0; s_and_b32 s5, s1, 0xffff; s_or_b32 s5, s5, 0x140000 (stride 20);
+        // s_mov_b32 s6, -1; s_mov_b32 s7, 0x30005004; then buffer_load_dword v(2+j), v0, s[4:7], 0
+        // idxen offset:4j for j 0..5
+        let mut words = vec![0xbe840300, 0x8705ff01, 0xffff, 0x8805ff05, 0x14_0000, 0xbe8603ff, u32::MAX, 0xbe8703ff, 0x30005004];
+        for j in 0..5u32 {
+            words.extend([0xe0302000 | 4 * j, 0x8001_0000 | (2 + j) << 8]);
+        }
+        words.push(0xbf810000);
+        let code = crate::decode_program(&words).unwrap();
+        assert!(code[5..10].iter().all(|i| i.name() == Some("buffer_load_dword")), "{:?}", code.iter().map(|i| i.name()).collect::<Vec<_>>());
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        assert_eq!(plan.heap_windows, 1);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 2;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+        let fn_u64_vars = |set: u32| {
+            with_tr_set(set, || {
+                let out = translate(&code, &plan, &spec).unwrap();
+                spirv_val(&out.spirv).unwrap();
+                let m = rspirv::dr::load_words(&out.spirv).unwrap();
+                let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+                let p = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypePointer && i.operands[0] == Operand::StorageClass(StorageClass::Function) && Some(i.operands[1].unwrap_id_ref()) == u64t).and_then(|i| i.result_id);
+                m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.result_type.is_some() && i.result_type == p).count()
+            })
+        };
+        assert_eq!(fn_u64_vars(tr_set::GIVEN), 0);
+        assert_eq!(fn_u64_vars(tr_set::GIVEN | tr_set::PAGE_MEMO), 2);
+        let h = |set: u32| {
+            let mut s = spec.clone();
+            s.tr_set = set;
+            let mut x = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut x);
+            x.finish()
+        };
+        assert_ne!(h(tr_set::GIVEN), h(tr_set::GIVEN | tr_set::PAGE_MEMO));
     }
 
     /// A buffer whose V# comes from an array of structures (a light probe picked by a
