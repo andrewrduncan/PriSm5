@@ -394,26 +394,75 @@ fn memory_file_setup(f: &Path, size: u64) -> std::io::Result<u64> {
     Ok(cur)
 }
 
-/// Reads `size` bytes at `offset` of save data memory slot `slot` into guest `buf`.
+/// Why a read of `size` bytes at `offset` into a buffer at `buf` is refused before the buffer
+/// becomes a slice: no buffer, a negative offset, or a range no buffer or file could have
+/// (overflowing, or ending past a file's last offset, i64::MAX). A read past the slot's end is not refused: the part past it reads zeros, as it
+/// always did (a slot file set up shorter by an older version, or a title reading past the size
+/// it set up, keeps working).
+fn read_refused(buf: u64, size: u64, offset: i64) -> Option<String> {
+    if buf == 0 {
+        return Some("no buffer".into());
+    }
+    if offset < 0 {
+        return Some(format!("negative offset {offset:#x}"));
+    }
+    // (A file's offsets end at i64::MAX: a range ending past it is none.)
+    if size > isize::MAX as u64 || buf.checked_add(size).is_none() || (offset as u64).checked_add(size).is_none_or(|end| end > i64::MAX as u64) {
+        return Some(format!("{size:#x} bytes at {offset:#x} into {buf:#x} overflow"));
+    }
+    None
+}
+
+/// Reads `size` bytes at `offset` of the slot file `path` into `buf`, once the raw values are
+/// checked (`read_refused`): a bad range is refused before the buffer becomes a slice, and the
+/// buffer is left as it was (R3, 2026-12-23). `announce` comes before the buffer is first written
+/// (the host write's notice, `file_hooks::host_write`, held until the read is done); `read` fills
+/// the slice from the file (`kernel_read_at` for guest buffers). Past the slot's end: zeros, and
+/// a warning.
+///
+/// Safety: `buf` must be writable for `size` bytes.
+unsafe fn memory_read_from<G>(path: &Path, buf: *mut u8, size: u64, offset: i64, announce: impl FnOnce() -> G, read: impl FnOnce(&mut [u8], &std::fs::File) -> std::io::Result<usize>) -> Result<(), MemoryWriteError> {
+    let f = std::fs::File::open(path).map_err(MemoryWriteError::NotOpened)?;
+    if let Some(why) = read_refused(buf as u64, size, offset) {
+        return Err(MemoryWriteError::Refused(0, why));
+    }
+    let slot_size = f.metadata().map_err(MemoryWriteError::NotOpened)?.len();
+    if offset as u64 + size > slot_size {
+        crate::warn!("save data memory read of {size:#x} bytes at {offset:#x} passes the slot's {slot_size:#x}: the part past it reads zeros");
+    }
+    let _host = announce();
+    // (Checked above: no overflow; writable for `size` by the caller's word.)
+    let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
+    out.fill(0);
+    read(out, &f).map_err(|e| MemoryWriteError::Failed(0, e))?;
+    Ok(())
+}
+
+/// Reads `size` bytes at `offset` of save data memory slot `slot` into guest `buf`
+/// (`memory_read_from`).
 unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64) -> i32 {
     use crate::platform::files::FileExt;
     let path = memory_slot_file(user, slot);
-    let f = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::warn!("save data memory read (user {user} slot {slot}, {size:#x} at {offset:#x}): {} not opened: {e} -> not found", path.display());
-            return ERR_NOT_FOUND;
-        }
+    let announce = || crate::platform::file_hooks::host_write(buf as u64, size);
+    let read = |out: &mut [u8], f: &std::fs::File| {
+        let what = |done| format!("save data memory read [{:#x}+{size:#x}] into {:#x}", offset as u64 + done, buf as u64 + done);
+        crate::mem::file_read_at(&what, out, offset as u64, |b, at| f.seek_read(b, at))
     };
-    let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
-    let _w = crate::platform::file_hooks::host_write(buf as u64, size);
-    out.fill(0);
-    let what = |done| format!("save data memory read [{:#x}+{size:#x}] into {:#x}", offset as u64 + done, buf as u64 + done);
-    if let Err(e) = crate::mem::kernel_read_at(&what, out, offset as u64, |buf, at| f.seek_read(buf, at)) {
-        crate::warn!("save data memory read failed: {e}");
-        return ERR_INTERNAL;
+    match unsafe { memory_read_from(&path, buf, size, offset, announce, read) } {
+        Ok(()) => 0,
+        Err(MemoryWriteError::NotOpened(e)) => {
+            crate::warn!("save data memory read (user {user} slot {slot}, {size:#x} at {offset:#x}): {} not opened: {e} -> not found", path.display());
+            ERR_NOT_FOUND
+        }
+        Err(MemoryWriteError::Refused(_, why)) => {
+            crate::warn!("save data memory read (user {user} slot {slot}): {why}: parameter error, nothing read");
+            ERR_PARAMETER
+        }
+        Err(MemoryWriteError::Failed(_, e)) => {
+            crate::warn!("save data memory read (user {user} slot {slot}, {size:#x} at {offset:#x}) failed: {e}");
+            ERR_INTERNAL
+        }
     }
-    0
 }
 
 /// Writes all of `bytes` at `offset` through `write` (a positioned write that may take fewer
@@ -1593,6 +1642,41 @@ mod tests {
         let after = std::fs::read(&f).unwrap();
         assert_eq!((after.len(), after[0], after[0x10], after[0xe0], after[0xff]), (0x100, 0xaa, 0, 0xbb, 0xbb));
         assert!(matches!(unsafe { memory_write_all(&base.join("none.dat"), &[(a.0, a.1, 0)], direct) }, Err(MemoryWriteError::NotOpened(_))));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A read with no buffer, a negative offset or an overflowing range is refused and the buffer
+    /// left alone; one past the slot's end reads what is there and zeros after it (older, shorter
+    /// slot files); a good one is read; the host write is announced before the buffer is written.
+    #[test]
+    fn save_data_memory_read_ranges() {
+        use crate::platform::files::FileExt;
+        let base = std::env::temp_dir().join(format!("dsport-sdmemory-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let f = base.join("memory.dat");
+        memory_file_setup(&f, 0x100).unwrap();
+        let mut bytes = std::fs::read(&f).unwrap();
+        bytes[0xf0..].fill(0x5a);
+        std::fs::write(&f, &bytes).unwrap();
+        let mut buf = [0xeeu8; 0x20];
+        let read = |off: u64| move |out: &mut [u8], file: &std::fs::File| file.seek_read(out, off);
+        for (size, offset) in [(0x10u64, -1i64), (1u64 << 63, 0), (0x10, i64::MAX)] {
+            let r = unsafe { memory_read_from(&f, buf.as_mut_ptr(), size, offset, || (), read(offset.max(0) as u64)) };
+            assert!(matches!(r, Err(MemoryWriteError::Refused(0, _))), "{size:#x} at {offset:#x}: {r:?}");
+            assert_eq!(buf, [0xee; 0x20], "untouched");
+        }
+        assert!(read_refused(0, 0x10, 0).is_some(), "no buffer");
+        assert!(read_refused(0x1000, 0x10, i64::MAX - 0x10).is_none() && read_refused(0x1000, 0x11, i64::MAX - 0x10).is_some(), "an end past i64::MAX");
+        unsafe { memory_read_from(&f, buf.as_mut_ptr(), 0x10, 0xf0, || (), read(0xf0)) }.unwrap();
+        assert_eq!((&buf[..0x10], &buf[0x10..]), (&[0x5a; 0x10][..], &[0xee; 0x10][..]));
+        // Past the end (a slot set up shorter): what is there, then zeros; announced first.
+        let announced = std::cell::Cell::new(false);
+        let filled_after = |out: &mut [u8], file: &std::fs::File| {
+            assert!(announced.get() && out.iter().all(|&b| b == 0), "announced before the buffer was written");
+            file.seek_read(out, 0xf0)
+        };
+        unsafe { memory_read_from(&f, buf.as_mut_ptr(), 0x20, 0xf0, || announced.set(true), filled_after) }.unwrap();
+        assert_eq!((&buf[..0x10], &buf[0x10..]), (&[0x5a; 0x10][..], &[0; 0x10][..]));
         let _ = std::fs::remove_dir_all(&base);
     }
 

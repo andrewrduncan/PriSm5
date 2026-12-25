@@ -2022,10 +2022,21 @@ impl Ctx {
     /// (`sim_alloc_fails`, noted as a failure). Other heaps' types are never refused here.
     #[track_caller]
     pub fn refuse_alloc(&self, ty: u32, size: u64, class: limit::Class) -> bool {
+        self.refuse_alloc_keeping(ty, size, class, false)
+    }
+
+    /// `refuse_alloc`; `keeps`: for an image that keeps video memory past this process's budget,
+    /// refused by a failure's window only (`windows_refuse`).
+    #[track_caller]
+    pub fn refuse_alloc_keeping(&self, ty: u32, size: u64, class: limit::Class, keeps: bool) -> bool {
         if !self.in_main_heap(ty) {
             return false;
         }
-        if gate_refuses(size, class) {
+        let refused = if keeps { windows_refuse(&FAILURE_GATE, &BUDGET_GATE, gate_clock_ms(), size, true, || false) } else { gate_refuses(size, class) };
+        if refused {
+            if keeps {
+                GATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return true;
         }
         if self.sim_alloc_fails(ty, size) {
@@ -2340,7 +2351,7 @@ pub fn mem_owners_line() -> String {
         let wait = crate::sections::giving_back();
         let hl = hostmem::dmabuf::HOLE_STATS.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
         let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2])
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2]) + &crate::sections::ahead::again_status()
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();
@@ -2780,16 +2791,41 @@ fn gate_clock_ms() -> u64 {
 /// Whether a refusal window refuses a video-memory request of `size` bytes now (counted): the one
 /// after a failure, or the budget's for a request that would pass the budget too.
 pub fn gate_refuses(size: u64, class: limit::Class) -> bool {
-    let refused = FAILURE_GATE.refuses(size) || (BUDGET_GATE.refuses(size) && CTX.get().is_some_and(|c| c.over_budget(size, class)));
+    let now = gate_clock_ms();
+    let refused = windows_refuse(&FAILURE_GATE, &BUDGET_GATE, now, size, false, || CTX.get().is_some_and(|c| c.over_budget(size, class)));
     if refused {
         GATE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     refused
 }
 
+/// The refusal windows' rule for a request of `size` at `now`: a failure's window refuses it; the
+/// budget's only what would pass the budget itself (`over`), and never a request that `keeps` video
+/// memory past the budget (an image `images::past_budget_to_system` keeps there: the window its own
+/// `Ctx::past_budget` had just opened refused every one, and it went to system memory for good).
+fn windows_refuse(failure: &Gate, budget: &Gate, now: u64, size: u64, keeps: bool, over: impl FnOnce() -> bool) -> bool {
+    failure.refuses_at(now, size) || (!keeps && budget.refuses_at(now, size) && over())
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    /// A request past the budget opens the budget's window with its own size: an image that keeps
+    /// video memory past the budget is not refused by it, others that pass the budget are; a
+    /// failure's window refuses both (from 2e2d4c97d).
+    #[test]
+    fn an_image_that_keeps_video_memory_is_not_refused_for_the_budget() {
+        let (failure, budget) = (Gate::new(), Gate::new());
+        let (size, now) = (32u64 << 20, 1000);
+        budget.open_at(now, size);
+        assert!(windows_refuse(&failure, &budget, now, size, false, || true));
+        assert!(!windows_refuse(&failure, &budget, now, size, true, || panic!("not asked for one that keeps")));
+        assert!(!windows_refuse(&failure, &budget, now, size, false, || false), "it fits");
+        failure.open_at(now, size);
+        assert!(windows_refuse(&failure, &budget, now, size, true, || true));
+        assert!(!windows_refuse(&failure, &budget, now + GATE_MS, size, true, || true), "over");
+    }
 
     /// A request that fits is not refused for one that did not: a 64 MiB block past the budget
     /// (18,266 of them in one race on a 16 GB card, 2026-12-23) left 4K images of 32 MiB without
@@ -3415,8 +3451,15 @@ impl Ctx {
     /// `alloc` for a request of `class` (`limit`).
     #[track_caller]
     pub fn alloc_as(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, class: limit::Class) -> Result<vk::DeviceMemory, String> {
+        self.alloc_as_keeping(req, want, class, false)
+    }
+
+    /// `alloc_as`; `keeps`: an image that keeps video memory past this process's budget, refused
+    /// only within a failure's window (`Ctx::refuse_alloc_keeping`).
+    #[track_caller]
+    pub fn alloc_as_keeping(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, class: limit::Class, keeps: bool) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
-        if self.refuse_alloc(ty, req.size, class) {
+        if self.refuse_alloc_keeping(ty, req.size, class, keeps) {
             return Err(format!("vkAllocateMemory({}): {SIM_OOM} (refused: video memory ran out in the last {GATE_MS} ms, or DS_SIM_VRAM_MIB)", req.size));
         }
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);

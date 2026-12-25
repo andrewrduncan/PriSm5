@@ -158,6 +158,9 @@ pub fn dmem_allocated(start: u64, len: u64) {
     }
     #[cfg(target_os = "linux")]
     st.in_use(Sec::Dmem, start, start + len);
+    // (Given back since it was made ahead: made ahead again, `ahead::Again`.)
+    #[cfg(target_os = "linux")]
+    ahead::allocated(start, start + len);
 }
 
 /// Direct memory [start, start+len) was released by the title and nothing maps it any more: its
@@ -167,6 +170,9 @@ pub fn dmem_released(start: u64, len: u64) {
     if let Some(st) = STATE.lock().as_mut() {
         rs_add(&mut st.released[0], start, start + len);
     }
+    // (Queued to be made again: not any more, `ahead::Again`.)
+    #[cfg(target_os = "linux")]
+    ahead::released(start, start + len);
     let _ = (start, len);
 }
 
@@ -307,6 +313,9 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
                 }
                 done += e - a;
                 GIVEN_BACK[i].fetch_add(e - a, Ordering::Relaxed);
+                if i == 0 {
+                    ahead::given_back(a, e);
+                }
             }
         }
     }
@@ -856,6 +865,96 @@ pub mod ahead {
     static TOP: AtomicU64 = AtomicU64::new(0);
     static WAKE: (parking_lot::Mutex<()>, parking_lot::Condvar) = (parking_lot::Mutex::new(()), parking_lot::Condvar::new());
 
+    /// Direct memory given back to the system (`give_back`) after the helper made it, made ahead
+    /// again once the title allocates it again (f00ecca7d's point on main's design: before, the
+    /// helper never went back below what it had made, and every page of a range released and
+    /// allocated again, at a level load, was made at its first use).
+    #[derive(Default)]
+    pub(super) struct Again {
+        /// Given back and not allocated since.
+        punched: std::collections::BTreeMap<u64, u64>,
+        /// Allocated again, to be made, the first allocated first.
+        queue: std::collections::VecDeque<(u64, u64)>,
+    }
+
+    impl Again {
+        pub(super) fn given_back(&mut self, a: u64, e: u64) {
+            super::rs_add(&mut self.punched, a, e);
+        }
+
+        /// [a, e) is allocated again: whether any of it was given back (and is queued now).
+        pub(super) fn allocated(&mut self, a: u64, e: u64) -> bool {
+            let parts = super::rs_take(&mut self.punched, a, e);
+            let any = !parts.is_empty();
+            self.queue.extend(parts);
+            any
+        }
+
+        /// The title released [a, e) again before it was made: it leaves the queue, and is given
+        /// back still (made again once allocated again).
+        pub(super) fn released(&mut self, a: u64, e: u64) {
+            let mut left = std::collections::VecDeque::new();
+            for (s, t) in std::mem::take(&mut self.queue) {
+                for r in [(s, t.min(a)), (s.max(e), t)] {
+                    if r.0 < r.1 {
+                        left.push_back(r);
+                    }
+                }
+                let (x, y) = (s.max(a), t.min(e));
+                if x < y {
+                    super::rs_add(&mut self.punched, x, y);
+                }
+            }
+            self.queue = left;
+        }
+
+        /// The next piece to make, at most `STEP` bytes.
+        pub(super) fn next(&mut self) -> Option<(u64, u64)> {
+            let (a, e) = self.queue.pop_front()?;
+            if e - a > STEP {
+                self.queue.push_front((a + STEP, e));
+            }
+            Some((a, e.min(a + STEP)))
+        }
+    }
+
+    static AGAIN: parking_lot::Mutex<Again> = parking_lot::Mutex::new(Again { punched: std::collections::BTreeMap::new(), queue: std::collections::VecDeque::new() });
+    /// Whether the helper runs (nothing is kept for it otherwise).
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// [bytes made again after being given back, pieces left to their first use for want of memory].
+    static AGAIN_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// `give_back` let go of direct memory [a, e).
+    pub(super) fn given_back(a: u64, e: u64) {
+        if ON.load(Relaxed) {
+            AGAIN.lock().given_back(a, e);
+        }
+    }
+
+    /// The title released direct memory [a, e).
+    pub(super) fn released(a: u64, e: u64) {
+        if ON.load(Relaxed) {
+            AGAIN.lock().released(a, e);
+        }
+    }
+
+    /// The title allocated direct memory [a, e).
+    pub(super) fn allocated(a: u64, e: u64) {
+        if ON.load(Relaxed) && AGAIN.lock().allocated(a, e) {
+            let _g = WAKE.0.lock();
+            WAKE.1.notify_one();
+        }
+    }
+
+    /// Status: direct memory made ahead again after it was given back (empty when none).
+    pub fn again_status() -> String {
+        let [n, short] = AGAIN_MADE.each_ref().map(|x| x.load(Relaxed));
+        if n + short == 0 {
+            return String::new();
+        }
+        format!("; direct memory given back and allocated again, made ahead again: {} MiB, {short} pieces left to their first use for want of memory", n >> 20)
+    }
+
     /// Up to where pages are to exist with the highest mapping ending at `top`.
     pub(super) fn target(top: u64, ahead: u64, size: u64) -> u64 {
         if top == 0 || ahead == 0 { 0 } else { (top + ahead).next_multiple_of(STEP).min(size) }
@@ -869,8 +968,8 @@ pub mod ahead {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
-            if ahead > 0 {
-                let _ = std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead, warn));
+            if ahead > 0 && std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead, warn)).is_ok() {
+                ON.store(true, Relaxed);
             }
         });
         let _g = WAKE.0.lock();
@@ -898,10 +997,33 @@ pub mod ahead {
         let size = crate::guestmem::DMEM_SIZE;
         let mut done = 0u64;
         loop {
+            // (Given back and allocated again first: the title is about to use it.)
+            let again = AGAIN.lock().next();
+            if let Some((a, e)) = again {
+                if available() < SPARE + STEP {
+                    AGAIN_MADE[1].fetch_add(1, Relaxed);
+                    continue;
+                }
+                // (Pages that exist keep their bytes.)
+                let made = loop {
+                    if unsafe { libc::fallocate(fd, 0, a as libc::off_t, (e - a) as libc::off_t) } == 0 {
+                        break true;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        warn(&format!("mem: direct memory not made ahead again: {err}"));
+                        break false;
+                    }
+                };
+                if made {
+                    AGAIN_MADE[0].fetch_add(e - a, Relaxed);
+                }
+                continue;
+            }
             let want = target(TOP.load(Relaxed), ahead, size);
             if done >= want {
                 let mut g = WAKE.0.lock();
-                if done >= target(TOP.load(Relaxed), ahead, size) {
+                if done >= target(TOP.load(Relaxed), ahead, size) && AGAIN.lock().queue.is_empty() {
                     WAKE.1.wait(&mut g);
                 }
                 continue;
@@ -926,6 +1048,33 @@ pub mod ahead {
 
     #[cfg(test)]
     mod tests {
+        /// What was given back is made again once allocated again, only that part, in steps;
+        /// what was never given back, or was allocated again already, is not.
+        #[test]
+        fn given_back_memory_is_made_again_once_allocated_again() {
+            use super::{Again, STEP};
+            let mut r = Again::default();
+            r.given_back(0, 3 * STEP);
+            assert!(!r.allocated(4 * STEP, 5 * STEP), "never given back");
+            assert!(r.allocated(STEP, 3 * STEP));
+            assert_eq!(r.next(), Some((STEP, 2 * STEP)));
+            assert_eq!(r.next(), Some((2 * STEP, 3 * STEP)));
+            assert_eq!(r.next(), None);
+            assert!(!r.allocated(STEP, 2 * STEP), "allocated again already");
+            assert!(r.allocated(0, 3 * STEP), "the part still given back");
+            assert_eq!(r.next(), Some((0, STEP)));
+            assert_eq!(r.next(), None);
+            // Released again before it was made: out of the queue, made once allocated again.
+            r.given_back(4 * STEP, 7 * STEP);
+            assert!(r.allocated(4 * STEP, 7 * STEP));
+            r.released(5 * STEP, 6 * STEP);
+            assert_eq!(r.next(), Some((4 * STEP, 5 * STEP)));
+            assert_eq!(r.next(), Some((6 * STEP, 7 * STEP)));
+            assert_eq!(r.next(), None);
+            assert!(r.allocated(5 * STEP, 6 * STEP), "still given back");
+            assert_eq!(r.next(), Some((5 * STEP, 6 * STEP)));
+        }
+
         #[test]
         fn pages_are_made_a_stretch_past_the_highest_mapping() {
             use super::{STEP, target};
@@ -1089,9 +1238,14 @@ pub fn unmap_view(va: u64) -> Result<(), String> {
 /// Maps the alias of the guest mapping [va, va+n) (`sec` at `off`) in the
 /// first slot whose range is free, preferring a slot whose alias views
 /// adjoin it (one import may then span both: a binding over two mappings
-/// whose aliases lie in different slots cannot be imported). Returns the
-/// slot.
+/// whose aliases lie in different slots cannot be imported). An alias left
+/// there for an import (`alias_unref`) that maps the very same pages serves
+/// the new mapping too: a title that unmaps and maps one heap again and again
+/// then needs no further slot. Returns the slot.
 pub fn map_alias(va: u64, n: u64, sec: Sec, off: u64, hooks: SectionHooks) -> Result<u8, String> {
+    if let Some(slot) = take_back_alias(va, n, sec, off) {
+        return Ok(slot);
+    }
     let adjoins = |slot: u8| {
         STATE.lock().as_ref().is_some_and(|s| {
             s.aliases.range(..(slot, va)).next_back().is_some_and(|(&(sl, st), a)| sl == slot && st + a.size == va) || s.aliases.contains_key(&(slot, va + n))
@@ -1105,6 +1259,21 @@ pub fn map_alias(va: u64, n: u64, sec: Sec, off: u64, hooks: SectionHooks) -> Re
         }
     }
     Err(format!("no free alias slot for {va:#x}+{n:#x}"))
+}
+
+/// References again an alias view of exactly guest [va, va+n) without a reference, still mapped
+/// for an import, that maps `sec` at `off`. (Under the list's lock: one that `retry_deferred`
+/// has taken to look at is not in it, and is left alone.)
+fn take_back_alias(va: u64, n: u64, sec: Sec, off: u64) -> Option<u8> {
+    let mut deferred = DEFERRED.lock();
+    let mut g = STATE.lock();
+    let s = g.as_mut()?;
+    let i = deferred.iter().position(|&key| {
+        key.1 == va && s.aliases.get(&key).is_some_and(|a| a.refs == 0 && a.size == n && a.sec == sec && a.off == off)
+    })?;
+    let key = deferred.swap_remove(i);
+    s.aliases.get_mut(&key)?.refs = n;
+    Some(key.0)
 }
 
 /// Maps the alias of guest [va, va+n) (`sec` at `off`) in `slot`, when no
@@ -1287,6 +1456,25 @@ mod tests {
         anon_free(a, k);
         anon_free(b, 2 * k);
         assert_eq!(anon_alloc(64 << 20), Some(0));
+        // An alias an import still holds serves the same pages mapped there again; other pages,
+        // or a second mapping of them, need a slot of their own, and it goes once no import is left.
+        let at = base + (5 << 20);
+        let held = |_, _, _| true;
+        let first = map_alias(at, k, Sec::Dmem, 0, test_hooks()).unwrap();
+        for _ in 0..2 * ALIAS_SLOTS_MAX {
+            alias_unref(at, k, first, held);
+            assert_eq!(map_alias(at, k, Sec::Dmem, 0, test_hooks()), Ok(first));
+        }
+        assert_ne!(map_alias(at, k, Sec::Dmem, 0, test_hooks()), Ok(first), "referenced");
+        alias_unref(at, k, first, held);
+        assert_ne!(map_alias(at, k, Sec::Dmem, k, test_hooks()), Ok(first), "other pages");
+        retry_deferred(held);
+        assert!(!alias_free(at, k, first));
+        assert_eq!(map_alias(at, k, Sec::Dmem, 0, test_hooks()), Ok(first));
+        retry_deferred(|_, _, _| false);
+        assert!(!alias_free(at, k, first), "referenced again, so not let go");
+        alias_unref(at, k, first, |_, _, _| false);
+        assert!(alias_free(at, k, first));
         // A new view of anonymous offsets freed after use reads zeros.
         let at = base + (2 << 20);
         map_new_view(at, 4 * k, Sec::Anon, 0, PAGE_READWRITE, test_hooks()).unwrap();

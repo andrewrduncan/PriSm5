@@ -1416,48 +1416,32 @@ pub fn key_hit(t: &Tsharp, storage: bool) -> Option<Option<ImageKey>> {
     r
 }
 
-/// Whether a stage makes the import windows of the new large textures it binds before it takes
-/// the image cache's lock (`preimport`; `DS_TEX_PREIMPORT=0`: inside it, at their upload).
-fn preimport_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_TEX_PREIMPORT").map_or(true, |v| v.trim() != "0"))
+/// Import windows made for texture uploads that took 0.1 ms or longer, [before the image cache's
+/// lock, under it]: [windows, ns, the longest ns].
+static WINDOWS_MADE: [[std::sync::atomic::AtomicU64; 3]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 2];
+
+/// `exec::import_window` for a texture upload, counted in [`WINDOWS_MADE`].
+fn window_timed(base: u64, size: u64, ahead: bool) -> Option<(hal::Buffer, u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    let r = super::exec::import_window(base, size);
+    let ns = t0.elapsed().as_nanos() as u64;
+    if ns >= 100_000 {
+        let c = &WINDOWS_MADE[usize::from(!ahead)];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(ns, Relaxed);
+        c[2].fetch_max(ns, Relaxed);
+    }
+    r
 }
 
-/// Before a stage's lock for its images (`Exec::bind_stage`): a texture this thread has not
-/// bound since its memo was last cleared (`key_hit`), large enough to be detiled on the GPU
-/// (`choose_2d`: `tune gpu_detile` MiB, a host layout the same and a swizzle pattern), has the
-/// import windows over its bytes made now (`exec::import_window`, cached for every thread), so
-/// that its first upload under the lock finds them. At the office (cw2, 2026-12-20) 4096x4096
-/// BC1 first uploads held the lock 9-27 ms each, 7-24 ms of it in those imports, 13 ms a flip,
-/// while the other recorders, the remap uploaders and the texture scrubber waited for it
-/// (30 ms a flip). The upload itself is unchanged: it asks for the same windows.
-pub fn preimport(t: &Tsharp) {
-    let wb = super::exec::window_bytes();
-    let threshold = super::tune::gpu_detile();
-    if threshold == 0 || !preimport_on() || t.base == 0 {
-        return;
-    }
-    if tls(|m| m.keys.get(&(memo_raw(t), false)).is_some_and(|e| e.1 == GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire) && e.2 == base_gen(t.base).load(std::sync::atomic::Ordering::Acquire))) {
-        return;
-    }
-    let Some(key) = Images::key_of(t) else { return };
-    if key.ty3d || !host_bits_same(t.format) {
-        return;
-    }
-    let Some(el) = elem_log2(t.format) else { return };
-    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return };
-    let size = lay.size(key.layers);
-    if size < threshold << 20 || tiling::pattern(lay.sw, lay.elem_log2).is_none() || !super::cp::guest_readable(t.base, 1) {
-        return;
-    }
-    let (mut x, end) = (t.base, t.base.saturating_add(size));
-    while x < end {
-        let e = ((x & !(wb - 1)) + wb).min(end);
-        match super::exec::import_window(x, e - x) {
-            Some((_, ws, we)) if ws <= x && e <= we => x = we.min(end),
-            _ => break,
-        }
-    }
+/// The status line of [`WINDOWS_MADE`].
+fn windows_made_line() -> String {
+    let part = |i: usize| {
+        let [n, ns, most] = [0, 1, 2].map(|k| WINDOWS_MADE[i][k].load(std::sync::atomic::Ordering::Relaxed));
+        format!("{n} ({:.1} ms, the longest {:.1})", ns as f64 / 1e6, most as f64 / 1e6)
+    };
+    format!("    import windows for texture uploads of 0.1 ms or longer: before the image cache's lock {}, under it {}\n", part(0), part(1))
 }
 
 /// `Images::target`, from this thread's memo when it holds.
@@ -6144,6 +6128,8 @@ impl StageMem {
 struct Held {
     dev: Vec<(hal::Buffer, hal::Memory, u64)>,
     copy_cmd: Option<hal::CmdBuffer>,
+    /// The staging its bytes were copied into (`place_large`).
+    stage: Option<StageMem>,
 }
 
 impl Held {
@@ -6802,13 +6788,13 @@ pub fn zero_census_line() -> String {
     format!("    re-uploaded parts by cause (`DS_ZERO_CENSUS`): {}\n", parts.join("; "))
 }
 
-/// `DS_GPU_DETILE_CHECK=1`: every upload detiled on the GPU reads back the
+/// `DS_GPU_DETILE_CHECK=1` (or 4 added to `tune tex_large`): every upload detiled on the GPU reads back the
 /// tiled bytes it copied and the rows it made; the CPU's detiling of that
 /// copy must give the same rows, (mip, layer) by (mip, layer), and guest
 /// bytes that differ from the copy changed during the upload.
 fn gpu_detile_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_GPU_DETILE_CHECK").ok().as_deref() == Some("1"))
+    super::tune::tex_large_check() || *ON.get_or_init(|| std::env::var("DS_GPU_DETILE_CHECK").ok().as_deref() == Some("1"))
 }
 
 /// Video-memory buffers kept for GPU detiling (tiled bytes, packed rows) up
@@ -10420,6 +10406,48 @@ pub fn holds_part() -> String {
     format!("; image cache held 200 us or more (`DS_IMAGE_HOLDS`): {}; waited for by: {}; waits by site: {}; long holds by site: {}; image_for's steps: {}", parts.join(", "), waits.join(", "), wsites.join(", "), sites.join(", "), steps.join(", "))
 }
 
+/// Which import windows a choice for the GPU takes: made where there are none, or only those that
+/// are there (the rest is the caller's: `place_large`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Windows {
+    /// (True: the image cache's lock is not held.)
+    Made(bool),
+    Listed,
+}
+
+/// Where an upload on the GPU reads guest [from, to): `buf` at `at`.
+#[derive(Clone, Copy)]
+struct Source {
+    from: u64,
+    to: u64,
+    buf: hal::Buffer,
+    at: u64,
+}
+
+impl From<&(u64, u64, hal::Buffer)> for Source {
+    fn from(&(from, to, buf): &(u64, u64, hal::Buffer)) -> Source {
+        Source { from, to, buf, at: 0 }
+    }
+}
+
+/// The parts of the guest ranges `read` (address, bytes) that none of `windows` (start, end) holds.
+fn gaps(read: impl IntoIterator<Item = (u64, u64)>, windows: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for (a, n) in read {
+        let (mut x, end) = (a, a + n);
+        while x < end {
+            if let Some(w) = windows.iter().find(|w| w.0 <= x && x < w.1) {
+                x = w.1.min(end);
+                continue;
+            }
+            let e = windows.iter().filter(|w| w.0 > x).map(|w| w.0).min().unwrap_or(end).min(end);
+            out.push((x, e - x));
+            x = e;
+        }
+    }
+    out
+}
+
 /// A 2D texture upload's (mip, layer)s to upload, read from guest memory
 /// under the guest-reader lock (`readers`, held until they are detiled), and
 /// where each goes in the staging buffer (`choose_2d`).
@@ -10455,6 +10483,8 @@ struct Chosen {
     /// When the choice began, and its wait for front end 4's held pages (`c4_release_sync`).
     t_start: std::time::Instant,
     c4_ms: f64,
+    /// The mappings' generation its windows and parts were chosen at.
+    maps: u64,
 }
 
 enum Chose {
@@ -10756,10 +10786,10 @@ static REMAP_PART_QUERIES_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// Chooses what an upload of a 2D texture reads (`Images::upload_parts`'
 /// first half, without the cache: under its lock for its own uploads, after
 /// it for re-uploads left by `refresh`): `first` (no image yet), `region`
-/// (its write tracking), GPU detiling allowed (`allow_gpu`); the cache's
+/// (its write tracking), GPU detiling allowed (`allow_gpu`: and which import windows); the cache's
 /// messages go to `notes`.
 #[allow(clippy::too_many_arguments)]
-fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, first: bool, region: Option<u32>, allow_gpu: bool, keep: &[(u32, u32, u64)], notes: &mut Vec<String>) -> Result<Chose, String> {
+fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, first: bool, region: Option<u32>, allow_gpu: Option<Windows>, keep: &[(u32, u32, u64)], notes: &mut Vec<String>) -> Result<Chose, String> {
     let t_start = std::time::Instant::now();
     let precise = super::tune::upload_parts() && !first && !all && only.is_some();
     let el = elem_log2(t.format).ok_or("unknown element size")?;
@@ -10778,7 +10808,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     // GPU detiling for textures of at least `tune gpu_detile` MiB.
     // (Not for layouts the host holds rotated: `HostLayout::rotate`, converted on the CPU.)
     // (Not for layouts without a swizzle pattern: linear rows, copied on the CPU.)
-    let gpu = allow_gpu
+    let gpu = allow_gpu.is_some()
         && host_bits_same(t.format)
         && tiling::pattern(lay.sw, lay.elem_log2).is_some()
         && match super::tune::gpu_detile() {
@@ -10935,11 +10965,13 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
                     continue;
                 }
                 let e = ((x & !(super::exec::window_bytes() - 1)) + super::exec::window_bytes()).min(end);
-                match super::exec::import_window(x, e - x) {
+                let listed = matches!(allow_gpu, Some(Windows::Listed));
+                match if listed { super::exec::import_window_listed(x, e - x) } else { window_timed(x, e - x, matches!(allow_gpu, Some(Windows::Made(true)))) } {
                     Some((b, ws, we)) if ws <= x && e <= we => {
                         windows.push((ws, we, b));
                         x = we.min(end);
                     }
+                    _ if listed => x = e,
                     _ => break,
                 }
             }
@@ -11167,7 +11199,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     let zero_len = zeroed.iter().map(|z| z.2).max().unwrap_or(0);
     let (detiled, zero_off) = (total, total);
     total += zero_len;
-    Ok(Chose::Parts(Chosen { lay, layers, elem, block, size, precise, held, gpu, windows, readers, sums_on, sums, end, regions, zeroed, parts, total, zero_len, zero_off, detiled, skipped, parts_done, parts_left, t_detile, t_table, t_locked, t_chosen, take_ms, t_start, c4_ms }))
+    Ok(Chose::Parts(Chosen { lay, layers, elem, block, size, precise, held, gpu, windows, readers, sums_on, sums, end, regions, zeroed, parts, total, zero_len, zero_off, detiled, skipped, parts_done, parts_left, t_detile, t_table, t_locked, t_chosen, take_ms, t_start, c4_ms, maps: g0 }))
 }
 
 /// What detiling (mip, layer)s of a 2D (array) texture on the GPU takes, wherever their tiled
@@ -11617,6 +11649,8 @@ struct RefreshJob {
     first: bool,
     /// The image's `gpu_parts` when the job was made.
     keep: Vec<(u32, u32, u64)>,
+    /// Detiled on the GPU (`large_later`, `place_large`).
+    large: bool,
 }
 
 /// Set once a deferred re-upload is recorded or dropped: threads that bound
@@ -11879,6 +11913,22 @@ fn reupload_on_cpu(key: &ImageKey, t: &Tsharp) -> bool {
     }
 }
 
+/// Whether a texture large enough to be detiled on the GPU is left for after the lock too
+/// (`place_large`; `tune tex_large` 0: uploaded under it): its import windows, the comparison of
+/// its parts and their sums took 2-19 ms under the lock while every other recorder waited
+/// (2026-12-25); only its copies and dispatch need the cache. Volumes and 96-bit texels have
+/// uploads of their own and stay under it.
+fn large_later(key: &ImageKey, t: &Tsharp) -> bool {
+    super::tune::tex_large() != 0
+        && !key.ty3d
+        && !is_rgb32(t.format)
+        && super::tune::upload_batch()
+        && host_bits_same(t.format)
+        && elem_log2(t.format)
+            .and_then(|el| tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)))
+            .is_some_and(|lay| tiling::pattern(lay.sw, lay.elem_log2).is_some() && super::tune::gpu_detile() != 0 && lay.size(key.layers) >= super::tune::gpu_detile() << 20)
+}
+
 /// Lets this thread's texture refreshes leave their re-uploads to
 /// `finish_refreshes` (`Exec::bind_stage`, around its lock for a stage's
 /// images).
@@ -12035,7 +12085,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     }
     step_ends(std::time::Instant::now(), "waiting for the image cache");
     REUPLOAD_CAUSE.with(|c| c.set(job.cause));
-    let prepared = prepare_reupload(&job);
+    let placed = if job.large { place_large(&job) } else { None };
+    let prepared = placed.unwrap_or_else(|| {
+        // (The marks of its writes were taken with the first choice: all of it.)
+        job.all |= job.large;
+        prepare_reupload(&job)
+    });
     step_ends(std::time::Instant::now(), "the end of the preparation");
     REUPLOAD_CAUSE.with(|c| c.set(0));
     // Hashed once the bytes were read, outside the guest-reader lock (their
@@ -12085,12 +12140,231 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     r
 }
 
+/// Waits, without the image cache's lock, until the uploads in flight leave room for one more of
+/// `bytes`: `submit_held` waits for the card under it (17-29 ms each while a level loaded, every
+/// recorder behind it). At most 1 s; then `submit_held` waits as before.
+fn wait_for_room(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    let mut waited = false;
+    while !with(|im| im.room_for(bytes)) && t0.elapsed().as_millis() < 1000 {
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    if waited {
+        let ns = t0.elapsed().as_nanos() as u64;
+        ROOM_WAITS[0].fetch_add(1, Relaxed);
+        ROOM_WAITS[1].fetch_add(ns, Relaxed);
+        ROOM_WAITS[2].fetch_max(ns, Relaxed);
+        super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("room for a large texture among the uploads in flight ({} MiB; not under the image cache's lock)", bytes >> 20));
+    }
+}
+
+/// `wait_for_room`: [waits, ns, the longest ns].
+static ROOM_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Large deferred uploads (`place_large`): [recorded, tried again as a mapping changed, left to the
+/// CPU, ns in all, ns of them under the cache's lock, the longest of those].
+static LARGE_LATER: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The status line of [`LARGE_LATER`].
+fn large_later_line() -> String {
+    let copied = [0, 1, 2, 3, 4].map(|i| COPIED_IN[i].load(std::sync::atomic::Ordering::Relaxed));
+    let room = [0, 1, 2].map(|i| ROOM_WAITS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let [n, again, cpu, all, locked, most] = [0, 1, 2, 3, 4, 5].map(|i| LARGE_LATER[i].load(std::sync::atomic::Ordering::Relaxed));
+    format!(
+        "    large textures uploaded after the image cache's lock: {n} ({:.1} ms, of them {:.1} under it, the longest {:.2}), {again} chosen again as a mapping changed, {cpu} left to the CPU; bytes in no import window copied into the staging {} times ({} MiB, {:.1} ms, the longest {:.1}), {} without room there; waits for room outside the lock {} ({:.1} ms, the longest {:.1})\n",
+        all as f64 / 1e6, locked as f64 / 1e6, most as f64 / 1e6, copied[0], copied[1] >> 20, copied[2] as f64 / 1e6, copied[3] as f64 / 1e6, copied[4], room[0], room[1] as f64 / 1e6, room[2] as f64 / 1e6
+    )
+}
+
+/// Large textures' bytes copied into the staging: [uploads, bytes, ns, the longest ns, without room].
+static COPIED_IN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The guest ranges `parts` copied into free room of the staging taken at the start
+/// (`stagesupply`), on the helper pool, and where each lies. None: nothing to copy, or no room
+/// now (never waited for, and no memory is taken for it). The caller holds the guest-reader lock
+/// and has checked that they are mapped.
+fn copy_in(parts: &[(u64, u64)]) -> Option<(Staging, Vec<Source>)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const PIECE: u64 = 512 << 10;
+    let total: u64 = parts.iter().map(|p| p.1).sum();
+    if total == 0 {
+        return None;
+    }
+    let room = if total <= stagesupply::PIECE { stagesupply::take(total) } else { None };
+    let Some((buf, mem, ptr, r)) = room else {
+        COPIED_IN[4].fetch_add(1, Relaxed);
+        return None;
+    };
+    let t0 = std::time::Instant::now();
+    let (first, mut at) = (r.at, 0u64);
+    let mut out = Vec::with_capacity(parts.len());
+    let mut pieces: Vec<(u64, u64, u64)> = Vec::new();
+    for &(a, n) in parts {
+        out.push(Source { from: a, to: a + n, buf, at: first + at });
+        pieces.extend((0..n).step_by(PIECE as usize).map(|o| (a + o, at + o, PIECE.min(n - o))));
+        at += n;
+    }
+    let dst = ptr as usize;
+    super::pool::for_each(pieces.len(), &|k| {
+        let (from, to, n) = pieces[k];
+        // (Each piece is its own range of the staging this upload took.)
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, (dst + to as usize) as *mut u8, n as usize) };
+    });
+    let ns = t0.elapsed().as_nanos() as u64;
+    COPIED_IN[0].fetch_add(1, Relaxed);
+    COPIED_IN[1].fetch_add(total, Relaxed);
+    COPIED_IN[2].fetch_add(ns, Relaxed);
+    COPIED_IN[3].fetch_max(ns, Relaxed);
+    Some((Staging { of: StageMem { buf, mem, range: Some(r) }, ptr, cap: r.size }, out))
+}
+
+/// A deferred upload detiled on the GPU (`RefreshJob::large`): its import windows, its parts and
+/// their sums without the cache, only its copies and dispatch recorded under the lock. None: the
+/// CPU's way (`prepare_reupload`), when mappings keep changing or the GPU's way fails.
+fn place_large(job: &RefreshJob) -> Option<Result<Prepared, String>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    let copy = super::tune::tex_large() >= 2 && stagesupply::any();
+    for again in [false, true] {
+        let mut notes = Vec::new();
+        let c = match choose_2d(job.key, &job.t, job.parts.as_deref(), job.all || again, job.first, Some(job.region), Some(if copy { Windows::Listed } else { Windows::Made(true) }), &job.keep, &mut notes) {
+            Ok(Chose::Done((_, size))) => return Some(Ok(Prepared { copy: None, size, notes })),
+            Ok(Chose::Parts(c)) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        if !c.gpu {
+            break;
+        }
+        let range = |mip: usize, layer: u32| part_range(&c.lay, c.elem, mip, layer);
+        let mut sums = c.sums;
+        // (A first upload's sums, for later partial ones, as `upload_inner` makes them.)
+        if c.held && c.sums_on && job.first {
+            let todo: Vec<(usize, u64, u64)> = c.parts.iter().map(|&(mip, layer, _, _)| {
+                let (s, n) = range(mip, layer);
+                (mip * c.layers as usize + layer as usize, job.t.base + s, n)
+            }).collect();
+            for (i, h) in hash_parts(&todo, super::pool::threads()) {
+                sums[i] = h;
+            }
+        }
+        // What no import window holds: copied into the staging, under the same readers' lock as
+        // the sums and after them (a write in between marks the texture, and the sum it is compared
+        // with then is that of older bytes: uploaded again). No room there: imported.
+        let mut windows = c.windows;
+        let mut staged: Option<(Staging, Vec<Source>)> = None;
+        let mut missing = Vec::new();
+        if copy && c.held {
+            let plan = match detile_plan(&c.lay, job.t.base, c.block, &c.parts, &c.zeroed, &range) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let held: Vec<(u64, u64)> = windows.iter().map(|w| (w.0, w.1)).collect();
+            missing = gaps(plan.tiled.iter().map(|&(g, n, _)| (g, n)), &held);
+            staged = copy_in(&missing);
+        }
+        // Mappings may change from here on: a thread waiting for the cache with the guest-reader
+        // lock held would stop the one that holds the cache and asks for it behind a decommit.
+        // They are checked again under the lock, in the order an upload there takes them: the
+        // windows first (making one takes the mapping table's lock), then the readers' lock.
+        drop(c.readers);
+        if !c.held {
+            LARGE_LATER[1].fetch_add(1, Relaxed);
+            continue;
+        }
+        if staged.is_none() {
+            let wb = super::exec::window_bytes();
+            for &(a, n) in &missing {
+                let (mut x, end) = (a, a + n);
+                while x < end {
+                    let e = ((x & !(wb - 1)) + wb).min(end);
+                    match window_timed(x, e - x, true) {
+                        Some((b, ws, we)) if ws <= x && e <= we => {
+                            windows.push((ws, we, b));
+                            x = we.min(end);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let stage = staged.as_ref().map(|s| s.0.of);
+        // (Its tiled bytes and its rows.)
+        wait_for_room(2 * c.parts.iter().map(|&(mip, layer, _, _)| range(mip, layer).1).sum::<u64>());
+        let done = with(|im| {
+            let t_locked = std::time::Instant::now();
+            // (Its image dropped or written by the GPU meanwhile: nothing to copy, `commit_refresh`.)
+            if !im.map.get(&job.key).is_some_and(|i| i.image == job.image && (job.first || !i.gpu_written)) {
+                return Some(Ok(false));
+            }
+            let mut sources = Vec::with_capacity(windows.len());
+            for &(ws, we, _) in &windows {
+                let (buf, from, to) = window_timed(ws, we - ws, false)?;
+                sources.push(Source { from, to, buf, at: 0 });
+            }
+            sources.extend(staged.iter().flat_map(|s| s.1.iter().copied()));
+            let _readers = crate::mem::guest_readers();
+            if !crate::mem::table_view_held(c.maps) && !crate::mem::table_view_held_for(c.maps, job.t.base, job.t.base + c.size) {
+                return None;
+            }
+            let r = im.upload_gpu(job.image, job.first, &c.lay, &job.t, c.block, &c.parts, &c.zeroed, &range, &sources, stage);
+            if r.is_ok() {
+                im.uploads += 1;
+            }
+            let ns = t_locked.elapsed().as_nanos() as u64;
+            LARGE_LATER[4].fetch_add(ns, Relaxed);
+            LARGE_LATER[5].fetch_max(ns, Relaxed);
+            Some(r.map(|bytes| {
+                DETILED.fetch_add(bytes, Relaxed);
+                true
+            }))
+        });
+        // (Recorded: the staging goes back once the card is done with it.)
+        if let (Some(s), false) = (stage, matches!(done, Some(Ok(true)))) {
+            staging_free(s);
+        }
+        match done {
+            None => {
+                LARGE_LATER[1].fetch_add(1, Relaxed);
+                continue;
+            }
+            Some(Err(e)) => {
+                if GPU_DETILE[4].fetch_add(1, Relaxed) < 8 {
+                    crate::warn!("images: texture {:#x} {:?} detiled on the CPU: {e}", job.t.base, job.key);
+                }
+                break;
+            }
+            Some(Ok(recorded)) => {
+                if recorded {
+                    if c.sums_on {
+                        SUB_SUMS.lock().get_or_insert_with(HashMap::default).insert(job.key, sums);
+                    }
+                    if c.precise {
+                        PART_UPLOADS[0].fetch_add(1, Relaxed);
+                        PART_UPLOADS[1].fetch_add(c.parts_done, Relaxed);
+                        PART_UPLOADS[2].fetch_add(c.parts_left, Relaxed);
+                    }
+                    if c.skipped > 0 {
+                        notes.push(partial_residency_note(job.key, c.skipped, job.first));
+                    }
+                    LARGE_LATER[0].fetch_add(1, Relaxed);
+                    LARGE_LATER[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                }
+                return Some(Ok(Prepared { copy: None, size: c.size, notes }));
+            }
+        }
+    }
+    LARGE_LATER[2].fetch_add(1, Relaxed);
+    None
+}
+
 /// A deferred upload's parts chosen and detiled, without the cache (a
 /// re-upload's, or a first upload's with its parts' sums).
 fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut notes = Vec::new();
-    let Chosen { lay, layers, elem, size, precise, sums_on, mut sums, end, mut regions, zeroed, parts, total, zero_off, detiled, skipped, parts_done, parts_left, t_detile, readers, block, .. } = match choose_2d(job.key, &job.t, job.parts.as_deref(), job.all, job.first, Some(job.region), false, &job.keep, &mut notes)? {
+    let Chosen { lay, layers, elem, size, precise, sums_on, mut sums, end, mut regions, zeroed, parts, total, zero_off, detiled, skipped, parts_done, parts_left, t_detile, readers, block, .. } = match choose_2d(job.key, &job.t, job.parts.as_deref(), job.all, job.first, Some(job.region), None, &job.keep, &mut notes)? {
         Chose::Done((_, size)) => return Ok(Prepared { copy: None, size, notes }),
         Chose::Parts(c) => c,
     };
@@ -12632,6 +12906,9 @@ impl Images {
 
     /// What an upload the GPU is done with (or that was not submitted) held.
     fn release_held(&mut self, held: Held) {
+        if let Some(s) = held.stage {
+            staging_free(s);
+        }
         self.release_detile(held.dev);
         if let Some(x) = held.copy_cmd {
             hal::reset(x).ok();
@@ -12676,6 +12953,14 @@ impl Images {
             self.copy_timeline = sem;
         }
         Some((self.copy_pool, self.copy_timeline))
+    }
+
+    /// Whether an upload of `bytes` is submitted without a wait for the card (`submit_held`);
+    /// finished ones are recycled first.
+    fn room_for(&mut self, bytes: u64) -> bool {
+        self.reap(usize::MAX, u64::MAX);
+        let held: u64 = self.inflight.iter().map(|x| x.3.bytes()).sum();
+        self.inflight.is_empty() || (self.inflight.len() < MAX_INFLIGHT && held + bytes <= DETILE_INFLIGHT)
     }
 
     /// Records and submits a transfer reading what `s` holds without waiting
@@ -13269,21 +13554,21 @@ impl Images {
     /// `DS_GPU_DETILE_CHECK=1`. Err: nothing was recorded (the caller
     /// detiles on the CPU). Returns the bytes detiled.
     #[allow(clippy::too_many_arguments)]
-    fn upload_gpu(&mut self, image: hal::Image, first: bool, lay: &tiling::Layout, t: &Tsharp, block: bool, parts: &[(usize, u32, usize, usize)], zeroed: &[(usize, u32, usize)], range: &dyn Fn(usize, u32) -> (u64, u64), windows: &[(u64, u64, hal::Buffer)]) -> Result<u64, String> {
+    fn upload_gpu(&mut self, image: hal::Image, first: bool, lay: &tiling::Layout, t: &Tsharp, block: bool, parts: &[(usize, u32, usize, usize)], zeroed: &[(usize, u32, usize)], range: &dyn Fn(usize, u32) -> (u64, u64), sources: &[Source], stage: Option<StageMem>) -> Result<u64, String> {
         use std::sync::atomic::Ordering::Relaxed;
         let t0 = std::time::Instant::now();
         let pipe = detile_pipe()?;
         let plan = detile_plan(lay, t.base, block, parts, zeroed, range)?;
         let (tiled, l_at, t_total, l_total, detiled) = (&plan.tiled, &plan.l_at, plan.t_total, plan.l_total, plan.detiled);
-        // Their copies from the import windows, split at window boundaries.
+        // Their copies from the import windows (or the staging), split at their boundaries.
         let mut copies: Vec<(hal::Buffer, hal::BufferCopy)> = Vec::new();
         for &(g, n, at) in tiled {
             let end = g + n;
             let mut x = g;
             while x < end {
-                let &(start, wend, buf) = windows.iter().find(|&&(ws, we, _)| ws <= x && x < we).ok_or_else(|| format!("no import window over {x:#x}"))?;
-                let e = end.min(wend);
-                copies.push((buf, hal::BufferCopy { src_offset: x - start, dst_offset: at + (x - g), size: e - x }));
+                let s = sources.iter().find(|s| s.from <= x && x < s.to).ok_or_else(|| format!("no import window over {x:#x}"))?;
+                let e = end.min(s.to);
+                copies.push((s.buf, hal::BufferCopy { src_offset: s.at + (x - s.from), dst_offset: at + (x - g), size: e - x }));
                 x = e;
             }
         }
@@ -13348,12 +13633,12 @@ impl Images {
         // order it against the image's other uses), unless checked.
         if readback.is_some() && on_copy.is_none() {
             self.one_shot(record);
-            self.release_detile(vec![tbuf, lbuf]);
+            self.release_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage });
         } else if let Some((pool, sem)) = on_copy {
             match self.submit_copy_part(pool, sem, record_copies) {
                 Some((x, v)) => {
                     GPU_DETILE[10].fetch_add(1, Relaxed);
-                    let held = Held { dev: vec![tbuf, lbuf], copy_cmd: Some(x) };
+                    let held = Held { dev: vec![tbuf, lbuf], copy_cmd: Some(x), stage };
                     if readback.is_some() {
                         self.one_shot_after(Some((sem, v)), record);
                         self.release_held(held);
@@ -13367,7 +13652,7 @@ impl Images {
                 }
             }
         } else {
-            self.submit_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None }, DETILE_INFLIGHT, None, record);
+            self.submit_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage }, DETILE_INFLIGHT, None, record);
         }
         // DS_GPU_DETILE_CHECK=1: each part against the CPU's detiling of the
         // tiled bytes the GPU copied (laid out at their texture offsets).
@@ -13496,11 +13781,11 @@ impl Images {
         }
         let mut notes = Vec::new();
         let keep = self.map.get(&key).map(|i| i.gpu_parts.clone()).unwrap_or_default();
-        let chose = choose_2d(key, t, only, all, first, region, true, &keep, &mut notes);
+        let chose = choose_2d(key, t, only, all, first, region, Some(Windows::Made(false)), &keep, &mut notes);
         for n in notes {
             self.report(n);
         }
-        let Chosen { lay, layers, elem, block, size, precise, held, gpu, windows, readers, sums_on, mut sums, end, mut regions, zeroed, parts, total, zero_len, zero_off, detiled, skipped, parts_done, parts_left, t_detile, t_table, t_locked, t_chosen, take_ms, t_start, c4_ms } = match chose? {
+        let Chosen { lay, layers, elem, block, size, precise, held, gpu, windows, readers, sums_on, mut sums, end, mut regions, zeroed, parts, total, zero_len, zero_off, detiled, skipped, parts_done, parts_left, t_detile, t_table, t_locked, t_chosen, take_ms, t_start, c4_ms, .. } = match chose? {
             Chose::Done(r) => return Ok(r),
             Chose::Parts(c) => c,
         };
@@ -13509,7 +13794,7 @@ impl Images {
         // (Only while no mapping changed since the windows were made.)
         if gpu && held {
             let t_gpu = std::time::Instant::now();
-            match self.upload_gpu(image, first, &lay, t, block, &parts, &zeroed, &range, &windows) {
+            match self.upload_gpu(image, first, &lay, t, block, &parts, &zeroed, &range, &windows.iter().map(Source::from).collect::<Vec<_>>(), None) {
                 Ok(bytes) => {
                     let t_recorded = std::time::Instant::now();
                     // A first upload's sums, as the CPU path makes them (a
@@ -14028,7 +14313,7 @@ impl Images {
                 match self.submit_copy_part(pool, sem, record_copies) {
                     Some((x, v)) => {
                         GPU_DETILE[10].fetch_add(1, Relaxed);
-                        let held = Held { dev: vec![tbuf, lbuf], copy_cmd: Some(x) };
+                        let held = Held { dev: vec![tbuf, lbuf], copy_cmd: Some(x), stage: None };
                         if readback.is_some() {
                             self.one_shot_after(Some((sem, v)), record);
                             self.release_held(held);
@@ -14042,7 +14327,7 @@ impl Images {
                     }
                 }
             } else {
-                self.submit_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None }, DETILE_INFLIGHT, None, record);
+                self.submit_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage: None }, DETILE_INFLIGHT, None, record);
             }
             first = false;
             // DS_GPU_DETILE_CHECK=1: the chunk's slices against the CPU's detiling of the bytes copied.
@@ -15884,14 +16169,15 @@ impl Images {
         // threads binding it meanwhile wait for its copy before their work
         // can be submitted, and its hashes are stored with the copy.
         let poison = if storage { poison_first(&key) } else { None };
-        let deferred = poison.is_none() && REFRESH_DEFER.with(|d| d.get()) && reupload_on_cpu(&key, t);
+        let large = large_later(&key, t);
+        let deferred = poison.is_none() && REFRESH_DEFER.with(|d| d.get()) && (large || reupload_on_cpu(&key, t));
         let size = deferred.then(|| elem_log2(t.format).and_then(|el| tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)))).flatten().map(|lay| lay.size(key.layers));
         if let Some(region) = size.and_then(|n| super::track::watch(t.base, n)) {
             let n = size.unwrap_or(0);
             let wait = std::sync::Arc::new(RefreshWait::default());
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
+            REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new(), large }));
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
@@ -18054,19 +18340,21 @@ impl Images {
             });
             // Detiled after the lock (CPU-detiled re-uploads), the copy
             // recorded under it again.
-            if REFRESH_DEFER.with(|d| d.get()) && reupload_on_cpu(&key, t) {
+            let large = large_later(&key, t);
+            if REFRESH_DEFER.with(|d| d.get()) && (large || reupload_on_cpu(&key, t)) {
                 let cause = REUPLOAD_CAUSE.with(|c| c.replace(0));
                 let remap = match why {
                     super::track::Why::Remap(rb, rl, op) => Some((rb, rl, op)),
                     _ => None,
                 };
-                let background = remap.is_some() && remap_background(n);
+                // (A large one in order, as under the lock: no draw samples the image as it was.)
+                let background = !large && remap.is_some() && remap_background(n);
                 let wait = std::sync::Arc::new(RefreshWait { background, ..Default::default() });
                 self.refreshing.insert(key, wait.clone());
                 REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let all = matches!(why, super::track::Why::Forced);
                 let keep = self.map[&key].gpu_parts.clone();
-                let job = RefreshJob { key, image, t: *t, region, range: (b, n), parts, all, cause, remap, wait, first: false, keep };
+                let job = RefreshJob { key, image, t: *t, region, range: (b, n), parts, all, cause, remap, wait, first: false, keep, large };
                 if background {
                     self.queue_background(job, remap_sender())?;
                 } else {
@@ -20363,7 +20651,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &windows_made_line() + &large_later_line() + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -20561,7 +20849,7 @@ mod promote_tests {
         super::super::vk::init().unwrap();
         crate::mem::reserve_guest_range().unwrap();
         assert!(!upload_ride());
-        with(|im| im.submit_held(Held { dev: Vec::new(), copy_cmd: None }, DETILE_INFLIGHT, None, |_| {}));
+        with(|im| im.submit_held(Held { dev: Vec::new(), copy_cmd: None, stage: None }, DETILE_INFLIGHT, None, |_| {}));
         let dropped = Uploads::opened();
         assert!(dropped.own >= 1);
         assert!(!Uploads::settled().cover(dropped), "no batch after it yet");
@@ -21065,7 +21353,7 @@ mod refresh_completion_tests {
             writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
         });
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
-            all: false, cause: 3, remap: None, wait, first: false, keep: vec![] };
+            all: false, cause: 3, remap: None, wait, first: false, keep: vec![], large: false };
         (im, job)
     }
 
@@ -24169,6 +24457,17 @@ mod export_lease_tests {
         unsafe { c.device.destroy_semaphore(blocker, None) };
         assert!(submitted_outstanding && refused);
         assert!(effect.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// What an upload copies itself is just what the import windows leave open.
+    #[test]
+    fn gaps_are_what_no_window_holds() {
+        assert_eq!(gaps([(100, 50)], &[]), vec![(100, 50)]);
+        assert_eq!(gaps([(100, 50)], &[(0, 200)]), vec![]);
+        assert_eq!(gaps([(100, 50)], &[(120, 130)]), vec![(100, 20), (130, 20)]);
+        assert_eq!(gaps([(100, 50), (300, 10)], &[(140, 305), (90, 110)]), vec![(110, 30), (305, 5)]);
+        // (Windows over one another, and one that ends where another begins.)
+        assert_eq!(gaps([(0, 100)], &[(10, 60), (20, 50), (60, 80)]), vec![(0, 10), (80, 20)]);
     }
 
     fn storage_fixture(base: u64, width: u32, height: u32) -> (ImageKey, Tsharp) {

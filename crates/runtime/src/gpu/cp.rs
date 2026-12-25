@@ -7340,6 +7340,11 @@ impl Cp {
     /// the draws after the first then find nothing pending.
     #[track_caller]
     fn sync_reads(&mut self, reads: &[(u64, u64)]) -> bool {
+        if super::exec::profiling_on() {
+            for &(a, n) in reads {
+                super::writtenranges::note(a, n, super::writtenranges::Use::Cp, 0, true);
+            }
+        }
         // Past a label wait, a read that dropped a stretch on this label
         // before: the stretch stops before it (the packet runs again once
         // the label passed), keeping what it recorded.

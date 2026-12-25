@@ -674,6 +674,16 @@ pub fn read_archive_into_apr(path: &str, a: &Archive, node: u32, buf: &mut [u8],
         }
     }
     // Allocation failure or ineligible range keeps the original CPU path.
+    // (On Linux the archive is read before guest memory is held: `file_read_at`.)
+    #[cfg(target_os = "linux")]
+    {
+        let base = buf.as_ptr() as u64;
+        let _w = crate::platform::file_hooks::host_write(base, buf.len() as u64);
+        crate::platform::file_hooks::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, buf.len() as u64);
+        let what = |done| format!("read of '{path}' [{:#x}] into {:#x} (archive)", off + done, base + done);
+        crate::mem::file_read_at(&what, buf, off, |out, at| a.read_at(node, at, out))
+    }
+    #[cfg(not(target_os = "linux"))]
     archive_guest_io(path, buf, off, |out| a.read_at(node, off, out))
 }
 
@@ -721,7 +731,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             let setup_us = t0.elapsed().as_micros();
             let base = buf.as_ptr() as u64;
             let what = |done| format!("read of '{}' [{:#x}] into {:#x}", f.path, off + done, base + done);
-            let done = crate::mem::kernel_read_at(&what, buf, off, |buf, at| file.seek_read(buf, at))
+            let done = crate::mem::file_read_at(&what, buf, off, |buf, at| file.seek_read(buf, at))
                 .map_err(|e| {
                     crate::platform::file_hooks::note_since(t0, || format!("pread '{}' offset {off:#x}, requested {} bytes, failed: {e}", f.path, buf.len()));
                     io_errno(&e)

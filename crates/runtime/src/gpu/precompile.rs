@@ -1294,6 +1294,20 @@ fn classify(addr: u64) {
     }
 }
 
+/// Whether a learned graphics recipe may have been a mesh stage's (`Spec::ngg_mesh`), and is left
+/// out: only a point list drawn without indices takes a mesh stage (`draw_inner`'s `mesh_draw`);
+/// lines (class 1) and triangles (class 2) always take the vertex stage, whatever the program
+/// could do. Recipes keep no index flag, so a point list (or an unknown class) stays left out
+/// when its vertex program makes primitives. (Without the class, every recipe of a primitive
+/// shader that makes primitives was left out: none made ahead in Madden, NBA, Ratchet, Demon's
+/// Souls, Astro from 2026-12-23 on, on main from 2026-12-20; a0c832d71 had it on its branches.)
+fn ambiguous_mesh_recipe(class: u8, makes_primitives: impl FnOnce() -> bool) -> bool {
+    !matches!(class, 1 | 2) && makes_primitives()
+}
+
+/// The warning that most learned graphics pipelines fail was given (`run_gfx`).
+static GFX_FAIL_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Makes the learned graphics pipeline `i` from the programs of the
 /// objects created for its stages.
 fn run_gfx(i: usize, keep_ok: bool) {
@@ -1324,12 +1338,12 @@ fn run_gfx(i: usize, keep_ok: bool) {
     let mesh = !live
         && !TR_ONLY.load(Ordering::Relaxed)
         && crate::gpu::hal::caps().mesh_shader
-        && code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)));
+        && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i))));
     let made = (|| -> Result<Option<bool>, String> {
         if mesh {
-            return Ok(None);
+            return Err("a point list's vertex program that makes primitives (maybe a mesh stage)".into());
         }
-        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Ok(None) };
+        let Some((vs_spec, ps_spec)) = gfx_specs(&r, vs_addr, ps_addr) else { return Err(format!("no stage spec (object of vs {vs_addr:#x}, ps {ps_addr:#x})")) };
         // (With a new translation store each is a translation and a write: paced by the writer.)
         if TR_ONLY.load(Ordering::Relaxed) || live {
             super::trcache::wait_backlog(32);
@@ -1394,8 +1408,15 @@ fn run_gfx(i: usize, keep_ok: bool) {
             GFX_DONE[2].fetch_add(1, Ordering::Relaxed);
         }
         Ok(None) | Err(_) => {
-            if GFX_DONE[3].fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::info!("gpu: precompile of graphics pipeline vs {:#x} ps {:#x} failed: {}", r.vs, r.ps, made.err().unwrap_or_default());
+            let n = GFX_DONE[3].fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                crate::info!("gpu: precompile of graphics pipeline vs {:#x} ps {:#x} failed: {}", r.vs, r.ps, made.err().unwrap_or_else(|| "not made (skipped after a crash, or its creation failed)".into()));
+            }
+            // (Loudly, once, when more than half of at least 64 fail: none made ahead went
+            // unnoticed for days, 2026-12-25.)
+            let ok = GFX_DONE[0].load(Ordering::Relaxed) + GFX_DONE[2].load(Ordering::Relaxed);
+            if n + 1 >= 64 && n + 1 > ok && !GFX_FAIL_WARNED.swap(true, Ordering::Relaxed) {
+                crate::warn!("gpu: MOST LEARNED GRAPHICS PIPELINES FAIL TO BE MADE AHEAD: {} failed, {ok} made or present; their draws wait for them (reasons: the 'precompile of graphics pipeline' lines)", n + 1);
             }
         }
     }
@@ -2259,6 +2280,43 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines and triangles take the vertex stage whatever the program could do: their recipes are
+    /// made ahead; a point list's of a program that makes primitives stays left out.
+    #[test]
+    fn graphics_recipe_mesh_guard_follows_draw_topology() {
+        for class in [1, 2] {
+            assert!(!ambiguous_mesh_recipe(class, || panic!("lines and triangles always take the vertex stage")));
+        }
+        assert!(ambiguous_mesh_recipe(0, || true));
+        assert!(!ambiguous_mesh_recipe(0, || false));
+        assert!(ambiguous_mesh_recipe(u8::MAX, || true));
+    }
+
+    /// On a stored recipe file (`DS_RECIPE_STORE`: a store's shaders directory; no card): how many
+    /// graphics recipes the mesh guard leaves out without and with the draw's class. Run by hand:
+    /// `DS_RECIPE_STORE=<dir> prism5 --ignored stored_recipes_through_the_mesh_guard --nocapture`.
+    #[test]
+    #[ignore]
+    fn stored_recipes_through_the_mesh_guard() {
+        let Ok(dir) = std::env::var("DS_RECIPE_STORE") else { return };
+        let dir = std::path::Path::new(&dir);
+        let text = std::fs::read_to_string(dir.join("shader-specs.txt")).expect("shader-specs.txt");
+        let (codes, _, _) = parse_codes(&std::fs::read(dir.join("shader-specs.code")).expect("shader-specs.code"));
+        let (mut n, mut no_code, mut before, mut after) = (0, 0, 0, 0);
+        for r in text.lines().filter_map(|l| l.strip_prefix("G ")).filter_map(parse_gfx) {
+            n += 1;
+            let Some(code) = codes.get(&r.vs) else {
+                no_code += 1;
+                continue;
+            };
+            let prims = rdna::decode_program(code).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i));
+            before += prims as usize;
+            after += ambiguous_mesh_recipe(r.state.topology_class, || prims) as usize;
+        }
+        println!("{n} graphics recipes, {no_code} without their vertex program's code; left out as maybe a mesh stage: {before} by the program alone, {after} with the draw's class");
+        assert!(n > 0 && after <= before);
+    }
 
     /// A code record as `keep_code` appends it.
     fn code_record(words: &[u32]) -> Vec<u8> {

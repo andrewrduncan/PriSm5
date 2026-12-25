@@ -2530,6 +2530,14 @@ pub fn kernel_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
     ::platform::guestmem::kernel_read_at(&VM_OBSERVER, what, buf, offset, read)
 }
 
+/// `kernel_read_at` for a `read` that may wait for a disk (`guestmem::file_read_at`).
+pub fn file_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
+    let _watch = crate::platform::write_watch::HostWrite::new(buf.as_ptr() as u64, buf.len() as u64);
+    ::platform::guestmem::file_read_at(&VM_OBSERVER, what, buf, offset, read)
+}
+
 /// What guest [base, base+len) looks like now (diagnostics): its mappings,
 /// the operating system's regions, the write tracking's page states and the
 /// last view split.
@@ -3237,6 +3245,96 @@ mod tests {
             if calls == 1 { Ok(7) } else { assert_eq!(off, 7); Err(std::io::Error::other("read failed")) }
         });
         assert!(r.is_err());
+    }
+
+    /// `file_read_at` gives what `kernel_read_at` gives: every byte of a read longer than its
+    /// piece, across short reads; the count so far at the file's end; an error as an error.
+    #[test]
+    fn a_file_read_first_gives_the_same_bytes_counts_and_errors() {
+        const N: usize = (9 << 20) + 73;
+        let file: Vec<u8> = (0..N).map(|i| (i.wrapping_mul(37) ^ (i >> 9)) as u8).collect();
+        let read = |buf: &mut [u8], at: u64| {
+            let rest = &file[(at as usize).min(N)..];
+            let n = buf.len().min(rest.len()).min(3_000_001);
+            buf[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        };
+        let what = |_| "file read test".to_string();
+        let mut out = vec![0u8; N - 41];
+        assert_eq!(file_read_at(&what, &mut out, 41, read).unwrap(), N - 41);
+        assert!(out == file[41..]);
+        let mut out = vec![0xccu8; 100];
+        assert_eq!(file_read_at(&what, &mut out, N as u64 - 7, read).unwrap(), 7);
+        assert_eq!(out[..7], file[N - 7..]);
+        assert!(out[7..].iter().all(|&b| b == 0xcc), "past the file's end nothing is written");
+        assert_eq!(file_read_at(&what, &mut [], 0, read).unwrap(), 0);
+        let e = file_read_at(&what, &mut out, 0, |_, at| if at == 0 { Ok(7) } else { Err(std::io::Error::other("read failed")) });
+        assert!(e.is_err());
+    }
+
+    /// A kernel that refuses the copy (a sandbox) costs no read: this one and all later ones go
+    /// the old way, and the copy isn't tried again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_copy_reads_the_old_way() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let file: Vec<u8> = (0..5usize << 20).map(|i| (i.wrapping_mul(37) ^ (i >> 9)) as u8).collect();
+        for code in [libc::EPERM, libc::ENOSYS] {
+            let (refused, tried) = (AtomicBool::new(false), AtomicU32::new(0));
+            for _ in 0..2 {
+                let mut out = vec![0u8; file.len()];
+                let n = ::platform::guestmem::file_read_through(&VM_OBSERVER, &|_| "refused copy test".into(), &mut out, 0, |buf, at| {
+                    let n = buf.len().min(file.len() - at as usize);
+                    buf[..n].copy_from_slice(&file[at as usize..][..n]);
+                    Ok(n)
+                }, |_, _| {
+                    tried.fetch_add(1, SeqCst);
+                    Err(std::io::Error::from_raw_os_error(code))
+                }, &refused).unwrap();
+                assert!(n == file.len() && out == file);
+            }
+            assert!(refused.load(SeqCst) && tried.load(SeqCst) == 1);
+        }
+    }
+
+    /// While the disk is waited for, a mapping change gets through and guest memory can be looked
+    /// at; memory unmapped meanwhile ends the read with EFAULT.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_file_read_holds_nobody_up() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        // (Other tests hold the lock for moments; a disk's wait would hold it to the end.)
+        let within = std::time::Duration::from_secs(20);
+        let mut out = vec![0u8; 3 * PAGE as usize];
+        let looked = AtomicBool::new(false);
+        let n = file_read_at(&|_| "slow read test".into(), &mut out, 0, |buf, _| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    drop(GUEST_READERS.try_write_for(within).expect("a release waits for the disk"));
+                    drop(GUEST_READERS.try_read_for(within).expect("a lookup waits for the disk"));
+                    looked.store(true, SeqCst);
+                }).join().unwrap();
+            });
+            buf.fill(0x5a);
+            Ok(buf.len())
+        }).unwrap();
+        assert!(looked.load(SeqCst) && n == out.len() && out.iter().all(|&b| b == 0x5a));
+
+        // SAFETY: a mapping of the test's own; its second page goes while the file is "read".
+        unsafe {
+            let page = PAGE as usize;
+            let p = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(p, libc::MAP_FAILED);
+            let out = std::slice::from_raw_parts_mut(p as *mut u8, 2 * page);
+            let r = file_read_at(&|_| "unmapped read test".into(), out, 0, |buf, _| {
+                assert_eq!(libc::mprotect((p as *mut u8).add(page).cast(), page, libc::PROT_NONE), 0);
+                buf.fill(0x5a);
+                Ok(buf.len())
+            });
+            assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EFAULT));
+            assert_eq!(*(p as *const u8), 0x5a, "what was there got its bytes");
+            assert_eq!(libc::munmap(p, 2 * page), 0);
+        }
     }
 
     #[test]

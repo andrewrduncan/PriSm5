@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 268] = [
+    static ALL: [Tunable; 269] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -320,6 +320,7 @@ pub mod tune {
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -917,6 +918,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 265;
     const FILL_FORMATS: usize = 266;
     const SINGLE_CLEARS: usize = 267;
+    const TEX_LARGE: usize = 268;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1091,6 +1093,21 @@ pub mod tune {
     #[inline]
     pub fn large_packet_costs() -> bool {
         get(COST_BY_PROGRAM) >= 2
+    }
+
+    /// Uploads of textures detiled on the GPU (`gpu_detile` MiB and more), whose import windows,
+    /// comparisons and sums took 2-19 ms each under the image cache's lock: 0: there, as before;
+    /// 1: all but the copies' recording after it (`images::place_large`); 2: and bytes in no import
+    /// window yet copied into the upload staging, while it has room, instead of imported for one read.
+    #[inline]
+    pub fn tex_large() -> u64 {
+        get(TEX_LARGE) & 3
+    }
+
+    /// 4 added to `tex_large`: each such upload checked against the CPU's (`images::gpu_detile_check`).
+    #[inline]
+    pub fn tex_large_check() -> bool {
+        get(TEX_LARGE) & 4 != 0
     }
 
     /// The lean lane works a part that a program's draw-time expressions share out once a
@@ -1526,6 +1543,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[TEX_LARGE].name, "tex_large");
     }
 
     #[cfg(test)]
@@ -3545,6 +3563,7 @@ pub mod tablelearn;
 #[cfg_attr(gpu_metal, path = "off/pstats.rs")]
 pub mod pstats;
 pub mod ranges;
+pub(crate) mod writtenranges;
 pub mod homes;
 pub mod resident;
 #[cfg(gpu_vulkan)]
