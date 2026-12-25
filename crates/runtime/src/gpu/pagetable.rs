@@ -1109,6 +1109,8 @@ fn page_in(addresses: Vec<u64>) {
     // (the entry cleared otherwise)] of the pages imported now, the other kinds by `Missed`, and
     // those left for a later pass.
     let (mut hist, mut kinds, mut left, mut bytes_now) = ([0u32; 4], [0u32; 6], 0u32, 0u64);
+    // [filled last by a read, by the card, neither seen]; the reads' ms before this pass.
+    let (mut filled, mut read_ms) = ([0u32; 3], Vec::new());
     let n = addresses.len();
     for at in addresses {
         // (What is left is read again, and reported again.)
@@ -1117,6 +1119,16 @@ fn page_in(addresses: Vec<u64>) {
             continue;
         }
         let before = if reasons { super::exec::block_history_of(at) } else { 0 };
+        if reasons {
+            match super::exec::last_fill(at) {
+                Some((true, ms)) => {
+                    filled[0] += 1;
+                    read_ms.push(ms);
+                }
+                Some((false, _)) => filled[1] += 1,
+                None => filled[2] += 1,
+            }
+        }
         let (what, bytes) = super::exec::import_missed(at);
         if reasons {
             kinds[what as usize] += 1;
@@ -1134,6 +1146,8 @@ fn page_in(addresses: Vec<u64>) {
         }
     }
     if reasons {
+        read_ms.sort_unstable();
+        crate::info!("page-in: flip {}: filled last by a read {} (ended ms before this pass: {:?}), by the card {}, neither seen (the CPU) {}; guest memory imported now {} MiB", crate::gpu::FRAMES.load(Ordering::Relaxed), filled[0], read_ms, filled[1], filled[2], super::exec::live_import_mib());
         crate::info!("page-in: flip {}: {n} pages read unmapped ({} reads so far): imported now {} (never imported before {}, dropped by a remap {}, dropped as cold {}, imported and its entry cleared otherwise {}), {} MiB; in a window already {}, unmapped by the title {}, reserved {}, no access {}, failed {}; left for a later pass {left}", crate::gpu::FRAMES.load(Ordering::Relaxed), misses().0, kinds[0], hist[0], hist[1], hist[2], hist[3], bytes_now >> 20, kinds[1], kinds[2], kinds[3], kinds[4], kinds[5]);
     }
 }

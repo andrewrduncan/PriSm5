@@ -5425,6 +5425,31 @@ fn block_history(start: u64, end: u64, what: u8) {
     }
 }
 
+/// `tune miss_reasons`: the last fills of guest memory seen, newest last: (start, end, when,
+/// by a read (else the card)), at most 64 Ki.
+static FILLS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, std::time::Instant, bool)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// `tune miss_reasons`: guest [a, a + n) filled now, by a read into guest memory (its end:
+/// `track::HostWrite`) or by the card (a dispatch's writes, recorded now).
+pub(super) fn note_fill(a: u64, n: u64, read: bool) {
+    let mut g = FILLS.lock();
+    if g.len() >= 1 << 16 {
+        g.pop_front();
+    }
+    g.push_back((a, a + n, std::time::Instant::now(), read));
+}
+
+/// The guest memory imported now (listed windows), MiB.
+pub(super) fn live_import_mib() -> u64 {
+    spans_read().iter().filter(|s| s.valid).map(|s| s.end - s.start).sum::<u64>() >> 20
+}
+
+/// `tune miss_reasons`: who filled guest address `a` last as seen: Some((by a read, ms ago)),
+/// None: neither a read nor the card seen (the CPU, or before the ring).
+pub(super) fn last_fill(a: u64) -> Option<(bool, u64)> {
+    FILLS.lock().iter().rev().find(|f| f.0 <= a && a < f.1).map(|f| (f.3, f.2.elapsed().as_millis() as u64))
+}
+
 /// `tune miss_reasons`: what had become of the import of the block of guest address `a`:
 /// 0 never imported, else as `BLOCK_HISTORY`.
 pub(super) fn block_history_of(a: u64) -> u8 {
@@ -30877,6 +30902,11 @@ impl Exec {
         let sized_here = std::mem::take(&mut bound.sized_writes);
         if super::tune::draw_reads() {
             dr_note_writes(&sized_here, &self.name, self.batch_count, p.addr);
+        }
+        if super::tune::miss_reasons() {
+            for &(a, n) in &sized_here {
+                note_fill(a, n, false);
+            }
         }
         let marked_here = std::mem::take(&mut bound.marked_writes);
         let fill = verify::fill_value(&p);
