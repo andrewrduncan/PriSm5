@@ -110,7 +110,7 @@ pub fn give_way(refused: bool) -> u64 {
     // (Freed without the cache's lock: the recording threads wait for it.)
     gone.iter().map(|s| s.cap).sum()
 }
-/// Calls of `give_way` that sent all away.
+/// Times none was made for `AWAY_MS`: calls of `give_way` that sent all away, and refused chunks.
 static AWAY_TIMES: AtomicU64 = AtomicU64::new(0);
 /// Chunks held now, and what left or missed video memory while there were any: [textures evicted,
 /// their bytes, images made in system memory].
@@ -237,7 +237,6 @@ struct Cache {
     /// The chunk being filled and its use.
     current: Option<(usize, u64)>,
     fills: u64,
-    failed: bool,
     /// Takes of write marks that reported pages, counted (`Watched`).
     marks: u64,
     /// Shadow windows whose CPU writes are followed (`watch`), oldest first.
@@ -785,15 +784,19 @@ impl Cache {
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
             Some(k) => k,
-            None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max && !self.failed => match crate::gpu::hal::device_buffer(CHUNK, crate::gpu::hal::BufUsage::STORAGE | crate::gpu::hal::BufUsage::TRANSFER_DST | crate::gpu::hal::BufUsage::INDEX) {
+            None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max => match crate::gpu::hal::device_buffer(CHUNK, crate::gpu::hal::BufUsage::STORAGE | crate::gpu::hal::BufUsage::TRANSFER_DST | crate::gpu::hal::BufUsage::INDEX) {
                 Ok((buf, mem)) => {
                     self.chunks.push(Slot { chunk: Arc::new(Chunk { buf, _mem: mem }), filled: 0, used: 0, keys: Vec::new(), live: 0, cap: CHUNK });
                     HELD.store(self.chunks.len() as u64, Ordering::Relaxed);
                     self.chunks.len() - 1
                 }
                 Err(e) => {
-                    crate::warn!("gpu: no video memory for shared batch-start copies ({e})");
-                    self.failed = true;
+                    // (Asked for again after a while: one refusal in a moment of short memory had
+                    // ended the copies for the rest of the launch.)
+                    if AWAY_TIMES.fetch_add(1, Ordering::Relaxed) == 0 {
+                        crate::warn!("gpu: no video memory for shared batch-start copies ({e}), tried again after a while");
+                    }
+                    AWAY_UNTIL_MS.store(clock_ms() + AWAY_MS, Ordering::Relaxed);
                     return None;
                 }
             },
