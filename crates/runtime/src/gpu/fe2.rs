@@ -60,7 +60,17 @@ const PAGE: u64 = 4096;
 const CHUNK_SHIFT: u32 = 26;
 const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
 pub const WORDS: usize = CHUNK_PAGES / 64;
-const CHUNKS: usize = ((MIRROR_END - MIRROR_BASE) >> CHUNK_SHIFT) as usize;
+/// Chunks by place in the mirror (chunk table, step 2), and behind them one that never holds a
+/// chunk: where an address the mirror does not hold counts (`chunk_no`).
+const CHUNKS: usize = (super::resident::PLACES >> CHUNK_SHIFT) as usize + 1;
+const NO_CHUNK: usize = CHUNKS - 1;
+// (A chunk's places follow on as its addresses do, in both layouts: the small block's areas and
+// the distance they move by are whole chunks, so `idx` and a chunk's guest base agree.)
+const _: () = {
+    let [(a0, n0), (a1, n1)] = rdna::translate::MIRROR_AREAS;
+    let c = 1u64 << CHUNK_SHIFT;
+    assert!(MIRROR_BASE % c == 0 && a0 % c == 0 && n0 % c == 0 && a1 % c == 0 && n1 % c == 0 && rdna::translate::MIRROR_MOVED % c == 0);
+};
 /// Flips a page stays unwritten before it is armed the first time.
 const ARM_QUIET: u64 = 30;
 const ARM_MAX_LEVEL: u8 = 6;
@@ -466,8 +476,8 @@ fn exact_slot(lo: u64, hi: u64) -> usize {
 /// leaves (None: more than FINE_CHUNKS or FINE_LEAVES of them).
 #[inline]
 fn snapshot(lo: u64, hi: u64) -> Option<([u32; FINE_CHUNKS], [u64; FINE_LEAVES])> {
-    let (c0, c1) = (((lo - MIRROR_BASE) >> CHUNK_SHIFT) as usize, ((hi - 1 - MIRROR_BASE) >> CHUNK_SHIFT) as usize);
-    if c1 - c0 >= FINE_CHUNKS {
+    let (c0, c1) = (chunk_no(lo), chunk_no(hi - 1));
+    if c1 < c0 || c1 - c0 >= FINE_CHUNKS {
         return None;
     }
     let mut gens = [0u32; FINE_CHUNKS];
@@ -571,7 +581,7 @@ fn range_fine(lo: u64, hi: u64, want: u32, marked: bool) -> bool {
 #[inline]
 fn changed(f: &Fine) -> Option<usize> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Versions);
-    let (c0, c1) = (((f.lo - MIRROR_BASE) >> CHUNK_SHIFT) as usize, ((f.hi - 1 - MIRROR_BASE) >> CHUNK_SHIFT) as usize);
+    let (c0, c1) = (chunk_no(f.lo), chunk_no(f.hi - 1));
     for (k, &g) in (c0..=c1).zip(f.gens.iter()) {
         let p = TABLE[k].load(Ordering::Acquire);
         // (A chunk made later starts at generation 0.)
@@ -1415,7 +1425,7 @@ fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
     if !super::resident::holds(addr) {
         return None;
     }
-    let slot = &TABLE[((addr - MIRROR_BASE) >> CHUNK_SHIFT) as usize];
+    let slot = &TABLE[chunk_no(addr)];
     let p = slot.load(Ordering::Acquire);
     if !p.is_null() {
         return Some(unsafe { &*p });
@@ -1749,7 +1759,7 @@ pub fn hot_pages_of(owner: u8, n: u64) -> Vec<u64> {
             if w == 0 || frame.saturating_sub(w - 1) >= n {
                 continue;
             }
-            let a = MIRROR_BASE + ((k as u64) << CHUNK_SHIFT) + i as u64 * PAGE;
+            let a = chunk_base(k) + i as u64 * PAGE;
             if crate::engine::owner(a) == owner {
                 out.push(a);
             }
@@ -1782,7 +1792,7 @@ pub fn hot_by_owner(n: u64) -> String {
             if w == 0 || frame.saturating_sub(w - 1) >= n {
                 continue;
             }
-            let a = MIRROR_BASE + ((k as u64) << CHUNK_SHIFT) + i as u64 * PAGE;
+            let a = chunk_base(k) + i as u64 * PAGE;
             let o = crate::engine::owner(a);
             let e = by.entry(o).or_insert([0; 4]);
             e[0] += 1;
@@ -2840,7 +2850,7 @@ pub fn fe3_scan_dry() -> (u64, u64, u64, u64, u64) {
             continue;
         }
         let c = unsafe { &*p };
-        let base = MIRROR_BASE + ((ci as u64) << CHUNK_SHIFT);
+        let base = chunk_base(ci);
         let mut start: Option<u64> = None;
         for w in 0..WORDS {
             let bits = c.valid[w].load(Ordering::Relaxed) & !c.armed[w].load(Ordering::Relaxed);
@@ -2925,7 +2935,7 @@ pub fn fe3_scan_dry2() -> [u64; 22] {
             continue;
         }
         let c = unsafe { &*p };
-        let base = MIRROR_BASE + ((ci as u64) << CHUNK_SHIFT);
+        let base = chunk_base(ci);
         runs.clear();
         let mut start: Option<u64> = None;
         for w in 0..WORDS {
@@ -3085,7 +3095,7 @@ pub fn audit_sample(n: usize, seed: u64) -> Vec<u64> {
         }
         let c = unsafe { &*p };
         let w = ((r >> 40) % WORDS as u64) as usize;
-        let wa = MIRROR_BASE + ((ci as u64) << CHUNK_SHIFT) + w as u64 * 64 * PAGE;
+        let wa = chunk_base(ci) + w as u64 * 64 * PAGE;
         let bits = audit_bits(c, w, wa);
         if bits == 0 {
             continue;
@@ -3195,7 +3205,13 @@ pub struct MirrorSeen {
 /// The chunks of the mirror, and the one holding `a`.
 pub const MIRROR_CHUNKS: usize = CHUNKS;
 pub fn chunk_no(a: u64) -> usize {
-    ((a - MIRROR_BASE) >> CHUNK_SHIFT) as usize
+    super::resident::place_of(a).map_or(NO_CHUNK, |p| (p >> CHUNK_SHIFT) as usize)
+}
+
+/// The guest address of chunk `k`'s first byte (`chunk_no`'s inverse).
+#[inline]
+fn chunk_base(k: usize) -> u64 {
+    super::resident::guest_at((k as u64) << CHUNK_SHIFT)
 }
 
 /// A chunk's changes and the host's as one word's upper half (both only grow: the same sum, the
@@ -3291,8 +3307,8 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
     };
     let mut changed: Vec<u64> = Vec::new();
     let mut holds = u32::MAX;
-    for k in 0..CHUNKS as u64 {
-        let base = MIRROR_BASE + (k << CHUNK_SHIFT);
+    for k in 0..CHUNKS {
+        let base = chunk_base(k);
         let Some(c) = chunk(base, false) else { continue };
         let (changes, host) = (c.vgen.load(Ordering::Acquire), crate::hosted::leaf_events(base));
         if let Some(e) = seen(base, changes, host).filter(|&e| e >= want) {
@@ -4452,7 +4468,7 @@ fn watch() {
             }
             c.wrote[i].store(frame as u32 + 1, Ordering::Release);
             c.uses[w].store(0, Ordering::Relaxed);
-            let k = ((page - MIRROR_BASE) >> CHUNK_SHIFT) as usize;
+            let k = chunk_no(page);
             if counts[k] == 0 {
                 touched.push(k);
                 first_rip[k] = rip;
@@ -4522,7 +4538,7 @@ fn describe_code(rip: u64) -> String {
 /// armed pages are disarmed and arming there waits CHUNK_HOLD flips (twice
 /// as long for each burst within HOLD_MEMORY flips of the last hold's end).
 fn burst(k: usize, n: u32, total: u32, frame: u64, rip: u64) {
-    let base = MIRROR_BASE + ((k as u64) << CHUNK_SHIFT);
+    let base = chunk_base(k);
     let Some(c) = chunk(base, false) else { return };
     let until = c.hold_until.load(Ordering::Acquire);
     let level = if until != 0 && frame < until + HOLD_MEMORY { (c.hold_level.load(Ordering::Acquire) + 1).min(CHUNK_HOLD_MAX_LEVEL) } else { 0 };
@@ -6826,7 +6842,7 @@ fn census_line() -> String {
             continue;
         }
         let c = unsafe { &*p };
-        let base = MIRROR_BASE + ((k as u64) << CHUNK_SHIFT);
+        let base = chunk_base(k);
         let mut prev = [false; 3];
         for w in 0..WORDS {
             let v = c.valid[w].load(Ordering::Relaxed);

@@ -1748,6 +1748,51 @@ fn off_of(a: u64) -> Option<u64> {
     rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE))
 }
 
+/// The place in the mirror's buffer of guest address `a`, None where it holds none (chunk table,
+/// step 2: everything counted by page or chunk goes by place, `place_of(a) / PAGE`).
+#[inline]
+pub fn place_of(a: u64) -> Option<u64> {
+    off_of(a)
+}
+
+/// The places there are (bytes): what arrays by place cover. (The span's size: in the small
+/// block the places end earlier, at `rdna::translate::block_zero`.)
+pub const PLACES: u64 = MIRROR_END - MIRROR_BASE;
+
+/// The parts of guest [lo, hi) the mirror holds, in order, each in one piece in the mirror (its
+/// places follow on as its addresses do): at most one in the whole span, two in the small block's
+/// two areas.
+#[inline]
+pub fn held_parts(lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> {
+    held_parts_in(lo, hi, rdna::translate::block_packed())
+}
+
+fn held_parts_in(lo: u64, hi: u64, packed: bool) -> impl Iterator<Item = (u64, u64)> {
+    let areas: [(u64, u64); 2] = if packed {
+        rdna::translate::MIRROR_AREAS.map(|(at, n)| (MIRROR_BASE + at, MIRROR_BASE + at + n))
+    } else {
+        [(MIRROR_BASE, MIRROR_END), (MIRROR_END, MIRROR_END)]
+    };
+    areas.into_iter().map(move |(a, e)| (lo.max(a), hi.min(e))).filter(|(a, e)| a < e)
+}
+
+#[test]
+fn held_parts_are_the_ranges_pieces_in_each_area() {
+    let [(_, first), (at, second)] = rdna::translate::MIRROR_AREAS;
+    let (lo, hi) = (MIRROR_BASE - PAGE, MIRROR_END + PAGE);
+    assert_eq!(held_parts_in(lo, hi, false).collect::<Vec<_>>(), [(MIRROR_BASE, MIRROR_END)]);
+    assert_eq!(held_parts_in(MIRROR_END, hi, false).count(), 0);
+    if second > 0 {
+        assert_eq!(held_parts_in(lo, hi, true).collect::<Vec<_>>(), [(MIRROR_BASE, MIRROR_BASE + first), (MIRROR_BASE + at, MIRROR_BASE + at + second)]);
+        // A range between the areas: nothing.
+        assert_eq!(held_parts_in(MIRROR_BASE + first, MIRROR_BASE + at, true).count(), 0);
+    }
+    // The session's layout: each part in one piece.
+    for (a, e) in held_parts(lo, hi) {
+        assert!(holds_range(a, e - a) && place_of(e - 1).unwrap() - place_of(a).unwrap() == e - 1 - a);
+    }
+}
+
 /// The place in the mirror's buffer of guest address `a`, which it holds ([`holds`]): the only way
 /// from one to the other. (Everything counted by page goes by guest pages, `a - MIRROR_BASE`,
 /// whichever size the mirror has.)
@@ -2558,8 +2603,9 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
 /// every map) for the next bind, when it has none yet.
 fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> Result<(), String> {
     let Some(sm) = SPARSE_MARKS.get() else { return Ok(()) };
-    // (A dword's bit: a page's bits are page / 32 bytes at page_index * page / 32.)
-    let k = p * m.page / 32 / sm.page;
+    // (A dword's bit: a page's bits are page / 32 bytes at page_index * page / 32. The map goes
+    // by guest pages, as the write-back reads it (`mark_word`): place `p`'s guest page.)
+    let k = (guest_at(p * m.page) - MIRROR_BASE) / 32 / sm.page;
     let (w, bit) = ((k / 64) as usize, 1u64 << (k % 64));
     if g.mark_claimed[w] & bit != 0 {
         return Ok(());
@@ -2770,8 +2816,9 @@ pub fn backed_now(base: u64, len: u64) -> bool {
     if len == 0 || !holds_range(base, len) {
         return false;
     }
-    let first = (base - MIRROR_BASE) / m.page;
-    let last = (base + len - 1 - MIRROR_BASE) / m.page;
+    // (By place in the mirror: [base, base + len) is in one piece there.)
+    let first = mirror_at(base) / m.page;
+    let last = mirror_at(base + len - 1) / m.page;
     let flip = super::FRAMES.load(Ordering::Relaxed) as u32;
     for w in (first / 64)..=(last / 64) {
         let u = &m.used[w as usize];
@@ -2895,8 +2942,9 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     if !holds_range(base, len) {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
     }
-    let first = (base - MIRROR_BASE) / m.page;
-    let last = (base + len - 1 - MIRROR_BASE) / m.page;
+    // (By place in the mirror: [base, base + len) is in one piece there.)
+    let first = mirror_at(base) / m.page;
+    let last = mirror_at(base + len - 1) / m.page;
     // (The flip each word was last placed in: stored only when it moves, so
     // the threads placing the same ranges mostly read the line.)
     let flip = super::FRAMES.load(Ordering::Relaxed) as u32;
@@ -2933,7 +2981,8 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     // The aligned granule around the range is claimed with it (`tune
     // fe2_back_granule` pages): the binds a range's neighbours would make.
     let gran = back_granule();
-    let pages = (MIRROR_END - MIRROR_BASE) / m.page;
+    // (The places there are: in the small block the zero page and the table come right after.)
+    let pages = rdna::translate::block_zero() / m.page;
     let (g0, g1) = (first & !(gran - 1), (last | (gran - 1)).min(pages - 1));
     let mut g = m.blocks.lock();
     restore_draining(&mut g, m, first / 64, last / 64);
@@ -2948,7 +2997,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             // whose bits then found no memory was bound later without them.)
             claim_mark_page(g, m, p, &mut alloc_ns)?;
             let (mem, at, blk) = take_page(g, m, &mut alloc_ns, false)?;
-            g.pending.push(vk::SparseMemoryBind::default().resource_offset(mirror_at(MIRROR_BASE + p * m.page)).size(m.page).memory(mem).memory_offset(at));
+            g.pending.push(vk::SparseMemoryBind::default().resource_offset(p * m.page).size(m.page).memory(mem).memory_offset(at));
             g.page_mem.insert(p, (blk, at));
             g.claimed[w] |= bit;
         }
@@ -3027,11 +3076,12 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         bind_ns += tb.elapsed().as_nanos() as u64;
         g.binding = false;
         for b in &binds {
-            let p = (guest_at(b.resource_offset) - MIRROR_BASE) / m.page;
+            let p = b.resource_offset / m.page;
             let (w, bit) = ((p / 64) as usize, 1u64 << (p % 64));
             if r.is_ok() {
                 m.backed[w].fetch_or(bit, Ordering::AcqRel);
-                if let Some(t) = super::fe2::traced(MIRROR_BASE + p * m.page, MIRROR_BASE + (p + 1) * m.page) {
+                let g = guest_at(p * m.page);
+                if let Some(t) = super::fe2::traced(g, g + m.page) {
                     super::fe2::trace_event(t, "its mirror page bound (back_in)");
                 }
             } else {
@@ -3064,7 +3114,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     if binds_here > 0 && seq && !IN_AHEAD.with(|f| f.get()) && g1 + 1 < pages {
         let next = g1 + 1;
         let n = (BACK_AHEAD * gran).min(pages - next);
-        back_ahead_queue(MIRROR_BASE + next * m.page, n * m.page);
+        back_ahead_queue(guest_at(next * m.page), n * m.page);
     }
     let all_ns = t0.elapsed().as_nanos() as u64;
     if binds_here > 0 && back_census_on() {
@@ -3399,7 +3449,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
     // (Front end 4's held pages: the mirror holds their newest words, never
     // unbound.)
     let held = |w: usize| {
-        let lo = MIRROR_BASE + w as u64 * 64 * m.page;
+        let lo = guest_at(w as u64 * 64 * m.page);
         super::fe2::c4_any_held(lo, lo + 64 * m.page)
     };
     for w in ready {
@@ -3436,7 +3486,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
     for &(w, bits) in &words {
         for i in 0..64u64 {
             if bits & (1 << i) != 0 {
-                unbinds.push(vk::SparseMemoryBind::default().resource_offset(mirror_at(MIRROR_BASE + (w as u64 * 64 + i) * m.page)).size(m.page));
+                unbinds.push(vk::SparseMemoryBind::default().resource_offset((w as u64 * 64 + i) * m.page).size(m.page));
             }
         }
     }
@@ -3464,7 +3514,7 @@ fn unback_cold(flips: u32, max_words: usize, max_unbind: usize) -> Result<bool, 
                     }
                     pages += 1;
                 }
-                super::fe2::invalidate(MIRROR_BASE + w as u64 * 64 * m.page, 64 * m.page);
+                super::fe2::invalidate(guest_at(w as u64 * 64 * m.page), 64 * m.page);
             }
             // Blocks left with no page bound (not the one being filled;
             // the maps' blocks stay bound). In Windows one a call, as the unbinds go (a sweep
@@ -5555,9 +5605,10 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     let mut alloc_ns = 0u64;
     let mut list: Vec<u64> = ((MARK_WORDS_BYTES / page)..pages).collect();
     let sm = SparseMarks { bufs: bufs.clone(), page };
-    for p in 0..(MIRROR_END - MIRROR_BASE) / m.page {
+    // (`backed` by place, the map by guest page: `claim_mark_page`.)
+    for p in 0..rdna::translate::block_zero() / m.page {
         if m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
-            let k = p * m.page / 32 / page;
+            let k = (guest_at(p * m.page) - MIRROR_BASE) / 32 / page;
             if !list.contains(&k) {
                 list.push(k);
             }
