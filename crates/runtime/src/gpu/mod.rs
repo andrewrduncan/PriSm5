@@ -317,10 +317,10 @@ pub mod tune {
         Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -915,10 +915,10 @@ pub mod tune {
     const COST_BY_PROGRAM: usize = 262;
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
-    const CLEAR_OUTSIDE: usize = 265;
-    const FILL_FORMATS: usize = 266;
-    const SINGLE_CLEARS: usize = 267;
-    const TEX_LARGE: usize = 268;
+    const CLEAR_OUTSIDE: usize = 266;
+    const FILL_FORMATS: usize = 267;
+    const SINGLE_CLEARS: usize = 268;
+    const TEX_LARGE: usize = 265;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
