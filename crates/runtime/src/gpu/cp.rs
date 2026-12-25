@@ -1546,6 +1546,61 @@ fn par_event(op: u32, compute: bool) -> bool {
     compute && matches!(op, op::EVENT_WRITE | op::ACQUIRE_MEM) && super::fe2::on()
 }
 
+/// Whether a compute queue's packet orders the work after it behind the work before it, or may
+/// (`tune title_order`). Listed are the packets that surely order nothing; every other one counts
+/// as ordering, known to or not:
+/// - registers set from the packet's own words, index state, a dispatch, a NOP, a marker: the
+///   hardware goes on without waiting for earlier dispatches;
+/// - not registers loaded from memory: the title must have waited for whoever wrote them;
+/// - ACQUIRE_MEM, EVENT_WRITE of any event (partial flushes, cache actions), PFP_SYNC_ME: they are
+///   what the title orders with;
+/// - RELEASE_MEM with or without a cache action: a label another queue or the CPU may wait for;
+/// - WAIT_REG_MEM: what it waited for may be this queue's own work;
+/// - WRITE_DATA, COPY_DATA, DMA: the CP's own writes, which later work may be told by;
+/// - branches, buffers, predicates, flips: the CP reads memory there, or the frame ends.
+///
+/// (A queue's end needs no entry: each batch writes its shadows back when it is submitted.)
+fn orders(op: &Op) -> bool {
+    use ir::State;
+    match op {
+        Op::State(s) => matches!(s, State::Load { .. }),
+        Op::Dispatch(_) | Op::Nop | Op::Marker(_) => false,
+        _ => true,
+    }
+}
+
+#[test]
+fn every_kind_of_packet_that_may_order_does() {
+    let kind = |opcode: u32, words: &[u32]| {
+        let h = 3 << 30 | (words.len() as u32 - 1) << 16 | opcode << 8;
+        orders(&ir::decode(0x1000, h, words.len() as u64, &|i| words.get(i as usize).copied().unwrap_or(0)).op)
+    };
+    // The title's own ordering.
+    assert!(kind(op::ACQUIRE_MEM, &[0; 7]));
+    assert!(kind(op::EVENT_WRITE, &[0x407]), "CS_PARTIAL_FLUSH");
+    assert!(kind(op::EVENT_WRITE, &[0x16]), "a cache event");
+    assert!(kind(op::EVENT_WRITE, &[0x3f]), "an event of no known meaning");
+    assert!(kind(op::PFP_SYNC_ME, &[0]));
+    // Labels: with a cache action, and a plain one another queue may wait for.
+    assert!(kind(op::RELEASE_MEM, &[0x528 | 1 << 12, 1 << 29, 0x1000, 1, 7, 0, 0]));
+    assert!(kind(op::RELEASE_MEM, &[0x528, 1 << 29, 0x1000, 1, 7, 0, 0]));
+    assert!(kind(op::WAIT_REG_MEM, &[0x13, 0x1000, 1, 1, 0xffff_ffff, 4]));
+    assert!(kind(op::WAIT_REG_MEM64, &[0x13, 0x1000, 1, 1, 0, 0xffff_ffff, 0xffff_ffff, 4]));
+    // The CP's own writes and reads.
+    assert!(kind(op::WRITE_DATA, &[5 << 8, 0x1000, 1, 7]));
+    assert!(kind(op::COPY_DATA, &[1 | 1 << 8, 0x1000, 1, 0x2000, 1]));
+    assert!(kind(op::DMA_DATA, &[0; 6]));
+    assert!(kind(op::LOAD_SH_REG_INDEX, &[0x1000, 1, 0, 2]));
+    assert!(kind(op::INDIRECT_BUFFER, &[0x1000, 1, 16]));
+    assert!(kind(op::COND_EXEC, &[0x1000, 1, 0, 4]));
+    assert!(kind(0xF1, &[0]), "an opcode nobody knows");
+    // What orders nothing.
+    assert!(!kind(op::DISPATCH_DIRECT, &[1, 1, 1, 1]));
+    assert!(!kind(op::DISPATCH_INDIRECT, &[0, 1]));
+    assert!(!kind(op::SET_SH_REG, &[0x240, 1, 2]));
+    assert!(!kind(op::NOP, &[0]));
+}
+
 /// Parallel workers of a compute queue's command processor for its
 /// synchronization-free runs: four under front end 2 (+6-10% at the vista,
 /// FINDINGS.md 2026-10-28 night), none in the old front end (a loss there).
@@ -3974,6 +4029,16 @@ impl Cp {
         stopped.map(|at| (at, self.multi_draw_at(at)))
     }
 
+    /// Counts a compute queue's packet that orders later work after earlier work, or may
+    /// (`orders`, `tune title_order`): on the queue's own thread and in a run's chunks alike.
+    fn note_order(&mut self, op: &Op) {
+        if self.compute && orders(op) {
+            if let Some(e) = self.exec.as_mut() {
+                e.title_ordered();
+            }
+        }
+    }
+
     fn run_chunk_packets(&mut self, from: u64, to: super::par::Place) -> Option<u64> {
         let f = Fetched::new(from, 0);
         let mut cur = from;
@@ -4012,6 +4077,8 @@ impl Cp {
             // and the rest go to the main command processor.
             if kept {
                 let node = ir::decode(cur, h, n, &p);
+                // (They don't come by `packet`, and count as ordering all the same.)
+                self.note_order(&node.op);
                 let ok = match node.op {
                     Op::Memory(Memory::Write { destination, fixed_address, address, data }) => self.chunk_write_data(destination, fixed_address, address, data, &p),
                     op => self.chunk_pass(&op, cur),
@@ -8576,6 +8643,7 @@ impl Cp {
             }
             reads
         });
+        self.note_order(&node.op);
         let flow = if self.ir_check.is_some() { self.packet_checked(node, p) } else { self.packet_counted(node, p) };
         if let Some(reads) = reads {
             let result = match flow {

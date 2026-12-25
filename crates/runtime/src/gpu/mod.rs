@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 259] = [
+    static ALL: [Tunable; 260] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -311,6 +311,7 @@ pub mod tune {
         Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
+        Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -855,6 +856,7 @@ pub mod tune {
     const STAGING_MIB: usize = 256;
     const COPY_BLOCKS: usize = 257;
     const COPY_BLOCKS_MIB: usize = 258;
+    const TITLE_ORDER: usize = 259;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1004,6 +1006,16 @@ pub mod tune {
     /// (`sysstock`): 192 MiB of system memory at 4. 0: each is allocated by the thread that needs it.
     pub fn system_stock() -> u64 {
         get(SYSTEM_STOCK)
+    }
+
+    /// 1: on compute queues, a program that reads memory at addresses of its own waits only for the
+    /// shadows whose writes the title itself ordered before it (`cp::orders`): the others stay in
+    /// their working copies, so the title's unordered dispatches overlap on the card as on its own.
+    /// A parallel worker's new shadows then get the guest data in its batch's prologue, not between
+    /// barriers of their own. 0: every shadow is written back before each such program.
+    #[inline]
+    pub fn title_order() -> bool {
+        get(TITLE_ORDER) != 0
     }
 
     /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
@@ -1407,6 +1419,7 @@ pub mod tune {
         assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
         assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
         assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
+        assert_eq!(ALL[TITLE_ORDER].name, "title_order");
     }
 
     #[cfg(test)]
@@ -4894,6 +4907,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     if merged != 0 {
         s.push_str(&format!("    shadows merged before a program that reads memory at addresses of its own: {merged} times\n"));
     }
+    s.push_str(&exec::title_order_line());
     let capped = shaders::COUNT_CAPPED.load(Ordering::Relaxed);
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));

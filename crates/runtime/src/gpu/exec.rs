@@ -9839,6 +9839,9 @@ struct Shadow {
     tainted: bool,
     /// The shader whose binding made it (profile: merges by window).
     writer: u64,
+    /// `Exec::title_orders` when it was made: its first write (a later one through the same
+    /// copy keeps it, so what the title ordered goes back).
+    ordered: u64,
 }
 
 /// Command processors' waits for their own batches (`Exec::flush`,
@@ -13165,6 +13168,39 @@ fn xq_tracking() -> bool {
 /// Stages before which the batch's shadows were merged because their program reads memory at
 /// addresses of its own (status).
 pub(super) static ADDRESS_MERGES: AtomicU64 = AtomicU64::new(0);
+
+/// `tune title_order`: [programs reading at their own addresses that left every open shadow in
+/// place, shadows left so, shadows written back before one because the title ordered them, new
+/// shadows of parallel workers filled in the prologue].
+static TITLE_ORDER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Compute queues' stretches between two full barriers: [with one dispatch, with more, the
+/// dispatches of those]. Counted with the switch at either value.
+static COMPUTE_STRETCHES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Status: what `tune title_order` left, and how many dispatches run between two barriers.
+pub(super) fn title_order_line() -> String {
+    let t = TITLE_ORDER.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let s = COMPUTE_STRETCHES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if s[0] + s[1] == 0 {
+        return String::new();
+    }
+    format!("    compute queues between two barriers: {} times one dispatch, {} times more ({} dispatches); the title's own order (`tune title_order`): {} programs left all shadows open ({} shadows), {} shadows written back as ordered before; {} new shadows of workers filled in the prologue\n", s[0], s[1], s[2], t[0], t[1], t[2], t[3])
+}
+
+/// Which open shadows a program reading at addresses of its own needs in guest memory: those the
+/// title ordered before it, made before its last ordering packet (`now`). One that also stores at
+/// such addresses, or without the switch: all.
+fn ordered_before(orders: impl Iterator<Item = u64>, now: u64, all: bool) -> Vec<bool> {
+    orders.map(|o| all || o < now).collect()
+}
+
+#[test]
+fn only_shadows_the_title_ordered_go_back() {
+    assert_eq!(ordered_before([3, 4, 5].into_iter(), 5, false), [true, true, false]);
+    assert_eq!(ordered_before([5, 5].into_iter(), 5, false), [false, false]);
+    assert_eq!(ordered_before([5, 5].into_iter(), 5, true), [true, true], "in doubt: as without the switch");
+}
 
 /// Whether a program reaches guest memory at addresses it computes. Not for one that only looks for
 /// a hook at fixed addresses with no memory there (`Output::hook_loads`; `DS_HOOK_LOADS=0`: for it
@@ -18555,6 +18591,10 @@ pub struct Exec {
     /// Bumped by every `cmd()`: anything recorded into the batch's command
     /// buffer after a draw (the repeat checks it).
     cmd_uses: std::cell::Cell<u64>,
+    /// The title's ordering packets so far (`title_ordered`).
+    title_orders: u64,
+    /// Dispatches since the last full barrier (`COMPUTE_STRETCHES`).
+    stretch: u64,
     /// The source line of the last `cmd()` (what was recorded after an open
     /// batched dispatch: `BATCH_MISS_SITES`).
     last_cmd_line: std::cell::Cell<u32>,
@@ -20344,6 +20384,8 @@ impl Exec {
                 last_fill: None,
                 repeat: None,
                 cmd_uses: std::cell::Cell::new(0),
+                title_orders: 0,
+                stretch: 0,
                 last_cmd_line: std::cell::Cell::new(0),
                 cs_streak: (0, 0),
                 cs_peeked: HashSet::new(),
@@ -25539,6 +25581,11 @@ impl Exec {
         self.barrier_wanted = true;
     }
 
+    /// A packet of the title that orders later work after earlier work, or may (`cp::orders`).
+    pub fn title_ordered(&mut self) {
+        self.title_orders += 1;
+    }
+
     /// A full barrier when the title asked for one or (draws) after
     /// dispatches since the last.
     pub(super) fn barrier_if_wanted(&mut self, for_draw: bool) {
@@ -27482,6 +27529,11 @@ impl Exec {
     /// end 2's write-back).
     fn barrier_noted(&mut self) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Barrier);
+        let n = std::mem::take(&mut self.stretch);
+        if self.compute_cp && n != 0 {
+            COMPUTE_STRETCHES[(n > 1) as usize].fetch_add(1, Ordering::Relaxed);
+            COMPUTE_STRETCHES[2].fetch_add(if n > 1 { n } else { 0 }, Ordering::Relaxed);
+        }
         self.cpw_open.clear();
         self.unseen.barrier();
         self.barrier_wanted = false;
@@ -28732,8 +28784,23 @@ impl Exec {
                 // shadow still kept for the batch first. A buffer's binding does so for its range.
                 // Not where it reads the mirror alone: shadows are of memory outside it.)
                 if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
-                    ADDRESS_MERGES.fetch_add(1, Ordering::Relaxed);
-                    self.flush_resident(None)?;
+                    let all = !(super::tune::title_order() && self.compute_cp) || found.tr.writes_unbound;
+                    let due = ordered_before(self.resident.iter().map(|r| r.ordered), self.title_orders, all);
+                    let back = due.iter().filter(|&&d| d).count();
+                    if back != 0 {
+                        ADDRESS_MERGES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !all {
+                        TITLE_ORDER[0].fetch_add((back == 0) as u64, Ordering::Relaxed);
+                        TITLE_ORDER[1].fetch_add((due.len() - back) as u64, Ordering::Relaxed);
+                        TITLE_ORDER[2].fetch_add(back as u64, Ordering::Relaxed);
+                    }
+                    if back == due.len() {
+                        self.flush_resident(None)?;
+                    } else if back != 0 {
+                        let windows: Vec<(u64, u64)> = self.resident.iter().zip(&due).filter(|x| *x.1).map(|(r, _)| (r.guest, r.range)).collect();
+                        self.flush_resident(Some(&windows))?;
+                    }
                 }
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
@@ -29265,7 +29332,7 @@ impl Exec {
                                             }
                                         }
                                         self.shadow_used = s_off + 2 * span;
-                                        bound.shadows.push(Shadow { host: s_host, guest: s_guest, reused: false, host_off: s_hoff, range: s_range, shadow_off: s_off, pristine_off: s_off + span, bias: s_own.0, size: s_own.1, since: None, tainted: false, writer: p.addr });
+                                        bound.shadows.push(Shadow { host: s_host, guest: s_guest, reused: false, host_off: s_hoff, range: s_range, shadow_off: s_off, pristine_off: s_off + span, bias: s_own.0, size: s_own.1, since: None, tainted: false, writer: p.addr, ordered: self.title_orders });
                                         placement = Placement::Shadow;
                                         bias = in_shadow.0;
                                         info = hal::BufferRange { buffer: self.shadow(), offset: s_off + sub, range: in_shadow.1 };
@@ -31638,9 +31705,14 @@ impl Exec {
             // prologue runs before the batch's work, so the copies see guest
             // memory as they would here, and no barrier stops the GPU in the
             // middle of the batch.
+            // (A compute queue's worker, `tune title_order`: its batch goes to the queue after
+            // the run's earlier chunks, whose write-backs are in theirs, and its prologue begins
+            // with a barrier. Not with lists, whose prologues may move ahead of those chunks, nor
+            // after work of this batch that writes where no list says.)
+            let worker_pre = self.deferred && self.compute_cp && !self.batch_lists && super::tune::title_order() && self.unseen.why & !unseen::SHADOW == 0;
             let why = if !super::tune::shadow_pre() || !shadow_merge() {
                 2
-            } else if self.deferred {
+            } else if self.deferred && !worker_pre {
                 3
             } else if kept.iter().any(|k| k.is_some()) {
                 4
@@ -31657,6 +31729,7 @@ impl Exec {
                 SHADOWS_PRE[1].fetch_add(fresh.len() as u64, Ordering::Relaxed);
             }
             if to_pre {
+                TITLE_ORDER[3].fetch_add(if self.deferred { fresh.len() as u64 } else { 0 }, Ordering::Relaxed);
                 let _ = self.open_pre();
                 let shadow = self.shadow();
                 for sh in &fresh {
@@ -32093,6 +32166,7 @@ impl Exec {
         if lazy_barriers() {
             self.dispatched = true;
         }
+        self.stretch += 1;
         stamp(3);
         lap.mark(13);
         lap.mark(14);
