@@ -5393,7 +5393,7 @@ impl Cp {
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
         let PlanScan { ends, ats, draws, progs, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         if super::tune::run_ahead() && self.main_gfx && !self.compute && super::compile::gfx_ahead() {
-            self.run_ahead(f, from, run_end, sig);
+            self.run_ahead(f, from, run_end, sig, &progs);
         }
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
@@ -6677,11 +6677,17 @@ impl Cp {
     /// `tune run_ahead`: a run seen for the first time (by its signature, on this thread) hands
     /// its draws to the compile workers before its chunks are recorded, in the run's order, from
     /// this command processor's registers at the run's start (`scan_commands`, as at a waiting
-    /// draw, but over the workers' run too). A key that turns out otherwise at execution costs a
-    /// compile, never a draw: execution makes its own. A run met again: one set look-up.
-    fn run_ahead(&self, f: &Fetched, from: u64, end: u64, sig: u64) {
+    /// draw, but over the workers' run too, and whole). A key that turns out otherwise at
+    /// execution costs a compile, never a draw: execution makes its own. A run met again: one set
+    /// look-up. A new one (in play 1-2 a frame) is read only if one of its programs (`progs`, the
+    /// plan's) was never in a run handed over, or nothing was shown for 500 ms.
+    fn run_ahead(&self, f: &Fetched, from: u64, end: u64, sig: u64, progs: &[u64]) {
         thread_local! {
             static SEEN: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
+            /// Programs of the runs handed over (the plan's per-command words).
+            static HANDED: std::cell::RefCell<super::fx::Set<u64>> = std::cell::RefCell::new(Default::default());
+            /// The flips last seen, and when they changed.
+            static SHOWN: std::cell::Cell<(u64, Option<Instant>)> = const { std::cell::Cell::new((0, None)) };
         }
         let t = Instant::now();
         let new = SEEN.with(|s| {
@@ -6695,7 +6701,34 @@ impl Cp {
             super::compile::note_run_seen(t.elapsed().as_nanos() as u64);
             return;
         }
-        let (cmds, _, ns) = self.scan_commands_in(f, from, end, None, true, true);
+        let flips = super::capture::flips();
+        let (seen_flips, since) = SHOWN.get();
+        let since = if since.is_none() || seen_flips != flips { SHOWN.set((flips, Some(t))); t } else { since.unwrap() };
+        let still = flips == 0 || t.duration_since(since) >= Duration::from_millis(500);
+        if !still {
+            let mut last = u64::MAX;
+            let unknown = HANDED.with(|h| {
+                let h = h.borrow();
+                progs.iter().any(|&p| {
+                    let new = p != last && !h.contains(&p);
+                    last = p;
+                    new
+                })
+            });
+            if !unknown {
+                super::compile::note_run_known(t.elapsed().as_nanos() as u64);
+                return;
+            }
+        }
+        HANDED.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.len() >= 1 << 18 {
+                h.clear();
+            }
+            h.extend(progs.iter().copied());
+        });
+        let (cmds, why, ns) = self.scan_commands_in(f, from, end, None, true, true);
+        super::compile::note_run_scan(why, still);
         let draws: Vec<_> = cmds
             .into_iter()
             .filter_map(|c| {
@@ -6867,7 +6900,8 @@ impl Cp {
                     }
                 }
             }
-            if cmds.len() >= WAIT_SCAN_MAX {
+            // (A run is read whole: NBA's have 1,700-1,900 commands.)
+            if !run && cmds.len() >= WAIT_SCAN_MAX {
                 why = END_MAX;
                 break;
             }
@@ -11631,6 +11665,44 @@ mod scan_path_tests {
 
     fn jump(to: u64, words: u32, chain: bool) -> Vec<u32> {
         packet(op::INDIRECT_BUFFER, &[to as u32, (to >> 32) as u32, words | (chain as u32) << 20])
+    }
+
+    /// A run read for `run_ahead` is read whole: a scan elsewhere stops at its command limit
+    /// (NBA's runs have 1,700-1,900 commands). (In a child process: it maps guest memory.)
+    #[test]
+    fn a_run_is_read_past_the_scan_limit() {
+        const CHILD: &str = "PRISM5_RUN_READ_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gpu::cp::scan_path_tests::a_run_is_read_past_the_scan_limit", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DS_BATCH_CS", "0")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        mem::reserve_guest_range().unwrap();
+        let n = 1100u64;
+        let words: Vec<u32> = (0..n).flat_map(|_| dispatch()).collect();
+        let size = (4 * words.len() as u64).div_ceil(PAGE) * PAGE;
+        let base = {
+            let mut m = MEM.lock();
+            let va = m.find_free(mem::MMAP_BASE, size, PAGE, mem::TITLE_END).unwrap();
+            m.map(va, size, VmaKind::Flexible, mem::PROT_CPU_READ | 2, 0, 0, "run read test").unwrap();
+            va
+        };
+        for (i, &w) in words.iter().enumerate() {
+            unsafe { ((base + 4 * i as u64) as *mut u32).write(w) };
+        }
+        let end = base + 4 * words.len() as u64;
+        let cp = Cp::new("test-run-read", true);
+        let f = Fetched { base, words: Vec::new(), live: false };
+        let (short, _, _) = cp.scan_commands_in(&f, base, end, None, false, false);
+        assert!(short.len() <= 1024, "{}", short.len());
+        let (all, why, _) = cp.scan_commands_in(&f, base, end, None, false, true);
+        assert_eq!((all.len() as u64, why), (n, super::super::ahead::END_BUFFER));
     }
 
     /// A scan for missing pipelines reads what the command processor reads next: a called and a

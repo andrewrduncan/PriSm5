@@ -295,13 +295,45 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
 }
 
 /// `tune run_ahead`: [runs scanned, their draws found, handed over, scan ns, runs met again,
-/// their look-ups' ns].
-static RUN_AHEAD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// their look-ups' ns, new runs whose programs were all handed over (not read), their checks'
+/// ns, runs read while nothing was shown, scans ended short: at the command limit, at an invalid
+/// header, at a predicated stretch, elsewhere; the flips at the first run].
+static RUN_AHEAD: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// The flips at the first run `Cp::run_ahead` met (per-frame costs from there).
+fn run_first_flip() {
+    if RUN_AHEAD[13].load(Ordering::Relaxed) == 0 {
+        RUN_AHEAD[13].store(super::capture::flips().max(1), Ordering::Relaxed);
+    }
+}
 
 /// A run met again (`Cp::run_ahead`): its look-up's `ns`.
 pub fn note_run_seen(ns: u64) {
+    run_first_flip();
     RUN_AHEAD[4].fetch_add(1, Ordering::Relaxed);
     RUN_AHEAD[5].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// A new run whose programs were all handed over before: not read (`Cp::run_ahead`).
+pub fn note_run_known(ns: u64) {
+    run_first_flip();
+    RUN_AHEAD[6].fetch_add(1, Ordering::Relaxed);
+    RUN_AHEAD[7].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// A run read (`Cp::run_ahead`): why its scan ended, and whether nothing was shown meanwhile.
+pub fn note_run_scan(why: usize, still: bool) {
+    use super::ahead::{END_BUFFER, END_INVALID, END_MAX, END_PREDICATED};
+    run_first_flip();
+    RUN_AHEAD[8].fetch_add(still as u64, Ordering::Relaxed);
+    let k = match why {
+        END_BUFFER => return,
+        END_MAX => 9,
+        END_INVALID => 10,
+        END_PREDICATED => 11,
+        _ => 12,
+    };
+    RUN_AHEAD[k].fetch_add(1, Ordering::Relaxed);
 }
 
 /// The draws of a parallel run seen for the first time (`Cp::run_ahead`, after `ns` of
@@ -336,15 +368,29 @@ pub fn submit_run_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::G
     POOL.cv.notify_all();
 }
 
-/// Status part of `tune run_ahead`.
+/// Status part of `tune run_ahead`: what it read and handed over, and its cost a frame (the
+/// graphics thread's: look-ups, checks and scans, over the flips since its first run).
 fn run_ahead_line() -> String {
-    let [runs, found, handed, ns, again, again_ns] = std::array::from_fn(|k| RUN_AHEAD[k].load(Ordering::Relaxed));
+    let c: [u64; 14] = std::array::from_fn(|k| RUN_AHEAD[k].load(Ordering::Relaxed));
+    let flips = super::capture::flips().saturating_sub(c[13]).max(1);
+    let ms = |ns: u64| ns as f64 / 1e6;
     format!(
-        "    runs handed to the compile workers at their planning (`tune run_ahead` {}): {runs} runs scanned ({:.1} ms), {found} draws found, {handed} handed over; runs met again {again} ({:.2} ms of look-ups, {:.0} ns each)\n",
+        "    runs handed to the compile workers at their planning (`tune run_ahead` {}): {} runs read ({:.1} ms; {} while nothing was shown; ended short at the command limit {}, an invalid header {}, a predicated stretch {}, elsewhere {}), {} draws found, {} handed over; new runs whose programs were all handed over, not read {} ({:.2} ms), runs met again {} ({:.2} ms); on the graphics thread {:.3} ms a frame over {flips} flips\n",
         super::tune::run_ahead() as u8,
-        ns as f64 / 1e6,
-        again_ns as f64 / 1e6,
-        if again > 0 { again_ns as f64 / again as f64 } else { 0.0 },
+        c[0],
+        ms(c[3]),
+        c[8],
+        c[9],
+        c[10],
+        c[11],
+        c[12],
+        c[1],
+        c[2],
+        c[6],
+        ms(c[7]),
+        c[4],
+        ms(c[5]),
+        ms(c[3] + c[5] + c[7]) / flips as f64,
     )
 }
 
