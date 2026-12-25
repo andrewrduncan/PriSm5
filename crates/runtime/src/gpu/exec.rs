@@ -1236,6 +1236,13 @@ impl OpenGen {
             // (Seen by `no_batch_names_images` before the first lookup after it.)
             std::sync::atomic::fence(Ordering::SeqCst);
         }
+        self.mark();
+    }
+
+    /// This thread's `PUBLISHED` as the number stands now (the executor records on this thread).
+    fn mark(&self) {
+        let v = if self.shared.load(Ordering::Relaxed) == u64::MAX { 1 } else { 2 };
+        PUBLISHED.with(|c| c.set(v));
     }
 
     /// A draw or dispatch begins, before its first lookup: what `work_ends` takes back (one inside
@@ -1249,6 +1256,7 @@ impl OpenGen {
                 std::sync::atomic::fence(Ordering::SeqCst);
             }
         }
+        self.mark();
         outer
     }
 
@@ -1263,7 +1271,52 @@ impl OpenGen {
     /// No batch is left unsubmitted: only the work under way names anything.
     fn none_left(&self) {
         self.shared.store(self.work, Ordering::SeqCst);
+        self.mark();
     }
+}
+
+thread_local! {
+    /// The number of the executor recording on this thread (`OpenGen`): 0 none records here, 1
+    /// nothing published (an image looked up now can be destroyed before anything names it), 2
+    /// published.
+    static PUBLISHED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Views and images handed out for recording while this thread's executor had nothing published
+/// (`handed_out`): all, and by the first sites that did.
+static UNPUBLISHED: AtomicU64 = AtomicU64::new(0);
+static UNPUBLISHED_AT: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// A view or an image of the cache handed out for recording at `site`: counted when the executor
+/// recording on this thread has nothing published (`OpenGen`; must stay 0, any other count names
+/// a place that looks up before its number is out). Threads without an executor aren't counted.
+pub(crate) fn handed_out(site: &'static str) {
+    if PUBLISHED.with(|c| c.get()) != 1 {
+        return;
+    }
+    UNPUBLISHED.fetch_add(1, Ordering::Relaxed);
+    let mut g = UNPUBLISHED_AT.lock();
+    match g.iter_mut().find(|e| e.0 == site) {
+        Some(e) => e.1 += 1,
+        None if g.len() < 8 => {
+            crate::info!("gpu: {site} handed out a view or image with nothing published (OpenGen): it could be destroyed before the batch names it");
+            g.push((site, 1));
+        }
+        None => {}
+    }
+}
+
+/// The status line's count of `handed_out`.
+pub fn unpublished_line() -> String {
+    let n = UNPUBLISHED.load(Ordering::Relaxed);
+    let at = UNPUBLISHED_AT.lock().iter().map(|(s, n)| format!("{s} {n}")).collect::<Vec<_>>().join(", ");
+    format!("    handed out with nothing published: {n}{}\n", if at.is_empty() { String::new() } else { format!(" ({at})") })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called at the start of `resolve_pending_clears` (the test of its guard).
+    static CLEAR_PROBE: std::cell::Cell<Option<fn(&Exec)>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a pass over a grave judges its entries by, taken before the grave's lock: an entry may
@@ -12695,6 +12748,32 @@ mod float_modes_tests {
 #[cfg(test)]
 mod span_lookup_tests {
     use super::*;
+
+    /// A fast clear resolved outside any draw (`Cp::par_plan`) by an executor with no batch open
+    /// looks its images up with the executor's number published (`OpenGen`): an image buried
+    /// meanwhile is not destroyed before the pass that names it is submitted. Without the guard
+    /// in `resolve_fast_clears` nothing was published until `begin`. And the number is given
+    /// back after, with nothing recorded.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_fast_clear_resolved_outside_a_draw_looks_up_with_its_number_out() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        thread_local! {
+            static SEEN: std::cell::Cell<Option<(bool, u8)>> = const { std::cell::Cell::new(None) };
+        }
+        let mut exec = super::Exec::new("clear-guard").unwrap();
+        assert_eq!(exec.open_gen.shared.load(Ordering::SeqCst), u64::MAX, "a new executor has nothing open");
+        CLEAR_PROBE.with(|c| c.set(Some(|e: &Exec| SEEN.with(|s| s.set(Some((e.open_gen.shared.load(Ordering::SeqCst) != u64::MAX, PUBLISHED.with(|p| p.get()))))))));
+        exec.resolve_fast_clears(&[]);
+        CLEAR_PROBE.with(|c| c.set(None));
+        assert_eq!(SEEN.with(|s| s.get()), Some((true, 2)), "published when it looked up (and this thread's mark says so)");
+        assert_eq!(exec.open_gen.shared.load(Ordering::SeqCst), u64::MAX, "given back: nothing recorded, nothing open");
+        // (The net: a view handed out now, with nothing published, is counted.)
+        let before = UNPUBLISHED.load(Ordering::Relaxed);
+        handed_out("test");
+        assert_eq!(UNPUBLISHED.load(Ordering::Relaxed), before + 1);
+    }
 
     /// Two mappings side by side that go on in the direct memory are one piece of one import. A
     /// change of either drops that import, wherever in it the changed one lies: the card must not
@@ -24424,15 +24503,34 @@ impl Exec {
     /// (e.g. zero-filling a HUD layer's DCC each frame); images here are
     /// never compressed, so the metadata is read back and the image cleared.
     /// Runs before a draw or dispatch reserves its slot (it flushes).
+    /// (Its own work, `OpenGen::work_begins`, as a draw's: `Cp::par_plan` resolves them outside
+    /// any draw, maybe with no batch open, and the views it looks up would be destroyable until
+    /// `begin` published the executor's number; MAIN's reading, 2026-12-25.)
     pub(crate) fn resolve_fast_clears(&mut self, keys: &[super::images::ImageKey]) {
-        // Before, for what is done here to follow another executor's fixes of them; after, as one
-        // noted since no longer shows as pending.
-        self.await_fixes(keys);
-        self.resolve_pending_clears(keys);
-        self.await_fixes(keys);
+        self.own_work(|e| {
+            // Before, for what is done here to follow another executor's fixes of them; after, as
+            // one noted since no longer shows as pending.
+            e.await_fixes(keys);
+            e.resolve_pending_clears(keys);
+            e.await_fixes(keys);
+        })
+    }
+
+    /// `f` as work of its own (`OpenGen::work_begins`): what it looks up stays named by this
+    /// executor's number until the batch it records into is submitted (one inside a draw keeps
+    /// the draw's).
+    fn own_work<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.open_gen.work_begins();
+        let r = f(self);
+        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
+        r
     }
 
     fn resolve_pending_clears(&mut self, keys: &[super::images::ImageKey]) {
+        #[cfg(test)]
+        if let Some(p) = CLEAR_PROBE.with(|c| c.get()) {
+            p(self);
+        }
         // (Diagnosis, `DS_TRACE_CLEARS`: which path resolves; the draw's and the dispatch's set it.)
         if self.held && !keys.is_empty() {
             // Clears of the work before the stretch are not its to take; its
@@ -25347,9 +25445,12 @@ impl Exec {
     /// writers have completed. Runs before a draw or dispatch reserves its
     /// slot (it flushes).
     pub(crate) fn resolve_overwrites(&mut self, keys: &[super::images::ImageKey]) {
-        self.await_fixes(keys);
-        self.resolve_pending_overwrites(keys);
-        self.await_fixes(keys);
+        // (As `resolve_fast_clears`.)
+        self.own_work(|e| {
+            e.await_fixes(keys);
+            e.resolve_pending_overwrites(keys);
+            e.await_fixes(keys);
+        })
     }
 
     fn resolve_pending_overwrites(&mut self, keys: &[super::images::ImageKey]) {
@@ -33087,6 +33188,7 @@ pub fn status() -> String {
         + &super::defer::status()
         + &super::pcache::status()
         + &super::trcache::status()
+        + &unpublished_line()
         + &super::images::scrub_status()
         + &super::images::stream_status()
         + &super::shaders::lean_memo_line()

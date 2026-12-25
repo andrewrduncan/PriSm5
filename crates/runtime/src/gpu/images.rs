@@ -1230,6 +1230,7 @@ fn reserved_image_handles(images: &[hal::Image]) -> bool {
 
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
+    super::exec::handed_out("view_hit");
     #[cfg(target_os = "linux")]
     debug_assert!(!super::vk::image_export::active(), "Vulkan image memo access during guarded native handoff");
     #[cfg(target_os = "linux")]
@@ -16133,6 +16134,7 @@ impl Images {
     /// The fast clear of image `k` with metadata at `meta` (`take_clears`'s
     /// entry for a clear a held executor noted itself).
     pub fn fast_clear_of(&self, k: ImageKey, meta: u64, known: Option<u32>, kept: Option<u32>, layers: u128) -> Option<FastClear> {
+    super::exec::handed_out("fast_clear_of");
         let (Some(img), Some(&(_, clear))) = (self.map.get(&k), self.meta_of.get(&meta)) else { return None };
         Some(FastClear { key: k, image: img.image, meta, clear, known, kept, layers })
     }
@@ -16354,6 +16356,7 @@ impl Images {
     /// its command stream; None: not all of them can be (layers or levels of their own, writes
     /// that mark no stores). They stay pending (`gated_done`).
     pub fn gated_clears(&mut self, keys: &[ImageKey]) -> Option<Vec<GatedClear>> {
+    super::exec::handed_out("gated_clears");
         let mut out: Vec<GatedClear> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let Some(&(meta, None, kept, layers)) = self.pending_clears.get(k) else { continue };
@@ -16409,6 +16412,7 @@ impl Images {
 
     /// Takes the pending fast clears of `keys`.
     pub fn take_clears(&mut self, keys: &[ImageKey]) -> Vec<FastClear> {
+    super::exec::handed_out("take_clears");
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
         let mut out = Vec::new();
@@ -19171,6 +19175,7 @@ impl Images {
     /// A storage view of image `k`'s first level and layer that stores its texels' bits
     /// (`RowsStore`). None: the image cannot be stored to, or not so.
     fn bits_view(&mut self, k: &ImageKey, elem_log2: u32) -> Option<hal::ImageView> {
+    super::exec::handed_out("bits_view");
         use hal::Backend;
         let format = bits_format(elem_log2)?;
         let stores = |f| hal::B::format_caps(f).contains(hal::FormatCaps::STORAGE);
@@ -19197,6 +19202,7 @@ impl Images {
 
     /// The attachment view of one mip level and layer of image `k` as `format`.
     fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
+    super::exec::handed_out("attachment_view");
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
         img.written_otherwise();
@@ -20234,6 +20240,7 @@ impl Images {
     }
 
     pub fn view(&mut self, t: &Tsharp, storage: bool, frame: u64) -> Result<(hal::ImageView, hal::Image), String> {
+    super::exec::handed_out("view");
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
         self.view_as(t, storage, frame, None)
     }
