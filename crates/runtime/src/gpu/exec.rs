@@ -8150,8 +8150,57 @@ fn reload_check_due() -> bool {
 /// checks (`images::CLEARS_LEFT`), by [none gated, a stop resolving overwrites, recording /
 /// pipeline / regions, no mirror place, outside the mirror's span: tune image_reload_gpu 3, a
 /// resident shadow's merge failed, not imported whole], [7] done, [8] metadata read from the
-/// import (clears of [7]).
-pub static CLEAR_GPU_NO: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// import (clears of [7]), [9] outside the span under a home (`tune clear_outside`).
+pub static CLEAR_GPU_NO: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// `tune clear_outside` 2: one gate decided by its words, against the CPU's decision from the words
+/// read back after a drain (`images::read_clear_code`, the conditions the gate opened by): counted,
+/// the first differences named with their target, metadata and words.
+fn clear_check_one(g: &super::images::GatedClear, conds: &[(u32, u32, hal::ClearAttachment)], opened: &[bool], gate_words: &[u32]) {
+    let n = super::images::CLEAR_SAMPLE;
+    let now: Option<Vec<u32>> = super::cp::guest_readable(g.meta, n).then(|| (0..n / 4).map(|w| unsafe { ((g.meta + 4 * w) as *const u32).read_volatile() }).collect());
+    let depth = super::images::is_depth(g.key.format);
+    let code = now.as_deref().and_then(|w| super::images::read_clear_code(w, depth, g.kept));
+    let want: Vec<bool> = (0..opened.len()).map(|s| conds.get(s).is_some_and(|c| code.is_some_and(|v| v & c.0 == c.1))).collect();
+    let any = opened.iter().any(|&o| o);
+    CLEAR_CHECK[0].fetch_add(1, Ordering::Relaxed);
+    CLEAR_CHECK[if any { 3 } else { 4 }].fetch_add(1, Ordering::Relaxed);
+    {
+        let mut m = CLEAR_CHECK_BY.lock();
+        let e = m.get_or_insert_with(HashMap::new).entry((g.key.base, g.key.width, g.key.height, g.key.format)).or_insert([0; 2]);
+        e[0] += 1;
+        e[1] += any as u64;
+    }
+    if want.as_slice() != opened {
+        let moved = now.as_deref() != Some(gate_words);
+        CLEAR_CHECK[1].fetch_add(1, Ordering::Relaxed);
+        CLEAR_CHECK[2].fetch_add(moved as u64, Ordering::Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+            let show = |w: &[u32]| w.iter().take(4).map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ");
+            crate::warn!("clear check: target {:#x} {}x{} {:?} metadata {:#x}: the gate opened {opened:?}, the words read back give {want:?} (code {code:x?}, kept {:x?}); the gate read {}, read back {}{}", g.key.base, g.key.width, g.key.height, g.key.format, g.meta, g.kept, show(gate_words), now.as_deref().map_or("nothing (not readable)".to_string(), show), if moved { " (written since the gate)" } else { "" });
+        }
+    }
+}
+
+/// `tune clear_outside` 2: [gate decisions compared with the CPU's from the words read back after
+/// a drain, differing, of those with the words the gate read differing from the ones read back,
+/// gates that opened a clear, gates that opened none].
+pub static CLEAR_CHECK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// `CLEAR_CHECK` by target (base, width, height, format): [asked, opened].
+static CLEAR_CHECK_BY: Mutex<Option<HashMap<(u64, u32, u32, hal::Format), [u64; 2]>>> = Mutex::new(None);
+
+/// Status part: the check of gates outside the span (empty when none ran).
+pub fn clear_check_line() -> String {
+    let k: Vec<u64> = CLEAR_CHECK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if k[0] == 0 {
+        return String::new();
+    }
+    let g = CLEAR_CHECK_BY.lock();
+    let mut by: Vec<_> = g.as_ref().map(|m| m.iter().collect()).unwrap_or_default();
+    by.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
+    let t: Vec<String> = by.iter().take(8).map(|((b, w, h, f), n)| format!("{b:#x} {w}x{h} {f:?} {}/{}", n[1], n[0])).collect();
+    format!("    clear check outside the span (`tune clear_outside` 2): {} gates compared with the CPU's decision from the words read back after a drain, {} differing ({} of them where the words had changed since the gate read them); opened a clear {}, asked only {}; by target (opened/asked): {}\n", k[0], k[1], k[2], k[3], k[4], t.join(", "))
+}
 
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// Consecutive parts of one run in a fused group left apart (`seamless_replay`):
@@ -24319,6 +24368,10 @@ impl Exec {
                 if super::tune::image_reload_gpu() == 3 {
                     return no(4);
                 }
+                // (A home's copy in video memory may be newer than the import: fe2 turns homes off.)
+                if super::homes::overlaps(g.meta, n) {
+                    return no(9);
+                }
                 if self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
                     return no(5);
                 }
@@ -24330,6 +24383,10 @@ impl Exec {
                     _ => return no(6),
                 }
                 continue;
+            }
+            // (No counter in the span: never meant, `images::outside_clear`.)
+            if g.counter.is_none() {
+                return no(3);
             }
             match self.fe2_place(g.meta, n, false) {
                 Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
@@ -24400,6 +24457,18 @@ impl Exec {
         self.dyncache.cs_pipeline = pipe.pipeline;
         self.dyncache.pushed[1] = PushedSet::default();
         self.barrier();
+        // (`tune clear_outside` 2: the gate's open words and the sample it read, of those decided
+        // by their words, to a host buffer compared after a drain below.)
+        const CHECK_BYTES: u64 = 4 * CLEAR_SLOTS as u64 + super::images::CLEAR_SAMPLE;
+        let checked: Vec<usize> = if super::tune::clear_outside() >= 2 && super::fe2::on() { (0..list.len()).filter(|&i| list[i].counter.is_none()).collect() } else { Vec::new() };
+        let check_buf = (!checked.is_empty()).then(|| hal::host_buffer(CHECK_BYTES * checked.len() as u64, hal::BufUsage::TRANSFER_DST).ok()).flatten();
+        if let Some((hb, _, _)) = &check_buf {
+            for (j, &i) in checked.iter().enumerate() {
+                let (at, to) = (region * i as u64, CHECK_BYTES * j as u64);
+                cmd.copy_buffer(buf, *hb, &[hal::BufferCopy { src_offset: at + 4 * CLEAR_OPEN_AT as u64, dst_offset: to, size: 4 * CLEAR_SLOTS as u64 }, hal::BufferCopy { src_offset: at + 4 * CLEAR_WORDS_AT as u64, dst_offset: to + 4 * CLEAR_SLOTS as u64, size: super::images::CLEAR_SAMPLE }]);
+            }
+            self.barrier();
+        }
         for (i, (g, cs)) in list.iter().zip(&conditions).enumerate() {
             let depth = super::images::is_depth(g.key.format);
             for (j, c) in cs.iter().enumerate().take(CLEAR_SLOTS as usize) {
@@ -24422,6 +24491,20 @@ impl Exec {
         // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
         super::images::with(|im| im.gated_done(&list));
+        if let Some((hb, hm, ptr)) = check_buf {
+            // (After a drain: the gate's answers are in, and the words read back now are what the
+            // CPU's road would have read.)
+            self.flush_for("clear check");
+            if !self.stopped {
+                for (j, &i) in checked.iter().enumerate() {
+                    let at = unsafe { ptr.add((CHECK_BYTES * j as u64) as usize) } as *const u32;
+                    let opened: Vec<bool> = (0..CLEAR_SLOTS as usize).map(|s| unsafe { at.add(s).read_volatile() } != 0).collect();
+                    let gate_words: Vec<u32> = (0..(super::images::CLEAR_SAMPLE / 4) as usize).map(|w| unsafe { at.add(CLEAR_SLOTS as usize + w).read_volatile() }).collect();
+                    clear_check_one(&list[i], &conditions[i], &opened, &gate_words);
+                }
+            }
+            hal::free_buffer(hb, hm);
+        }
         true
     }
 
@@ -24570,11 +24653,13 @@ impl Exec {
                     // leaves it standing, a later clear of one code replaces it.)
                     let before = c.kept;
                     let read = &words[..n as usize / 4];
-                    let one = if super::images::is_depth(c.key.format) { super::images::uniform_htile(read) } else { super::images::uniform_word(read) };
-                    if let Some(first) = one {
-                        first
-                    } else if let Some(v) = before {
-                        FAST_CLEARS_NOT_UNIFORM[1].fetch_add(1, Ordering::Relaxed);
+                    let depth = super::images::is_depth(c.key.format);
+                    let one = if depth { super::images::uniform_htile(read) } else { super::images::uniform_word(read) };
+                    // (The gate decides the same with no counter: `images::read_clear_code`.)
+                    if let Some(v) = super::images::read_clear_code(read, depth, before) {
+                        if one.is_none() {
+                            FAST_CLEARS_NOT_UNIFORM[1].fetch_add(1, Ordering::Relaxed);
+                        }
                         v
                     } else {
                         // (Said for the first 20 a session: which image, and what its metadata
