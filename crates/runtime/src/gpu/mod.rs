@@ -271,7 +271,7 @@ pub mod tune {
         Tunable { name: "par_wake", env: "DS_PAR_WAKE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "submit_hold_run", env: "DS_SUBMIT_HOLD_RUN", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "par_cut", env: "DS_PAR_CUT", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gfx_handshakes", env: "DS_GFX_HANDSHAKES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "skip_free", env: "DS_SKIP_FREE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "eop_marker", env: "DS_EOP_MARKER", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "group_picks", env: "DS_GROUP_PICKS", default: 1, value: AtomicU64::new(UNSET) },
@@ -503,7 +503,9 @@ pub mod tune {
     }
 
     /// The graphics queue's parallel runs go on through its own label handshakes, acquires and
-    /// flushes (`cp::gfx_handshakes`).
+    /// flushes (`cp::gfx_handshakes`; a run part that ends on a flush still wanted is never
+    /// fused across its seam, `exec::part_blocks`). Default 1 since 2026-12-24: NBA 2K27 in a
+    /// still view, ten pairs, -0.81 +- 0.21 ms a frame on the PC. 0: they end there.
     #[inline]
     pub fn gfx_handshakes() -> bool {
         get(GFX_HANDSHAKES) != 0

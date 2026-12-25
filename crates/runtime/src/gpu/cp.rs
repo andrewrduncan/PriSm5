@@ -1291,7 +1291,7 @@ pub fn run_passed_line() -> String {
     format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part() + &gfx_handshakes_part()
 }
 
-/// `tune gfx_handshakes` (off by default): the graphics queue's runs go on through
+/// `tune gfx_handshakes` (on by default since 2026-12-24): the graphics queue's runs go on through
 /// its own handshakes, as the compute queues' do (`par_event`, `Cp::compute_pass`): a wait for
 /// a plain label the run itself writes before it (a worker orders its later work after that
 /// write, as `Cp::wait` does on the recording batch's own value), acquires, partial flushes
