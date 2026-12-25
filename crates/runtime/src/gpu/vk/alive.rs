@@ -132,8 +132,19 @@ impl State {
             self.former.entry(*p).or_default().extend(gone);
         }
         self.pools.entry(pool).or_default().retain(|c| !cbs.contains(c));
+        if let Some(of) = self.former.get_mut(&pool) {
+            of.retain(|c| !cbs.contains(c));
+        }
         cbs.iter().for_each(|c| self.reset(*c));
         self.pools.entry(pool).or_default().extend(cbs);
+    }
+
+    /// `pool` is destroyed, its command buffers with it. Its handle may be given out again, and
+    /// theirs to other pools: what it had is kept apart (`former`), not the next one's.
+    fn pool_gone(&mut self, pool: u64) {
+        self.reset_commands(pool);
+        let had = self.pools.remove(&pool).unwrap_or_default();
+        self.former.entry(pool).or_default().extend(had);
     }
 
     fn reset_commands(&mut self, pool: u64) {
@@ -357,8 +368,7 @@ unsafe extern "system" fn allocate_command_buffers(d: vk::Device, i: *const vk::
 // (Noted before the driver may give its handle, or its command buffers', to another.)
 unsafe extern "system" fn destroy_command_pool(d: vk::Device, p: vk::CommandPool, a: Alloc<'_>) {
     with(|s| {
-        s.reset_commands(p.as_raw());
-        s.pools.remove(&p.as_raw());
+        s.pool_gone(p.as_raw());
     });
     unsafe { (next().fp_v1_0().destroy_command_pool)(d, p, a) }
 }
@@ -518,5 +528,23 @@ mod tests {
         assert!(SPARED.load(Ordering::Relaxed) > 0, "counted: the old rule had reported it");
         s.reset_commands(new);
         assert!(s.check(cb)[0].contains("was reset"));
+    }
+    /// A destroyed pool's handle given out again, and its command buffer's to another pool: a reset
+    /// of the new pool under the old handle leaves that one recorded, and is counted. (With the
+    /// pool's list kept under its handle, each such reset read as one of the other's buffer.)
+    #[test]
+    fn a_reset_of_a_pool_under_a_destroyed_ones_handle_is_not_its_buffers() {
+        let mut s = State::default();
+        let (handle, other, cb, own) = (11, 12, 13, 14);
+        s.allocated(handle, &[cb]);
+        s.pool_gone(handle);
+        s.allocated(handle, &[own]);
+        s.allocated(other, &[cb]);
+        s.begin(cb);
+        s.cbs.get_mut(&cb).unwrap().ended = true;
+        let spared = SPARED.load(Ordering::Relaxed);
+        s.reset_commands(handle);
+        assert!(s.check(cb).is_empty(), "{:?}", s.check(cb));
+        assert!(SPARED.load(Ordering::Relaxed) > spared, "counted");
     }
 }
