@@ -3734,7 +3734,7 @@ mod retire_tests {
 
 #[cfg(test)]
 mod span_index_tests {
-    use super::SpanIndex;
+    use super::{SpanIndex, TurnSet};
 
     /// `TurnSet` (`tune scrub_steps`): with members coming and going, every member is visited
     /// within a round of `len` turns, none that has gone, and none twice in a round when nothing
