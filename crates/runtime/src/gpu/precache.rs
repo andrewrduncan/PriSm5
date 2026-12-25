@@ -81,19 +81,70 @@ fn clock_ms() -> u64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Video memory is short: the shared copies go before any texture does (they can be made again at
-/// any time), and none is made for `AWAY_MS` from now. Chunks a batch still binds go at a later
-/// call. Bytes given back. (Until 2026-12-24 eight chunks, 256 MiB, stayed.)
-pub fn give_way() -> u64 {
-    AWAY_UNTIL_MS.store(clock_ms() + AWAY_MS, Ordering::Relaxed);
+/// Memory over its mark: a chunk no batch reused for this many flips goes before any texture.
+const HOT_FLIPS: u64 = 60;
+
+/// The chunks in use that stay while memory is over its mark: eight, or a 32nd of the budget if that
+/// is less. They hold less than what they replace: 224 MiB of them kept some 500 MiB of the batches'
+/// own copies away (2026-12-24).
+fn hot_chunks() -> usize {
+    (crate::gpu::hal::budget_share(32, 8 * CHUNK) / CHUNK).max(1) as usize
+}
+
+/// Video memory is over its mark (`images::maybe_evict`, before any texture goes): the chunks nobody
+/// reuses go, and those in use past `hot_chunks`. `refused`: an allocation was refused or failed
+/// lately, which textures did not prevent: all go (they can be made again at any time), and none is
+/// made for `AWAY_MS`. Chunks a batch still binds go at a later call. Bytes given back.
+pub fn give_way(refused: bool) -> u64 {
+    if refused {
+        AWAY_UNTIL_MS.store(clock_ms() + AWAY_MS, Ordering::Relaxed);
+        AWAY_TIMES.fetch_add(1, Ordering::Relaxed);
+    }
     let mut gone = Vec::new();
     if let Some(c) = lock().as_mut() {
-        c.give_back(&mut gone);
-        c.bounds_changed();
+        c.give_back(if refused { 0 } else { hot_chunks() }, &mut gone);
+        if !gone.is_empty() {
+            c.bounds_changed();
+        }
     }
     // (Freed without the cache's lock: the recording threads wait for it.)
     gone.iter().map(|s| s.cap).sum()
 }
+/// Calls of `give_way` that sent all away.
+static AWAY_TIMES: AtomicU64 = AtomicU64::new(0);
+/// Chunks held now, and what left or missed video memory while there were any: [textures evicted,
+/// their bytes, images made in system memory].
+static HELD: AtomicU64 = AtomicU64::new(0);
+static DISPLACED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub fn note_displaced(textures: u64, bytes: u64, in_system: u64) {
+    if HELD.load(Ordering::Relaxed) != 0 {
+        for (c, n) in DISPLACED.iter().zip([textures, bytes, in_system]) {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Which of the chunks, given as (flip of the last reuse, order of filling), go at `flip` so that at
+/// most `keep` stay, each reused within `HOT_FLIPS`: indices, highest first.
+fn cold_chunks(chunks: &[(u64, u64)], flip: u64, keep: usize) -> Vec<usize> {
+    let mut by_use: Vec<usize> = (0..chunks.len()).collect();
+    by_use.sort_unstable_by_key(|&k| std::cmp::Reverse(chunks[k]));
+    let mut go: Vec<usize> = by_use.iter().enumerate().filter(|&(n, &k)| n >= keep || chunks[k].0 + HOT_FLIPS < flip).map(|(_, &k)| k).collect();
+    go.sort_unstable_by(|a, b| b.cmp(a));
+    go
+}
+
+#[test]
+fn chunks_in_use_stay_up_to_the_limit_and_idle_ones_go() {
+    // Last reused at 100, 30, 99, 40 (just inside the 60 flips at flip 100), 100.
+    let c = [(100, 1), (30, 2), (99, 3), (40, 4), (100, 5)];
+    assert_eq!(cold_chunks(&c, 100, 8), [1], "only the idle one");
+    assert_eq!(cold_chunks(&c, 100, 2), [3, 2, 1], "the two reused last stay");
+    assert_eq!(cold_chunks(&c, 100, 0), [4, 3, 2, 1, 0], "all");
+    assert!(cold_chunks(&[], 100, 0).is_empty());
+}
+
 /// Chunks given back.
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
@@ -161,6 +212,8 @@ struct Slot {
     chunk: Arc<Chunk>,
     /// When it was last started (`Cache::fills`): eviction order.
     filled: u64,
+    /// The flip an entry of it was last asked for or made.
+    used: u64,
     /// Keys of the entries made in it since (some may be gone or replaced):
     /// an eviction removes its entries without scanning all of them.
     keys: Vec<(u64, u64)>,
@@ -677,10 +730,18 @@ impl Cache {
         Arc::strong_count(&self.chunks[k].chunk) == 1
     }
 
-    /// Every entry goes, and each chunk that no batch binds, into `gone` (`give_way`).
-    fn give_back(&mut self, gone: &mut Vec<Slot>) {
-        self.current = None;
-        for k in (0..self.chunks.len()).rev() {
+    /// The chunks past the `keep` in use (`cold_chunks`) go into `gone` with their entries (`give_way`).
+    /// One that a batch binds stays, its entries too unless all are to go.
+    fn give_back(&mut self, keep: usize, gone: &mut Vec<Slot>) {
+        let flip = super::FRAMES.load(Ordering::Relaxed);
+        let seen: Vec<(u64, u64)> = self.chunks.iter().map(|s| (s.used, s.filled)).collect();
+        for k in cold_chunks(&seen, flip, keep) {
+            if keep != 0 && !self.unbound(k) {
+                continue;
+            }
+            if self.current.is_some_and(|c| c.0 == k) {
+                self.current = None;
+            }
             if !self.evict(k) {
                 continue;
             }
@@ -689,8 +750,12 @@ impl Cache {
             for e in self.entries.values_mut() {
                 e.slot = slot_after(e.slot, k, n);
             }
+            if let Some(c) = &mut self.current {
+                c.0 = slot_after(c.0, k, n);
+            }
             GIVEN_BACK.fetch_add(1, Ordering::Relaxed);
         }
+        HELD.store(self.chunks.len() as u64, Ordering::Relaxed);
     }
 
     /// Space for `n` bytes (256-byte aligned) in the chunk being filled, a
@@ -701,7 +766,7 @@ impl Cache {
         if n > CHUNK {
             return None;
         }
-        if clock_ms() < AWAY_UNTIL_MS.load(Ordering::Relaxed) || super::images::under_pressure() {
+        if clock_ms() < AWAY_UNTIL_MS.load(Ordering::Relaxed) || super::images::alloc_refused_lately() {
             return None;
         }
         if let Some((k, used)) = &mut self.current {
@@ -716,13 +781,14 @@ impl Cache {
         // one; 1 GiB left a quarter of the vista's shareable copies without
         // space, FINDINGS.md 2026-10-27).
         let mib = crate::gpu::hal::budget_share(16, super::tune::pre_share_mib() as u64 * (1 << 20));
-        let max = (mib / CHUNK).max(2) as usize;
+        let max = ((mib / CHUNK).max(2) as usize).min(if super::images::over_mark() { hot_chunks() } else { usize::MAX });
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
             Some(k) => k,
             None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max && !self.failed => match crate::gpu::hal::device_buffer(CHUNK, crate::gpu::hal::BufUsage::STORAGE | crate::gpu::hal::BufUsage::TRANSFER_DST | crate::gpu::hal::BufUsage::INDEX) {
                 Ok((buf, mem)) => {
-                    self.chunks.push(Slot { chunk: Arc::new(Chunk { buf, _mem: mem }), filled: 0, keys: Vec::new(), live: 0, cap: CHUNK });
+                    self.chunks.push(Slot { chunk: Arc::new(Chunk { buf, _mem: mem }), filled: 0, used: 0, keys: Vec::new(), live: 0, cap: CHUNK });
+                    HELD.store(self.chunks.len() as u64, Ordering::Relaxed);
                     self.chunks.len() - 1
                 }
                 Err(e) => {
@@ -751,6 +817,7 @@ impl Cache {
         };
         self.fills += 1;
         self.chunks[k].filled = self.fills;
+        self.chunks[k].used = super::FRAMES.load(Ordering::Relaxed);
         // An idle chunk has no entries left (each holds its chunk).
         self.chunks[k].keys.clear();
         self.chunks[k].live = 0;
@@ -839,6 +906,7 @@ pub fn lookup(base: u64, size: u64) -> Option<(Arc<Chunk>, u64, u64)> {
         if e.seq == 0 {
             return None;
         }
+        c.chunks[e.slot].used = super::FRAMES.load(Ordering::Relaxed);
         if e.checked == epoch {
             STATS[0].fetch_add(1, Ordering::Relaxed);
             let r = (e.chunk.clone(), e.offset, if e.on_copy { e.seq } else { 0 });
@@ -1208,6 +1276,12 @@ pub fn status() -> String {
         ENDS[1].load(Ordering::Relaxed),
         ENDS[2].load(Ordering::Relaxed),
         super::cp::EPOCH_GPU_WAITS.load(Ordering::Relaxed)
+    ) + &format!(
+        "      while chunks of them stood: {} textures ({} MiB) left video memory and {} images were made in system memory; all sent away {} times (an allocation refused)\n",
+        DISPLACED[0].load(Ordering::Relaxed),
+        DISPLACED[1].load(Ordering::Relaxed) >> 20,
+        DISPLACED[2].load(Ordering::Relaxed),
+        AWAY_TIMES.load(Ordering::Relaxed)
     ) + &if checks_reuse() {
         let c: [u64; 3] = std::array::from_fn(|k| CHECKED[k].load(Ordering::Relaxed));
         format!("    shared copies' content (DS_SHARE_CHECK): {} compared at a reuse, {} changed with the write seen, {} STALE\n", c[0], c[1], c[2])

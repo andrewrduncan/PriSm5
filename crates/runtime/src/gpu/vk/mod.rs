@@ -1944,7 +1944,7 @@ impl Ctx {
         if past {
             note_budget_refusal(std::panic::Location::caller());
             BUDGET_GATE.open(size);
-            super::images::note_pressure();
+            super::images::note_refused_alloc();
         }
         past
     }
@@ -2044,7 +2044,7 @@ impl Ctx {
             NoMemory::Limit => {
                 note_budget_refusal(at);
                 BUDGET_GATE.open(size);
-                super::images::note_pressure();
+                super::images::note_refused_alloc();
             }
         }
     }
@@ -2058,7 +2058,7 @@ impl Ctx {
         DRIVER_FAILED_MS.store(gate_clock_ms(), std::sync::atomic::Ordering::Relaxed);
         GATE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         note_refused_by(at, 0);
-        super::images::note_pressure();
+        super::images::note_refused_alloc();
     }
 
     /// The size of the largest device-local heap, bytes (at most

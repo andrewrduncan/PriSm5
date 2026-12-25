@@ -432,6 +432,7 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     let now = super::vk::SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size;
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
+    super::precache::note_displaced(0, 0, 1);
     Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
 }
 

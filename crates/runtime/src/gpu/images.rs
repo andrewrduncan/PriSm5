@@ -5025,6 +5025,24 @@ pub fn pressure_line() -> String {
     )
 }
 
+/// An allocation was refused for the budget or the limit, or failed: pressure (`note_pressure`), and
+/// more than the state over the mark that evicting textures leaves for as long as a scene is large.
+pub fn note_refused_alloc() {
+    REFUSED_UNTIL_MS.store(pressure_clock_ms() + PRESSURE_HOLD_MS, std::sync::atomic::Ordering::Relaxed);
+    note_pressure();
+}
+static REFUSED_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an allocation was refused or failed within `PRESSURE_HOLD_MS` (`note_refused_alloc`).
+pub fn alloc_refused_lately() -> bool {
+    REFUSED_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) > pressure_clock_ms()
+}
+
+/// Whether this process held more than its eviction mark at the last check (`maybe_evict`).
+pub fn over_mark() -> bool {
+    OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether video memory is under pressure now (`PRESSURE_UNTIL_MS`).
 pub fn under_pressure() -> bool {
     PRESSURE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) > pressure_clock_ms()
@@ -5444,8 +5462,8 @@ pub fn maybe_evict() {
     if (budget == 0 || used <= high) && !pressed {
         return;
     }
-    // (The shared batch-start copies first: any batch can make one again.)
-    let used = used.saturating_sub(super::precache::give_way());
+    // (The shared batch-start copies nobody uses first: any batch can make one again.)
+    let used = used.saturating_sub(super::precache::give_way(alloc_refused_lately()));
     if used <= high && !pressed {
         return;
     }
@@ -5508,6 +5526,7 @@ pub fn maybe_evict() {
     if out.0.is_empty() {
         return;
     }
+    super::precache::note_displaced(out.0.len() as u64, out.1, 0);
     let rounds = EVICTED[2].fetch_add(1, Relaxed) + 1;
     if rounds <= 20 || rounds % 100 == 0 {
         crate::info!(

@@ -2482,7 +2482,7 @@ fn alloc_block_now(_m: &Mirror) -> Result<PageMem, String> {
         && budget > 0
         && used.saturating_add(BLOCK) > budget
     {
-        super::images::note_pressure();
+        super::images::note_refused_alloc();
         return Err(format!("Metal placement heap (mirror block): refused, past this process's GPU-side budget ({} of {} MiB)", used >> 20, budget >> 20));
     }
     hal::metal::backend::sparse_block(BLOCK).map(PageMem::from_raw)
