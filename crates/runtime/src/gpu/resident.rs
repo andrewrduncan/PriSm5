@@ -1888,10 +1888,34 @@ pub fn tally_flush() {
 pub const SL_STALE: usize = 4;
 pub const SL_COMPARED: usize = 5;
 
-/// How many slots the session asks for (`DS_SLOTS_GIB`, whole GiB; 0: off).
-fn slots_wanted() -> u32 {
-    let gib: u64 = std::env::var("DS_SLOTS_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+/// How many slots the session asks for (`DS_SLOTS_GIB`, whole GiB; 0: off). Unset: 8 GiB on a card
+/// with its own video memory, none elsewhere (on a card sharing system memory a slot gains no
+/// faster memory). Asked once the device is open.
+pub fn slots_wanted() -> u32 {
+    #[cfg(gpu_vulkan)]
+    let own = super::vk::own_memory();
+    #[cfg(not(gpu_vulkan))]
+    let own = false;
+    slots_for(std::env::var("DS_SLOTS_GIB").ok().as_deref(), own)
+}
+
+/// Slots for `DS_SLOTS_GIB`'s value (None: unset) on a card with (`own`) or without memory of its own.
+fn slots_for(gib: Option<&str>, own: bool) -> u32 {
+    let gib: u64 = match gib {
+        Some(v) => v.parse().unwrap_or(0),
+        None if own => SLOTS_DEFAULT_GIB,
+        None => 0,
+    };
     ((gib << 30) >> SLOT_SHIFT).min(SLOTS_MAX as u64) as u32
+}
+
+/// The slots' size where a card has memory of its own and nothing is set (128 slots).
+const SLOTS_DEFAULT_GIB: u64 = 8;
+
+#[test]
+fn slots_are_on_by_default_for_a_card_with_its_own_memory_only() {
+    assert_eq!((slots_for(None, true), slots_for(None, false)), (128, 0));
+    assert_eq!((slots_for(Some("0"), true), slots_for(Some("2"), false)), (0, 32));
 }
 
 /// The block's size with the session's slots behind it, and the first slot's place.

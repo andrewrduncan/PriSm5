@@ -624,6 +624,7 @@ fn init_inner() -> Result<(), String> {
             seen.join(", ")
         );
         let (pdev, qf, props) = chosen.or(fallback).ok_or("no Vulkan device with graphics+compute")?;
+        OWN_MEMORY.store(props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU, std::sync::atomic::Ordering::Relaxed);
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
         // (The design decides the translation's subgroup modes: `shaders::plain_modes`.)
         let checked = modes_checked_on(props.vendor_id, props.device_id);
@@ -4172,3 +4173,10 @@ mod validation_switch_tests {
 pub static DEPTH_BOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether the device has fillModeNonSolid (line and point polygon modes; enabled when present).
 pub static FILL_NON_SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device taken has video memory of its own (a discrete card): the mirror's slots
+/// are on by default there alone (`resident::slots_wanted`).
+static OWN_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn own_memory() -> bool {
+    OWN_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+}
