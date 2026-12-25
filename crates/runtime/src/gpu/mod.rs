@@ -4886,13 +4886,18 @@ pub fn status_ex(with_stacks: bool) -> String {
 "));
     }
     s.push_str(&format!(
-        "    label-forced submits: {} (the next command an indirect or multi-draw: {}, its arguments read on the CPU)\n",
-        cp::LABEL_SUBMITS[0].load(Ordering::Relaxed),
-        cp::LABEL_SUBMITS[1].load(Ordering::Relaxed)
+        "    label-forced submits: {}; the first that could need the awaited work on the CPU (with a read of what unfinished GPU work writes / without): {}\n",
+        cp::LABEL_SUBMITS.load(Ordering::Relaxed),
+        ["multi-draw", "indirect draw", "indirect dispatch", "direct draw or dispatch", "CP memory read", "none before the next"]
+            .iter()
+            .zip(&cp::LABEL_NEXT)
+            .map(|(k, c)| format!("{k} {}/{}", c[1].load(Ordering::Relaxed), c[0].load(Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     if cp::mdi_probe_on() {
         let [n, same, differ, records, empty] = cp::MDI_PROBE.each_ref().map(|x| x.load(Ordering::Relaxed));
-        s.push_str(&format!("    multi-draw probe: {n} packets, records binding the same descriptors in {same}, different in {differ} (the first named in the log); {records} records, {empty} with no vertices or instances\n"));
+        s.push_str(&format!("    multi-draw probe: {n} packets, records binding the same descriptors in {same}, different in {differ}; {records} records, {empty} with no vertices or instances (from flip {}, DS_MDI_PROBE_FROM); the differing by their programs: {}\n", cp::mdi_probe_from(), cp::mdi_probe_programs()));
     }
     s.push_str(&format!(
         "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later, {} empty ones dropped at once, {} of those drawing at the flip's end (DS_DROP_EMPTY_ARGS=check: read again, unmapped, over the cap {:?})), {} dispatches ({} indirect skipped, their sizes absurd after their writers completed), {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
