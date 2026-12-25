@@ -7912,6 +7912,59 @@ fn stored_spec_keys(code_hash: u64, key_spec: &Spec) -> (u64, u64) {
     (plan_key, h.finish())
 }
 
+/// Whether stored program words `code` take `spec`'s resources: the plan made from them (as
+/// `translate_code_for_spec` makes it) has as many, of matching kinds. A graphics recipe written by
+/// an older analysis holds another resource list for the same program and fails at every start
+/// ('image resource N has no specialization'; 225 of NBA's 1464, 2026-12-25).
+pub(crate) fn spec_fits_code(code: &[u32], code_hash: u64, spec: &Spec) -> bool {
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    let Ok(i) = rdna::decode_program(code) else { return true };
+    let plan = rdna::analysis::analyze_opts(&i, spec.user_sgprs, spec.user_base, salted(plan_key, code_hash, spec.user_sgprs, spec.user_base), gpu_lengths());
+    resources_fit(plan.resources.iter().map(|r| r.kind), &spec.resources)
+}
+
+/// Whether a plan's resource kinds and a spec's resources go together one by one.
+fn resources_fit(kinds: impl ExactSizeIterator<Item = ResKind>, res: &[ResSpec]) -> bool {
+    kinds.len() == res.len()
+        && kinds.zip(res).all(|(k, r)| {
+            matches!(
+                (k, r),
+                (ResKind::Buffer, ResSpec::Buffer { .. }) | (ResKind::Global, ResSpec::Global | ResSpec::Buffer { .. }) | (ResKind::Sampler, ResSpec::Sampler) | (ResKind::Image | ResKind::ImageTable, ResSpec::Image { .. })
+            )
+        })
+}
+
+#[test]
+fn a_spec_fits_a_plan_only_resource_by_resource() {
+    let img = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
+    let buf = ResSpec::Buffer { format: 0, dst_sel: 0 };
+    let kinds = [ResKind::Image, ResKind::Sampler, ResKind::Buffer];
+    assert!(resources_fit(kinds.into_iter(), &[img.clone(), ResSpec::Sampler, buf.clone()]));
+    // (Shifted by one, as the old recipes are: a sampler where the plan has an image.)
+    assert!(!resources_fit(kinds.into_iter(), &[ResSpec::Sampler, img.clone(), buf.clone()]));
+    assert!(!resources_fit(kinds.into_iter(), &[img, ResSpec::Sampler]));
+}
+
+/// A recipe of the program's resources translates and gives the session's key; one written by
+/// an older analysis, its resources shifted by one, fits no plan and fails as the 225 did.
+#[test]
+fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
+    // image_sample_lz v7, [v12], s[16:23], s[24:27]; s_endpgm
+    let code = [0xf09c_0108u32, 0x00c4_070c, 0xBF81_0000];
+    let h = hash_words(&code);
+    let plan = rdna::analysis::analyze(&rdna::decode_program(&code).unwrap(), 28, 0);
+    let img = ResSpec::Image { dim: ImageDim::D2, class: rdna::translate::NumClass::Float, depth: false, order: 0 };
+    let res: Vec<ResSpec> = plan.resources.iter().map(|r| if r.kind == ResKind::Sampler { ResSpec::Sampler } else { img.clone() }).collect();
+    assert_eq!(res.len(), 2, "{:?}", plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>());
+    let good = Spec { user_sgprs: 28, resources: res.clone(), ..Spec::compute([8, 8, 1]) };
+    let shifted = Spec { resources: res.into_iter().rev().collect(), ..good.clone() };
+    assert!(spec_fits_code(&code, h, &good));
+    assert!(!spec_fits_code(&code, h, &shifted));
+    let tr = translate_code_for_spec(&code, h, good.clone()).expect("the good recipe translates");
+    assert_eq!(tr.key, key_for_spec(h, &good));
+    assert!(translate_code_for_spec(&code, h, shifted).is_err());
+}
+
 pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
