@@ -890,6 +890,8 @@ struct PlanChunks {
     end_state: Option<ChunkState>,
     end_unknown: Vec<u32>,
     sig: u64,
+    /// What the split went by and each chunk's share of it (`par::Laps`).
+    est: (usize, Vec<f64>),
 }
 
 /// The next parallel run planned before the run recorded past is collected (`Cp::plan_ahead`,
@@ -4827,7 +4829,19 @@ impl Cp {
         if costed.is_some() {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
+        let by_cost = costed.is_some();
         let firsts: Vec<usize> = costed.or_else(by_draws).unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
+        // What each chunk was expected to cost, by what the split went by (`par::Laps`).
+        let est = {
+            let costs = self.run_costs.get(&sig).filter(|_| by_cost).map(|r| &r.costs);
+            let sum = |a: usize, b: usize| match (costs, draws) {
+                (Some(c), _) => c[a..b].iter().map(|&x| x as f64).sum(),
+                (None, Some(d)) => d[a..b].iter().map(|&x| x as f64).sum(),
+                (None, None) => (b - a) as f64,
+            };
+            let each = (0..firsts.len()).map(|i| sum(firsts[i], firsts.get(i + 1).copied().unwrap_or(n))).collect();
+            (if by_cost { 0 } else if draws.is_some() { 1 } else { 2 }, each)
+        };
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
         // The state at each chunk's start.
         let mut st = self.chunk_state();
@@ -4919,7 +4933,7 @@ impl Cp {
             }
             st
         });
-        PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig }
+        PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est }
     }
 
     /// The stop "next run" of a stretch recorded past a run: the next run planned now, before
@@ -5162,7 +5176,7 @@ impl Cp {
             Some(pc) => pc,
             None => self.plan_chunks(f, from, &ends, by_draws.then_some(&draws[..]), run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
         };
-        let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig } = pc;
+        let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est } = pc;
         lap.mark(4);
         let mut workers = Vec::new();
         for i in 0..k.min(starts.len()) {
@@ -5217,6 +5231,7 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
         run.timed = true;
+        run.laps = super::par::Laps::new(est);
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
         run.passed_waits = std::sync::Arc::from(approved);
