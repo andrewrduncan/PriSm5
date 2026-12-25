@@ -6104,6 +6104,8 @@ impl Batched {
                 }
                 free_batched(held);
                 hal::reset(cmd).ok();
+                // (Never submitted: nothing of it is waited for. The device is lost, so nothing buried is freed.)
+                UPLOADS_NUMBERED.fetch_add(1, SeqCst);
                 self.spare.push((cmd, fence));
                 BATCHED_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -6141,6 +6143,9 @@ impl Batched {
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("batched texture uploads in flight ({} MiB)", bytes >> 20));
             }
             let Some((cmd, fence, held, _, _)) = self.inflight.pop_front() else { break };
+            // (Done, and with it every one opened before those still here.)
+            let left = self.inflight.len() as u64 + self.open.is_some() as u64;
+            UPLOADS_NUMBERED.fetch_max(UPLOADS_OPENED.load(SeqCst) - left, SeqCst);
             free_batched(held);
             {
                 hal::reset_fence(fence).ok();
@@ -6151,6 +6156,40 @@ impl Batched {
         }
     }
 }
+
+/// Uploads the grave has to know of (`exec::GraveView`): no batch being recorded, no numbered
+/// submission of one. Counts of command buffers, of batched uploads (`Batched`, submitted only with
+/// a later batch or by themselves) and of the untiling's own submissions (`submit_held`).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub(super) struct Uploads {
+    pub batched: u64,
+    pub own: u64,
+}
+
+impl Uploads {
+    /// All opened so far: what is let go of now may be named by any of them.
+    pub fn opened() -> Uploads {
+        Uploads { batched: UPLOADS_OPENED.load(SeqCst), own: OWN_OPENED.load(SeqCst) }
+    }
+
+    /// Those that `exec::done_seq` tells the end of (a numbered batch went with them or after them
+    /// on the same queue), or that are done.
+    pub fn settled() -> Uploads {
+        Uploads { batched: UPLOADS_NUMBERED.load(SeqCst), own: OWN_NUMBERED.load(SeqCst) }
+    }
+
+    pub fn cover(self, opened: Uploads) -> bool {
+        self.batched >= opened.batched && self.own >= opened.own
+    }
+}
+
+use std::sync::atomic::Ordering::SeqCst;
+static UPLOADS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UPLOADS_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The untiling's submissions begun, handed to the queue, and settled (`Uploads`).
+static OWN_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWN_SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWN_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory), if it has one, is freed once that completes.
@@ -6172,6 +6211,7 @@ fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &d
         };
         hal::begin(cmd, true).ok();
         b.open = Some((cmd, fence, Vec::new(), 0));
+        UPLOADS_OPENED.fetch_add(1, SeqCst);
         BATCHED_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(o) = b.open.as_mut() else { return Err("no open command buffer".into()) };
@@ -6197,10 +6237,18 @@ fn upload_ride() -> bool {
 /// The open batched uploads as a command buffer to go first in the main queue's submission of batch
 /// `seq` (the one that signals it), as page table updates do (`pagetable::pending_for`); None: none
 /// open, or they were submitted by themselves (`flush_uploads`: switch off, or a compute queue).
+/// `main`: that batch itself goes to the main queue.
 /// (The copy queue's part of a batch never waited for the main queue's uploads, then or now: it
 /// copies into the batch's own buffers. A parallel run's batches are submitted by the same paths,
 /// `exec::submit_specs`: review GH-42.)
-pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
+pub fn uploads_for(seq: u64, main: bool) -> Option<hal::CmdBuffer> {
+    // (The untiling's submissions the main queue has already run ahead of a batch there: its end is
+    // theirs too. Not only as the next untiling finds them done (`Images::reap`): a scene without
+    // new large textures would keep every image and import window dropped since. A batch on the
+    // compute queue ends whatever the main one is at.)
+    if main {
+        OWN_NUMBERED.fetch_max(OWN_SUBMITTED.load(SeqCst), SeqCst);
+    }
     if !upload_ride() || hal::timelines().compute.is_some() {
         flush_uploads();
         return None;
@@ -6215,6 +6263,8 @@ pub fn uploads_for(seq: u64) -> Option<hal::CmdBuffer> {
         hal::end(cmd).ok();
         super::exec::sent_unstamped();
         b.inflight.push_back((cmd, fence, held, bytes, Some(seq)));
+        // (`seq` was given out before this: whoever sees the store counts it among the submissions.)
+        UPLOADS_NUMBERED.store(UPLOADS_OPENED.load(SeqCst), SeqCst);
         BATCHED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS_RODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cmd
@@ -10512,7 +10562,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     // when a mapping changed in between (`mem::table_view_held`).
     let t_detile = std::time::Instant::now();
     step_ends(t_detile, "taking the write marks");
-    let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let g0 = crate::mem::MAP_GEN.load(SeqCst);
     let n_parts = key.levels as usize * layers as usize;
     // (A texture without its top level (`TOP_OUT`): that level is never uploaded.)
     let no_top = dropped(&key) as usize;
@@ -12286,6 +12336,8 @@ impl Images {
                 }
             }
             let (cmd, fence, qp, held) = self.inflight.pop_front().unwrap();
+            // (Done, and every one before it: they are counted and submitted under the image lock.)
+            OWN_NUMBERED.fetch_max(OWN_SUBMITTED.load(SeqCst) - self.inflight.len() as u64, SeqCst);
             note_upload_span(qp, || format!(": texture upload detiled on the GPU ({} KiB of buffers)", held.dev.iter().map(|b| b.2).sum::<u64>() >> 10));
             {
                 hal::reset_fence(fence).ok();
@@ -12368,10 +12420,12 @@ impl Images {
             stamp(cmd, qp, 1);
             hal::end(cmd).ok();
             super::exec::sent_unstamped();
+            OWN_OPENED.fetch_add(1, SeqCst);
             let r = match wait {
                 Some((sem, v)) => hal::submit(hal::Queue::Main, &[cmd], &[(sem, v, hal::Wait::All)], &[], Some(fence)),
                 None => hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)),
             };
+            OWN_SUBMITTED.fetch_add(1, SeqCst);
             match r {
                 Ok(()) => self.inflight.push_back((cmd, fence, qp, s)),
                 Err(e) => {
@@ -12742,7 +12796,7 @@ impl Images {
             checked += 1;
             // Parts with a sum from a mapped upload, mapped now (the table
             // first, then held under the guest-reader lock, as uploads do).
-            let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            let g0 = crate::mem::MAP_GEN.load(SeqCst);
             let todo: Vec<(usize, u64, u64)> = (0..prev.len())
                 .filter(|&i| prev[i] != SUB_NONE && prev[i] != SUB_UNMAPPED)
                 .map(|i| {
@@ -13422,7 +13476,7 @@ impl Images {
         let size = lay.size();
         // As for 2D textures: the mapping table before the lock, the
         // operating system after it only when a mapping changed meanwhile.
-        let g0 = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        let g0 = crate::mem::MAP_GEN.load(SeqCst);
         // GPU detiling for volumes of at least `tune gpu_detile` MiB whose swizzle it can do: the
         // import windows over the volume made now (before the guest-reader lock, as for 2D).
         let want_gpu = match super::tune::gpu_detile() {
@@ -16086,7 +16140,7 @@ impl Images {
         // looked at again once the memos have ended.)
         let quiet = || if out { super::exec::no_batch_open() } else { super::exec::no_batch_names_images() };
         let free = quiet() && {
-            LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            LOOKUP_GEN.fetch_add(1, SeqCst);
             gpu_images_changed(3);
             quiet()
         };
@@ -16701,7 +16755,7 @@ impl Images {
         let Some(img) = self.map.get(&key).filter(|i| i.gpu_written) else { return };
         // (As `card_range`, with its "no" kept.)
         let Some(t) = img.layout else { return };
-        let map_gen = || crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        let map_gen = || crate::mem::MAP_GEN.load(SeqCst);
         let Some((base, len)) = card_baseline_range(&mut self.card_no, key, img.image, t, map_gen, guest_size, crate::mem::host_readable) else { return };
         self.card_bytes.insert(key, (len, whole_hash(base, len)));
     }
@@ -19706,6 +19760,29 @@ mod promote_tests {
         assert!(im.shown.contains(&k));
         assert_eq!(im.written_to_promote(0, u64::MAX), None);
         assert_eq!(im.promote_image(k), Ok(false));
+    }
+
+    /// An untiling, a drop, and no untiling after it, where uploads never ride in a batch
+    /// (`DS_UPLOAD_RIDE=0`, or a compute queue): the next batch on the main queue tells the
+    /// untiling's end, one on the compute queue does not.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn what_was_dropped_after_an_untiling_goes_without_another_one() {
+        // (Before anything reads it: this test has the process to itself.)
+        unsafe { std::env::set_var("DS_UPLOAD_RIDE", "0") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(!upload_ride());
+        with(|im| im.submit_held(Held { dev: Vec::new(), copy_cmd: None }, DETILE_INFLIGHT, None, |_| {}));
+        let dropped = Uploads::opened();
+        assert!(dropped.own >= 1);
+        assert!(!Uploads::settled().cover(dropped), "no batch after it yet");
+        assert!(uploads_for(1, false).is_none());
+        assert!(!Uploads::settled().cover(dropped), "a batch on the compute queue may end before it");
+        assert!(uploads_for(2, true).is_none());
+        assert!(Uploads::settled().cover(dropped), "batch 2 ends after it: with that the image goes");
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
