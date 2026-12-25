@@ -14,7 +14,7 @@
 
 use super::super::desc::{Tsharp, Vsharp};
 use super::{pool, DataLoad, Found, Local, Prepared, Reader, Resolved, Translated, UserData};
-use rdna::analysis::{Plan, Prov, Ptr, ResKind};
+use rdna::analysis::{bfe, bfe64, buf_place, BinOp, CmpOp, Expr, Plan, Prov, Ptr, RecordWord, ResKind, Shared};
 use rdna::translate::{self, ImageDim, ResSpec, Spec, Stage};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -104,7 +104,7 @@ thread_local! {
 
 /// Where a pointer or word comes from: a user-data pair, a chain node's value, a
 /// program-relative address, or two user-data words with bits cleared (`Ptr::Pair`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Root {
     User(u16),
     Node(u16),
@@ -136,9 +136,70 @@ enum Word {
     /// No provenance the lean path evaluates (the full path reports it).
     Bad,
     /// Word `.1` (0 low, 1 high) of the `Ptr::Words` node `.0`, an expression or a record's word:
-    /// made by the full path's own evaluator (`Reader::eval`), as it makes it there.
-    Full(u16, bool),
+    /// part `.2` of the plan (`Part`); by the full path's own evaluator (`Reader::eval`) with
+    /// `tune shared_parts` 0 and where the plan has no such part (`NO_PART`).
+    Full(u16, bool, u16),
 }
+
+/// One step of the values a program computes before it uses them as descriptor words, pointers or
+/// offsets (`rdna::analysis::Expr`, and the chains and record words they are made from). A plan
+/// holds each distinct part once, however many expressions have it, and a preparation works it out
+/// once, when first asked for (`part_val`): the side a `Select` does not take is not looked at.
+/// The full path follows each expression as a tree, every shared part again: a sports title's pixel programs
+/// make every texture pointer from one table's address and read that address 188 to 266 times
+/// a draw (2026-12-25).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Part {
+    Const(u32),
+    User(u16),
+    /// A pointer the lane has a root for.
+    Root(Root),
+    /// The pointer read at `.1` behind pointer `.0`, its bits `.2` kept (`Ptr::Mem`, `Ptr::Base`).
+    PtrMem(u16, u32, u64),
+    /// The pointer made of two words, low and high (`Ptr::Words`).
+    PtrWords(u16, u16),
+    /// The dword at `.1` behind pointer `.0`.
+    Mem(u16, u32),
+    /// The low and the high half of pointer `.0` plus `.1`.
+    Lo(u16, u32),
+    Hi(u16, u32),
+    Bin(BinOp, u16, u16),
+    Bfe(u16, u16),
+    Bfe64(u16, u16, u16, bool),
+    Select(CmpOp, u16, u32, u16, u16),
+    /// `Expr::When`; without its other side, no value there.
+    When(CmpOp, u16, u16, u16, Option<u16>),
+    /// The dword at pointer `.0` plus `.1` plus the value of `.2` (`Expr::Load`).
+    Load(u16, u32, u16),
+    Buf(BufPart),
+    Record(RecordPart),
+    /// No value (`Prov::Unknown`, `Prov::Table`).
+    Nothing,
+}
+
+/// `rdna::analysis::BufLoad` of parts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct BufPart {
+    base: u16,
+    word1: u16,
+    records: u16,
+    at: u32,
+    reg: u16,
+}
+
+/// `rdna::analysis::RecordWord` of parts, and the word itself for its rule.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct RecordPart {
+    word: Shared<RecordWord>,
+    base: u16,
+    word1: u16,
+    records: u16,
+    from: u16,
+    first: u16,
+}
+
+/// No part: the plan has as many as a u16 numbers.
+const NO_PART: u16 = u16::MAX;
 
 /// A resource: its descriptor's first dword's pointer and offset when read from memory, whether
 /// its dwords are one block behind it, and each dword's rule.
@@ -160,6 +221,10 @@ struct Res {
     delegate: bool,
     /// `super::picked_whole` of its words.
     whole: bool,
+    /// `delegate`: its words as parts of the plan (None: too many parts; the full path's rules).
+    parts: Option<[u16; 8]>,
+    /// Its first word is an expression (`super::resource_words`: a picked T#).
+    expr: bool,
     /// A read-only image table the lane takes (`lean_tables`): its instructions' facts, and whether
     /// the plan lists records that pick its entries (then taken only when listed whole).
     table: Option<(super::ImageFacts, bool)>,
@@ -298,6 +363,9 @@ pub(super) fn check_on() -> bool {
 struct Build {
     v: Vec<(Ptr, Node)>,
     at: std::collections::HashMap<u64, Vec<u16>>,
+    /// The plan's distinct parts, those a part is made from before it, and each one's number.
+    parts: Vec<Part>,
+    part_at: std::collections::HashMap<Part, u16>,
 }
 
 impl Build {
@@ -312,6 +380,84 @@ impl Build {
         i
     }
 
+    /// The number of `p`, new or the one it has.
+    fn part(&mut self, p: Part) -> Option<u16> {
+        if let Some(&i) = self.part_at.get(&p) {
+            return Some(i);
+        }
+        let i = u16::try_from(self.parts.len()).ok().filter(|&i| i != NO_PART)?;
+        self.parts.push(p.clone());
+        self.part_at.insert(p, i);
+        Some(i)
+    }
+
+    /// A pointer's part: the lane's node where there is one already (none is made here: a plan's
+    /// nodes are counted), else the chain's own parts.
+    fn ptr_part(&mut self, p: &Ptr) -> Option<u16> {
+        if matches!(p, Ptr::Mem(..) | Ptr::Base(..) | Ptr::Words(_)) {
+            if let Some(i) = self.find(super::ptr_hash(p), p) {
+                return self.part(Part::Root(Root::Node(i)));
+            }
+        }
+        let part = match p {
+            Ptr::User(k) => Part::Root(Root::User(*k)),
+            Ptr::Pc(o) => Part::Root(Root::Pc(*o)),
+            Ptr::Pair(lo, hi, clear) => Part::Root(Root::Pair(*lo, *hi, *clear)),
+            Ptr::Mem(inner, off) => Part::PtrMem(self.ptr_part(inner)?, *off, u64::MAX),
+            Ptr::Base(inner, off) => Part::PtrMem(self.ptr_part(inner)?, *off, 0xFFFF_FFFF_FFFF),
+            Ptr::Words(w) => Part::PtrWords(self.prov_part(&w[0])?, self.prov_part(&w[1])?),
+        };
+        self.part(part)
+    }
+
+    /// A descriptor word's part.
+    fn prov_part(&mut self, p: &Prov) -> Option<u16> {
+        let part = match p {
+            Prov::User(k) => Part::User(*k),
+            Prov::Const(c) => Part::Const(*c),
+            Prov::Mem(p, off) => Part::Mem(self.ptr_part(p)?, *off),
+            Prov::PtrLo(p, b) => Part::Lo(self.ptr_part(p)?, *b),
+            Prov::PtrHi(p, b) => Part::Hi(self.ptr_part(p)?, *b),
+            Prov::Expr(e) => return self.expr_part(e),
+            Prov::Record(w) => Part::Record(RecordPart {
+                word: w.clone(),
+                base: self.ptr_part(&w.base)?,
+                word1: self.prov_part(&w.word1)?,
+                records: self.prov_part(&w.records)?,
+                from: self.prov_part(&w.from)?,
+                first: self.prov_part(&w.first)?,
+            }),
+            Prov::Unknown | Prov::Table(..) => Part::Nothing,
+        };
+        self.part(part)
+    }
+
+    fn expr_part(&mut self, e: &Expr) -> Option<u16> {
+        let part = match e {
+            Expr::Leaf(p) => return self.prov_part(p),
+            Expr::Bin(op, a, b) => Part::Bin(*op, self.expr_part(a)?, self.expr_part(b)?),
+            Expr::Bfe(v, spec) => Part::Bfe(self.expr_part(v)?, self.expr_part(spec)?),
+            Expr::Bfe64(lo, hi, spec, high) => Part::Bfe64(self.expr_part(lo)?, self.expr_part(hi)?, self.expr_part(spec)?, *high),
+            Expr::Select(op, a, c, t, f) => Part::Select(*op, self.expr_part(a)?, *c, self.expr_part(t)?, self.expr_part(f)?),
+            Expr::When(op, a, b, t, f) => {
+                let (a, b, t) = (self.expr_part(a)?, self.expr_part(b)?, self.expr_part(t)?);
+                let f = match f {
+                    Some(f) => Some(self.expr_part(f)?),
+                    None => None,
+                };
+                Part::When(*op, a, b, t, f)
+            }
+            Expr::Load(p, bias, off) => Part::Load(self.ptr_part(p)?, *bias, self.expr_part(off)?),
+            Expr::Buf(l) => Part::Buf(BufPart {
+                base: self.ptr_part(&l.base)?,
+                word1: self.prov_part(&l.word1)?,
+                records: self.prov_part(&l.records)?,
+                at: l.at,
+                reg: self.expr_part(&l.reg)?,
+            }),
+        };
+        self.part(part)
+    }
 }
 
 impl std::ops::Deref for Build {
@@ -341,8 +487,8 @@ fn root_of(p: &Ptr, nodes: &mut Build) -> Option<Root> {
             // (A word of an expression or a record: the full path's evaluator makes it. This
             // node's number is the next one: nothing is pushed in between.)
             let at = nodes.len() as u16;
-            let full = |x: Word, p: &Prov, high: bool| match x {
-                Word::Bad if matches!(p, Prov::Expr(_) | Prov::Record(_)) => Word::Full(at, high),
+            let mut full = |x: Word, p: &Prov, high: bool| match x {
+                Word::Bad if matches!(p, Prov::Expr(_) | Prov::Record(_)) => Word::Full(at, high, nodes.prov_part(p).unwrap_or(NO_PART)),
                 x => x,
             };
             let (lo, hi) = (full(lo, &w[0], false), full(hi, &w[1], true));
@@ -381,6 +527,15 @@ fn word_of(p: &Prov, nodes: &mut Build) -> Word {
         // Draw-time expressions are evaluated by the full path only.
         Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_) => Word::Bad,
     }
+}
+
+/// The parts of a resource's words (at most 8).
+fn part_numbers(nodes: &mut Build, dwords: &[Prov]) -> Option<[u16; 8]> {
+    let mut v = [NO_PART; 8];
+    for (p, at) in dwords.iter().zip(&mut v) {
+        *at = nodes.prov_part(p)?;
+    }
+    Some(v)
 }
 
 fn compile_loads(plan: &Plan, nodes: &mut Build) -> Option<Vec<Load>> {
@@ -449,7 +604,9 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // the full path resolves through chains this plan does not hold.)
         let no_rule = |p: &Prov| matches!(p, Prov::Unknown | Prov::Table(..) | Prov::Expr(_) | Prov::Record(_));
         let delegate = lean_expr() && r.dwords.len() <= 8 && r.dwords.iter().any(no_rule) && r.dwords.iter().zip(&words).all(|(p, w)| !matches!(w, Word::Bad) || no_rule(p));
-        res.push(Res { kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
+        let parts = if delegate { part_numbers(&mut nodes, &r.dwords) } else { None };
+        let expr = matches!(r.dwords.first(), Some(Prov::Expr(_)));
+        res.push(Res { parts, expr, kind: r.kind, first, block: plan.blocks.get(i).copied().unwrap_or(false), n: r.dwords.len().min(8) as u8, words, written: r.written, extent: r.extent.map(|e| e as u64), runtime: r.runtime.then_some(r.formatted), delegate, whole: delegate && super::picked_whole(&r.dwords), table });
     }
     ROOT_FAIL.with(|c| c.set(0));
     if compile_loads(&plan, &mut nodes).is_none() {
@@ -565,7 +722,7 @@ impl std::ops::DerefMut for ValsBack {
     }
 }
 
-fn node_val<'a>(i: usize, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
+fn node_val<'a>(i: usize, nodes: &'a Build, vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     if let Some(v) = vals.get(i) {
         return Some(v);
     }
@@ -588,7 +745,7 @@ fn node_val<'a>(i: usize, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Re
     Some(v)
 }
 
-fn root_val<'a>(r: Root, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
+fn root_val<'a>(r: Root, nodes: &'a Build, vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
     match r {
         Root::User(k) => Some((*user.get(k as usize)? as u64) | ((*user.get(k as usize + 1)? as u64) << 32)),
         Root::Pc(o) => Some(code_base + o),
@@ -597,7 +754,7 @@ fn root_val<'a>(r: Root, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Rea
     }
 }
 
-fn eval_word<'a>(w: Word, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u32> {
+fn eval_word<'a>(w: Word, nodes: &'a Build, vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u32> {
     match w {
         Word::User(k) => user.get(k as usize).copied(),
         Word::Const(c) => Some(c),
@@ -608,11 +765,150 @@ fn eval_word<'a>(w: Word, nodes: &'a [(Ptr, Node)], vals: &mut Vals, rd: &mut Re
         Word::PtrLo(r, b) => Some((root_val(r, nodes, vals, rd, user, code_base)? + b as u64) as u32),
         Word::PtrHi(r, b) => Some(((root_val(r, nodes, vals, rd, user, code_base)? + b as u64) >> 32) as u32),
         Word::Bad => None,
-        Word::Full(i, high) => match &nodes[i as usize].0 {
+        Word::Full(_, _, part) if part != NO_PART && super::super::tune::shared_parts() => part_val(part, nodes, vals, rd, user, code_base).map(|v| v as u32),
+        Word::Full(i, high, _) => match &nodes[i as usize].0 {
             Ptr::Words(w) => rd.eval(&w[high as usize], user),
             _ => None,
         },
     }
+}
+
+/// A part's value, worked out once a preparation and kept beside the nodes' (`Reader::eval` and
+/// `Expr::eval`, whose order and rules these are; None: a read of it failed). Words lie in the low
+/// half.
+fn part_val<'a>(i: u16, nodes: &'a Build, vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64) -> Option<u64> {
+    let p = &nodes.parts[i as usize];
+    match p {
+        Part::Const(c) => return Some(*c as u64),
+        Part::User(k) => return user.get(*k as usize).map(|&v| v as u64),
+        Part::Root(r) => return root_val(*r, nodes, vals, rd, user, code_base),
+        _ => {}
+    }
+    let at = nodes.len() + i as usize;
+    if let Some(v) = vals.get(at) {
+        return Some(v);
+    }
+    #[cfg(test)]
+    PARTS_MADE.with(|c| c.set(c.get() + 1));
+    let mut val = |i: u16, rd: &mut Reader<'a>| part_val(i, nodes, vals, rd, user, code_base);
+    let v = match p {
+        Part::Const(_) | Part::User(_) | Part::Root(_) => unreachable!("answered above"),
+        Part::PtrMem(b, off, mask) => {
+            let base = val(*b, rd)? + *off as u64;
+            let mut w = [0u32; 2];
+            if base % 4 != 0 || !rd.read_into(base, &mut w) {
+                return None;
+            }
+            (w[0] as u64 | (w[1] as u64) << 32) & mask
+        }
+        Part::PtrWords(lo, hi) => {
+            let lo = val(*lo, rd)?;
+            lo | val(*hi, rd)? << 32
+        }
+        Part::Mem(b, off) => {
+            let b = val(*b, rd)?;
+            rd.u32(b + *off as u64)? as u64
+        }
+        Part::Lo(b, off) => (val(*b, rd)? + *off as u64) as u32 as u64,
+        Part::Hi(b, off) => (val(*b, rd)? + *off as u64) >> 32,
+        Part::Bin(op, a, b) => {
+            let x = val(*a, rd)? as u32;
+            op.of(x, val(*b, rd)? as u32) as u64
+        }
+        Part::Bfe(v, spec) => {
+            let v = val(*v, rd)? as u32;
+            bfe(v, val(*spec, rd)? as u32) as u64
+        }
+        Part::Bfe64(lo, hi, spec, high) => {
+            let lo = val(*lo, rd)?;
+            let v = lo | val(*hi, rd)? << 32;
+            bfe64(v, val(*spec, rd)? as u32, *high) as u64
+        }
+        Part::Select(op, a, c, t, f) => {
+            let x = val(*a, rd)? as u32;
+            val(if op.holds(x, *c) { *t } else { *f }, rd)?
+        }
+        Part::When(op, a, b, t, f) => {
+            let x = val(*a, rd)? as u32;
+            let y = val(*b, rd)? as u32;
+            val(if op.holds(x, y) { *t } else { (*f)? }, rd)?
+        }
+        Part::Load(b, bias, off) => {
+            let o = val(*off, rd)? as u32;
+            let b = val(*b, rd)?;
+            rd.u32(b.wrapping_add(bias.wrapping_add(o) as u64))? as u64
+        }
+        Part::Buf(l) => match buf_part_place(l, 4, &mut |i| val(i, rd))? {
+            Some(at) => {
+                let b = val(l.base, rd)?;
+                rd.u32(b.wrapping_add(at as u64))? as u64
+            }
+            None => 0,
+        },
+        Part::Record(r) => {
+            let (word1, records, from) = (val(r.word1, rd)? as u32, val(r.records, rd)? as u32, val(r.from, rd)? as u32);
+            let record = val(r.first, rd)? as u32;
+            match r.word.place(record, word1, records, from) {
+                Some(at) => {
+                    let b = val(r.base, rd)?;
+                    rd.u32(b + at)? as u64
+                }
+                // (Past the last record a read gives 0.)
+                None => 0,
+            }
+        }
+        Part::Nothing => return None,
+    };
+    vals.set(at, v);
+    Some(v)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Parts worked out on this thread.
+    static PARTS_MADE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// `BufLoad::place` of parts.
+#[inline]
+fn buf_part_place(l: &BufPart, n: u32, val: &mut dyn FnMut(u16) -> Option<u64>) -> Option<Option<u32>> {
+    let reg = val(l.reg)? as u32;
+    let word1 = val(l.word1)? as u32;
+    Some(buf_place(l.at, n, reg, word1, val(l.records)? as u32))
+}
+
+/// `super::resource_words` for a resource whose words are parts: the same rules. Err: a word
+/// without a value.
+#[allow(clippy::too_many_arguments)]
+fn part_words<'a>(r: &Res, parts: &[u16; 8], conditional: bool, nodes: &'a Build, vals: &mut Vals, rd: &mut Reader<'a>, user: &[u32], code_base: u64, w: &mut [u32; 8]) -> Result<(), ()> {
+    let n = r.n as usize;
+    let picked = r.kind == ResKind::Image && r.expr;
+    if picked && r.whole {
+        if let Part::Buf(l) = &nodes.parts[parts[0] as usize] {
+            let done = match buf_part_place(l, 4 * n as u32, &mut |i| part_val(i, nodes, vals, rd, user, code_base)) {
+                Some(Some(at)) => part_val(l.base, nodes, vals, rd, user, code_base).is_some_and(|b| rd.read_into(b + at as u64, &mut w[..n])),
+                Some(None) => {
+                    w[..n].fill(0);
+                    true
+                }
+                None => false,
+            };
+            if done {
+                return Ok(());
+            }
+        }
+    }
+    for k in 0..n {
+        match part_val(parts[k], nodes, vals, rd, user, code_base) {
+            Some(v) => w[k] = v as u32,
+            None if conditional && matches!(r.kind, ResKind::Buffer | ResKind::Global | ResKind::Sampler) || picked => {
+                *w = [0; 8];
+                break;
+            }
+            None => return Err(()),
+        }
+    }
+    Ok(())
 }
 
 /// The lean preparation of a stage: its program, user data, stage kind and user-data layout,
@@ -830,8 +1126,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let mut rd = Reader::lean(addr, lp.hints.get());
     rd.load_spans();
     let nodes_ref = lp.nodes.borrow();
-    let nodes: &[(Ptr, Node)] = &nodes_ref;
-    let mut vals = ValsBack(Vals::take(nodes.len()));
+    let nodes: &Build = &nodes_ref;
+    let mut vals = ValsBack(Vals::take(nodes.len() + nodes.parts.len()));
+    let shared_parts = super::super::tune::shared_parts();
     LAST_WIDE.with(|w| w.set(lp.wide));
     let code_base = addr;
     let nres = lp.res.len();
@@ -864,7 +1161,14 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         let n = r.n as usize;
         let block = r.block && src.is_some_and(|b| rd.read_into(b, &mut w[..n]));
         if !block && r.delegate {
-            if super::resource_words(&mut rd, &lp.plan, i, Some(r.whole), user, &mut w).is_err() {
+            let bad = match &r.parts {
+                Some(parts) if shared_parts => {
+                    let conditional = lp.plan.conditional.get(i).copied().unwrap_or(false);
+                    part_words(r, parts, conditional, nodes, &mut vals, &mut rd, user, code_base, &mut w).is_err()
+                }
+                _ => super::resource_words(&mut rd, &lp.plan, i, Some(r.whole), user, &mut w).is_err(),
+            };
+            if bad {
                 FAIL_AT[1].fetch_add(1, Ordering::Relaxed);
                 fail(resources, res_addrs);
                 return None;
@@ -1304,7 +1608,7 @@ pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], us
     let trs = lp.trs.borrow();
     let te = trs.iter().find(|e| Arc::ptr_eq(&e.tr, &first.tr))?;
     let nodes_ref = lp.nodes.borrow();
-    let nodes: &[(Ptr, Node)] = &nodes_ref;
+    let nodes: &Build = &nodes_ref;
     if te.sgpr_dwords != block.len() || nodes.len() > MAX_NODES || nodes.iter().any(|(_, n)| n.words.is_some()) || lp.res.len() != first.resources.len() {
         return None;
     }
@@ -1650,10 +1954,150 @@ pub fn status() -> String {
     ) + &timing
 }
 
+/// The preparation of recorded draws (`gpu::drawdump`), without card and game:
+/// `DS_BENCH_DRAWS=file[,file] <test binary> bench_recorded_draws --ignored --nocapture --test-threads 1`.
+/// Every draw both ways (`tune shared_parts` 0 and 1), compared; then draw 80 over and over by turns.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::gpu::{shaders::RegRead, tune};
+
+    struct Regs<'a> {
+        sh: &'a [u32],
+        ctx: &'a [u32],
+    }
+    impl RegRead for Regs<'_> {
+        fn sh(&self, i: u32) -> u32 {
+            self.sh.get(i as usize).copied().unwrap_or(0)
+        }
+        fn ctx(&self, a: u32) -> u32 {
+            self.ctx.get((a.wrapping_sub(0x28000) / 4) as usize).copied().unwrap_or(0)
+        }
+    }
+
+    struct Draw {
+        sh: Vec<u32>,
+        ranges: Vec<(u64, u32)>,
+        words: Vec<u32>,
+    }
+
+    fn page(a: u64) {
+        use crate::mem::{PAGE, PROT_CPU_READ, PROT_CPU_WRITE, PROT_GPU_READ};
+        let a = a & !(PAGE - 1);
+        if !crate::gpu::cp::guest_readable(a, 4) {
+            crate::mem::MEM.lock().map(a, PAGE, crate::mem::VmaKind::Internal, PROT_CPU_READ | PROT_CPU_WRITE | PROT_GPU_READ, 0, 0, "bench").unwrap();
+        }
+    }
+
+    fn put(a: u64, w: &[u32]) {
+        page(a);
+        page(a + 4 * w.len() as u64 - 1);
+        for (k, &x) in w.iter().enumerate() {
+            unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, x) };
+        }
+    }
+
+    fn set(d: &Draw) {
+        let mut at = 0;
+        for &(a, n) in &d.ranges {
+            put(a, &d.words[at..at + n as usize / 4]);
+            at += n as usize / 4;
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_recorded_draws() {
+        crate::mem::reserve_guest_range().unwrap();
+        for path in std::env::var("DS_BENCH_DRAWS").expect("DS_BENCH_DRAWS").split(',') {
+            let b = std::fs::read(path).unwrap();
+            let f: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let (ps, vs) = (f[2] as u64 | (f[3] as u64) << 32, f[4] as u64 | (f[5] as u64) << 32);
+            let (na, nb) = (f[6] as usize, f[7] as usize);
+            let mut i = 8;
+            for (a, n) in [(ps, na), (vs, nb)] {
+                for (k, w) in f[i..i + n].chunks(1024).enumerate() {
+                    put(a + 4096 * k as u64, w);
+                }
+                i += n;
+            }
+            let ctx = f[i..i + 1024].to_vec();
+            i += 1024;
+            let mut draws = Vec::new();
+            while i < f.len() {
+                let sh = f[i + 2..i + 258].to_vec();
+                let (nu, nr, nw) = (f[i + 258] as usize, f[i + 259] as usize, f[i + 260] as usize);
+                i += 261 + nu;
+                let ranges = (0..nr).map(|k| (f[i + 3 * k] as u64 | (f[i + 3 * k + 1] as u64) << 32, f[i + 3 * k + 2])).collect();
+                i += 3 * nr;
+                draws.push(Draw { sh, ranges, words: f[i..i + nw].to_vec() });
+                i += nw;
+            }
+            let prep = |d: &Draw| super::super::prepare_ps(&Regs { sh: &d.sh, ctx: &ctx });
+            // (The full path makes the plans and translations; the lane learns them.)
+            for on in [0, 1] {
+                assert!(tune::set("shared_parts", on));
+                for d in &draws {
+                    set(d);
+                    for _ in 0..2 {
+                        prep(d).unwrap();
+                    }
+                }
+            }
+            let mut sums = [[0u64; 4]; 2];
+            let (mut lean, mut same) = (0, 0);
+            for d in &draws {
+                set(d);
+                let mut got = Vec::new();
+                for on in [0, 1u64] {
+                    assert!(tune::set("shared_parts", on));
+                    let before = (STATS[0].load(Ordering::Relaxed), PARTS_MADE.with(|c| c.get()), super::super::LEAVES_MADE.with(|c| c.get()));
+                    let p = prep(d).unwrap();
+                    lean += STATS[0].load(Ordering::Relaxed) - before.0;
+                    let s = &mut sums[on as usize];
+                    s[0] += p.found.reads.len() as u64;
+                    s[1] += p.found.words.len() as u64;
+                    s[2] += PARTS_MADE.with(|c| c.get()) - before.1;
+                    s[3] += super::super::LEAVES_MADE.with(|c| c.get()) - before.2;
+                    got.push(p);
+                }
+                let recorded: Vec<(u64, u64)> = d.ranges.iter().map(|r| (r.0, r.1 as u64)).collect();
+                let c = got.iter().map(|p| covered(&p.found.reads)).collect::<Vec<_>>();
+                let d = differences(&got[0], &got[1]);
+                assert!(d.is_empty() && got[0].sgpr_data == got[1].sgpr_data, "{d:?}");
+                assert_eq!(c[0], c[1]);
+                same += (c[1] == covered(&recorded)) as u32;
+            }
+            let n = draws.len() as u64;
+            println!("{ps:#x}: {n} draws, {lean} of {} by the lane, both ways equal; bytes read as recorded in {same}", 2 * n);
+            for (on, s) in sums.iter().enumerate() {
+                println!("  shared_parts {on}: a draw reads {} ranges, {} words; parts worked out {}, tree leaves and loads {}", s[0] / n, s[1] / n, s[2] / n, s[3] / n);
+            }
+            let d = &draws[draws.len() / 2];
+            set(d);
+            let mut us = [Vec::new(), Vec::new()];
+            for turn in 0..40 {
+                let on = [0, 1, 1, 0][turn % 4];
+                assert!(tune::set("shared_parts", on as u64));
+                let t = std::time::Instant::now();
+                for _ in 0..1000 {
+                    std::hint::black_box(prep(d).unwrap());
+                }
+                us[on].push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            for v in &mut us {
+                v.sort_by(f64::total_cmp);
+            }
+            println!("  one draw over and over, us a preparation (median of 20 x 1000): 0: {:.2}, 1: {:.2}", us[0][10], us[1][10]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rdna::analysis::Shared;
+    use rdna::analysis::BufLoad;
+
 
     /// Guest memory for the chains: at `a` 70 pointers (to 16-byte records at `a + 0x1000`, whose
     /// first two words are the record's number times 3, plus 1 and 2), at `a + 0x2000` the two
@@ -1702,7 +2146,6 @@ mod tests {
         let want: Vec<Option<u64>> = ch.iter().map(|p| full.ptr(p, &user)).collect();
         let mut nodes = Build::default();
         let roots: Vec<Root> = ch.iter().map(|p| root_of(p, &mut nodes).expect("compiled")).collect();
-        let nodes = nodes.v;
         let mut vals = ValsBack(Vals::take(nodes.len()));
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
@@ -1746,7 +2189,6 @@ mod tests {
     /// the value and the bytes read as the full path's.
     #[test]
     fn a_pointer_of_an_expression_word_reads_what_the_full_path_reads() {
-        use rdna::analysis::{BinOp, Expr};
         let a = memory();
         assert!(crate::gpu::tune::set("lean_chains", 1));
         let user = [a as u32, (a >> 32) as u32];
@@ -1757,15 +2199,79 @@ mod tests {
         let want: Vec<Option<u64>> = ch.iter().map(|p| full.ptr(p, &user)).collect();
         let mut nodes = Build::default();
         let roots: Vec<Root> = ch.iter().map(|p| root_of(p, &mut nodes).expect("compiled")).collect();
-        assert!(nodes.iter().any(|(_, n)| matches!(n.words, Some((Word::Full(_, false), Word::User(1))))));
-        let nodes = nodes.v;
-        let mut vals = ValsBack(Vals::take(nodes.len()));
+        assert!(nodes.iter().any(|(_, n)| matches!(n.words, Some((Word::Full(_, false, _), Word::User(1))))));
+        let mut vals = ValsBack(Vals::take(nodes.len() + nodes.parts.len()));
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
         assert_eq!(want, got);
         assert_eq!(got[1], Some(a + 0x1000));
         assert_eq!(got[0], Some((4 | 5u64 << 32) as u64));
         assert_eq!(covered(&full.reads), covered(&rd.reads));
+    }
+
+    /// Expressions of every kind that share their leaves, some within one another: each part is worked
+    /// out once, with the tree's values; the side a `Select` does not take, unreadable here, is not
+    /// looked at, and one it does take gives none.
+    #[test]
+    fn shared_parts_give_what_the_trees_give_and_are_worked_out_once() {
+        let a = memory();
+        let user = [a as u32, (a >> 32) as u32, 40, 0];
+        let e = |x: Expr| Shared::new(x);
+        let leaf = |p: Prov| e(Expr::Leaf(p));
+        let (lo, hi) = (leaf(Prov::Mem(Ptr::User(0), 0x2000)), leaf(Prov::Mem(Ptr::User(0), 0x2004)));
+        let c = |v: u32| leaf(Prov::Const(v));
+        // (Pointers made as the programs make them: an address read from memory plus an offset.)
+        let at = |off: u32| {
+            let l = Prov::Expr(e(Expr::Bin(BinOp::Add, lo.clone(), c(off))));
+            let carry = e(Expr::Bin(BinOp::Carry, lo.clone(), c(off)));
+            Ptr::Words(Shared::new([l, Prov::Expr(e(Expr::Bin(BinOp::Add, hi.clone(), carry)))]))
+        };
+        let nowhere = Ptr::Words(Shared::new([Prov::Const(0x40), Prov::Const(0)]));
+        let bad = e(Expr::Load(nowhere, 0, c(0)));
+        let half = |take: u32| Expr::Select(CmpOp::Eq, leaf(Prov::User(2)), take, e(Expr::Load(Ptr::User(0), 0x1000, leaf(Prov::User(2)))), bad.clone());
+        // (User word 2 is 40: below 41, not below 40.)
+        let when = |n: u32, other: Option<Shared<Expr>>| Expr::When(CmpOp::Lt, leaf(Prov::User(2)), c(n), hi.clone(), other);
+        let buf = |records: u32| BufLoad { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(records), at: 0x1000, reg: Expr::Leaf(Prov::User(2)) };
+        let record = RecordWord { base: Ptr::User(0), word1: Prov::Const(16 << 16), records: Prov::Const(0x200), at: 4, step: 0, from: Prov::Const(0), first: Prov::Const(0x101) };
+        let word = |x: Expr| Prov::Expr(e(x));
+        let mut all: Vec<Prov> = (0..60u32).map(|i| Prov::Mem(at(16 * i), 4)).collect();
+        all.extend([
+            word(Expr::Bfe(lo.clone(), c(8 << 16 | 4))),
+            word(Expr::Bfe(lo.clone(), c(32 << 16))),
+            word(Expr::Bfe64(lo.clone(), hi.clone(), c(20 << 16 | 28), false)),
+            word(Expr::Bfe64(lo.clone(), hi.clone(), c(40 << 16 | 4), true)),
+            word(half(40)),
+            word(half(41)),
+            word(when(41, Some(bad.clone()))),
+            word(when(40, Some(lo.clone()))),
+            word(when(40, None)),
+            word(when(40, Some(bad.clone()))),
+            word(Expr::Buf(Shared::new(buf(0x200)))),
+            word(Expr::Buf(Shared::new(buf(4)))),
+            word(Expr::Bin(BinOp::Mul, lo.clone(), e(Expr::Bin(BinOp::Shl, hi.clone(), c(3))))),
+            Prov::Record(Shared::new(record.clone())),
+            Prov::Record(Shared::new(RecordWord { records: Prov::Const(1), ..record })),
+            Prov::PtrHi(at(48), 8),
+            Prov::Unknown,
+        ]);
+        let mut full = Reader::new(0);
+        let want: Vec<Option<u32>> = all.iter().map(|p| full.eval(p, &user)).collect();
+        let mut nodes = Build::default();
+        let parts: Vec<u16> = all.iter().map(|p| nodes.prov_part(p).unwrap()).collect();
+        let mut vals = ValsBack(Vals::take(nodes.len() + nodes.parts.len()));
+        let mut rd = Reader::lean(0, [0; 3]);
+        let made = PARTS_MADE.with(|c| c.get());
+        let got: Vec<Option<u32>> = parts.iter().map(|&i| part_val(i, &nodes, &mut vals, &mut rd, &user, 0).map(|v| v as u32)).collect();
+        assert_eq!(got, want);
+        assert_eq!(want.iter().filter(|w| w.is_none()).count(), 4, "the unreadable side taken twice, no other side, and the word without a rule");
+        assert_eq!(covered(&full.reads), covered(&rd.reads));
+        assert_eq!(rd.reads.iter().filter(|r| r.0 == a + 0x2000).count(), 1, "the address is read once");
+        let once = PARTS_MADE.with(|c| c.get()) - made;
+        assert!(once <= nodes.parts.len() as u64 + 2, "{once} worked out of {}", nodes.parts.len());
+        let read = rd.reads.len();
+        let again: Vec<Option<u32>> = parts.iter().map(|&i| part_val(i, &nodes, &mut vals, &mut rd, &user, 0).map(|v| v as u32)).collect();
+        assert_eq!(again, want);
+        assert_eq!(rd.reads.len(), read, "asked again: nothing is read");
     }
 
     #[test]

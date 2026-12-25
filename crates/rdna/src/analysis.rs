@@ -345,6 +345,37 @@ pub enum BinOp {
     Carry,
 }
 
+impl BinOp {
+    #[inline]
+    pub fn of(self, x: u32, y: u32) -> u32 {
+        match self {
+            BinOp::Shl => x << (y & 31),
+            BinOp::Shr => x >> (y & 31),
+            BinOp::And => x & y,
+            BinOp::Or => x | y,
+            BinOp::Xor => x ^ y,
+            BinOp::Add => x.wrapping_add(y),
+            BinOp::Mul => x.wrapping_mul(y),
+            BinOp::Carry => x.checked_add(y).is_none() as u32,
+        }
+    }
+}
+
+/// `Expr::Bfe`'s value.
+#[inline]
+pub fn bfe(v: u32, spec: u32) -> u32 {
+    let (off, w) = (spec & 31, ((spec >> 16) & 0x7F).min(32));
+    if w == 0 { 0 } else { ((v as u64 >> off) & ((1u64 << w) - 1)) as u32 }
+}
+
+/// `Expr::Bfe64`'s value.
+#[inline]
+pub fn bfe64(v: u64, spec: u32, high: bool) -> u32 {
+    let (off, w) = (spec & 63, ((spec >> 16) & 0x7F).min(64));
+    let r = if w == 0 { 0 } else { (v >> off) & (u64::MAX >> (64 - w)) };
+    if high { (r >> 32) as u32 } else { r as u32 }
+}
+
 /// Unsigned comparisons of `s_cmp_*_u32` (and the signed forms with a
 /// non-negative constant, which compare the same).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -428,11 +459,18 @@ impl BufLoad {
     /// Where `n` bytes from the load's offset lie behind `base`; `Some(None)` when they do not
     /// lie inside the buffer, None when a word of it cannot be read.
     pub fn place<'a>(&'a self, n: u32, env: &mut dyn ExprEnv<'a>) -> Option<Option<u32>> {
-        let at = self.at as u64 + self.reg.eval(env)? as u64;
-        let stride = env.leaf(&self.word1)? >> 16 & 0x3FFF;
-        let size = env.leaf(&self.records)? as u64 * stride.max(1) as u64;
-        Some((at + n as u64 <= size).then_some(at as u32))
+        let reg = self.reg.eval(env)?;
+        let word1 = env.leaf(&self.word1)?;
+        Some(buf_place(self.at, n, reg, word1, env.leaf(&self.records)?))
     }
+}
+
+/// `BufLoad::place` from the values of its parts.
+#[inline]
+pub fn buf_place(at: u32, n: u32, reg: u32, word1: u32, records: u32) -> Option<u32> {
+    let at = at as u64 + reg as u64;
+    let size = records as u64 * (word1 >> 16 & 0x3FFF).max(1) as u64;
+    (at + n as u64 <= size).then_some(at as u32)
 }
 
 /// What evaluating an `Expr` reads: its leaves and the dwords behind pointers.
@@ -514,29 +552,16 @@ impl Expr {
         Some(match self {
             Expr::Leaf(p) => env.leaf(p)?,
             Expr::Bin(op, a, b) => {
-                let (x, y) = (a.eval(env)?, b.eval(env)?);
-                match op {
-                    BinOp::Shl => x << (y & 31),
-                    BinOp::Shr => x >> (y & 31),
-                    BinOp::And => x & y,
-                    BinOp::Or => x | y,
-                    BinOp::Xor => x ^ y,
-                    BinOp::Add => x.wrapping_add(y),
-                    BinOp::Mul => x.wrapping_mul(y),
-                    BinOp::Carry => x.checked_add(y).is_none() as u32,
-                }
+                let x = a.eval(env)?;
+                op.of(x, b.eval(env)?)
             }
             Expr::Bfe(v, spec) => {
-                let (v, spec) = (v.eval(env)? as u64, spec.eval(env)?);
-                let (off, w) = (spec & 31, ((spec >> 16) & 0x7F).min(32));
-                if w == 0 { 0 } else { ((v >> off) & ((1u64 << w) - 1)) as u32 }
+                let v = v.eval(env)?;
+                bfe(v, spec.eval(env)?)
             }
             Expr::Bfe64(lo, hi, spec, high) => {
                 let v = lo.eval(env)? as u64 | (hi.eval(env)? as u64) << 32;
-                let spec = spec.eval(env)?;
-                let (off, w) = (spec & 63, ((spec >> 16) & 0x7F).min(64));
-                let r = if w == 0 { 0 } else { (v >> off) & (u64::MAX >> (64 - w)) };
-                if *high { (r >> 32) as u32 } else { r as u32 }
+                bfe64(v, spec.eval(env)?, *high)
             }
             Expr::Select(op, a, c, t, f) => {
                 if op.holds(a.eval(env)?, *c) { t.eval(env)? } else { f.eval(env)? }
