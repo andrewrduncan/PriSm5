@@ -415,7 +415,19 @@ pub fn now_us() -> u64 {
 /// Notes work of `kind` from `start` to `end` (us, `now_us`) on this thread
 /// for the hitch reports (kept if at least 2 ms long; `what` is called only
 /// then).
+/// The end of each kind's latest noted wait (us, `now_us`): work done ahead steps back while
+/// the title waits (`precompile::old_list_ahead`).
+static LAST_END: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+/// Whether a wait of `kind` was noted in the last `us` microseconds.
+pub fn waited_within(kind: Kind, us: u64) -> bool {
+    now_us().saturating_sub(LAST_END[kind as usize].load(Ordering::Relaxed)) < us
+}
+
 pub fn note(kind: Kind, start: u64, end: u64, what: impl FnOnce() -> String) {
+    if (kind as usize) < KINDS {
+        LAST_END[kind as usize].fetch_max(end, Ordering::Relaxed);
+    }
     if end.saturating_sub(start) < MIN_US {
         return;
     }
@@ -457,7 +469,15 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
 /// half again as long as the median of the last 60 and at least a vblank
 /// over it is a hitch: logged with the work that overlapped it (from a
 /// median before its start, as work just before a frame delays it too).
+/// Whether a picture was shown yet (`flip`).
+pub fn flipped() -> bool {
+    FLIPPED.load(Ordering::Relaxed)
+}
+
+static FLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn flip(n: u64, us: u64) {
+    FLIPPED.store(true, Ordering::Relaxed);
     let mut s = STATE.lock();
     let prev = s.last_flip;
     s.last_flip = us;

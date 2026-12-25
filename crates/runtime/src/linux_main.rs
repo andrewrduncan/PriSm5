@@ -513,6 +513,7 @@ fn run() -> Result<(), String> {
     }
     gpu::precompile::translate_ahead();
     gpu::precompile::pipelines_ahead();
+    gpu::precompile::old_list_ahead();
     gpu::capture::init_from_env();
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());

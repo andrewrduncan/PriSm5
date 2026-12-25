@@ -298,7 +298,19 @@ fn live_jobs() -> Vec<(u32, Job)> {
             *e = (*e).min(r);
         }
     }
-    let mut jobs: Vec<(u32, Job)> = by_hash.into_iter().map(|(h, r)| (r, Job::Code(h))).collect();
+    let mut jobs: Vec<(u32, Job)> = by_hash.iter().map(|(&h, &r)| (r, Job::Code(h))).collect();
+    // After an update the pipeline store has none of them: the programs the version before
+    // loaded, by their place in its lists (`old_list_ahead`).
+    let old = old_ranks();
+    if !old.is_empty() {
+        for (h, _, spec) in exact_work() {
+            if let Some(&r) = old.get(&super::shaders::stored_keys(h, &spec)) {
+                if !by_hash.contains_key(&h) && jobs.iter().all(|j| !matches!(j.1, Job::Code(c) if c == h)) {
+                    jobs.push((OLD_RANK | r, Job::Code(h)));
+                }
+            }
+        }
+    }
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().filter(|(_, (_, r))| codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps))).map(|(i, (_, r))| (i, r.clone())).collect());
     let rects = std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2");
@@ -316,6 +328,8 @@ fn live_jobs() -> Vec<(u32, Job)> {
         let keys = (super::shaders::key_for_spec(r.vs, &vs), ps.map_or(0, |p| super::shaders::key_for_spec(r.ps, &p)));
         if let Some(rank) = super::exec::gfx_ahead_rank(keys.0, keys.1, &r.state) {
             jobs.push((rank, Job::Gfx(i)));
+        } else if let Some(&o) = [Some((r.vs, &vs)), ps.as_ref().map(|p| (r.ps, p))].into_iter().flatten().filter_map(|(h, s)| old.get(&super::shaders::stored_keys(h, s))).min() {
+            jobs.push((OLD_RANK | o, Job::Gfx(i)));
         }
     }
     jobs
@@ -409,6 +423,109 @@ pub fn translate_ahead() {
     TR_ONLY.store(true, Ordering::Relaxed);
     crate::info!("gpu: the translation store is new: learned programs translated ahead, without pipelines (DS_TR_AHEAD=0: not)");
     ensure_workers();
+}
+
+use super::shaders::PrebuildTranslation;
+
+/// Jobs of `live_jobs` from the old lists (`old_list_ahead`): this bit set, their place below.
+const OLD_RANK: u32 = 1 << 28;
+
+/// The old lists' missing translations by their place in them (`trcache::old_list_missing`),
+/// once; empty without the setting or an update.
+fn old_ranks() -> &'static HashMap<(u64, u64), u32> {
+    static R: std::sync::OnceLock<HashMap<(u64, u64), u32>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        if !super::tune::old_list_ahead() {
+            return HashMap::new();
+        }
+        super::trcache::old_list_missing().into_iter().enumerate().map(|(i, k)| (k, (i as u32).min(OLD_RANK - 1))).collect()
+    })
+}
+
+/// [listed, translated, already there, no code or spec kept, refused, pipelines' jobs queued,
+/// ms, steps back].
+static OLD: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Waits while the title waits: a draw for a translation or a pipeline, or a file read, in the
+/// last half second (work done ahead never costs a frame of play).
+fn old_pace() {
+    use super::hitch::{waited_within, Kind};
+    while [Kind::Translate, Kind::Pipeline, Kind::File].into_iter().any(|k| waited_within(k, 500_000)) {
+        OLD[7].fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// After an update (the translation store is another translator version's): each translation
+/// the version before loaded (the newest other store's load lists) and this store lacks is made
+/// again from the kept code and exact spec, in their order, into the store and let go
+/// (`shaders::prebuild_translation`), on one thread (two from 8 cores) at the lowest priority,
+/// stepping back while the title waits (`old_pace`); their pipelines go through the pipelines
+/// ahead (`live_jobs`, `OLD_RANK`). A translation a draw made meanwhile is found there and not
+/// made twice; one whose spec or code is not kept, or that no longer translates, is passed and
+/// counted. A pass cut short goes on at the next start (what is missing is listed again); once
+/// through, the other store may be pruned (`trcache::old_list_done`). The setting
+/// `old_list_ahead` (advanced, default on).
+pub fn old_list_ahead() {
+    if !super::tune::old_list_ahead() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("gpu-old-list".into()).spawn(|| {
+        let list: Vec<(u64, u64)> = {
+            let mut v: Vec<_> = old_ranks().iter().map(|(&k, &r)| (r, k)).collect();
+            v.sort_unstable();
+            v.into_iter().map(|(_, k)| k).collect()
+        };
+        if list.is_empty() {
+            return;
+        }
+        lower();
+        load();
+        let t0 = std::time::Instant::now();
+        let by: HashMap<(u64, u64), (u64, std::sync::Arc<Vec<u32>>, Spec)> = exact_work().into_iter().map(|(h, c, s)| (super::shaders::stored_keys(h, &s), (h, c, s))).collect();
+        OLD[0].store(list.len() as u64, Ordering::Relaxed);
+        let threads = if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 8 { 2 } else { 1 };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    lower();
+                    while let Some(k) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        old_pace();
+                        let i = match by.get(k).map(|(h, c, s)| super::shaders::prebuild_translation(c, *h, s)) {
+                            None => 3,
+                            Some(Ok(PrebuildTranslation::Written)) => 1,
+                            Some(Ok(PrebuildTranslation::Existing)) => 2,
+                            Some(Ok(PrebuildTranslation::Refused(_))) => 4,
+                            Some(Err(_)) => {
+                                failed.store(true, Ordering::Relaxed);
+                                4
+                            }
+                        };
+                        OLD[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        OLD[6].store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+        // (A store write that failed: the next start goes on.)
+        if !failed.load(Ordering::Relaxed) {
+            super::trcache::old_list_done();
+        }
+        crate::info!("{}", old_line());
+    });
+}
+
+/// The pass's line (log at its end, status).
+fn old_line() -> String {
+    let [n, made, there, no_code, refused, _, ms, back] = OLD.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let played = super::hitch::flipped();
+    format!(
+        "gpu: after an update: {n} translations the version before loaded: {made} made again, {there} there already (a draw's or earlier), skipped {no_code} (no code or spec kept) and {refused} (no longer translate), in {:.1} s, {} the first picture; stepped back {back} times while the title waited (`old_list_ahead`)",
+        ms as f64 / 1000.0,
+        if played { "after" } else { "before" }
+    )
 }
 
 /// Reads the store once (compute specs and graphics pipelines; a line's
@@ -650,7 +767,6 @@ pub(crate) fn exact_work() -> Vec<(u64, std::sync::Arc<Vec<u32>>, Spec)> {
 #[cfg(unix)]
 pub(crate) fn prebuild_translations(store: std::path::PathBuf, requested: usize) -> Result<i32, String> {
     use std::sync::atomic::AtomicUsize;
-    use super::shaders::PrebuildTranslation;
 
     super::trcache::open_prebuild(store)?;
     // Normal GPU setup creates the mirror before settling how programs reach the
@@ -1201,6 +1317,9 @@ fn worker() {
         if let Some(a) = fresh {
             classify(a);
             continue;
+        }
+        if matches!(job, Some((r, _)) if r & OLD_RANK != 0) {
+            old_pace();
         }
         // (Jobs queued at the session's start make the store's binaries
         // only: what an area needs alive comes with its objects, `pipeuse`.)

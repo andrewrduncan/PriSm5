@@ -7457,6 +7457,7 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
             let mut o = o;
             (o.sampler_images, o.lod_free) = translate::sampled_images(insts, plan);
             o.hook_loads = if o.guest_reads { translate::hook_loads(insts, plan) } else { Vec::new() };
+            slow_load(t0, addr, spec.stage);
             o
         }
         None => {
@@ -7903,6 +7904,29 @@ pub(crate) fn program_code(addr: u64) -> Result<(Vec<u32>, u64), String> {
 pub(crate) fn key_for_spec(code_hash: u64, key_spec: &Spec) -> u64 {
     let (plan_key, spec_hash) = stored_spec_keys(code_hash, key_spec);
     plan_key ^ spec_hash.rotate_left(1)
+}
+
+/// Store loads over 5 ms outside the threads working ahead: [count, ms] (a draw or dispatch read
+/// a translation from its file, not read ahead; debug count, status line).
+pub(crate) static SLOW_LOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a store load begun at `t0` if it was slow and not ahead; the first 8 named.
+fn slow_load(t0: std::time::Instant, addr: u64, stage: Stage) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ms = t0.elapsed().as_millis() as u64;
+    let name = std::thread::current().name().unwrap_or("").to_string();
+    if ms <= 5 || name.starts_with("gpu-precompile") || name.starts_with("gpu-old-list") || name.starts_with("trcache") {
+        return;
+    }
+    SLOW_LOADS[1].fetch_add(ms, Relaxed);
+    if SLOW_LOADS[0].fetch_add(1, Relaxed) < 8 {
+        crate::info!("translation store: {stage:?} {addr:#x} loaded at its use on {name} in {ms} ms (not read ahead)");
+    }
+}
+
+/// (plan key, spec hash) of a program's stored translation (`trcache`) for its key spec.
+pub(crate) fn stored_keys(code_hash: u64, key_spec: &Spec) -> (u64, u64) {
+    stored_spec_keys(code_hash, key_spec)
 }
 
 fn stored_spec_keys(code_hash: u64, key_spec: &Spec) -> (u64, u64) {

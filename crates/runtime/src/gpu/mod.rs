@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 266] = [
+    static ALL: [Tunable; 267] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -318,6 +318,7 @@ pub mod tune {
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_list_ahead", env: "DS_OLD_LIST_AHEAD", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -580,6 +581,15 @@ pub mod tune {
     #[inline]
     pub fn pick_base() -> u64 {
         get(PICK_BASE)
+    }
+
+    /// After an update (a translator of another source hash): what the version before loaded
+    /// (its translation store's load lists) translated again ahead and its pipelines made, on
+    /// the lowest priority, stepping back while the title reads files or a draw waits
+    /// (`precompile::old_list_ahead`); 0: met at first use. The advanced setting of that name.
+    #[inline]
+    pub fn old_list_ahead() -> bool {
+        get(OLD_LIST_AHEAD) != 0
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -878,6 +888,7 @@ pub mod tune {
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
+    const OLD_LIST_AHEAD: usize = 266;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1500,6 +1511,7 @@ pub mod tune {
         assert_eq!(ALL[PICK_BASE].name, "pick_base");
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
+        assert_eq!(ALL[OLD_LIST_AHEAD].name, "old_list_ahead");
     }
 
     #[cfg(test)]
