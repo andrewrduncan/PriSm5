@@ -7,7 +7,9 @@
 //!
 //! The first version of a program is made where it is first met. So is one in which a function's
 //! code changed at its place: the version before would run the old code on the new code's data.
-//! `DS_RELINK_ASIDE=0`: every version where it is met.
+//! Off by default (`DS_RELINK_ASIDE=1` turns it on): on main a program's callees come from each
+//! dispatch's user data, so two dispatches of it with different callees would keep swapping
+//! versions, one always missing its function; and a call that returns at once costs picture.
 
 use super::shaders::{Local, hash_words};
 use rdna::Inst;
@@ -47,8 +49,12 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn on() -> bool {
+    // (Its tests take it on.)
+    if cfg!(test) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_RELINK_ASIDE").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_RELINK_ASIDE").ok().as_deref() == Some("1"))
 }
 
 /// Whether `v` can run in place of a version with `want`: none of its functions has other code at
