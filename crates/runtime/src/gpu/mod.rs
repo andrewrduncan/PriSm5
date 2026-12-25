@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 246] = [
+    static ALL: [Tunable; 247] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -298,6 +298,7 @@ pub mod tune {
         Tunable { name: "draw_reads", env: "DS_DRAW_READS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "miss_reasons", env: "DS_MISS_REASONS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_scan", env: "DS_FILL_SCAN", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -815,6 +816,7 @@ pub mod tune {
     const DRAW_READS: usize = 243;
     const MISS_REASONS: usize = 244;
     const FILL_SCAN: usize = 245;
+    const IMAGE_AGES: usize = 246;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -903,6 +905,14 @@ pub mod tune {
     /// (`exec::fill_scan_start`). Imports nothing. 0: off.
     pub fn fill_scan() -> bool {
         get(FILL_SCAN) != 0
+    }
+
+    /// Measurement: the images status line counts the cached images' MiB by kind (GPU-written,
+    /// in system memory, textures whose guest memory is unmapped, remapped, written since their
+    /// upload, as uploaded) and by last use (2 flips, 1 s, 10 s, 60 s, longer):
+    /// `Images::age_census`. 0: off.
+    pub fn image_ages() -> bool {
+        get(IMAGE_AGES) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1255,6 +1265,7 @@ pub mod tune {
         assert_eq!(ALL[DRAW_READS].name, "draw_reads");
         assert_eq!(ALL[MISS_REASONS].name, "miss_reasons");
         assert_eq!(ALL[FILL_SCAN].name, "fill_scan");
+        assert_eq!(ALL[IMAGE_AGES].name, "image_ages");
     }
 
     #[cfg(test)]

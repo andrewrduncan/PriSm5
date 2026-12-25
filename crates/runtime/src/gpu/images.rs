@@ -18978,8 +18978,47 @@ impl Images {
     }
 
     /// One status line (hang reports).
+    /// `tune image_ages` (Andrew's rule: a 16 GB card never full): the cached images' MiB by kind
+    /// and by last use. Kinds: GPU-written (guest memory does not hold them), in system memory,
+    /// and textures in video memory whose guest memory is unmapped now, remapped without a hash
+    /// since their upload (`hashes` None), written since (their region dirty, or `overwritten`), or
+    /// as uploaded. Last use: 2 flips, 1 s, 10 s, 60 s, longer (`exec::flips_in`).
+    fn age_census(&self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let flips = |s: u64| super::exec::flips_in(s).unwrap_or(30 * s).max(2);
+        let edges = [2, flips(1), flips(10), flips(60)];
+        const KINDS: [&str; 7] = ["GPU-written", "in system memory", "unmapped", "remapped", "written since", "as uploaded", "mapping table busy"];
+        let mut t = [[0u64; 5]; 7];
+        let m = crate::mem::try_mapping_read();
+        for i in self.map.values() {
+            let kind = if i.gpu_written || !i.gpu_parts.is_empty() {
+                0
+            } else if <hal::B as hal::Backend>::in_system(&i.mem) {
+                1
+            } else if let Some(m) = m.as_ref() {
+                if m.find(i.key.base).is_none_or(|v| v.kind == crate::mem::VmaKind::Reserved) {
+                    2
+                } else if i.hashes.is_none() {
+                    3
+                } else if i.overwritten || i.source.is_some_and(super::track::is_dirty) {
+                    4
+                } else {
+                    5
+                }
+            } else {
+                6
+            };
+            let age = frame.saturating_sub(i.used.get());
+            let col = edges.iter().position(|&e| age <= e).unwrap_or(4);
+            t[kind][col] += i.bytes;
+        }
+        let rows: Vec<String> = KINDS.iter().zip(&t).filter(|(_, r)| r.iter().any(|&b| b > 0)).map(|(k, r)| format!("{k} {:?}", r.map(|b| b >> 20))).collect();
+        format!("; by last use within [2 flips, 1 s ({}), 10 s ({}), 60 s ({}), longer], MiB (`tune image_ages`): {}", edges[1], edges[2], edges[3], rows.join(", "))
+    }
+
     pub fn status(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
+        let ages = if super::tune::image_ages() { self.age_census() } else { String::new() };
         let remaps: Vec<String> = ["commit", "decommit", "protection"]
             .iter()
             .zip(&REMAP_UPLOADS)
@@ -19024,7 +19063,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
