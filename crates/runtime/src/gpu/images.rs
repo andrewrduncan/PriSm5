@@ -6418,6 +6418,9 @@ const DETILE_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Kept buffers given back after DETILE_KEPT, and the bytes kept now.
 static DETILE_AGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DETILE_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What making them took: ns in all, the longest, the bytes of the last one made, and those freed
+/// at once because the pool was full or they are larger than DETILE_KEEP.
+static DETILE_MADE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The kept buffer to give back next: the one unused longest, if for DETILE_KEPT.
 fn detile_unused(unused_for: impl Iterator<Item = std::time::Duration>) -> Option<usize> {
@@ -12785,6 +12788,10 @@ impl Images {
         let t0 = std::time::Instant::now();
         let (b, m) = hal::device_buffer(cap, usage)?;
         super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("a new GPU detiling buffer of {} MiB", cap >> 20));
+        let ns = t0.elapsed().as_nanos() as u64;
+        DETILE_MADE[0].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        DETILE_MADE[1].fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
+        DETILE_MADE[2].store(cap, std::sync::atomic::Ordering::Relaxed);
         GPU_DETILE[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok((b, m, cap))
     }
@@ -12799,6 +12806,7 @@ impl Images {
                 DETILE_HELD.fetch_add(b.2, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
+            DETILE_MADE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             hal::free_buffer(b.0, b.1);
         }
     }
@@ -19475,7 +19483,7 @@ impl Images {
         let g: Vec<u64> = GPU_DETILE.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if g[0] + g[4] > 0 {
             let checked = if gpu_detile_check() { format!(", {} (mip, layer)s compared with the CPU's detiling of the bytes copied, {} differing, {} tiled ranges changed in guest memory during their upload", g[6], g[7], g[8]) } else { String::new() };
-            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {}, given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[4])
+            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {} ({} us in all, the longest {} us, the last of {} MiB; {} freed at once), given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_MADE[0].load(Relaxed) / 1000, DETILE_MADE[1].load(Relaxed) / 1000, DETILE_MADE[2].load(Relaxed) >> 20, DETILE_MADE[3].load(Relaxed), DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[4])
         } else {
             String::new()
         };
