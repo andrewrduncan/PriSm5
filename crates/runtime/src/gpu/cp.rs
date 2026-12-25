@@ -11389,15 +11389,15 @@ mod tests {
 
     #[test]
     fn a_dear_command_leaves_the_rest_shared_evenly() {
-        // 1,700 commands, eight chunks; the 40th waited as long as 3,000 others take.
+        // 1,700 commands, eight chunks; the 40th waited as long as 12,000 others take.
         let (n, own) = (1700, vec![true; 1700]);
         let mut c = vec![1.0f32; n];
-        c[40] = 3000.0;
+        c[40] = 12000.0;
         // (Before: the fewest commands each, the last one all the rest.)
         assert_eq!(counts(&cost_firsts(&c, 0, n, 8, 64).unwrap(), n), [64, 64, 64, 64, 64, 64, 64, 1252]);
         for at in [0, 40, 900, 1699] {
             let mut c = vec![1.0f32; n];
-            c[at] = 3000.0;
+            c[at] = 12000.0;
             let k = counts(&even_firsts(&c, &own, 0, n, 8, 64).unwrap(), n);
             assert!(k.iter().sum::<usize>() == n && k.iter().all(|&x| (64..=260).contains(&x)), "dear command {at}: {k:?}");
         }
