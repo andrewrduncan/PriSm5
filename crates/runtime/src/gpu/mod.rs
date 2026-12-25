@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 261] = [
+    static ALL: [Tunable; 262] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -313,6 +313,7 @@ pub mod tune {
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
         Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "past_shadow", env: "DS_PAST_SHADOW", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -859,6 +860,7 @@ pub mod tune {
     const COPY_BLOCKS_MIB: usize = 258;
     const TITLE_ORDER: usize = 259;
     const COST_BY_PROGRAM: usize = 260;
+    const PAST_SHADOW: usize = 261;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1026,6 +1028,13 @@ pub mod tune {
     #[inline]
     pub fn cost_by_program() -> bool {
         get(COST_BY_PROGRAM) != 0
+    }
+
+    /// Diagnosis: recording past runs counts its chunk wait by what stopped the stretch, and how
+    /// far one stopped at a storage image would have gone (`Cp::past_shadow`); 0: off.
+    #[inline]
+    pub fn past_shadow() -> bool {
+        get(PAST_SHADOW) != 0
     }
 
     /// `cost_by_program` 2: a program's large multi-draw packets have a cost of their own, apart
@@ -1438,6 +1447,7 @@ pub mod tune {
         assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
         assert_eq!(ALL[TITLE_ORDER].name, "title_order");
         assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
+        assert_eq!(ALL[PAST_SHADOW].name, "past_shadow");
     }
 
     #[cfg(test)]

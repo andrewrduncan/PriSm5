@@ -716,6 +716,60 @@ pub static PAST: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PAST_STOPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 static PAST_DROPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
+/// `tune past_shadow`: by what stopped a stretch recorded past a run: [stretches, ns waited for
+/// the run's chunks at its settle].
+static PAST_WAIT_BY: Mutex<Vec<(&'static str, [u64; 2])>> = Mutex::new(Vec::new());
+/// `tune past_shadow`: stretches stopped at a storage image, by what would have stopped them
+/// next: [stretches, ns to that stop, commands to it, ns of their wait that time would hide].
+static SHADOW: Mutex<Vec<(&'static str, [u64; 4])>> = Mutex::new(Vec::new());
+
+fn bump_by<const N: usize>(l: &Mutex<Vec<(&'static str, [u64; N])>>, w: &'static str, add: [u64; N]) {
+    let mut g = l.lock();
+    let i = match g.iter().position(|e| e.0 == w) {
+        Some(i) => i,
+        None => {
+            g.push((w, [0; N]));
+            g.len() - 1
+        }
+    };
+    for (a, b) in g[i].1.iter_mut().zip(add) {
+        *a += b;
+    }
+}
+
+/// `tune past_shadow`: a stretch past a run stopped at `why` waited `wait_ns` for the run's chunks.
+pub fn note_past_wait(why: &'static str, wait_ns: u64) {
+    bump_by(&PAST_WAIT_BY, why, [1, wait_ns]);
+}
+
+/// `tune past_shadow`: one stopped at a storage image (its wait `wait_ns`) would have gone on
+/// `to_ns` and `commands` to the stop `why`: the smaller of its wait and that time hidden.
+pub fn note_shadow(why: &'static str, to_ns: u64, wait_ns: u64, commands: u32) {
+    bump_by(&SHADOW, why, [1, to_ns, commands as u64, hidden_ns(wait_ns, to_ns)]);
+}
+
+/// The wait a stretch going on for `to_ns` more would hide: all of it at most.
+fn hidden_ns(wait_ns: u64, to_ns: u64) -> u64 {
+    wait_ns.min(to_ns)
+}
+
+/// The past runs' line's part for `tune past_shadow` (empty while off).
+fn shadow_part(flips: u64) -> String {
+    let waits = PAST_WAIT_BY.lock().clone();
+    if waits.is_empty() {
+        return String::new();
+    }
+    let f = flips.max(1) as f64;
+    let mut waits = waits;
+    waits.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+    let w: Vec<String> = waits.iter().map(|(k, c)| format!("{k} {:.2} ms a flip ({} us each)", c[1] as f64 / 1e6 / f, c[1] / 1000 / c[0].max(1))).collect();
+    let mut sh = SHADOW.lock().clone();
+    sh.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
+    let hidden: u64 = sh.iter().map(|e| e.1[3]).sum();
+    let s: Vec<String> = sh.iter().map(|(k, c)| format!("{k} {} ({} us and {:.1} commands on)", c[0], c[1] / 1000 / c[0].max(1), c[2] as f64 / c[0].max(1) as f64)).collect();
+    format!("; waited at settle by stop (`tune past_shadow`): {}; stopped at a storage image, next stop at most: {}; their wait hidden by going on, at most {:.2} ms a flip", w.join(", "), s.join(", "), hidden as f64 / 1e6 / f)
+}
+
 /// A stretch recorded past a run ended at a stop (`why`); `dropped`: why
 /// it was dropped.
 pub fn note_past(why: &'static str, dropped: Option<&'static str>) {
@@ -1227,7 +1281,7 @@ pub fn status() -> String {
         };
         let p = |i: usize| PAST[i].load(Ordering::Relaxed);
         format!(
-            "    recording past runs: {} runs gone past, {} committed, {} dropped ({}), {} commands recorded past them ({:.1} each), {:.0} us from going past to the stop, then {:.0} us waited for the chunks; stops: {}\n",
+            "    recording past runs: {} runs gone past, {} committed, {} dropped ({}), {} commands recorded past them ({:.1} each), {:.0} us from going past to the stop, then {:.0} us waited for the chunks; stops: {}{}\n",
             p(0),
             p(1),
             p(2),
@@ -1236,7 +1290,8 @@ pub fn status() -> String {
             p(3) as f64 / p(0).max(1) as f64,
             p(4) as f64 / 1e3 / p(0).max(1) as f64,
             p(5) as f64 / 1e3 / p(0).max(1) as f64,
-            list(&PAST_STOPS)
+            list(&PAST_STOPS),
+            shadow_part(super::FRAMES.load(Ordering::Relaxed))
         )
     } else {
         String::new()
@@ -1310,5 +1365,22 @@ mod lap_tests {
         let v = late_chunk(&[lap(0, 100, 1.0), lap(0, 300, 1.5)], Some(400)).unwrap();
         assert_eq!((v[3] - v[2], v[5], v[6], v[10], v[11]), (0.0, 300.0, 240.0, 0.0, 150.0));
         assert!(late_chunk(&[], None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod past_shadow_tests {
+    use super::*;
+
+    /// Going on hides the wait up to its whole, never more; counts add up by stop.
+    #[test]
+    fn going_on_hides_at_most_the_wait() {
+        assert_eq!(hidden_ns(1_000, 300), 300);
+        assert_eq!(hidden_ns(1_000, 5_000), 1_000);
+        let l: Mutex<Vec<(&'static str, [u64; 2])>> = Mutex::new(Vec::new());
+        bump_by(&l, "a", [1, 10]);
+        bump_by(&l, "b", [1, 5]);
+        bump_by(&l, "a", [1, 20]);
+        assert_eq!(l.lock().clone(), vec![("a", [2, 30]), ("b", [1, 5])]);
     }
 }

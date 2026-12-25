@@ -451,6 +451,9 @@ pub struct Cp {
     /// The serial run being watched (`RUN_EPOCHS`): its end, its epoch when
     /// planned, when.
     run_watch: Option<(u64, u32, Instant)>,
+    /// `tune past_shadow`: since a stretch recorded past a run stopped at a storage image and
+    /// was committed: (when, the chunk wait at its settle in ns, commands recorded since).
+    past_shadow: Option<(Instant, u64, u32)>,
     /// This command processor's chunk workers.
     par_pool: super::par::Pool,
     /// A worker's per-command recording cost in its chunk (`tune par_cost`).
@@ -3827,6 +3830,7 @@ impl Cp {
             par_skip_n: 0,
             pre_plan: None,
             run_watch: None,
+            past_shadow: None,
             par_pool: super::par::Pool::new(),
             chunk_costs: None,
             chunk_waits: std::sync::Arc::from(Vec::new()),
@@ -5659,6 +5663,7 @@ impl Cp {
             }
         }
         let buf = self.cur_buf;
+        self.shadow_end("next run");
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig, from });
         lap.mark(5);
         PLAN_PHASES[6].fetch_add(1, Ordering::Relaxed);
@@ -6397,6 +6402,17 @@ impl Cp {
     /// (`Exec::past_commit`) and execution goes on at the stop; else it is
     /// dropped (`Exec::past_drop`) and execution goes on from the run's end
     /// (or a stopped chunk's stop, as `par_collect` would). Returns where.
+    /// `tune past_shadow`: what would have stopped a stretch recorded past a run (`held_refuses`,
+    /// the next run planned), met since one stopped at a storage image was committed: counted
+    /// with the time and commands to it (`par::note_shadow`). An upper bound: stops inside the
+    /// executor (depth copies, fast clears, block copies) and labels another queue asks for
+    /// are not looked for.
+    fn shadow_end(&mut self, why: &'static str) {
+        if let Some((t, wait_ns, commands)) = self.past_shadow.take() {
+            super::par::note_shadow(why, t.elapsed().as_nanos() as u64, wait_ns, commands);
+        }
+    }
+
     fn past_settle(&mut self) -> Option<u64> {
         // (The stop inside a multi-draw packet: only where what was recorded is kept.)
         let first = std::mem::replace(&mut self.multi_first, (0, 0));
@@ -6457,6 +6473,12 @@ impl Cp {
             None
         };
         super::par::note_past(why, dropped);
+        if super::tune::past_shadow() && self.main_gfx {
+            super::par::note_past_wait(why, pr.waited_ns);
+            if why == "storage image" && dropped.is_none() {
+                self.past_shadow = Some((Instant::now(), pr.waited_ns, 0));
+            }
+        }
         if dropped.is_none() {
             e.past_commit();
             super::par::PAST[1].fetch_add(1, Ordering::Relaxed);
@@ -8621,6 +8643,10 @@ impl Cp {
                     }
                     break;
                 }
+            } else if self.past_shadow.is_some() {
+                if let Some(why) = self.held_refuses(&node) {
+                    self.shadow_end(why);
+                }
             }
             drop(decode);
             // (What a scan inside a called buffer goes on with.)
@@ -8647,6 +8673,11 @@ impl Cp {
             }
             acb_op_end(opcode, ta);
             stretch_op_end(opcode, tw);
+            if command {
+                if let Some(s) = self.past_shadow.as_mut() {
+                    s.2 += 1;
+                }
+            }
             if self.held.is_some() {
                 // Stopped inside it: it and what follows are left to the
                 // main command processor; done: what follows.
