@@ -1018,6 +1018,17 @@ pub fn chain_numbers_line() -> String {
     s
 }
 
+thread_local! {
+    /// `DS_LEAN_COSTS`: this thread's reads by a `Reader` ([read calls, readability checks the
+    /// reader's spans did not answer]), for the lean lane's rows by program (`read_tally`).
+    static READ_TALLY: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// `READ_TALLY` now.
+pub(super) fn read_tally() -> [u64; 2] {
+    READ_TALLY.with(|t| t.get())
+}
+
 /// Guest memory reader that records what it read (hazard checks; adjacent
 /// reads merged). It lives within one preparation of a stage whose plan
 /// (`'a`) holds the pointer chains it resolves.
@@ -1186,6 +1197,9 @@ impl<'a> Reader<'a> {
 
     #[inline(never)]
     fn readable_full(&mut self, addr: u64, n: u64) -> bool {
+        if lean::costs_on() {
+            READ_TALLY.with(|t| t.set([t.get()[0], t.get()[1] + 1]));
+        }
         let end = addr.saturating_add(n);
         if !super::tune::span_cache() {
             // The earlier behavior: the last read's mapping, two lookups.
@@ -1233,6 +1247,9 @@ impl<'a> Reader<'a> {
         if addr % 4 != 0 {
             return None;
         }
+        if lean::costs_on() {
+            READ_TALLY.with(|t| t.set([t.get()[0] + 1, t.get()[1]]));
+        }
         if !self.readable(addr, 4) {
             self.unread.push((addr, 4));
             return None;
@@ -1266,6 +1283,9 @@ impl<'a> Reader<'a> {
         let n = 4 * out.len() as u64;
         if addr % 4 != 0 || n == 0 {
             return false;
+        }
+        if lean::costs_on() {
+            READ_TALLY.with(|t| t.set([t.get()[0] + 1, t.get()[1]]));
         }
         if !self.readable(addr, n) {
             self.unread.push((addr, n));
@@ -3557,7 +3577,7 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         lean::pixel(1, c);
     }
     if lean::costs_on() {
-        lean::cost_note(addr, 1, c, [0; 3]);
+        lean::cost_note(addr, 1, c, [0; 3], [0; 2]);
     }
     if let Ok(p) = &r {
         lean::learn(p, spec, tkey);

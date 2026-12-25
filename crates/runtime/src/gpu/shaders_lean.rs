@@ -64,12 +64,48 @@ pub(super) fn costs_on() -> bool {
 /// nodes, SGPR data words; then, of its lean preparations, the words read, those at an address
 /// the program's last preparation on the thread read too, and the preparations whose ranges were
 /// all its last one's, `note_same`.)
-static COSTS: [[AtomicU64; 13]; 512] = [const { [const { AtomicU64::new(0) }; 13] }; 512];
+/// Then the program's data-only scalar loads and their dwords (`Plan::load_data`), and of its lean
+/// preparations the reader's read calls and the readability checks its spans did not answer.
+/// Then of the data-only loads its lean preparations read: the runs their guest ranges merge
+/// into, and the runs that are one copy (consecutive both in guest memory and in the SGPR data).
+static COSTS: [[AtomicU64; 19]; 512] = [const { [const { AtomicU64::new(0) }; 19] }; 512];
+
+thread_local! {
+    /// The last lean preparation's data-only load runs (`data_runs`), for `cost_note`.
+    static LAST_RUNS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+}
+
+/// Of data-only loads as (SGPR data dword, guest address, dwords) in the plan's order: the runs
+/// their guest ranges merge into, and the runs of loads that follow each other both in guest
+/// memory and in the SGPR data (one copy each).
+fn data_runs(loads: &[(u32, u64, u32)]) -> [u64; 2] {
+    let mut copies = 0u64;
+    let mut last: Option<(u32, u64)> = None;
+    for &(sgpr, addr, dwords) in loads {
+        if last != Some((sgpr, addr)) {
+            copies += 1;
+        }
+        last = Some((sgpr + dwords, addr + 4 * dwords as u64));
+    }
+    let mut r: Vec<(u64, u64)> = loads.iter().map(|&(_, a, d)| (a, a + 4 * d as u64)).collect();
+    r.sort_unstable();
+    let mut runs = 0u64;
+    let mut end = 0u64;
+    for (a, e) in r {
+        if runs == 0 || a > end {
+            runs += 1;
+            end = e;
+        } else {
+            end = end.max(e);
+        }
+    }
+    [runs, copies]
+}
 
 thread_local! {
     /// The last lean preparation's shape (`DS_LEAN_COSTS`): resources, image tables, scalar
     /// loads, chain nodes, SGPR data words.
-    static LAST_SHAPE: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
+    static LAST_SHAPE: Cell<[u32; 7]> = const { Cell::new([0; 7]) };
     /// The ranges each program's last lean preparation on the thread read (`note_same`), sorted.
     static LAST_READS: std::cell::RefCell<super::super::fx::Map<u64, Vec<(u64, u64)>>> = std::cell::RefCell::new(Default::default());
 }
@@ -109,8 +145,8 @@ fn note_same(addr: u64, reads: &[(u64, u64)]) -> [u64; 3] {
 }
 
 /// Notes one preparation of the program at `addr`: `full` 0 lean, 1 full path; `same`: a lean
-/// one's `note_same`.
-pub(super) fn cost_note(addr: u64, full: usize, cycles: u64, same: [u64; 3]) {
+/// one's `note_same`; `reads`: its `read_tally` difference.
+pub(super) fn cost_note(addr: u64, full: usize, cycles: u64, same: [u64; 3], reads: [u64; 2]) {
     let mut s = ((addr >> 8) ^ (addr >> 17)) as usize & 511;
     for _ in 0..8 {
         let e = &COSTS[s];
@@ -123,7 +159,13 @@ pub(super) fn cost_note(addr: u64, full: usize, cycles: u64, same: [u64; 3]) {
                     e[5 + k].store(v as u64, Ordering::Relaxed);
                 }
                 for (k, v) in same.into_iter().enumerate() {
-                    e[10 + k].fetch_add(v, Ordering::Relaxed);
+                    e[12 + k].fetch_add(v, Ordering::Relaxed);
+                }
+                for (k, v) in reads.into_iter().enumerate() {
+                    e[15 + k].fetch_add(v, Ordering::Relaxed);
+                }
+                for (k, v) in LAST_RUNS.with(|c| c.get()).into_iter().enumerate() {
+                    e[17 + k].fetch_add(v, Ordering::Relaxed);
                 }
             }
             return;
@@ -138,10 +180,10 @@ fn costs_line() -> String {
         return String::new();
     }
     let hz = super::super::threadcpu::tsc_hz();
-    let mut v: Vec<[u64; 13]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
+    let mut v: Vec<[u64; 19]> = COSTS.iter().map(|e| e.each_ref().map(|c| c.load(Ordering::Relaxed))).filter(|e| e[0] != 0).collect();
     v.sort_by_key(|e| std::cmp::Reverse(e[2] + e[4]));
     let each = |n: u64, c: u64| if n == 0 { "-".to_string() } else { format!("{n} x {:.1} us", c as f64 * 1e6 / hz / n as f64) };
-    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}; lean shape: {} resources ({} image tables), {} scalar loads, {} chain nodes, {} SGPR data words; words read {:.0} a preparation, at the last one's addresses {:.1}%, all its ranges again {:.1}%\n", e[0], each(e[1], e[2]), each(e[3], e[4]), e[5], e[6], e[7], e[8], e[9], e[10] as f64 / e[1].max(1) as f64, 100.0 * e[11] as f64 / e[10].max(1) as f64, 100.0 * e[12] as f64 / e[1].max(1) as f64)).collect();
+    let rows: Vec<String> = v.iter().take(16).map(|e| format!("      {:#x}: lean {}, full path {}; lean shape: {} resources ({} image tables), {} scalar loads, {} chain nodes, {} SGPR data words, of them data-only loads {} ({} dwords); words read {:.0} a preparation, at the last one's addresses {:.1}%, all its ranges again {:.1}%; reads {:.0} a preparation, {:.1} of them past the reader's spans; data-only loads in {:.1} guest runs, {:.1} copies a preparation\n", e[0], each(e[1], e[2]), each(e[3], e[4]), e[5], e[6], e[7], e[8], e[9], e[10], e[11], e[12] as f64 / e[1].max(1) as f64, 100.0 * e[13] as f64 / e[12].max(1) as f64, 100.0 * e[14] as f64 / e[1].max(1) as f64, e[15] as f64 / e[1].max(1) as f64, e[16] as f64 / e[1].max(1) as f64, e[17] as f64 / e[1].max(1) as f64, e[18] as f64 / e[1].max(1) as f64)).collect();
     format!("    preparations by program (`DS_LEAN_COSTS`; `tune lean_chains` {}):\n{}", lean_chains(), rows.concat())
 }
 
@@ -685,6 +727,7 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    let tally0 = if costs_on() { super::read_tally() } else { [0; 2] };
     let t0 = crate::hostarch::cycles();
     let r = RES_SPECS.with(|r| {
         let mut specs = r.borrow_mut();
@@ -701,7 +744,8 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
                 Some(Ok(p)) => note_same(addr, &p.reads),
                 _ => [0; 3],
             };
-            cost_note(addr, 0, c, same);
+            let t = super::read_tally();
+            cost_note(addr, 0, c, same, [t[0] - tally0[0], t[1] - tally0[1]]);
         }
         if twice_on() {
             // The same preparation again on warm caches: what it costs without its misses.
@@ -1139,7 +1183,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let trs = lp.trs.borrow();
     let te = &trs[ti];
     if costs_on() {
-        LAST_SHAPE.with(|c| c.set([lp.res.len() as u32, lp.res.iter().filter(|r| r.table.is_some()).count() as u32, te.loads.len() as u32, nodes.len() as u32, te.sgpr_dwords as u32]));
+        let plan = &te.tr.plan;
+        let data = plan.loads.iter().zip(&plan.load_data).filter(|(_, d)| **d);
+        let (dn, dw) = data.fold((0u32, 0u32), |(n, w), (l, _)| (n + 1, w + l.dwords));
+        LAST_SHAPE.with(|c| c.set([lp.res.len() as u32, lp.res.iter().filter(|r| r.table.is_some()).count() as u32, te.loads.len() as u32, nodes.len() as u32, te.sgpr_dwords as u32, dn, dw]));
     }
     let tr = te.tr.clone();
     // Scalar-load data.
@@ -1168,6 +1215,10 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         if l.data && rd.words.len() == word + l.dwords as usize {
             data_loads.push(DataLoad { sgpr: start as u32, addr: b + l.off as u64, dwords: l.dwords, word: word as u32 });
         }
+    }
+    if costs_on() {
+        let d: Vec<(u32, u64, u32)> = data_loads.iter().map(|l| (l.sgpr, l.addr, l.dwords)).collect();
+        LAST_RUNS.with(|c| c.set(data_runs(&d)));
     }
     sgpr_data.resize(te.sgpr_dwords, 0);
     sgpr_data[te.code_base] = addr as u32;
@@ -1800,6 +1851,20 @@ mod tests {
         let mut rd = Reader::lean(0, [0; 3]);
         let got: Vec<Option<u64>> = roots.iter().map(|&r| root_val(r, &nodes, &mut vals, &mut rd, &user, 0)).collect();
         (want, got, covered(&full.reads), covered(&rd.reads), nodes.len())
+    }
+
+    #[test]
+    fn data_loads_merge_into_guest_runs_and_into_copies_only_when_both_sides_follow_on() {
+        use super::data_runs;
+        // (SGPR dword, guest address, dwords): two loads consecutive on both sides are one copy.
+        assert_eq!(data_runs(&[(0, 0x1000, 4), (4, 0x1010, 4)]), [1, 1]);
+        // Consecutive in guest memory, not in the SGPR data: one run, two copies.
+        assert_eq!(data_runs(&[(0, 0x1000, 4), (8, 0x1010, 4)]), [1, 2]);
+        // Out of order in the plan but adjacent in memory: one guest run, two copies.
+        assert_eq!(data_runs(&[(0, 0x1010, 4), (4, 0x1000, 4)]), [1, 2]);
+        // Overlapping loads merge; a gap makes a second run.
+        assert_eq!(data_runs(&[(0, 0x1000, 8), (8, 0x1010, 4), (12, 0x2000, 2)]), [2, 3]);
+        assert_eq!(data_runs(&[]), [0, 0]);
     }
 
     #[test]
