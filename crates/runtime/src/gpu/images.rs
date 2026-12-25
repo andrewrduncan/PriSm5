@@ -3521,6 +3521,50 @@ pub fn shader_order(format: u16, dst_sel: u16) -> u16 {
     }
 }
 
+/// A set whose members are visited in turn (`next`), each once a round, with members coming and
+/// going between turns (`Images::scrub_set`): a member's place is kept, so a removal is a swap.
+pub(super) struct TurnSet<K> {
+    v: Vec<K>,
+    at: HashMap<K, usize>,
+    next: usize,
+}
+
+impl<K> Default for TurnSet<K> {
+    fn default() -> Self {
+        Self { v: Vec::new(), at: HashMap::default(), next: 0 }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> TurnSet<K> {
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    pub fn insert(&mut self, k: K) {
+        if !self.at.contains_key(&k) {
+            self.at.insert(k, self.v.len());
+            self.v.push(k);
+        }
+    }
+
+    pub fn remove(&mut self, k: &K) {
+        let Some(i) = self.at.remove(k) else { return };
+        self.v.swap_remove(i);
+        if let Some(&moved) = self.v.get(i) {
+            self.at.insert(moved, i);
+        }
+    }
+
+    /// The next member in turn.
+    pub fn next(&mut self) -> Option<K> {
+        if self.v.is_empty() {
+            return None;
+        }
+        self.next = (self.next + 1) % self.v.len();
+        Some(self.v[self.next])
+    }
+}
+
 /// Things with a span of memory, by address and size (a map per power of two): those a write covers
 /// are found without looking at the others near it. (One map by address, searched from the largest
 /// span below each write, cost Galactic Racer's graphics command processor 11 us a dispatch.)
@@ -3686,6 +3730,38 @@ mod retire_tests {
 #[cfg(test)]
 mod span_index_tests {
     use super::SpanIndex;
+
+    /// `TurnSet` (`tune scrub_steps`): with members coming and going, every member is visited
+    /// within a round of `len` turns, none that has gone, and none twice in a round when nothing
+    /// changed.
+    #[test]
+    fn a_turn_set_visits_each_member_once_a_round() {
+        let mut t = TurnSet::default();
+        for k in 0..100u32 {
+            t.insert(k);
+        }
+        t.insert(7);
+        assert_eq!(t.len(), 100);
+        let mut seen: Vec<u32> = (0..100).map(|_| t.next().unwrap()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..100).collect::<Vec<_>>());
+        for k in (0..100u32).step_by(3) {
+            t.remove(&k);
+        }
+        t.remove(&1000);
+        for k in 200..210u32 {
+            t.insert(k);
+        }
+        let want: Vec<u32> = (0..100u32).filter(|k| k % 3 != 0).chain(200..210).collect();
+        assert_eq!(t.len(), want.len());
+        let mut seen: Vec<u32> = (0..t.len()).map(|_| t.next().unwrap()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, want);
+        for k in want {
+            t.remove(&k);
+        }
+        assert_eq!(t.next(), None);
+    }
 
     /// `overlapping` finds what a look at each entry finds (`tune fill_index`), spans changed and
     /// entries removed on the way, a span of 1 for an unknown one as `Images::spans` keeps it.
@@ -7459,6 +7535,9 @@ pub struct Images {
     scrub_keys: Vec<ImageKey>,
     scrub_gen: u64,
     scrub_at: usize,
+    /// Every image, for the scrubber's turns (`tune scrub_steps`): kept at insert and removal
+    /// (a `TurnSet`), so no walk over all images makes a list of them.
+    scrub_set: TurnSet<ImageKey>,
     /// GPU-owned images reloaded from guest memory after buffer writes
     /// covered them: cleared (all zero) / uploaded.
     pub overwrite_clears: u64,
@@ -10448,6 +10527,10 @@ static SCRUB_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SCRUB_TAKE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The scrubber's lists of textures made (a walk over every image under the lock each).
+static SCRUB_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Ranges left after the lock: their region let go, moved or marked meanwhile (`tune scrub_steps`).
+static SCRUB_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn scrubber() {
     super::profile_this_thread("scrub");
@@ -10465,7 +10548,14 @@ fn scrubber() {
             // during a take).
             let work = with(|im| im.scrub_regions(64));
             let mut pages = Vec::new();
-            for (b, n) in work {
+            let steps = super::tune::scrub_steps();
+            for (region, b, n) in work {
+                // (`tune scrub_steps`: the decision looked at again after the lock: the region
+                // let go, moved or marked meanwhile has no marks of this texture's to take.)
+                if steps && (super::track::range(region) != Some((b, n)) || super::track::is_dirty(region)) {
+                    SCRUB_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 let mut a = b;
                 while a < b + n {
                     let len = (b + n - a).min(16 << 20);
@@ -10501,10 +10591,12 @@ pub fn scrub_status() -> String {
     let takes = SCRUB_TAKES.load(std::sync::atomic::Ordering::Relaxed);
     if takes > 0 {
         return format!(
-            "    texture scrubbing by write-watch marks: {takes} takes over {} pages, {} found CPU writes ({} only on a first or last page)\n",
+            "    texture scrubbing by write-watch marks: {takes} takes over {} pages, {} found CPU writes ({} only on a first or last page); lists made {}, ranges left as stale after the lock {}\n",
             SCRUB_TAKE_PAGES.load(std::sync::atomic::Ordering::Relaxed),
             SCRUB_DIRTY.load(std::sync::atomic::Ordering::Relaxed),
-            SCRUB_EDGE.load(std::sync::atomic::Ordering::Relaxed)
+            SCRUB_EDGE.load(std::sync::atomic::Ordering::Relaxed),
+            SCRUB_LISTS.load(std::sync::atomic::Ordering::Relaxed),
+            SCRUB_STALE.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     let n = SCRUB_CHECKS.load(std::sync::atomic::Ordering::Relaxed);
@@ -13187,7 +13279,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -19079,13 +19171,17 @@ impl Images {
         Ok(())
     }
 
-    /// The guest ranges of the next `max` uploaded textures not marked
+    /// The tracking regions and guest ranges of the next `max` uploaded textures not marked
     /// written yet (write-watch scrubbing).
-    fn scrub_regions(&mut self, max: usize) -> Vec<(u64, u64)> {
+    fn scrub_regions(&mut self, max: usize) -> Vec<(u32, u64, u64)> {
+        if super::tune::scrub_steps() {
+            return self.scrub_set_regions(max);
+        }
         let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if self.scrub_gen != g || self.scrub_keys.is_empty() {
             self.scrub_keys = self.map.iter().filter(|(_, i)| !i.gpu_written && i.source.is_some()).map(|(k, _)| *k).collect();
             self.scrub_gen = g;
+            SCRUB_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let n = self.scrub_keys.len();
         let mut out = Vec::new();
@@ -19097,8 +19193,32 @@ impl Images {
             if super::track::is_dirty(region) {
                 continue;
             }
-            if let Some(r) = super::track::range(region) {
-                out.push(r);
+            if let Some((b, n)) = super::track::range(region) {
+                out.push((region, b, n));
+            }
+        }
+        out
+    }
+
+    /// `scrub_regions` from the set of every image (`tune scrub_steps`): the next images in turn
+    /// until `max` uploaded textures not marked written are found, at most 8 x `max` looked at.
+    fn scrub_set_regions(&mut self, max: usize) -> Vec<(u32, u64, u64)> {
+        let mut out = Vec::new();
+        for _ in 0..self.scrub_set.len().min(8 * max) {
+            if out.len() >= max {
+                break;
+            }
+            let Some(k) = self.scrub_set.next() else { break };
+            let Some(img) = self.map.get(&k) else { continue };
+            if pinned_image(&img.key) {
+                continue;
+            }
+            let (false, Some(region)) = (img.gpu_written, img.source) else { continue };
+            if super::track::is_dirty(region) {
+                continue;
+            }
+            if let Some((b, len)) = super::track::range(region) {
+                out.push((region, b, len));
             }
         }
         out
@@ -19182,6 +19302,7 @@ impl Images {
             index.insert(key.base, img.native_overlap_span(), key);
         }
         self.spans.insert(key.base, img.span.max(1), key);
+        self.scrub_set.insert(key);
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
@@ -19217,6 +19338,7 @@ impl Images {
             index.remove(key.base, key);
         }
         self.spans.remove(key.base, key);
+        self.scrub_set.remove(key);
         self.placed.remove(key);
         self.copied.remove(key);
         self.rewritten.remove(key);
