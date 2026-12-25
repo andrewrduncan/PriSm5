@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 264] = [
+    static ALL: [Tunable; 265] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -316,6 +316,7 @@ pub mod tune {
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "map_range", env: "DS_MAP_RANGE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "page_quiet", env: "DS_PAGE_QUIET", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -865,6 +866,7 @@ pub mod tune {
     const SLOT_CHECK_ALL: usize = 261;
     const COST_BY_PROGRAM: usize = 262;
     const MAP_RANGE: usize = 263;
+    const PAGE_QUIET: usize = 264;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1046,6 +1048,14 @@ pub mod tune {
     #[inline]
     pub fn map_range() -> bool {
         get(MAP_RANGE) != 0
+    }
+
+    /// 1: a page a take found written keeps only itself from being armed for a while (`fe2`
+    /// `note_written`). 0: as until 2026-12-22, its word's count of clean epochs starts again, so
+    /// one page written every flip keeps its 63 neighbours unarmed and taken every epoch.
+    #[inline]
+    pub fn page_quiet() -> bool {
+        get(PAGE_QUIET) != 0
     }
 
     /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
@@ -1470,6 +1480,7 @@ pub mod tune {
         assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
         assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
         assert_eq!(ALL[MAP_RANGE].name, "map_range");
+        assert_eq!(ALL[PAGE_QUIET].name, "page_quiet");
     }
 
     #[cfg(test)]

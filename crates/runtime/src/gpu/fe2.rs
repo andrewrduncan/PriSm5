@@ -4931,10 +4931,36 @@ pub fn trace_event(p: u64, what: &str) {
 /// arming starts again. Its word's other pages keep theirs, and the word its `uses`: no fault ended
 /// an arming here. (Until 2026-12-22 the word's count began again: one page written every flip kept
 /// its 63 neighbours unarmed, and taken every epoch.)
+/// `tune page_quiet` 0: the word's count begins again, as before.
 fn note_written(c: &Chunk, i: usize, f: u32) {
+    note_written_as(c, i, f, super::tune::page_quiet());
+}
+
+fn note_written_as(c: &Chunk, i: usize, f: u32, quiet: bool) {
     c.wgen[i / 64].fetch_add(1, Ordering::AcqRel);
     c.wrote[i].store(f, Ordering::Release);
     c.pgen[i].fetch_add(1, Ordering::AcqRel);
+    let uses = &c.uses[i / 64];
+    if uses.load(Ordering::Relaxed) != 0 {
+        if quiet {
+            PAGE_QUIET_KEPT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            uses.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Writes takes found that left their word's count of clean epochs as it was (`tune page_quiet`):
+/// at 0 each would have begun it again.
+static PAGE_QUIET_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Status: what `tune page_quiet` changed (empty when nothing).
+fn page_quiet_line() -> String {
+    let n = PAGE_QUIET_KEPT.load(Ordering::Relaxed);
+    if n == 0 {
+        return String::new();
+    }
+    format!("    front end 2, tune page_quiet: {n} writes found by takes left their word's count of clean epochs as it was (at 0 each would have begun it again, keeping the word's other 63 pages from being armed)\n")
 }
 
 /// The pages `cand` of the chunk's word `w` whose quiet time before arming (shifted left by
@@ -4977,6 +5003,22 @@ fn a_page_written_every_flip_leaves_its_neighbours_armable() {
     assert_eq!(quiet_pages(c, 1, u64::MAX, 100 + ARM_QUIET, 0), u64::MAX);
     c.level[69].store(1, Ordering::Release);
     assert_eq!(quiet_pages(c, 1, u64::MAX, 100 + ARM_QUIET, 0), !(1 << 5));
+}
+
+/// `tune page_quiet` 0: as before, a page found written begins its word's count again.
+#[cfg(test)]
+#[test]
+fn at_page_quiet_0_a_written_page_holds_back_its_word() {
+    let c = make_chunk(Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut()))));
+    for i in 64..128 {
+        c.wrote[i].store(11, Ordering::Release);
+    }
+    c.uses[1].store(ARM_USES, Ordering::Relaxed);
+    note_written_as(c, 69, 100, true);
+    assert_eq!(c.uses[1].load(Ordering::Relaxed), ARM_USES);
+    note_written_as(c, 69, 100, false);
+    assert_eq!(c.uses[1].load(Ordering::Relaxed), 0);
+    assert_eq!(quiet_pages(c, 1, u64::MAX, 200, 0), 0);
 }
 
 /// CPU writes to these pages were found (by a take).
@@ -6893,6 +6935,7 @@ pub fn status() -> String {
         + &c4_line()
         + &behind_line()
         + &take_census_line()
+        + &page_quiet_line()
         + &wb_same_line()
         + &wb_probe_line()
 }
