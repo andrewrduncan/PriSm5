@@ -24308,7 +24308,10 @@ impl Exec {
         // what it submits then must follow this reload.
         match super::tune::image_reload_gpu() {
             2 => self.flush_for("image reload"),
-            _ => self.fixed_here(keys.iter().copied(), "image reload"),
+            4 => self.fixed_here(keys.iter().copied(), "image reload"),
+            // (Its batch left open for others to ask for, as a fast clear's: one flip with bright
+            // outlines in 57 of 982 of a held view, none of 769 with a drain, 2026-12-25.)
+            _ => self.submit_for("image reload"),
         }
         super::images::with(|im| im.reloaded_on_gpu(keys));
         if !snaps.is_empty() {

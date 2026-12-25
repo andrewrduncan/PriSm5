@@ -329,7 +329,8 @@ pub mod tune {
     }
 
     /// Images whose memory GPU buffer writes covered get its bytes in the command stream (0:
-    /// after a drain, through the CPU; 2: a drain after it, diagnosis; 3: only inside front end
+    /// after a drain, through the CPU; 1: in a batch submitted at once; 2: a drain after it, 4: the
+    /// batch left open, both diagnosis; 3: only inside front end
     /// 2's mirror, the others after a drain, as before 2026-12-25). Outside the mirror the bytes
     /// are read from the guest memory's own import, as a buffer binding there reads them (also
     /// the metadata words a fast clear decided in the stream reads, `Exec::clear_on_gpu`).
