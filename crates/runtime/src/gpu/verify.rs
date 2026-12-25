@@ -516,6 +516,18 @@ fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u
     if !converted && d.stride != 4 * comps {
         return Err("components do not fill the stride");
     }
+    flat_index(p, groups, local)?;
+    let n = threads_x.min(d.num_records as u64);
+    // (The buffer fill stores whole words: an element of 1 or 2 bytes fills whole words only.)
+    if converted && (n * d.stride as u64) % 4 != 0 {
+        return Err("a converted fill not of whole words");
+    }
+    Ok((d.base, n * d.stride as u64, v))
+}
+
+/// The fill kernels' element index: the flattened thread id of a one-dimensional dispatch
+/// (`v_lshl_add_u32 v, s[tgid_x], log2(local x), v0`, no modifiers), stored at with no offsets.
+fn flat_index(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Result<(), &'static str> {
     let lx = local[0].max(1);
     if groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
         return Err("not a one-dimensional dispatch of a power-of-two group size");
@@ -538,12 +550,31 @@ fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u
     if st.buf_offset() != 0 || st.buf_offen() || !matches!(st.buf_soffset(), 128 | rdna::OP_NULL) {
         return Err("store offsets");
     }
-    let n = threads_x.min(d.num_records as u64);
-    // (The buffer fill stores whole words: an element of 1 or 2 bytes fills whole words only.)
-    if converted && (n * d.stride as u64) % 4 != 0 {
-        return Err("a converted fill not of whole words");
+    Ok(())
+}
+
+/// The bytes of a DCC block a single-colour fast clear keeps its colour in the first texel of
+/// (GFX9-10.3 DCC key 0x10, Mesa's GFX9_DCC_CLEAR_SINGLE: `radv_clear_dcc_comp_to_single`).
+pub const DCC_BLOCK_BYTES: u32 = 256;
+
+/// The fill kernel (`FILL`) storing one element at the start of every DCC block of a range (its
+/// stride `DCC_BLOCK_BYTES`): the pass of a single-colour fast clear, which writes the clear
+/// colour into each block's first texel. (base, bytes the dispatch reaches, the element as the
+/// formatted store packs s4..s7 through the V#'s format, `rdna::emu::buffer_store_element`).
+pub fn block_origin_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, Vec<u8>)> {
+    if p.user.len() < 8 || !is_fill(p) {
+        return None;
     }
-    Ok((d.base, n * d.stride as u64, v))
+    let d = Vsharp::decode(&p.user[0..4]);
+    if d.stride != DCC_BLOCK_BYTES || d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 {
+        return None;
+    }
+    let e = rdna::emu::buffer_store_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
+    if e.is_empty() || e.len() > d.stride as usize || flat_index(p, groups, local).is_err() {
+        return None;
+    }
+    let n = threads_x.min(d.num_records as u64);
+    Some((d.base, n * d.stride as u64, e))
 }
 
 /// A check for a dispatch of a recognized kernel.
