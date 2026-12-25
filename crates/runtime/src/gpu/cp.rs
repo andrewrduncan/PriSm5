@@ -917,9 +917,8 @@ impl PlanScan {
 }
 
 /// Whether a run of commands that make `draws` draws each is cut inside its multi-draw packets
-/// (`tune multi_share`: the fewest draws of a part).
-fn shares(draws: &[u32]) -> bool {
-    let min = super::tune::multi_share() as u32;
+/// (`min`, `tune multi_share`: the fewest draws of a part; 0: never).
+fn shares(draws: &[u32], min: u32) -> bool {
     min != 0 && draws.iter().any(|&d| d >= 2 * min)
 }
 
@@ -937,11 +936,12 @@ pub fn shared_line() -> String {
 /// commands (`tune run_multi_start` 2), and the fewest commands are those that make `chunk_min`
 /// draws on average (21 packets of ten draws each were the command processor's own part of every
 /// run: half of all draws of a view). With plain commands alone the two are the same.
-fn run_chunks(draws: &[u32], by_draws: bool, par_min: usize, chunk_min: usize, most: usize) -> Option<(usize, usize)> {
+/// `share`: `tune multi_share`.
+fn run_chunks(draws: &[u32], by_draws: bool, share: u32, par_min: usize, chunk_min: usize, most: usize) -> Option<(usize, usize)> {
     let n = draws.len();
     let length = if by_draws { draws.iter().map(|&d| d as usize).sum() } else { n };
     // (Cut inside its packets, `share_places`: more chunks than commands.)
-    if by_draws && shares(draws) {
+    if by_draws && shares(draws, share) {
         let chunks = most.min(length / chunk_min);
         return (length >= par_min && chunks >= 2).then_some((chunks, 1));
     }
@@ -4955,7 +4955,7 @@ impl Cp {
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
     fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], ats: &[u64], draws: Option<&[u32]>, run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
-        let shared = draws.filter(|d| !whole && shares(d)).and_then(|d| self.share_run(d, chunks - 1, sig));
+        let shared = draws.filter(|d| !whole && shares(d, super::tune::multi_share() as u32)).and_then(|d| self.share_run(d, chunks - 1, sig));
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
         // (Cut inside packets: `share_run` has the places.)
@@ -5120,7 +5120,7 @@ impl Cp {
         let par_min = super::par::graphics_min();
         let chunk_min = (par_min / 3).clamp(super::tune::par_chunk().min(PAR_CHUNK_MIN), PAR_CHUNK_MIN);
         let by_draws = super::tune::run_multi_start() >= 2;
-        let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
+        let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
             return false;
@@ -5199,8 +5199,8 @@ impl Cp {
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let most = if held_run { most.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { most };
         // (A held run is not cut inside a packet: its parts' counts are its stretch's.)
-        let by_draws = by_draws && !(held_run && shares(&draws));
-        let split = run_chunks(&draws, by_draws, par_min, chunk_min, most).filter(|_| !held_run || n >= super::tune::held_min());
+        let by_draws = by_draws && !(held_run && shares(&draws, super::tune::multi_share() as u32));
+        let split = run_chunks(&draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, most).filter(|_| !held_run || n >= super::tune::held_min());
         let Some((chunks, chunk_min)) = split else {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
@@ -11142,27 +11142,34 @@ mod multi_run_tests {
     fn a_run_is_as_long_as_its_draws() {
         let plain = [1u32; 100];
         for by_draws in [false, true] {
-            assert_eq!(run_chunks(&plain, by_draws, 64, 21, 9), Some((4, 21)));
-            assert_eq!(run_chunks(&plain[..63], by_draws, 64, 21, 9), None);
+            assert_eq!(run_chunks(&plain, by_draws, 0, 64, 21, 9), Some((4, 21)));
+            assert_eq!(run_chunks(&plain[..63], by_draws, 0, 64, 21, 9), None);
         }
         // Twenty packets of five draws.
         let multi = [5u32; 20];
-        assert_eq!(run_chunks(&multi, false, 64, 21, 9), None);
-        assert_eq!(run_chunks(&multi, true, 64, 21, 9), Some((4, 5)));
+        assert_eq!(run_chunks(&multi, false, 0, 64, 21, 9), None);
+        assert_eq!(run_chunks(&multi, true, 0, 64, 21, 9), Some((4, 5)));
         // One packet can't be split; two can.
-        assert_eq!(run_chunks(&[500], true, 64, 21, 9), None);
-        assert_eq!(run_chunks(&[500, 1], true, 64, 21, 9), Some((2, 1)));
+        assert_eq!(run_chunks(&[500], true, 0, 64, 21, 9), None);
+        assert_eq!(run_chunks(&[500, 1], true, 0, 64, 21, 9), Some((2, 1)));
         // Forty packets of fifty draws ahead of 160 plain ones: two packets are a chunk's least, and
         // the main command processor's part is no longer 21 of the large ones.
         let mixed: Vec<u32> = [50; 40].into_iter().chain([1; 160]).collect();
-        assert_eq!(run_chunks(&mixed, true, 64, 21, 9), Some((9, 2)));
+        assert_eq!(run_chunks(&mixed, true, 0, 64, 21, 9), Some((9, 2)));
         assert_eq!(commands_for_share(&mixed, 0.5 / 8.5, 2, 200 - 8 * 2), 2);
-        assert_eq!(run_chunks(&mixed, false, 64, 21, 9), Some((9, 21)));
+        assert_eq!(run_chunks(&mixed, false, 0, 64, 21, 9), Some((9, 21)));
         // The main command processor's share is of the draws, within what leaves each chunk its least.
         assert_eq!(commands_for_share(&multi, 0.25, 5, 5), 5);
         assert_eq!(commands_for_share(&[10, 1, 1, 1, 1, 1, 1, 1, 1, 2], 0.5, 1, 9), 1);
         assert_eq!(commands_for_share(&plain, 0.25, 21, 37), 25);
         assert_eq!(commands_for_share(&[500, 1], 0.5, 1, 1), 1);
+        // With packets shared, one large enough for two parts is cut inside: as many chunks as its
+        // draws give. Smaller packets and plain commands split as before.
+        assert_eq!(run_chunks(&[500], true, 8, 64, 21, 9), Some((9, 1)));
+        assert_eq!(run_chunks(&[500, 1], true, 8, 64, 21, 9), Some((9, 1)));
+        assert_eq!(run_chunks(&[500], false, 8, 64, 21, 9), None);
+        assert_eq!(run_chunks(&multi, true, 8, 64, 21, 9), run_chunks(&multi, true, 0, 64, 21, 9));
+        assert_eq!(run_chunks(&plain, true, 8, 64, 21, 9), run_chunks(&plain, true, 0, 64, 21, 9));
     }
 }
 
