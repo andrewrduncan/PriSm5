@@ -222,7 +222,7 @@ pub mod tune {
         Tunable { name: "submit_fuse", env: "DS_SUBMIT_FUSE", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "behind_quiet", env: "DS_BEHIND_QUIET", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "behind_us", env: "DS_BEHIND_US", default: 300, value: AtomicU64::new(UNSET) },
-        Tunable { name: "async_gfx", env: "DS_ASYNC_GFX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_gfx", env: "DS_ASYNC_GFX", default: if cfg!(target_os = "macos") { 1 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_gfx_workers", env: "DS_ASYNC_GFX_WORKERS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "held_runs", env: "DS_HELD_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "past_repair", env: "DS_PAST_REPAIR", default: 1, value: AtomicU64::new(UNSET) },
@@ -1131,10 +1131,10 @@ pub mod tune {
         assert_eq!(ALL[ASYNC_GFX].name, "async_gfx");
         // #42: a draw left out while its pipeline compiles costs picture (a player's jersey
         // missing for two flips at a camera cut): waiting is the default, leaving out opt-in.
-        assert_eq!(ALL[ASYNC_GFX].default, 0);
+        assert_eq!(ALL[ASYNC_GFX].default, if cfg!(target_os = "macos") { 1 } else { 0 });
         // A setting the player can choose has the switch's name, numeric keys, and the switch's
-        // default as its automatic value.
-        for s in dsconfig::advanced::CATALOGUE.iter() {
+        // default as its automatic value, on the systems that list it.
+        for s in dsconfig::advanced::CATALOGUE.iter().filter(|s| s.systems.contains(&std::env::consts::OS)) {
             if let Some(t) = ALL.iter().find(|t| t.name == s.id) {
                 assert!(s.choices.iter().all(|c| c.key.parse::<u64>().is_ok()), "{}", s.id);
                 assert_eq!(s.automatic.parse::<u64>().ok(), Some(t.default), "{}", s.id);
@@ -2408,7 +2408,8 @@ pub mod tune {
     /// Graphics pipelines missing at a draw compiled in the background
     /// (`exec::draw` `async_gfx`): 1 a draw that may be left out meanwhile is
     /// (no memory writes, no depth or stencil clear, every target it writes
-    /// drawn into in 3 of the 4 frames before); 0 (default since 2026-12-25)
+    /// drawn into in 3 of the 4 frames before); 0 (default since 2026-12-25; macOS keeps 1, and
+    /// its app doesn't list the setting)
     /// every draw waits for its pipeline, and the first wait scans the draws
     /// after it so their missing pipelines are made in parallel meanwhile
     /// (`gfx_ahead`). Leaving out costs picture: #42, NBA 2K27's menu scene
