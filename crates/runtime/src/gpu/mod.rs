@@ -2009,6 +2009,13 @@ pub mod tune {
         get(CP_CLASSES) != 0
     }
 
+    /// `tune cp_classes` N above 1: every Nth flip's packets are also logged one by one
+    /// (`cp::cp_line`).
+    #[inline]
+    pub fn cp_lines_every() -> u64 {
+        get(CP_CLASSES)
+    }
+
     /// Diagnosis: read-only data the shaders read on the GPU (4 KiB or less
     /// per binding) is compared, once its batch completed, with what guest
     /// memory held when the command was recorded (`exec::check_races`).

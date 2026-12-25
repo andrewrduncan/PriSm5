@@ -775,6 +775,9 @@ pub fn note_run(n: usize, why: usize, compute: bool) {
     }
 }
 
+/// Diagnosis (`cp::cp_line`): workers recording a chunk now.
+pub static RECORDING: AtomicU64 = AtomicU64::new(0);
+
 /// A chunk stopped early for `why`.
 pub fn note_stop(why: &'static str) {
     let mut g = STOP_WHY.lock();
@@ -953,7 +956,9 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         cp.chunk_costs = run.timed.then(|| Vec::with_capacity(512));
         lap(1, &mut t);
         let began = (t - run.born).as_nanos() as u64;
+        RECORDING.fetch_add(1, Ordering::Relaxed);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cp.run_chunk(from, to)));
+        RECORDING.fetch_sub(1, Ordering::Relaxed);
         let failed = r.is_err();
         let stopped = r.unwrap_or(Some(from));
         lap(2, &mut t);

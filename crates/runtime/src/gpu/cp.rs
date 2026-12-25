@@ -3328,6 +3328,31 @@ fn cb_shape_flip() -> u64 {
 
 static CB_SHAPE_LINES: AtomicU64 = AtomicU64::new(0);
 
+/// Diagnosis (`tune cp_classes` N above 1): the graphics command processor's packets of every Nth
+/// flip, one line each, with where they stood towards the parallel runs; kept until the flip is
+/// over and logged then, so that the log costs its times nothing.
+static CP_LINES: parking_lot::Mutex<(u64, Vec<String>)> = parking_lot::Mutex::new((0, Vec::new()));
+
+/// Whether this flip's packets are noted; logs the last noted flip's once it is over.
+fn cp_lines_on() -> bool {
+    let every = super::tune::cp_lines_every();
+    if every < 2 {
+        return false;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = CP_LINES.lock();
+    if g.0 != flip && !g.1.is_empty() {
+        let (was, lines) = (g.0, std::mem::take(&mut g.1));
+        crate::info!("cp lines of flip {was}: {}\n{}\ncp lines end", lines.len(), lines.join("\n"));
+    }
+    g.0 = flip;
+    flip % every == 0
+}
+
+fn cp_line(line: String) {
+    CP_LINES.lock().1.push(line);
+}
+
 const CB_FLIPS: u64 = 8;
 
 /// Per kind (the graphics queue's command processor, the compute queues'):
@@ -5406,6 +5431,9 @@ impl Cp {
         let split = run_chunks(&draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, most).filter(|_| !held_run || n >= super::tune::held_min());
         let Some((chunks, chunk_min)) = split else {
             // Not again before execution passes this run's end.
+            if self.main_gfx && !self.compute && cp_lines_on() {
+                cp_line(format!("R {} not split: {n} commands, {} draws, {from:#x}..{run_end:#x}, ended by {why:#x}, least {par_min}, chunk {chunk_min}, held {held_run}", super::hitch::now_us(), draws.iter().map(|&d| d as u64).sum::<u64>()));
+            }
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
             if self.main_gfx && super::tune::cp_classes() {
@@ -5437,6 +5465,9 @@ impl Cp {
                 let n = e.resolve_own_held_clears();
                 HELD_RUNS[12].fetch_add(n as u64, Ordering::Relaxed);
             }
+        }
+        if self.main_gfx && !self.compute && cp_lines_on() {
+            cp_line(format!("R {} split: {n} commands, {} draws, {from:#x}..{run_end:#x}, ended by {why:#x}, chunks {chunks}, held {held_run}", super::hitch::now_us(), draws.iter().map(|&d| d as u64).sum::<u64>()));
         }
         lap.mark(2);
         // (A run's timestamps are written now, by its planner, in stream order: their values
@@ -5699,6 +5730,9 @@ impl Cp {
         }
         run.grant(i);
         let (done, waited) = run.collect(i, &self.name, || "wait: parallel chunk".into());
+        if let Some(s) = done.stopped.filter(|_| self.main_gfx && !self.compute && cp_lines_on()) {
+            cp_line(format!("S {} chunk {i} stopped at {:#x}: {} image {:#x}, to {:#x}", super::hitch::now_us(), s.0, done.why, done.image, to.0));
+        }
         self.stop_rest = (0, 0);
         if let (Some(s), Some(pr), true) = (done.stopped, self.par.as_ref(), self.main_gfx && super::tune::cp_classes()) {
             note_stop_place((pr.sig, i, s.0.wrapping_sub(pr.from), done.why, done.image));
@@ -6460,6 +6494,9 @@ impl Cp {
         } else {
             None
         };
+        if self.main_gfx && cp_lines_on() {
+            cp_line(format!("H {} past a run from {:#x}, {} commands: stopped by {why} at {at:#x}, dropped {dropped:?}, chunk stopped at {:#x}", super::hitch::now_us(), first_start, held.as_ref().map_or(0, |h| h.commands), stopped.as_ref().map_or(0, |s| s.0 .0)));
+        }
         super::par::note_past(why, dropped);
         if dropped.is_none() {
             e.past_commit();
@@ -8637,7 +8674,40 @@ impl Cp {
             let cut = self.par.as_ref().map(|p| p.starts[p.next]).filter(|s| s.0 == cur && s.1 != 0);
             self.multi_to = cut.map_or(u32::MAX, |s| s.1);
             let entered = self.multi_draw_at(cur);
+            let noted = (self.main_gfx && !self.compute && !is_state(opcode) && (opcode != op::NOP || private_op(&node, &p).is_some()) && cp_lines_on()).then(|| {
+                let place = if let Some(pr) = &self.par {
+                    format!("own chunk {} of {}{}", pr.next, pr.starts.len(), if pr.held { " held" } else { "" })
+                } else if self.stop_rest.0 <= cur && cur < self.stop_rest.1 {
+                    "rest of a stopped chunk".into()
+                } else if self.par_skip.0 == end && cur < self.par_skip.1 {
+                    format!("run of {} not split", self.par_skip_n)
+                } else if !f.words.is_empty() {
+                    "small buffer".into()
+                } else if f.live {
+                    "streamed".into()
+                } else if self.past.is_some() {
+                    "past a run".into()
+                } else if self.past_wait.is_some() {
+                    "past a label wait".into()
+                } else if header.predicated() {
+                    "predicated".into()
+                } else if self.held.is_some() {
+                    "held".into()
+                } else {
+                    "no plan".to_string()
+                };
+                let records = match node.op {
+                    Op::Draw(Draw::IndirectMulti { max_count, .. }) => max_count,
+                    _ => 1,
+                };
+                (super::hitch::now_us(), super::timeline::waited_ns(), place, records, super::par::RECORDING.load(Ordering::Relaxed))
+            });
             let flow = self.packet(&node, &p);
+            if let Some((t, w, place, records, workers)) = noted {
+                let (ps, vs, cs) = (self.reg(Space::Sh, 0x008), self.reg(Space::Sh, 0x0C8), self.reg(Space::Sh, 0x20C));
+                let progs = if dispatch { format!("cs {cs:x}00") } else if command || records != 1 { format!("ps {ps:x}00 vs {vs:x}00") } else { String::new() };
+                cp_line(format!("P {t} {} {} {cur:#x} {} x{records} from {entered} | {place} | workers {workers} | {progs}", super::hitch::now_us() - t, super::timeline::waited_ns().saturating_sub(w) / 1000, op_name(opcode)));
+            }
             self.multi_to = u32::MAX;
             if call {
                 self.callers.pop();
