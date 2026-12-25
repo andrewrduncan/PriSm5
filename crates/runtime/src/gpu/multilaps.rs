@@ -59,6 +59,53 @@ static PACKETS: AtomicU64 = AtomicU64::new(0);
 static FROM: AtomicU64 = AtomicU64::new(0);
 static PAIRS: Mutex<Option<HashMap<(u64, u64), Pair>>> = Mutex::new(None);
 
+/// What the pixel preparation's reads of a following draw are for, by pixel program: draws looked
+/// at, then per kind (ranges, words). The kinds as `shaders::read_origins` names them, the loads
+/// split by whether the program only calculates with them, what nothing names by its length.
+type Kinds = std::collections::BTreeMap<&'static str, (u64, u64)>;
+static KINDS: Mutex<Option<HashMap<u64, (u64, Kinds)>>> = Mutex::new(None);
+
+fn note_kinds(p: &super::shaders::Prepared) {
+    let plan = &p.tr.plan;
+    let mut got = Kinds::new();
+    for (what, a, n) in super::shaders::read_origins(p) {
+        let _ = a;
+        let index = what.split(' ').nth(1).and_then(|k| k.parse::<usize>().ok());
+        let kind = match what.split(' ').next() {
+            Some("load") if what.contains(" pointer ") => "a load's pointer",
+            Some("load") if index.is_some_and(|k| plan.load_data.get(k) == Some(&true)) => "constants only calculated with",
+            Some("load") => "loads a descriptor or pointer needs",
+            Some("resource") if what.contains(" words") => "a descriptor's words and pointers",
+            Some("resource") => "a descriptor in one piece",
+            _ if n == 32 => "unnamed, 8 words (an image of a table)",
+            _ if n == 16 => "unnamed, 4 words",
+            _ if n <= 8 => "unnamed, 1 or 2 words",
+            _ if n % 32 == 0 => "unnamed, images of a table in a row",
+            _ => "unnamed, other lengths",
+        };
+        let e = got.entry(kind).or_default();
+        e.0 += 1;
+        e.1 += n / 4;
+    }
+    let mut g = KINDS.lock();
+    let e = g.get_or_insert_with(HashMap::new).entry(p.addr & 0xFFFF_FFFF_FFFF).or_default();
+    e.0 += 1;
+    for (k, v) in got {
+        let x = e.1.entry(k).or_default();
+        x.0 += v.0;
+        x.1 += v.1;
+    }
+}
+
+fn kinds(ps: u64) -> String {
+    let g = KINDS.lock();
+    let Some((draws, k)) = g.as_ref().and_then(|m| m.get(&(ps & 0xFFFF_FFFF_FFFF))) else { return String::new() };
+    let each = |v: u64| v as f64 / (*draws).max(1) as f64;
+    let mut v: Vec<_> = k.iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    format!("; what a following draw reads for its pixel program ({draws} draws looked at): {}", v.iter().map(|(k, x)| format!("{k} {:.1} ranges of {:.0} words", each(x.0), each(x.1))).collect::<Vec<_>>().join(", "))
+}
+
 /// A packet begins (graphics; `progs`: its vertex and pixel programs).
 pub(super) fn begin(progs: (u64, u64)) {
     if super::exec::laps() {
@@ -130,6 +177,9 @@ pub(super) fn prepared(vs: &super::shaders::Prepared, ps: Option<&super::shaders
                     }
                 }
                 ranges.extend(p.found.reads.iter().copied());
+                if k == 1 && n.draws % 16 == 5 {
+                    note_kinds(p);
+                }
                 if n.draws > 0 {
                     let all = p.found.reads.len() as u64;
                     for (a, b) in n.got.again[k].iter_mut().zip([1, (old == all) as u64, met as u64, all, old, words, old_words]) {
@@ -172,6 +222,7 @@ pub(super) fn end() {
 pub(super) fn reset() {
     FROM.store(super::FRAMES.load(Relaxed), Relaxed);
     *PAIRS.lock() = None;
+    *KINDS.lock() = None;
 }
 
 /// Flips since the last `reset`.
@@ -223,18 +274,18 @@ pub(super) fn line() -> String {
             }
         }
     }
-    let show = |p: &Pair| {
+    let show = |p: &Pair, ps: u64| {
         format!(
             "{:.1} packets/flip of {:.1} draws, {:.2} ms/flip, a packet's own part {:.1} us; first draw {}; following draws {}; following draws against the one before ({} packets compared): the same {}, user data only {}, buffers {}, images {}{}",
             p.packets as f64 / flips, (p.places[0].draws + p.places[1].draws) as f64 / p.packets.max(1) as f64, wall(p) as f64 / flips / 1e6, p.own as f64 / p.packets.max(1) as f64 / 1e3,
-            place(&p.places[0]), place(&p.places[1]), p.compared, p.differ[0], p.differ[1], p.differ[2], p.differ[3], again(&p.again)
+            place(&p.places[0]), place(&p.places[1]), p.compared, p.differ[0], p.differ[1], p.differ[2], p.differ[3], again(&p.again) + &kinds(ps)
         )
     };
     let mut v: Vec<_> = m.iter().collect();
     v.sort_by_key(|(_, p)| std::cmp::Reverse(wall(p)));
-    let mut s = format!("    multi-draw packets by step (`DS_STEP_LAPS`, all recorders, seven of eight timed, {flips} flips): {}\n", show(&all));
+    let mut s = format!("    multi-draw packets by step (`DS_STEP_LAPS`, all recorders, seven of eight timed, {flips} flips): {}\n", show(&all, 0));
     for ((vs, ps), p) in v.iter().take(10) {
-        s += &format!("      multi-draw vs {vs:#x} ps {ps:#x}: {}\n", show(p));
+        s += &format!("      multi-draw vs {vs:#x} ps {ps:#x}: {}\n", show(p, *ps));
     }
     s
 }
