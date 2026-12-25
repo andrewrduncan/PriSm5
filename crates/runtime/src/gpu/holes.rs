@@ -143,52 +143,83 @@ pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64,
 }
 
 thread_local! {
-    /// `mapped_extent`'s results by (base, size) while the mappings (`generation`) stand: one per
-    /// table a thread binds, not only the last (a draw binds several, each a miss in turn).
-    static EXTENT: std::cell::RefCell<((u64, u64), HashMap<(u64, u64), u64>)> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
+    /// `mapped_extent`'s results by (base, size): one per table a thread binds, not only the last
+    /// (a draw binds several, each a miss in turn). Each with the mapping generation it was made
+    /// or confirmed at (`maprange`); all for one view generation.
+    static EXTENT: std::cell::RefCell<(u64, HashMap<(u64, u64), (u64, u64)>)> = std::cell::RefCell::new((u64::MAX, HashMap::new()));
 }
 
 /// `mapped_len` from the guest's mapping table, for the CP-write wait of a GPU-resolved buffer's
 /// draw-time snapshot; kept per thread while the mappings (`generation`) stand.
 pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
-    if let Some(v) = EXTENT.with(|c| {
-        let c = c.borrow();
-        if c.0 == generation { c.1.get(&(base, size)).copied() } else { None }
-    }) {
+    use super::maprange as mr;
+    mr::asked(mr::EXTENT);
+    // (Some(None): kept, but made at another mapping generation that touched its range.)
+    let kept = EXTENT.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != generation.1 {
+            return None;
+        }
+        let e = c.1.get_mut(&(base, size))?;
+        if mr::holds(mr::EXTENT, e.1, generation.0, std::iter::once((base, size))) {
+            e.1 = generation.0;
+            return Some(Some(e.0));
+        }
+        Some(None)
+    });
+    if let Some(Some(v)) = kept {
         return v;
     }
+    let t = kept.and_then(|_| mr::miss_begin(mr::EXTENT));
     use crate::mem::VmaKind;
     let st = crate::mem::mapping_read();
     let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
     let first = st.find(base).map(usable);
     let n = mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)));
     drop(st);
+    mr::miss_end(mr::EXTENT, t);
     EXTENT.with(|c| {
         let mut c = c.borrow_mut();
-        if c.0 != generation || c.1.len() >= 4096 {
-            *c = (generation, HashMap::new());
+        if c.0 != generation.1 || c.1.len() >= 4096 {
+            *c = (generation.1, HashMap::new());
         }
-        c.1.insert((base, size), n);
+        c.1.insert((base, size), (n, generation.0));
     });
     n
 }
 
-/// Answers about the guest's mappings by range, kept while the mappings (their generation) stand.
+/// Answers about the guest's mappings by range [lo, hi), each with the mapping generation it was
+/// made or confirmed at (`maprange`); all for one view generation.
 #[derive(Default)]
 struct Kept {
-    generation: (u64, u64),
-    answers: HashMap<(u64, u64), bool>,
+    view: u64,
+    answers: HashMap<(u64, u64), (bool, u64)>,
 }
 
 impl Kept {
     const MAX: usize = 4096;
 
-    /// The answer for `range` at `generation`: the one kept, else `ask`'s.
+    /// The answer for `range` at `generation` (mappings, view): the one kept while it holds
+    /// (`maprange::holds`), else `ask`'s.
     fn get(&mut self, generation: (u64, u64), range: (u64, u64), ask: impl FnOnce() -> bool) -> bool {
-        if self.generation != generation || self.answers.len() >= Self::MAX {
-            *self = Kept { generation, answers: HashMap::new() };
+        use super::maprange as mr;
+        mr::asked(mr::BEHIND);
+        if self.view != generation.1 || self.answers.len() >= Self::MAX {
+            *self = Kept { view: generation.1, answers: HashMap::new() };
         }
-        *self.answers.entry(range).or_insert_with(ask)
+        let stale = match self.answers.get_mut(&range) {
+            Some(e) if mr::holds(mr::BEHIND, e.1, generation.0, std::iter::once((range.0, range.1.saturating_sub(range.0)))) => {
+                e.1 = generation.0;
+                return e.0;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        let t = if stale { mr::miss_begin(mr::BEHIND) } else { None };
+        let v = ask();
+        mr::miss_end(mr::BEHIND, t);
+        self.answers.insert(range, (v, generation.0));
+        v
     }
 }
 

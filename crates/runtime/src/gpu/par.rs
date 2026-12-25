@@ -1270,7 +1270,7 @@ pub fn status() -> String {
         ends_s.join(", "),
         lens_c.join(", "),
         ends_c.join(", "),
-        super::cp::run_passed_line()
+        super::cp::run_passed_line() + &super::maprange::part(super::FRAMES.load(Ordering::Relaxed))
     ) + &late_line()
         + &super::parstale::line()
         + &super::hscensus::line()

@@ -421,6 +421,28 @@ pub fn bump_generation(start: u64, end: u64) -> u64 {
     generation
 }
 
+/// Whether a mapping change after generation `since`, up to `now` (read before the caller looked
+/// at the mappings), touched any of `ranges` (address, length): true also when the ring no longer
+/// holds every change since `since` (`tune map_range`: a cache entry kept by range).
+pub fn touched_since(since: u64, now: u64, ranges: impl Iterator<Item = (u64, u64)> + Clone) -> bool {
+    if since >= now {
+        return false;
+    }
+    let c = CHANGES.read();
+    if c.front().is_none_or(|&(g, _, _)| g > since + 1) {
+        return true;
+    }
+    for &(g, s, e) in c.iter().rev() {
+        if g <= since {
+            break;
+        }
+        if g <= now && ranges.clone().any(|(a, n)| a < e && s < a.saturating_add(n)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Brings a thread's cached runs from generation `from` to `to`: drops the
 /// runs a change in between touched; false when the changes are not all
 /// known any more (the caller empties the cache).

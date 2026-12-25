@@ -2374,6 +2374,9 @@ pub struct Prepared {
     /// `mem::MAP_GEN` and `images::GPU_IMAGES_GEN` when it was made (a
     /// preparation made ahead of execution is checked against them).
     pub map_gen: u64,
+    /// `tune map_range`: the mapping generation at which no change since `map_gen` had touched
+    /// what it read or could not read (`prep_maps_hold`); 0: none.
+    pub range_gen: std::sync::atomic::AtomicU64,
     pub images_gen: u64,
     /// Image resources that depth-comparison instructions sample (bit per
     /// resource index) and whether each was a depth view (the only part of a
@@ -2398,6 +2401,7 @@ impl Clone for Prepared {
             sgpr_data,
             user: self.user,
             map_gen: self.map_gen,
+            range_gen: std::sync::atomic::AtomicU64::new(self.range_gen.load(std::sync::atomic::Ordering::Relaxed)),
             images_gen: self.images_gen,
             cmp_images: self.cmp_images,
             cmp_depth: self.cmp_depth,
@@ -2883,6 +2887,11 @@ impl DrawPayload {
         Some(Self { cpu_user, first_load, prefix_words, ranges })
     }
 
+    /// The guest ranges it reads again at each reuse (`refresh`).
+    pub(super) fn ranges(&self) -> &[(u64, u64)] {
+        &self.ranges
+    }
+
     pub(super) fn refresh(&self, old: &Prepared, user: UserData) -> Option<Prepared> {
         if old.user.len() != user.len() || old.user.iter().zip(user.iter()).enumerate()
             .any(|(i, (a, b))| a != b && self.cpu_user & (1 << i) != 0) {
@@ -2941,8 +2950,26 @@ impl DrawPayload {
     }
 }
 
+/// Whether the mappings `p` was prepared under still hold for it at generation `now` (read before
+/// anything is looked at): the same generation, or (`tune map_range`) no change since touched
+/// what it read, what it could not read, nor `extra`. Confirmed so, it is stamped with `now`.
+/// Cache `k` counted (`maprange`).
+pub fn prep_maps_hold(p: &Prepared, k: usize, now: u64, extra: &[(u64, u64)]) -> bool {
+    use super::maprange as mr;
+    mr::asked(k);
+    let since = p.map_gen.max(p.range_gen.load(std::sync::atomic::Ordering::Relaxed));
+    let ok = mr::holds(k, since, now, p.unread.iter().chain(p.reads.iter()).chain(extra.iter()).copied());
+    if ok && since != now {
+        p.range_gen.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
+}
+
 fn compare_words(p: &Prepared, forward: bool) -> bool {
-    let checked = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != p.map_gen;
+    // (`tune map_range`: after a mapping change that touched none of its ranges, as before it.)
+    let now = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let checked = !prep_maps_hold(p, super::maprange::WORDS, now, &[]);
+    let _miss = checked.then(|| super::maprange::MissTimer::new(super::maprange::WORDS));
     if checked && p.unread.iter().any(|&(a, n)| super::cp::guest_readable(a, n)) {
         return false;
     }
@@ -9476,6 +9503,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         sgpr_data,
         user: UserData::new(user),
         map_gen,
+        range_gen: std::sync::atomic::AtomicU64::new(0),
         images_gen,
         cmp_images,
         cmp_depth,

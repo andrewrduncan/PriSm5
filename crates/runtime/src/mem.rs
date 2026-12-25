@@ -360,6 +360,7 @@ pub fn remap_status() -> String {
 }
 
 pub use ::platform::guestmem::MAP_GEN;
+pub use ::platform::guestmem::touched_since;
 #[cfg(test)]
 use ::platform::guestmem::CHANGES_KEEP;
 #[cfg(test)]

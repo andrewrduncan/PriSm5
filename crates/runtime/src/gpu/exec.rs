@@ -22297,7 +22297,14 @@ impl Exec {
             let set = place_memo_set(base, size, written);
             let found = self.place_memo_way(set, base, size, written);
             let m = found.map_or_else(PlaceMemo::default, |k| self.place_memo[k]);
-            let same = found.is_some() && m.batch == self.batch_count && m.ep == ep && m.want == want && m.map_gen == map_gen;
+            // (`tune map_range`: kept over a mapping change that touched none of its pages.)
+            let keyed = found.is_some() && m.batch == self.batch_count && m.ep == ep && m.want == want;
+            if keyed {
+                super::maprange::asked(super::maprange::PLACE);
+            }
+            let (lo, hi) = (base & !(4096 - 1), base.saturating_add(size).next_multiple_of(4096));
+            let same = keyed && super::maprange::holds(super::maprange::PLACE, m.map_gen, map_gen, std::iter::once((lo, hi - lo)));
+            let _miss = (keyed && !same).then(|| super::maprange::MissTimer::new(super::maprange::PLACE));
             let gens_ok = m.gens.is_none() || m.gens == memo_gens(base, size);
             if same && !gens_ok {
                 MEMO_GEN_MISS[0].fetch_add(1, Ordering::Relaxed);
@@ -22316,6 +22323,9 @@ impl Exec {
                 }
                 self.fe2_memo_answer(base, size, written, want);
                 place_memo_count(0);
+                if let Some(k) = found {
+                    self.place_memo[k].map_gen = map_gen;
+                }
                 if watch_range().is_some() {
                     watch_place(base, size, 0, true, String::new());
                 }
