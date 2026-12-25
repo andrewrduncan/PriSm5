@@ -2826,6 +2826,39 @@ fn a_missed_page_says_why_it_cannot_be_imported() {
     assert_eq!(missed_unusable(VmaKind::Direct, 0x33), None);
 }
 
+/// The part of a written binding [base, base+size) slots are thrown out for, before the command
+/// is placed: what its write list will hold (cut at the end of its mappings, `mapped_short`, and to
+/// what the program stores, `stored_range`).
+fn slot_write_range(plan: &rdna::analysis::Plan, i: usize, r: &Resolved, base: u64, size: u64) -> (u64, u64) {
+    let size = match mapped_short(base, base.saturating_add(size)) {
+        None => size,
+        Some(Some(end)) if end > base => end - base,
+        Some(_) => 0,
+    };
+    if size == 0 {
+        return (base, 0);
+    }
+    stored_range(plan, i, r, base, size)
+}
+
+#[cfg(test)]
+#[test]
+fn a_written_binding_throws_slots_out_only_up_to_its_mappings_end() {
+    let plan = rdna::analysis::Plan::default();
+    let r = Resolved::Global(0, None);
+    // (Guest memory no test maps, far up: the mappings' answer planted as `mapped_short` keeps it.)
+    let base = 0x87f_0000_0000u64;
+    let end = base + (4 << 30);
+    let w = window_bytes();
+    let asked = (base & !(w - 1), end.next_multiple_of(w));
+    UNMAPPABLE.with(|u| u.borrow_mut().put(maps_generation(), base, end, asked, Some(base + (3 << 20))));
+    assert_eq!(slot_write_range(&plan, 0, &r, base, 4 << 30), (base, 3 << 20), "cut where its mapping ends");
+    let b2 = base + (1 << 30);
+    let e2 = b2 + 0x1000;
+    UNMAPPABLE.with(|u| u.borrow_mut().put(maps_generation(), b2, e2, (b2 & !(w - 1), e2.next_multiple_of(w)), None));
+    assert_eq!(slot_write_range(&plan, 0, &r, b2, 0x1000).1, 0, "nothing mapped: nothing written");
+}
+
 /// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
 /// imported as well, for the guest page table, and a parallel chunk notes the read.
 fn outside_span_placed(placed: bool, in_span: bool) -> bool {
@@ -28179,8 +28212,18 @@ impl Exec {
                         }
                         // (Step 3 only reads: a written binding throws the slots it reaches out first,
                         // before this command and every later one is placed.)
-                        if found.tr.plan.resources[i].written {
-                            super::resident::slots_written(base, size);
+                        if found.tr.plan.resources[i].written && super::resident::slots_on() {
+                            // (What the write list will hold: the descriptor cut at the end of its
+                            // mappings (`mapped_short`, as below) and to what the program stores
+                            // (`stored_range`). A descriptor of 4 GiB threw out every slot behind it.)
+                            let (wb, wn) = slot_write_range(&found.tr.plan, i, res_i, base, size);
+                            if size >= 1 << 30 {
+                                static WIDE: AtomicU64 = AtomicU64::new(0);
+                                if WIDE.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    crate::info!("gpu[{}]: slots: program {:#x} ({:?} {:#x}) binds {base:#x}+{size:#x} written, of it {wb:#x}+{wn:#x} for slots: resource {i} {:?}", self.name, found.tr.program_hash, p.stage, p.addr, res_i);
+                                }
+                            }
+                            super::resident::slots_written(wb, wn);
                         }
                         // (A program storing where no binding lists, a draw's too: no slot is read again.)
                         if found.tr.writes_unbound {

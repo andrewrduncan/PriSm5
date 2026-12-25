@@ -786,6 +786,12 @@ pub const PT_REGIONS: u64 = PT_MISSES + 8 * PT_MISS_SLOTS;
 /// last address alone, a program that keeps reading where the title has no memory hid every page
 /// the runtime could have imported.
 pub const PT_MISSES: u64 = 64;
+/// Diagnosis ([`pt_count`]): byte offset into the feedback words of a u32 per 64 MiB chunk of
+/// guest memory ([`PT_COUNT_SHIFT`], [`PT_COUNT_CHUNKS`] of them): the lookups through the table at
+/// addresses in it, wrapping. Behind the regions' words.
+pub const PT_CHUNK_READS: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
+pub const PT_COUNT_SHIFT: u32 = 26;
+pub const PT_COUNT_CHUNKS: u64 = PT_SPACE >> PT_COUNT_SHIFT;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
 /// Byte offset into the feedback words of the odd u64 that deals the blocks out to the slots
@@ -1708,6 +1714,16 @@ pub fn high_addresses() -> bool {
 /// the mirror's address, no select and no second store per access (macOS, where front end 2 is
 /// off: those cost Demon's Souls ~4 ms a frame, 2026-12-18). On by default; the runtime sets it
 /// once, before translating.
+/// Diagnosis: programs count their lookups through the page table by 64 MiB chunk of guest memory
+/// ([`PT_CHUNK_READS`]): what of them a runtime's own placement of such memory would serve.
+static PT_COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_pt_count(on: bool) {
+    PT_COUNT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn pt_count() -> bool {
+    PT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static MIRROR_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn set_mirror_pages(on: bool) {
     MIRROR_PAGES.store(on, std::sync::atomic::Ordering::Relaxed);

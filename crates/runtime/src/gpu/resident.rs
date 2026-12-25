@@ -1814,6 +1814,52 @@ const RF_RACED: usize = 2;
 const RF_OUT: usize = 3;
 const RF_WIDE: usize = 4;
 
+/// Diagnosis for a finer "out" (a bit per MiB of a slot): by slot, the MiB anyone wrote, 64 a word,
+/// from writes of known size (under `WIDE_WRITE`); and [chunks thrown out by such writes, by wider
+/// ones (a written binding of unknown size: 4 GiB)].
+static WRITTEN_MIB: [AtomicU64; SLOTS_MAX] = [const { AtomicU64::new(0) }; SLOTS_MAX];
+static OUT_BY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// A write this long or longer says nothing of what it writes (1 GiB).
+const WIDE_WRITE: u64 = 1 << 30;
+
+/// The MiB of a slot's chunk [cb, cb + 64 MiB) that [base, end) covers, 64 a word.
+fn mib_mask(cb: u64, base: u64, end: u64) -> u64 {
+    let (a, b) = (base.max(cb) - cb, end.min(cb + SLOT_BYTES) - cb);
+    if a >= b {
+        return 0;
+    }
+    let (m0, m1) = (a >> 20, (b - 1) >> 20);
+    (u64::MAX >> (63 - (m1 - m0))) << m0
+}
+
+#[test]
+fn a_write_marks_the_mib_it_covers() {
+    let cb = 5 * SLOT_BYTES;
+    assert_eq!(mib_mask(cb, cb, cb + 1), 1);
+    assert_eq!(mib_mask(cb, cb + (1 << 20) - 4, cb + (1 << 20) + 4), 0b11);
+    assert_eq!(mib_mask(cb, cb - 100, cb + SLOT_BYTES + 100), u64::MAX);
+    assert_eq!(mib_mask(cb, cb + SLOT_BYTES, cb + SLOT_BYTES + 8), 0);
+    assert_eq!(mib_mask(cb, cb + (63 << 20), cb + SLOT_BYTES), 1 << 63);
+}
+
+/// Status part: thrown out by sized and by wide writes, and the MiB of the chunks thrown out by
+/// sized ones that sized writes covered (of 64 each).
+fn written_line() -> String {
+    let given = (*SLOTS_GIVEN.lock() as usize).min(SLOTS_MAX);
+    let (mut chunks, mut mib) = (0u64, 0u64);
+    for k in 0..given {
+        let c = (SLOT_GUEST[k].load(Ordering::Relaxed) >> SLOT_SHIFT) as usize;
+        if SLOT_OF.get(c).is_some_and(|o| o.load(Ordering::Relaxed) & SLOT_OUT != 0) {
+            let w = WRITTEN_MIB[k].load(Ordering::Relaxed);
+            if w != 0 {
+                chunks += 1;
+                mib += w.count_ones() as u64;
+            }
+        }
+    }
+    format!("; thrown out by writes of known size {}, by wider ones {}; of the chunks thrown out, {chunks} had writes of known size over {mib} MiB (of {})", OUT_BY[0].load(Ordering::Relaxed), OUT_BY[1].load(Ordering::Relaxed), chunks * 64)
+}
+
 /// Counts a refusal for `why`; the first few of each say their range.
 fn slot_refused(why: usize, base: u64, end: u64) {
     let n = REFUSED_WHY[why].fetch_add(1, Ordering::Relaxed);
@@ -1880,6 +1926,13 @@ fn slot_guest(off: u64) -> Option<u64> {
     }
     let k = ((off - first) >> SLOT_SHIFT) as usize;
     (k < SLOT_COUNT.load(Ordering::Relaxed) as usize).then(|| SLOT_GUEST[k].load(Ordering::Acquire) + (off & (SLOT_BYTES - 1)))
+}
+
+/// Guest `a`'s chunk and slots (diagnosis, `pagetable::count_lookups`): None: no slot; true: one
+/// it may be read from; false: thrown out, or slots ended.
+pub fn chunk_slot(a: u64) -> Option<bool> {
+    let k = SLOT_OF.get((a >> SLOT_SHIFT) as usize)?.load(Ordering::Relaxed);
+    (SLOT_PLACE.load(Ordering::Relaxed) != u64::MAX && k & !SLOT_OUT != 0).then(|| slot_live(a))
 }
 
 /// Whether guest `a` lies in a live slot.
@@ -2006,6 +2059,10 @@ pub fn slots_written(base: u64, len: u64) {
         }
         // (Until the chunk is out, whoever is faster: a slot given meanwhile is thrown out in turn.)
         let mut k = SLOT_OF[c].load(Ordering::Acquire);
+        let wide = len >= WIDE_WRITE;
+        if !wide && k & !SLOT_OUT != 0 {
+            WRITTEN_MIB[((k & !SLOT_OUT) - 1) as usize].fetch_or(mib_mask(cb, base, end), Ordering::Relaxed);
+        }
         while k & SLOT_OUT == 0 {
             if k != 0 {
                 // (Its pages invalid first, while the slot still answers for them: placements and
@@ -2017,10 +2074,10 @@ pub fn slots_written(base: u64, len: u64) {
             match SLOT_OF[c].compare_exchange(k, k | SLOT_OUT, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     if k != 0 {
-                        let n = SLOT_STATS[SL_OUT].fetch_add(1, Ordering::Relaxed);
-                        if n < 8 {
-                            crate::info!("resident: slot {} (guest chunk {cb:#x}) thrown out: written at {base:#x}+{len:#x}", k - 1);
-                        }
+                        OUT_BY[wide as usize].fetch_add(1, Ordering::Relaxed);
+                        // (Each chunk once.)
+                        SLOT_STATS[SL_OUT].fetch_add(1, Ordering::Relaxed);
+                        crate::info!("resident: slot {} (guest chunk {cb:#x}) thrown out: written at {base:#x}+{len:#x}", k - 1);
                     }
                     break;
                 }
@@ -2052,10 +2109,10 @@ pub fn slots_line() -> String {
     }
     let v: Vec<u64> = SLOT_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    slots (chunk table, step 3): {} of {} given (made), placements answered from a slot {} (reused), chunks thrown out {}, ranges refused {} (no neighbours {}, no room {}, written while given {}; not counted there: a chunk thrown out {}, over more than two chunks {}), stale pages {} of {} compared{}\n",
+        "    slots (chunk table, step 3): {} of {} given (made), placements answered from a slot {} (reused), chunks thrown out {}, ranges refused {} (no neighbours {}, no room {}, written while given {}; not counted there: a chunk thrown out {}, over more than two chunks {}), stale pages {} of {} compared{}{}\n",
         v[SL_MADE], SLOT_COUNT.load(Ordering::Relaxed), v[SL_REUSED], v[SL_OUT], v[SL_REFUSED],
         REFUSED_WHY[RF_NEIGHBOURS].load(Ordering::Relaxed), REFUSED_WHY[RF_ROOM].load(Ordering::Relaxed), REFUSED_WHY[RF_RACED].load(Ordering::Relaxed),
-        REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED],
+        REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED], written_line(),
         if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else if !super::tune::slots_read() { "; not read now (slots_read 0)" } else { "" }
     )
 }
@@ -2086,6 +2143,9 @@ fn slots_are_given_kept_and_thrown_out() {
     slots_written(g + 0x10, 4);
     assert!(place_of(g + 0x1234) == Some(first + 0x1234) && !slot_range(g, PAGE) && !placed_live(g, PAGE));
     assert!(placed_range(h, PAGE), "other chunks keep theirs");
+    // (By chunk, for the count of lookups: held, thrown out, none.)
+    assert_eq!((chunk_slot(h), chunk_slot(g), chunk_slot(g + 3 * SLOT_BYTES + 6 * SLOT_BYTES)), (Some(true), Some(false), None));
+    const { assert!(SLOT_SHIFT == rdna::translate::PT_COUNT_SHIFT) };
     // Thrown out after a thread placed from it: its places still answer, no new read is given.
     let t = g + 7 * SLOT_BYTES;
     assert!(slot_range(t, PAGE) && placed_live(t, PAGE));

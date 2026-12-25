@@ -200,6 +200,9 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
         let dev = e(tr.b.i_add(u64t, None, base, rel))?;
         return Ok((dev, None, inside));
     }
+    if crate::translate::pt_count() {
+        count_lookup(tr, pt, a)?;
+    }
     // (Outside the span: the directory's entry 0, always 0.)
     let sh = tr.u64c(PT_PAGE_SHIFT as u64);
     let page = e(tr.b.shift_right_logical(u64t, None, rel, sh))?;
@@ -324,6 +327,36 @@ fn follows(tr: &mut T, entry: Word, next: Word) -> R<Word> {
     let adjoins = e(tr.b.i_equal(b, None, home, want))?;
     let apart = e(tr.b.logical_and(b, None, none, adjoins))?;
     e(tr.b.logical_or(b, None, both, apart))
+}
+
+/// Diagnosis ([`crate::translate::pt_count`]): a lookup at guest `a` is counted in its 64 MiB
+/// chunk's feedback word (addresses past the table's space in the last one).
+fn count_lookup(tr: &mut T, pt: Word, a: Word) -> R<()> {
+    use crate::translate::{PT_CHUNK_READS, PT_COUNT_CHUNKS, PT_COUNT_SHIFT, PT_FEEDBACK};
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let off = tr.u64c(PT_FEEDBACK);
+    let fa = e(tr.b.i_add(u64t, None, pt, off))?;
+    let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+    let fp = e(tr.b.convert_u_to_ptr(p64, None, fa))?;
+    let (ma, ops) = aligned(8);
+    let fb = e(tr.b.load(u64t, None, fp, ma, ops))?;
+    let sh = tr.u64c(PT_COUNT_SHIFT as u64);
+    let k = e(tr.b.shift_right_logical(u64t, None, a, sh))?;
+    let last = tr.u64c(PT_COUNT_CHUNKS - 1);
+    let big = e(tr.b.u_greater_than(tr.t.bool_, None, k, last))?;
+    let k = e(tr.b.select(u64t, None, big, last, k))?;
+    let two = tr.u64c(2);
+    let k = e(tr.b.shift_left_logical(u64t, None, k, two))?;
+    let first = tr.u64c(PT_CHUNK_READS);
+    let k = e(tr.b.i_add(u64t, None, k, first))?;
+    let at = e(tr.b.i_add(u64t, None, fb, k))?;
+    let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let cp = e(tr.b.convert_u_to_ptr(p32, None, at))?;
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let sem = tr.u(0);
+    let one = tr.u(1);
+    e(tr.b.atomic_i_add(u, None, cp, scope, sem, one))?;
+    Ok(())
 }
 
 /// The table's entry at device address `at`.

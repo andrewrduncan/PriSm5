@@ -45,7 +45,8 @@ pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_REGIONS + 4 * REGIONS as u64;
+const FEEDBACK_BYTES: u64 = rdna::translate::PT_CHUNK_READS + 4 * rdna::translate::PT_COUNT_CHUNKS;
+const _: () = assert!(rdna::translate::PT_CHUNK_READS == PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -106,6 +107,50 @@ fn a_region_programs_reported_is_read_and_no_other() {
     assert!(regions_read().contains(&(a, a + size)));
     forget_regions(&[(a, a + size)]);
     assert!(!programs_read(a, a + size) && !regions_read().contains(&(a, a + size)), "forgotten");
+}
+
+/// Diagnosis (`DS_PT_COUNT=1`, `rdna::translate::pt_count`): lookups through the table by 64 MiB
+/// chunk of guest memory, as programs counted them, read once a flip (`count_lookups`): [all, in
+/// chunks a slot holds now (chunk table step 3), in chunks whose slot was thrown out].
+pub static LOOKUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Adds what programs counted since the last flip (`DS_PT_COUNT=1`); every 30 flips a line with the
+/// totals, by which a screen's flips are told apart.
+pub fn count_lookups() {
+    if !rdna::translate::pt_count() {
+        return;
+    }
+    let Some(t) = TABLE.get().and_then(|t| t.as_ref()) else { return };
+    static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock();
+    let n = rdna::translate::PT_COUNT_CHUNKS as usize;
+    if last.len() != n {
+        *last = vec![0; n];
+    }
+    let mut sum = [0u64; 3];
+    for c in 0..n {
+        // SAFETY: host-visible u32s the shaders add to (`PT_CHUNK_READS`).
+        let now = unsafe { std::ptr::read_volatile(t.feedback.add(rdna::translate::PT_CHUNK_READS as usize / 4 + c)) };
+        let d = now.wrapping_sub(last[c]) as u64;
+        last[c] = now;
+        if d == 0 {
+            continue;
+        }
+        sum[0] += d;
+        match super::resident::chunk_slot((c as u64) << rdna::translate::PT_COUNT_SHIFT) {
+            Some(true) => sum[1] += d,
+            Some(false) => sum[2] += d,
+            None => {}
+        }
+    }
+    for (c, v) in LOOKUPS.iter().zip(sum) {
+        c.fetch_add(v, Ordering::Relaxed);
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    if flip % 30 == 0 {
+        let v: Vec<u64> = LOOKUPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        crate::info!("gpu: guest page table lookups at flip {flip}: {} in all, {} in chunks a slot holds, {} in chunks thrown out of their slot", v[0], v[1], v[2]);
+    }
 }
 
 /// Once a flip: the regions programs reported since, known from now on: their entries say so, and

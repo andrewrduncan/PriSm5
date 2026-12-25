@@ -401,6 +401,8 @@ pub fn init() -> Result<(), String> {
     // (Pages are flagged as held by the mirror only with front end 2: without it translations
     // leave the mirror out, `rdna::translate::set_mirror_pages`.)
     rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
+    // (Diagnosis: lookups through the guest page table counted by chunk, `pagetable::count_lookups`.)
+    rdna::translate::set_pt_count(std::env::var("DS_PT_COUNT").ok().as_deref() == Some("1"));
     super::B::init()
 }
 
