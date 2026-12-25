@@ -416,7 +416,7 @@ pub fn now_us() -> u64 {
 /// for the hitch reports (kept if at least 2 ms long; `what` is called only
 /// then).
 pub fn note(kind: Kind, start: u64, end: u64, what: impl FnOnce() -> String) {
-    if matches!(kind, Kind::Translate | Kind::Pipeline) && end.saturating_sub(start) >= MIN_US {
+    if counts_for_title(kind, start, end) {
         title_waited_until(end);
     }
     if end.saturating_sub(start) < MIN_US {
@@ -593,6 +593,11 @@ pub fn working_ahead() {
     AHEAD.with(|a| a.set(true));
 }
 
+/// Whether a noted wait holds work done ahead: a translation or a pipeline, 2 ms or more.
+fn counts_for_title(kind: Kind, start: u64, end: u64) -> bool {
+    matches!(kind, Kind::Translate | Kind::Pipeline) && end.saturating_sub(start) >= MIN_US
+}
+
 /// Notes a title wait that ended at `end` (us), unless this thread works ahead.
 fn title_waited_until(end: u64) {
     if !AHEAD.with(|a| a.get()) {
@@ -622,16 +627,19 @@ static FLIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 #[cfg(test)]
 #[test]
 fn only_the_titles_waits_hold_work_done_ahead() {
-    let t = std::thread::spawn(|| {
+    // (Ends far past any real one: what other tests note can't pass them.)
+    let far = u64::MAX / 2;
+    std::thread::spawn(move || {
         working_ahead();
-        let end = now_us() + 3_600_000_000;
-        note(Kind::Pipeline, end - 10_000, end, || "a build of our own".into());
-    });
-    t.join().unwrap();
-    assert!(TITLE_WAIT_END.load(Ordering::Relaxed) < now_us() + 1_000_000_000, "a worker's build held it");
-    let end = now_us();
-    note(Kind::Translate, end - 500, end, || "short".into());
-    assert!(TITLE_WAIT_END.load(Ordering::Relaxed) < end, "under 2 ms");
-    note(Kind::Translate, end - 5_000, end, || "the title's".into());
-    assert!(title_waited_within(1_000_000));
+        title_waited_until(far);
+    })
+    .join()
+    .unwrap();
+    assert!(TITLE_WAIT_END.load(Ordering::Relaxed) < far, "a worker's wait held it");
+    assert!(!counts_for_title(Kind::Translate, 0, MIN_US - 1), "under 2 ms");
+    assert!(!counts_for_title(Kind::Upload, 0, MIN_US * 10), "not a translation or pipeline");
+    assert!(counts_for_title(Kind::Pipeline, 0, MIN_US));
+    title_waited_until(far);
+    assert_eq!(TITLE_WAIT_END.load(Ordering::Relaxed), far, "the title's");
+    TITLE_WAIT_END.store(0, Ordering::Relaxed);
 }
