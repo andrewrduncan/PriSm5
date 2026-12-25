@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 243] = [
+    static ALL: [Tunable; 246] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -294,6 +294,9 @@ pub mod tune {
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_check", env: "DS_RELOAD_CHECK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
@@ -334,7 +337,11 @@ pub mod tune {
     }
 
     /// Images whose memory GPU buffer writes covered get its bytes in the command stream (0:
-    /// after a drain, through the CPU; 2: a drain after it, diagnosis).
+    /// after a drain, through the CPU; 1: in a batch submitted at once; 2: a drain after it, 4: the
+    /// batch left open, both diagnosis; 3: only inside front end
+    /// 2's mirror, the others after a drain, as before 2026-12-25). Outside the mirror the bytes
+    /// are read from the guest memory's own import, as a buffer binding there reads them (also
+    /// the metadata words a fast clear decided in the stream reads, `Exec::clear_on_gpu`).
     #[inline]
     pub fn image_reload_gpu() -> u64 {
         get(IMAGE_RELOAD_GPU)
@@ -818,7 +825,10 @@ pub mod tune {
     const LEAN_CHAINS: usize = 239;
     const LEAN_TABLES: usize = 240;
     const STORE_ARRAYS: usize = 241;
-    const RUN_MULTI_START: usize = 242;
+    const RELOAD_CHECK: usize = 242;
+    const RELOAD_LOG: usize = 243;
+    const RELOAD_ROWS: usize = 244;
+    const RUN_MULTI_START: usize = 245;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -875,6 +885,33 @@ pub mod tune {
     /// the last one only; 0: an image for each layer count, the last one copied whole.
     pub fn store_arrays() -> bool {
         get(STORE_ARRAYS) != 0
+    }
+
+    /// Checked mode for overwritten images reloaded in the command stream from the guest memory's
+    /// own import (`Exec::reload_on_gpu`, outside front end 2's mirror): at most once a second the
+    /// card copies the reload's source into a snapshot beside it; after a drain the image is
+    /// compared with the snapshot detiled (a fault of the reload itself), and the snapshot with
+    /// guest memory then (bytes that moved after the read, their box and the writers seen);
+    /// with `image_reload_gpu` 3 the CPU's source likewise (`exec::RELOAD_CHECK`, the
+    /// `cp_classes` lines). 0: off.
+    pub fn reload_check() -> bool {
+        get(RELOAD_CHECK) != 0
+    }
+
+    /// Diagnosis (#21): every reload of an image that buffer writes covered is logged (flip,
+    /// queue, batch, image, path: on the GPU from the import or the mirror, on the CPU), and
+    /// after it each new reader of that image (program, thread, the attachments it draws to).
+    /// 0: off.
+    pub fn reload_log() -> bool {
+        get(RELOAD_LOG) != 0
+    }
+
+    /// Diagnosis: a sample of the source of every image reloaded from the import, as the CPU reads
+    /// it at recording, as the card reads it beside the reload and as it is once the card is
+    /// through, compared without a wait (`exec::RowCheck`).
+    #[inline]
+    pub fn reload_rows() -> bool {
+        get(RELOAD_ROWS) != 0
     }
 
     /// Runs for the parallel workers begin at a multi-draw packet too (1; `Cp::begins_run`), and
@@ -1232,6 +1269,9 @@ pub mod tune {
         assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
+        assert_eq!(ALL[RELOAD_CHECK].name, "reload_check");
+        assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
+        assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
     }
 
