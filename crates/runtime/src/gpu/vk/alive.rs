@@ -60,6 +60,8 @@ struct State {
     cbs: HashMap<u64, Recorded>,
     /// Each pool's command buffers.
     pools: HashMap<u64, Vec<u64>>,
+    /// Command buffers freed since from a pool, and given out again by another (`SPARED`).
+    former: HashMap<u64, Vec<u64>>,
     /// Named though not there (reported by `with`, outside the lock).
     late: Vec<(Name, &'static str)>,
 }
@@ -124,12 +126,19 @@ impl State {
     /// Command buffers made in `pool`: one given out again was freed since, with its pool or
     /// alone, and is no longer the old pool's (a reset of that one leaves it alone).
     fn allocated(&mut self, pool: u64, cbs: &[u64]) {
-        self.pools.values_mut().for_each(|of| of.retain(|c| !cbs.contains(c)));
+        for (p, of) in self.pools.iter_mut().filter(|(p, _)| **p != pool) {
+            let gone: Vec<u64> = of.extract_if(.., |c| cbs.contains(c)).collect();
+            self.former.entry(*p).or_default().extend(gone);
+        }
+        self.pools.entry(pool).or_default().retain(|c| !cbs.contains(c));
         cbs.iter().for_each(|c| self.reset(*c));
         self.pools.entry(pool).or_default().extend(cbs);
     }
 
     fn reset_commands(&mut self, pool: u64) {
+        let others = self.former.get(&pool).into_iter().flatten();
+        let spared = others.filter(|c| self.cbs.get(c).is_some_and(|r| !r.submitted)).count();
+        SPARED.fetch_add(spared as u64, Ordering::Relaxed);
         for cb in self.pools.get(&pool).cloned().unwrap_or_default() {
             self.reset(cb);
         }
@@ -173,6 +182,9 @@ impl State {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static NEXT: OnceLock<ash::Device> = OnceLock::new();
 static NULLS: AtomicU64 = AtomicU64::new(0);
+/// Recorded command buffers, not submitted yet, that a reset of the pool they once came from left
+/// alone: each would have been reported as reset had they still counted as that pool's.
+static SPARED: AtomicU64 = AtomicU64::new(0);
 /// [command buffers checked at their submission, those with something gone].
 static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -190,7 +202,7 @@ pub fn status() -> String {
         return String::new();
     }
     let c = CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    format!("    names check (`DS_NAMES_CHECK`): {} command buffers checked at their submission, {} named something gone; {} objects destroyed while named by one not submitted yet, or named once gone; {} null descriptors named\n", c[0], c[1], EARLY.load(Ordering::Relaxed), NULLS.load(Ordering::Relaxed))
+    format!("    names check (`DS_NAMES_CHECK`): {} command buffers checked at their submission, {} named something gone; {} objects destroyed while named by one not submitted yet, or named once gone; {} null descriptors named; {} waiting command buffers left alone by the reset of a pool they were freed from\n", c[0], c[1], EARLY.load(Ordering::Relaxed), NULLS.load(Ordering::Relaxed), SPARED.load(Ordering::Relaxed))
 }
 
 fn with(f: impl FnOnce(&mut State)) {
@@ -502,6 +514,7 @@ mod tests {
         s.cbs.get_mut(&cb).unwrap().ended = true;
         s.reset_commands(old);
         assert!(s.check(cb).is_empty(), "{:?}", s.check(cb));
+        assert!(SPARED.load(Ordering::Relaxed) > 0, "counted: the old rule had reported it");
         s.reset_commands(new);
         assert!(s.check(cb)[0].contains("was reset"));
     }
