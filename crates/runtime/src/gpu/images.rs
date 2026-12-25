@@ -5520,6 +5520,7 @@ pub fn maybe_evict() {
     OVER_HIGH.store(budget > 0 && used > high, Relaxed);
     st.mark(4);
     age_out(frame, ms, used > budget / 2);
+    old_drop_tick(frame, used > budget / 2);
     st.mark(5);
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
@@ -5637,6 +5638,20 @@ pub fn maybe_evict() {
 /// copies of guest memory, uploaded again at their next use. And textures in system memory while
 /// the GTT alone is short (`vk::gtt_short`), the longest unused first. Every `AGE_EVERY_MS`, at
 /// most `AGE_PASS` bytes.
+/// `tune old_drop`: one slice of the cache a flip (`Images::old_drop_slice`), when the cache's lock
+/// is free; the images let go are buried (destroyed once no open batch can name them).
+fn old_drop_tick(frame: u64, over_mark: bool) {
+    let mode = super::tune::old_drop();
+    if mode == 0 {
+        return;
+    }
+    let Some(mut g) = IMAGES.try_lock() else { return };
+    let Some(im) = g.as_mut() else { return };
+    let out = im.old_drop_slice(frame, mode, over_mark);
+    drop(g);
+    super::exec::bury_images(out);
+}
+
 fn age_out(frame: u64, ms: u64, filling: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5647,7 +5662,8 @@ fn age_out(frame: u64, ms: u64, filling: bool) {
     LAST.store(ms, Relaxed);
     let set = *SECS.get_or_init(|| std::env::var("DS_IMAGE_AGE_S").ok().and_then(|v| v.trim().parse().ok()));
     let secs = set.unwrap_or(if filling { AGE_SECS } else if cfg!(target_os = "linux") { AGE_SECS_ROOMY } else { 0 });
-    let age = if secs == 0 { None } else { super::exec::flips_in(secs).map(|f| f.max(EVICT_AGE)) };
+    // (`tune old_drop` 2: its rule 3 drops by age instead.)
+    let age = if secs == 0 || super::tune::old_drop() >= 2 { None } else { super::exec::flips_in(secs).map(|f| f.max(EVICT_AGE)) };
     #[cfg(gpu_vulkan)]
     let gtt = super::vk::gtt_short().or_else(super::vk::system_full).filter(|_| hal::memory_stats().system_bytes > 0);
     #[cfg(not(gpu_vulkan))]
@@ -5673,6 +5689,128 @@ fn age_out(frame: u64, ms: u64, filling: bool) {
         AGED[k].fetch_add(v, Relaxed);
     }
     super::exec::bury_images(out);
+}
+
+/// What `tune old_drop` knows of an image's guest memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OldKind {
+    /// No mapping (or a reserved one) at its base: its contents cannot come back as they are.
+    Unmapped,
+    /// Remapped since its upload without its hashes taken again (`hashes` None).
+    Remapped,
+    /// Written since its upload (its region dirty, or GPU writes covered it: `overwritten`).
+    Written,
+    AsUploaded,
+}
+
+fn old_kind(m: &crate::mem::MappingRead, i: &Image) -> OldKind {
+    if m.find(i.key.base).is_none_or(|v| v.kind == crate::mem::VmaKind::Reserved) {
+        OldKind::Unmapped
+    } else if i.hashes.is_none() {
+        OldKind::Remapped
+    } else if i.overwritten || i.source.is_some_and(super::track::is_dirty) {
+        OldKind::Written
+    } else {
+        OldKind::AsUploaded
+    }
+}
+
+/// An image as `old_verdict` sees it.
+struct OldFacts {
+    /// GPU-written, or holding blocks GPU work wrote: guest memory does not hold it.
+    gpu_owned: bool,
+    /// Lease-reserved, an upload in flight, or tied to a block view (placed, or may become so).
+    kept: bool,
+    in_system: bool,
+    /// The last frame it was used (looked up, its view memo hit, sampled natively: one stamp
+    /// shared by all) or written by GPU work.
+    last_use: u64,
+    /// None: the mapping table was busy.
+    kind: Option<OldKind>,
+}
+
+/// `tune old_drop`'s ages in flips: written since upload (rule 2), as uploaded (rule 3), as
+/// uploaded with video memory over the mark (half the budget).
+#[derive(Clone, Copy)]
+struct OldLimits {
+    l1: u64,
+    l2: u64,
+    l2_over: u64,
+}
+
+/// Which rule of `tune old_drop` lets the image go now, if any: 0 its memory unmapped or remapped,
+/// 1 written since its upload and unused `l1`, 2 (mode 2) as uploaded and unused `l2` (`l2_over`
+/// over the mark). Never what guest memory doesn't hold, what is kept, what is in system memory
+/// (frees no video memory), or what was used or written within `ROOM_AGE` flips (the shown picture,
+/// the frame in flight).
+fn old_verdict(f: &OldFacts, frame: u64, mode: u64, over_mark: bool, l: OldLimits) -> Option<usize> {
+    let age = frame.saturating_sub(f.last_use);
+    if mode == 0 || f.gpu_owned || f.kept || f.in_system || age < ROOM_AGE {
+        return None;
+    }
+    match f.kind? {
+        OldKind::Unmapped | OldKind::Remapped => Some(0),
+        OldKind::Written => (age >= l.l1).then_some(1),
+        OldKind::AsUploaded => (mode >= 2 && age >= if over_mark { l.l2_over } else { l.l2 }).then_some(2),
+    }
+}
+
+#[test]
+fn old_drop_counts_every_use_and_keeps_what_it_must() {
+    let l = OldLimits { l1: 300, l2: 7200, l2_over: 1800 };
+    let f = |kind, last_use| OldFacts { gpu_owned: false, kept: false, in_system: false, last_use, kind: Some(kind) };
+    // Rule 1 at once, rule 2 after l1, rule 3 only in mode 2, sooner over the mark.
+    assert_eq!(old_verdict(&f(OldKind::Unmapped, 100), 110, 1, false, l), Some(0));
+    assert_eq!(old_verdict(&f(OldKind::Remapped, 100), 110, 1, false, l), Some(0));
+    assert_eq!(old_verdict(&f(OldKind::Written, 100), 110, 1, false, l), None);
+    assert_eq!(old_verdict(&f(OldKind::Written, 100), 400, 1, false, l), Some(1));
+    assert_eq!(old_verdict(&f(OldKind::AsUploaded, 0), 9000, 1, false, l), None);
+    assert_eq!(old_verdict(&f(OldKind::AsUploaded, 0), 2000, 2, false, l), None);
+    assert_eq!(old_verdict(&f(OldKind::AsUploaded, 0), 2000, 2, true, l), Some(2));
+    assert_eq!(old_verdict(&f(OldKind::AsUploaded, 0), 7200, 2, false, l), Some(2));
+    // Off, and what must stay: used or written within ROOM_AGE, GPU-owned, kept (block views),
+    // in system memory, the mapping table busy.
+    assert_eq!(old_verdict(&f(OldKind::Unmapped, 0), 100, 0, false, l), None);
+    assert_eq!(old_verdict(&f(OldKind::Unmapped, 100), 100 + ROOM_AGE - 1, 1, false, l), None);
+    for g in [OldFacts { gpu_owned: true, ..f(OldKind::Unmapped, 0) }, OldFacts { kept: true, ..f(OldKind::Unmapped, 0) }, OldFacts { in_system: true, ..f(OldKind::Unmapped, 0) }, OldFacts { kind: None, ..f(OldKind::Unmapped, 0) }] {
+        assert_eq!(old_verdict(&g, 100, 2, true, l), None);
+    }
+    // A use through a view memo or native sampling stamps the image's own stamp (a copy of it):
+    // the image is used then. GPU writes (draws, block stores through a view) count too.
+    let img = UseStamp::new(10);
+    let memo = img;
+    memo.stamp(500);
+    assert_eq!(img.get(), 500);
+    img.stamp_drawn(800);
+    let last = img.get().max(img.last_written().unwrap_or(0));
+    assert_eq!(last, 800);
+    assert_eq!(old_verdict(&f(OldKind::Written, last), 801, 1, false, l), None);
+}
+
+/// `tune old_drop`: keys of the cache still to be looked at this sweep.
+static OLD_CURSOR: parking_lot::Mutex<Vec<ImageKey>> = parking_lot::Mutex::new(Vec::new());
+/// `tune old_drop`: keys looked at a flip.
+const OLD_SLICE: usize = 300;
+/// `tune old_drop`: the textures it let go in the last `AGAIN_SECS`: when, and by which rule.
+static OLD_GONE: parking_lot::Mutex<Option<std::collections::HashMap<ImageKey, (std::time::Instant, u8)>>> = parking_lot::Mutex::new(None);
+/// `tune old_drop`, by rule: [dropped, bytes].
+pub static OLD_DROPPED: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+/// `tune old_drop`, by rule and `AGAIN_SECS`: [made again, bytes].
+pub static OLD_AGAIN: [[[std::sync::atomic::AtomicU64; 2]; 3]; 3] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3] }; 3];
+
+/// `tune old_drop`'s counts for the images line.
+fn old_drop_part() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    const RULES: [&str; 3] = ["memory unmapped or remapped", "written since, unused l1", "as uploaded, unused l2"];
+    let v: Vec<String> = RULES
+        .iter()
+        .enumerate()
+        .map(|(r, name)| {
+            let again: Vec<String> = AGAIN_SECS.iter().zip(&OLD_AGAIN[r]).map(|(s, c)| format!("{s} s {} ({} MiB)", c[0].load(Relaxed), c[1].load(Relaxed) >> 20)).collect();
+            format!("{name}: {} ({} MiB), made again within {}", OLD_DROPPED[r][0].load(Relaxed), OLD_DROPPED[r][1].load(Relaxed) >> 20, again.join(", "))
+        })
+        .collect();
+    format!("; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget): {}", super::tune::old_drop(), super::tune::old_drop_l1(), super::tune::old_drop_l2(), super::tune::old_drop_l2_over(), v.join("; "))
 }
 
 const AGE_EVERY_MS: u64 = 1000;
@@ -11777,6 +11915,14 @@ impl Images {
         if let (Ok((_, _, bytes)), Some(_)) = (&r, self.aged.remove(&key)) {
             AGED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             AGED[5].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok((_, _, bytes)) = &r {
+            if let Some((at, rule)) = OLD_GONE.lock().as_mut().and_then(|m| m.remove(&key)) {
+                if let Some(c) = again_class(at.elapsed().as_secs()) {
+                    OLD_AGAIN[rule as usize][c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    OLD_AGAIN[rule as usize][c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         if let (Ok((_, _, bytes)), Some(at)) = (&r, self.evicted_at.remove(&key)) {
             if let Some(c) = again_class(at.elapsed().as_secs()) {
@@ -19049,8 +19195,88 @@ impl Images {
     }
 
     /// One status line (hang reports).
+    /// `tune image_ages` (Andrew's rule: a 16 GB card never full): the cached images' MiB by kind
+    /// and by last use. Kinds: GPU-written (guest memory does not hold them), in system memory,
+    /// and textures in video memory whose guest memory is unmapped now, remapped without a hash
+    /// since their upload (`hashes` None), written since (their region dirty, or `overwritten`), or
+    /// as uploaded. Last use: 2 flips, 1 s, 10 s, 60 s, longer (`exec::flips_in`).
+    fn age_census(&self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let flips = |s: u64| super::exec::flips_in(s).unwrap_or(30 * s).max(2);
+        let edges = [2, flips(1), flips(10), flips(60)];
+        const KINDS: [&str; 7] = ["GPU-written", "in system memory", "unmapped", "remapped", "written since", "as uploaded", "mapping table busy"];
+        let mut t = [[0u64; 5]; 7];
+        let m = crate::mem::try_mapping_read();
+        for i in self.map.values() {
+            let kind = if i.gpu_written || !i.gpu_parts.is_empty() {
+                0
+            } else if <hal::B as hal::Backend>::in_system(&i.mem) {
+                1
+            } else {
+                match m.as_ref().map(|m| old_kind(m, i)) {
+                    Some(OldKind::Unmapped) => 2,
+                    Some(OldKind::Remapped) => 3,
+                    Some(OldKind::Written) => 4,
+                    Some(OldKind::AsUploaded) => 5,
+                    None => 6,
+                }
+            };
+            let age = frame.saturating_sub(i.used.get());
+            let col = edges.iter().position(|&e| age <= e).unwrap_or(4);
+            t[kind][col] += i.bytes;
+        }
+        let rows: Vec<String> = KINDS.iter().zip(&t).filter(|(_, r)| r.iter().any(|&b| b > 0)).map(|(k, r)| format!("{k} {:?}", r.map(|b| b >> 20))).collect();
+        format!("; by last use within [2 flips, 1 s ({}), 10 s ({}), 60 s ({}), longer], MiB (`tune image_ages`): {}", edges[1], edges[2], edges[3], rows.join(", "))
+    }
+
+    /// `tune old_drop`: the next slice of the cache looked at (`OLD_SLICE` keys of a snapshot of
+    /// its keys taken once a sweep), dropping what `old_verdict` lets go: the images to bury.
+    fn old_drop_slice(&mut self, frame: u64, mode: u64, over_mark: bool) -> Vec<Evicted> {
+        let flips = |s: u64| super::exec::flips_in(s).unwrap_or(30 * s).max(ROOM_AGE);
+        let limits = OldLimits { l1: flips(super::tune::old_drop_l1()), l2: flips(super::tune::old_drop_l2()), l2_over: flips(super::tune::old_drop_l2_over()) };
+        let keys: Vec<ImageKey> = {
+            let mut c = OLD_CURSOR.lock();
+            if c.is_empty() {
+                c.extend(self.map.keys().copied());
+            }
+            let at = c.len().saturating_sub(OLD_SLICE);
+            c.split_off(at)
+        };
+        // (Block views and the textures they are views of, or may become: their use is the view's.)
+        let tied: std::collections::HashSet<ImageKey> = self.placed.iter().flat_map(|(k, p)| [*k, p.0]).chain(self.copied.iter().flat_map(|(k, c)| [*k, c.into])).collect();
+        let m = crate::mem::try_mapping_read();
+        let mut out = Vec::new();
+        let now = std::time::Instant::now();
+        for k in keys {
+            let Some(i) = self.map.get(&k) else { continue };
+            let facts = OldFacts {
+                gpu_owned: i.gpu_written || !i.gpu_parts.is_empty(),
+                kept: pinned_image(&k) || self.refreshing.contains_key(&k) || tied.contains(&k),
+                in_system: <hal::B as hal::Backend>::in_system(&i.mem),
+                last_use: i.used.get().max(i.used.last_written().unwrap_or(0)),
+                kind: m.as_ref().map(|m| old_kind(m, i)),
+            };
+            let Some(rule) = old_verdict(&facts, frame, mode, over_mark, limits) else { continue };
+            if let Some((e, bytes, _)) = self.drop_image(&k) {
+                OLD_DROPPED[rule][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                OLD_DROPPED[rule][1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                let mut g = OLD_GONE.lock();
+                let m = g.get_or_insert_with(Default::default);
+                // (Forgotten past the longest of `AGAIN_SECS`.)
+                if m.len() > 4096 {
+                    m.retain(|_, (at, _)| again_class(at.elapsed().as_secs()).is_some());
+                }
+                m.insert(k, (now, rule as u8));
+                out.push(e);
+            }
+        }
+        out
+    }
+
     pub fn status(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
+        let ages = if super::tune::image_ages() { self.age_census() } else { String::new() };
+        let ages = if super::tune::old_drop() != 0 { format!("{ages}{}", old_drop_part()) } else { ages };
         let remaps: Vec<String> = ["commit", "decommit", "protection"]
             .iter()
             .zip(&REMAP_UPLOADS)
@@ -19095,7 +19321,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
