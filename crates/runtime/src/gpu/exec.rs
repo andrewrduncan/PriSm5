@@ -1339,6 +1339,7 @@ pub(crate) fn quiet_done(t: &mut QuietTicket) -> bool {
 }
 
 fn reap_dead_images() {
+    super::images::count_held_images();
     if IMAGE_GRAVE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
