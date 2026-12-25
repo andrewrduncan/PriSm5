@@ -13383,16 +13383,27 @@ static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
 
 /// The guest ranges CPU writes of ours still to run will change, on any queue: (the batch they
-/// follow, address, bytes). A write of unknown reach is noted as reaching everything.
+/// follow, address, bytes). A write of unknown reach is noted as reaching everything. Noted
+/// before that batch is handed over, as following `u64::MAX` until its number is known, so
+/// that no other queue finds the batch without them.
 static CPU_WRITES: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
-/// Notes that after batch `seq` the CPU writes `w` (None: unknown), and forgets those performed.
-fn note_cpu_write(seq: u64, w: Option<(u64, u64)>) {
+/// The CPU will write `w` (None: unknown) after a batch about to be handed over; forgets the
+/// writes performed.
+fn open_cpu_write(w: Option<(u64, u64)>) {
     let done = done_seq();
     let (a, n) = w.unwrap_or((0, u64::MAX));
     let mut g = CPU_WRITES.lock();
     g.retain(|e| e.0 > done);
-    g.push((seq, a, n));
+    g.push((u64::MAX, a, n));
+}
+
+/// That batch is `seq`.
+fn cpu_write_follows(list: &mut [(u64, u64, u64)], seq: u64, w: Option<(u64, u64)>) {
+    let (a, n) = w.unwrap_or((0, u64::MAX));
+    if let Some(e) = list.iter_mut().find(|e| **e == (u64::MAX, a, n)) {
+        e.0 = seq;
+    }
 }
 
 /// Whether one of `list` later than `done` reaches into [a, a+n).
@@ -13408,6 +13419,13 @@ fn only_a_cpu_write_to_come_that_reaches_the_range_refuses_a_read_of_it() {
     assert!(!cpu_write_hits(&l, 4, 0x1100, 0x1F00), "between the two, touching both");
     assert!(cpu_write_hits(&l, 6, 0x2F00, 0x101), "the later one's first byte");
     assert!(cpu_write_hits(&[(9, 0, u64::MAX)], 8, 0x7F00_0000_0000, 4), "of unknown reach");
+    // Its batch not handed over yet: to come, whatever is done; then as its number says.
+    let mut l = [(u64::MAX, 0x1000, 8), (u64::MAX, 0x1000, 8)];
+    assert!(cpu_write_hits(&l, 1 << 40, 0x1000, 8));
+    cpu_write_follows(&mut l, 9, Some((0x1000, 8)));
+    assert_eq!(l, [(9, 0x1000, 8), (u64::MAX, 0x1000, 8)], "one write, one batch");
+    cpu_write_follows(&mut l, 10, Some((0x1000, 8)));
+    assert!(cpu_write_hits(&l, 9, 0x1000, 8) && !cpu_write_hits(&l, 10, 0x1000, 8));
 }
 
 /// Whether a deferred CP write into [a, a+n) has not happened yet, on any queue.
@@ -21665,7 +21683,7 @@ impl Exec {
             self.last_action_seq = seq;
         }
         for w in self.cpu_labels.drain(..) {
-            note_cpu_write(seq, Some(w));
+            cpu_write_follows(&mut CPU_WRITES.lock(), seq, Some(w));
         }
         if from_cpu {
             self.cpu_action_seq = seq;
@@ -25954,9 +25972,12 @@ impl Exec {
             self.actions.push(f);
             self.raises += raise as usize;
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            if !raise {
+                open_cpu_write(write);
+            }
             self.submit_for("effect");
             if !raise {
-                note_cpu_write(self.last_seq, write);
+                cpu_write_follows(&mut CPU_WRITES.lock(), self.last_seq, write);
             }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
@@ -25973,13 +25994,16 @@ impl Exec {
             drop(note_gate);
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
+            if !raise {
+                open_cpu_write(write);
+            }
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let seq = push_batch(hal::Fence::default(), hal::QueryPool::default(), hal::QueryPool::default(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, false, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
             if writes_from_cpu(1, raise as usize, false) {
                 self.cpu_action_seq = seq;
-                note_cpu_write(seq, write);
+                cpu_write_follows(&mut CPU_WRITES.lock(), seq, write);
             }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
@@ -27066,6 +27090,7 @@ impl Exec {
             }
             // (Not by the GPU: by the CPU once the batch completed.)
             LATE_LABELS[2].fetch_add(1, Ordering::Relaxed);
+            open_cpu_write(Some((a, bytes as u64)));
             self.cpu_labels.push((a, bytes as u64));
             self.actions.push(Box::new(move || {
                 unsafe {
