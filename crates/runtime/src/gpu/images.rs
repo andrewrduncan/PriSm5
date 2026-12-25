@@ -3820,6 +3820,40 @@ fn again_class(secs: u64) -> Option<usize> {
     AGAIN_SECS.iter().position(|&s| secs < s)
 }
 
+/// Textures `evict` let go that were made again within a second: [count, bytes].
+static EVICTED_AT_ONCE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Images in system memory used in the last flip, looked at each `EVICT_CHECK_MS`: [looks, bytes
+/// of those the GPU wrote, of textures, the most of both at one look]. What a frame reads of them
+/// over the bus if it reads each once.
+static SYSTEM_USED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// GPU-written images moved to system memory (`MOVED_OUT`) and used again within 1 s, within
+/// 10 s of the move (seen at the next look): [count, bytes] each.
+static OUT_USED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+/// How long a move is watched for `OUT_USED_AGAIN`.
+const OUT_WATCH_MS: u64 = 10_000;
+
+/// What becomes of an image moved out `age` ms ago, its last use then `was` and now `now`:
+/// Some(class of `OUT_USED_AGAIN`) if it was used again, None if not.
+fn used_again(age: u64, was: u64, now: u64) -> Option<usize> {
+    (now > was).then_some((age >= 1000) as usize)
+}
+
+/// Status line: how the images' moves between video and system memory went.
+fn memory_order_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = [0, 1, 2, 3].map(|k| SYSTEM_USED[k].load(Relaxed));
+    if s[3] == 0 && MOVED_OUT[0].load(Relaxed) == 0 {
+        return String::new();
+    }
+    let (n, o) = (s[0].max(1), |c: usize, k: usize| OUT_USED_AGAIN[c][k].load(Relaxed));
+    format!(
+        "    memory order: images in system memory used in a flip, {} looks: mean GPU-written {} MiB, textures {} MiB, most {} MiB; moved out and used again within 1 s {} ({} MiB), 10 s {} ({} MiB); textures evicted and made again within 1 s {} ({} MiB)\n",
+        s[0], (s[1] / n) >> 20, (s[2] / n) >> 20, s[3] >> 20,
+        o(0, 0), o(0, 1) >> 20, o(1, 0), o(1, 1) >> 20,
+        EVICTED_AT_ONCE[0].load(Relaxed), EVICTED_AT_ONCE[1].load(Relaxed) >> 20
+    )
+}
+
 /// `EVICTED_AGAIN` for the status line.
 fn evicted_again_part() -> String {
     let v: Vec<String> = AGAIN_SECS
@@ -4715,6 +4749,13 @@ fn move_out_pick<K: Copy + Eq + std::hash::Hash>(c: impl Iterator<Item = (K, boo
 mod move_out_tests {
     use super::*;
 
+    #[test]
+    fn a_move_out_counts_as_wrong_only_once_the_image_is_used_after_it() {
+        assert_eq!(used_again(400, 70, 70), None);
+        assert_eq!(used_again(400, 70, 71), Some(0));
+        assert_eq!(used_again(1000, 70, 900), Some(1));
+    }
+
     /// A lent (or otherwise unmovable) oldest image is passed over, and one
     /// refused this round doesn't keep the others behind it from their turn.
     #[test]
@@ -5175,7 +5216,7 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
-    let split = video_memory_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    let split = video_memory_line() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
     #[cfg(target_os = "linux")]
     let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -5547,6 +5588,9 @@ pub fn maybe_evict() {
         }
     }
     st.mark(2);
+    if let Some(im) = IMAGES.try_lock().as_mut().and_then(|g| g.as_mut()) {
+        im.look_at_order(frame);
+    }
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
     // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
@@ -7096,6 +7140,9 @@ pub struct Images {
     aged: HashMap<ImageKey, u64>,
     /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
     evicted_at: HashMap<ImageKey, std::time::Instant>,
+    /// GPU-written images moved to system memory in the last `OUT_WATCH_MS`: when
+    /// (`pressure_clock_ms`) and the flip of their last use then (`OUT_USED_AGAIN`).
+    moved_out_at: HashMap<ImageKey, (u64, u64)>,
     /// Block views (uncompressed images over a block-compressed texture's memory, a texel a block)
     /// that are views of that texture (`block_viewable`): its key and image (`place_of`).
     placed: HashMap<ImageKey, (ImageKey, hal::Image)>,
@@ -12954,7 +13001,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), moved_out_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -12999,6 +13046,10 @@ impl Images {
             }
         }
         if let (Ok((_, _, bytes)), Some(at)) = (&r, self.evicted_at.remove(&key)) {
+            if at.elapsed().as_secs() == 0 {
+                EVICTED_AT_ONCE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                EVICTED_AT_ONCE[1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(c) = again_class(at.elapsed().as_secs()) {
                 EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 EVICTED_AGAIN[c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
@@ -17408,6 +17459,30 @@ impl Images {
         )
     }
 
+    /// The counts of `memory_order_line`, at each check of the clean-up.
+    fn look_at_order(&mut self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut written, mut textures) = (0, 0);
+        if hal::memory_stats().system_bytes > 0 {
+            for i in self.map.values().filter(|i| frame.saturating_sub(i.used.get()) <= 1 && <hal::B as hal::Backend>::in_system(&i.mem)) {
+                *if i.gpu_written { &mut written } else { &mut textures } += i.bytes;
+            }
+        }
+        for (c, n) in SYSTEM_USED.iter().zip([1, written, textures]) {
+            c.fetch_add(n, Relaxed);
+        }
+        SYSTEM_USED[3].fetch_max(written + textures, Relaxed);
+        let (map, now) = (&self.map, pressure_clock_ms());
+        self.moved_out_at.retain(|k, (at, was)| {
+            let age = now.saturating_sub(*at);
+            let Some(i) = map.get(k).filter(|_| age < OUT_WATCH_MS) else { return false };
+            let Some(c) = used_again(age, *was, i.used.get()) else { return true };
+            OUT_USED_AGAIN[c][0].fetch_add(1, Relaxed);
+            OUT_USED_AGAIN[c][1].fetch_add(i.bytes, Relaxed);
+            false
+        });
+    }
+
     /// The images in system memory, largest first, with what decides whether they move back.
     fn system_census(&self, frame: u64, n: usize) -> String {
         let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(_, i)| <hal::B as hal::Backend>::in_system(&i.mem)).collect();
@@ -17504,6 +17579,7 @@ impl Images {
             if moved {
                 MOVED_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 MOVED_OUT[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                self.moved_out_at.insert(key, (pressure_clock_ms(), used));
             } else {
                 MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
             }

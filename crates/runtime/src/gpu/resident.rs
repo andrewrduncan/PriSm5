@@ -2970,6 +2970,30 @@ const SPARE_BUSY: &str = "vkAllocateMemory (mirror block): the spare block is st
 /// flight; the review of 2026-11-21 night had named it as a risk.)
 const SPARE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Blocks of the mirror's pages and what of them is bound, by where they are: [in video memory, in
+/// system memory] of (blocks, pages bound, of the blocks those under a quarter full).
+fn fill_of(blocks: impl Iterator<Item = (bool, u32)>, pages: u32) -> [(u64, u64, u64); 2] {
+    let mut t = [(0, 0, 0); 2];
+    for (system, used) in blocks {
+        let t = &mut t[system as usize];
+        *t = (t.0 + 1, t.1 + used as u64, t.2 + (used < pages / 4) as u64);
+    }
+    t
+}
+
+/// Status line: how full the mirror's blocks are. A block is given back only when it is empty.
+pub fn fill_line() -> String {
+    let Some(m) = MIRROR.get() else { return String::new() };
+    let Some(g) = m.blocks.try_lock() else { return String::new() };
+    // (The written-bit maps' blocks are not pages of the mirror: they are never given back.)
+    let there = |b: &usize| g.mems[*b] != PageMem::default() && g.free.used.get(*b).is_some_and(|&u| u > 0);
+    let marks = g.mems.iter().filter(|x| **x != PageMem::default()).count() - (0..g.mems.len()).filter(there).count();
+    let [v, s] = fill_of((0..g.mems.len()).filter(there).map(|b| (g.free.tier[b] == 1, g.free.used[b])), (BLOCK / m.page) as u32);
+    drop(g);
+    let one = |t: (u64, u64, u64)| format!("{} blocks ({} MiB), {} MiB of them bound, {} under a quarter full", t.0, (t.0 * BLOCK) >> 20, (t.1 * m.page) >> 20, t.2);
+    format!("    the mirror's blocks: in video memory {}; in system memory {}; {marks} more with no page of the mirror (its written-bit maps')\n", one(v), one(s))
+}
+
 /// The spare block's status line (`SPARE_STATS`).
 pub fn spare_line() -> String {
     let (taken, made, refused) = (SPARE_STATS[0].load(Ordering::Relaxed), SPARE_STATS[1].load(Ordering::Relaxed), SPARE_STATS[2].load(Ordering::Relaxed));
@@ -6411,6 +6435,12 @@ pub fn one_off_now(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_are_counted_by_where_they_are_and_how_full() {
+        let t = super::fill_of([(false, 1024), (false, 10), (true, 256), (false, 255)].into_iter(), 1024);
+        assert_eq!(t, [(3, 1289, 2), (1, 256, 0)]);
+    }
     use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
 
     /// A start asks for one size: the player's, `DS_BLOCK_GIB` over it, and a value that isn't one

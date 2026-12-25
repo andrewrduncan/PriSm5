@@ -33171,6 +33171,7 @@ pub fn status() -> String {
         + &super::fe2::unimported_line()
         + &hal::memory_status_lines()[2]
         + &super::resident::spare_line()
+        + &super::resident::fill_line()
         + &fill_partial_line()
         + &super::track::status()
         + &crate::mem::remap_status()
