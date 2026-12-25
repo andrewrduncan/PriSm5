@@ -3815,6 +3815,9 @@ impl Exec {
             }
         }
         lap.mark(1);
+        if super::laps() && ps_addr != 0 {
+            super::note_ps_role(kind == 2, ps_addr, lap.local[1]);
+        }
         // Diagnosis (`skiprw <hex base>|off`, 2026-11-20): draws whose pixel stage writes the
         // image at that base left out (the G-buffer's in-place decals).
         let skip_rw = SKIP_RW.load(Ordering::Relaxed);

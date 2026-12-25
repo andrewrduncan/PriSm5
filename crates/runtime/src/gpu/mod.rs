@@ -862,8 +862,9 @@ pub mod tune {
     }
 
     /// Runs for the parallel workers begin at a multi-draw packet too (1; `Cp::begins_run`), and
-    /// their length and shares are their draws, not their packets (2). 0, as before: a run begins
-    /// at the next plain draw or dispatch. Off until measured.
+    /// their length and shares are their draws, not their packets (2), and the command processor's
+    /// own part is its share of what the run's commands cost to record the last time (3). 0, as
+    /// before: a run begins at the next plain draw or dispatch. Off until measured.
     #[inline]
     pub fn run_multi_start() -> u64 {
         get(RUN_MULTI_START)
