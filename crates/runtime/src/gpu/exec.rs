@@ -7695,6 +7695,8 @@ fn note_copy_waits(own: bool, wait: u64) {
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
 fn submit_batch(seq: u64, xpre: Option<hal::CmdBuffer>, pre: Option<hal::CmdBuffer>, cmd: hal::CmdBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
+    // (The batch-start copies' supply grows here when its room ran low: never while recording.)
+    super::copysupply::top_up();
     #[cfg(target_os = "linux")]
     debug_assert!(!super::vk::image_export::active(), "Vulkan batch submitted during native image handoff");
     // Guest page table updates queued before this batch, ahead of it (after
@@ -14809,6 +14811,8 @@ struct Slot {
     homes: Vec<std::sync::Arc<super::homes::HomeBuf>>,
     /// Shared copy chunks the slot's batch binds (kept until it completes).
     keep: Vec<std::sync::Arc<super::precache::Chunk>>,
+    /// Blocks of the batch-start copies' supply the slot's batch holds (`copysupply`; until it completes).
+    pre_blocks: Vec<super::copysupply::Range>,
     /// Kept snapshots the slot's batch binds (`snapkeep`; kept until it completes).
     kept: Vec<std::sync::Arc<super::snapkeep::Kept>>,
     /// Staging for the batch's uploads into the residency mirror
@@ -15118,7 +15122,7 @@ fn slot_mem_line() -> String {
         .map(|(k, n)| format!("{n} {}/{} KiB", SEG_MAX[k][0].load(Ordering::Relaxed) >> 10, SEG_MAX[k][1].load(Ordering::Relaxed) >> 10))
         .collect();
     format!(
-        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start; batches by ring use up to 128 KiB, 256, 512, 1 MiB, 2, more: {:?}, by snapshots {:?}
+        "    batch slots: {} ({} MiB of video memory: shadows {}, batch-start copy segments {}, snapshots {}, SGPR rings {} ({} commands' data in system memory for want of room there); {} MiB of host rings and staging, {} MiB of snapshots in system memory; the CPU-visible video heap's room {}); most a batch used of its shadow/copy segment: {}; slot waits {} ({:.0} ms), {} of them ({:.0} ms) with the GPU done with their batch at their start; batches by ring use up to 128 KiB, 256, 512, 1 MiB, 2, more: {:?}, by snapshots {:?}{}
 ",
         v[0],
         device >> 20,
@@ -15136,11 +15140,29 @@ fn slot_mem_line() -> String {
         SLOT_LAG[0].load(Ordering::Relaxed),
         SLOT_LAG[1].load(Ordering::Relaxed) as f64 / 1e6,
         RING_USE[0].each_ref().map(|c| c.load(Ordering::Relaxed)),
-        RING_USE[1].each_ref().map(|c| c.load(Ordering::Relaxed))
+        RING_USE[1].each_ref().map(|c| c.load(Ordering::Relaxed)),
+        super::copysupply::status()
     )
 }
 
+/// The batch-start copies' supply made a piece (`copysupply`): counted with the slots' copy segments.
+pub(super) fn slot_mem_note(bytes: i64) {
+    if bytes >= 0 {
+        SLOT_MEM[2].fetch_add(bytes as u64, Ordering::Relaxed);
+    } else {
+        SLOT_MEM[2].fetch_sub(bytes.unsigned_abs(), Ordering::Relaxed);
+    }
+}
+
 impl Slot {
+    /// Gives the blocks of the batch-start copies' supply its batch held back (`copysupply`): its
+    /// fence has passed, or the batch was never submitted.
+    fn give_blocks(&mut self) {
+        for r in self.pre_blocks.drain(..) {
+            super::copysupply::give(r);
+        }
+    }
+
     /// The slot's shadow (0) or batch-start copy (1) segment, taken out of it.
     fn take_seg(&mut self, which: usize) -> Option<Seg> {
         if which == 0 {
@@ -15256,6 +15278,7 @@ impl Slot {
                 xpre,
                 homes: Vec::new(),
                 keep: Vec::new(),
+                pre_blocks: Vec::new(),
                 kept: Vec::new(),
                 cpool: pool,
                 xcpool: xpool,
@@ -18125,6 +18148,9 @@ pub struct Exec {
     /// buffer, whether the slot's prologue is being recorded, allocation
     /// failure, and the copies of the batch by guest range.
     pre_used: u64,
+    /// With `tune copy_blocks`: the block of the supply this batch copies into now, its buffer and
+    /// the bytes of it used (`pre_block`).
+    pre_blk: Option<(super::copysupply::Range, hal::Buffer, u64)>,
     pre_open: bool,
     pre_failed: bool,
     pres: super::fx::Map<(u64, u64), (hal::Buffer, u64)>,
@@ -20221,6 +20247,7 @@ impl Exec {
                 snaps: Default::default(),
                 snap_before: 0,
                 pre_used: 0,
+                pre_blk: None,
                 pre_open: false,
                 pre_failed: false,
                 pres: Default::default(),
@@ -20795,6 +20822,7 @@ impl Exec {
             self.slots[self.cur].seq = 0;
             self.slots[self.cur].homes.clear();
             self.slots[self.cur].keep.clear();
+            self.slots[self.cur].give_blocks();
             self.slots[self.cur].kept.clear();
             for (b, m, _) in std::mem::take(&mut self.slots[self.cur].stage_extra) {
                 hal::free_buffer(b, m);
@@ -21211,6 +21239,7 @@ impl Exec {
             self.snaps.clear();
             note_seg_use(self.deferred, self.compute_cp, 0, self.pre_used);
             self.pre_used = 0;
+            self.pre_blk = None;
             self.pres.clear();
             return;
         }
@@ -21396,6 +21425,7 @@ impl Exec {
         self.snaps.clear();
         note_seg_use(self.deferred, self.compute_cp, 0, self.pre_used);
         self.pre_used = 0;
+        self.pre_blk = None;
         self.pres.clear();
         if let Some(t) = t_submit {
             SUBMIT_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -21461,6 +21491,7 @@ impl Exec {
         self.copy_wait = 0;
         note_seg_use(self.deferred, self.compute_cp, 0, self.pre_used);
         self.pre_used = 0;
+        self.pre_blk = None;
         self.pres.clear();
     }
 
@@ -23549,6 +23580,24 @@ impl Exec {
         s.stage
     }
 
+    /// `n` bytes for a batch-start copy from the supply's blocks (`tune copy_blocks`): the rest of
+    /// this batch's block, else a new one (of `copysupply::BLOCK`, or the copy's size if larger),
+    /// held by the slot until its fence passes. None: no room now (never waited for).
+    fn pre_block(&mut self, n: u64) -> Option<(hal::Buffer, u64)> {
+        let al = self.ring_align.max(4);
+        if let Some((r, buf, used)) = &mut self.pre_blk {
+            let off = used.next_multiple_of(al);
+            if off + n <= r.size {
+                *used = off + n;
+                return Some((*buf, r.at + off));
+            }
+        }
+        let (buf, r) = super::copysupply::take(n.max(super::copysupply::BLOCK))?;
+        self.slots[self.cur].pre_blocks.push(r);
+        self.pre_blk = Some((r, buf, n));
+        Some((buf, r.at))
+    }
+
     pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         let mut clk = PreClock::start();
         // Over `pre_max`: read in place, or from a copy shared with later batches (`precache::big`).
@@ -23651,14 +23700,25 @@ impl Exec {
             }
             super::precache::big_made(base, size);
         }
-        // The batch's own segment for copies not shared.
-        if shared.is_none() && !self.pre_room(off + n) {
-            PRE_FULL.fetch_add(1, Ordering::Relaxed);
-            return None;
+        // The batch's own segment for copies not shared, or blocks of the supply (`tune copy_blocks`).
+        let blocks = super::copysupply::on();
+        let mut block_at = None;
+        if shared.is_none() {
+            if blocks {
+                block_at = self.pre_block(n);
+                if block_at.is_none() {
+                    PRE_FULL.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            } else if !self.pre_room(off + n) {
+                PRE_FULL.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
         }
-        let (buf, off) = match &shared {
-            Some((chunk, at, _)) => (chunk.buf, *at),
-            None => (self.slots[self.cur].pre_buf?, off),
+        let (buf, off) = match (&shared, block_at) {
+            (Some((chunk, at, _)), _) => (chunk.buf, *at),
+            (None, Some(b)) => b,
+            (None, None) => (self.slots[self.cur].pre_buf?, off),
         };
         let region = hal::BufferCopy { src_offset: al - start, dst_offset: off, size: n };
         // On the copy queue when no submitted batch writes the range: it
@@ -23688,7 +23748,8 @@ impl Exec {
                 PreClock::set(&mut clk, 4);
             }
             None => {
-                self.pre_used = off + n;
+                // (With blocks: the bytes the batch copied, for the segments' sizes counted alike.)
+                self.pre_used = if blocks { self.pre_used + n } else { off + n };
                 PreClock::set(&mut clk, 3);
             }
         }
@@ -28159,6 +28220,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.give_blocks();
             s.kept.clear();
             s.seq = 0;
         }
@@ -28704,6 +28766,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.give_blocks();
             s.kept.clear();
             s.seq = 0;
         }
@@ -28734,6 +28797,7 @@ impl Exec {
             }
             s.homes.clear();
             s.keep.clear();
+            s.give_blocks();
             s.kept.clear();
             s.seq = 0;
         }

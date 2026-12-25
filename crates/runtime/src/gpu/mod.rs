@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 259] = [
+    static ALL: [Tunable; 261] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -311,6 +311,8 @@ pub mod tune {
         Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 256, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -855,6 +857,8 @@ pub mod tune {
     const STAGING_MIB: usize = 256;
     const SLOTS_READ: usize = 257;
     const SLOT_CHECK_ALL: usize = 258;
+    const COPY_BLOCKS: usize = 259;
+    const COPY_BLOCKS_MIB: usize = 260;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1019,6 +1023,19 @@ pub mod tune {
     #[inline]
     pub fn slots_read() -> bool {
         get(SLOTS_READ) != 0
+    }
+
+    /// Batch-start copies into blocks of one supply of video memory, given back after their batch's
+    /// fence (`copysupply`), in place of a segment per batch slot. Off by default (A/B).
+    #[inline]
+    pub fn copy_blocks() -> bool {
+        get(COPY_BLOCKS) != 0
+    }
+
+    /// The most video memory the batch-start copies' supply takes (`copysupply`), MiB.
+    #[inline]
+    pub fn copy_blocks_mib() -> u64 {
+        get(COPY_BLOCKS_MIB)
     }
 
     /// Diagnosis, live (`tune slot_check_all 1`, with `DS_SLOT_CHECK=1`): every slot placement's
@@ -1408,6 +1425,8 @@ pub mod tune {
         assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
         assert_eq!(ALL[SLOTS_READ].name, "slots_read");
         assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
+        assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
+        assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
     }
 
     #[cfg(test)]
@@ -3435,6 +3454,7 @@ pub mod slab;
 mod sysstock;
 mod segreserve;
 mod stagesupply;
+mod copysupply;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
