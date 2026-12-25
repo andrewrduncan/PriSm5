@@ -5521,6 +5521,7 @@ pub fn maybe_evict() {
     st.mark(4);
     age_out(frame, ms, used > budget / 2);
     old_drop_tick(frame, used > budget / 2);
+    texcheck_live_tick();
     st.mark(5);
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
@@ -6394,6 +6395,194 @@ static SUB_HASHES: Mutex<Option<HashMap<ImageKey, (std::time::Instant, Vec<u64>)
 /// (`tune upload_parts`; SUB_UNMAPPED: not mapped then, SUB_NONE: unknown).
 static SUB_SUMS: Mutex<Option<HashMap<ImageKey, Vec<u64>>>> = Mutex::new(None);
 const SUB_NONE: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+/// One texture's guest bytes against the sums of its last upload (`Images::check_sources`,
+/// `tune texcheck_live`); the counts are of (mip, layer)s compared.
+enum SourceCheck {
+    /// Not comparable (no layout, sums of another shape).
+    Skipped,
+    NoSums,
+    Same(u64),
+    /// Changed, with writes marked over the changed parts (uploaded at its next use).
+    Pending(u64),
+    /// Changed, and uploaded while it was checked.
+    Reuploaded(u64),
+    /// Changed with no write marked: (mip, layer) index, address, length of each such part.
+    Missed { parts: u64, missed: Vec<(usize, u64, u64)>, layers: u32 },
+}
+
+fn check_source(key: ImageKey, t: &Tsharp, region: u32, prev: Option<&Vec<u64>>) -> SourceCheck {
+    let Some(prev) = prev else { return SourceCheck::NoSums };
+    let (Some(el), layers) = (elem_log2(t.format), key.layers) else { return SourceCheck::Skipped };
+    let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { return SourceCheck::Skipped };
+    if prev.len() != key.levels as usize * layers as usize {
+        return SourceCheck::Skipped;
+    }
+    let elem = 1u64 << el;
+    // Parts with a sum from a mapped upload, mapped now (the table
+    // first, then held under the guest-reader lock, as uploads do).
+    let g0 = crate::mem::MAP_GEN.load(SeqCst);
+    let todo: Vec<(usize, u64, u64)> = (0..prev.len())
+        .filter(|&i| prev[i] != SUB_NONE && prev[i] != SUB_UNMAPPED)
+        .map(|i| {
+            let (s, n) = part_range(&lay, elem, i / layers as usize, (i % layers as usize) as u32);
+            (i, t.base + s, n)
+        })
+        .filter(|&(_, a, n)| super::cp::valid(a, n) && crate::mem::host_readable(a, n))
+        .collect();
+    let readers = crate::mem::guest_readers();
+    let held = crate::mem::table_view_held(g0);
+    let now: Vec<(usize, u64, u64, u64)> = todo.iter().filter(|&&(_, a, n)| held || crate::mem::os_readable(a, n)).map(|&(i, a, n)| (i, a, n, hash_bytes(a, n as usize))).collect();
+    drop(readers);
+    let differ: Vec<(usize, u64, u64)> = now.iter().filter(|x| x.3 != prev[x.0]).map(|x| (x.0, x.1, x.2)).collect();
+    if differ.is_empty() {
+        return SourceCheck::Same(now.len() as u64);
+    }
+    // CPU writes not taken yet: marked on their regions by the take.
+    let mut pages = Vec::new();
+    for &(_, a, n) in &differ {
+        pages.clear();
+        let _ = super::precache::take_written_for(a, n, &mut pages, None, 3);
+    }
+    let missed: Vec<(usize, u64, u64)> = differ.iter().copied().filter(|&(_, a, n)| !super::track::pending_overlaps(region, a, n)).collect();
+    if missed.is_empty() {
+        return SourceCheck::Pending(now.len() as u64);
+    }
+    // Uploaded meanwhile (the sums moved): not counted.
+    if SUB_SUMS.lock().as_ref().and_then(|m| m.get(&key)).is_none_or(|v| missed.iter().any(|&(i, _, _)| v.get(i) != prev.get(i))) {
+        return SourceCheck::Reuploaded(now.len() as u64);
+    }
+    SourceCheck::Missed { parts: now.len() as u64, missed, layers: layers as u32 }
+}
+
+/// The report line of a texture changed with no write marked (`check_source`).
+fn missed_line(key: ImageKey, t: &Tsharp, region: u32, at_base: usize, checked_parts: u64, missed: &[(usize, u64, u64)], layers: u32) -> String {
+    let parts: Vec<String> = missed.iter().take(6).map(|&(i, a, n)| format!("m{} l{} {a:#x}+{n:#x}", i / layers as usize, i % layers as usize)).collect();
+    let since = SUB_HASHES.lock().as_ref().and_then(|m| m.get(&key)).map(|x| x.0);
+    let events = since.map(|s| missed.iter().take(2).flat_map(|&(_, a, n)| super::track::events_since(a, n, s)).take(6).collect::<Vec<_>>().join("; "));
+    format!(
+        "texcheck: {:#x} {}x{}x{} {:?} sw {} levels {} (T# levels {}..{}, {} images at base): {} of {} checked parts changed with no write marked ({}{}); region {region} dirty {}{}{}",
+        t.base,
+        key.width,
+        key.height,
+        layers,
+        key.format,
+        t.sw_mode,
+        key.levels,
+        t.base_level,
+        t.last_level,
+        at_base,
+        missed.len(),
+        checked_parts,
+        parts.join(", "),
+        if missed.len() > 6 { ", ..." } else { "" },
+        super::track::is_dirty(region),
+        match (since, events) {
+            (Some(s), Some(e)) => format!("; last upload {} ms ago, writes noted since: {}", s.elapsed().as_millis(), if e.is_empty() { "none" } else { &e }),
+            _ => String::new(),
+        },
+        // (`DS_WRITE_JOURNAL=1`: the GPU's last writes over its
+        // first changed part.)
+        missed.first().map(|&(_, a, n)| super::exec::journal_for(a, n)).unwrap_or_default()
+    )
+}
+
+/// `tune texcheck_live`: the thread that checks `texcheck_live` cached textures a flip against their upload's sums
+/// (`check_source`), off the flip's thread; started at the first flip with the tune on.
+pub(super) fn texcheck_live_tick() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !super::tune::texcheck_live() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("gpu-texcheck".into()).spawn(|| {
+            let (mut keys, mut at, mut flip): (Vec<ImageKey>, usize, u64) = (Vec::new(), 0, 0);
+            let mut said = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                let f = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                if f == flip {
+                    continue;
+                }
+                flip = f;
+                for _ in 0..super::tune::texcheck_live_n() {
+                    if at >= keys.len() {
+                        keys = with(|im| im.map.keys().copied().collect());
+                        at = 0;
+                        LIVE[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if keys.is_empty() {
+                            break;
+                        }
+                    }
+                    let key = keys[at];
+                    at += 1;
+                    texcheck_live_one(key);
+                }
+                if said.elapsed().as_secs() >= 10 {
+                    said = std::time::Instant::now();
+                    let n: Vec<u64> = LIVE.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+                    crate::info!("texcheck live: {} textures checked ({} passes over the cache): {} as uploaded, {} changed with writes marked, {} changed and uploaded meanwhile, {} changed with NO write marked, {} without sums or not comparable", n[0], n[6], n[1], n[2], n[3], n[4], n[5]);
+                }
+            }
+        });
+    });
+}
+
+/// `tune texcheck_live`: [checked, same, marked, uploaded meanwhile, unmarked, not comparable, passes].
+static LIVE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// `tune texcheck_live`: checks texture `key`; a change with no write marked is logged once a
+/// texture (64 at most) with the file reads over the changed bytes, timed against its upload.
+fn texcheck_live_one(key: ImageKey) {
+    let item = with(|im| {
+        im.map
+            .get(&key)
+            .filter(|i| !i.gpu_written && !i.key.ty3d && !im.refreshing.contains_key(&i.key))
+            .and_then(|i| Some((i.layout?, i.source?, im.by_base.get(&i.key.base).map_or(0, |v| v.len()))))
+    });
+    let Some((t, region, at_base)) = item else {
+        LIVE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
+    let prev = SUB_SUMS.lock().as_ref().and_then(|m| m.get(&key).cloned());
+    let c = check_source(key, &t, region, prev.as_ref());
+    LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slot = match &c {
+        SourceCheck::Same(_) => 1,
+        SourceCheck::Pending(_) => 2,
+        SourceCheck::Reuploaded(_) => 3,
+        SourceCheck::Missed { .. } => 4,
+        SourceCheck::Skipped | SourceCheck::NoSums => 5,
+    };
+    LIVE[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let SourceCheck::Missed { parts, missed, layers } = c else { return };
+    static LOGGED: Mutex<Option<std::collections::HashSet<ImageKey>>> = Mutex::new(None);
+    {
+        let mut g = LOGGED.lock();
+        let set = g.get_or_insert_with(std::collections::HashSet::default);
+        if set.len() >= 64 || !set.insert(key) {
+            return;
+        }
+    }
+    let uploaded = UPLOADED_AT.lock().as_ref().and_then(|m| m.get(&key).copied());
+    let lo = missed.iter().map(|x| x.1).min().unwrap_or(t.base);
+    let hi = missed.iter().map(|x| x.1 + x.2).max().unwrap_or(t.base);
+    crate::info!(
+        "texcheck live: {}; uploaded {}; file reads (host writes) over the changed bytes {lo:#x}..{hi:#x}: {}",
+        missed_line(key, &t, region, at_base, parts, &missed, layers),
+        uploaded.map_or("at an unknown time".into(), |u| format!("{} ms ago", u.elapsed().as_millis())),
+        super::track::reads_over(lo, hi - lo, uploaded)
+    );
+}
+
+/// Stores a texture's (mip, layer) sums from an upload; with `tune texcheck_live` also when.
+fn note_sums(key: ImageKey, sums: Vec<u64>) {
+    if super::tune::texcheck_live() {
+        UPLOADED_AT.lock().get_or_insert_with(HashMap::default).insert(key, std::time::Instant::now());
+    }
+    SUB_SUMS.lock().get_or_insert_with(HashMap::default).insert(key, sums);
+}
+/// `tune texcheck_live`: when each texture's sums were last stored.
+static UPLOADED_AT: Mutex<Option<HashMap<ImageKey, std::time::Instant>>> = Mutex::new(None);
 /// Partial re-uploads' candidates left out as unchanged (their hash).
 static SUB_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUB_CHECKS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -10820,7 +11009,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
     if end == 0 && precise {
         // Nothing mapped changed.
         if sums_on {
-            SUB_SUMS.lock().get_or_insert_with(HashMap::default).insert(key, sums);
+            note_sums(key, sums);
         }
         PART_UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PART_UPLOADS[2].fetch_add(key.levels as u64 * layers as u64, std::sync::atomic::Ordering::Relaxed);
@@ -11847,7 +12036,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     UPLOAD_SPLIT[0].fetch_add(t_detile.elapsed().as_nanos() as u64, Relaxed);
     DETILED.fetch_add(detiled as u64, Relaxed);
     if sums_on {
-        SUB_SUMS.lock().get_or_insert_with(HashMap::default).insert(job.key, sums);
+        note_sums(job.key, sums);
     }
     if precise {
         PART_UPLOADS[0].fetch_add(1, Relaxed);
@@ -12783,84 +12972,34 @@ impl Images {
         let (mut checked, mut parts_checked, mut no_sums, mut pending_tex, mut missed_tex, mut missed_parts, mut reuploaded) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let mut lines = Vec::new();
         for (key, t, region, at_base) in items {
-            let Some(prev) = sums.get(&key) else {
-                no_sums += 1;
-                continue;
-            };
-            let (Some(el), layers) = (elem_log2(t.format), key.layers) else { continue };
-            let Some(lay) = tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)) else { continue };
-            if prev.len() != key.levels as usize * layers as usize {
-                continue;
+            let c = check_source(key, &t, region, sums.get(&key));
+            match &c {
+                SourceCheck::Skipped => continue,
+                SourceCheck::NoSums => {
+                    no_sums += 1;
+                    continue;
+                }
+                _ => checked += 1,
             }
-            let elem = 1u64 << el;
-            checked += 1;
-            // Parts with a sum from a mapped upload, mapped now (the table
-            // first, then held under the guest-reader lock, as uploads do).
-            let g0 = crate::mem::MAP_GEN.load(SeqCst);
-            let todo: Vec<(usize, u64, u64)> = (0..prev.len())
-                .filter(|&i| prev[i] != SUB_NONE && prev[i] != SUB_UNMAPPED)
-                .map(|i| {
-                    let (s, n) = part_range(&lay, elem, i / layers as usize, (i % layers as usize) as u32);
-                    (i, t.base + s, n)
-                })
-                .filter(|&(_, a, n)| super::cp::valid(a, n) && crate::mem::host_readable(a, n))
-                .collect();
-            let readers = crate::mem::guest_readers();
-            let held = crate::mem::table_view_held(g0);
-            let now: Vec<(usize, u64, u64, u64)> = todo.iter().filter(|&&(_, a, n)| held || crate::mem::os_readable(a, n)).map(|&(i, a, n)| (i, a, n, hash_bytes(a, n as usize))).collect();
-            drop(readers);
-            parts_checked += now.len() as u64;
-            let differ: Vec<(usize, u64, u64)> = now.iter().filter(|x| x.3 != prev[x.0]).map(|x| (x.0, x.1, x.2)).collect();
-            if differ.is_empty() {
-                continue;
-            }
-            // CPU writes not taken yet: marked on their regions by the take.
-            let mut pages = Vec::new();
-            for &(_, a, n) in &differ {
-                pages.clear();
-                let _ = super::precache::take_written_for(a, n, &mut pages, None, 3);
-            }
-            let missed: Vec<(usize, u64, u64)> = differ.iter().copied().filter(|&(_, a, n)| !super::track::pending_overlaps(region, a, n)).collect();
-            if missed.is_empty() {
-                pending_tex += 1;
-                continue;
-            }
-            // Uploaded meanwhile (the sums moved): not counted.
-            if SUB_SUMS.lock().as_ref().and_then(|m| m.get(&key)).is_none_or(|v| missed.iter().any(|&(i, _, _)| v.get(i) != prev.get(i))) {
-                reuploaded += 1;
-                continue;
-            }
-            missed_tex += 1;
-            missed_parts += missed.len() as u64;
-            if lines.len() < 40 {
-                let parts: Vec<String> = missed.iter().take(6).map(|&(i, a, n)| format!("m{} l{} {a:#x}+{n:#x}", i / layers as usize, i % layers as usize)).collect();
-                let since = SUB_HASHES.lock().as_ref().and_then(|m| m.get(&key)).map(|x| x.0);
-                let events = since.map(|s| missed.iter().take(2).flat_map(|&(_, a, n)| super::track::events_since(a, n, s)).take(6).collect::<Vec<_>>().join("; "));
-                lines.push(format!(
-                    "texcheck: {:#x} {}x{}x{} {:?} sw {} levels {} (T# levels {}..{}, {} images at base): {} of {} checked parts changed with no write marked ({}{}); region {region} dirty {}{}{}",
-                    t.base,
-                    key.width,
-                    key.height,
-                    layers,
-                    key.format,
-                    t.sw_mode,
-                    key.levels,
-                    t.base_level,
-                    t.last_level,
-                    at_base,
-                    missed.len(),
-                    now.len(),
-                    parts.join(", "),
-                    if missed.len() > 6 { ", ..." } else { "" },
-                    super::track::is_dirty(region),
-                    match (since, events) {
-                        (Some(s), Some(e)) => format!("; last upload {} ms ago, writes noted since: {}", s.elapsed().as_millis(), if e.is_empty() { "none" } else { &e }),
-                        _ => String::new(),
-                    },
-                    // (`DS_WRITE_JOURNAL=1`: the GPU's last writes over its
-                    // first changed part.)
-                    missed.first().map(|&(_, a, n)| super::exec::journal_for(a, n)).unwrap_or_default()
-                ));
+            match c {
+                SourceCheck::Same(n) => parts_checked += n,
+                SourceCheck::Pending(n) => {
+                    parts_checked += n;
+                    pending_tex += 1;
+                }
+                SourceCheck::Reuploaded(n) => {
+                    parts_checked += n;
+                    reuploaded += 1;
+                }
+                SourceCheck::Missed { parts, missed, layers } => {
+                    parts_checked += parts;
+                    missed_tex += 1;
+                    missed_parts += missed.len() as u64;
+                    if lines.len() < 40 {
+                        lines.push(missed_line(key, &t, region, at_base, parts, &missed, layers));
+                    }
+                }
+                SourceCheck::Skipped | SourceCheck::NoSums => {}
             }
         }
         lines.push(format!(
@@ -13253,7 +13392,7 @@ impl Images {
                         );
                     }
                     if sums_on {
-                        SUB_SUMS.lock().get_or_insert_with(HashMap::default).insert(key, sums);
+                        note_sums(key, sums);
                     }
                     UPLOAD_SPLIT[0].fetch_add(t_detile.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     DETILED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -13314,7 +13453,7 @@ impl Images {
         UPLOAD_SPLIT[0].fetch_add(t_detile.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         DETILED.fetch_add(detiled as u64, std::sync::atomic::Ordering::Relaxed);
         if sums_on {
-            SUB_SUMS.lock().get_or_insert_with(HashMap::default).insert(key, sums);
+            note_sums(key, sums);
         }
         if precise {
             use std::sync::atomic::Ordering::Relaxed;

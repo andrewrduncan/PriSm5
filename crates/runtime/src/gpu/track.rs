@@ -722,6 +722,7 @@ pub struct HostWrite(Option<u64>, u64, u64);
 
 impl Drop for HostWrite {
     fn drop(&mut self) {
+        note_read(self.1, self.2, true);
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
         crate::platform::write_watch::host_write(self.1, self.2, false);
         super::backend::on_backend!(b => gpu_backend::Backend::host_wrote(b, gpu_backend::GuestRange { start: self.1, size: self.2 }));
@@ -740,12 +741,90 @@ impl Drop for HostWrite {
     }
 }
 
+/// `tune texcheck_live`: the host writes into guest memory (file reads, mostly; `host_write`), newest
+/// last: (begun, ended, base, len).
+static READS: parking_lot::Mutex<std::collections::VecDeque<(std::time::Instant, Option<std::time::Instant>, u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn note_read(base: u64, len: u64, end: bool) {
+    if len == 0 || !super::tune::texcheck_live() {
+        return;
+    }
+    let mut r = READS.lock();
+    if end {
+        if let Some(x) = r.iter_mut().rev().find(|x| x.1.is_none() && x.2 == base && x.3 == len) {
+            x.1 = Some(std::time::Instant::now());
+        }
+        return;
+    }
+    if r.len() >= 1 << 15 {
+        r.pop_front();
+    }
+    r.push_back((std::time::Instant::now(), None, base, len));
+}
+
+/// `tune texcheck_live`: the host writes over [base, base+len), the newest 6, timed against
+/// `upload` (those begun before it and ended after it, or not ended, were open at the upload), and
+/// the 3 nearest ones within 4 MiB that do not overlap it.
+pub fn reads_over(base: u64, len: u64, upload: Option<std::time::Instant>) -> String {
+    let r = READS.lock();
+    let ms = |t: std::time::Instant| -> String {
+        match upload {
+            Some(u) if t >= u => format!("{} ms after the upload", (t - u).as_millis()),
+            Some(u) => format!("{} ms before the upload", (u - t).as_millis()),
+            None => format!("{} ms ago", t.elapsed().as_millis()),
+        }
+    };
+    let say = |x: &(std::time::Instant, Option<std::time::Instant>, u64, u64)| -> String {
+        let open = upload.is_some_and(|u| x.0 <= u && x.1.is_none_or(|e| e > u));
+        format!(
+            "{:#x}+{:#x} begun {}, {}{}",
+            x.2,
+            x.3,
+            ms(x.0),
+            x.1.map_or("not ended".into(), |e| format!("ended {}", ms(e))),
+            if open { " (OPEN AT THE UPLOAD)" } else { "" }
+        )
+    };
+    let over: Vec<String> = r.iter().rev().filter(|x| x.2 < base + len && base < x.2 + x.3).take(6).map(say).collect();
+    let near: Vec<String> = r
+        .iter()
+        .rev()
+        .filter(|x| !(x.2 < base + len && base < x.2 + x.3) && x.2 < base + len + (4 << 20) && base < (x.2 + x.3).saturating_add(4 << 20))
+        .take(3)
+        .map(say)
+        .collect();
+    format!(
+        "{} (of {} kept); nearest others: {}",
+        if over.is_empty() { "none".to_string() } else { over.join("; ") },
+        r.len(),
+        if near.is_empty() { "none".to_string() } else { near.join("; ") }
+    )
+}
+
+/// `tune texcheck_live`: a host write over a texture's bytes begun before its upload and ended after
+/// it is named open at the upload; one wholly before it is not.
+#[cfg(test)]
+#[test]
+fn a_read_open_at_an_upload_is_named() {
+    assert!(super::tune::set("texcheck_live", 1));
+    let base = 0x7_5550_0000;
+    note_read(base, 0x1000, false);
+    note_read(base + 0x1000, 0x1000, false);
+    note_read(base + 0x1000, 0x1000, true);
+    let upload = std::time::Instant::now();
+    note_read(base, 0x1000, true);
+    let s = reads_over(base, 0x2000, Some(upload));
+    assert_eq!(s.matches("OPEN AT THE UPLOAD").count(), 1, "{s}");
+    assert!(s.contains(&format!("{base:#x}+0x1000 begun")) && s.contains("ended 0 ms after the upload (OPEN"), "{s}");
+}
+
 /// Announces a write that cannot fault (kernel-mode writes such as file
 /// reads into guest memory, the driver pinning pages for an import): watched
 /// pages in the range become writable, their regions dirty, and they stay
 /// writable while the returned guard lives.
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     note_event("host write", base, len);
+    note_read(base, len, false);
     super::precache::invalidate(base, len);
     super::resident::host_write_begin(base, len);
     super::fe2::host_write_begin(base, len);
