@@ -7776,9 +7776,46 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
 pub static RELOAD_GPU_NO: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// `tune reload_check`: [images checked, of them differing, bytes compared, bytes differing,
-/// not checkable].
-pub static RELOAD_CHECK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// `tune reload_check`: [images checked, of them differing from the source the card read beside
+/// the reload, bytes compared, bytes differing, not checkable, images whose source moved after
+/// the reload read it, bytes moved], and the same question for the old way (tune
+/// image_reload_gpu 3, the CPU's reload after a drain): [7 images checked, 8 moved by the next
+/// drain, 9 bytes moved].
+pub static RELOAD_CHECK: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// `tune reload_check`: the host-visible buffer the card copies the reloads' sources into
+/// (buffer, memory, mapping, size; grown, the old one kept: check mode only).
+static RELOAD_SNAP: parking_lot::Mutex<Option<(hal::Buffer, hal::Memory, usize, u64)>> = parking_lot::Mutex::new(None);
+
+fn reload_snap(size: u64) -> Option<hal::Buffer> {
+    let mut g = RELOAD_SNAP.lock();
+    if let Some(&(b, _, _, n)) = g.as_ref().filter(|x| x.3 >= size) {
+        let _ = n;
+        return Some(b);
+    }
+    let (b, m, p) = hal::host_buffer(size.next_multiple_of(1 << 20), hal::BufUsage::TRANSFER_DST).ok()?;
+    *g = Some((b, m, p as usize, size.next_multiple_of(1 << 20)));
+    Some(b)
+}
+
+/// `tune reload_check`: large shader buffer writes noted (base, size, queue, its batch, program,
+/// flip), the last 256.
+static RELOAD_WRITERS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, String, u64, u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn note_reload_writer(base: u64, size: u64, queue: &str, batch: u64, program: u64) {
+    let mut g = RELOAD_WRITERS.lock();
+    if g.len() >= 256 {
+        g.pop_front();
+    }
+    g.push_back((base, size, queue.to_string(), batch, program, super::FRAMES.load(Ordering::Relaxed)));
+}
+
+/// The last writers noted over [base, base + size), newest first.
+fn reload_writers(base: u64, size: u64) -> String {
+    let g = RELOAD_WRITERS.lock();
+    let w: Vec<String> = g.iter().rev().filter(|w| w.0 < base + size && base < w.0 + w.1).take(4).map(|w| format!("{} batch {} cs {:#x} flip {} ({:#x}+{:#x})", w.2, w.3, w.4, w.5, w.0, w.1)).collect();
+    if w.is_empty() { "none noted".into() } else { w.join("; ") }
+}
 
 /// At most one reload check a second (`tune reload_check`).
 fn reload_check_due() -> bool {
@@ -24167,6 +24204,10 @@ impl Exec {
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
         }
         let Some(bufs) = self.reload_buffers(need) else { return no(5) };
+        // (`tune reload_check`: a snapshot of the sources the reload reads, copied beside it.)
+        let check = !outside_at.is_empty() && super::tune::reload_check() && reload_check_due();
+        let snap_buf = if check { reload_snap(list.iter().filter(|r| outside_at.contains(&r.base)).map(|r| r.size).sum()) } else { None };
+        let mut snaps: Vec<(u64, u64, u64, Option<u64>)> = Vec::new();
         self.begin();
         if !self.recording {
             return false;
@@ -24174,6 +24215,16 @@ impl Exec {
         // (The write-back counts the pages it lists; it is a full barrier of its own.)
         if !(list.iter().any(|r| r.wants_write_back()) && self.fe2_marked && self.fe2_scatter()) {
             self.barrier();
+        }
+        if let Some(sb) = snap_buf {
+            let (mut off, done) = (0u64, done_seq());
+            for (r, &(buf, at)) in list.iter().zip(&from) {
+                if outside_at.contains(&r.base) {
+                    hal::Cmd::raw(self.cmd()).copy_buffer(buf, sb, &[hal::BufferCopy { src_offset: at, dst_offset: off, size: r.size }]);
+                    snaps.push((r.base, r.size, off, INFLIGHT.latest(&[(r.base, r.size)]).filter(|&s| s > done)));
+                    off += r.size;
+                }
+            }
         }
         for (r, (buf, at)) in list.iter().zip(from) {
             match r.record(self.cmd(), buf, at, bufs) {
@@ -24195,18 +24246,31 @@ impl Exec {
             _ => self.fixed_here(keys.iter().copied(), "image reload"),
         }
         super::images::with(|im| im.reloaded_on_gpu(keys));
-        if outside > 0 && super::tune::reload_check() && reload_check_due() {
+        if !snaps.is_empty() {
+            let batch = self.batch_count;
             self.flush_for("reload check");
             if !self.stopped {
-                for k in keys.iter().filter(|k| outside_at.contains(&k.base)) {
-                    match super::images::with(|im| im.check_reload(k)) {
-                        Ok((diff, n)) => {
+                let g = RELOAD_SNAP.lock();
+                let Some(&(_, _, ptr, _)) = g.as_ref() else { return true };
+                for k in keys.iter() {
+                    let Some(&(_, size, off, pending)) = snaps.iter().find(|s| s.0 == k.base) else { continue };
+                    let snap = unsafe { std::slice::from_raw_parts((ptr + off as usize) as *const u8, size as usize) };
+                    match super::images::with(|im| im.check_snapshot(k, snap)) {
+                        Ok(c) => {
                             RELOAD_CHECK[0].fetch_add(1, Ordering::Relaxed);
-                            RELOAD_CHECK[2].fetch_add(n, Ordering::Relaxed);
-                            if diff > 0 {
+                            RELOAD_CHECK[2].fetch_add(c.bytes, Ordering::Relaxed);
+                            if c.image_diff > 0 {
                                 RELOAD_CHECK[1].fetch_add(1, Ordering::Relaxed);
-                                RELOAD_CHECK[3].fetch_add(diff, Ordering::Relaxed);
-                                crate::warn!("reload check: image {:#x} {}x{} {:?} reloaded from the import differs from guest memory in {diff} of {n} bytes", k.base, k.width, k.height, k.format);
+                                RELOAD_CHECK[3].fetch_add(c.image_diff, Ordering::Relaxed);
+                                crate::warn!("reload check: image {:#x} {}x{} {:?} differs from the source the card read beside its reload in {} of {} bytes: a fault of the reload itself", k.base, k.width, k.height, k.format, c.image_diff, c.bytes);
+                            }
+                            if c.moved > 0 {
+                                RELOAD_CHECK[5].fetch_add(1, Ordering::Relaxed);
+                                RELOAD_CHECK[6].fetch_add(c.moved, Ordering::Relaxed);
+                                crate::warn!(
+                                    "reload check: image {:#x} {}x{}: {} source bytes moved after the reload read them (box {:?}); ours: {} batch {batch}; a submitted batch unfinished then writing it: {:?} (finished up to {}); writers seen over it: {}",
+                                    k.base, k.width, k.height, c.moved, c.boxed, self.name, pending, done_seq(), reload_writers(k.base, size)
+                                );
                             }
                         }
                         Err(_) => {
@@ -24277,10 +24341,30 @@ impl Exec {
         if self.stopped {
             return;
         }
+        // (`tune reload_check` with the old way, tune image_reload_gpu 3: the sources outside the
+        // mirror as the CPU reads them now, compared after one more drain.)
+        let old_way: Vec<(u64, Vec<u8>)> = if super::tune::reload_check() && super::tune::image_reload_gpu() == 3 && reload_check_due() {
+            super::images::with(|im| im.overwritten_spans(keys)).into_iter().filter(|&(b, n)| !super::fe2::in_span(b, n) && super::cp::guest_readable(b, n)).map(|(b, n)| (b, unsafe { std::slice::from_raw_parts(b as *const u8, n as usize) }.to_vec())).collect()
+        } else {
+            Vec::new()
+        };
         let t = std::time::Instant::now();
         super::images::with(|im| im.reload_overwritten(keys));
         RELOAD_CPU[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         RELOAD_CPU[1].fetch_add(1, Ordering::Relaxed);
+        if !old_way.is_empty() {
+            self.flush_for("reload check");
+            for (b, v) in &old_way {
+                let g = unsafe { std::slice::from_raw_parts(*b as *const u8, v.len()) };
+                let moved = v.iter().zip(g).filter(|(x, y)| x != y).count() as u64;
+                RELOAD_CHECK[7].fetch_add(1, Ordering::Relaxed);
+                if moved > 0 {
+                    RELOAD_CHECK[8].fetch_add(1, Ordering::Relaxed);
+                    RELOAD_CHECK[9].fetch_add(moved, Ordering::Relaxed);
+                    crate::warn!("reload check (old way): image {b:#x}: {moved} source bytes moved after the CPU read them; writers seen over it: {}", reload_writers(*b, v.len() as u64));
+                }
+            }
+        }
     }
 
     /// Copies blocks that GPU work stored through an uncompressed view into
@@ -30842,6 +30926,11 @@ impl Exec {
                 self.held_note(&writes_here, &sized_here, fill);
             }
         } else if !repeat && (fill.is_some() || super::images::may_note(&writes_here)) {
+            if super::tune::reload_check() {
+                for &(b, n) in sized_here.iter().filter(|w| w.1 >= 1 << 20) {
+                    note_reload_writer(b, n, &self.name, self.batch_count, p.addr);
+                }
+            }
             super::images::with(|im| match fill {
                 // (The fill's own range noted as the fill alone: `note_meta_writes_but_fill`.)
                 Some(((base, len), v)) => {

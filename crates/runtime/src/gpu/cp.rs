@@ -3137,7 +3137,10 @@ pub fn classes_line() -> String {
         let left: Vec<String> = super::images::CLEARS_LEFT.iter().map(|c| format!("{:.2}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
         let k: Vec<u64> = super::exec::RELOAD_CHECK.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         if k[0] + k[4] > 0 {
-            s.push_str(&format!("    reload check (images reloaded from the import): {} checked, {} differing, {} of {} bytes differing, {} not checkable\n", k[0], k[1], k[3], k[2], k[4]));
+            s.push_str(&format!("    reload check (images reloaded from the import): {} checked, {} differing from the source the card read beside the reload ({} of {} bytes), {} not checkable; sources moved after the reload read them {} ({} bytes)\n", k[0], k[1], k[3], k[2], k[4], k[5], k[6]));
+        }
+        if k[7] > 0 {
+            s.push_str(&format!("    reload check, old way (tune image_reload_gpu 3): {} checked, sources moved by the next drain after the CPU read them {} ({} bytes)\n", k[7], k[8], k[9]));
         }
         s.push_str(&format!("    fast clears decided in the command stream per flip: {}; left before (parallel recorder, compute batch, off/other) [{}]\n", c.join(", "), left.join(", ")));
         let (ns, n) = (RELOAD_CPU[0].load(Ordering::Relaxed), RELOAD_CPU[1].load(Ordering::Relaxed));

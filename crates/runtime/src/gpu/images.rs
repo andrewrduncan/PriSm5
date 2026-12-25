@@ -16518,19 +16518,44 @@ impl Images {
         Some(out)
     }
 
-    /// `tune reload_check`: image `k`, just reloaded in the command stream and drained, read back,
-    /// made again the old way (`upload` from guest memory, as `reload_overwritten`) and read back
-    /// again: (bytes differing, bytes compared). Level 0 of plain 2D colour images only.
-    pub(super) fn check_reload(&mut self, k: &ImageKey) -> Result<(u64, u64), String> {
+    /// `tune reload_check`: image `k`, just reloaded in the command stream from the guest memory's
+    /// import and drained, against `snap`, the source bytes the card copied beside the reload:
+    /// the image read back against `snap` detiled here (must be equal), and `snap` against guest
+    /// memory now (bytes that moved after the reload read them; their box in texels). Level 0 of
+    /// plain 2D colour images only.
+    pub(super) fn check_snapshot(&mut self, k: &ImageKey, snap: &[u8]) -> Result<SnapCheck, String> {
         let img = self.map.get(k).ok_or("not in the cache")?;
-        let (image, layout) = (img.image, img.layout.ok_or("no layout")?);
-        if k.levels != 1 || k.layers != 1 || k.ty3d || is_depth(k.format) {
+        let (image, t) = (img.image, img.layout.ok_or("no layout")?);
+        if k.levels != 1 || k.layers != 1 || k.ty3d || is_depth(k.format) || is_block(t.format) {
             return Err("not a plain 2D colour image".into());
         }
+        let el = elem_log2(t.format).ok_or("no element size")?;
+        let lay = tiling::layout(t.sw_mode, el, k.width, k.height, 1, false).ok_or("no layout")?;
+        let size = lay.size(1) as usize;
+        if snap.len() < size || !super::cp::guest_readable(k.base, size as u64) {
+            return Err("snapshot or guest memory short".into());
+        }
+        let snap = &snap[..size];
         let a = self.read_back_level(image, k.format, aspects(k.format), k.width, k.height, 0)?;
-        self.upload(image, *k, &layout)?;
-        let b = self.read_back_level(image, k.format, aspects(k.format), k.width, k.height, 0)?;
-        Ok((a.iter().zip(&b).filter(|(x, y)| x != y).count() as u64 + a.len().abs_diff(b.len()) as u64, a.len() as u64))
+        let mut d = Vec::new();
+        lay.detile(snap, 0, 0, &mut d);
+        let image_diff = a.iter().zip(&d).filter(|(x, y)| x != y).count() as u64 + a.len().abs_diff(d.len()) as u64;
+        let g = unsafe { std::slice::from_raw_parts(k.base as *const u8, size) };
+        let moved = snap.iter().zip(g).filter(|(x, y)| x != y).count() as u64;
+        let boxed = (moved > 0).then(|| {
+            let (e, m) = (1usize << el, &lay.mips[0]);
+            let mut b = [u32::MAX, u32::MAX, 0, 0];
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let o = lay.offset(0, 0, x, y) as usize;
+                    if o + e <= size && snap[o..o + e] != g[o..o + e] {
+                        b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+                    }
+                }
+            }
+            b
+        });
+        Ok(SnapCheck { image_diff, moved, bytes: a.len() as u64, boxed })
     }
 
     /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`).
@@ -19503,6 +19528,16 @@ fn mip0_only() -> bool {
 /// `Images::overwrite_census`: uploads of overwritten GPU-owned images by image.
 static OVERWRITE_CENSUS: parking_lot::Mutex<std::collections::BTreeMap<(u64, u32, u32, String), [u64; 3]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// The last buffer write that covered each GPU-owned image (base -> (write base, bytes)).
+/// `Images::check_snapshot`'s findings: bytes of the image differing from the snapshot detiled,
+/// bytes of guest memory that moved after the reload's read, bytes compared, and the moved
+/// bytes' box in texels (x0, y0, x1, y1).
+pub(super) struct SnapCheck {
+    pub image_diff: u64,
+    pub moved: u64,
+    pub bytes: u64,
+    pub boxed: Option<[u32; 4]>,
+}
+
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(all(test, target_os = "linux"))]
