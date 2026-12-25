@@ -12848,6 +12848,94 @@ mod span_lookup_tests {
         }
     }
 
+    /// Two chunks of a parallel run read the same page: the first uploads it, the second leaves it to
+    /// that upload. The first is dropped at its turn: without `Exec::upload_dropped` the second reads
+    /// what the mirror held before; with it, the title's words. A page current by then is left as it is.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_page_left_to_a_dropped_chunk_is_uploaded_before_the_next() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        // (As a title's start does: front end 2 and its mirror with it.)
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 3 * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xD000_0000;
+        let (code, out, table) = (at, at + 0x1000_0000, at + 0x2000_0000);
+        for (k, a) in [code, out, table].into_iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "dropped chunk test").unwrap();
+        }
+        let (table_w, out_w) = (table as *mut u32, out as *mut u32);
+        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; v_mov_b32 v1, s8;
+        // buffer_store_dword v1, off, s[4:7], 0; s_endpgm
+        for (k, w) in [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E02_0208, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+            unsafe { (code as *mut u32).add(k).write_volatile(w) };
+        }
+        let mut cp = super::super::cp::Cp::new("dropped-chunk", true);
+        let raw = |a: u64| [a as u32, (a >> 32) as u32, len as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        for (k, v) in raw(table).into_iter().chain(raw(out)).enumerate() {
+            cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+        }
+        let write = |v: u32| unsafe { table_w.write_volatile(v) };
+        let stored = || unsafe { out_w.read_volatile() };
+        let mut main = super::Exec::new("dropped-main").unwrap();
+        assert!(super::super::fe2::on() && super::super::resident::holds(table), "front end 2 off, or the page outside the mirror");
+        // Until the pipeline is made; the mirror holds this word then.
+        write(0x0D);
+        let t0 = std::time::Instant::now();
+        while stored() != 0x0D {
+            assert!(t0.elapsed().as_secs() < 20, "never stored: {:#x}", stored());
+            main.begin();
+            main.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+            main.submit_for("dropped chunk test");
+            main.wait_own();
+        }
+        let mut workers = ["dropped-w1", "dropped-w2"].map(|n| {
+            let mut e = super::Exec::new(n).unwrap();
+            e.set_deferred();
+            e.set_par_worker();
+            e
+        });
+        for (round, cured) in [false, true].into_iter().enumerate() {
+            let (old, new) = (stored(), 0xA0 + round as u32);
+            write(new);
+            super::super::precache::end_scope(1);
+            for (k, e) in workers.iter_mut().enumerate() {
+                e.fe2_run = (0x7_0000 + round as u64, k as u32 + 1);
+                e.begin();
+                e.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+                assert!(!e.stopped, "chunk {} stopped: {}", k + 1, e.stop_why);
+                e.close();
+                e.fe2_run = (0, 0);
+            }
+            let has = |e: &super::Exec| e.closed_uploads().iter().any(|&(a, b)| a <= table && table < b);
+            assert!(has(&workers[0]) && !has(&workers[1]), "the second chunk leaves the page to the first");
+            let up = workers[0].closed_uploads();
+            workers[0].discard_closed();
+            if cured {
+                assert!(main.upload_dropped(&up));
+                assert!(super::super::fe2::page_valid(table), "still lacking");
+                let n = super::DROPPED_UP[1].load(Ordering::Relaxed);
+                assert!(main.upload_dropped(&up));
+                assert_eq!(super::DROPPED_UP[1].load(Ordering::Relaxed), n, "a current page uploaded again");
+            }
+            assert!(workers[1].submit_closed().is_some());
+            workers[1].wait_own();
+            assert_eq!(stored(), if cured { new } else { old }, "round {round}");
+        }
+        for a in [code, out, table] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
     /// A buffer that goes on past a hole in the guest's mappings is read through the page table, and
     /// a command that reads it finds its memory there: also the first one after the title mapped
     /// that memory anew when nothing had used its window for long, with no missed read brought back.
@@ -15668,6 +15756,9 @@ pub static PAST_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Stretches past label waits whose stale pages were uploaded before them (`Exec::past_repair`):
 /// [stretches, runs, pages].
 pub static PAST_REPAIRS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Chunks dropped at their turn (`Exec::upload_dropped`): [with uploads, with pages still lacking
+/// then, those pages].
+pub static DROPPED_UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Hot pages of small bindings a stretch past a label wait uploaded as
 /// they are when it runs (`fe2::hot_pages`): [runs, pages].
 pub static PAST_HOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -28447,6 +28538,36 @@ impl Exec {
     /// run's chunk collected after its stretch settled, its pages written since its checks
     /// copied before its batches run). False: not possible.
     pub fn repair_now(&mut self, runs: &[(u64, u64)]) -> bool {
+        let ok = self.upload_now(runs);
+        if ok {
+            PAST_REPAIRS[0].fetch_add(1, Ordering::Relaxed);
+            PAST_REPAIRS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+            PAST_REPAIRS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) / super::resident::PAGE).sum::<u64>(), Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// A chunk of a parallel run was dropped at its turn, the pages of `up` with it: chunks recorded
+    /// behind it may have left them to its claims (`fe2::run_claim`), and it need not ask for the
+    /// same ones when it is recorded again (dropped for what an earlier chunk wrote, its addresses
+    /// may differ). Those still lacking are uploaded now, before the next chunk's turn; the others
+    /// are current, what the GPU wrote of them among them, and stay as they are. False: not possible.
+    pub fn upload_dropped(&mut self, up: &[(u64, u64)]) -> bool {
+        DROPPED_UP[0].fetch_add(1, Ordering::Relaxed);
+        let want = self.fe2_want(super::precache::epoch() as u32);
+        let none = HashSet::new();
+        let Some(runs) = self.chunk_stale_for(up, &none, &none, want) else { return false };
+        if runs.is_empty() {
+            return true;
+        }
+        DROPPED_UP[1].fetch_add(1, Ordering::Relaxed);
+        DROPPED_UP[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) / super::resident::PAGE).sum::<u64>(), Ordering::Relaxed);
+        self.upload_now(&runs)
+    }
+
+    /// Uploads `runs` in a batch of their own, submitted now, whatever a run's chunks claimed.
+    /// False: not possible.
+    fn upload_now(&mut self, runs: &[(u64, u64)]) -> bool {
         let Some((mbuf, _)) = super::resident::mirror_buffer() else { return false };
         self.submit_for("par");
         // (Copies of its own: no claim decides them.)
@@ -28467,11 +28588,6 @@ impl Exec {
             self.submit_for("repair");
         }
         self.fe2_run = share;
-        if ok {
-            PAST_REPAIRS[0].fetch_add(1, Ordering::Relaxed);
-            PAST_REPAIRS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-            PAST_REPAIRS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) / super::resident::PAGE).sum::<u64>(), Ordering::Relaxed);
-        }
         ok
     }
 
@@ -28935,6 +29051,11 @@ impl Exec {
     /// before the run.
     pub fn closed_copies_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.closed.iter().any(|b| b.copied.iter().any(|&(a, n)| writes.overlaps(a, n)))
+    }
+
+    /// The pages this deferred executor's closed batches upload.
+    pub fn closed_uploads(&self) -> Vec<(u64, u64)> {
+        self.closed.iter().flat_map(|b| b.fe2_up.iter().copied()).collect()
     }
 
     /// Whether a closed batch copies pages into the mirror that `writes` writes.

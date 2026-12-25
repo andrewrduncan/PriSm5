@@ -280,6 +280,10 @@ pub struct Done {
     /// the worker whose executor keeps its batches (`Pool::get`).
     pub held: Option<Box<super::exec::HeldChunk>>,
     pub worker: usize,
+    /// Dropped at its turn: the pages its batches would have uploaded. Chunks recorded behind it
+    /// may have left them to it (`fe2::run_claim`): the main command processor uploads those
+    /// still lacking before the next chunk's turn (`Exec::upload_dropped`).
+    pub up: Vec<(u64, u64)>,
 }
 
 struct Posted {
@@ -1003,6 +1007,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     if let (Some(why), true) = (stale, super::parstale::on()) {
         cp.worker_note_stale(why, &run.stale_writes.lock());
     }
+    let up = if granted && (failed || stale.is_some()) { cp.worker_uploads() } else { Vec::new() };
     if !granted || failed || stale.is_some() {
         // Cancelled before its turn or failed (the main command processor
         // executes it from its start): never submitted.
@@ -1012,9 +1017,9 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         return;
     }
     let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0, up }
     } else if let Some(why) = stale {
-        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
+        Done { stopped: Some(run.chunks[i].1), state: *state, last: None, why, image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker: 0, up }
     } else {
         run.writes.lock().extend(&cp.worker_writes());
         if super::parstale::on() {
@@ -1024,7 +1029,7 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         let last = cp.worker_submit();
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
-        Done { stopped, state, last, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
+        Done { stopped, state, last, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0, up }
     };
     drop(cp);
     let ended = done.stopped.is_none();
@@ -1067,11 +1072,11 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
         }
     }
     let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker }
+        Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker, up: Vec::new() }
     } else {
         let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
         let state = cp.chunk_state();
-        Done { stopped, state, last: None, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker }
+        Done { stopped, state, last: None, why, image: cp.worker_stop_image(), costs: cp.chunk_costs.take().unwrap_or_default(), writes: Default::default(), held: Some(Box::new(held)), worker, up: Vec::new() }
     };
     drop(cp);
     run.post_result(i, done);
