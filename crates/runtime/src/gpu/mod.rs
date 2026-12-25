@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 260] = [
+    static ALL: [Tunable; 261] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -312,6 +312,7 @@ pub mod tune {
         Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
         Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -857,6 +858,7 @@ pub mod tune {
     const COPY_BLOCKS: usize = 257;
     const COPY_BLOCKS_MIB: usize = 258;
     const TITLE_ORDER: usize = 259;
+    const COST_BY_PROGRAM: usize = 260;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1016,6 +1018,14 @@ pub mod tune {
     #[inline]
     pub fn title_order() -> bool {
         get(TITLE_ORDER) != 0
+    }
+
+    /// 1: a parallel run seen for the first time is split at what its programs' draws cost to record
+    /// in other runs; 0: every draw of it counts alike until its workers have measured it. (A run
+    /// is known by its packets' headers, so one state packet more makes it a new one.)
+    #[inline]
+    pub fn cost_by_program() -> bool {
+        get(COST_BY_PROGRAM) != 0
     }
 
     /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
@@ -1420,6 +1430,7 @@ pub mod tune {
         assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
         assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
         assert_eq!(ALL[TITLE_ORDER].name, "title_order");
+        assert_eq!(ALL[COST_BY_PROGRAM].name, "cost_by_program");
     }
 
     #[cfg(test)]
