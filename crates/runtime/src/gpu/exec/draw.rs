@@ -2556,7 +2556,9 @@ fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
             GFX_FLIGHT_WAITS[2].fetch_add(1, Ordering::Relaxed);
             return r;
         }
-        return gfx_pipe_create(key, hkey, vs, ps, push_mode, created);
+        let r = gfx_pipe_create(key, hkey, vs, ps, push_mode, created);
+        log_build((0, 0));
+        return r;
     }
     let stored = gfx_pipe(hkey);
     // A panic must not leave the threads waiting for it blocked.
@@ -2569,11 +2571,103 @@ fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push
     if let Some(m) = GFX_FLIGHTS.lock().as_mut() {
         m.remove(&hkey);
     }
+    log_build(flight.flight_waited());
     r
+}
+
+/// What this thread's last `gfx_pipe_create` noted for `log_build`: ms, whether the store held
+/// it, how it differs from the nearest pipeline made before for the same programs.
+struct BuildNote {
+    ms: u64,
+    vs: u64,
+    ps: u64,
+    hkey: u64,
+    in_store: bool,
+    nearest: String,
+}
+
+thread_local! {
+    static BUILD_NOTE: std::cell::RefCell<Option<BuildNote>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Pipelines made so far by programs' addresses (vs, ps): their keys, for `differs` (at most
+/// `PAIR_KEYS` a pair).
+static PAIR_KEYS_MADE: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), Vec<GfxKey>>>> = parking_lot::Mutex::new(None);
+const PAIR_KEYS: usize = 16;
+
+/// Whether a thread is one that makes pipelines ahead or in the background (nobody's draw stands
+/// on it unless it waits for its flight).
+fn background_thread(name: &str) -> bool {
+    ["gfxasync", "gfxinline", "precompile", "compile"].iter().any(|t| name.contains(t))
+}
+
+/// How `k` differs from `o` (the parts of the key), e.g. "blend 0x20010001/0→0x65010504/0".
+fn key_diff(k: &GfxKey, o: &GfxKey) -> Vec<String> {
+    let mut d = Vec::new();
+    let list = |v: &[String]| v.join("/");
+    let mut part = |name: &str, a: String, b: String| {
+        if a != b {
+            d.push(format!("{name} {b}→{a}"));
+        }
+    };
+    part("vs translation", format!("{:#x}", k.vs), format!("{:#x}", o.vs));
+    part("ps translation", format!("{:#x}", k.ps), format!("{:#x}", o.ps));
+    part("rect gs", format!("{:?}", k.rect_gs), format!("{:?}", o.rect_gs));
+    let used = (0..MAX_RT).filter(|&i| k.colors[i] != 0 || o.colors[i] != 0).max().map_or(1, |i| i + 1);
+    part("colour formats", list(&k.colors[..used].iter().map(|c| c.to_string()).collect::<Vec<_>>()), list(&o.colors[..used].iter().map(|c| c.to_string()).collect::<Vec<_>>()));
+    part("blend", list(&k.blend[..used].iter().map(|c| format!("{c:#x}")).collect::<Vec<_>>()), list(&o.blend[..used].iter().map(|c| format!("{c:#x}")).collect::<Vec<_>>()));
+    part("write masks", list(&k.masks[..used].iter().map(|c| format!("{c:#x}")).collect::<Vec<_>>()), list(&o.masks[..used].iter().map(|c| format!("{c:#x}")).collect::<Vec<_>>()));
+    part("depth format", k.depth.to_string(), o.depth.to_string());
+    part("topology class", k.topology_class.to_string(), o.topology_class.to_string());
+    part("depth clamp", k.depth_clamp.to_string(), o.depth_clamp.to_string());
+    part("fill", k.fill.to_string(), o.fill.to_string());
+    d
+}
+
+/// `key` against the pipelines made before for the programs at (vs, ps): what differs from the
+/// nearest of them (fewest parts), or that it is the first; then it is one of them.
+fn differs(key: &GfxKey, vs: u64, ps: u64) -> String {
+    let mut g = PAIR_KEYS_MADE.lock();
+    let v = g.get_or_insert_with(std::collections::HashMap::new).entry((vs, ps)).or_default();
+    let near = v.iter().filter(|o| *o != key).map(|o| key_diff(key, o)).min_by_key(|d| d.len());
+    if v.len() < PAIR_KEYS && !v.contains(key) {
+        v.push(*key);
+    }
+    match near {
+        None => "the first for these programs".to_string(),
+        Some(d) => format!("differs from the nearest of {} made for these programs in: {}", v.len() - 1, d.join(", ")),
+    }
+}
+
+/// One line for a graphics pipeline build of 100 ms or more that anyone waited on (a draw making
+/// it itself, or threads waiting for its flight: `waited` (threads, ms)), and for any of 200 ms
+/// or more: its programs, key, ms, whether the store held it, who made it, who waited, and what
+/// differs from the nearest pipeline of the same programs.
+fn log_build(waited: (u64, u64)) {
+    let Some(n) = BUILD_NOTE.with(|c| c.borrow_mut().take()) else { return };
+    let me = crate::log::thread_name();
+    let by_draw = !background_thread(&me);
+    let anyone = by_draw || waited.0 > 0;
+    if n.ms < 100 || (!anyone && n.ms < 200) {
+        return;
+    }
+    let made = if by_draw { format!("by a draw on {me}, which stood meanwhile") } else { format!("in the background on {me}") };
+    let others = if waited.0 > 0 { format!("{} draws waited for it, {} ms", waited.0, waited.1) } else { "no other draw waited".to_string() };
+    crate::info!(
+        "gpu: graphics pipeline vs {:#x} ps {:#x} key {:#x} took {} ms (in store: {}; made {made}; {others}; flip {}); {}",
+        n.vs,
+        n.ps,
+        n.hkey,
+        n.ms,
+        if n.in_store { "yes" } else { "no" },
+        crate::gpu::FRAMES.load(Ordering::Relaxed),
+        n.nearest
+    );
 }
 
 fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     created.set(true);
+    let in_store = crate::gpu::pcache::stored_cheap('g', hkey);
     let t0 = std::time::Instant::now();
     let p = graphics_pipeline(key, hkey, vs, ps, push_mode)?;
     // What a later session makes ahead when the title creates these
@@ -2595,10 +2689,9 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
         super::PIPES_PUSH[1].fetch_add(1, Ordering::Relaxed);
     }
     super::super::hitch::note_since(super::super::hitch::Kind::Pipeline, t0, || format!("vs {:#x} ps {:#x}", vs.1, ps.map_or(0, |p| p.1)));
-    let ms = t0.elapsed().as_millis();
-    if ms >= 200 {
-        crate::info!("gpu: graphics pipeline for vs {:#x} ps {:#x} took {ms} ms", vs.1, ps.map_or(0, |p| p.1));
-    }
+    let ms = t0.elapsed().as_millis() as u64;
+    let nearest = differs(key, vs.1, ps.map_or(0, |p| p.1));
+    BUILD_NOTE.with(|c| *c.borrow_mut() = Some(BuildNote { ms, vs: vs.1, ps: ps.map_or(0, |p| p.1), hkey, in_store, nearest }));
     Ok(keep_gfx_pipe(hkey, p))
 }
 
@@ -6549,5 +6642,31 @@ mod window_tests {
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
         assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
+    }
+}
+
+#[cfg(test)]
+mod build_line_tests {
+    use super::*;
+
+    fn key(blend: u32, depth: i32) -> GfxKey {
+        let mut k = GfxKey { vs: 0x11, ps: 0x22, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth, topology_class: 0, depth_clamp: 0, fill: 0 };
+        k.colors[0] = 37;
+        k.blend[0] = blend;
+        k.masks[0] = 0xf;
+        k
+    }
+
+    /// The build line's comparison: the first of its programs, then what differs from the nearest
+    /// pipeline made for the same programs (fewest parts), not from any.
+    #[test]
+    fn a_build_names_what_differs_from_the_nearest_of_its_programs() {
+        let (vs, ps) = (0x7F69_0000_1000u64, 0x7F69_0000_2000u64);
+        assert_eq!(differs(&key(0, 1), vs, ps), "the first for these programs");
+        assert!(differs(&key(0x65010504, 2), vs, ps).ends_with("blend 0x0→0x65010504, depth format 1→2"));
+        let d = differs(&key(0x65010504, 1), vs, ps);
+        assert!(d.starts_with("differs from the nearest of 2") && d.matches("→").count() == 1, "{d}");
+        assert_eq!(differs(&key(0, 1), vs + 0x100, ps), "the first for these programs", "other programs");
+        assert!(background_thread("gpu-gfxasync3") && !background_thread("gpu-gfx-par2") && !background_thread("gpu-gfx"));
     }
 }

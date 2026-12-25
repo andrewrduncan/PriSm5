@@ -5956,15 +5956,28 @@ struct PipeFlight {
     /// The creating thread's name and when it began (a wait of more than 3 s names them).
     creator: String,
     began: std::time::Instant,
+    /// Threads that waited for it, and the sum of their waits' starts after `began` (ns): at the
+    /// end, waited = count × elapsed − sum (`flight_waited`).
+    waiters: AtomicU64,
+    wait_from: AtomicU64,
 }
 
 impl PipeFlight {
     fn new() -> PipeFlight {
-        PipeFlight { done: Mutex::new(None), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), creator: crate::log::thread_name(), began: std::time::Instant::now() }
+        PipeFlight { done: Mutex::new(None), cv: parking_lot::Condvar::new(), owner: super::precompile::boostable_thread(), creator: crate::log::thread_name(), began: std::time::Instant::now(), waiters: AtomicU64::new(0), wait_from: AtomicU64::new(0) }
+    }
+
+    /// The threads that waited for it so far and their waits until now (ms).
+    fn flight_waited(&self) -> (u64, u64) {
+        let n = self.waiters.load(Ordering::Relaxed);
+        let now = self.began.elapsed().as_nanos() as u64;
+        (n, n.saturating_mul(now).saturating_sub(self.wait_from.load(Ordering::Relaxed)) / 1_000_000)
     }
 
     /// A thread is about to wait for this pipeline.
     fn waited(&self) {
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        self.wait_from.fetch_add(self.began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let Some(h) = self.owner {
             super::precompile::boost(h);
         }
