@@ -1326,7 +1326,7 @@ impl<'a, H: GuestMemoryHooks> MappingRead<'a, H> {
     }
 
     #[inline]
-    pub fn starting_in(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+    pub fn starting_in(&self, a: u64, e: u64) -> impl DoubleEndedIterator<Item = &Vma> {
         self.state().vmas.range(a..e).map(|(_, v)| v)
     }
 }
