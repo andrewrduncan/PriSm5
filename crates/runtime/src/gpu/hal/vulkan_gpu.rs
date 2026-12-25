@@ -613,7 +613,7 @@ impl GpuBackend for Vulkan {
         crate::gpu::vk::system_fallback()
     }
     fn system_can_take(size: u64) -> bool {
-        crate::gpu::vk::system_can_take(size)
+        crate::gpu::vk::system_can_take(size) && !crate::gpu::sysstock::nothing_for(size)
     }
     fn sparse_images() -> bool {
         crate::gpu::vk::sparse_images()

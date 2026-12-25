@@ -10,13 +10,16 @@
 //! process's first image, when the kernel has large pages, and filled up again only while it has
 //! some (`large_free`), or once nothing was ready for `BARE`. A texture on its way out of video
 //! memory stays where it is while nothing is ready (`put_off`), instead of asking the driver inside
-//! the frame. An image that needs memory now allocates as before, and that is counted.
+//! the frame. An image that needs memory now allocates as before, and that is counted. From the
+//! first block of the mirror's pages that video memory refused, the next one is kept ready too.
 
 use super::slab::Slab;
 use super::vk::{self as gvk, ctx, FreeTracked as _};
 use ash::vk;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use super::resident::BLOCK as MIRROR_BLOCK;
 
 /// A piece's size; images over half of it keep an allocation of their own.
 const PIECE: u64 = 32 << 20;
@@ -47,15 +50,18 @@ struct State {
     denied: Option<std::time::Instant>,
     /// Since when no piece was ready for an image that asked.
     bare: Option<std::time::Instant>,
+    /// The memory type the mirror's blocks are wanted of, once one was, and the one ready.
+    block_ty: Option<u32>,
+    block: Option<(u32, vk::DeviceMemory)>,
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None });
+    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None });
 static WAKE: Condvar = Condvar::new();
 /// [images placed in pieces, images for which none was ready, pieces allocated, given back, staging
 /// buffers made ahead, refused, the thread's longest allocation ns, moves put off, looks at which
-/// the thread held back].
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// the thread held back, blocks of the mirror taken ready, such blocks with none ready].
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Allocations of system memory by any other thread: [how many, ns in all, the longest ns, of 5 ms
 /// or more].
 static ASKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -176,6 +182,42 @@ pub(super) fn give(i: u32, at: u64, size: u64) {
     ask(&mut g);
 }
 
+/// A block of the mirror's pages (`MIRROR_BLOCK` bytes, with device addresses) for memory type
+/// bits `bits`, if one is ready.
+pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
+    if wanted() == 0 {
+        return None;
+    }
+    let ty = ctx().system_type(bits)?;
+    let mut g = STATE.lock();
+    g.block_ty = Some(ty);
+    let got = g.block.take_if(|b| b.0 == ty).map(|b| b.1);
+    COUNTS[if got.is_some() { 9 } else { 10 }].fetch_add(1, Relaxed);
+    if got.is_some() {
+        // (The mirror counts its own.)
+        gvk::SYSTEM_STATS[0].fetch_sub(MIRROR_BLOCK, Relaxed);
+        gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
+    } else {
+        note_bare(&mut g, true);
+    }
+    ask(&mut g);
+    got
+}
+
+/// Whether a move of `size` bytes out of video memory would find nothing ready (`put_off`).
+pub(super) fn nothing_for(size: u64) -> bool {
+    wanted() != 0 && size <= PIECE / 2 && {
+        let mut g = STATE.lock();
+        let none = g.ty.is_some() && g.ready.is_empty() && !g.pieces.iter().flatten().any(|s| s.has_room(size, 1 << 16));
+        if none {
+            COUNTS[7].fetch_add(1, Relaxed);
+            note_bare(&mut g, true);
+            ask(&mut g);
+        }
+        none
+    }
+}
+
 /// The stock is filled, once: at the process's first image, with type bits `bits`.
 pub(super) fn prepare(bits: u32) {
     if wanted() == 0 || bits == 0 {
@@ -204,9 +246,13 @@ fn short(g: &State) -> bool {
     g.ty.is_some_and(|ty| g.ready.iter().filter(|r| r.0 == ty).count() < wanted()) && g.denied.is_none_or(|t| t.elapsed() >= COOL)
 }
 
+fn block_short(g: &State) -> bool {
+    g.block_ty.is_some() && g.block.is_none() && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+}
+
 /// Wakes the thread if there is something for it, starting it the first time.
 fn ask(g: &mut State) {
-    if g.back.is_empty() && g.staging == 0 && !short(g) {
+    if g.back.is_empty() && g.staging == 0 && !short(g) && !block_short(g) {
         return;
     }
     if !g.helper {
@@ -224,7 +270,8 @@ fn helper() {
         let back = std::mem::take(&mut g.back);
         let staging = std::mem::take(&mut g.staging);
         let ty = g.ty.filter(|_| short(&g));
-        if back.is_empty() && staging == 0 && ty.is_none() {
+        let block_ty = g.block_ty.filter(|_| block_short(&g));
+        if back.is_empty() && staging == 0 && ty.is_none() && block_ty.is_none() {
             WAKE.wait(&mut g);
             continue;
         }
@@ -260,7 +307,27 @@ fn helper() {
             COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
             m
         });
+        let block = block_ty.map(|ty| {
+            let t0 = std::time::Instant::now();
+            let m = ctx().system_alloc(1 << ty, MIRROR_BLOCK, true);
+            COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+            m
+        });
         g = STATE.lock();
+        match block {
+            Some(Some((memory, ty))) => {
+                let now = gvk::SYSTEM_STATS[0].fetch_add(MIRROR_BLOCK, Relaxed) + MIRROR_BLOCK;
+                gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
+                gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
+                g.block = Some((ty, memory));
+                (g.denied, g.bare) = (None, None);
+            }
+            Some(None) => {
+                COUNTS[5].fetch_add(1, Relaxed);
+                g.denied = Some(std::time::Instant::now());
+            }
+            None => {}
+        }
         match made {
             Some(Some((memory, ty))) => {
                 let now = gvk::SYSTEM_STATS[0].fetch_add(PIECE, Relaxed) + PIECE;
@@ -288,8 +355,8 @@ pub(super) fn status() -> String {
     }
     let used: u64 = g.pieces.iter().flatten().map(|s| s.used).sum();
     format!(
-        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; staging buffers made ahead {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more",
-        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(5), c(6) as f64 / 1e6, c(8), c(7), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed)
+        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; staging buffers made ahead {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; the mirror's blocks taken ready {}, none ready for {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more",
+        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(5), c(6) as f64 / 1e6, c(8), c(7), c(9), c(10), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed)
     )
 }
 
@@ -300,7 +367,7 @@ mod tests {
 
     fn with(ready: &[(u32, u64)]) -> State {
         let ready = ready.iter().map(|&(ty, m)| (ty, vk::DeviceMemory::from_raw(m))).collect();
-        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None }
+        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None }
     }
 
     #[test]
