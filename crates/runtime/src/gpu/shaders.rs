@@ -6358,6 +6358,33 @@ pub fn describe_read_owners(p: &Prepared) -> String {
     format!("reads by owner: {}", by.iter().map(|(t, n)| format!("{t} {n}")).collect::<Vec<_>>().join(", "))
 }
 
+/// How image table `i` of a prepared stage was bound, and the offsets its entries lie at (as the
+/// program's loads have them) where a list says: listed whole, picked by the draw's records,
+/// picked by records a branch bounds plus a base (`BufLoad::by_branch`), learned from what the
+/// program was seen to read, or in order from the table's start.
+fn table_kind(p: &Prepared, i: usize) -> String {
+    let plan = &p.tr.plan;
+    let by_branch = plan.resources[i].table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch());
+    let offsets = |at: u32| -> Vec<String> { p.sgpr_data.get(at as usize..).unwrap_or(&[]).iter().take(translate::IMAGE_TABLE_LEN as usize).take_while(|&&o| o != u32::MAX).map(|o| format!("{o:#x}")).collect() };
+    // (The learning a list was written for: by the data's length, `learn_dwords`.)
+    let base = translate::sgpr_data_dwords(plan) as usize;
+    let learn = [translate::Learn::Tables, translate::Learn::Pools].into_iter().find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
+    if let Some(at) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| translate::learn_info_offset(plan, i, l)) {
+        let number = p.sgpr_data.get((at + translate::IMAGE_TABLE_LEN) as usize).copied().unwrap_or(0);
+        let kind = match (number, by_branch) {
+            (0, true) => "picked by bounded records and a base",
+            (0, false) => "listed whole",
+            _ => "learned",
+        };
+        return format!("{kind} (exact) at [{}]", offsets(at).join(" "));
+    }
+    match translate::pick_info_offset(plan, i).filter(|_| plan.resources[i].table.is_some_and(|pc| plan.table_picks.contains_key(&pc))) {
+        Some(at) => format!("picked by records at [{}]", offsets(at).join(" ")),
+        None if by_branch => "bounded records not picked (tune pick_base 0, or learning off): in order".to_string(),
+        None => "in order".to_string(),
+    }
+}
+
 pub fn describe_resources(p: &Prepared) -> Vec<String> {
     p.resources
         .iter()
@@ -6374,7 +6401,7 @@ pub fn describe_resources(p: &Prepared) -> Vec<String> {
                 Resolved::Global(a, n) => format!("{i}: global {a:#x}{} {rw}", n.map(|n| format!("+{n:#x}")).unwrap_or_default()),
                 Resolved::ImageTable(e) => {
                     let list: Vec<String> = e.iter().enumerate().filter_map(|(k, t)| t.map(|t| format!("{k}:{:#x} {}x{}x{} f{}", t.base, t.width, t.height, t.depth, t.format))).collect();
-                    format!("{i}: image table of {} entries {rw} [{}]", e.len(), list.join(", "))
+                    format!("{i}: image table of {} entries {rw}, {} [{}]", e.len(), table_kind(p, i), list.join(", "))
                 }
                 Resolved::Image(t) => format!(
                     "{i}: T# {:#x} format {} {}x{}x{} type {} sw_mode {} levels {}..{} base_array {} dst_sel {:#x} {rw} [{}]",
