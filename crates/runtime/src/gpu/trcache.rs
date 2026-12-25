@@ -511,24 +511,24 @@ fn last_used(store: &std::path::Path) -> std::time::SystemTime {
 }
 
 /// Written in a store once the pass over the newest other store's lists is through
-/// (`old_list_missing`): until then that store is not pruned.
+/// (`old_list`): until then that store is not pruned.
 const OLD_DONE: &str = "old-list.done";
 
 /// (plan key, spec hash) of each translation the newest store of another translator version
-/// loaded in its runs (its load lists, the newest first, in order) that this store lacks: what
-/// the version before an update used, made again ahead (`precompile::old_list_ahead`). Empty once
-/// that pass was through (`old_list_done`).
-pub fn old_list_missing() -> Vec<(u64, u64)> {
+/// loaded in its runs (its load lists, the newest first, in order), with `missing_only` those
+/// this store lacks: what the version before an update used, made again ahead
+/// (`precompile::old_list_ahead`). Empty once that pass was through (`old_list_done`).
+pub fn old_list(missing_only: bool) -> Vec<(u64, u64)> {
     let Some(own) = DIR.get() else { return Vec::new() };
     if own.join(OLD_DONE).exists() {
         return Vec::new();
     }
     let Some(base) = own.parent() else { return Vec::new() };
     let newest = std::fs::read_dir(base).ok().and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).max_by_key(|p| last_used(p)));
-    newest.map_or_else(Vec::new, |old| missing_in(&old, |k, s| path(k, s).is_some_and(|p| p.exists())))
+    newest.map_or_else(Vec::new, |old| missing_in(&old, |k, s| missing_only && path(k, s).is_some_and(|p| p.exists())))
 }
 
-/// `old_list_missing` of the store `old`, `have` saying what this one holds. Names that are not
+/// `old_list` of the store `old`, `have` saying what this one holds. Names that are not
 /// a store file's are passed.
 fn missing_in(old: &std::path::Path, have: impl Fn(u64, u64) -> bool) -> Vec<(u64, u64)> {
     let mut seen = std::collections::HashSet::new();
@@ -561,6 +561,8 @@ fn the_old_lists_name_what_this_store_lacks_once_in_order() {
     std::fs::write(d.join("order.1"), format!("{}\nforeign-zz.tr\n{}\n", n(5, 6), n(3, 4))).unwrap();
     // (This store holds 3/4 already.)
     assert_eq!(missing_in(&d, |k, s| (k, s) == (3, 4)), vec![(1, 2), (5, 6)]);
+    // (For the pipelines all of them, whether their translations are here or not.)
+    assert_eq!(missing_in(&d, |_, _| false), vec![(1, 2), (3, 4), (5, 6)]);
     assert!(missing_in(&d.join("none"), |_, _| false).is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -577,7 +579,7 @@ fn prune_others(base: &std::path::Path, own: &std::path::Path, budget: u64) -> (
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p != own).map(|p| (last_used(&p), p)).collect())
         .unwrap_or_default();
     others.sort_by(|a, b| b.cmp(a));
-    // (The newest stays while its lists are being made again here, `old_list_missing`.)
+    // (The newest stays while its lists are being made again here, `old_list`.)
     let hold = if own.join(OLD_DONE).exists() { None } else { others.first().map(|o| o.1.clone()) };
     let (mut kept, mut removed, mut bytes) = (0, 0, 0u64);
     for (_, store) in others {

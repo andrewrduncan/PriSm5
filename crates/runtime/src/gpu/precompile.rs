@@ -301,16 +301,19 @@ fn live_jobs() -> Vec<(u32, Job)> {
     let mut jobs: Vec<(u32, Job)> = by_hash.iter().map(|(&h, &r)| (r, Job::Code(h))).collect();
     // After an update the pipeline store has none of them: the programs the version before
     // loaded, by their place in its lists (`old_list_ahead`).
+    // (One job a program: a present pipeline is passed by the job itself.)
     let old = old_ranks();
     if !old.is_empty() {
+        let mut queued: std::collections::HashSet<u64> = by_hash.keys().copied().collect();
         for (h, _, spec) in exact_work() {
             if let Some(&r) = old.get(&super::shaders::stored_keys(h, &spec)) {
-                if !by_hash.contains_key(&h) && jobs.iter().all(|j| !matches!(j.1, Job::Code(c) if c == h)) {
+                if queued.insert(h) {
                     jobs.push((OLD_RANK | r, Job::Code(h)));
                 }
             }
         }
     }
+    OLD[5].store(jobs.iter().filter(|j| j.0 & OLD_RANK != 0).count() as u64, Ordering::Relaxed);
     let codes: std::collections::HashSet<u64> = CODES.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
     let recipes: Vec<(usize, GfxRecipe)> = gfx_learned(|g| g.recipes.iter().enumerate().filter(|(_, (_, r))| codes.contains(&r.vs) && (r.ps == 0 || codes.contains(&r.ps))).map(|(i, (_, r))| (i, r.clone())).collect());
     let rects = std::env::var("DS_PIPE_AHEAD").ok().as_deref() == Some("2");
@@ -325,7 +328,7 @@ fn live_jobs() -> Vec<(u32, Job)> {
             continue;
         }
         let Some((vs, ps)) = gfx_specs(&r, 0, 0) else { continue };
-        let keys = (super::shaders::key_for_spec(r.vs, &vs), ps.map_or(0, |p| super::shaders::key_for_spec(r.ps, &p)));
+        let keys = (super::shaders::key_for_spec(r.vs, &vs), ps.as_ref().map_or(0, |p| super::shaders::key_for_spec(r.ps, p)));
         if let Some(rank) = super::exec::gfx_ahead_rank(keys.0, keys.1, &r.state) {
             jobs.push((rank, Job::Gfx(i)));
         } else if let Some(&o) = [Some((r.vs, &vs)), ps.as_ref().map(|p| (r.ps, p))].into_iter().flatten().filter_map(|(h, s)| old.get(&super::shaders::stored_keys(h, s))).min() {
@@ -430,29 +433,63 @@ use super::shaders::PrebuildTranslation;
 /// Jobs of `live_jobs` from the old lists (`old_list_ahead`): this bit set, their place below.
 const OLD_RANK: u32 = 1 << 28;
 
-/// The old lists' missing translations by their place in them (`trcache::old_list_missing`),
-/// once; empty without the setting or an update.
+/// Every translation the old lists name, by its place in them (`trcache::old_list`), once:
+/// pipelines are ranked from these whether their translations are there yet or not (a pass cut
+/// short after its translations still makes them at the next start). Empty without the setting,
+/// without an update, or once both parts were through.
 fn old_ranks() -> &'static HashMap<(u64, u64), u32> {
     static R: std::sync::OnceLock<HashMap<(u64, u64), u32>> = std::sync::OnceLock::new();
     R.get_or_init(|| {
         if !super::tune::old_list_ahead() {
             return HashMap::new();
         }
-        super::trcache::old_list_missing().into_iter().enumerate().map(|(i, k)| (k, (i as u32).min(OLD_RANK - 1))).collect()
+        super::trcache::old_list(false).into_iter().enumerate().map(|(i, k)| (k, (i as u32).min(OLD_RANK - 1))).collect()
     })
 }
 
-/// [listed, translated, already there, no code or spec kept, refused, pipelines' jobs queued,
-/// ms, steps back].
-static OLD: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// [listed missing, translated, already there, no code or spec kept, refused, pipelines' jobs
+/// queued, ms, ms stood back while the title waited, pipelines' jobs done, translations through].
+static OLD: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// Waits while the title waits: a draw for a translation or a pipeline, or a file read, in the
-/// last half second (work done ahead never costs a frame of play).
+/// Waits while the title waits (`hitch::title_waited_within`: a draw for a translation or a
+/// pipeline, or a title thread for a file submission, 2 ms or more, in the last half second):
+/// work done ahead never costs a frame of play.
 fn old_pace() {
-    use super::hitch::{waited_within, Kind};
-    while [Kind::Translate, Kind::Pipeline, Kind::File].into_iter().any(|k| waited_within(k, 500_000)) {
-        OLD[7].fetch_add(1, Ordering::Relaxed);
+    while super::hitch::title_waited_within(500_000) {
+        OLD[7].fetch_add(100, Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Whether both parts are through: the translations, and every pipelines' job queued.
+fn parts_through(translations: bool, jobs_done: u64, jobs: u64) -> bool {
+    translations && jobs_done >= jobs
+}
+
+#[cfg(test)]
+#[test]
+fn the_old_lists_are_done_only_with_their_pipelines() {
+    // (Translations through, pipelines not: the next start ranks them again.)
+    assert!(!parts_through(true, 3, 5));
+    assert!(!parts_through(false, 5, 5));
+    assert!(parts_through(true, 5, 5));
+    assert!(parts_through(true, 0, 0));
+}
+
+/// One of the old lists' pipelines' jobs done; the parts through, the other store may go.
+fn old_job_done() {
+    OLD[8].fetch_add(1, Ordering::Relaxed);
+    old_maybe_done();
+}
+
+/// Writes the done marker once the translations and every pipelines' job queued are through.
+fn old_maybe_done() {
+    if parts_through(OLD[9].load(Ordering::Acquire) != 0, OLD[8].load(Ordering::Relaxed), OLD[5].load(Ordering::Relaxed)) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            super::trcache::old_list_done();
+            crate::info!("{}", old_line());
+        });
     }
 }
 
@@ -471,11 +508,8 @@ pub fn old_list_ahead() {
         return;
     }
     let _ = std::thread::Builder::new().name("gpu-old-list".into()).spawn(|| {
-        let list: Vec<(u64, u64)> = {
-            let mut v: Vec<_> = old_ranks().iter().map(|(&k, &r)| (r, k)).collect();
-            v.sort_unstable();
-            v.into_iter().map(|(_, k)| k).collect()
-        };
+        super::hitch::working_ahead();
+        let list = super::trcache::old_list(true);
         if list.is_empty() {
             return;
         }
@@ -490,6 +524,7 @@ pub fn old_list_ahead() {
         std::thread::scope(|sc| {
             for _ in 0..threads {
                 sc.spawn(|| {
+                    super::hitch::working_ahead();
                     lower();
                     while let Some(k) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
                         old_pace();
@@ -510,20 +545,23 @@ pub fn old_list_ahead() {
         });
         OLD[6].store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
         // (A store write that failed: the next start goes on.)
-        if !failed.load(Ordering::Relaxed) {
-            super::trcache::old_list_done();
+        if failed.load(Ordering::Relaxed) {
+            crate::info!("{}", old_line());
+            return;
         }
-        crate::info!("{}", old_line());
+        OLD[9].store(1, Ordering::Release);
+        old_maybe_done();
     });
 }
 
 /// The pass's line (log at its end, status).
 fn old_line() -> String {
-    let [n, made, there, no_code, refused, _, ms, back] = OLD.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let [n, made, there, no_code, refused, jobs, ms, back, done, _] = OLD.each_ref().map(|x| x.load(Ordering::Relaxed));
     let played = super::hitch::flipped();
     format!(
-        "gpu: after an update: {n} translations the version before loaded: {made} made again, {there} there already (a draw's or earlier), skipped {no_code} (no code or spec kept) and {refused} (no longer translate), in {:.1} s, {} the first picture; stepped back {back} times while the title waited (`old_list_ahead`)",
+        "gpu: after an update: {n} translations the version before loaded: {made} made again, {there} there already (a draw's or earlier), skipped {no_code} (no code or spec kept) and {refused} (no longer translate), in {:.1} s, {} the first picture; pipelines' jobs {done} of {jobs} done; stood back {:.1} s while the title waited (`old_list_ahead`)",
         ms as f64 / 1000.0,
+        back as f64 / 1000.0,
         if played { "after" } else { "before" }
     )
 }
@@ -1293,6 +1331,7 @@ fn worker() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     static EARLY_ONCE: std::sync::Once = std::sync::Once::new();
+    super::hitch::working_ahead();
     EARLY_ONCE.call_once(early);
     loop {
         // Looking at a created object is cheap (its code hash), making a
@@ -1318,7 +1357,8 @@ fn worker() {
             classify(a);
             continue;
         }
-        if matches!(job, Some((r, _)) if r & OLD_RANK != 0) {
+        let old_job = matches!(job, Some((r, _)) if r & OLD_RANK != 0);
+        if old_job {
             old_pace();
         }
         // (Jobs queued at the session's start make the store's binaries
@@ -1339,6 +1379,9 @@ fn worker() {
             }
             Some((_, Job::Code(h))) => run_code(h),
             Some((r, Job::Gfx(i))) => run_gfx(i, r & STARTUP == 0),
+        }
+        if old_job {
+            old_job_done();
         }
         lower();
     }
