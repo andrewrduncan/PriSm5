@@ -16311,7 +16311,8 @@ impl Images {
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
                 {
-                    let e = &mut *OVER_NOTES.lock().entry(k.base).or_default();
+                    let mut notes = OVER_NOTES.lock();
+                    let e = notes.entry(k.base).or_default();
                     *e = (e.0 + 1, MARK_TICK.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1, hold_class() as u8);
                 }
             }
