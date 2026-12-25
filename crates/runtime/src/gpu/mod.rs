@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 268] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -319,6 +319,7 @@ pub mod tune {
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -603,6 +604,19 @@ pub mod tune {
     #[inline]
     pub fn fill_formats() -> u64 {
         get(FILL_FORMATS)
+    }
+
+    /// Images read compressed whose DCC keys all say "the block's colour is its first texel"
+    /// (GFX9-10.3 key 0x10, Mesa's GFX9_DCC_CLEAR_SINGLE) and whose block origins a recognised
+    /// pass stored one element into (`verify::block_origin_fill`): 1, such an image is cleared
+    /// to that element where the pass runs, its overwrite mark taken (no reload of the pass's
+    /// bytes, which show one texel a block: `Images::single_colour`); 0: the pass's writes reload
+    /// the image as before; 2: as 0, each such pass logged with the clear it would be (once per
+    /// image and colour). The status line counts them, the refusals, and 0x10 keys of images
+    /// read with no such pass.
+    #[inline]
+    pub fn single_clears() -> u64 {
+        get(SINGLE_CLEARS)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -902,6 +916,7 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const CLEAR_OUTSIDE: usize = 265;
     const FILL_FORMATS: usize = 266;
+    const SINGLE_CLEARS: usize = 267;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1510,6 +1525,7 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
+        assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
 
     #[cfg(test)]
