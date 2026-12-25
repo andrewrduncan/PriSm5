@@ -114,6 +114,11 @@ struct Ready {
     /// This run's loads found in each list, and how often the list was changed.
     votes: [u32; ORDER_FILES.len()],
     changes: u32,
+    /// `tune store_ahead`: files being decoded for a run's programs (`want`), those a load waits
+    /// for, and those decoded so (to count the ones taken).
+    flight: std::collections::HashSet<String>,
+    waiting: std::collections::HashSet<String>,
+    wanted: std::collections::HashSet<String>,
 }
 
 /// The lists of loads kept in a store's directory: the last run's, and those of up to two
@@ -373,8 +378,23 @@ fn a_standing_disk_does_not_hold_a_load() {
 /// was decoded ahead.
 fn take_ahead(name: &str) -> Option<Output> {
     note_order(name);
-    let mut r = READY.lock();
-    let r = r.as_mut()?;
+    let mut g = READY.lock();
+    // (Being decoded for its run, `want`: waited for, a few ms at most, not decoded twice.)
+    if g.as_ref().is_some_and(|r| !r.map.contains_key(name) && r.flight.contains(name)) {
+        let t = std::time::Instant::now();
+        if let Some(r) = g.as_mut() {
+            r.waiting.insert(name.to_string());
+        }
+        while g.as_ref().is_some_and(|r| r.flight.contains(name)) && t.elapsed() < std::time::Duration::from_millis(40) {
+            TAKEN.wait_for(&mut g, std::time::Duration::from_millis(2));
+        }
+        if let Some(r) = g.as_mut() {
+            r.waiting.remove(name);
+        }
+        WANT_STATS[4].fetch_add(1, Ordering::Relaxed);
+        WANT_STATS[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let r = g.as_mut()?;
     r.used.insert(name.to_string());
     // (Which kept list this run follows: the one its loads are in. Another than the one being
     // decoded, clearly so: that one from its start, and what was decoded goes. cw6,
@@ -401,8 +421,208 @@ fn take_ahead(name: &str) -> Option<Output> {
     }
     let out = r.map.remove(name)?;
     r.bytes = r.bytes.saturating_sub(out.spirv.len() * 4);
+    if r.wanted.remove(name) {
+        WANT_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
     TAKEN.notify_all();
     Some(out)
+}
+
+/// `tune store_ahead`: [programs asked for, programs with files in the store, files decoded for
+/// them, of those taken by a load, loads that waited for one being decoded, their wait ns].
+pub static WANT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// [loads decoded on the thread that needed them, their ns, loads taken decoded (waits included),
+/// their ns, re-analyses after a load (`shaders::translate_now`), their ns, `note_shapes` ns
+/// before every translation] (always counted: what a program loaded from the store costs, and
+/// where; the pipelines: `exec::PIPES_NS`).
+pub static LOAD_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The programs a run's chunks will meet, asked for at its start (`tune store_ahead`), and
+/// those asked before (by address: once a session).
+struct Want {
+    addrs: std::collections::VecDeque<u64>,
+    asked: std::collections::HashSet<u64>,
+}
+static WANT: Mutex<Option<Want>> = Mutex::new(None);
+static WANTED: Condvar = Condvar::new();
+/// The store's files by program (the plan key's low 48 bits: code hash and plan mode; the high
+/// bits hold the user data layout), used last first, made at the first `want`, kept with each
+/// file stored.
+static BY_PROGRAM: Mutex<Option<std::collections::HashMap<u64, Vec<String>>>> = Mutex::new(None);
+const PROGRAM_BITS: u64 = (1 << 48) - 1;
+/// The files decoded for one program: those it used last (a program has a file for each spec
+/// it met; one or two in a scene).
+const WANT_FILES: usize = 4;
+/// The threads that decode them, in parallel (one worker met 30 loads one after another in
+/// NBA's 471 ms frame, 3-6 ms each).
+const WANT_THREADS: usize = 4;
+
+/// The programs at `addrs` (in the order a run meets them) asked for: their files in the store
+/// decoded ahead by `WANT_THREADS` threads into the decoded map `take_ahead` serves, unless this
+/// run had them already. For the command processor planning a run: no file and no hash here.
+pub fn want(addrs: impl IntoIterator<Item = u64>) {
+    if preload_mb() == 0 || DIR.get().is_none() {
+        return;
+    }
+    let mut g = WANT.lock();
+    let first = g.is_none();
+    let w = g.get_or_insert_with(|| Want { addrs: Default::default(), asked: Default::default() });
+    let mut n = 0;
+    let mut last = 0;
+    for a in addrs {
+        if a != 0 && a != last && w.asked.insert(a) {
+            w.addrs.push_back(a);
+            n += 1;
+        }
+        last = a;
+    }
+    drop(g);
+    if first {
+        for t in 0..WANT_THREADS {
+            let _ = std::thread::Builder::new().name(format!("trcache-want-{t}")).spawn(want_thread);
+        }
+    }
+    if n > 0 {
+        WANT_STATS[0].fetch_add(n, Ordering::Relaxed);
+        WANTED.notify_all();
+    }
+}
+
+fn want_thread() {
+    loop {
+        let a = {
+            let mut g = WANT.lock();
+            loop {
+                if let Some(a) = g.as_mut().and_then(|w| w.addrs.pop_front()) {
+                    break a;
+                }
+                WANTED.wait(&mut g);
+            }
+        };
+        let Ok(h) = super::shaders::program_hash_uncached(a) else { continue };
+        let names = files_of(h);
+        if !names.is_empty() {
+            WANT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        for name in names {
+            decode_wanted(name);
+        }
+    }
+}
+
+/// The store's files of the program with code hash `h` (`BY_PROGRAM`).
+fn files_of(h: u64) -> Vec<String> {
+    let mut g = BY_PROGRAM.lock();
+    let m = g.get_or_insert_with(|| {
+        let files = DIR.get().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flat_map(|rd| rd.flatten()).filter_map(|e| {
+            let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            Some((e.file_name().into_string().ok()?, t))
+        });
+        by_program(files, own_name)
+    });
+    let mut v = m.get(&((h ^ super::shaders::plan_mode(h)) & PROGRAM_BITS)).cloned().unwrap_or_default();
+    v.truncate(WANT_FILES);
+    v
+}
+
+/// Files (name, last used) by program, used last first: those of this run's kind only (a file
+/// made with other device settings has its suffixes, `path`; `own` gives the name of keys).
+fn by_program(files: impl Iterator<Item = (String, std::time::SystemTime)>, own: impl Fn(u64, u64) -> Option<String>) -> std::collections::HashMap<u64, Vec<String>> {
+    let mut m: std::collections::HashMap<u64, Vec<(std::time::SystemTime, String)>> = Default::default();
+    for (name, t) in files {
+        if let Some((plan_key, _)) = keys_of(&name).filter(|&(p, h)| own(p, h).as_deref() == Some(name.as_str())) {
+            m.entry(plan_key & PROGRAM_BITS).or_default().push((t, name));
+        }
+    }
+    m.into_iter()
+        .map(|(k, mut v)| {
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            (k, v.into_iter().map(|(_, n)| n).collect())
+        })
+        .collect()
+}
+
+#[test]
+fn a_programs_files_are_its_own_kind_newest_first() {
+    let t = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+    let own = |p: u64, h: u64| Some(format!("{p:016x}-{h:016x}-nf3.tr"));
+    // (Program 0x1234 with two user data layouts, high bits; another program; a file of other device settings.)
+    let files = [
+        ("0000000000001234-00000000000000aa-nf3.tr", 5),
+        ("0001000000001234-00000000000000bb-nf3.tr", 9),
+        ("0000000000001234-00000000000000cc.tr", 20),
+        ("0000000000005678-00000000000000dd-nf3.tr", 1),
+        ("order.lst", 30),
+    ];
+    let m = by_program(files.iter().map(|&(n, s)| (n.to_string(), t(s))), own);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[&0x1234], ["0001000000001234-00000000000000bb-nf3.tr", "0000000000001234-00000000000000aa-nf3.tr"]);
+    assert_eq!(m[&0x5678].len(), 1);
+}
+
+/// A file stored this run, kept in `BY_PROGRAM` (once made) as the program's newest.
+fn note_stored(plan_key: u64, spec_hash: u64) {
+    if let Some(m) = BY_PROGRAM.lock().as_mut() {
+        let Some(name) = own_name(plan_key, spec_hash) else { return };
+        let v = m.entry(plan_key & PROGRAM_BITS).or_default();
+        if !v.contains(&name) {
+            v.insert(0, name);
+        }
+    }
+}
+
+/// The figures of what a program loaded from the store cost (`LOAD_SPLIT`) and of the loads
+/// asked for at a run's start (`tune store_ahead`, `WANT_STATS`).
+pub fn load_split_line() -> String {
+    if DIR.get().is_none() {
+        return String::new();
+    }
+    let l: Vec<u64> = LOAD_SPLIT.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let w: Vec<u64> = WANT_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let each = |n: u64, ns: u64| ns as f64 / n.max(1) as f64 / 1000.0;
+    let (pn, pns) = (super::exec::PIPES_CREATED.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>(), super::exec::PIPES_NS.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>());
+    let ahead = if super::tune::store_ahead() == 0 {
+        String::new()
+    } else {
+        format!(
+            "; asked at a run's start: {} programs, {} with files, {} files decoded, {} of them taken; {} loads waited for one ({:.0} us each)",
+            w[0], w[1], w[2], w[3], w[4], each(w[4], w[5])
+        )
+    };
+    format!(
+        "    store loads: {} decoded where needed ({:.0} us each), {} taken decoded ({:.0} us each), {} re-analysed after loading ({:.0} us each); shapes noted {:.0} ms in all; pipelines {} ({:.0} us each){ahead}\n",
+        l[0], each(l[0], l[1]), l[2], each(l[2], l[3]), l[4], each(l[4], l[5]), l[6] as f64 / 1e6, pn, each(pn, pns)
+    )
+}
+
+/// One file decoded for `want`, unless this run loaded it, has it decoded, or decodes it.
+fn decode_wanted(name: String) {
+    {
+        let mut g = READY.lock();
+        let Some(r) = g.as_mut() else { return };
+        // (Room: decoded files wait to be taken, past the read-ahead's budget by 64 MiB at most.)
+        if r.bytes >= (preload_mb() + 64) << 20 || r.used.contains(&name) || r.map.contains_key(&name) || !r.flight.insert(name.clone()) {
+            return;
+        }
+    }
+    let out = (|| {
+        let (plan_key, spec_hash) = keys_of(&name)?;
+        let z = read_file(&DIR.get()?.join(&name)).ok()?;
+        miniz_oxide::inflate::decompress_to_vec(&z).ok().and_then(|b| decode(&b, plan_key, spec_hash))
+    })();
+    let mut g = READY.lock();
+    let Some(r) = g.as_mut() else { return };
+    r.flight.remove(&name);
+    if let Some(out) = out {
+        // (One loaded meanwhile is not kept, unless a load waits for it.)
+        if !r.used.contains(&name) || r.waiting.contains(&name) {
+            r.bytes += out.spirv.len() * 4;
+            r.wanted.insert(name.clone());
+            r.map.insert(name, out);
+            WANT_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    TAKEN.notify_all();
 }
 
 /// Whether a load or the decoding ahead has had the store file `p` already (the read-ahead
@@ -701,6 +921,11 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{native}{high}{h16}{nm}{ptc}.tr")))
 }
 
+/// The file name `path` gives.
+fn own_name(plan_key: u64, spec_hash: u64) -> Option<String> {
+    path(plan_key, spec_hash)?.file_name()?.to_str().map(str::to_string)
+}
+
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.
 pub fn verify() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -712,9 +937,12 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
     let p = path(plan_key, spec_hash)?;
     let t = std::time::Instant::now();
     if let Some(out) = p.file_name().and_then(|n| n.to_str()).and_then(take_ahead) {
+        let ns = t.elapsed().as_nanos() as u64;
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        STATS[1].fetch_add(ns, Ordering::Relaxed);
         DECODED[1].fetch_add(1, Ordering::Relaxed);
+        LOAD_SPLIT[2].fetch_add(1, Ordering::Relaxed);
+        LOAD_SPLIT[3].fetch_add(ns, Ordering::Relaxed);
         return Some(out);
     }
     let Ok(z) = read_file(&p) else {
@@ -729,6 +957,8 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
         STATS[1].fetch_add(ns, Ordering::Relaxed);
         STATS[8].fetch_add(read, Ordering::Relaxed);
         STATS[9].fetch_add((ns > 5_000_000) as u64, Ordering::Relaxed);
+        LOAD_SPLIT[0].fetch_add(1, Ordering::Relaxed);
+        LOAD_SPLIT[1].fetch_add(ns, Ordering::Relaxed);
     } else {
         STATS[5].fetch_add(1, Ordering::Relaxed);
     }
@@ -758,6 +988,7 @@ pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
         let _ = std::thread::Builder::new().name("trcache-write".into()).spawn(writer);
     });
     let bytes = encode(out, plan_key, spec_hash);
+    note_stored(plan_key, spec_hash);
     PENDING.fetch_add(1, Ordering::Release);
     QUEUE.lock().push((p, bytes));
     QUEUED.notify_one();
