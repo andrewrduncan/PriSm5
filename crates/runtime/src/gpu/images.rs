@@ -16818,7 +16818,7 @@ impl Images {
                 let (again, gone) = (over_notes(k.base) != r.notes, self.map.get(k).is_some_and(|i| i.image == r.image && !i.overwritten));
                 for (c, hit) in RELOAD_RACES[1..].iter().zip([again, gone]) {
                     if hit && c.fetch_add(1, Relaxed) < 20 {
-                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { mark_taken_by(k) } else { "covered by another write since the reload was listed" });
+                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { mark_taken_by(k) } else { "covered by another write since the reload was listed".to_string() });
                     }
                 }
             }
