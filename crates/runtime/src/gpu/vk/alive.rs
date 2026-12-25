@@ -127,7 +127,8 @@ impl State {
     /// alone, and is no longer the old pool's (a reset of that one leaves it alone).
     fn allocated(&mut self, pool: u64, cbs: &[u64]) {
         for (p, of) in self.pools.iter_mut().filter(|(p, _)| **p != pool) {
-            let gone: Vec<u64> = of.extract_if(.., |c| cbs.contains(c)).collect();
+            let (gone, kept): (Vec<u64>, Vec<u64>) = of.iter().partition(|c| cbs.contains(c));
+            *of = kept;
             self.former.entry(*p).or_default().extend(gone);
         }
         self.pools.entry(pool).or_default().retain(|c| !cbs.contains(c));
