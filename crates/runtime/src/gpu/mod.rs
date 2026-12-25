@@ -294,7 +294,7 @@ pub mod tune {
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -862,8 +862,9 @@ pub mod tune {
     }
 
     /// Runs for the parallel workers begin at a multi-draw packet too (1; `Cp::begins_run`), and
-    /// their length and shares are their draws, not their packets (2). 0, as before: a run begins
-    /// at the next plain draw or dispatch. Off until measured.
+    /// their length and shares are their draws, not their packets (2, the default since
+    /// 2026-12-25: a hall of 6,700 draws, many in multi-draws of ten: 140.5 to 121.8 ms a frame).
+    /// 0, as before: a run begins at the next plain draw or dispatch.
     #[inline]
     pub fn run_multi_start() -> u64 {
         get(RUN_MULTI_START)
