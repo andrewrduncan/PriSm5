@@ -673,8 +673,9 @@ pub fn holes_line() -> String {
     let f: Vec<String> = ["under 25 %", "to 50", "to 75", "over"].iter().zip(fill).map(|(n, (c, b))| format!("{n} {c} ({} MiB free)", b >> 20)).collect();
     let w: Vec<String> = names.iter().zip(&WANTED).map(|(n, c)| format!("{n} {}/{}/{}", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed))).collect();
     format!(
-        "      spare slabs given back while the card was nearly full {}; free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
+        "      spare slabs while the card was nearly full: {} given back, {} not asked for; free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
         SPARE_BACK.load(Relaxed),
+        SPARE_SKIPPED.load(Relaxed),
         h.join(", "),
         f.join(", "),
         w.join(", ")
@@ -689,6 +690,11 @@ fn placed(i: usize, memory: ash::vk::DeviceMemory, at: u64, size: u64) -> Mem {
 
 /// Asks the helper for a spare slab of memory type `ty` (none yet).
 fn want_spare(g: &mut State, ty: u32) {
+    // (Not while the card is nearly full: `nearly_full` would only give it back.)
+    if FULL.load(Relaxed) {
+        SPARE_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
     if g.spare.iter().any(|s| s.0 == ty) || g.wanted.contains(&ty) {
         return;
     }
@@ -771,11 +777,19 @@ static SPARE_BACK: AtomicU64 = AtomicU64::new(0);
 /// How long a spare slab stays while the card is nearly full.
 const SPARE_MS: u64 = 4_000;
 
-/// Gives the spare slabs back to the driver, the last of them put by `SPARE_MS` ago or more: the
-/// card is nearly full (`images::maybe_evict`), and a slab nobody uses is room for whatever else
-/// asks for some. The next slab is then allocated by the thread that needs it.
-pub fn give_back_spare() {
-    if !on() || clock_ms() < SPARE_AT.load(Relaxed) + SPARE_MS {
+/// Whether the card was nearly full at the last check (`nearly_full`); the times no spare slab was
+/// asked for because of it.
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPARE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Told at each check of the image cache whether the card is nearly full (`images::maybe_evict`).
+/// While it is, no spare slab is allocated, and those there are go back to the driver, the last of
+/// them put by `SPARE_MS` ago or more: a slab nobody uses is room for whatever else asks for some.
+/// The next slab is then allocated by the thread that needs it. Always so, no switch: the status
+/// counts both.
+pub fn nearly_full(full: bool) {
+    FULL.store(full, Relaxed);
+    if !full || !on() || clock_ms() < SPARE_AT.load(Relaxed) + SPARE_MS {
         return;
     }
     let out = std::mem::take(&mut STATE.lock().spare);
@@ -945,4 +959,15 @@ mod tests {
         assert_eq!(s.carve(4096, 4096), Some(4096));
         assert_eq!(s.free, vec![]);
     }
+}
+
+#[test]
+fn a_nearly_full_card_asks_for_no_spare_slab() {
+    let mut g = State { slabs: Vec::new(), spare: Vec::new(), wanted: Vec::new(), helper: true, failed: 0 };
+    FULL.store(true, Relaxed);
+    want_spare(&mut g, 3);
+    assert!(g.wanted.is_empty(), "nearly full: none asked for");
+    FULL.store(false, Relaxed);
+    want_spare(&mut g, 3);
+    assert_eq!(g.wanted, vec![3], "room again: asked for as before");
 }

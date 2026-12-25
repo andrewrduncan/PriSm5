@@ -661,8 +661,9 @@ pub trait GpuBackend: super::Backend {
     }
     /// Gives kept image memory back: what nothing took for a while, or `all` of it.
     fn trim_image_memory(_excess: u64) {}
-    /// Gives image memory allocated ahead and not in use for a while back to the driver.
-    fn give_back_spare() {}
+    /// Whether the card is nearly full: then no image memory is allocated ahead, and what is not in
+    /// use for a while goes back to the driver.
+    fn image_memory_ahead(_full: bool) {}
     /// `n` textures moved back from system memory (statistics).
     fn note_promoted(n: u64);
     /// Allocation health counters.

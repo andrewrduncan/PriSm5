@@ -516,8 +516,8 @@ pub fn refusal_answered() -> bool {
 pub fn keeps_image_memory() -> bool {
     G::keeps_image_memory()
 }
-pub fn give_back_spare() {
-    G::give_back_spare()
+pub fn image_memory_ahead(full: bool) {
+    G::image_memory_ahead(full)
 }
 pub fn trim_image_memory(excess: u64) {
     G::trim_image_memory(excess)

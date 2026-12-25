@@ -5527,9 +5527,7 @@ pub fn maybe_evict() {
     st.mark(4);
     age_out(frame, ms, used > budget / 2);
     st.mark(5);
-    if budget > 0 && raw_used > high {
-        hal::give_back_spare();
-    }
+    hal::image_memory_ahead(budget > 0 && raw_used > high);
     // (Those every flip uses are copied, `tune textures_back`: up to the mark where the clean-up
     // starts, as the images the GPU writes, for each of their bytes is read over the bus.)
     let back = super::tune::textures_back();
@@ -15825,8 +15823,9 @@ impl Images {
         static SEEN: Mutex<Option<HashMap<ImageKey, (hal::Image, u64)>>> = Mutex::new(None);
         static BACK: Mutex<Vec<(ImageKey, hal::Image)>> = Mutex::new(Vec::new());
         let mut back = BACK.lock();
+        back.retain(|(k, image)| self.map.get(k).is_some_and(|i| i.image == *image));
         let keys: Vec<ImageKey> = if out {
-            std::mem::take(&mut *back).into_iter().filter(|(k, image)| self.map.get(k).is_some_and(|i| i.image == *image)).map(|(k, _)| k).collect()
+            std::mem::take(&mut *back).into_iter().map(|(k, _)| k).collect()
         } else {
             let mut seen = SEEN.lock();
             let seen = seen.get_or_insert_with(Default::default);
