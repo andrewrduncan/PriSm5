@@ -54,8 +54,9 @@ struct Piece {
 
 static PIECES: Mutex<Vec<Piece>> = Mutex::new(Vec::new());
 /// [pieces, bytes in use, the most in use, ranges taken, uploads that waited for room, ns waited in
-/// all, the longest wait, waits given up].
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// all, the longest wait, waits given up, the most in use since the last status, waits under the
+/// image cache's lock, the longest of them].
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// Ranges taken by size (up to 64 KiB, 256 KiB, 1, 2, 4, 8 MiB, more): how many, bytes.
 static BY_SIZE: [[AtomicU64; 2]; 7] = [const { [const { AtomicU64::new(0) }; 2] }; 7];
 
@@ -96,6 +97,7 @@ pub(super) fn take(size: u64) -> Option<(hal::Buffer, hal::Memory, *mut u8, Rang
     let p = &g[i];
     let used = COUNTS[1].fetch_add(got, Relaxed) + got;
     COUNTS[2].fetch_max(used, Relaxed);
+    COUNTS[8].fetch_max(used, Relaxed);
     COUNTS[3].fetch_add(1, Relaxed);
     let class = [64, 256, 1024, 2048, 4096, 8192].iter().position(|&k| size <= k << 10).unwrap_or(6);
     BY_SIZE[class][0].fetch_add(1, Relaxed);
@@ -110,8 +112,12 @@ pub(super) fn give(r: Range) {
     COUNTS[1].fetch_sub(r.size, Relaxed);
 }
 
-/// An upload waited `ns` for room, in vain or not.
-pub(super) fn note_wait(ns: u64, got: bool) {
+/// An upload waited `ns` for room, in vain or not; `locked`: under the image cache's lock.
+pub(super) fn note_wait(ns: u64, got: bool, locked: bool) {
+    if locked {
+        COUNTS[9].fetch_add(1, Relaxed);
+        COUNTS[10].fetch_max(ns, Relaxed);
+    }
     COUNTS[4].fetch_add(1, Relaxed);
     COUNTS[5].fetch_add(ns, Relaxed);
     COUNTS[6].fetch_max(ns, Relaxed);
@@ -126,8 +132,8 @@ pub(super) fn status() -> String {
     let c = |i: usize| COUNTS[i].load(Relaxed);
     let by: Vec<String> = BY_SIZE.iter().map(|b| format!("{} ({} MiB)", b[0].load(Relaxed), b[1].load(Relaxed) >> 20)).collect();
     format!(
-        "\n      upload staging (`tune staging_mib` {}): {} pieces of {} MiB, {} MiB in use, {} at most; {} ranges taken, by size up to 64 KiB, 256 KiB, 1, 2, 4, 8 MiB, more: {}; {} waited for room, {:.1} ms in all, the longest {:.1} ms, {} in vain",
-        super::tune::staging_mib(), c(0), PIECE >> 20, c(1) >> 20, c(2) >> 20, c(3), by.join(", "), c(4), c(5) as f64 / 1e6, c(6) as f64 / 1e6, c(7)
+        "\n      upload staging (`tune staging_mib` {}): {} pieces of {} MiB, {} MiB in use, {} at most, {} since the last status; {} ranges taken, by size up to 64 KiB, 256 KiB, 1, 2, 4, 8 MiB, more: {}; {} waited for room, {:.1} ms in all, the longest {:.1} ms, {} in vain, {} under the images' lock, the longest {:.1} ms",
+        super::tune::staging_mib(), c(0), PIECE >> 20, c(1) >> 20, c(2) >> 20, COUNTS[8].swap(c(1), Relaxed) >> 20, c(3), by.join(", "), c(4), c(5) as f64 / 1e6, c(6) as f64 / 1e6, c(7), c(9), c(10) as f64 / 1e6
     )
 }
 

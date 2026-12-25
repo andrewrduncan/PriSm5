@@ -6145,8 +6145,9 @@ fn a_larger_staging_buffer_serves_when_none_of_its_class_is_free() {
 const SUPPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Room in the staging taken at the start (`stagesupply`), once earlier uploads are done if it has
-/// none now. None: there is no supply, `size` is over a piece, or the wait was in vain.
-fn supply_take(size: u64) -> Option<Staging> {
+/// none now. None: there is no supply, `size` is over a piece, or the wait was in vain. `locked`:
+/// the caller holds the image cache's lock.
+fn supply_take(size: u64, locked: bool) -> Option<Staging> {
     let take = || stagesupply::take(size).map(|(buf, mem, ptr, r)| Staging { of: StageMem { buf, mem, range: Some(r) }, ptr, cap: r.size });
     if !stagesupply::any() || size > stagesupply::PIECE {
         return None;
@@ -6164,16 +6165,16 @@ fn supply_take(size: u64) -> Option<Staging> {
         }
         std::thread::sleep(std::time::Duration::from_micros(200));
     };
-    stagesupply::note_wait(t0.elapsed().as_nanos() as u64, got.is_some());
+    stagesupply::note_wait(t0.elapsed().as_nanos() as u64, got.is_some(), locked);
     super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || "room in the upload staging".into());
     got
 }
 
 /// Mapped staging of at least `size` bytes for an upload's copy source: a range of the supply, else
 /// a free buffer of its class from the pool, or one made (`staging_free` gives it back).
-fn staging_take(size: u64) -> Result<Staging, String> {
+fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
     use std::sync::atomic::Ordering::Relaxed;
-    if let Some(s) = supply_take(size) {
+    if let Some(s) = supply_take(size, locked) {
         return Ok(s);
     }
     let own = |buf, mem, ptr, cap| Staging { of: StageMem { buf, mem, range: None }, ptr, cap };
@@ -11989,7 +11990,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
         Chose::Parts(c) => c,
     };
     let t_alloc0 = std::time::Instant::now();
-    let st = staging_take(total as u64)?;
+    let st = staging_take(total as u64, false)?;
     let src = unsafe { std::slice::from_raw_parts(job.t.base as *const u8, end as usize) };
     let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
     let t_alloc = std::time::Instant::now();
@@ -13477,7 +13478,7 @@ impl Images {
         // failed imports against 48, then unmapped textures and device losses
         // at cold boots; the pooled buffers of the removed `tune
         // upload_async` likewise).
-        let st = staging_take(total as u64)?;
+        let st = staging_take(total as u64, true)?;
         let t_alloc = std::time::Instant::now();
         let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
         detile_parts(&lay, src, &parts, dst);
@@ -13749,7 +13750,7 @@ impl Images {
             len += (m.width as usize * m.height as usize * m.depth as usize) << el;
             len = len.next_multiple_of(16);
         }
-        let st = staging_take(len.max(4) as u64)?;
+        let st = staging_take(len.max(4) as u64, true)?;
         for (m, r) in mips.iter().zip(&regions) {
             let n = (m.width as usize * m.height as usize * m.depth as usize) << el;
             let out = unsafe { std::slice::from_raw_parts_mut(st.ptr.add(r.buffer_offset as usize), n) };

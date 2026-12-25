@@ -52,12 +52,13 @@ fn target(kind: usize, want: u64) -> u64 {
     if kind == RINGS { want + want / 2 } else { want }
 }
 
-/// `n` rings in one allocation (`sysstock`); none if the driver gave no memory.
+/// `n` rings in one allocation (`sysstock`), none if the driver gave no memory. They name no memory
+/// of their own: `hal::free_buffer` of one ends that buffer only.
 #[cfg(gpu_vulkan)]
 pub(super) fn rings(n: u64) -> Vec<Seg> {
     let made = super::vk::ctx().host_buffers(n, SEGS[RINGS], hal::vulkan::buffer_usage(ring_use())).unwrap_or_default();
     MADE[RINGS].fetch_add(made.len() as u64, Ordering::Relaxed);
-    made.into_iter().map(|(b, m, p)| (b, m, p as usize)).collect()
+    made.into_iter().map(|(b, p)| (b, hal::Memory::default(), p as usize)).collect()
 }
 
 /// Starts setting memory aside, once, when the switch is on.
