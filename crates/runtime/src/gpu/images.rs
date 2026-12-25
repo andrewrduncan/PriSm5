@@ -542,7 +542,7 @@ pub fn htile_waits_for(key: &ImageKey) -> bool {
 /// check, of those found waiting under the lock].
 pub(crate) static LOCKFREE_DUE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// `tune fill_index` 2: [range walks compared, answers that differed from the index's].
+/// `tune fill_index` 2: [walks compared (fills' ranges, `rendered_at`), answers that differed from the index's].
 pub(crate) static FILL_INDEX: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// 'fill index:' on the status line while `tune fill_index` compares.
@@ -551,7 +551,7 @@ pub fn fill_index_line() -> String {
         return String::new();
     }
     let n: Vec<u64> = FILL_INDEX.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
-    format!("    fill index (compare): range walks {}, the index's answer different {}\n", n[0], n[1])
+    format!("    fill index (compare): walks {} (fills' ranges, the shown image's address), the index's answer different {}\n", n[0], n[1])
 }
 
 /// 'lock-free due:' on the status line while `tune lockfree_due` is on.
@@ -19782,9 +19782,26 @@ impl Images {
             super::exec::lose_device();
             return None;
         }
-        let at = || self.map.values().filter(|i| i.key.base == base && i.gpu_written && !is_depth(i.key.format));
+        let shown = |i: &&Image| i.key.base == base && i.gpu_written && !is_depth(i.key.format);
         let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
-        let i = size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?;
+        // (The images at the address from `by_base`, `tune fill_index`: a walk over all of them each
+        // flip under the lock, 0.3 ms with NBA's 32,000; 2 compares the two lists.)
+        let mode = super::tune::fill_index();
+        let at_base = || self.by_base.get(&base).into_iter().flatten().filter_map(|k| self.map.get(k)).filter(shown);
+        if mode == 2 {
+            let walked: std::collections::HashSet<ImageKey> = self.map.values().filter(shown).map(|i| i.key).collect();
+            let indexed: std::collections::HashSet<ImageKey> = at_base().map(|i| i.key).collect();
+            FILL_INDEX[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if walked != indexed {
+                FILL_INDEX[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let i = if mode == 1 {
+            size.and_then(|(w, h)| at_base().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at_base().max_by_key(area))?
+        } else {
+            let at = || self.map.values().filter(shown);
+            size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?
+        };
         #[cfg(target_os = "linux")]
         if key_range_reserved(&i.key, i.span) {
             crate::error!("presentation reached an externally owned image");
