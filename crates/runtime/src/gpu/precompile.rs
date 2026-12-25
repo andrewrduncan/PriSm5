@@ -553,7 +553,7 @@ static PARTS: OldParts = OldParts::new();
 #[test]
 fn old_lists_are_matched_by_program_one_spec_of_each_first() {
     let spec = |sgprs: u16| Spec { user_sgprs: sgprs, ..Spec::compute([64, 1, 1]) };
-    let key = |h: u64, sg: u32| super::shaders::stored_keys(h, &spec(sg));
+    let key = |h: u64, sg: u16| super::shaders::stored_keys(h, &spec(sg));
     // The old version's names: programs 0xb then 0xa, with spec hashes this version never makes
     // (its `Spec` hashed otherwise), and one program not kept here (0xc).
     let old = vec![(key(0xb, 1).0, 1), (key(0xa, 1).0, 2), (key(0xc, 0).0, 3), (key(0xb, 1).0, 4)];
