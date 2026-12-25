@@ -33083,6 +33083,7 @@ pub fn status() -> String {
         + &super::trcache::status()
         + &super::images::scrub_status()
         + &super::images::stream_status()
+         + &super::shaders::lean_memo_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::resident::slots_line()
