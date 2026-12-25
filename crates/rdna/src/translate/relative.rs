@@ -7,7 +7,7 @@
 //! a draw at 2432x1368). Their M0 is computed just before from a bit field, `m0 = (s >> 12 & 7)
 //! * 5`: eight values. Where every relative access's M0 has a small known set of values, the
 //! registers stay variables of their own and each access selects among its candidates
-//! (`m0_sets`).
+//! (`m0_sets`). A loop's counter is such an index too (`counted`).
 
 use crate::{Inst, OP_M0};
 use std::collections::HashMap;
@@ -374,12 +374,84 @@ fn value_before(code: &[Inst], names: &[&str], targets: &Jumps, at: usize, reg: 
     }
     let mut k = at;
     for _ in 0..MAX_SCAN {
-        k = pred(code, names, targets, k)?;
+        let Some(p) = pred(code, names, targets, k) else { break };
+        k = p;
         if writes(&code[k], names[k], reg) {
             return def_values(code, names, targets, k, depth);
         }
     }
-    None
+    counted(code, names, targets, at, reg)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Without `counted` (`relative_stores` compares).
+    static NO_COUNTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The values of `reg` just before `code[at]` where it counts a loop around `at`: set to a
+/// constant before the loop, raised by a constant at one place in it, and compared with a constant
+/// bound right after, the branch back taken below the bound:
+///
+/// ```text
+///     s_mov_b32 r, first          (init)
+///  L: ...                         (`at` is here; other jumps stay inside the loop or leave it)
+///     s_add_i32 r, r, step        (add)
+///     s_cmp_lt_i32 r, bound       (cmp)
+///     s_cbranch_scc1 L            (back)
+/// ```
+///
+/// So `reg` is `first` until the first addition, and later passed the comparison: below `bound`.
+/// None where one of these does not hold.
+fn counted(code: &[Inst], names: &[&str], targets: &Jumps, at: usize, reg: u16) -> Option<Vec<u32>> {
+    #[cfg(test)]
+    if NO_COUNTERS.with(|c| c.get()) {
+        return None;
+    }
+    let init = (0..at).rev().find(|&k| writes(&code[k], names[k], reg))?;
+    let add = (at..code.len()).find(|&k| writes(&code[k], names[k], reg))?;
+    if names[init] != "s_mov_b32" || code[init].enc != crate::Enc::Sop1 || code[init].sdst() != reg {
+        return None;
+    }
+    let first = constant(&code[init], code[init].ssrc0())?;
+    if !matches!(names[add], "s_add_i32" | "s_add_u32") || code[add].enc != crate::Enc::Sop2 || code[add].sdst() != reg {
+        return None;
+    }
+    let step = match (code[add].ssrc0(), code[add].ssrc1()) {
+        (r, c) if r == reg => constant(&code[add], c)?,
+        (c, r) if r == reg => constant(&code[add], c)?,
+        _ => return None,
+    };
+    // The comparison and the branch on it, before anything else writes SCC or jumps.
+    let cmp = (add + 1..code.len()).find(|&k| names[k].starts_with("s_cmp_") || names[k].starts_with("s_cbranch") || matches!(names[k], "s_branch" | "s_endpgm"))?;
+    if !matches!(names[cmp], "s_cmp_lt_i32" | "s_cmp_lt_u32") || code[cmp].ssrc0() != reg {
+        return None;
+    }
+    let bound = constant(&code[cmp], code[cmp].ssrc1())?;
+    let back = cmp + 1;
+    if names.get(back) != Some(&"s_cbranch_scc1") {
+        return None;
+    }
+    let head = code.iter().position(|i| Some(i.pc) == code[back].branch_target())?;
+    // (Small non-negative numbers: signed and unsigned comparisons agree, and no sum wraps.)
+    if !(init < head && head <= at) || step == 0 || step > 0xFFFF || first >= bound || bound > 0xFFFF {
+        return None;
+    }
+    // `init` and `add` are the only writes around the loop, and every way to `add` comes from
+    // `init` or `back`: no jump from outside lands after `init`, none between `add` and `back`.
+    if (add + 1..=back).any(|k| writes(&code[k], names[k], reg)) {
+        return None;
+    }
+    let (from, to) = (code[init].pc, code[back].pc);
+    for (&t, by) in targets {
+        if t > from && t <= to && by.iter().any(|&j| j <= init || j > back) || t > code[add].pc && t <= to {
+            return None;
+        }
+    }
+    if step as usize * MAX_VALUES < (bound - first) as usize {
+        return None;
+    }
+    fit((first..bound).step_by(step as usize))
 }
 
 /// Whether `ins` writes scalar register `reg`: a scalar memory load its own dwords (the shared
@@ -562,6 +634,58 @@ mod tests {
         assert!(m0_sets_native(&code, Some(64)).is_some());
     }
 
+    /// s_mov_b32 s12, 0 ; L: v_mov_b32 v9, 0 ; s_mov_b32 m0, s12 ; v_movrels_b32 v18, v0 ;
+    /// v_movreld_b32 v0, v18 ; s_add_i32 s12, s12, 1 ; s_cmp_lt_i32 s12, 2 ; s_cbranch_scc1 L ; s_endpgm
+    const COUNTED: [u32; 9] = [0xbe8c0380, 0x7e120280, 0xbefc030c, 0x7e248700, 0x7e008512, 0x810c810c, 0xbf04820c, 0xbf85fff9, 0xbf810000];
+
+    #[test]
+    fn a_loop_counter_has_the_values_of_its_loop() {
+        let code = crate::decode_words(&COUNTED).unwrap();
+        let sets = m0_sets(&code).unwrap();
+        assert_eq!(sets, HashMap::from([(12, vec![0, 1]), (16, vec![0, 1])]));
+        let with = |at: usize, w: u32| {
+            let mut c = COUNTED;
+            c[at] = w;
+            m0_sets(&crate::decode_words(&c).unwrap())
+        };
+        // Other starts, steps and bounds: exactly the values the index can take, both ends.
+        assert_eq!(with(0, 0xbe8c0381).unwrap()[&12], [1]);
+        assert_eq!(with(6, 0xbf04840c).unwrap()[&12], [0, 1, 2, 3]);
+        assert_eq!(with(5, 0x810c830c).unwrap()[&12], [0]);
+        assert_eq!(with(6, 0xbf0a840c).unwrap()[&12], [0, 1, 2, 3]);
+        // The branch back lands on the first setting: it is set again every time.
+        assert_eq!(with(7, 0xbf85fff8).unwrap()[&12], [0]);
+        for (at, w) in [
+            (0, 0xbe8c0301),  // It starts at a register's value.
+            (0, 0xbe8c0382),  // It starts at the bound.
+            (0, 0xbe8d0380),  // It is not set before the loop.
+            (1, 0xbe8c0301),  // The loop sets it too.
+            (5, 0x810c010c),  // The step is a register's value.
+            (5, 0x818c810c),  // It counts down.
+            (6, 0xbf05820c),  // The loop goes on at the bound and past it (s_cmp_le_i32).
+            (6, 0xbf04010c),  // The bound is a register's value.
+            (6, 0xbf04820d),  // Another register is compared.
+            (7, 0xbf84fff9),  // The branch back is taken past the bound (scc0).
+        ] {
+            assert!(with(at, w).is_none(), "word {at} as {w:#x}");
+        }
+    }
+
+    #[test]
+    fn a_loop_entered_from_elsewhere_has_no_counter() {
+        // s_cbranch_scc0 into the loop, past the counter's setting; the same branch to the setting.
+        let mut c = vec![0xbf840001];
+        c.extend(COUNTED);
+        assert!(m0_sets(&crate::decode_words(&c).unwrap()).is_none());
+        c[0] = 0xbf840000;
+        assert!(m0_sets(&crate::decode_words(&c).unwrap()).is_some());
+        // A jump inside the loop past the comparison: the counter is not checked every time.
+        let mut c = COUNTED.to_vec();
+        c.insert(6, 0xbf840001);
+        c[8] = 0xbf85fff8;
+        assert!(m0_sets(&crate::decode_words(&c).unwrap()).is_none());
+    }
+
     #[test]
     fn deposits_bits_at_the_mask() {
         assert_eq!(deposit(0b11, 0b1010), 0b1010);
@@ -578,6 +702,45 @@ mod tests {
 
 #[cfg(test)]
 mod probe {
+    /// `RDNA_RELATIVE_STORES=<shader-specs.code>[:...] cargo test -p rdna relative_stores -- --ignored --nocapture`:
+    /// every program with relative moves in stores of learned programs, with the values of its indices.
+    #[test]
+    #[ignore]
+    fn relative_stores() {
+        let mut seen = std::collections::HashSet::new();
+        for path in std::env::var("RDNA_RELATIVE_STORES").expect("RDNA_RELATIVE_STORES").split(':') {
+            let b = std::fs::read(path).unwrap();
+            let (mut i, mut all, mut relative, mut sets, mut counters, mut reads) = (0, 0, 0, 0, 0, 0);
+            while i + 12 <= b.len() {
+                let h = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                let n = u32::from_le_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize;
+                i += 12;
+                let code: Vec<u32> = b[i..i + 4 * n].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                i += 4 * n;
+                all += 1;
+                let insts = crate::decode_program(&code).unwrap();
+                if !insts.iter().any(|i| i.name().is_some_and(|n| n.contains("movrel"))) {
+                    continue;
+                }
+                relative += 1;
+                super::NO_COUNTERS.with(|c| c.set(true));
+                let before = super::m0_sets(&insts);
+                super::NO_COUNTERS.with(|c| c.set(false));
+                let now = super::m0_sets(&insts);
+                if let Some(b) = &before {
+                    assert_eq!(Some(b), now.as_ref(), "{h:#x}: a known set changed");
+                }
+                sets += before.is_some() as usize;
+                counters += (now.is_some() && before.is_none()) as usize;
+                reads += (now.is_none() && super::read_candidates(&insts).is_some()) as usize;
+                if now.is_some() && before.is_none() && seen.insert(h) {
+                    println!("  {h:016x} {} instructions: {:?}", insts.len(), now.unwrap());
+                }
+            }
+            println!("{path}: {all} programs, {relative} with relative moves: {sets} known before, {counters} now by a loop's counter, {reads} reads among candidates, {} stay arrays", relative - sets - counters - reads);
+        }
+    }
+
     /// `RDNA_RELATIVE_BIN=<program .bin> cargo test -p rdna relative_probe -- --ignored --nocapture`:
     /// the M0 sets found in a captured program (diagnosis).
     #[test]
