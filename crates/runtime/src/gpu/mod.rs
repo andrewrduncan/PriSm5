@@ -4694,6 +4694,10 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         )
     ));
+    s.push_str(&format!(
+        "    workers' stops at multi-draw packets: {:?} [all, after some of its draws were recorded (drawn again), those draws, of the stops and of the draws with blending]\n",
+        cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))
+    ));
     #[cfg(target_os = "linux")]
     {
         let native = backend_amd::queue::native_submits();
