@@ -5111,6 +5111,24 @@ pub fn pressure_line() -> String {
     )
 }
 
+/// An allocation was refused for the budget or the limit, or failed: pressure (`note_pressure`), and
+/// more than the state over the mark that evicting textures leaves for as long as a scene is large.
+pub fn note_refused_alloc() {
+    REFUSED_UNTIL_MS.store(pressure_clock_ms() + PRESSURE_HOLD_MS, std::sync::atomic::Ordering::Relaxed);
+    note_pressure();
+}
+static REFUSED_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an allocation was refused or failed within `PRESSURE_HOLD_MS` (`note_refused_alloc`).
+pub fn alloc_refused_lately() -> bool {
+    REFUSED_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) > pressure_clock_ms()
+}
+
+/// Whether this process held more than its eviction mark at the last check (`maybe_evict`).
+pub fn over_mark() -> bool {
+    OVER_HIGH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether video memory is under pressure now (`PRESSURE_UNTIL_MS`).
 pub fn under_pressure() -> bool {
     PRESSURE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) > pressure_clock_ms()
@@ -5526,8 +5544,15 @@ pub fn maybe_evict() {
     // other processes' on RADV, which reports the whole heap. A GiB at a check.)
     // (With the video memory limit a refusal is our own, its room this process's: down to the lower
     // mark and no further, `limit::to_free`.)
-    let pressed = budget > 0 && used <= high && under_pressure();
+    // (Nothing for a request that fits by now: the room is counted as the request itself is
+    // answered, `slab::takes`.)
+    let pressed = budget > 0 && used <= high && under_pressure() && !hal::refusal_answered();
     if (budget == 0 || used <= high) && !pressed {
+        return;
+    }
+    // (The shared batch-start copies nobody uses first: any batch can make one again.)
+    let used = used.saturating_sub(super::precache::give_way(alloc_refused_lately()));
+    if used <= high && !pressed {
         return;
     }
     let want = match limit_to_free(used, (high, low), pressed) {
@@ -5589,6 +5614,7 @@ pub fn maybe_evict() {
     if out.0.is_empty() {
         return;
     }
+    super::precache::note_displaced(out.0.len() as u64, out.1, 0);
     let rounds = EVICTED[2].fetch_add(1, Relaxed) + 1;
     if rounds <= 20 || rounds % 100 == 0 {
         crate::info!(
@@ -15627,6 +15653,7 @@ impl Images {
             img.written_otherwise();
             if img.overwritten {
                 img.overwritten = false;
+                note_mark_taken(&k, "a fill of its memory");
                 self.overwritten_keys.remove(&k);
                 self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
             }
@@ -15766,7 +15793,9 @@ impl Images {
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
         let (mut out, mut moved) = (Vec::new(), 0u64);
         for (_, k, bytes) in cands {
-            if moved + bytes > room {
+            // (Dropped, one too large for any piece of the free room would be made in system memory
+            // again: `slab::takes`.)
+            if moved + bytes > room || !self.map.get(&k).is_some_and(|i| hal::image_fits(&i.mem, bytes, true)) {
                 continue;
             }
             if let Some((e, b, _)) = self.drop_image(&k) {
@@ -15792,6 +15821,8 @@ impl Images {
                 <hal::B as hal::Backend>::in_system(&i.mem) && i.gpu_written && i.bytes <= room && frame.saturating_sub(i.used.get()) <= PROMOTE_USED && !self.refreshing.contains_key(*k) && !self.shown.contains(*k) && !big_on_small_card(k)
             })
             .filter(|(k, i)| !lent(k, i))
+            // (Room for one its size: what is free in pieces too small is none, `slab::takes`.)
+            .filter(|(_, i)| hal::image_fits(&i.mem, i.bytes, false))
             .max_by_key(|(_, i)| i.bytes)
             .map(|(k, _)| *k)
     }
@@ -16205,7 +16236,48 @@ impl Images {
         let mut kinds: Vec<_> = kinds.into_iter().collect();
         kinds.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
         let top: Vec<String> = kinds.iter().take(8).map(|((f, w, h), v)| format!("{f:?} {w}x{h} {} ({} MiB)", v[0], v[1] >> 20)).collect();
-        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", "))
+        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", ")) + &kinds.first().map_or(String::new(), |(k, _)| self.kind_line(*k, frame))
+    }
+
+    /// What the images of one format and size are that hold the most of the unused ones (`kept_line`):
+    /// how many addresses they share, their layers and levels, whether anything read them, and the
+    /// textures at the same addresses.
+    fn kind_line(&self, (format, width, height): (hal::Format, u32, u32), frame: u64) -> String {
+        let of: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(k, i)| i.gpu_written && (k.format, k.width, k.height) == (format, width, height)).collect();
+        let mib = |n: u64| n as f64 / (1 << 20) as f64;
+        // By (layers, levels, 3D): images, bytes, and the bytes of their texels alone.
+        let mut shapes: std::collections::BTreeMap<(u32, u32, bool), [u64; 3]> = Default::default();
+        let mut at: HashMap<u64, u64> = HashMap::default();
+        let (mut sampled, mut tied) = (0, 0);
+        for (k, i) in &of {
+            let e = shapes.entry((k.layers, k.levels, k.ty3d)).or_default();
+            *e = [e[0] + 1, e[1] + i.bytes, e[2] + k.width as u64 * k.height as u64 * k.layers as u64 * texel_bytes(k.format) as u64];
+            *at.entry(k.base).or_default() += 1;
+            sampled += i.views.keys().any(|v| v.7 == 0) as u64;
+            tied += (self.placed.contains_key(k) || self.copied.contains_key(k)) as u64;
+        }
+        let mut most: Vec<_> = shapes.iter().collect();
+        most.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+        let shapes: Vec<String> = most.iter().take(10).map(|((l, m, d), v)| format!("{l} {} {m} levels: {} ({:.1} MiB, texels {:.1})", if *d { "deep" } else { "layers" }, v[0], mib(v[1]), mib(v[2]))).collect();
+        // The block-compressed textures there, by shape: number, and how many were used in the last 600 flips.
+        let mut tex: std::collections::BTreeMap<(u32, u32, u32, u32), [u64; 3]> = Default::default();
+        for k in at.keys().filter_map(|b| self.by_base.get(b)).flatten().filter(|k| is_compressed(k.format)) {
+            if let Some(i) = self.map.get(k) {
+                let e = tex.entry((k.width, k.height, k.layers, k.levels)).or_default();
+                *e = [e[0] + 1, e[1] + (frame.saturating_sub(i.used.get()) <= 600) as u64, e[2] + i.bytes];
+            }
+        }
+        let mut tex: Vec<_> = tex.into_iter().collect();
+        tex.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[0]));
+        let tex: Vec<String> = tex.iter().take(6).map(|((w, h, l, m), v)| format!("{w}x{h} {l} layers {m} levels: {} ({} used within 600 flips, {:.1} MiB)", v[0], v[1], mib(v[2]))).collect();
+        format!(
+            "      {format:?} {width}x{height}: {} images at {} addresses (at most {} at one), {sampled} ever sampled themselves, {tied} tied to a texture as its block view; by shape: {}; block-compressed textures at the same addresses: {}\n",
+            of.len(),
+            at.len(),
+            at.values().max().unwrap_or(&0),
+            shapes.join(", "),
+            if tex.is_empty() { "none".into() } else { tex.join(", ") }
+        )
     }
 
     /// The image cache's long-lived maps by size: one that only grows over a session is a cost
@@ -16615,11 +16687,6 @@ impl Images {
         keys.iter().filter_map(|k| self.map.get(k).filter(|i| i.overwritten && i.span > 0).map(|i| (k.base, i.span))).collect()
     }
 
-    /// Those of `keys` that were overwritten through a buffer.
-    pub fn overwritten_among(&self, keys: &[ImageKey]) -> Vec<ImageKey> {
-        keys.iter().filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)).copied().collect()
-    }
-
     /// Whether any of `keys` was overwritten through a buffer.
     pub fn overwrites_pending(&self, keys: &[ImageKey]) -> bool {
         self.pending_overwrites > 0 && keys.iter().any(|k| self.map.get(k).is_some_and(|i| i.overwritten))
@@ -16636,6 +16703,7 @@ impl Images {
             trace_image_event(k, format_args!("overwrite superseded by a whole-surface fast clear"));
         }
         img.overwritten = false;
+        note_mark_taken(k, "a whole-surface fast clear");
         self.overwritten_keys.remove(k);
         self.pending_change += 1;
         self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -16743,14 +16811,16 @@ impl Images {
     /// reload submitted. One that a write covered since it was listed stays marked: the reload may
     /// have read its bytes before that write.
     pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey], list: &[GpuReload]) {
-        for k in keys {
+        // (A dispatch may name an image twice: its second mention would find the mark this very
+        // reload took off, and be counted as another executor's.)
+        for k in first_mentions(keys) {
             if let Some(r) = list.iter().find(|r| r.base == k.base) {
                 use std::sync::atomic::Ordering::Relaxed;
                 RELOAD_RACES[0].fetch_add(1, Relaxed);
                 let (again, gone) = (over_notes(k.base) != r.notes, self.map.get(k).is_some_and(|i| i.image == r.image && !i.overwritten));
                 for (c, hit) in RELOAD_RACES[1..].iter().zip([again, gone]) {
                     if hit && c.fetch_add(1, Relaxed) < 20 {
-                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { "another executor reloaded it meanwhile" } else { "covered by another write since the reload was listed" });
+                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { mark_taken_by(k) } else { "covered by another write since the reload was listed".to_string() });
                     }
                 }
             }
@@ -16759,6 +16829,7 @@ impl Images {
             }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
+            note_mark_taken(k, "a reload in the command stream");
             if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
                 let mut by = RELOADS_BY.lock();
@@ -16814,6 +16885,7 @@ impl Images {
                 trace_image_event(k, format_args!("{} (overwritten)", if unwritten { "kept: the write-back stored none of its pages" } else { "reloaded from guest memory" }));
             }
             img.overwritten = false;
+            note_mark_taken(k, "a reload through the CPU");
             self.overwritten_keys.remove(k);
             self.pending_change += 1;
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -19860,6 +19932,38 @@ pub(super) struct SnapCheck {
     pub moved: u64,
     pub bytes: u64,
     pub boxed: Option<[u32; 4]>,
+}
+
+/// Who took the mark off an overwritten image last, for those of 1 MiB of texels and more: (key,
+/// how, the thread, when). For the report of a reload that finds its mark gone (`RELOAD_RACES`).
+static MARK_TAKEN: parking_lot::Mutex<Vec<(ImageKey, &'static str, String, std::time::Instant)>> = parking_lot::Mutex::new(Vec::new());
+
+fn first_mentions<T: PartialEq>(all: &[T]) -> impl Iterator<Item = &T> {
+    all.iter().enumerate().filter(|&(i, x)| !all[..i].contains(x)).map(|(_, x)| x)
+}
+
+#[test]
+fn an_image_named_twice_is_reloaded_once() {
+    assert_eq!(first_mentions(&[3, 5, 3, 3, 7, 5]).copied().collect::<Vec<_>>(), [3, 5, 7]);
+    assert_eq!(first_mentions::<u32>(&[]).count(), 0);
+}
+
+fn note_mark_taken(k: &ImageKey, how: &'static str) {
+    if (k.width as u64) * (k.height as u64) < 1 << 20 {
+        return;
+    }
+    let who = std::thread::current().name().unwrap_or("?").to_string();
+    let now = std::time::Instant::now();
+    let mut g = MARK_TAKEN.lock();
+    match g.iter().position(|x| x.0 == *k) {
+        Some(i) => g[i] = (*k, how, who, now),
+        None if g.len() < 256 => g.push((*k, how, who, now)),
+        None => {}
+    }
+}
+
+fn mark_taken_by(k: &ImageKey) -> String {
+    MARK_TAKEN.lock().iter().find(|x| x.0 == *k).map_or("its mark was taken off meanwhile".into(), |x| format!("its mark was taken off meanwhile, {:.2} ms ago by {} on {}", x.3.elapsed().as_secs_f64() * 1e3, x.1, x.2))
 }
 
 /// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).

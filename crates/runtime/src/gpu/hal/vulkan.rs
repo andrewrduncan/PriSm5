@@ -930,7 +930,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         && (crate::gpu::vk::system_refusing(least) || crate::gpu::vk::images_lack_system_type())
         && !crate::gpu::vk::fits_in_floor(top)
         && !crate::gpu::vk::fits_the_limit(top)
-        && !crate::gpu::slab::has_room(top)
+        && !crate::gpu::slab::has_room(None, top)
         && crate::gpu::vk::gate_refuses(least, crate::gpu::vk::limit::Class::Frame)
     {
         return Err(format!("image {}x{}x{} {:?}: video memory ran out moments ago (refused with no driver call)", d.width, d.height, d.depth_or_layers, d.format));
