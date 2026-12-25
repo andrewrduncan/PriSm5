@@ -1942,6 +1942,8 @@ static OUT_MIB: [AtomicU64; GUEST_CHUNKS] = [const { AtomicU64::new(0) }; GUEST_
 static MIB_MARKS: AtomicU64 = AtomicU64::new(0);
 /// MiB marked out, in all.
 static MIB_OUT: AtomicU64 = AtomicU64::new(0);
+/// Writes whose MiB were all out already (test).
+static SKIPPED_MARKS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a MiB of guest [base, end) is marked out (it lies in at most two chunks).
 #[inline]
@@ -2148,6 +2150,12 @@ pub fn slots_written(base: u64, len: u64) {
             // (A write of known size: its MiB out, the slot stays. The mark before the slot is
             // looked at: a slot given meanwhile finds it (`slot_range` asks again after giving).)
             let mask = mib_mask(cb, base, end);
+            // (All its MiB out already, the usual case at every written binding: nothing to mark,
+            // and nothing reads those MiB from the slot to invalidate.)
+            if OUT_MIB[c].load(Ordering::SeqCst) & mask == mask {
+                SKIPPED_MARKS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let had = OUT_MIB[c].fetch_or(mask, Ordering::SeqCst);
             let k = SLOT_OF[c].load(Ordering::SeqCst);
             if k & !SLOT_OUT != 0 {
@@ -2263,6 +2271,10 @@ fn slots_are_given_kept_and_thrown_out() {
     assert!(slot_range(g + (2 << 20), PAGE) && placed_live(g + (2 << 20), PAGE), "its other MiB stay");
     assert!(!slot_range(g + (1 << 20) - 0x100, 0x200), "a range reaching into the written MiB");
     assert!(placed_range(h, PAGE), "other chunks keep theirs");
+    // (Written there again: all its MiB out already, nothing marked or invalidated anew.)
+    let (marks, skipped) = (MIB_MARKS.load(Ordering::Relaxed), SKIPPED_MARKS.load(Ordering::Relaxed));
+    slots_written(g + 0x20, 4);
+    assert_eq!((MIB_MARKS.load(Ordering::Relaxed), SKIPPED_MARKS.load(Ordering::Relaxed)), (marks, skipped + 1));
     const { assert!(SLOT_SHIFT == rdna::translate::PT_COUNT_SHIFT) };
     // Thrown out after a thread placed from it: its places still answer, no new read is given.
     let t = g + 7 * SLOT_BYTES;
