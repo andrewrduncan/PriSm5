@@ -566,7 +566,18 @@ pub fn old_list_ahead() {
         lower();
         load();
         let t0 = std::time::Instant::now();
-        let by: HashMap<(u64, u64), (u64, std::sync::Arc<Vec<u32>>, Spec)> = exact_work().into_iter().map(|(h, c, s)| (super::shaders::stored_keys(h, &s), (h, c, s))).collect();
+        let mut by: HashMap<(u64, u64), (u64, std::sync::Arc<Vec<u32>>, Spec)> = exact_work().into_iter().map(|(h, c, s)| (super::shaders::stored_keys(h, &s), (h, c, s))).collect();
+        // Graphics stages: the learned recipes' specs with their programs' kept code (`learn_gfx`
+        // keeps both since the code base began), which the compute list doesn't hold.
+        let recipes: Vec<GfxRecipe> = gfx_learned(|g| g.recipes.iter().map(|(_, r)| r.clone()).collect());
+        for r in &recipes {
+            let Some((vs, ps)) = gfx_specs(r, 0, 0) else { continue };
+            for (h, spec) in [Some((r.vs, vs)), ps.map(|p| (r.ps, p))].into_iter().flatten() {
+                if let Some(c) = code_of(h) {
+                    by.entry(super::shaders::stored_keys(h, &spec)).or_insert((h, c, spec));
+                }
+            }
+        }
         OLD[0].store(list.len() as u64, Ordering::Relaxed);
         let threads = if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 8 { 2 } else { 1 };
         let next = std::sync::atomic::AtomicUsize::new(0);
