@@ -16053,7 +16053,48 @@ impl Images {
         let mut kinds: Vec<_> = kinds.into_iter().collect();
         kinds.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
         let top: Vec<String> = kinds.iter().take(8).map(|((f, w, h), v)| format!("{f:?} {w}x{h} {} ({} MiB)", v[0], v[1] >> 20)).collect();
-        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", "))
+        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", ")) + &kinds.first().map_or(String::new(), |(k, _)| self.kind_line(*k, frame))
+    }
+
+    /// What the images of one format and size are that hold the most of the unused ones (`kept_line`):
+    /// how many addresses they share, their layers and levels, whether anything read them, and the
+    /// textures at the same addresses.
+    fn kind_line(&self, (format, width, height): (hal::Format, u32, u32), frame: u64) -> String {
+        let of: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(k, i)| i.gpu_written && (k.format, k.width, k.height) == (format, width, height)).collect();
+        let mib = |n: u64| n as f64 / (1 << 20) as f64;
+        // By (layers, levels, 3D): images, bytes, and the bytes of their texels alone.
+        let mut shapes: std::collections::BTreeMap<(u32, u32, bool), [u64; 3]> = Default::default();
+        let mut at: HashMap<u64, u64> = HashMap::default();
+        let (mut sampled, mut tied) = (0, 0);
+        for (k, i) in &of {
+            let e = shapes.entry((k.layers, k.levels, k.ty3d)).or_default();
+            *e = [e[0] + 1, e[1] + i.bytes, e[2] + k.width as u64 * k.height as u64 * k.layers as u64 * texel_bytes(k.format) as u64];
+            *at.entry(k.base).or_default() += 1;
+            sampled += i.views.keys().any(|v| v.7 == 0) as u64;
+            tied += (self.placed.contains_key(k) || self.copied.contains_key(k)) as u64;
+        }
+        let mut most: Vec<_> = shapes.iter().collect();
+        most.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+        let shapes: Vec<String> = most.iter().take(10).map(|((l, m, d), v)| format!("{l} {} {m} levels: {} ({:.1} MiB, texels {:.1})", if *d { "deep" } else { "layers" }, v[0], mib(v[1]), mib(v[2]))).collect();
+        // The block-compressed textures there, by shape: number, and how many were used in the last 600 flips.
+        let mut tex: std::collections::BTreeMap<(u32, u32, u32, u32), [u64; 3]> = Default::default();
+        for k in at.keys().filter_map(|b| self.by_base.get(b)).flatten().filter(|k| is_compressed(k.format)) {
+            if let Some(i) = self.map.get(k) {
+                let e = tex.entry((k.width, k.height, k.layers, k.levels)).or_default();
+                *e = [e[0] + 1, e[1] + (frame.saturating_sub(i.used.get()) <= 600) as u64, e[2] + i.bytes];
+            }
+        }
+        let mut tex: Vec<_> = tex.into_iter().collect();
+        tex.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[0]));
+        let tex: Vec<String> = tex.iter().take(6).map(|((w, h, l, m), v)| format!("{w}x{h} {l} layers {m} levels: {} ({} used within 600 flips, {:.1} MiB)", v[0], v[1], mib(v[2]))).collect();
+        format!(
+            "      {format:?} {width}x{height}: {} images at {} addresses (at most {} at one), {sampled} ever sampled themselves, {tied} tied to a texture as its block view; by shape: {}; block-compressed textures at the same addresses: {}\n",
+            of.len(),
+            at.len(),
+            at.values().max().unwrap_or(&0),
+            shapes.join(", "),
+            if tex.is_empty() { "none".into() } else { tex.join(", ") }
+        )
     }
 
     /// The image cache's long-lived maps by size: one that only grows over a session is a cost
