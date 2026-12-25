@@ -396,6 +396,45 @@ fn sopc(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     tr.set_scc(c)
 }
 
+/// This lane's bit of `a op b` for two masks (`T::lane_answer`), where at least one side's is
+/// known; the other's is taken from its words. None: no answer to keep.
+fn answer_of(tr: &mut T, stem: &str, wide: bool, a: (u16, Word, Word), b: (u16, Word, Word)) -> R<Option<Word>> {
+    if wide != tr.spec.wave64 {
+        return Ok(None);
+    }
+    let (ka, kb) = (tr.lane_answer(a.0), tr.lane_answer(b.0));
+    // (Two constants are no lanes' masks.)
+    if a.0.max(b.0) >= 128 && a.0.min(b.0) >= 128 || ka.filter(|_| a.0 < 128).or(kb.filter(|_| b.0 < 128)).is_none() {
+        return Ok(None);
+    }
+    let x = match ka {
+        Some(v) => v,
+        None => tr.mask_bit(a.1, a.2)?,
+    };
+    let y = match kb {
+        Some(v) => v,
+        None => tr.mask_bit(b.1, b.2)?,
+    };
+    let t = tr.t.bool_;
+    let (nx, ny, or, not) = match stem {
+        "and" => (false, false, false, false),
+        "or" => (false, false, true, false),
+        "andn2" => (false, true, false, false),
+        "orn2" => (false, true, true, false),
+        "andn1" => (true, false, false, false),
+        "orn1" => (true, false, true, false),
+        "nand" => (false, false, false, true),
+        "nor" => (false, false, true, true),
+        "xor" => return Ok(Some(e(tr.b.logical_not_equal(t, None, x, y))?)),
+        "xnor" => return Ok(Some(e(tr.b.logical_equal(t, None, x, y))?)),
+        _ => return Ok(None),
+    };
+    let x = if nx { e(tr.b.logical_not(t, None, x))? } else { x };
+    let y = if ny { e(tr.b.logical_not(t, None, y))? } else { y };
+    let r = if or { e(tr.b.logical_or(t, None, x, y))? } else { e(tr.b.logical_and(t, None, x, y))? };
+    Ok(Some(if not { e(tr.b.logical_not(t, None, r))? } else { r }))
+}
+
 /// Applies a 32-bit bitwise op by name stem ("and", "or", "xor", "andn2",
 /// "orn2", "nand", "nor", "xnor", "andn1", "orn1").
 fn bitop(tr: &mut T, stem: &str, a: Word, b: Word) -> R<Option<Word>> {
@@ -454,6 +493,8 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             return Ok(());
         };
         let nhi = if wide { nhi } else { ehi };
+        let was = tr.lane_answer(OP_EXEC_LO);
+        let now = answer_of(tr, stem, wide, (s, slo, shi), (OP_EXEC_LO, elo, ehi))?;
         let (dlo, dhi) = if wrexec { (nlo, nhi) } else { (elo, ehi) };
         if wide {
             set_s64(tr, d, dlo, dhi)?;
@@ -462,6 +503,12 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         }
         tr.set_sreg(OP_EXEC_LO as u32, nlo)?;
         tr.set_sreg(OP_EXEC_HI as u32, nhi)?;
+        if let Some(v) = (if wrexec { now } else { was }).filter(|_| wide == tr.spec.wave64) {
+            tr.note_lane_answer(d as u32, v);
+        }
+        if let Some(v) = now {
+            tr.note_lane_answer(OP_EXEC_LO as u32, v);
+        }
         let nz = if wide { nonzero64(tr, nlo, nhi)? } else { nonzero(tr, nlo)? };
         return tr.set_scc(nz);
     }
@@ -484,11 +531,19 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
         "s_mov_b32" => {
             let v = tr.operand(ins, s)?;
+            let bit = if tr.spec.wave64 { None } else { tr.lane_answer(s) };
             tr.set_sreg(d as u32, v)?;
+            if let Some(b) = bit {
+                tr.note_lane_answer(d as u32, b);
+            }
         }
         "s_mov_b64" => {
             let (lo, hi) = s64(tr, ins, s)?;
+            let bit = if tr.spec.wave64 { tr.lane_answer(s) } else { None };
             set_s64(tr, d, lo, hi)?;
+            if let Some(b) = bit {
+                tr.note_lane_answer(d as u32, b);
+            }
         }
         "s_cmov_b32" => {
             let c = tr.get_scc()?;
@@ -518,7 +573,12 @@ fn sop1(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             let rh = e(tr.b.not(u, None, hi))?;
             let nz = nonzero64(tr, rl, rh)?;
             tr.set_scc(nz)?;
+            let bit = if tr.spec.wave64 && s < 128 { tr.lane_answer(s) } else { None };
             set_s64(tr, d, rl, rh)?;
+            if let Some(b) = bit {
+                let b = e(tr.b.logical_not(bt, None, b))?;
+                tr.note_lane_answer(d as u32, b);
+            }
         }
         "s_wqm_b32" | "s_wqm_b64" => {
             let (lo, hi) = s64(tr, ins, s)?;
@@ -790,7 +850,12 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             let rh = bitop(tr, stem, ahi, bhi)?.unwrap();
             let nz = nonzero64(tr, rl, rh)?;
             tr.set_scc(nz)?;
-            return set_s64(tr, d, rl, rh);
+            let bit = answer_of(tr, stem, true, (ins.ssrc0(), alo, ahi), (ins.ssrc1(), blo, bhi))?;
+            set_s64(tr, d, rl, rh)?;
+            if let Some(b) = bit {
+                tr.note_lane_answer(d as u32, b);
+            }
+            return Ok(());
         }
     }
     match name {
@@ -1752,11 +1817,17 @@ fn write_mask(tr: &mut T, ins: &Inst, sdst: u16, c: Word) -> R<()> {
     if tr.spec.wave64 {
         tr.set_sreg(sdst as u32 + 1, hi)?;
     }
+    if let Some(v) = tr.mask_answer.take() {
+        tr.note_lane_answer(sdst as u32, v);
+    }
     Ok(())
 }
 
 /// Lane bit of a mask operand (VCC or an SGPR pair).
 fn read_mask(tr: &mut T, ins: &Inst, op: u16) -> R<Word> {
+    if let Some(v) = tr.lane_answer(op) {
+        return Ok(v);
+    }
     let (lo, hi) = if tr.spec.wave64 { s64(tr, ins, op)? } else { (tr.operand(ins, op)?, tr.u(0)) };
     tr.mask_bit(lo, hi)
 }
@@ -2487,6 +2558,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let (lo, hi) = tr.lane_mask(ins.pc, c)?;
             tr.set_sreg(OP_EXEC_LO as u32, lo)?;
             tr.set_sreg(OP_EXEC_HI as u32, hi)?;
+            if let Some(v) = tr.mask_answer.take() {
+                tr.note_lane_answer(OP_EXEC_LO as u32, v);
+            }
         } else {
             write_mask(tr, ins, v.sdst, c)?;
         }

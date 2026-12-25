@@ -1207,6 +1207,27 @@ pub fn undef_regs() -> bool {
     *ON.get_or_init(|| std::env::var("DS_UNDEF_REGS").ok().as_deref() != Some("0"))
 }
 
+/// Translation variable (on; `DS_LANE_ANSWERS=0`: not): in a compute program that keeps a wave's
+/// lane masks, a lane's answer to a compare is remembered beside the mask it was written into, and
+/// so is what mask logic makes of remembered answers ([`T::lane_answers`]). A read of the lane's
+/// bit takes the answer; otherwise it is dug out of the 64 bits the compare has just been packed
+/// into, four instructions each time (230 to 250 times in a program of 900 instructions). Part of
+/// a compute spec's hash.
+pub fn lane_answers() -> bool {
+    #[cfg(test)]
+    if let Some(v) = LANE_ANSWERS_HERE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LANE_ANSWERS").ok().as_deref() != Some("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `lane_answers` for one test's thread (tests run in parallel).
+    pub(crate) static LANE_ANSWERS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The parts of [`native_masks`] (`DS_NATIVE_MASKS_PARTS`, diagnosis; all by default): 1 every
 /// compare's mask is the subgroup's ballot, 2 a lane's bit is read by an inverse ballot (only
 /// with 1: it needs whole masks), 4 the long lane guards ([`long_run`]). Other parts than all are
@@ -1289,6 +1310,9 @@ impl Spec {
             if native_masks_parts() != 7 {
                 (0x0a71_3a00_u32 | native_masks_parts()).hash(state);
             }
+        }
+        if self.stage == Stage::Compute && lane_answers() {
+            0x1a4e_a45b_u32.hash(state);
         }
         if fma_contract() {
             0xf3a0_c0de_u32.hash(state);
@@ -2275,6 +2299,12 @@ pub(crate) struct T<'a> {
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
+    /// `lane_answers`: this lane's bit of the masks in scalar registers, by the mask's first
+    /// register, as known in the block being emitted (function, block): an answer holds there
+    /// until either half is written, and no other block takes it over.
+    lane_answers: (Option<(usize, usize)>, HashMap<u32, Word>),
+    /// The bit `lane_mask` has just put into the mask it returned.
+    mask_answer: Option<Word>,
     pub scc: Word,
     pub consts: HashMap<(Word, u32), Word>,
     pub interface: Vec<Word>,
@@ -2681,8 +2711,47 @@ impl<'a> T<'a> {
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
             self.active_cache = None;
         }
+        // (Either half of a mask: the pair that starts here, and the one that ends here.)
+        self.lane_answers.1.remove(&idx);
+        self.lane_answers.1.remove(&idx.wrapping_sub(1));
         let p = self.sreg_ptr(idx)?;
         ok(self.b.store(p, v, None, []))
+    }
+
+    /// Whether lane answers are kept here: whole masks of a wave, registers that are variables
+    /// of their own (a relative move could write any of an array's).
+    fn answers_kept(&self) -> bool {
+        self.spec.stage == Stage::Compute && self.own_bit.is_some() && !self.sregs.is_empty() && lane_answers()
+    }
+
+    /// This lane's bit of the mask in scalar registers `op` (and the next), where it is known in
+    /// this block; also of the constants 0 and -1.
+    pub fn lane_answer(&mut self, op: u16) -> Option<Word> {
+        if !self.answers_kept() {
+            return None;
+        }
+        match op {
+            128 => return Some(self.bool_c(false)),
+            193 => return Some(self.bool_c(true)),
+            _ => {}
+        }
+        let here = self.b.selected_function().zip(self.b.selected_block());
+        if here.is_none() || self.lane_answers.0 != here {
+            return None;
+        }
+        self.lane_answers.1.get(&(op as u32)).copied()
+    }
+
+    /// The mask just written to scalar register `idx` (and the next) has bit `v` for this lane.
+    pub fn note_lane_answer(&mut self, idx: u32, v: Word) {
+        let here = self.b.selected_function().zip(self.b.selected_block());
+        if here.is_none() || idx >= 128 || idx == crate::OP_NULL as u32 || !self.answers_kept() {
+            return;
+        }
+        if self.lane_answers.0 != here {
+            self.lane_answers = (here, HashMap::default());
+        }
+        self.lane_answers.1.insert(idx, v);
     }
     pub fn vreg(&mut self, idx: u32) -> R<Word> {
         if self.lane_guard && self.vcache_here() {
@@ -2754,9 +2823,16 @@ impl<'a> T<'a> {
                 return Ok(v);
             }
         }
-        let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
-        let hi = if self.own_bit.is_some() { self.sreg(crate::OP_EXEC_HI as u32)? } else { self.u(0) };
-        let v = self.mask_bit(lo, hi)?;
+        let v = match self.lane_answer(crate::OP_EXEC_LO) {
+            Some(v) => v,
+            None => {
+                let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
+                let hi = if self.own_bit.is_some() { self.sreg(crate::OP_EXEC_HI as u32)? } else { self.u(0) };
+                let v = self.mask_bit(lo, hi)?;
+                self.note_lane_answer(crate::OP_EXEC_LO as u32, v);
+                v
+            }
+        };
         // Not with relative addressing: a v/s_movreld could write EXEC
         // through the array.
         if self.sregs.is_empty() {
@@ -2800,10 +2876,12 @@ impl<'a> T<'a> {
         let u = self.t.u32;
         let z = self.u(0);
         if c == self.bool_c(false) {
+            self.mask_answer = Some(c);
             return Ok((z, z));
         }
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
+        self.mask_answer = Some(c);
         match self.own_bit {
             // (Pair waves: every mask whole, so that both halves branch alike: `T::pair`.)
             Some(_) if self.complete.contains(&pc) || self.pair || self.sg_waves && native_masks_part(1) => {
@@ -5582,6 +5660,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         m0_sets: Default::default(),
         rel_reads: Vec::new(),
         active_cache: None,
+        lane_answers: (None, HashMap::default()),
+        mask_answer: None,
         scc: 0,
         consts: HashMap::default(),
         interface: Vec::new(),
@@ -12175,6 +12255,81 @@ pub(crate) mod tests {
         let code = program(true);
         let w = whole_wave_pcs(&code);
         assert!(w.contains(&pcs(&code, "v_readfirstlane_b32")[0]), "{w:?}");
+    }
+
+    /// A lane's answer to a compare is taken as it is where it is still what the mask holds
+    /// (`lane_answers`): not dug out of the mask's 64 bits again, through mask logic and moves
+    /// too. After a write to either half, and in another block, it is read from the mask.
+    #[test]
+    fn a_lanes_answer_is_taken_until_its_mask_is_written() {
+        use crate::asm::{Asm, Src::*};
+        let vcc = crate::OP_VCC_LO;
+        // How many times a lane's bit is taken out of a mask's words (`mask_bit`).
+        let taken = |on: bool, build: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            // (EXEC's bit, for all below; and a mask read whole: the wave keeps its masks.)
+            a.sop1("s_bcnt1_i32_b64", 4, Code(crate::OP_EXEC_LO));
+            a.vop1("v_mov_b32", 3, S(4));
+            build(&mut a);
+            a.vop2("v_cndmask_b32", 2, V(0), 1);
+            a.end();
+            let code = crate::decode_program(&a.words()).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.wave_sg64 = true;
+            LANE_ANSWERS_HERE.with(|c| c.set(Some(on)));
+            let out = translate(&code, &plan, &spec).unwrap();
+            LANE_ANSWERS_HERE.with(|c| c.set(None));
+            assert!(out.wave_masks && out.sg_waves, "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let mut l = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut l).unwrap();
+            l.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ShiftRightLogical).count()
+        };
+        let compare = |a: &mut Asm| a.vopc("v_cmp_gt_u32", V(0), 1);
+        let one = taken(true, &|a| {
+            compare(a);
+        });
+        assert_eq!(taken(false, &|a| { compare(a); }), one + 1);
+        // Logic of two answers, their complement, a copy: still answers.
+        let chain = |a: &mut Asm| {
+            compare(a);
+            a.sop1("s_mov_b64", 20, Code(vcc));
+            a.vopc("v_cmp_lt_u32", V(1), 3);
+            a.sop2("s_and_b64", 22, S(20), Code(vcc));
+            a.sop2("s_andn2_b64", 24, S(20), S(22));
+            a.sop1("s_not_b64", vcc, S(24));
+        };
+        assert_eq!(taken(true, &chain), one);
+        // Either half written by something else, or both: the mask is asked.
+        for (what, d) in [("s_mov_b32", vcc), ("s_mov_b32", vcc + 1), ("s_mov_b64", vcc)] {
+            let n = taken(true, &|a| {
+                compare(a);
+                a.sop1(what, d, S(8));
+            });
+            assert_eq!(n, one + 1, "{what} to {d}");
+        }
+        // The pair one register further is written: its first half is this one's second.
+        assert_eq!(taken(true, &|a| { compare(a); a.sop1("s_mov_b64", vcc - 1, S(8)); }), one + 1);
+        // Another block, reached with or without the compare.
+        let n = taken(true, &|a| {
+            a.sopp("s_cbranch_scc0", 1);
+            compare(a);
+        });
+        assert!(n > one, "{n} against {one}");
+        // The same program's key differs with the switch, a pixel program's doesn't.
+        use std::hash::{Hash, Hasher};
+        let key = |s: &Spec, on: bool| {
+            LANE_ANSWERS_HERE.with(|c| c.set(Some(on)));
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            LANE_ANSWERS_HERE.with(|c| c.set(None));
+            h.finish()
+        };
+        let mut s = cs_spec([64, 1, 1]);
+        assert_ne!(key(&s, true), key(&s, false));
+        s.stage = Stage::Fragment;
+        assert_eq!(key(&s, true), key(&s, false));
     }
 
     /// A long lane guard ([`long_run`]) lets no scalar instruction pass a vector instruction that
