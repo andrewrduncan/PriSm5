@@ -10785,8 +10785,8 @@ static RELOADS_STORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// The images reloaded most in the command stream, by bytes.
 fn reloads_line() -> String {
-    let c: Vec<u64> = RELOAD_RACES.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
-    reloads_by_line() + &format!("    reloads in the command stream against their image's mark: {}; covered by another write between listing and taking the mark off {}, reloaded by another executor meanwhile {}\n", c[0], c[1], c[2])
+    let [c, w] = [&RELOAD_RACES, &super::exec::RELOADING_STATS].map(|a| a.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)));
+    reloads_by_line() + &format!("    reloads in the command stream against their image's mark: {}; covered by another write between listing and submission {} (their mark stays), reloaded by another executor meanwhile {}; waited for another executor's reload of the image {} ({:.1} ms), given up after 2 s and done after a drain {}\n", c[0], c[1], c[2], w[0], w[1] as f64 / 1e3, w[2])
 }
 
 fn reloads_by_line() -> String {
@@ -16615,6 +16615,11 @@ impl Images {
         keys.iter().filter_map(|k| self.map.get(k).filter(|i| i.overwritten && i.span > 0).map(|i| (k.base, i.span))).collect()
     }
 
+    /// Those of `keys` that were overwritten through a buffer.
+    pub fn overwritten_among(&self, keys: &[ImageKey]) -> Vec<ImageKey> {
+        keys.iter().filter(|k| self.map.get(k).is_some_and(|i| i.overwritten)).copied().collect()
+    }
+
     /// Whether any of `keys` was overwritten through a buffer.
     pub fn overwrites_pending(&self, keys: &[ImageKey]) -> bool {
         self.pending_overwrites > 0 && keys.iter().any(|k| self.map.get(k).is_some_and(|i| i.overwritten))
@@ -16734,7 +16739,9 @@ impl Images {
         Ok(SnapCheck { image_diff, moved, bytes: a.len() as u64, boxed })
     }
 
-    /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`).
+    /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`), the
+    /// reload submitted. One that a write covered since it was listed stays marked: the reload may
+    /// have read its bytes before that write.
     pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey], list: &[GpuReload]) {
         for k in keys {
             if let Some(r) = list.iter().find(|r| r.base == k.base) {
@@ -16746,6 +16753,9 @@ impl Images {
                         crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { "another executor reloaded it meanwhile" } else { "covered by another write since the reload was listed" });
                     }
                 }
+            }
+            if list.iter().any(|r| r.base == k.base && r.notes != over_notes(k.base)) {
+                continue;
             }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
@@ -19855,8 +19865,7 @@ pub(super) struct SnapCheck {
 /// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).
 static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 /// Reloads in the command stream whose image's mark was no longer theirs when it was taken off:
-/// [reloads, covered by another write since they were listed (that mark is lost, the image keeps
-/// older bytes), reloaded by another executor meanwhile (the later one's bytes may land over newer
+/// [reloads, covered by another write since they were listed (their mark stays), reloaded by another executor meanwhile (the later one's bytes may land over newer
 /// contents)].
 static RELOAD_RACES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 

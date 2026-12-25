@@ -10171,6 +10171,78 @@ static FIX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// it blocks.)
 const FIX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Overwritten images an executor reloads now, with its submit request (its identity): from
+/// before it looks at their marks until the reload is submitted and the marks are off. Two that
+/// found the same mark both reloaded, and the later reload could cover what the other had drawn
+/// since. (The mark itself stays until the submission: who sees none uses the image at once.)
+static RELOADING: Mutex<Vec<(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = Mutex::new(Vec::new());
+static RELOADING_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+/// [Reloads that waited for another executor's of the same image, microseconds they waited, waits
+/// given up: done through the CPU after a drain].
+pub(crate) static RELOADING_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// How long one waits for another's reload at most (it drains the GPU where the bytes go through
+/// the CPU).
+const RELOADING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Images this executor reloads (`RELOADING`), given up at its end.
+struct ReloadClaim(std::sync::Arc<std::sync::atomic::AtomicBool>, Vec<super::images::ImageKey>);
+
+impl ReloadClaim {
+    /// Whether an executor other than that of `mine` reloads one of `keys`.
+    fn elsewhere(g: &[(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)], keys: &[super::images::ImageKey], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        g.iter().any(|(k, o)| !std::sync::Arc::ptr_eq(o, mine) && keys.contains(k))
+    }
+
+    fn put(mut g: parking_lot::MutexGuard<Vec<(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)>>, keys: Vec<super::images::ImageKey>, mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> ReloadClaim {
+        g.extend(keys.iter().map(|k| (*k, mine.clone())));
+        ReloadClaim(mine.clone(), keys)
+    }
+
+    /// `keys` for the executor of `mine`, all at once; they come back while another has one of them.
+    fn now(keys: Vec<super::images::ImageKey>, mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<ReloadClaim, Vec<super::images::ImageKey>> {
+        let g = RELOADING.lock();
+        if Self::elsewhere(&g, &keys, mine) {
+            return Err(keys);
+        }
+        Ok(Self::put(g, keys, mine))
+    }
+
+    /// `now`, after whoever has one of them. The caller holds nothing the other one may need to
+    /// submit: no lock, no open batch. None: not within `wait`.
+    fn after(keys: Vec<super::images::ImageKey>, mine: &std::sync::Arc<std::sync::atomic::AtomicBool>, wait: std::time::Duration) -> Option<ReloadClaim> {
+        let t = std::time::Instant::now();
+        let mut g = RELOADING.lock();
+        let mut free = true;
+        while Self::elsewhere(&g, &keys, mine) {
+            if t.elapsed() > wait || super::shutting_down() || DEVICE_LOST.load(Ordering::Relaxed) {
+                free = false;
+                break;
+            }
+            RELOADING_CV.wait_for(&mut g, std::time::Duration::from_millis(1));
+        }
+        RELOADING_STATS[0].fetch_add(1, Ordering::Relaxed);
+        RELOADING_STATS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if !free {
+            RELOADING_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self::put(g, keys, mine))
+    }
+}
+
+impl Drop for ReloadClaim {
+    fn drop(&mut self) {
+        let mut g = RELOADING.lock();
+        for k in &self.1 {
+            if let Some(i) = g.iter().position(|(x, o)| x == k && std::sync::Arc::ptr_eq(o, &self.0)) {
+                g.swap_remove(i);
+            }
+        }
+        drop(g);
+        RELOADING_CV.notify_all();
+    }
+}
+
 /// `DS_FIXES_OPEN=0`: a batch ends at each reload and fast clear, as before 2026-12-17.
 fn fixes_open() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -12151,6 +12223,40 @@ mod open_fixes_tests {
         assert!(ask_for_fixes(&fixes, &[key(0x1000), key(0x2000)], &a));
         assert_eq!(asked(), [false, true, false]);
         assert!(!ask_for_fixes(&fixes, &[key(0x3000)], &c));
+    }
+
+    #[test]
+    fn an_image_is_reloaded_by_one_executor_at_a_time() {
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let [a, b] = [(); 2].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (x, y, z) = (key(0x7771_0000), key(0x7772_0000), key(0x7773_0000));
+        let held = |k: ImageKey| RELOADING.lock().iter().filter(|(q, _)| *q == k).count();
+        let long = std::time::Duration::from_secs(20);
+        let first = ReloadClaim::now(vec![x, y], &a).ok().unwrap();
+        // Another image, and one's own again: at once.
+        assert!(ReloadClaim::now(vec![z], &b).is_ok() && ReloadClaim::now(vec![x], &a).is_ok());
+        assert_eq!((held(x), held(y), held(z)), (1, 1, 0));
+        // The same image: not at once, and only when the first is through.
+        assert_eq!(ReloadClaim::now(vec![z, y], &b).err(), Some(vec![z, y]));
+        let through = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = {
+            let (b, through) = (b.clone(), through.clone());
+            std::thread::spawn(move || {
+                let c = ReloadClaim::after(vec![y], &b, long);
+                assert!(through.load(Ordering::SeqCst), "taken while another reloads it");
+                assert!(c.is_some());
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        through.store(true, Ordering::SeqCst);
+        drop(first);
+        other.join().unwrap();
+        assert_eq!((held(x), held(y)), (0, 0));
+        // One that never ends is given up, counted, and nothing taken.
+        let _stuck = ReloadClaim::now(vec![x], &a).ok().unwrap();
+        let given_up = RELOADING_STATS[2].load(Ordering::Relaxed);
+        assert!(ReloadClaim::after(vec![x], &b, std::time::Duration::from_millis(5)).is_none());
+        assert_eq!((held(x), RELOADING_STATS[2].load(Ordering::Relaxed)), (1, given_up + 1));
     }
 }
 
@@ -24598,7 +24704,37 @@ impl Exec {
             return;
         }
         self.end_rendering();
-        if self.reload_on_gpu(keys) || self.stopped {
+        // (A recorder that may not submit reloads nothing here: it stops at the drain below.)
+        let claim = if self.held || self.deferred {
+            None
+        } else {
+            match ReloadClaim::now(super::images::with(|im| im.overwritten_among(keys)), &self.submit_request) {
+                Ok(c) => Some(c),
+                Err(marked) => {
+                    // (Not with a batch open: the other one may wait for what it holds.)
+                    self.submit_for("another's image reload");
+                    if self.stopped {
+                        return;
+                    }
+                    ReloadClaim::after(marked, &self.submit_request, RELOADING_WAIT)
+                }
+            }
+        };
+        // (In the command stream with the claim only: without it, after the drain. Again while a
+        // write covered an image between the look at it and the submission: its mark stayed,
+        // `Images::reloaded_on_gpu`.)
+        for _ in 0..3 {
+            if !super::images::with(|im| im.overwrites_pending(keys)) {
+                return;
+            }
+            if claim.is_none() || !self.reload_on_gpu(keys) {
+                break;
+            }
+            if self.stopped {
+                return;
+            }
+        }
+        if self.stopped {
             return;
         }
         // Writers that bound a video-memory home left their data there: it
