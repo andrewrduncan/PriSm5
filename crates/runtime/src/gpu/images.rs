@@ -19943,8 +19943,8 @@ fn note_mark_taken(k: &ImageKey, how: &'static str) {
     let who = std::thread::current().name().unwrap_or("?").to_string();
     let now = std::time::Instant::now();
     let mut g = MARK_TAKEN.lock();
-    match g.iter_mut().find(|x| x.0 == *k) {
-        Some(x) => (x.1, x.2, x.3) = (how, who, now),
+    match g.iter().position(|x| x.0 == *k) {
+        Some(i) => g[i] = (*k, how, who, now),
         None if g.len() < 256 => g.push((*k, how, who, now)),
         None => {}
     }
