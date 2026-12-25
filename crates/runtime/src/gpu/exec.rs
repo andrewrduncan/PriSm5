@@ -12785,9 +12785,15 @@ mod span_lookup_tests {
                     exec.wait_own();
                     (0..LANES * FIELDS).map(|k| unsafe { (out as *mut u32).add(k).read_volatile() }).collect::<Vec<u32>>()
                 };
-                // Until its pipeline is made; then some more.
+                // Until its pipeline is made and the heap's pages are in the table; then some more.
+                // (The heap is read only through a V# the program makes: its pages come in as a
+                // flip brings them, from the misses programs reported; no flips here, so as a flip.)
                 let t0 = std::time::Instant::now();
                 while read() != want {
+                    super::super::pagetable::page_in_misses();
+                    super::super::pagetable::retry_leaves();
+                    super::super::pagetable::note_regions();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     let got = read();
                     let bad = got.iter().zip(&want).position(|(g, w)| g != w);
                     assert!(t0.elapsed().as_secs() < 20, "{how}, set {set:#x}: first wrong word {bad:?} (lane, field): {:x?}", bad.map(|i| (i / FIELDS, i % FIELDS, got[i], want[i])));
