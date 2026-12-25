@@ -1986,16 +1986,6 @@ fn stamp(w: &AtomicU32, f: u32) {
     }
 }
 
-/// Guest [base, end)'s MiB out in chunks c0..=c1 come back in, if `tune slot_mib_back` (N flips)
-/// and the refresh's ordering rules allow all of them (slots-skip-plan, SPORTS 2026-12-25):
-/// 1. no write of any recorded for N flips (`CHUNK_WROTE`, `SLOT_MIB_WROTE`);
-/// 2. no batch still open (recorded, not handed over) that began before or at that write's flip
-///    (`exec::oldest_open_flip`): a write recorded into it has no sequence yet;
-/// 3. no unfinished batch writes them (`exec::written_unfinished`): a write and its write-back
-///    belong to one batch, so guest memory holds the bytes once it completed.
-/// Then their slot pages are invalidated first and their marks cleared after: a reader that sees a
-/// MiB in finds its pages invalid and uploads them from guest memory in queue order. A write racing
-/// this marks it out again (`slots_written`: SeqCst, invalidating anew). False: any stays out.
 /// The latest write stamp of chunk `c`'s MiB `out` (by MiB where it has a slot, else the chunk's).
 fn latest_wrote(c: usize, out: u64) -> u32 {
     let k = SLOT_OF[c].load(Ordering::SeqCst);
@@ -2013,6 +2003,16 @@ thread_local! {
     static BACK_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
+/// Guest [base, end)'s MiB out in chunks c0..=c1 come back in, if `tune slot_mib_back` (N flips)
+/// and the refresh's ordering rules allow all of them (slots-skip-plan, SPORTS 2026-12-25):
+/// 1. no write of any recorded for N flips (`CHUNK_WROTE`, `SLOT_MIB_WROTE`);
+/// 2. no batch still open (recorded, not handed over) that began before or at that write's flip
+///    (`exec::oldest_open_flip`): a write recorded into it has no sequence yet;
+/// 3. no unfinished batch writes them (`exec::written_unfinished`): a write and its write-back
+///    belong to one batch, so guest memory holds the bytes once it completed.
+/// Then their slot pages are invalidated first and their marks cleared after: a reader that sees a
+/// MiB in finds its pages invalid and uploads them from guest memory in queue order. A write racing
+/// this marks it out again (`slots_written`: SeqCst, invalidating anew). False: any stays out.
 fn mib_back(c0: usize, c1: usize, base: u64, end: u64) -> bool {
     let n = super::tune::slot_mib_back();
     if n == 0 {
