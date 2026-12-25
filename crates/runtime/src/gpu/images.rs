@@ -5083,7 +5083,7 @@ fn empty_slabs_line() -> String {
     let f = |i: usize| SLAB_FLIPS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
     format!(
         "    emptying slabs of image memory (`tune empty_slabs` {}): {}; textures moved for it {} ({} MiB, {:.1} us each on the thread), checks with room to spare but no slab whose images can all be moved {} (textures in slabs an open batch may have looked up at the last: {} MiB); the longest flip with moves {:.1} ms (moves of one flip at most {:.2} ms), without {:.1} ms\n",
-        super::tune::empty_slabs() as u8, super::slab::emptied_line(), n(0), n(1) >> 20, n(2) as f64 / 1e3 / n(0).max(1) as f64, n(3), n(4) >> 20, f(0), f(2), f(1)
+        super::tune::empty_slabs(), super::slab::emptied_line(), n(0), n(1) >> 20, n(2) as f64 / 1e3 / n(0).max(1) as f64, n(3), n(4) >> 20, f(0), f(2), f(1)
     )
 }
 #[cfg(not(gpu_vulkan))]
@@ -5489,9 +5489,15 @@ pub fn maybe_evict() {
     }
     st.mark(1);
     let check = ms >= LAST.load(Relaxed) + EVICT_CHECK_MS;
-    if let Some(mut g) = IMAGES.try_lock() {
-        if let Some(im) = g.as_mut() {
-            im.empty_slabs(frame, check);
+    // (Off: once more after it was on, to let go of a slab half emptied.)
+    static EMPTYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let emptying = super::tune::empty_slabs() != 0;
+    if emptying || EMPTYING.load(Relaxed) {
+        if let Some(mut g) = IMAGES.try_lock() {
+            if let Some(im) = g.as_mut() {
+                im.empty_slabs(frame, check);
+                EMPTYING.store(emptying, Relaxed);
+            }
         }
     }
     if !check {
@@ -15993,8 +15999,8 @@ impl Images {
     }
 
     /// `tune empty_slabs`: one slab of the textures' memory at a time is emptied, its images copied
-    /// into free room of the others (`swap_texture`), at most `MOVES` or `MOVE_BYTES` a flip, only
-    /// textures no open batch looked up (`Unused`); the
+    /// into free room of the others (`swap_texture`), at most `MOVES` or `MOVE_BYTES` a flip, with 1
+    /// only textures no open batch looked up (`Unused`); the
     /// slab goes back to the driver once the batches that read the old images are done. At a
     /// `check` the next one is chosen, if there is free room worth one (`slab::to_empty`).
     fn empty_slabs(&mut self, frame: u64, check: bool) {
@@ -16018,7 +16024,8 @@ impl Images {
             SLAB_FLIPS[!moved as usize].fetch_max((at - before).as_nanos() as u64, Relaxed);
         }
         // (Another queue's work is not ordered after the uploads the copies go with.)
-        let on = super::tune::empty_slabs() && super::tune::upload_batch() && hal::timelines().compute.is_none() && hal::timelines().copied.is_none();
+        let how = super::tune::empty_slabs();
+        let on = how != 0 && super::tune::upload_batch() && hal::timelines().compute.is_none() && hal::timelines().copied.is_none();
         if !on {
             if let Some(e) = now.take() {
                 hal::slab_stays(e.slab);
@@ -16036,9 +16043,11 @@ impl Images {
             let mut busy = 0;
             for i in self.map.values().filter(|i| !i.gpu_written && i.source.is_some()) {
                 let Some(n) = hal::image_slab(&i.mem) else { continue };
-                if unused.since(i.used.get(), super::exec::none_open_since) {
+                let free = unused.since(i.used.get(), super::exec::none_open_since);
+                if free || how == 2 {
                     *movable.entry(n).or_default() += i.bytes;
-                } else {
+                }
+                if !free {
                     busy += i.bytes;
                 }
             }
@@ -16061,7 +16070,7 @@ impl Images {
             let Some(k) = e.keys.pop() else { break };
             let Some(i) = self.map.get(&k).filter(|i| hal::image_slab(&i.mem) == Some(e.slab)) else { continue };
             let its = i.bytes;
-            if !self.only_uploaded(&k, i) || !unused.since(i.used.get(), super::exec::none_open_since) {
+            if !self.only_uploaded(&k, i) || how != 2 && !unused.since(i.used.get(), super::exec::none_open_since) {
                 // (Written by the GPU since: it stays, and so does its slab.)
                 stuck |= i.gpu_written || later.len() >= 64;
                 later.push(k);

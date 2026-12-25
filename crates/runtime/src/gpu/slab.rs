@@ -514,7 +514,7 @@ pub fn alloc(req: vk::MemoryRequirements, requires_own: bool, prefers_own: bool,
     // with the card full the room of evicted textures went to nobody. GTA VI's world turned black,
     // 10.8 million refusals with up to 3.6 GB free in its slabs, and came back once it was paused.)
     // (Images the GPU writes only go among textures where no new slab is to be had.)
-    let apart = super::tune::empty_slabs();
+    let apart = super::tune::empty_slabs() != 0;
     let failing = g.failing();
     let found = carve_apart(&mut g.slabs, ty, req.size, align, texture, !apart || texture || failing);
     if let Some((i, memory, at)) = found {
@@ -592,7 +592,7 @@ fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64, texture:
 /// `carve_in` among the slabs of the image's own kind first (`tune empty_slabs`), then with
 /// `anywhere` in all of them.
 fn carve_apart(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64, texture: bool, anywhere: bool) -> Option<(usize, ash::vk::DeviceMemory, u64)> {
-    let own = if super::tune::empty_slabs() { carve_in(slabs, ty, size, align, Some(texture)) } else { None };
+    let own = if super::tune::empty_slabs() != 0 { carve_in(slabs, ty, size, align, Some(texture)) } else { None };
     own.or_else(|| anywhere.then(|| carve_in(slabs, ty, size, align, None)).flatten())
 }
 
