@@ -3510,6 +3510,7 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
+pub use lean::{memo_line as lean_memo_line, memo_window as lean_memo_window};
 
 /// `DS_LEAN_POS=1`: the positional lean census is on (`lean::pos_on`).
 pub(super) fn lean_pos_on() -> bool {
