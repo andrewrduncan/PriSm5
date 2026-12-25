@@ -14003,22 +14003,27 @@ struct DrWatch {
     base: u64,
     size: u64,
     hash: u64,
+    /// Zero bytes at recording, per mille.
+    zeros: u32,
     unfinished: bool,
     queue: String,
     batch: u64,
 }
 static DR_WATCH: parking_lot::Mutex<Vec<DrWatch>> = parking_lot::Mutex::new(Vec::new());
-/// The flip each (vs, ps, index address) was first drawn in.
-static DR_FIRST: parking_lot::Mutex<Option<HashMap<(u64, u64, u64), u64>>> = parking_lot::Mutex::new(None);
+/// Each (vs, ps, index address): the flip it last appeared in after a flip without it, and the
+/// last flip it was drawn in.
+static DR_FIRST: parking_lot::Mutex<Option<HashMap<(u64, u64, u64), (u64, u64)>>> = parking_lot::Mutex::new(None);
 
-fn dr_hash(base: u64, size: u64) -> Option<u64> {
+/// A guest range's hash and its zero bytes per mille.
+fn dr_hash(base: u64, size: u64) -> Option<(u64, u32)> {
     if !super::cp::guest_readable(base, size) {
         return None;
     }
     let b = unsafe { std::slice::from_raw_parts(base as *const u8, size as usize) };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hasher::write(&mut h, b);
-    Some(std::hash::Hasher::finish(&h))
+    let z = b.iter().filter(|&&x| x == 0).count() as u64 * 1000 / b.len().max(1) as u64;
+    Some((std::hash::Hasher::finish(&h), z as u32))
 }
 
 /// `tune draw_reads`: two flips after watched draws, their buffers' bytes again and the writers
@@ -14034,21 +14039,25 @@ pub(crate) fn draw_reads_flip(flip: u64) {
         return;
     }
     let ring = DR_WRITERS.lock();
-    let (mut changed, mut unf, mut written) = (0, 0, 0);
+    let (mut changed, mut unf, mut written, mut zeroed) = (0, 0, 0, 0);
     let mut lines = 0;
     for w in &due {
         let now = dr_hash(w.base, w.size);
-        let ch = now != Some(w.hash);
+        let ch = now.map(|x| x.0) != Some(w.hash);
+        let z_now = now.map_or(0, |x| x.1);
+        // Mostly zero at recording and much less so later: written after it.
+        let filled_late = w.zeros >= 500 && z_now + 200 <= w.zeros;
+        zeroed += filled_late as u32;
         let wr: Vec<String> = ring.iter().rev().filter(|r| r.0 < w.base + w.size && w.base < r.0 + r.1 && r.5 + 1 >= w.flip).take(3).map(|r| format!("{} batch {} cs {:#x} flip {}", r.2, r.3, r.4, r.5)).collect();
         changed += ch as u32;
         unf += w.unfinished as u32;
         written += !wr.is_empty() as u32;
-        if lines < 60 && (ch || w.unfinished || !wr.is_empty()) {
+        if lines < 60 && (filled_late || w.unfinished || !wr.is_empty() || (ch && lines < 20)) {
             lines += 1;
-            crate::info!("draw reads: flip {} {} batch {}: vs {:#x} ps {:#x} ib {:#x} reads {:#x}+{:#x}: unfinished writer at recording {}, bytes changed by flip {} {}, writers [{}]", w.flip, w.queue, w.batch, w.key.0, w.key.1, w.key.2, w.base, w.size, w.unfinished, flip, ch, wr.join("; "));
+            crate::info!("draw reads: flip {} {} batch {}: vs {:#x} ps {:#x} ib {:#x} reads {:#x}+{:#x}: zero bytes at recording {} permille, at flip {flip} {z_now}; unfinished writer at recording {}, bytes changed {ch}, writers [{}]", w.flip, w.queue, w.batch, w.key.0, w.key.1, w.key.2, w.base, w.size, w.zeros, w.unfinished, wr.join("; "));
         }
     }
-    crate::info!("draw reads: {} buffers of new draws checked at flip {flip}: {changed} changed since recording, {unf} with an unfinished writer then, {written} written by a dispatch from the flip before theirs on", due.len());
+    crate::info!("draw reads: {} buffers of reappearing draws checked at flip {flip}: {changed} changed since recording, {zeroed} mostly zero at recording and filled since, {unf} with an unfinished writer then, {written} written by a dispatch from the flip before theirs on", due.len());
 }
 
 /// `tune draw_reads`: one dispatch's writes (`DR_WRITERS`).
@@ -14064,17 +14073,25 @@ fn dr_note_writes(writes: &[(u64, u64)], queue: &str, batch: u64, program: u64) 
 }
 
 impl Exec {
-    /// `tune draw_reads`: a draw whose (vs, ps, index address) is new in the last 2 flips (as at a
-    /// camera cut) has its vertex stage's buffers watched (`DrWatch`, at most 400 a flip, each
+    /// `tune draw_reads`: a draw whose (vs, ps, index address) appeared in the last 3 flips after
+    /// a flip without it (as at a camera cut) has its vertex stage's buffers watched (`DrWatch`, at most 2,000 a flip, each
     /// at most 8 MiB).
     pub(crate) fn watch_draw_reads(&self, vs: &Prepared, ps: u64, ib: u64, flip: u64) {
         let key = (vs.addr, ps, ib);
-        let first = *DR_FIRST.lock().get_or_insert_with(HashMap::new).entry(key).or_insert(flip);
-        if flip < 300 || flip > first + 1 {
+        let appeared = {
+            let mut g = DR_FIRST.lock();
+            let e = g.get_or_insert_with(HashMap::new).entry(key).or_insert((flip, flip));
+            if e.1 + 1 < flip {
+                e.0 = flip;
+            }
+            e.1 = e.1.max(flip);
+            e.0
+        };
+        if flip < 300 || flip > appeared + 2 {
             return;
         }
         let mut g = DR_WATCH.lock();
-        if g.iter().filter(|w| w.flip == flip).count() >= 400 {
+        if g.iter().filter(|w| w.flip == flip).count() >= 2000 {
             return;
         }
         for r in vs.resources.iter() {
@@ -14089,8 +14106,8 @@ impl Exec {
             if size > 8 << 20 || g.iter().any(|w| w.flip == flip && w.base == base && w.size == size) {
                 continue;
             }
-            let Some(hash) = dr_hash(base, size) else { continue };
-            g.push(DrWatch { flip, key, base, size, hash, unfinished: self.writes_unfinished(base, size), queue: self.name.clone(), batch: self.batch_count });
+            let Some((hash, zeros)) = dr_hash(base, size) else { continue };
+            g.push(DrWatch { flip, key, base, size, hash, zeros, unfinished: self.writes_unfinished(base, size), queue: self.name.clone(), batch: self.batch_count });
         }
     }
 }
