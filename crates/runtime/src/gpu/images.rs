@@ -15699,6 +15699,12 @@ impl Images {
         }
     }
 
+    /// The word and bytes of a fill of no known image's metadata at `meta` (`note_loose_fill`;
+    /// diagnosis).
+    pub fn loose_fill_at(&self, meta: u64) -> Option<(u32, u64)> {
+        self.loose_fills.get(&meta).map(|f| (f.word, f.len))
+    }
+
     /// Whether a fill of [base, base+len) may be of metadata no image is known to have.
     /// (Metadata blocks and depth or stencil planes: page-aligned, a few KiB to tens of MiB.)
     pub fn fill_is_loose(&self, base: u64, len: u64) -> bool {
@@ -18543,6 +18549,7 @@ impl Images {
                 trace_image_event(&k, format_args!("bound as a render target (surface {}x{} {:?})", s.width, s.height, s.format));
             }
         }
+        super::exec::note_block_pass_target(k.base, k.width, k.height, k.format);
         let img = self.map.get_mut(&k).unwrap();
         if !img.gpu_written {
             crate::info!("images: {:#x} {}x{} {:?} becomes a render target", k.base, k.width, k.height, k.format);
