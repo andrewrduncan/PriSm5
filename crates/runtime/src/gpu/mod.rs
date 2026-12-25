@@ -297,9 +297,9 @@ pub mod tune {
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 10, value: AtomicU64::new(UNSET) },
-        Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 240, value: AtomicU64::new(UNSET) },
-        Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 60, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -905,11 +905,12 @@ pub mod tune {
     }
 
     /// Old textures leave video memory before it is full (`images::old_verdict`, a slice of the
-    /// cache a flip): 1 those whose guest memory is unmapped or remapped at once, and those written
-    /// since their upload unused `old_drop_l1` s; 2 also those as uploaded unused `old_drop_l2` s
+    /// cache a flip): 1 those whose guest memory is unmapped or remapped, and those written since
+    /// their upload, unused `old_drop_l1` s; 2 also those as uploaded unused `old_drop_l2` s
     /// (`old_drop_l2_over` s with video memory over half the budget; instead of `DS_IMAGE_AGE_S`'s
-    /// ageing). Never GPU-written images, block views' textures, what was used in the last 3 flips.
-    /// 0: off.
+    /// ageing). Never GPU-written images, block views' textures, what was used in the last 3 flips;
+    /// GPU-written images whose memory is unmapped and unused `old_drop_l2` s are counted (how
+    /// often their address comes back within 60 s), not dropped. 0: off.
     pub fn old_drop() -> u64 {
         get(OLD_DROP)
     }

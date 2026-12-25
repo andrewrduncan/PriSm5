@@ -5738,8 +5738,8 @@ struct OldLimits {
     l2_over: u64,
 }
 
-/// Which rule of `tune old_drop` lets the image go now, if any: 0 its memory unmapped or remapped,
-/// 1 written since its upload and unused `l1`, 2 (mode 2) as uploaded and unused `l2` (`l2_over`
+/// Which rule of `tune old_drop` lets the image go now, if any: 0 its memory unmapped or remapped
+/// and unused `l1`, 1 written since its upload and unused `l1`, 2 (mode 2) as uploaded and unused `l2` (`l2_over`
 /// over the mark). Never what guest memory doesn't hold, what is kept, what is in system memory
 /// (frees no video memory), or what was used or written within `ROOM_AGE` flips (the shown picture,
 /// the frame in flight).
@@ -5749,7 +5749,7 @@ fn old_verdict(f: &OldFacts, frame: u64, mode: u64, over_mark: bool, l: OldLimit
         return None;
     }
     match f.kind? {
-        OldKind::Unmapped | OldKind::Remapped => Some(0),
+        OldKind::Unmapped | OldKind::Remapped => (age >= l.l1).then_some(0),
         OldKind::Written => (age >= l.l1).then_some(1),
         OldKind::AsUploaded => (mode >= 2 && age >= if over_mark { l.l2_over } else { l.l2 }).then_some(2),
     }
@@ -5760,8 +5760,9 @@ fn old_drop_counts_every_use_and_keeps_what_it_must() {
     let l = OldLimits { l1: 300, l2: 7200, l2_over: 1800 };
     let f = |kind, last_use| OldFacts { gpu_owned: false, kept: false, in_system: false, last_use, kind: Some(kind) };
     // Rule 1 at once, rule 2 after l1, rule 3 only in mode 2, sooner over the mark.
-    assert_eq!(old_verdict(&f(OldKind::Unmapped, 100), 110, 1, false, l), Some(0));
-    assert_eq!(old_verdict(&f(OldKind::Remapped, 100), 110, 1, false, l), Some(0));
+    assert_eq!(old_verdict(&f(OldKind::Unmapped, 100), 110, 1, false, l), None);
+    assert_eq!(old_verdict(&f(OldKind::Unmapped, 100), 400, 1, false, l), Some(0));
+    assert_eq!(old_verdict(&f(OldKind::Remapped, 100), 400, 1, false, l), Some(0));
     assert_eq!(old_verdict(&f(OldKind::Written, 100), 110, 1, false, l), None);
     assert_eq!(old_verdict(&f(OldKind::Written, 100), 400, 1, false, l), Some(1));
     assert_eq!(old_verdict(&f(OldKind::AsUploaded, 0), 9000, 1, false, l), None);
@@ -5771,7 +5772,7 @@ fn old_drop_counts_every_use_and_keeps_what_it_must() {
     // Off, and what must stay: used or written within ROOM_AGE, GPU-owned, kept (block views),
     // in system memory, the mapping table busy.
     assert_eq!(old_verdict(&f(OldKind::Unmapped, 0), 100, 0, false, l), None);
-    assert_eq!(old_verdict(&f(OldKind::Unmapped, 100), 100 + ROOM_AGE - 1, 1, false, l), None);
+    assert_eq!(old_verdict(&OldFacts { kind: Some(OldKind::Unmapped), ..f(OldKind::Unmapped, 100) }, 100 + ROOM_AGE - 1, 1, false, OldLimits { l1: 0, ..l }), None);
     for g in [OldFacts { gpu_owned: true, ..f(OldKind::Unmapped, 0) }, OldFacts { kept: true, ..f(OldKind::Unmapped, 0) }, OldFacts { in_system: true, ..f(OldKind::Unmapped, 0) }, OldFacts { kind: None, ..f(OldKind::Unmapped, 0) }] {
         assert_eq!(old_verdict(&g, 100, 2, true, l), None);
     }
@@ -5785,6 +5786,44 @@ fn old_drop_counts_every_use_and_keeps_what_it_must() {
     let last = img.get().max(img.last_written().unwrap_or(0));
     assert_eq!(last, 800);
     assert_eq!(old_verdict(&f(OldKind::Written, last), 801, 1, false, l), None);
+}
+
+/// `tune old_drop` (rule 4, counted only): GPU-written images whose memory has been unmapped and
+/// that went unused `l2` flips, by base: (when first seen so, the flip of their last use, bytes).
+static CARD_WATCH: parking_lot::Mutex<Option<std::collections::HashMap<u64, (std::time::Instant, u64, u64)>>> = parking_lot::Mutex::new(None);
+/// Rule 4's count: [watched, bytes]; [came back (mapped again or used again) within 10 / 30 /
+/// 60 s of being watched: count, bytes]; [not back after 60 s, bytes].
+pub static CARD_BACK: [[std::sync::atomic::AtomicU64; 2]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+
+/// Rule 4's count for one GPU-written image the slice looked at (it is never dropped for it).
+fn card_watch(base: u64, bytes: u64, last_use: u64, frame: u64, kind: Option<OldKind>, unused: u64, now: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(kind) = kind else { return };
+    let mut g = CARD_WATCH.lock();
+    let m = g.get_or_insert_with(Default::default);
+    match m.get(&base).copied() {
+        None => {
+            if kind == OldKind::Unmapped && frame.saturating_sub(last_use) >= unused {
+                m.insert(base, (now, last_use, bytes));
+                CARD_BACK[0][0].fetch_add(1, Relaxed);
+                CARD_BACK[0][1].fetch_add(bytes, Relaxed);
+            }
+        }
+        Some((at, used, b)) => {
+            let secs = now.duration_since(at).as_secs();
+            let back = kind != OldKind::Unmapped || last_use > used;
+            let class = if back { [10, 30, 60].iter().position(|&s| secs < s).map(|c| c + 1) } else { None };
+            if let Some(c) = class {
+                CARD_BACK[c][0].fetch_add(1, Relaxed);
+                CARD_BACK[c][1].fetch_add(b, Relaxed);
+                m.remove(&base);
+            } else if secs >= 60 {
+                CARD_BACK[4][0].fetch_add(1, Relaxed);
+                CARD_BACK[4][1].fetch_add(b, Relaxed);
+                m.remove(&base);
+            }
+        }
+    }
 }
 
 /// `tune old_drop`: keys of the cache still to be looked at this sweep.
@@ -5810,7 +5849,11 @@ fn old_drop_part() -> String {
             format!("{name}: {} ({} MiB), made again within {}", OLD_DROPPED[r][0].load(Relaxed), OLD_DROPPED[r][1].load(Relaxed) >> 20, again.join(", "))
         })
         .collect();
-    format!("; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget): {}", super::tune::old_drop(), super::tune::old_drop_l1(), super::tune::old_drop_l2(), super::tune::old_drop_l2_over(), v.join("; "))
+    let c = |i: usize| (CARD_BACK[i][0].load(Relaxed), CARD_BACK[i][1].load(Relaxed) >> 20);
+    format!(
+        "; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget): {}; GPU-written images with their memory unmapped, unused l2 (rule 4, counted, not dropped): {:?} (count, MiB), back within 10 s {:?}, 30 s {:?}, 60 s {:?}, not back after 60 s {:?}",
+        super::tune::old_drop(), super::tune::old_drop_l1(), super::tune::old_drop_l2(), super::tune::old_drop_l2_over(), v.join("; "), c(0), c(1), c(2), c(3), c(4)
+    )
 }
 
 const AGE_EVERY_MS: u64 = 1000;
@@ -19256,6 +19299,9 @@ impl Images {
                 last_use: i.used.get().max(i.used.last_written().unwrap_or(0)),
                 kind: m.as_ref().map(|m| old_kind(m, i)),
             };
+            if facts.gpu_owned {
+                card_watch(k.base, i.bytes, facts.last_use, frame, facts.kind, limits.l2, now);
+            }
             let Some(rule) = old_verdict(&facts, frame, mode, over_mark, limits) else { continue };
             if let Some((e, bytes, _)) = self.drop_image(&k) {
                 OLD_DROPPED[rule][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
