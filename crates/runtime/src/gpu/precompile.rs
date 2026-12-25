@@ -1063,6 +1063,11 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64) {
+    // (`DS_COMPILE_TRACE=1`: against the program's first draw, the "first use" lines, the lead a
+    // pipeline made from the object would have.)
+    if super::exec::compile_trace_on() {
+        crate::info!("compile trace: graphics object created for program {addr:#x} at flip {}", super::FRAMES.load(Ordering::Relaxed));
+    }
     if super::tune::precompile() >= 2 {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();

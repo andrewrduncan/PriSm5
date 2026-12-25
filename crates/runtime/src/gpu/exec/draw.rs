@@ -4577,7 +4577,7 @@ impl Exec {
                             None => gfx_pipe_with(&key, hkey, (&**vs.tr, vs.addr), ps.as_ref().map(|p| (&**p.tr, p.addr)), push_mode, &created)?,
                         };
                         if compile_trace() {
-                            crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x} after {} ms{}", vs.addr, t.elapsed().as_millis(), if created.get() { "" } else { " (made by another thread)" });
+                            crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x} after {} ms{} at flip {frame}", vs.addr, t.elapsed().as_millis(), if created.get() { "" } else { " (made by another thread)" });
                             if let Some(d) = ahead_gfx_diff(&key, &vs, ps.as_ref()) {
                                 crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
                             }
