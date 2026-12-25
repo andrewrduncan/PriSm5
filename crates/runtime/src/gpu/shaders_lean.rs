@@ -345,6 +345,8 @@ thread_local! {
 /// table), fell back (unreadable or unevaluable), fell back (diagnosis), checked, differing,
 /// of those equal at a second lean read, still differing then].
 pub static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Lean preparations made with their plan's shared parts (`tune shared_parts`).
+static PARTED: AtomicU64 = AtomicU64::new(0);
 
 fn slot(key: u64) -> usize {
     ((key ^ (key >> 21) ^ (key >> 43)) as usize) & (PLAN_SLOTS - 1)
@@ -1129,6 +1131,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     let nodes: &Build = &nodes_ref;
     let mut vals = ValsBack(Vals::take(nodes.len() + nodes.parts.len()));
     let shared_parts = super::super::tune::shared_parts();
+    let parted = shared_parts && !nodes.parts.is_empty();
     LAST_WIDE.with(|w| w.set(lp.wide));
     let code_base = addr;
     let nres = lp.res.len();
@@ -1445,6 +1448,9 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     drop(nodes_ref);
     pool::put_addrs(chain_vals);
     STATS[0].fetch_add(1, Ordering::Relaxed);
+    if parted {
+        PARTED.fetch_add(1, Ordering::Relaxed);
+    }
     let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
     mark(4);
     if phases {
@@ -1939,7 +1945,8 @@ pub fn status() -> String {
                 p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
-    let timing = pixel_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
+    let parted = format!("    lean preparations made with shared parts (`tune shared_parts` {}): {}\n", super::super::tune::shared_parts() as u8, PARTED.load(Ordering::Relaxed));
+    let timing = parted + &pixel_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
     if s.iter().all(|&x| x == 0) {
         return timing;
@@ -1954,7 +1961,7 @@ pub fn status() -> String {
     ) + &timing
 }
 
-/// The preparation of recorded draws (`gpu::drawdump`), without card and game:
+/// The preparation of recorded draws (written by a diagnosis build, branch `vulkan/shared-parts-diag`), without card and game:
 /// `DS_BENCH_DRAWS=file[,file] <test binary> bench_recorded_draws --ignored --nocapture --test-threads 1`.
 /// Every draw both ways (`tune shared_parts` 0 and 1), compared; then draw 80 over and over by turns.
 #[cfg(test)]
@@ -2021,6 +2028,8 @@ mod bench {
                 }
                 i += n;
             }
+            // (The lane takes only programs of a registered shader object.)
+            guest_gpu::shader_metadata::register_shader(ps, 1, 4 * na, || None);
             let ctx = f[i..i + 1024].to_vec();
             i += 1024;
             let mut draws = Vec::new();
@@ -2034,6 +2043,10 @@ mod bench {
                 i += nw;
             }
             let prep = |d: &Draw| super::super::prepare_ps(&Regs { sh: &d.sh, ctx: &ctx });
+            if let Some(Err(why)) = draws.first().map(|d| { set(d); prep(d).map(|_| ()) }) {
+                println!("{ps:#x}: left out: {why}");
+                continue;
+            }
             // (The full path makes the plans and translations; the lane learns them.)
             for on in [0, 1] {
                 assert!(tune::set("shared_parts", on));
@@ -2051,6 +2064,8 @@ mod bench {
                 let mut got = Vec::new();
                 for on in [0, 1u64] {
                     assert!(tune::set("shared_parts", on));
+                    // (A setting's change drops the templates the lane starts from: made again first.)
+                    prep(d).unwrap();
                     let before = (STATS[0].load(Ordering::Relaxed), PARTS_MADE.with(|c| c.get()), super::super::LEAVES_MADE.with(|c| c.get()));
                     let p = prep(d).unwrap();
                     lean += STATS[0].load(Ordering::Relaxed) - before.0;
@@ -2070,6 +2085,8 @@ mod bench {
             }
             let n = draws.len() as u64;
             println!("{ps:#x}: {n} draws, {lean} of {} by the lane, both ways equal; bytes read as recorded in {same}", 2 * n);
+            let why: Vec<String> = (1..WHY_NAMES.len()).map(|k| (WHY_NAMES[k], WHY[k].swap(0, Ordering::Relaxed))).filter(|w| w.1 != 0).map(|(k, n)| format!("{k} {n}")).collect();
+            println!("  left to the full path as unsupported: {}", if why.is_empty() { "none".into() } else { why.join(", ") });
             for (on, s) in sums.iter().enumerate() {
                 println!("  shared_parts {on}: a draw reads {} ranges, {} words; parts worked out {}, tree leaves and loads {}", s[0] / n, s[1] / n, s[2] / n, s[3] / n);
             }
@@ -2080,15 +2097,15 @@ mod bench {
                 let on = [0, 1, 1, 0][turn % 4];
                 assert!(tune::set("shared_parts", on as u64));
                 let t = std::time::Instant::now();
-                for _ in 0..1000 {
+                for _ in 0..250 {
                     std::hint::black_box(prep(d).unwrap());
                 }
-                us[on].push(t.elapsed().as_secs_f64() * 1e3);
+                us[on].push(t.elapsed().as_secs_f64() * 4e3);
             }
             for v in &mut us {
                 v.sort_by(f64::total_cmp);
             }
-            println!("  one draw over and over, us a preparation (median of 20 x 1000): 0: {:.2}, 1: {:.2}", us[0][10], us[1][10]);
+            println!("  one draw over and over, us a preparation (median of 20 x 250): 0: {:.2}, 1: {:.2}", us[0][10], us[1][10]);
         }
     }
 }
