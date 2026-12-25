@@ -1405,6 +1405,13 @@ pub fn past_wait_status() -> String {
             format!("    stale pages uploaded before their stretch (`tune past_repair`): {} stretches, {} runs, {} pages\n", r(0), r(1), r(2))
         }
     } + &{
+        let d = |i: usize| super::exec::DROPPED_UP[i].load(Ordering::Relaxed);
+        if d(0) == 0 {
+            String::new()
+        } else {
+            format!("    chunks dropped at their turn with uploads: {}, of them {} with pages still lacking, uploaded before the next chunk's turn ({} pages)\n", d(0), d(1), d(2))
+        }
+    } + &{
         let k = |i: usize| PAST_POLLS[i].load(Ordering::Relaxed);
         if k(1) == 0 {
             String::new()
@@ -4738,6 +4745,11 @@ impl Cp {
         self.exec.as_mut().and_then(|e| e.submit_closed())
     }
 
+    /// The pages the batches this worker closed upload (`Exec::closed_uploads`).
+    pub fn worker_uploads(&self) -> Vec<(u64, u64)> {
+        self.exec.as_ref().map(|e| e.closed_uploads()).unwrap_or_default()
+    }
+
     /// Drops the batches this worker closed (a cancelled parallel run).
     pub fn worker_discard(&mut self) {
         if let Some(e) = self.exec.as_mut() {
@@ -5758,6 +5770,7 @@ impl Cp {
         if let (Some(seq), Some(e)) = (done.last, self.exec.as_mut()) {
             e.depend_on(seq, false);
         }
+        self.upload_dropped(&done.up);
         self.set_chunk_state(&done.state);
         match done.stopped {
             Some(s) => {
@@ -6423,6 +6436,7 @@ impl Cp {
         let mut writes = super::ranges::Ranges::new();
         let mut end_state: Option<ChunkState> = None;
         let mut stopped: Option<(super::par::Place, ChunkState)> = None;
+        let mut up = Vec::new();
         while pr.next < pr.starts.len() {
             let i = pr.next;
             pr.next += 1;
@@ -6443,6 +6457,7 @@ impl Cp {
                 super::par::note_stop(done.why);
                 super::par::STOPS.fetch_add(1, Ordering::Relaxed);
                 stopped = Some((s, done.state));
+                up = done.up;
                 break;
             }
             end_state = Some(done.state);
@@ -6502,6 +6517,7 @@ impl Cp {
                 self.set_chunk_state(&st);
                 if pr.next < pr.starts.len() {
                     self.par = Some(pr);
+                    self.upload_dropped(&up);
                 }
                 self.go_on_at(s)
             }
@@ -6600,6 +6616,19 @@ impl Cp {
         super::par::CANCELLED.fetch_add(1, Ordering::Relaxed);
         if pr.held {
             self.held_cancelled();
+        }
+    }
+
+    /// A chunk of the run being collected was dropped at its turn: the pages it would have uploaded
+    /// (`par::Done::up`) that are still lacking go to the GPU before the next chunk's turn, which
+    /// may have left them to it (`Exec::upload_dropped`). Not possible: the rest of the run is
+    /// cancelled and recorded here.
+    fn upload_dropped(&mut self, up: &[(u64, u64)]) {
+        if up.is_empty() || self.par.is_none() {
+            return;
+        }
+        if !self.exec.as_mut().is_some_and(|e| e.upload_dropped(up)) {
+            self.par_cancel();
         }
     }
 
