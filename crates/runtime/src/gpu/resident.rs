@@ -1743,6 +1743,12 @@ pub fn holds_range(base: u64, size: u64) -> bool {
     base >= MIRROR_BASE && end <= MIRROR_END && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
 }
 
+/// Whether the mirror holds guest [base, base+size) in one piece, in the span or in slots.
+#[inline]
+pub fn placed_range(base: u64, size: u64) -> bool {
+    holds_range(base, size) || size > 0 && matches!((slot_place(base), slot_place(base + size - 1)), (Some(a), Some(b)) if b - a == size - 1) && !holds(base)
+}
+
 #[inline]
 fn off_of(a: u64) -> Option<u64> {
     rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE))
@@ -1752,7 +1758,274 @@ fn off_of(a: u64) -> Option<u64> {
 /// step 2: everything counted by page or chunk goes by place, `place_of(a) / PAGE`).
 #[inline]
 pub fn place_of(a: u64) -> Option<u64> {
-    off_of(a)
+    off_of(a).or_else(|| slot_place(a))
+}
+
+// Chunk table, step 3: slots. Guest memory outside the span is placed in slots of 64 MiB behind
+// the block (its zero page and page table) in the same sparse buffer, a chunk of guest addresses
+// to a slot, given on the chunk's first read-only placement (`slot_range`) and kept for the
+// session. Only for READ-only bindings: a chunk anyone writes (a written binding, the command
+// processor, a program storing where no binding lists) is thrown out and read the old way again.
+// `DS_SLOTS_GIB` (default 0: off) sets how many; 64 KiB pages are bound only on use.
+
+/// A slot's size (fe2's chunk).
+pub const SLOT_SHIFT: u32 = 26;
+const SLOT_BYTES: u64 = 1 << SLOT_SHIFT;
+/// At most this many (32 GiB).
+pub const SLOTS_MAX: usize = 512;
+/// Guest chunks the page table's directory covers: those a slot may hold.
+const GUEST_CHUNKS: usize = (rdna::translate::PT_SPACE >> SLOT_SHIFT) as usize;
+/// The first slot's place (u64::MAX: no slots).
+static SLOT_PLACE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Slots the session has.
+static SLOT_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Slots given.
+static SLOTS_GIVEN: Mutex<u32> = Mutex::new(0);
+/// By guest chunk: its slot + 1 (0: none); `SLOT_OUT` set: thrown out (written), read the old way.
+static SLOT_OF: [AtomicU32; GUEST_CHUNKS] = [const { AtomicU32::new(0) }; GUEST_CHUNKS];
+const SLOT_OUT: u32 = 1 << 31;
+/// By slot: its guest chunk's first address.
+static SLOT_GUEST: [AtomicU64; SLOTS_MAX] = [const { AtomicU64::new(0) }; SLOTS_MAX];
+/// All slots thrown out for the session (a program stores where no binding lists).
+static SLOTS_ENDED: AtomicBool = AtomicBool::new(false);
+/// [slots made, placements answered from a slot, chunks thrown out, ranges refused (no room, two
+/// chunks without neighbouring slots, written), stale pages (the audit, `DS_SLOT_CHECK=1`),
+/// pages compared].
+pub static SLOT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub const SL_MADE: usize = 0;
+pub const SL_REUSED: usize = 1;
+pub const SL_OUT: usize = 2;
+pub const SL_REFUSED: usize = 3;
+pub const SL_STALE: usize = 4;
+pub const SL_COMPARED: usize = 5;
+
+/// How many slots the session asks for (`DS_SLOTS_GIB`, whole GiB; 0: off).
+fn slots_wanted() -> u32 {
+    let gib: u64 = std::env::var("DS_SLOTS_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    ((gib << 30) >> SLOT_SHIFT).min(SLOTS_MAX as u64) as u32
+}
+
+/// The block's size with the session's slots behind it, and the first slot's place.
+fn with_slots(block: u64, n: u32) -> (u64, u64) {
+    let first = block.next_multiple_of(SLOT_BYTES);
+    if n == 0 { (block, u64::MAX) } else { (first + n as u64 * SLOT_BYTES, first) }
+}
+
+/// Whether the session has slots.
+#[inline]
+pub fn slots_on() -> bool {
+    SLOT_PLACE.load(Ordering::Relaxed) != u64::MAX && !SLOTS_ENDED.load(Ordering::Relaxed)
+}
+
+/// Guest address `a`'s place in its chunk's slot (None: no slot, or thrown out).
+#[inline]
+fn slot_place(a: u64) -> Option<u64> {
+    let first = SLOT_PLACE.load(Ordering::Relaxed);
+    if first == u64::MAX {
+        return None;
+    }
+    let k = SLOT_OF.get((a >> SLOT_SHIFT) as usize)?.load(Ordering::Acquire);
+    if k == 0 || k & SLOT_OUT != 0 || SLOTS_ENDED.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(first + ((k as u64 - 1) << SLOT_SHIFT) + (a & (SLOT_BYTES - 1)))
+}
+
+/// The guest address at place `off`, which lies in a slot (None: not a slot's place).
+#[inline]
+fn slot_guest(off: u64) -> Option<u64> {
+    let first = SLOT_PLACE.load(Ordering::Relaxed);
+    if off < first {
+        return None;
+    }
+    let k = ((off - first) >> SLOT_SHIFT) as usize;
+    (k < SLOT_COUNT.load(Ordering::Relaxed) as usize).then(|| SLOT_GUEST[k].load(Ordering::Acquire) + (off & (SLOT_BYTES - 1)))
+}
+
+/// Whether guest `a` lies in a slot.
+#[inline]
+pub fn in_slot(a: u64) -> bool {
+    !holds(a) && slot_place(a).is_some()
+}
+
+/// Read-only guest [base, base+size) outside the span placed in slots, one piece in the mirror:
+/// its chunks' slots, given now where they have none (two chunks: two neighbouring slots, both new
+/// or both kept). False: slots off, part of it in the span, a chunk thrown out, no room.
+pub fn slot_range(base: u64, size: u64) -> bool {
+    if size == 0 || !slots_on() {
+        return false;
+    }
+    let end = base.saturating_add(size);
+    let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
+    if c1 >= GUEST_CHUNKS || c1 > c0 + 1 || holds(base) || holds(end - 1) || base < MIRROR_END && end > MIRROR_BASE {
+        return false;
+    }
+    let ks = [SLOT_OF[c0].load(Ordering::Acquire), SLOT_OF[c1].load(Ordering::Acquire)];
+    if ks.iter().any(|&k| k & SLOT_OUT != 0) {
+        return false;
+    }
+    if ks[0] != 0 && (c0 == c1 || ks[1] == ks[0] + 1) {
+        let n = SLOT_STATS[SL_REUSED].fetch_add(1, Ordering::Relaxed);
+        if n % 16 == 0 && slot_check_on() {
+            slot_check_note(base, end);
+        }
+        return true;
+    }
+    give_slots(c0, c1)
+}
+
+/// `DS_SLOT_CHECK=1`: pages of slots' placements are compared with guest memory soon after their
+/// use (fe2's audit, which takes them first: `slot_check_pages`); a difference that stays a second
+/// with the page's state unchanged counts as stale.
+pub fn slot_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SLOT_CHECK").ok().as_deref() == Some("1"))
+}
+
+static SLOT_CHECK: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// A placement's pages to compare (its first, middle and last; at most 4096 waiting).
+fn slot_check_note(base: u64, end: u64) {
+    let mut q = SLOT_CHECK.lock();
+    if q.len() < 4096 {
+        for p in [base, base + (end - base) / 2, end - 1] {
+            q.push(p & !(PAGE - 1));
+        }
+    }
+}
+
+/// Up to `n` pages to compare, the latest first.
+pub fn slot_check_pages(n: usize) -> Vec<u64> {
+    let mut q = SLOT_CHECK.lock();
+    let from = q.len().saturating_sub(n);
+    let mut v: Vec<u64> = q.drain(from..).collect();
+    q.clear();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+#[cold]
+fn give_slots(c0: usize, c1: usize) -> bool {
+    let mut given = SLOTS_GIVEN.lock();
+    let ks = [SLOT_OF[c0].load(Ordering::Acquire), SLOT_OF[c1].load(Ordering::Acquire)];
+    if ks.iter().any(|&k| k & SLOT_OUT != 0) {
+        return false;
+    }
+    // (Another thread gave them meanwhile.)
+    if ks[0] != 0 && (c0 == c1 || ks[1] == ks[0] + 1) {
+        return true;
+    }
+    // (One of two chunks with a slot already, the other none or one elsewhere: no neighbours.)
+    let n = (c1 - c0 + 1) as u32;
+    if ks.iter().any(|&k| k != 0) || *given + n > SLOT_COUNT.load(Ordering::Relaxed) {
+        SLOT_STATS[SL_REFUSED].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    for (i, c) in (c0..=c1).enumerate() {
+        let k = *given + i as u32;
+        SLOT_GUEST[k as usize].store((c as u64) << SLOT_SHIFT, Ordering::Release);
+        SLOT_OF[c].store(k + 1, Ordering::Release);
+    }
+    *given += n;
+    SLOT_STATS[SL_MADE].fetch_add(n as u64, Ordering::Relaxed);
+    if *given <= 8 || given.is_power_of_two() {
+        crate::info!("resident: slot {} given to guest chunk {:#x} ({} of {} given)", *given - n, (c0 as u64) << SLOT_SHIFT, *given, SLOT_COUNT.load(Ordering::Relaxed));
+    }
+    true
+}
+
+/// Guest [base, base+len) is written by anyone but the CPU (a written binding, the command
+/// processor): chunks of it in slots are thrown out for the session (their places stay theirs,
+/// nothing reads them again) and read the old way. The check that step 3 only reads.
+pub fn slots_written(base: u64, len: u64) {
+    if len == 0 || SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX {
+        return;
+    }
+    let end = base.saturating_add(len);
+    for c in (base >> SLOT_SHIFT) as usize..=(((end - 1) >> SLOT_SHIFT) as usize).min(GUEST_CHUNKS - 1) {
+        let k = SLOT_OF[c].load(Ordering::Acquire);
+        if k == 0 || k & SLOT_OUT != 0 {
+            continue;
+        }
+        // (Its pages invalid first, while the slot still answers for them: placements and memos
+        // that kept them see their generations move.)
+        let cb = (c as u64) << SLOT_SHIFT;
+        super::fe2::invalidate(base.max(cb), end.min(cb + SLOT_BYTES) - base.max(cb));
+        if SLOT_OF[c].compare_exchange(k, k | SLOT_OUT, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let n = SLOT_STATS[SL_OUT].fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                crate::info!("resident: slot {} (guest chunk {:#x}) thrown out: written at {base:#x}+{len:#x}", k - 1, (c as u64) << SLOT_SHIFT);
+            }
+        }
+    }
+}
+
+/// How many times slots were thrown out (chunks, and all of them once): what memos of
+/// placements are kept under (`exec::place_gen`).
+#[inline]
+pub fn slots_out() -> u64 {
+    SLOT_STATS[SL_OUT].load(Ordering::Acquire) + SLOTS_ENDED.load(Ordering::Acquire) as u64
+}
+
+/// A program that stores where no binding lists was recorded: no slot is read again (what it
+/// wrote is not known).
+pub fn slots_end(program: u64) {
+    if SLOT_PLACE.load(Ordering::Relaxed) != u64::MAX && !SLOTS_ENDED.swap(true, Ordering::AcqRel) {
+        crate::info!("resident: slots ended for the session: program {program:#x} stores to addresses it computes");
+    }
+}
+
+/// Status part (slots on): the counters.
+pub fn slots_line() -> String {
+    if SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX {
+        return String::new();
+    }
+    let v: Vec<u64> = SLOT_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    format!(
+        "    slots (chunk table, step 3): {} of {} given (made), placements answered from a slot {} (reused), chunks thrown out {}, ranges refused {}, stale pages {} of {} compared{}\n",
+        v[SL_MADE], SLOT_COUNT.load(Ordering::Relaxed), v[SL_REUSED], v[SL_OUT], v[SL_REFUSED], v[SL_STALE], v[SL_COMPARED],
+        if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else { "" }
+    )
+}
+
+/// Slots are given on first use, two chunks get neighbours, places and guest addresses go both
+/// ways, and a chunk anyone writes is thrown out and refused from then on. (Guest chunks high in
+/// the table's space, which no other test uses; the session's slots off again after.)
+#[test]
+fn slots_are_given_kept_and_thrown_out() {
+    let first = with_slots(super::block::bytes(), 4).1;
+    SLOT_COUNT.store(4, Ordering::Release);
+    SLOT_PLACE.store(first, Ordering::Release);
+    let g = rdna::translate::PT_SPACE - 8 * SLOT_BYTES;
+    assert!(!slot_range(MIRROR_BASE, PAGE), "the span is no slot's");
+    assert!(slot_range(g + 0x1000, 0x2000));
+    assert_eq!(place_of(g + 0x1234), Some(first + 0x1234));
+    assert_eq!(guest_at(first + 0x1234), g + 0x1234);
+    assert!(slot_range(g + 0x8000, 0x100) && SLOT_STATS[SL_REUSED].load(Ordering::Relaxed) >= 1);
+    // Over two chunks with neither given: neighbours, one piece in the mirror.
+    let h = g + 2 * SLOT_BYTES;
+    assert!(slot_range(h + SLOT_BYTES - 0x1000, 0x2000));
+    assert!(placed_range(h + SLOT_BYTES - 0x1000, 0x2000) && mirror_at(h + SLOT_BYTES) - mirror_at(h) == SLOT_BYTES);
+    // A chunk with a slot beside one without: no neighbours to give.
+    assert!(!slot_range(g + SLOT_BYTES - 0x1000, 0x2000));
+    // Written: thrown out, read the old way from then on.
+    slots_written(g + 0x10, 4);
+    assert!(place_of(g + 0x1234).is_none() && !slot_range(g, PAGE) && !placed_range(g, PAGE));
+    assert!(placed_range(h, PAGE), "other chunks keep theirs");
+    // Room for one more slot (four, three given): two chunks need two.
+    let k = g + 5 * SLOT_BYTES;
+    assert!(!slot_range(k + SLOT_BYTES - 0x1000, 0x2000) && slot_range(k, PAGE));
+    assert!(!slot_range(g + 7 * SLOT_BYTES, PAGE), "all four given");
+    SLOT_PLACE.store(u64::MAX, Ordering::Release);
+    assert!(place_of(h).is_none());
+}
+
+#[test]
+fn slots_go_behind_the_block_whole() {
+    assert_eq!(with_slots(5 << 20, 0), (5 << 20, u64::MAX));
+    assert_eq!(with_slots(5 << 20, 2), (SLOT_BYTES + 2 * SLOT_BYTES, SLOT_BYTES));
+    assert_eq!(with_slots(SLOT_BYTES, 1), (2 * SLOT_BYTES, SLOT_BYTES));
 }
 
 /// The places there are (bytes): what arrays by place cover. (The span's size: in the small
@@ -1774,6 +2047,25 @@ fn held_parts_in(lo: u64, hi: u64, packed: bool) -> impl Iterator<Item = (u64, u
         [(MIRROR_BASE, MIRROR_END), (MIRROR_END, MIRROR_END)]
     };
     areas.into_iter().map(move |(a, e)| (lo.max(a), hi.min(e))).filter(|(a, e)| a < e)
+}
+
+/// The place where the area holding place `at` ends (in places).
+fn area_end(at: u64, packed: bool) -> u64 {
+    let first = rdna::translate::MIRROR_AREAS[0].1;
+    if packed && at < first { first } else if packed { first + rdna::translate::MIRROR_AREAS[1].1 } else { MIRROR_END - MIRROR_BASE }
+}
+
+#[test]
+fn a_piece_backed_ahead_ends_with_its_area() {
+    let [(_, first), (_, second)] = rdna::translate::MIRROR_AREAS;
+    assert_eq!(area_end(0, false), MIRROR_END - MIRROR_BASE);
+    assert_eq!(area_end(first - PAGE, false), MIRROR_END - MIRROR_BASE);
+    if second > 0 {
+        assert_eq!(area_end(first - PAGE, true), first);
+        assert_eq!(area_end(first, true), first + second);
+        // The last piece before the seam reaches no address past the first area's end.
+        assert_eq!(MIRROR_BASE + rdna::translate::mirror_rel(area_end(first - PAGE, true) - 1), MIRROR_BASE + first - 1);
+    }
 }
 
 #[test]
@@ -1799,12 +2091,17 @@ fn held_parts_are_the_ranges_pieces_in_each_area() {
 #[inline]
 #[track_caller]
 pub fn mirror_at(a: u64) -> u64 {
-    off_of(a).unwrap_or_else(|| panic!("guest {a:#x} is not in the mirror"))
+    place_of(a).unwrap_or_else(|| panic!("guest {a:#x} is not in the mirror"))
 }
 
-/// The guest address at place `off` of the mirror's buffer.
+/// The guest address at place `off` of the mirror's buffer (in the span or a slot).
 #[inline]
 pub fn guest_at(off: u64) -> u64 {
+    if off >= rdna::translate::block_zero() {
+        if let Some(g) = slot_guest(off) {
+            return g;
+        }
+    }
     MIRROR_BASE + rdna::translate::mirror_rel(off)
 }
 
@@ -2700,8 +2997,10 @@ fn make_mirror(note: &dyn Fn(&str)) -> Result<Mirror, String> {
 fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let c = ctx();
     let held = rdna::translate::block_zero();
-    // (Behind the mirror the zero page and the page table, reached from its address: `block`.)
-    let size = super::block::bytes();
+    // (Behind the mirror the zero page and the page table, reached from its address: `block`; behind
+    // them the session's slots, step 3.)
+    let slots = slots_wanted();
+    let (size, slot_place) = with_slots(super::block::bytes(), slots);
     // (The device's own limit for all its sparse resources together, asked before the call: the
     // mirror and its written-bit maps, one or two, `make_sparse_marks`.)
     let together = size + MARK_BYTES * (1 + c.compute.is_some() as u64);
@@ -2729,8 +3028,8 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
         unsafe { c.device.destroy_buffer(buf, None) };
         return Err("no device-local memory type for the mirror".into());
     };
-    // (By guest page, in either size.)
-    let pages = ((MIRROR_END - MIRROR_BASE) / req.alignment) as usize;
+    // (By place: the span's, and the slots' behind the block.)
+    let pages = ((MIRROR_END - MIRROR_BASE).max(size) / req.alignment) as usize;
     // (Its device address too, when buffers have them: device faults name device addresses,
     // `vk::describe_address`.)
     let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
@@ -2750,6 +3049,16 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     if let Err(e) = back_tail(&m, va, note) {
         unsafe { c.device.destroy_buffer(buf, None) };
         return Err(e);
+    }
+    if slots > 0 {
+        // (fe2's chunk table covers them: `fe2::MIRROR_CHUNKS`.)
+        if (slot_place >> SLOT_SHIFT) as usize + slots as usize >= super::fe2::MIRROR_CHUNKS {
+            crate::warn!("resident: no slots: the chunk table ends before them");
+        } else {
+            SLOT_COUNT.store(slots, Ordering::Release);
+            SLOT_PLACE.store(slot_place, Ordering::Release);
+            crate::info!("resident: {slots} slots of {} MiB behind the block from place {slot_place:#x} (DS_SLOTS_GIB; read-only bindings outside the span)", SLOT_BYTES >> 20);
+        }
     }
     Ok(m)
 }
@@ -2813,7 +3122,7 @@ pub fn back(base: u64, len: u64) -> Result<(), String> {
 #[inline]
 pub fn backed_now(base: u64, len: u64) -> bool {
     let Some(m) = MIRROR.get() else { return false };
-    if len == 0 || !holds_range(base, len) {
+    if len == 0 || !placed_range(base, len) {
         return false;
     }
     // (By place in the mirror: [base, base + len) is in one piece there.)
@@ -2939,7 +3248,7 @@ pub fn back_ahead_line() -> String {
 }
 
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
-    if !holds_range(base, len) {
+    if !placed_range(base, len) {
         return Err(format!("{base:#x}+{len:#x} is outside the mirror"));
     }
     // (By place in the mirror: [base, base + len) is in one piece there.)
@@ -2981,8 +3290,10 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     // The aligned granule around the range is claimed with it (`tune
     // fe2_back_granule` pages): the binds a range's neighbours would make.
     let gran = back_granule();
-    // (The places there are: in the small block the zero page and the table come right after.)
-    let pages = rdna::translate::block_zero() / m.page;
+    // (The places there are: in the small block the zero page and the table come right after; a
+    // slot's end its own.)
+    let in_slots = first * m.page >= rdna::translate::block_zero();
+    let pages = if in_slots { (first * m.page | (SLOT_BYTES - 1)) / m.page + 1 } else { rdna::translate::block_zero() / m.page };
     let (g0, g1) = (first & !(gran - 1), (last | (gran - 1)).min(pages - 1));
     let mut g = m.blocks.lock();
     restore_draining(&mut g, m, first / 64, last / 64);
@@ -3111,9 +3422,11 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     drop(g);
     // (Backing ahead: a recording thread's bind that grew a region in order
     // has the next granules bound ahead by the helper.)
-    if binds_here > 0 && seq && !IN_AHEAD.with(|f| f.get()) && g1 + 1 < pages {
+    if binds_here > 0 && seq && !in_slots && !IN_AHEAD.with(|f| f.get()) && g1 + 1 < pages {
         let next = g1 + 1;
-        let n = (BACK_AHEAD * gran).min(pages - next);
+        // (Cut at the end of the area the piece starts in: in the small block the places run on
+        // into the next area, the guest addresses do not.)
+        let n = (BACK_AHEAD * gran).min(area_end(next * m.page, rdna::translate::block_packed()) / m.page - next);
         back_ahead_queue(guest_at(next * m.page), n * m.page);
     }
     let all_ns = t0.elapsed().as_nanos() as u64;

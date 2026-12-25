@@ -1420,12 +1420,22 @@ pub fn in_span(base: u64, size: u64) -> bool {
     super::resident::holds_range(base, size)
 }
 
+/// Whether the mirror holds guest [base, base+size) in one piece, in its span or in slots (chunk
+/// table step 3: only read-only placements ask for slots, `resident::slot_range`).
+#[inline]
+pub fn placed(base: u64, size: u64) -> bool {
+    super::resident::placed_range(base, size)
+}
+
 #[inline]
 fn chunk(addr: u64, create: bool) -> Option<&'static Chunk> {
-    if !super::resident::holds(addr) {
+    // (In the span or a slot, chunk table step 3: what goes by guest page beside it checks
+    // `resident::holds` itself.)
+    let k = chunk_no(addr);
+    if k == NO_CHUNK {
         return None;
     }
-    let slot = &TABLE[chunk_no(addr)];
+    let slot = &TABLE[k];
     let p = slot.load(Ordering::Acquire);
     if !p.is_null() {
         return Some(unsafe { &*p });
@@ -1502,8 +1512,11 @@ fn stamp(a: u64, b: u64, k: usize) {
             if let Some(s) = c.stamps.get(idx(x)) {
                 s[k].store(f, Ordering::Relaxed);
             }
+            x += PAGE;
+        } else {
+            // (No chunk: none of its pages; with slots ranges reach far outside the span.)
+            x = ((x >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT;
         }
-        x += PAGE;
     }
 }
 
@@ -3309,6 +3322,10 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
     let mut holds = u32::MAX;
     for k in 0..CHUNKS {
         let base = chunk_base(k);
+        // (The span's chunks: the page table's flags are its pages'; slots are read by bindings.)
+        if !super::resident::holds(base) {
+            continue;
+        }
         let Some(c) = chunk(base, false) else { continue };
         let (changes, host) = (c.vgen.load(Ordering::Acquire), crate::hosted::leaf_events(base));
         if let Some(e) = seen(base, changes, host).filter(|&e| e >= want) {
@@ -4955,8 +4972,13 @@ pub fn invalidate(base: u64, len: u64) {
     if !on() || len == 0 {
         return;
     }
-    let lo = (base & !(PAGE - 1)).max(MIRROR_BASE);
-    let hi = base.saturating_add(len).next_multiple_of(PAGE).min(MIRROR_END);
+    // (Slots on: the whole range, slots outside the span too, chunk table step 3; else the span's
+    // part.)
+    let (lo, hi) = if super::resident::slots_on() {
+        (base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE).min(rdna::translate::PT_SPACE))
+    } else {
+        ((base & !(PAGE - 1)).max(MIRROR_BASE), base.saturating_add(len).next_multiple_of(PAGE).min(MIRROR_END))
+    };
     if lo >= hi {
         return;
     }
@@ -5223,7 +5245,9 @@ pub fn hash_clear_uploads(cmd: hal::CmdBuffer, copies: &[(hal::Buffer, hal::Buff
     let Some(h) = HASHES.get() else { return };
     let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
     // (The uploads' pages as disjoint runs: several uploads may cover a page.)
-    let mut runs: Vec<(u64, u64)> = copies.iter().filter(|c| c.1 == mbuf).map(|c| {
+    // (Uploads into slots have no hashes: the tables are the span's.)
+    let span_places = rdna::translate::block_zero();
+    let mut runs: Vec<(u64, u64)> = copies.iter().filter(|c| c.1 == mbuf && c.2.dst_offset < span_places).map(|c| {
         let p = (super::resident::guest_at(c.2.dst_offset) - MIRROR_BASE) / PAGE;
         (p, p + (c.2.dst_offset % PAGE + c.2.size).div_ceil(PAGE))
     }).collect();
@@ -8739,7 +8763,7 @@ fn c4_line() -> String {
 /// logged with its mapping and the other direct mappings of its physical
 /// pages. `DS_FE2_AUDIT_PAGES` sets the pages compared a round (default 512).
 fn audit_wanted() -> bool {
-    std::env::var("DS_FE2_AUDIT").ok().as_deref() == Some("1")
+    std::env::var("DS_FE2_AUDIT").ok().as_deref() == Some("1") || super::resident::slot_check_on()
 }
 
 static AUDIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -8774,6 +8798,12 @@ fn audit_thread() {
         // Suspects from the last round first, then a sample of trusted
         // pages, round-robin over the mirror's chunks.
         let mut batch: Vec<(u64, u32, u32, u64, bool)> = std::mem::take(&mut suspects).into_iter().map(|(p, g, pg, f)| (p, g, pg, f, true)).collect();
+        // (`DS_SLOT_CHECK=1`: pages of slots placements used lately first, up to half a round.)
+        for p in super::resident::slot_check_pages(per_round / 2) {
+            if let Some((g, pg)) = audit_trusted(p) {
+                batch.push((p, g, pg, super::FRAMES.load(Ordering::Relaxed), false));
+            }
+        }
         let mut scanned_chunks = 0;
         while batch.len() < per_round && scanned_chunks < CHUNKS {
             let next_chunk = (cursor & !(CHUNK_BYTES - 1)) + CHUNK_BYTES;
@@ -8807,9 +8837,13 @@ fn audit_thread() {
         let Ok(mirror) = super::resident::readback_pages(&pages) else { continue };
         for (i, &(p, g, pg, flip, again)) in batch.iter().enumerate() {
             let r = i * PAGE as usize..(i + 1) * PAGE as usize;
+            let slot = super::resident::in_slot(p);
             let Some(off) = guest[r.clone()].iter().zip(&mirror[r]).position(|(a, b)| a != b) else {
                 if !again {
                     AUDIT[0].fetch_add(1, Ordering::Relaxed);
+                    if slot {
+                        super::resident::SLOT_STATS[super::resident::SL_COMPARED].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 continue;
             };
@@ -8817,6 +8851,9 @@ fn audit_thread() {
                 continue;
             }
             if again {
+                if slot {
+                    super::resident::SLOT_STATS[super::resident::SL_STALE].fetch_add(1, Ordering::Relaxed);
+                }
                 let n = AUDIT[2].fetch_add(1, Ordering::Relaxed);
                 if n < 40 {
                     let r = i * PAGE as usize..(i + 1) * PAGE as usize;
@@ -8828,6 +8865,9 @@ fn audit_thread() {
             } else {
                 AUDIT[0].fetch_add(1, Ordering::Relaxed);
                 AUDIT[1].fetch_add(1, Ordering::Relaxed);
+                if slot {
+                    super::resident::SLOT_STATS[super::resident::SL_COMPARED].fetch_add(1, Ordering::Relaxed);
+                }
                 suspects.push((p, g, pg, flip));
             }
         }

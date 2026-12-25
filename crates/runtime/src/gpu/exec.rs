@@ -16196,6 +16196,14 @@ pub(super) fn prog_note(class: u8, a: u64, b: u64, ns: u64) {
 const PLACE_MEMO_SLOTS: usize = 256;
 const PLACE_MEMO_WAYS: usize = 4;
 
+/// What the placement memos' answers are kept under besides the batch, epoch and view: guest
+/// memory's mappings (`mem::MAP_GEN`) and the slots thrown out (`resident::slots_out`: a slot's
+/// answer is not given again once anyone wrote its chunk).
+#[inline]
+fn place_gen() -> u64 {
+    crate::mem::MAP_GEN.load(Ordering::Acquire) ^ super::resident::slots_out() << 40
+}
+
 /// A placement of the executor's batch (`Exec::fe2_place`).
 #[derive(Clone, Copy)]
 struct PlaceMemo {
@@ -21559,7 +21567,8 @@ impl Exec {
     fn fe2_place_quick(&mut self, base: u64, size: u64, want: u32) -> Option<(hal::Buffer, u64, u64)> {
         use super::resident::PAGE;
         let end = base.checked_add(size)?;
-        if size == 0 || !super::fe2::in_span(base, size) {
+        // (In the span, or in slots `slot_range` gave: chunk table step 3.)
+        if size == 0 || !super::fe2::placed(base, size) {
             return None;
         }
         let lo = base & !(PAGE - 1);
@@ -21598,7 +21607,7 @@ impl Exec {
     fn fe2_place_census(&mut self, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
         let ep = super::precache::epoch() as u32;
         let want = self.fe2_want(ep);
-        let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let map_gen = place_gen();
         let set = place_memo_set(base, size, written);
         let m = self.place_memo_way(set, base, size, written).map_or_else(PlaceMemo::default, |k| self.place_memo[k]);
         let first = !self.recording || self.batch_shaders.is_empty();
@@ -21637,7 +21646,7 @@ impl Exec {
         if self.recording && !self.stopped && !self.past_grow && (!super::fe2::callers_on() || super::fe2::callers_keep_memo()) && super::fe2::slow_place_us() == 0 {
             let ep = super::precache::epoch() as u32;
             let want = self.fe2_want(ep);
-            let map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
+            let map_gen = place_gen();
             let set = place_memo_set(base, size, written);
             let found = self.place_memo_way(set, base, size, written);
             let m = found.map_or_else(PlaceMemo::default, |k| self.place_memo[k]);
@@ -21736,7 +21745,7 @@ impl Exec {
             if let Some(result) = r {
                 // (Under the batch it was made in: a placement begins one when
                 // none is being recorded.)
-                if self.recording && !self.stopped && !self.past_grow && crate::mem::MAP_GEN.load(Ordering::Acquire) == map_gen && super::precache::epoch() as u32 == ep {
+                if self.recording && !self.stopped && !self.past_grow && place_gen() == map_gen && super::precache::epoch() as u32 == ep {
                     let k = self.place_memo_slot(set, found);
                     self.place_memo[k] = PlaceMemo { base, size, batch: self.batch_count, ep, want, written, map_gen, result, gens };
                     if pm {
@@ -21824,7 +21833,8 @@ impl Exec {
         let m0 = rd();
         let (mbuf, _) = super::resident::mirror_buffer()?;
         let end = base.checked_add(size)?;
-        if size == 0 || !super::fe2::in_span(base, size) {
+        // (In the span, or in slots `slot_range` gave: chunk table step 3.)
+        if size == 0 || !super::fe2::placed(base, size) {
             return None;
         }
         let lo = base & !(PAGE - 1);
@@ -28119,6 +28129,15 @@ impl Exec {
                                 crate::info!("gpu[{}]: immediate-mode program {:#018x}: {base:#x}+{size:#x} {}", self.name, p.code_hash, if tiny.is_some() { "bound from a snapshot" } else if imm.is_none() { "not a draw's vertex buffer it can size (the mirror)" } else { "not snapshotted (pending writes, a held batch or no space)" });
                             }
                         }
+                        // (Step 3 only reads: a written binding throws the slots it reaches out first,
+                        // before this command and every later one is placed.)
+                        if found.tr.plan.resources[i].written {
+                            super::resident::slots_written(base, size);
+                        }
+                        // (A program storing where no binding lists, a draw's too: no slot is read again.)
+                        if found.tr.writes_unbound {
+                            super::resident::slots_end(found.tr.program_hash);
+                        }
                         let from_mirror = if tiny.is_some() {
                             None
                         } else if super::resident::mirror_mode() {
@@ -28138,7 +28157,7 @@ impl Exec {
                                 }
                             }
                             self.mirror_place(base, size, found.tr.plan.resources[i].written)
-                        } else if super::fe2::on() && super::fe2::in_span(base, size) {
+                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size)) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
                             // logged: every thread's large written bindings took it).
@@ -30773,6 +30792,7 @@ impl Exec {
         // (Marked once it is recorded: its own clamp comes before it, wherever it goes.)
         let why = unseen_by(&p.tr, &bound);
         if p.tr.writes_unbound {
+            super::resident::slots_end(p.tr.program_hash);
             shaders::count_unbound(p.tr.program_hash, p.addr, &self.name);
         }
         if job_census_on() {
@@ -31746,6 +31766,7 @@ pub fn status() -> String {
         + &super::images::stream_status()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
+        + &super::resident::slots_line()
         + &super::homes::status()
         + &super::resident::status()
         + &super::fe2::status()
