@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 243] = [
+    static ALL: [Tunable; 244] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -293,6 +293,7 @@ pub mod tune {
         Tunable { name: "chain_stats", env: "DS_CHAIN_STATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_chains", env: "DS_LEAN_CHAINS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_learned", env: "DS_LEAN_LEARNED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "lean_runs", env: "DS_LEAN_RUNS", default: 0, value: AtomicU64::new(UNSET) },
     ];
@@ -801,8 +802,9 @@ pub mod tune {
     const CHAIN_STATS: usize = 238;
     const LEAN_CHAINS: usize = 239;
     const LEAN_TABLES: usize = 240;
-    const LEAN_LEARNED: usize = 241;
-    const LEAN_RUNS: usize = 242;
+    const STORE_ARRAYS: usize = 241;
+    const LEAN_LEARNED: usize = 242;
+    const LEAN_RUNS: usize = 243;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -852,6 +854,13 @@ pub mod tune {
     /// table has not met yet; and any preparation whose descriptor or pointer cannot be read.
     pub fn lean_tables() -> u64 {
         get(LEAN_TABLES)
+    }
+
+    /// An array stored a layer at a time through views that name one layer more each keeps one
+    /// image, which grows (`Images::grow_stored`), and a block copy takes the layers stored since
+    /// the last one only; 0: an image for each layer count, the last one copied whole.
+    pub fn store_arrays() -> bool {
+        get(STORE_ARRAYS) != 0
     }
 
     /// `tune lean_learned` (#22, default 0; `shaders::lean`): 1 the lean lane also takes learned
@@ -1208,6 +1217,7 @@ pub mod tune {
         assert_eq!(ALL[CHAIN_STATS].name, "chain_stats");
         assert_eq!(ALL[LEAN_CHAINS].name, "lean_chains");
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
+        assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[LEAN_LEARNED].name, "lean_learned");
         assert_eq!(ALL[LEAN_RUNS].name, "lean_runs");
     }
