@@ -21719,7 +21719,10 @@ impl Exec {
         hal::end(self.cmd()).ok();
         self.actions.clear();
         self.raises = 0;
-        self.cpu_labels.clear();
+        // (Never handed over: its labels follow no batch, and nobody waits for them.)
+        for w in self.cpu_labels.drain(..) {
+            cpu_write_follows(&mut CPU_WRITES.lock(), 0, Some(w));
+        }
         self.late_labels.clear();
         self.passed_labels.clear();
         self.gpu_writes_open = false;
