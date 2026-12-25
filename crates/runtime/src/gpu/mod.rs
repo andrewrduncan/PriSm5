@@ -610,9 +610,11 @@ pub mod tune {
         get(SINGLE_CLEARS)
     }
 
-    /// A parallel run's chunks at measured costs: a dear command takes no share of the rest (`cp::even_firsts`).
-    pub fn even_split() -> bool {
-        get(EVEN_SPLIT) != 0
+    /// A parallel run's chunks at measured costs: a dear command takes no share of the rest, and one not
+    /// measured in the run counts for half the run's mean at least (1) or for the mean (2)
+    /// (`cp::even_weights`).
+    pub fn even_split() -> u64 {
+        get(EVEN_SPLIT)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);

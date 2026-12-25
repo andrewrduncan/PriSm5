@@ -701,11 +701,26 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
 
 /// `tune even_split`: what each command counts for when a run is split into `parts` chunks. One not
 /// measured in this run (`own`) costs what its program's draws cost elsewhere, a tenth of the
-/// truth at times: it counts for half the run's mean a draw at least. One that is not cut
+/// truth at times: it counts for half the run's mean a draw at least (`how` 1), or for just that
+/// mean (2: one long chunk's draws cost 23 us each, the run's others 18). One that is not cut
 /// (`min`, `large_packet`) counts for a chunk's share at most.
-fn even_weights(costs: &[f64], own: &[bool], draws: &[u32], parts: f64, min: u32) -> Vec<f64> {
+fn even_weights(costs: &[f64], own: &[bool], draws: &[u32], parts: f64, min: u32, how: u64) -> Vec<f64> {
+    debug_assert!(own.len() == costs.len() && draws.len() == costs.len());
     let all: f64 = draws.iter().map(|&d| d.max(1) as f64).sum();
-    let mut w: Vec<f64> = costs.iter().map(|c| c.max(0.0)).collect();
+    let mut costs: Vec<f64> = costs.iter().map(|c| c.max(0.0)).collect();
+    if how >= 2 {
+        // The mean of a draw: of those measured here, else of all.
+        let mean = |mine: bool| {
+            let of = || (0..costs.len()).filter(|&j| own[j] || !mine);
+            (of().map(|j| costs[j]).sum::<f64>(), of().map(|j| draws[j].max(1) as f64).sum::<f64>())
+        };
+        let (sum, n) = if own.iter().any(|&o| o) { mean(true) } else { mean(false) };
+        let each = if n > 0.0 { sum / n } else { 0.0 };
+        for j in (0..costs.len()).filter(|&j| !own[j]) {
+            costs[j] = each * draws[j].max(1) as f64;
+        }
+    }
+    let mut w = costs.clone();
     // (Share and floor hang on the sum they change: a few rounds settle both.)
     for _ in 0..8 {
         let total: f64 = w.iter().sum();
@@ -725,13 +740,13 @@ fn even_weights(costs: &[f64], own: &[bool], draws: &[u32], parts: f64, min: u32
 /// than a chunk's share, and each cut shares what is left among the chunks left. A command not
 /// measured in this run (`own`) counts for half the mean at least: no chunk gets more than about
 /// twice the mean count without a measured cost that says so.
-fn even_firsts(costs: &[f32], own: &[bool], main_n: usize, n: usize, m: usize, min: usize) -> Option<Vec<usize>> {
+fn even_firsts(costs: &[f32], own: &[bool], main_n: usize, n: usize, m: usize, min: usize, how: u64) -> Option<Vec<usize>> {
     let region = costs.get(main_n..n)?;
     if m < 2 || region.iter().any(|c| !c.is_finite()) || n - main_n < m * min {
         return None;
     }
     let costs: Vec<f64> = region.iter().map(|&c| c as f64).collect();
-    let w = even_weights(&costs, own.get(main_n..n)?, &vec![1; costs.len()], m as f64, 0);
+    let w = even_weights(&costs, own.get(main_n..n)?, &vec![1; costs.len()], m as f64, 0, how);
     let mut left: f64 = w.iter().sum();
     if left <= 0.0 {
         return None;
@@ -753,30 +768,31 @@ fn even_firsts(costs: &[f32], own: &[bool], main_n: usize, n: usize, m: usize, m
     Some(firsts)
 }
 
-/// How even the chunks of split runs are, by `tune even_split` 0 and 1 and by road (at the
+/// How even the chunks of split runs are, by `tune even_split` 0 to 2 and by road (at the
 /// commands' costs; cut inside multi-draw packets; by draws or commands alone): [runs, those
 /// whose largest chunk makes over twice the mean number of draws, of them the ones with fewer than
-/// half their commands measured in the run itself, runs of that kind in all].
-static EVEN: [[[AtomicU64; 4]; 3]; 2] = [const { [const { [const { AtomicU64::new(0) }; 4] }; 3] }; 2];
+/// half their commands measured in the run itself, runs of that kind in all, the draws of the
+/// largest chunks times their runs' chunks, all draws] (the last two: largest against mean).
+static EVEN: [[[AtomicU64; 6]; 3]; 3] = [const { [const { [const { AtomicU64::new(0) }; 6] }; 3] }; 3];
 
 /// A run split into workers' chunks of so many draws (`EVEN`; `new`: its costs are mostly not its own).
-fn note_shares(on: bool, road: usize, new: bool, chunks: impl Iterator<Item = u64>) {
+fn note_shares(how: usize, road: usize, new: bool, chunks: impl Iterator<Item = u64>) {
     let (n, all, most) = chunks.fold((0u64, 0u64, 0u64), |(n, a, m), c| (n + 1, a + c, m.max(c)));
     let uneven = most * n > 2 * all;
-    let e = &EVEN[on as usize][road];
-    for (c, add) in e.iter().zip([true, uneven, uneven && new, new]) {
-        c.fetch_add(add as u64, Ordering::Relaxed);
+    let e = &EVEN[how.min(2)][road];
+    for (c, add) in e.iter().zip([1, uneven as u64, (uneven && new) as u64, new as u64, most * n, all]) {
+        c.fetch_add(add, Ordering::Relaxed);
     }
 }
 
-/// Chunks that took their worker over 4 ms, by `tune even_split` 0 and 1 (every split, not only
+/// Chunks that took their worker over 4 ms, by `tune even_split` 0 to 2 (every split, not only
 /// those at measured costs): [chunks, ns].
-static LONG_CHUNKS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static LONG_CHUNKS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
 
 /// A worker recorded a chunk in `ns`.
 pub fn note_chunk_time(ns: u64) {
     if ns > 4_000_000 {
-        let c = &LONG_CHUNKS[super::tune::even_split() as usize];
+        let c = &LONG_CHUNKS[(super::tune::even_split() as usize).min(2)];
         c[0].fetch_add(1, Ordering::Relaxed);
         c[1].fetch_add(ns, Ordering::Relaxed);
     }
@@ -784,11 +800,11 @@ pub fn note_chunk_time(ns: u64) {
 
 /// Status part of `tune even_split`.
 pub fn even_line() -> String {
-    let mut s = format!("    split runs' chunks (`tune even_split` {}; runs / with a chunk of over twice the mean draws / of those, with costs mostly not their own / such runs in all):", super::tune::even_split() as u32);
-    for k in 0..2 {
+    let mut s = format!("    split runs' chunks (`tune even_split` {}; runs / with a chunk of over twice the mean draws / of those, with costs mostly not their own / such runs in all / draws of the largest chunks times the chunks : all draws):", super::tune::even_split());
+    for k in 0..3 {
         for (road, e) in ["at costs", "inside packets", "by count"].iter().zip(&EVEN[k]) {
             let v = e.each_ref().map(|c| c.load(Ordering::Relaxed));
-            s.push_str(&format!(" {k} {road} {}/{}/{}/{},", v[0], v[1], v[2], v[3]));
+            s.push_str(&format!(" {k} {road} {}/{}/{}/{}/{}:{},", v[0], v[1], v[2], v[3], v[4], v[5]));
         }
         let [n, ns] = LONG_CHUNKS[k].each_ref().map(|c| c.load(Ordering::Relaxed));
         s.push_str(&format!(" {k} chunks over 4 ms {n} ({} ms);", ns / 1_000_000));
@@ -5232,8 +5248,8 @@ impl Cp {
         }
         let (main, min, even) = (super::par::main_weight(), super::tune::multi_share() as u32, super::tune::even_split());
         let mut weights = share_weights(&rc.costs, draws);
-        if even {
-            weights = even_weights(&weights, &rc.own, draws, main + m as f64, min);
+        if even != 0 {
+            weights = even_weights(&weights, &rc.own, draws, main + m as f64, min, even);
         }
         let measured = rc.costs.iter().any(|c| c.is_finite());
         let own = rc.own.iter().filter(|&&o| o).count();
@@ -5258,7 +5274,7 @@ impl Cp {
         // (The draws of each worker's chunk.)
         let upto = |&(i, k): &(usize, u32)| draws[..i].iter().map(|&d| d as u64).sum::<u64>() + k as u64;
         let ends: Vec<u64> = places.iter().map(upto).chain([draws.iter().map(|&d| d as u64).sum()]).collect();
-        note_shares(even, 1, 2 * own < n, ends.windows(2).map(|w| w[1] - w[0]));
+        note_shares(even as usize, 1, 2 * own < n, ends.windows(2).map(|w| w[1] - w[0]));
         Some((places, (if measured { 0 } else { 1 }, est)))
     }
 
@@ -5292,7 +5308,7 @@ impl Cp {
             let rc = Self::run_cost(&mut self.run_costs, &self.prog_costs, sig, n, frame, progs, draws);
             if rc.costs.len() == n {
                 let even = super::tune::even_split();
-                let firsts = if even { even_firsts(&rc.costs, &rc.own, main_n, n, m, chunk_min) } else { cost_firsts(&rc.costs, main_n, n, m, chunk_min) };
+                let firsts = if even != 0 { even_firsts(&rc.costs, &rc.own, main_n, n, m, chunk_min, even) } else { cost_firsts(&rc.costs, main_n, n, m, chunk_min) };
                 new = 2 * rc.own.iter().filter(|&&o| o).count() < n;
                 firsts
             } else {
@@ -5301,7 +5317,7 @@ impl Cp {
         };
         let by_draws = || {
             let d: Vec<f32> = draws?.iter().map(|&x| x as f32).collect();
-            if super::tune::even_split() { even_firsts(&d, &vec![true; n], main_n, n, m, chunk_min) } else { cost_firsts(&d, main_n, n, m, chunk_min) }
+            if super::tune::even_split() != 0 { even_firsts(&d, &vec![true; n], main_n, n, m, chunk_min, 1) } else { cost_firsts(&d, main_n, n, m, chunk_min) }
         };
         if costed.is_some() {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
@@ -5310,7 +5326,7 @@ impl Cp {
         let firsts: Vec<usize> = costed.or_else(by_draws).unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
         if shared.is_none() {
             let of = |a: usize, b: usize| draws.map_or((b - a) as u64, |d| d[a..b].iter().map(|&x| x as u64).sum());
-            note_shares(super::tune::even_split(), if by_cost { 0 } else { 2 }, new, (0..firsts.len()).map(|i| of(firsts[i], firsts.get(i + 1).copied().unwrap_or(n))));
+            note_shares(super::tune::even_split() as usize, if by_cost { 0 } else { 2 }, new, (0..firsts.len()).map(|i| of(firsts[i], firsts.get(i + 1).copied().unwrap_or(n))));
         }
         // What each chunk was expected to cost, by what the split went by (`par::Laps`).
         let est = {
@@ -11426,20 +11442,20 @@ mod tests {
         for at in [0, 40, 900, 1699] {
             let mut c = vec![1.0f32; n];
             c[at] = 12000.0;
-            let k = counts(&even_firsts(&c, &own, 0, n, 8, 64).unwrap(), n);
+            let k = counts(&even_firsts(&c, &own, 0, n, 8, 64, 1).unwrap(), n);
             assert!(k.iter().sum::<usize>() == n && k.iter().all(|&x| (64..=260).contains(&x)), "dear command {at}: {k:?}");
         }
         // Without one, the same as before: equal costs, equal counts; dear ones at the end.
-        assert_eq!(even_firsts(&[1.0; 16], &own, 4, 16, 3, 2), Some(vec![4, 8, 12]));
+        assert_eq!(even_firsts(&[1.0; 16], &own, 4, 16, 3, 2, 1), Some(vec![4, 8, 12]));
         let mut d = vec![1.0f32; 16];
         d[12..].fill(3.0);
-        let f = even_firsts(&d, &own, 4, 16, 3, 2).unwrap();
+        let f = even_firsts(&d, &own, 4, 16, 3, 2, 1).unwrap();
         let sums: Vec<f32> = (0..3).map(|i| d[f[i]..f.get(i + 1).copied().unwrap_or(16)].iter().sum()).collect();
         assert!(sums.iter().all(|&s| s <= 9.0), "{f:?} {sums:?}");
         // Not all known, or too few commands: no split by cost.
         d[9] = f32::NAN;
-        assert_eq!(even_firsts(&d, &own, 4, 16, 3, 2), None);
-        assert_eq!(even_firsts(&[1.0; 16], &own, 4, 16, 3, 5), None);
+        assert_eq!(even_firsts(&d, &own, 4, 16, 3, 2, 1), None);
+        assert_eq!(even_firsts(&[1.0; 16], &own, 4, 16, 3, 5, 1), None);
     }
 
     #[test]
@@ -11448,17 +11464,18 @@ mod tests {
         let mut draws = vec![96u32; 7];
         draws.resize(7 + 980, 1);
         let costs: Vec<f64> = draws.iter().map(|&d| if d > 1 { 50.0 * d as f64 } else { 5.0 }).collect();
-        let chunks = |own: bool| {
-            let w = even_weights(&costs, &vec![own; draws.len()], &draws, 9.0, 8);
+        let chunks = |own: bool, how: u64| {
+            let w = even_weights(&costs, &vec![own; draws.len()], &draws, 9.0, 8, how);
             let p = share_places(&w, &draws, 1.0, 8, 8);
             let upto = |&(i, k): &(usize, u32)| draws[..i].iter().sum::<u32>() + k;
             let ends: Vec<u32> = p.iter().map(upto).chain([draws.iter().sum()]).collect();
             ends.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()
         };
         let all: u32 = draws.iter().sum();
-        assert!(chunks(false).iter().all(|&c| c <= 2 * all / 9 + 1), "{:?}", chunks(false));
+        assert!(chunks(false, 1).iter().all(|&c| c <= 2 * all / 9 + 1), "{:?}", chunks(false, 1));
+        assert!(chunks(false, 2).iter().all(|&c| c <= all / 9 + 9), "{:?}", chunks(false, 2));
         // Measured to be that cheap: the plain ones may stay together.
-        assert!(chunks(true).iter().any(|&c| c > 2 * all / 9), "{:?}", chunks(true));
+        assert!(chunks(true, 1).iter().any(|&c| c > 2 * all / 9), "{:?}", chunks(true, 1));
     }
 
     #[test]
@@ -11467,10 +11484,13 @@ mod tests {
         let n = 1600;
         let c: Vec<f32> = (0..n).map(|i| if i < 400 { 1.0 } else { 0.01 }).collect();
         let unknown: Vec<bool> = (0..n).map(|i| i < 400).collect();
-        let k = counts(&even_firsts(&c, &unknown, 0, n, 8, 64).unwrap(), n);
+        let k = counts(&even_firsts(&c, &unknown, 0, n, 8, 64, 1).unwrap(), n);
         assert!(k.iter().all(|&x| x <= 2 * n / 8 + 1), "{k:?}");
+        // At the mean of the measured ones: near the mean count.
+        let k = counts(&even_firsts(&c, &unknown, 0, n, 8, 64, 2).unwrap(), n);
+        assert!(k.iter().all(|&x| x <= n / 8 + 2), "{k:?}");
         // Measured to be that cheap, it may stay together.
-        let k = counts(&even_firsts(&c, &vec![true; n], 0, n, 8, 64).unwrap(), n);
+        let k = counts(&even_firsts(&c, &vec![true; n], 0, n, 8, 64, 1).unwrap(), n);
         assert!(k[7] > 2 * n / 8, "{k:?}");
     }
 }
