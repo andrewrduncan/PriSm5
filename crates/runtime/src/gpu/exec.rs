@@ -29004,6 +29004,7 @@ impl Exec {
     /// last one's sequence.
     fn submit_closed_list(&mut self, list: Vec<Closed>) -> Option<u64> {
         let mut last = None;
+        let promised = list.iter().map(|b| b.promises.len()).sum::<usize>();
         for b in list {
             if super::shutting_down() {
                 // Never submitted: free for reuse (begin resets a command
@@ -29133,7 +29134,7 @@ impl Exec {
         self.open_writes_now();
         // (A worker's: its next chunks find none of these open.)
         if self.par_worker && !self.held {
-            self.held_promises.clear();
+            self.forget_promises(promised);
         }
         // (Closed batches left, a held run's: their imports are still to be kept.)
         if !self.recording && self.closed.is_empty() {
@@ -29188,12 +29189,25 @@ impl Exec {
     pub fn discard_closed_first(&mut self, n: usize) {
         let behind = self.closed.split_off(n.min(self.closed.len()));
         let first = std::mem::replace(&mut self.closed, behind);
+        let promised = first.iter().map(|b| b.promises.len()).sum::<usize>();
         for b in first {
             self.drop_batch(b);
         }
+        self.forget_promises(promised);
         self.open_writes_now();
         if self.closed.is_empty() && !self.recording {
             self.open_gen.none_left();
+        }
+    }
+
+    /// The label writes of closed batches that went to the GPU or were dropped are no longer this
+    /// executor's to name (`held_promises`): all with nothing closed any more, else the oldest `n`
+    /// (they lie in the batches' order); those of the chunks left behind stay (`leave_chunk`).
+    fn forget_promises(&mut self, n: usize) {
+        if self.closed.is_empty() {
+            self.held_promises.clear();
+        } else {
+            self.held_promises.drain(..n.min(self.held_promises.len()));
         }
     }
 

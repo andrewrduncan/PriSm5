@@ -400,6 +400,9 @@ pub struct Run {
     /// More chunks than workers (`tune par_steal`, as it was when the run was made): a worker
     /// leaves a chunk recorded before its turn and takes the next (`take_chunks`).
     pub steal: bool,
+    /// When the last turn was given (ns since `born`; `tune par_steal`: how long it waited for a
+    /// worker busy with a later chunk).
+    turn_at: AtomicU64,
 }
 
 /// Sleeps while `word` is `seen` (at most `ms`): false when the time ran out.
@@ -473,6 +476,7 @@ impl Run {
             main_gate: AtomicU32::new(0),
             laps: Laps::default(),
             steal: false,
+            turn_at: AtomicU64::new(0),
         }
     }
 
@@ -620,6 +624,9 @@ impl Run {
     pub fn grant(&self, i: usize) {
         if i == 0 {
             self.laps.main_done(self.born.elapsed().as_nanos() as u64, self.held);
+        }
+        if self.turn.load(Ordering::Acquire) <= i {
+            self.turn_at.store(self.born.elapsed().as_nanos() as u64, Ordering::Release);
         }
         if self.turn.fetch_max(i + 1, Ordering::AcqRel) <= i {
             if self.direct {
@@ -952,6 +959,8 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
             return;
         }
         if run.cancelled.load(Ordering::SeqCst) {
+            // (Cancelled since the look above: nothing left here may outlive the run.)
+            left.settle(w, run, name, true);
             return;
         }
         let i = run.next.fetch_add(1, Ordering::AcqRel);
@@ -962,7 +971,10 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
             return;
         };
         let recording = enter(run.id, i);
-        let Some(state) = state.lock().take() else { return };
+        let Some(state) = state.lock().take() else {
+            left.settle(w, run, name, true);
+            return;
+        };
         let (from, to) = (*from, *to);
         let mut t = std::time::Instant::now();
         if std::mem::take(&mut first) {
@@ -1075,6 +1087,7 @@ fn post(run: &Run, i: usize, done: Done) -> bool {
     run.posted.store(i + 1, Ordering::Release);
     if ended {
         // The next chunk follows this one's end directly.
+        run.turn_at.store(run.born.elapsed().as_nanos() as u64, Ordering::Release);
         run.turn.fetch_max(i + 2, Ordering::AcqRel);
     }
     if run.direct {
@@ -1096,8 +1109,9 @@ fn post(run: &Run, i: usize, done: Done) -> bool {
 
 /// `tune par_steal`: [chunks left before their turn, chunks submitted between two others, chunks
 /// dropped because one of the same worker before them was, their commands, commands of the chunks
-/// dropped at their turn].
-static STEAL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// dropped at their turn, ns from a chunk's turn (or its recorded end, if later) to its worker's
+/// taking it up].
+static STEAL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A chunk recorded before its turn, its batches still closed in its worker's executor.
 struct Left {
@@ -1109,6 +1123,8 @@ struct Left {
     start: Box<ChunkState>,
     end: ChunkState,
     costs: Vec<u32>,
+    /// When it was recorded (ns since `Run::born`).
+    at: u64,
 }
 
 /// The chunks a worker recorded ahead of their turns (`tune par_steal`), oldest first: the order
@@ -1132,7 +1148,7 @@ impl LeftChunks {
         if run.turn.load(Ordering::Acquire) <= i {
             STEAL[0].fetch_add(1, Ordering::Relaxed);
         }
-        self.q.push_back(Left { i, exec, stopped, failed, start, end, costs });
+        self.q.push_back(Left { i, exec, stopped, failed, start, end, costs, at: run.born.elapsed().as_nanos() as u64 });
     }
 
     /// Submits, in order, the chunks whose turn came (`all`: every one, waiting for each turn).
@@ -1168,6 +1184,8 @@ impl LeftChunks {
     fn commit(&mut self, w: &Worker, run: &Run, mut l: Left) {
         let mut t = std::time::Instant::now();
         let i = l.i;
+        let due = run.turn_at.load(Ordering::Acquire).max(l.at);
+        STEAL[5].fetch_add((run.born.elapsed().as_nanos() as u64).saturating_sub(due), Ordering::Relaxed);
         let mut cp = w.cp.lock();
         let n = l.exec.batches;
         let behind = cp.worker_left_in(&mut l.exec);
@@ -1220,8 +1238,8 @@ pub fn steal_line() -> String {
         return String::new();
     }
     format!(
-        "    more chunks than workers (`tune par_steal` {}): {} chunks recorded before their turn and left, {} submitted between two chunks; {} dropped after a dropped one of the same worker ({} commands), {} commands dropped at their turn in all\n",
-        super::tune::par_steal(), v[0], v[1], v[2], v[3], v[4]
+        "    more chunks than workers (`tune par_steal` {}): {} chunks recorded before their turn and left, {} submitted between two chunks; {} dropped after a dropped one of the same worker ({} commands), {} commands dropped at their turn in all; turns waited {} ms for a worker busy with a later chunk\n",
+        super::tune::par_steal(), v[0], v[1], v[2], v[3], v[4], v[5] / 1_000_000
     )
 }
 
