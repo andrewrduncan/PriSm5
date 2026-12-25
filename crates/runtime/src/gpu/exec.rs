@@ -11841,7 +11841,11 @@ fn hang_guard(r: &Release) {
         return;
     }
     let mib = |b: u64| b >> 20;
-    let mem = crate::platform::sys::physical_memory().map_or("memory unknown".to_string(), |(total, free, _, _)| format!("memory {} MiB free of {} MiB", mib(free), mib(total)));
+    #[cfg(unix)]
+    let memory = crate::platform::sys::physical_memory().map(|(total, free, _, _)| (total, free));
+    #[cfg(windows)]
+    let memory = crate::perfhud::memory().1.map(|(used, total)| (total, total.saturating_sub(used)));
+    let mem = memory.map_or("memory unknown".to_string(), |(total, free)| format!("memory {} MiB free of {} MiB", mib(free), mib(total)));
     let swap = swap_used().map_or(String::new(), |(used, total)| format!(", swap {} MiB used of {} MiB", mib(used), mib(total)));
     let mem = mem + &swap;
     let vram = hal::device_budget().map_or(String::new(), |(used, budget)| format!("; GPU side {} of {} MiB budget", mib(used), mib(budget)));

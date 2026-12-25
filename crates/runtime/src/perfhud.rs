@@ -217,7 +217,7 @@ fn parse_uuid(buf: &[u8]) -> Option<[u8; 16]> {
 }
 
 /// The game's working set and the PC's memory in use and total, bytes.
-fn memory() -> (Option<u64>, Option<(u64, u64)>) {
+pub(crate) fn memory() -> (Option<u64>, Option<(u64, u64)>) {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
