@@ -312,7 +312,7 @@ pub mod tune {
         Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
         Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "cost_by_program", env: "DS_COST_BY_PROGRAM", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
