@@ -2770,6 +2770,86 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
     window_buffer_of(a).map(|(s, e, va, _, _)| (s, e, va))
 }
 
+/// `tune pq_count`: what `rdna::roots::walk` found at the draws of programs that compute addresses:
+/// the mappings (by start) their computed reads' bases lie in (P) and those their scalar loads read
+/// (Q), the (program, user data) walked this flip, and why the walks ended.
+#[derive(Default)]
+struct PqState {
+    flip: u64,
+    seen: HashSet<(u64, u64)>,
+    p: HashSet<u64>,
+    q: HashSet<u64>,
+    stops: std::collections::BTreeMap<&'static str, u64>,
+    walks: u64,
+    bases: u64,
+}
+static PQ: parking_lot::Mutex<Option<PqState>> = parking_lot::Mutex::new(None);
+
+/// The start of the mapping holding guest address `a` (the mapping table's shared lock; None when
+/// busy or unmapped).
+fn mapping_start(a: u64) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    let m = crate::mem::try_shared_mapping_read()?;
+    #[cfg(not(target_os = "linux"))]
+    let m = crate::mem::try_mapping_read()?;
+    m.find(a).filter(|v| v.kind != crate::mem::VmaKind::Reserved).map(|v| v.start)
+}
+
+/// `tune pq_count`: walks the scalar part of the program at `addr` with the draw's user data, once a
+/// flip for each (program, user data), and notes the mappings its roots lie in.
+pub(super) fn pq_walk(addr: u64, user: &[u32], user_base: u16) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let key = (addr, user.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01b3)));
+    {
+        let mut g = PQ.lock();
+        let st = g.get_or_insert_with(Default::default);
+        if st.flip != flip {
+            st.flip = flip;
+            st.seen.clear();
+        }
+        if !st.seen.insert(key) {
+            return;
+        }
+    }
+    let Ok((code, _)) = super::shaders::program(addr) else { return };
+    let mut read = |a: u64| -> Option<u32> {
+        // SAFETY: a guest address the host maps readable (identity-mapped guest memory).
+        (a & 3 == 0 && crate::mem::host_readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    };
+    let r = rdna::roots::walk(&code, user, user_base, &mut read);
+    let p: Vec<u64> = r.vector_bases.iter().filter_map(|&b| mapping_start(b)).collect();
+    let q: Vec<u64> = r.scalar_reads.iter().filter_map(|&b| mapping_start(b)).collect();
+    let mut g = PQ.lock();
+    let st = g.get_or_insert_with(Default::default);
+    st.walks += 1;
+    st.bases += r.vector_bases.len() as u64;
+    *st.stops.entry(r.stopped).or_default() += 1;
+    st.p.extend(p);
+    st.q.extend(q);
+}
+
+/// `tune pq_count`: 0 guest address `a` lies in a mapping a computed read's base was found in, 1 in
+/// one a scalar load read, 2 neither, 3 no mapping.
+pub(super) fn pq_class(a: u64) -> usize {
+    let Some(m) = mapping_start(a) else { return 3 };
+    let g = PQ.lock();
+    let Some(st) = g.as_ref() else { return 2 };
+    if st.p.contains(&m) {
+        0
+    } else if st.q.contains(&m) {
+        1
+    } else {
+        2
+    }
+}
+
+/// `tune pq_count`'s walks for the page-in line.
+pub(super) fn pq_line() -> String {
+    let g = PQ.lock();
+    let Some(st) = g.as_ref() else { return String::new() };
+    format!("walks {} ({} bases found; P mappings {}, Q mappings {}; ended: {:?})", st.walks, st.bases, st.p.len(), st.q.len(), st.stops)
+}
+
 /// Names each program that reads guest memory through the page table once, with why.
 fn note_table_reader(addr: u64, tr: &super::shaders::Translated) {
     static SEEN: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
@@ -27989,6 +28069,9 @@ impl Exec {
                 }
                 if !found.tr.spec.pt_linear {
                     note_table_reader(p.addr, &found.tr);
+                    if super::tune::pq_count() && found.tr.out.guest_reads {
+                        pq_walk(p.addr, p.user.words(), found.tr.spec.user_base);
+                    }
                 }
                 if !found.tr.spec.pt_linear && reaches {
                     let ep = super::precache::epoch() as u32;

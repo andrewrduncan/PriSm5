@@ -26,6 +26,7 @@ mod laneloop;
 pub mod kernels;
 pub mod pcflow;
 pub mod reenc;
+pub mod roots;
 pub mod translate;
 pub mod tables;
 pub mod subvote;

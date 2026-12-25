@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 249] = [
+    static ALL: [Tunable; 250] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -301,6 +301,7 @@ pub mod tune {
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pq_count", env: "DS_PQ_COUNT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -831,6 +832,7 @@ pub mod tune {
     const OLD_DROP_L2: usize = 246;
     const OLD_DROP_L2_OVER: usize = 247;
     const OLD_DROP_CAP_MIB: usize = 248;
+    const PQ_COUNT: usize = 249;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -936,6 +938,15 @@ pub mod tune {
     /// `old_drop`: at most this many MiB of textures dropped a flip.
     pub fn old_drop_cap_mib() -> u64 {
         get(OLD_DROP_CAP_MIB)
+    }
+
+    /// Measurement (#42): at the draws of programs that compute addresses, their scalar part is
+    /// walked with the draw's user data (`rdna::roots::walk`, once a flip for each program and user
+    /// data) and the mappings of the bases their computed reads index (P) and of what their scalar
+    /// loads read (Q) are noted; each page-in pass logs its missed pages by P's mapping, Q's, or
+    /// neither (`exec::pq_class`). 0: off.
+    pub fn pq_count() -> bool {
+        get(PQ_COUNT) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1287,6 +1298,7 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
         assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
+        assert_eq!(ALL[PQ_COUNT].name, "pq_count");
     }
 
     #[cfg(test)]

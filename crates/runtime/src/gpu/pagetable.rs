@@ -1104,7 +1104,14 @@ fn one_pass_at_a_time() {
 /// Imports what lies at the guest addresses shaders missed.
 fn page_in(addresses: Vec<u64>) {
     let mut room = PAGE_IN_MAX;
+    // (`tune pq_count`: the missed pages by whose mapping they lie in.)
+    let pq = super::tune::pq_count();
+    let mut classes = [0u64; 4];
+    let missed = addresses.len();
     for at in addresses {
+        if pq {
+            classes[super::exec::pq_class(at)] += 1;
+        }
         // (What is left is read again, and reported again.)
         if room == 0 {
             break;
@@ -1117,6 +1124,9 @@ fn page_in(addresses: Vec<u64>) {
             let entry = if what == super::exec::Missed::Window { written_entry(at) } else { None };
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
+    }
+    if pq && missed > 0 {
+        crate::info!("page-in: flip {}: {missed} pages read unmapped: in a mapping a computed read's base lies in (P) {}, one a scalar load before it read (Q) {}, neither {}, no mapping {}; {}", crate::gpu::FRAMES.load(Ordering::Relaxed), classes[0], classes[1], classes[2], classes[3], super::exec::pq_line());
     }
 }
 
