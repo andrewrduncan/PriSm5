@@ -507,8 +507,8 @@ pub fn image_bytes() -> Option<u64> {
 pub fn idle_image_bytes() -> u64 {
     G::idle_image_bytes()
 }
-pub fn image_fits(size: u64, texture: bool) -> bool {
-    G::image_fits(size, texture)
+pub fn image_fits(mem: &super::ImageMemory, size: u64, texture: bool) -> bool {
+    G::image_fits(mem, size, texture)
 }
 pub fn refusal_answered() -> bool {
     G::refusal_answered()

@@ -26,7 +26,8 @@ pub struct Mem {
     size: u64,
     /// Its slab's index, or OWN.
     slab: u32,
-    /// The memory type of an allocation of its own (NO_TYPE: not known, or a slab's).
+    /// The memory type of an allocation of its own (NO_TYPE: not known, or a slab's); in system
+    /// memory the video memory type the image would have there (`takes`).
     ty: u32,
     /// Unique allocation identity for a dedicated export, zero for ordinary memory.
     export_id: u64,
@@ -208,7 +209,7 @@ fn take_kept(req: &vk::MemoryRequirements) -> Option<Mem> {
 
 /// Keeps the memory of a freed image; false: the driver is to have it back.
 fn keep(m: &Mem) -> bool {
-    if m.size < KEEP_FROM || m.ty == NO_TYPE || !keeping() {
+    if m.slab != OWN || m.size < KEEP_FROM || m.ty == NO_TYPE || !keeping() {
         return false;
     }
     let mut g = KEPT.lock();
@@ -445,7 +446,8 @@ fn system(req: vk::MemoryRequirements) -> Option<Mem> {
     let now = super::vk::SYSTEM_STATS[0].fetch_add(req.size, Relaxed) + req.size;
     super::vk::SYSTEM_PEAK.fetch_max(now, Relaxed);
     super::vk::SYSTEM_COUNT.fetch_add(1, Relaxed);
-    Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
+    let wanted = ctx().memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap_or(NO_TYPE);
+    Some(Mem { memory, offset: 0, size: req.size, slab: SYS, ty: wanted, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 })
 }
 
 /// Memory for an image that is to leave video memory: `alloc` with `system_first` still takes a
@@ -573,39 +575,50 @@ fn carve_in(slabs: &mut [Option<Slab>], ty: u32, size: u64, align: u64) -> Optio
     })
 }
 
-/// Whether some slab has `size` bytes free in one piece, or that much was kept of a freed image
-/// (`KEPT`): an image of about that size costs no new video memory, whatever was refused moments
+/// Whether some slab of memory type `ty` (None: not known yet, any) has `size` bytes free in one
+/// piece, or that much was kept of a freed image (`KEPT`): an image of about that size costs no new video memory, whatever was refused moments
 /// ago. (Also one over an eighth of a slab: `in_a_hole`.)
-pub fn has_room(size: u64) -> bool {
-    let slab = on() && STATE.lock().slabs.iter().flatten().any(|s| s.fits(size, IMAGE_ALIGN));
-    slab || keeping() && KEPT.lock().iter().any(|k| k.size >= size)
+pub fn has_room(ty: Option<u32>, size: u64) -> bool {
+    on() && room_in(&STATE.lock().slabs, ty, size) || keeping() && KEPT.lock().iter().any(|k| ty.is_none_or(|ty| ty == k.ty) && k.size >= size)
 }
 
-/// Whether an image of `size` bytes gets video memory now: free room in the slabs or kept memory
+/// Whether `carve_in` would find room for a large image of memory type `ty` (None: of any).
+fn room_in(slabs: &[Option<Slab>], ty: Option<u32>, size: u64) -> bool {
+    slabs.iter().flatten().any(|s| ty.is_none_or(|ty| ty == s.ty) && s.fits(size, IMAGE_ALIGN))
+}
+
+/// Whether an image of `size` bytes and memory type `ty` gets video memory now: free room in the slabs or kept memory
 /// that takes it whole, or new memory within this process's budget. The one answer for whoever
 /// asks before making or moving an image. (Until 2026-12-25 the moves back from system memory took
 /// all the slabs' free room as room for any image, and the budget's check none of it: with 4.8 GB
 /// in holes of at most 98 MiB images over 32 MiB were asked for again every few seconds, refused
 /// each time, and each refusal held the images' cache under pressure for seconds.)
-pub fn takes(size: u64, class: super::vk::limit::Class) -> bool {
-    has_room(size) || !ctx().budget_lacks(size, class)
+pub fn takes(ty: u32, size: u64, class: super::vk::limit::Class) -> bool {
+    has_room(Some(ty), size) || !ctx().budget_lacks(size, class)
 }
 
 /// The largest request the budget refused since the last that was answered (`refusal_answered`).
-static REFUSED: Mutex<Option<(u64, super::vk::limit::Class)>> = Mutex::new(None);
+static REFUSED: Mutex<Option<(u32, u64, super::vk::limit::Class)>> = Mutex::new(None);
 
-pub fn note_refused(size: u64, class: super::vk::limit::Class) {
+pub fn note_refused(ty: u32, size: u64, class: super::vk::limit::Class) {
     let mut g = REFUSED.lock();
-    if g.is_none_or(|(n, _)| n < size) {
-        *g = Some((size, class));
+    if g.is_none_or(|(_, n, _)| n < size) {
+        *g = Some((ty, size, class));
+    }
+}
+
+impl Mem {
+    /// Whether an image in system memory would get video memory now (`takes`).
+    pub fn fits_video(&self, size: u64, class: super::vk::limit::Class) -> bool {
+        takes(self.ty, size, class)
     }
 }
 
 /// Whether what the budget refused lately would be granted now (`takes`): nothing has to be freed
 /// for it any more. False where the driver itself refused, or nothing is known.
 pub fn refusal_answered() -> bool {
-    let Some((size, class)) = *REFUSED.lock() else { return false };
-    let answered = !super::vk::driver_failed_lately() && takes(size, class);
+    let Some((ty, size, class)) = *REFUSED.lock() else { return false };
+    let answered = !super::vk::driver_failed_lately() && takes(ty, size, class);
     if answered {
         *REFUSED.lock() = None;
     }
@@ -843,6 +856,11 @@ mod tests {
         assert_eq!(holes_of(slabs.iter().flatten()), ([(0, 0), (0, 0), (2, mib(60)), (0, 0), (0, 0), (1, mib(200))], [(1, mib(200)), (0, 0), (0, 0), (1, mib(60))]));
         assert_eq!(carve_in(&mut slabs, 0, mib(48), 1 << 16).map(|f| (f.0, f.2)), Some((1, mib(50))), "60 MiB in two pieces are none");
         assert!(carve_in(&mut slabs, 0, mib(160), 1 << 16).is_none());
+        // (Room in slabs of another memory type is none: `carve_in` takes only its own.)
+        let hole = [Some(slab(mib(254)))];
+        assert!(room_in(&hole, Some(0), mib(48)) && room_in(&hole, None, mib(48)));
+        assert!(!room_in(&hole, Some(1), mib(48)));
+        assert!(!room_in(&hole, Some(NO_TYPE), mib(48)));
         let mut odd = slab(mib(4));
         odd.carve(1 << 12, 1).unwrap();
         let left = mib(4) - (1 << 12);

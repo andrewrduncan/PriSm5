@@ -1945,7 +1945,7 @@ impl Ctx {
             note_budget_refusal(std::panic::Location::caller());
             BUDGET_GATE.open(size);
             super::images::note_pressure();
-            super::slab::note_refused(size, class);
+            super::slab::note_refused(ty, size, class);
         }
         past
     }

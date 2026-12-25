@@ -15595,7 +15595,7 @@ impl Images {
         for (_, k, bytes) in cands {
             // (Dropped, one too large for any piece of the free room would be made in system memory
             // again: `slab::takes`.)
-            if moved + bytes > room || !hal::image_fits(bytes, true) {
+            if moved + bytes > room || !self.map.get(&k).is_some_and(|i| hal::image_fits(&i.mem, bytes, true)) {
                 continue;
             }
             if let Some((e, b, _)) = self.drop_image(&k) {
@@ -15622,7 +15622,7 @@ impl Images {
             })
             .filter(|(k, i)| !lent(k, i))
             // (Room for one its size: what is free in pieces too small is none, `slab::takes`.)
-            .filter(|(_, i)| hal::image_fits(i.bytes, false))
+            .filter(|(_, i)| hal::image_fits(&i.mem, i.bytes, false))
             .max_by_key(|(_, i)| i.bytes)
             .map(|(k, _)| *k)
     }

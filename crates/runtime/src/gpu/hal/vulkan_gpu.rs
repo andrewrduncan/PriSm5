@@ -639,9 +639,9 @@ impl GpuBackend for Vulkan {
     fn idle_image_bytes() -> u64 {
         crate::gpu::slab::idle_bytes()
     }
-    fn image_fits(size: u64, texture: bool) -> bool {
+    fn image_fits(mem: &Self::ImageMemory, size: u64, texture: bool) -> bool {
         use crate::gpu::vk::limit::Class;
-        crate::gpu::slab::takes(size, if texture { Class::Texture } else { Class::Frame })
+        mem.fits_video(size, if texture { Class::Texture } else { Class::Frame })
     }
     fn refusal_answered() -> bool {
         crate::gpu::slab::refusal_answered()
