@@ -641,6 +641,9 @@ pub fn old_list_ahead() {
     }
     let _ = std::thread::Builder::new().name("gpu-old-list".into()).spawn(|| {
         super::hitch::working_ahead();
+        // (Specs and keys as the session's: a graphics stage's spec reads the device's
+        // capabilities; without the wait the pass ended the start, native-oldlist2.)
+        until_keys_settle(crate::gpu::hal::ready, super::fixedva::settled, std::time::Duration::from_secs(30));
         lower();
         load();
         let t0 = std::time::Instant::now();
@@ -1469,17 +1472,36 @@ fn ensure_workers() {
     }
 }
 
-fn worker() {
-    // The title creates its first shader objects before the device exists.
-    while !crate::gpu::hal::ready() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    // (And until the translator's addresses are set, where a session fixes them: they are part
-    // of every key made from here on. A session without GPU execution never sets them.)
-    let t = std::time::Instant::now();
-    while !super::fixedva::settled() && t.elapsed().as_secs() < 30 {
+/// Waits until translations made ahead come out as a session's own: the device is open (the title
+/// creates its first shader objects before it exists; specs read its capabilities) and the
+/// translator's addresses are set where a session fixes them (they are part of every key; a session
+/// without GPU execution never sets them: 30 s at most).
+fn until_keys_settle(ready: impl Fn() -> bool, settled: impl Fn() -> bool, most: std::time::Duration) {
+    while !ready() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let t = std::time::Instant::now();
+    while !settled() && t.elapsed() < most {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn work_ahead_waits_for_the_device_then_the_addresses() {
+    use std::sync::atomic::AtomicUsize;
+    let (r, s) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // (The addresses are asked only once the device is open.)
+    until_keys_settle(|| r.fetch_add(1, Ordering::Relaxed) >= 2, || s.load(Ordering::Relaxed) > 0 || { assert!(r.load(Ordering::Relaxed) >= 3); s.fetch_add(1, Ordering::Relaxed) >= 1 }, std::time::Duration::from_secs(5));
+    assert_eq!((r.load(Ordering::Relaxed), s.load(Ordering::Relaxed)), (3, 1));
+    // (Addresses never set: given up after `most`.)
+    let t = std::time::Instant::now();
+    until_keys_settle(|| true, || false, std::time::Duration::from_millis(60));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(60));
+}
+
+fn worker() {
+    until_keys_settle(crate::gpu::hal::ready, super::fixedva::settled, std::time::Duration::from_secs(30));
     static EARLY_ONCE: std::sync::Once = std::sync::Once::new();
     super::hitch::working_ahead();
     EARLY_ONCE.call_once(early);
