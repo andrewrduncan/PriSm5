@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 255] = [
+    static ALL: [Tunable; 256] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -307,6 +307,7 @@ pub mod tune {
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
         Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -847,6 +848,7 @@ pub mod tune {
     const OLD_DROP_L2_OVER: usize = 252;
     const OLD_DROP_CAP_MIB: usize = 253;
     const SYSTEM_STOCK: usize = 254;
+    const STAGING_MIB: usize = 255;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -982,10 +984,17 @@ pub mod tune {
     }
 
     /// How many pieces of system memory (32 MiB) a thread of its own keeps ready from the first
-    /// image on for images that leave video memory, with a few staging buffers beside them
-    /// (`sysstock`): 184 MiB of system memory at 4. 0: each is allocated by the thread that needs it.
+    /// image on for images that leave video memory, with a block of ready batch rings beside them
+    /// (`sysstock`): 192 MiB of system memory at 4. 0: each is allocated by the thread that needs it.
     pub fn system_stock() -> u64 {
         get(SYSTEM_STOCK)
+    }
+
+    /// MiB of upload staging taken whole at the start (`stagesupply`), by `system_stock`'s thread:
+    /// an upload that finds no room there waits for earlier ones instead of asking the driver.
+    /// 0: a buffer an upload, kept by size.
+    pub fn staging_mib() -> u64 {
+        get(STAGING_MIB)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1363,6 +1372,7 @@ pub mod tune {
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
         assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
         assert_eq!(ALL[SYSTEM_STOCK].name, "system_stock");
+        assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
     }
 
     #[cfg(test)]
@@ -3389,6 +3399,7 @@ pub mod slab;
 #[cfg(gpu_vulkan)]
 mod sysstock;
 mod segreserve;
+mod stagesupply;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;

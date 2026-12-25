@@ -2,8 +2,8 @@
 //! system_stock`). Each image that leaves video memory had an allocation of its own, made by the
 //! thread that records the frame: with system memory full or fragmented the kernel took 0.1-2.7 s
 //! for 2-8 MiB. Here a thread of its own allocates pieces of `PIECE` bytes ahead, an image takes a
-//! range of one, and a piece nobody uses any more serves again. The same thread keeps
-//! `STAGING_KEPT` staging buffers of each larger class free.
+//! range of one, and a piece nobody uses any more serves again. The same thread takes the upload
+//! staging (`stagesupply`) whole at the start and keeps rings ready for new batch slots.
 //!
 //! The driver holds other allocations and submissions back while one of them takes long, whichever
 //! thread asked (`segreserve`), so a thread alone cures nothing. The stock is filled at the
@@ -23,9 +23,9 @@ use super::resident::BLOCK as MIRROR_BLOCK;
 
 /// A piece's size; images over half of it keep an allocation of their own.
 const PIECE: u64 = 32 << 20;
-/// Staging buffers kept free: `STAGING_KEPT` of each of these classes (2, 4 and 8 MiB).
-const STAGING: std::ops::RangeInclusive<usize> = 5..=7;
-pub(super) const STAGING_KEPT: usize = 4;
+/// Batch rings made at once (64 MiB in one allocation), and with how many left the next are.
+const RINGS: u64 = 32;
+const RINGS_LOW: usize = 8;
 /// Free memory in blocks of 2 MiB and more the kernel must have for the stock to be filled up.
 const LARGE_FREE: u64 = 4 * PIECE;
 /// With nothing ready for this long the stock is filled up whatever the kernel has.
@@ -43,8 +43,9 @@ struct State {
     ty: Option<u32>,
     /// Pieces for the driver to have back, by the thread (freeing takes time too).
     back: Vec<vk::DeviceMemory>,
-    /// Staging classes to make a buffer of, a bit each.
-    staging: u32,
+    /// Rings ready for new batch slots, and since when there was none for one.
+    rings: Vec<(vk::Buffer, vk::DeviceMemory, usize)>,
+    no_ring: Option<std::time::Instant>,
     helper: bool,
     begun: bool,
     denied: Option<std::time::Instant>,
@@ -56,12 +57,13 @@ struct State {
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None });
+    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None });
 static WAKE: Condvar = Condvar::new();
-/// [images placed in pieces, images for which none was ready, pieces allocated, given back, staging
-/// buffers made ahead, refused, the thread's longest allocation ns, moves put off, looks at which
-/// the thread held back, blocks of the mirror taken ready, such blocks with none ready].
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// [images placed in pieces, images for which none was ready, pieces allocated, given back, rings
+/// made ahead, refused, the thread's longest allocation ns, moves put off, looks at which the
+/// thread held back, blocks of the mirror taken ready, such blocks with none ready, rings taken
+/// ready, rings with none ready].
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Allocations of system memory by any other thread: [how many, ns in all, the longest ns, of 5 ms
 /// or more].
 static ASKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -227,19 +229,31 @@ pub(super) fn prepare(bits: u32) {
     if !g.begun {
         g.begun = true;
         g.ty = ctx().system_type(bits);
-        g.staging |= STAGING.fold(0, |m, k| m | 1 << k);
         ask(&mut g);
     }
 }
 
-/// Fewer than `STAGING_KEPT` staging buffers of class `k` are free.
-pub(super) fn want_staging(k: usize) {
-    if wanted() == 0 || !STAGING.contains(&k) {
-        return;
+/// A ring for a new batch slot (`segreserve::RINGS`), if one is ready.
+pub(super) fn take_ring() -> Option<(vk::Buffer, vk::DeviceMemory, usize)> {
+    if wanted() == 0 {
+        return None;
     }
     let mut g = STATE.lock();
-    g.staging |= 1 << k;
+    let got = g.rings.pop();
+    COUNTS[if got.is_some() { 11 } else { 12 }].fetch_add(1, Relaxed);
+    if got.is_none() {
+        g.no_ring = g.no_ring.or_else(|| Some(std::time::Instant::now()));
+    }
     ask(&mut g);
+    got
+}
+
+fn few_rings(g: &State) -> bool {
+    g.begun && g.rings.len() < RINGS_LOW && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+}
+
+fn short_staging(g: &State) -> bool {
+    g.begun && super::stagesupply::short() && g.denied.is_none_or(|t| t.elapsed() >= COOL)
 }
 
 fn short(g: &State) -> bool {
@@ -252,7 +266,7 @@ fn block_short(g: &State) -> bool {
 
 /// Wakes the thread if there is something for it, starting it the first time.
 fn ask(g: &mut State) {
-    if g.back.is_empty() && g.staging == 0 && !short(g) && !block_short(g) {
+    if g.back.is_empty() && !few_rings(g) && !short_staging(g) && !short(g) && !block_short(g) {
         return;
     }
     if !g.helper {
@@ -268,21 +282,20 @@ fn helper() {
             return;
         }
         let back = std::mem::take(&mut g.back);
-        let staging = std::mem::take(&mut g.staging);
+        let (rings, staging) = (few_rings(&g), short_staging(&g));
         let ty = g.ty.filter(|_| short(&g));
         let block_ty = g.block_ty.filter(|_| block_short(&g));
-        if back.is_empty() && staging == 0 && ty.is_none() && block_ty.is_none() {
+        if back.is_empty() && !rings && !staging && ty.is_none() && block_ty.is_none() {
             WAKE.wait(&mut g);
             continue;
         }
-        let bare = g.bare.is_some_and(|t| t.elapsed() >= BARE);
-        let first = COUNTS[2].load(Relaxed) < wanted() as u64;
+        let bare = [g.bare, g.no_ring].iter().flatten().any(|t| t.elapsed() >= BARE);
+        let first = COUNTS[2].load(Relaxed) < wanted() as u64 || staging || COUNTS[4].load(Relaxed) == 0;
         drop(g);
         if back.is_empty() && !first && !bare && !large_free() {
             COUNTS[8].fetch_add(1, Relaxed);
             std::thread::sleep(LOOK);
             g = STATE.lock();
-            g.staging |= staging;
             continue;
         }
         for m in back {
@@ -291,14 +304,25 @@ fn helper() {
             gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
             COUNTS[3].fetch_add(1, Relaxed);
         }
-        for k in (0..32).filter(|k| staging & 1 << k != 0 && super::images::staging_short(*k, STAGING_KEPT)) {
+        if staging {
             let t0 = std::time::Instant::now();
-            let made = super::images::staging_reserve(k);
+            if !super::stagesupply::add() {
+                STATE.lock().denied = Some(std::time::Instant::now());
+            }
             COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
-            COUNTS[if made { 4 } else { 5 }].fetch_add(1, Relaxed);
-            if made {
-                // (Again until enough are free.)
-                STATE.lock().staging |= 1 << k;
+        }
+        if rings {
+            let t0 = std::time::Instant::now();
+            let made = super::segreserve::rings(RINGS);
+            COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
+            let mut g = STATE.lock();
+            if made.is_empty() {
+                COUNTS[5].fetch_add(1, Relaxed);
+                g.denied = Some(std::time::Instant::now());
+            } else {
+                COUNTS[4].fetch_add(made.len() as u64, Relaxed);
+                g.no_ring = None;
+                g.rings.extend(made);
             }
         }
         let made = ty.map(|ty| {
@@ -355,8 +379,8 @@ pub(super) fn status() -> String {
     }
     let used: u64 = g.pieces.iter().flatten().map(|s| s.used).sum();
     format!(
-        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; staging buffers made ahead {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; the mirror's blocks taken ready {}, none ready for {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more",
-        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(5), c(6) as f64 / 1e6, c(8), c(7), c(9), c(10), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed)
+        "\n      system memory in stock (`tune system_stock` {}): images took {} ranges, none ready for {}; {} pieces of {} MiB in use ({} MiB of them), {} ready, {} allocated, {} given back; rings made ahead {}, taken ready {}, none ready for {}; refused {}; the stock's thread waited {:.1} ms at most for one, held back at {} looks for want of large free blocks; moves out put off {}; the mirror's blocks taken ready {}, none ready for {}; system memory asked for by other threads {} times, {:.1} ms in all, the longest {:.1} ms, {} of 5 ms or more{}",
+        wanted(), c(0), c(1), g.pieces.iter().flatten().count(), PIECE >> 20, used >> 20, g.ready.len(), c(2), c(3), c(4), c(11), c(12), c(5), c(6) as f64 / 1e6, c(8), c(7), c(9), c(10), ASKED[0].load(Relaxed), ASKED[1].load(Relaxed) as f64 / 1e6, ASKED[2].load(Relaxed) as f64 / 1e6, ASKED[3].load(Relaxed), super::stagesupply::status()
     )
 }
 
@@ -367,7 +391,7 @@ mod tests {
 
     fn with(ready: &[(u32, u64)]) -> State {
         let ready = ready.iter().map(|&(ty, m)| (ty, vk::DeviceMemory::from_raw(m))).collect();
-        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), staging: 0, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None }
+        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None }
     }
 
     #[test]

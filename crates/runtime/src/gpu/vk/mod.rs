@@ -3685,6 +3685,28 @@ impl Ctx {
         }
     }
 
+    /// `n` buffers as `host_buffer` makes them, all in one allocation that stays for good.
+    pub fn host_buffers(&self, n: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>, String> {
+        unsafe {
+            let (first, mem, ptr) = self.host_buffer(n * size, usage)?;
+            // (The large one only chose the memory and mapped it.)
+            self.device.destroy_buffer(first, None);
+            let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
+            let mut out = Vec::new();
+            for at in (0..n).map(|i| i * size) {
+                let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+                let req = self.device.get_buffer_memory_requirements(buf);
+                if req.size > size || at % req.alignment != 0 {
+                    self.device.destroy_buffer(buf, None);
+                    return Err(format!("a buffer of {size} bytes needs {} at multiples of {}", req.size, req.alignment));
+                }
+                self.device.bind_buffer_memory(buf, mem, at).map_err(|e| format!("bind buffer: {e}"))?;
+                out.push((buf, mem, ptr.add(at as usize)));
+            }
+            Ok(out)
+        }
+    }
+
     /// Buffer in system memory (never the PCIe BAR window's video memory)
     /// that the CPU fills and the GPU reads across PCIe: write-combined
     /// where the driver offers it, else cached.

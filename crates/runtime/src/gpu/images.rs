@@ -13,6 +13,7 @@ use super::desc::Tsharp;
 pub static VIEW_MIN_LOD_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use super::planes::{ImageClear, PlaneTiling, Planes};
+use super::stagesupply;
 use super::tiling;
 #[cfg(gpu_vulkan)]
 use super::vk::ctx;
@@ -6008,10 +6009,31 @@ fn note_upload_span(qp: hal::QueryPool, what: impl FnOnce() -> String) {
 /// A host-visible buffer texture data is uploaded from (`staging_take`):
 /// its bytes, which the batched uploads' in-flight limit counts.
 struct Staging {
-    buf: hal::Buffer,
-    mem: hal::Memory,
+    of: StageMem,
     ptr: *mut u8,
     cap: u64,
+}
+
+/// What an upload's staging goes back by: a buffer of its own, or a range of a shared one.
+#[derive(Clone, Copy)]
+struct StageMem {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    range: Option<stagesupply::Range>,
+}
+
+impl StageMem {
+    /// Where in its buffer it begins.
+    fn at(&self) -> u64 {
+        self.range.map_or(0, |r| r.at)
+    }
+
+    /// Copy regions with offsets in the staging, as offsets in its buffer.
+    fn place(&self, regions: &mut [hal::BufferImageCopy]) {
+        for r in regions.iter_mut() {
+            r.buffer_offset += self.at();
+        }
+    }
 }
 
 /// What a GPU-detiled upload in flight holds until the GPU is done with it:
@@ -6048,10 +6070,10 @@ static UPLOAD_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 struct Batched {
     pool: hal::CmdPool,
     /// The open command buffer, its fence, the staging it reads, its bytes.
-    open: Option<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64)>,
+    open: Option<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64)>,
     /// In flight: as `open`, and the main queue's batch it went first in (`uploads_for`; None: a
     /// submission of its own, done when its fence is).
-    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<(hal::Buffer, hal::Memory)>, u64, Option<u64>)>,
+    inflight: std::collections::VecDeque<(hal::CmdBuffer, hal::Fence, Vec<StageMem>, u64, Option<u64>)>,
     spare: Vec<(hal::CmdBuffer, hal::Fence)>,
 }
 
@@ -6069,9 +6091,9 @@ const BATCHED_MAX_BYTES: u64 = 256 << 20;
 /// submitted at once (no batch submitted meanwhile: level loads).
 const BATCHED_OPEN_BYTES: u64 = 64 << 20;
 
-fn free_batched(held: Vec<(hal::Buffer, hal::Memory)>) {
-    for (buf, mem) in held {
-        staging_free(buf, mem);
+fn free_batched(held: Vec<StageMem>) {
+    for m in held {
+        staging_free(m);
     }
 }
 
@@ -6118,29 +6140,53 @@ fn a_larger_staging_buffer_serves_when_none_of_its_class_is_free() {
     assert_eq!(staging_from(STAGING_CLASSES - 1, |c| c < STAGING_CLASSES - 1), None);
 }
 
-/// A mapped staging buffer of at least `size` bytes for an upload's copy
-/// source: a free one of its class from the pool, or made (`staging_free`
-/// gives it back).
+/// An upload waits this long at most for room in the supply (its own thread may hold what the
+/// others need to end).
+const SUPPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Room in the staging taken at the start (`stagesupply`), once earlier uploads are done if it has
+/// none now. None: there is no supply, `size` is over a piece, or the wait was in vain.
+fn supply_take(size: u64) -> Option<Staging> {
+    let take = || stagesupply::take(size).map(|(buf, mem, ptr, r)| Staging { of: StageMem { buf, mem, range: Some(r) }, ptr, cap: r.size });
+    if !stagesupply::any() || size > stagesupply::PIECE {
+        return None;
+    }
+    if let Some(s) = take() {
+        return Some(s);
+    }
+    let t0 = std::time::Instant::now();
+    let got = loop {
+        // (Uploads recorded and not yet sent would never end.)
+        flush_uploads();
+        let got = take();
+        if got.is_some() || t0.elapsed() >= SUPPLY_WAIT {
+            break got;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    };
+    stagesupply::note_wait(t0.elapsed().as_nanos() as u64, got.is_some());
+    super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || "room in the upload staging".into());
+    got
+}
+
+/// Mapped staging of at least `size` bytes for an upload's copy source: a range of the supply, else
+/// a free buffer of its class from the pool, or one made (`staging_free` gives it back).
 fn staging_take(size: u64) -> Result<Staging, String> {
     use std::sync::atomic::Ordering::Relaxed;
+    if let Some(s) = supply_take(size) {
+        return Ok(s);
+    }
+    let own = |buf, mem, ptr, cap| Staging { of: StageMem { buf, mem, range: None }, ptr, cap };
     let Some(k) = staging_class(size) else {
         STAGING_STATS[2].fetch_add(1, Relaxed);
         let (buf, mem, ptr) = hal::host_buffer(size.max(4), hal::BufUsage::TRANSFER_SRC)?;
-        return Ok(Staging { buf, mem, ptr, cap: size.max(4) });
+        return Ok(own(buf, mem, ptr, size.max(4)));
     };
     let hit = {
         let mut g = STAGING_POOL.lock();
         let p = g.get_or_insert_with(|| StagingPool { free: Default::default(), bytes: 0, owned: HashMap::default() });
         let from = staging_from(k, |c| !p.free[c].is_empty());
         let e = from.and_then(|c| p.free[c].pop().map(|b| (c, b)));
-        #[cfg(gpu_vulkan)]
-        if let Some((c, _)) = e {
-            if p.free[c].len() < super::sysstock::STAGING_KEPT {
-                super::sysstock::want_staging(c);
-            }
-        } else {
-            super::sysstock::want_staging(k);
-        }
         if let Some((c, _)) = e {
             p.bytes -= 64 << 10 << c;
         }
@@ -6148,19 +6194,14 @@ fn staging_take(size: u64) -> Result<Staging, String> {
     };
     if let Some((c, (buf, mem, ptr))) = hit {
         STAGING_STATS[0].fetch_add(1, Relaxed);
-        return Ok(Staging { buf, mem, ptr: ptr as *mut u8, cap: 64 << 10 << c });
+        return Ok(own(buf, mem, ptr as *mut u8, 64 << 10 << c));
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
         p.owned.insert(buf, (k, ptr as usize));
     }
-    Ok(Staging { buf, mem, ptr, cap: 64 << 10 << k })
-}
-
-/// Whether fewer than `n` staging buffers of class `k` are free.
-pub(super) fn staging_short(k: usize, n: usize) -> bool {
-    STAGING_POOL.lock().as_ref().is_none_or(|p| p.free[k].len() < n)
+    Ok(own(buf, mem, ptr, 64 << 10 << k))
 }
 
 /// A free staging buffer of class `k` made for the pool ahead of its use (`segreserve`).
@@ -6174,16 +6215,19 @@ pub(super) fn staging_reserve(k: usize) -> bool {
     true
 }
 
-/// Gives a staging buffer back once the GPU is done with it: to the pool's
+/// Gives staging back once the GPU is done with it: a range to the supply, a buffer to the pool's
 /// free list if it is the pool's and the list has room, else frees it.
-fn staging_free(buf: hal::Buffer, mem: hal::Memory) {
+fn staging_free(StageMem { buf, mem, range }: StageMem) {
+    if let Some(r) = range {
+        return stagesupply::give(r);
+    }
     {
         let mut g = STAGING_POOL.lock();
         if let Some(p) = g.as_mut() {
             if let Some(&(k, ptr)) = p.owned.get(&buf) {
                 let n = 64u64 << 10 << k;
-                // (With memory set aside, what the pool made stays: it would be allocated again.)
-                if p.bytes + n <= if super::tune::seg_reserve() != 0 { 4 * STAGING_POOL_MAX } else { STAGING_POOL_MAX } {
+                // (With memory set aside, what the pool made stays: it would be allocated again. With the supply there, the pool goes.)
+                if p.bytes + n <= if super::tune::seg_reserve() != 0 { 4 * STAGING_POOL_MAX } else if stagesupply::any() { 0 } else { STAGING_POOL_MAX } {
                     p.free[k].push((buf, mem, ptr));
                     p.bytes += n;
                     return;
@@ -6301,7 +6345,7 @@ static OWN_NUMBERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// Records an upload (`f`) into the shared open command buffer; its staging
 /// (buffer, memory), if it has one, is freed once that completes.
-fn record_batched(staging: Option<(hal::Buffer, hal::Memory)>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
+fn record_batched(staging: Option<StageMem>, bytes: u64, f: &dyn Fn(hal::CmdBuffer)) -> Result<(), String> {
     let mut g = BATCHED.lock();
     if g.is_none() {
         let pool = hal::create_cmd_pool(hal::Queue::Main, true).map_err(|e| format!("batched uploads' pool: {e}"))?;
@@ -11987,6 +12031,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
         PART_UPLOADS[3].fetch_add(detiled as u64, Relaxed);
     }
     push_zero_regions(&lay, block, zero_off as u64, &zeroed, &mut regions);
+    st.of.place(&mut regions);
     if skipped > 0 {
         notes.push(partial_residency_note(job.key, skipped, job.first));
     }
@@ -13475,11 +13520,12 @@ impl Images {
         if zero_len > 0 {
             push_zero_regions(&lay, block, zero_off as u64, &zeroed, &mut regions);
         }
+        st.of.place(&mut regions);
         if skipped > 0 {
             self.report(partial_residency_note(key, skipped, first));
         }
         let t_stage = std::time::Instant::now();
-        let (buf, mem) = (st.buf, st.mem);
+        let buf = st.of.buf;
         let base = t.base;
         let t_copy = std::time::Instant::now();
         UPLOAD_SPLIT[1].fetch_add((t_copy - t_stage).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -13487,7 +13533,7 @@ impl Images {
         // (`tune upload_batch`: into the command buffer the uploads share,
         // not waited for; its own staging freed once that completes.)
         if super::tune::upload_batch() {
-            match record_batched(Some((st.buf, st.mem)), st.cap, &record) {
+            match record_batched(Some(st.of), st.cap, &record) {
                 Ok(()) => {
                     UPLOAD_SPLIT[2].fetch_add(t_copy.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     // Batched uploads of 50 ms or more: where their time went (diagnosis).
@@ -13529,7 +13575,7 @@ impl Images {
         let t_free = std::time::Instant::now();
         UPLOAD_SPLIT[2].fetch_add((t_free - t_copy).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // The GPU is done with it (one_shot waited).
-        staging_free(buf, mem);
+        staging_free(st.of);
         UPLOAD_SPLIT[1].fetch_add(t_free.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // Uploads of 50 ms or more: where their time went (diagnosis).
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
@@ -13703,15 +13749,17 @@ impl Images {
             len += (m.width as usize * m.height as usize * m.depth as usize) << el;
             len = len.next_multiple_of(16);
         }
-        let (buf, mem, ptr) = hal::host_buffer(len.max(4) as u64, hal::BufUsage::TRANSFER_SRC)?;
+        let st = staging_take(len.max(4) as u64)?;
         for (m, r) in mips.iter().zip(&regions) {
             let n = (m.width as usize * m.height as usize * m.depth as usize) << el;
-            let out = unsafe { std::slice::from_raw_parts_mut(ptr.add(r.buffer_offset as usize), n) };
+            let out = unsafe { std::slice::from_raw_parts_mut(st.ptr.add(r.buffer_offset as usize), n) };
             m.detile_into(src, out);
             to_host_bits(t.format, out);
         }
         drop(readers);
         let base = t.base;
+        st.of.place(&mut regions);
+        let buf = st.of.buf;
         self.one_shot(|cmd| {
             hal::checkpoint(cmd, hal::mark::UPLOAD, base);
             upload_barrier(cmd, image, first);
@@ -13719,7 +13767,7 @@ impl Images {
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[a], &[]);
         });
-        hal::free_buffer(buf, mem);
+        staging_free(st.of);
         self.uploads += 1;
         Ok((t.base, size))
     }
@@ -17842,18 +17890,18 @@ impl Images {
         if let Some((st, regions, _)) = p.copy {
             if !live {
                 out[1].fetch_add(1, Relaxed);
-                free_batched(vec![(st.buf, st.mem)]);
+                free_batched(vec![st.of]);
                 return Ok(());
             }
-            let (image, buf, base, first) = (job.image, st.buf, job.t.base, job.first);
+            let (image, buf, base, first) = (job.image, st.of.buf, job.t.base, job.first);
             let record = |cmd: hal::CmdBuffer| record_upload(cmd, image, first, buf, &regions, base);
-            if let Err(e) = record_batched(Some((st.buf, st.mem)), st.cap, &record) {
+            if let Err(e) = record_batched(Some(st.of), st.cap, &record) {
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, Relaxed) {
                     crate::warn!("images: upload not batched: {e}");
                 }
                 self.one_shot(record);
-                free_batched(vec![(st.buf, st.mem)]);
+                free_batched(vec![st.of]);
             }
             out[0].fetch_add(1, Relaxed);
             self.uploads += 1;

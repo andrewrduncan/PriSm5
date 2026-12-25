@@ -29,11 +29,15 @@ static USES: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 
 /// The fill: [1 running, 2 done, 3 ended early; ms; staging buffers made].
 static FILL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+fn ring_use() -> hal::BufUsage {
+    hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT
+}
+
 fn make(kind: usize) -> Result<Seg, String> {
     let (b, m, p) = if kind == SNAPS {
         hal::upload_buffer(SEGS[kind], hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?
     } else {
-        hal::host_buffer(SEGS[kind], hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT)?
+        hal::host_buffer(SEGS[kind], ring_use())?
     };
     MADE[kind].fetch_add(1, Ordering::Relaxed);
     Ok((b, m, p as usize))
@@ -46,6 +50,14 @@ fn make(kind: usize) -> Result<Seg, String> {
 /// at the start, where all of them take ~40 ms (192 more rings at 384: +384 MiB of system memory).
 fn target(kind: usize, want: u64) -> u64 {
     if kind == RINGS { want + want / 2 } else { want }
+}
+
+/// `n` rings in one allocation (`sysstock`); none if the driver gave no memory.
+#[cfg(gpu_vulkan)]
+pub(super) fn rings(n: u64) -> Vec<Seg> {
+    let made = super::vk::ctx().host_buffers(n, SEGS[RINGS], hal::vulkan::buffer_usage(ring_use())).unwrap_or_default();
+    MADE[RINGS].fetch_add(made.len() as u64, Ordering::Relaxed);
+    made.into_iter().map(|(b, m, p)| (b, m, p as usize)).collect()
 }
 
 /// Starts setting memory aside, once, when the switch is on.
@@ -102,6 +114,10 @@ fn fill(want: u64) {
 /// A buffer of `kind` (`SEGS` bytes, mapped), its slot's from here on: one set aside, or made now.
 pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), String> {
     start();
+    #[cfg(gpu_vulkan)]
+    if let Some((b, m, p)) = if kind == RINGS && super::tune::seg_reserve() == 0 { super::sysstock::take_ring() } else { None } {
+        return Ok((b, m, p as *mut u8));
+    }
     let (got, left) = {
         let mut f = FREE[kind].lock();
         let got = f.pop();
