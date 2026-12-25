@@ -1659,6 +1659,12 @@ pub(super) fn resource_words<'a>(rd: &mut Reader<'a>, plan: &'a rdna::analysis::
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Leaves and loads of expressions followed as trees (`ExprReader`) on this thread.
+    static LEAVES_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `Reader` as the environment of draw-time expressions.
 struct ExprReader<'r, 'a, 'u> {
     rd: &'r mut Reader<'a>,
@@ -1669,6 +1675,8 @@ struct ExprReader<'r, 'a, 'u> {
 
 impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
     fn leaf(&mut self, p: &'a Prov) -> Option<u32> {
+        #[cfg(test)]
+        LEAVES_MADE.with(|c| c.set(c.get() + 1));
         let Prov::Record(w) = p else { return self.rd.eval(p, self.user) };
         // (Past the last record a read gives 0.)
         let (word1, records, from) = (self.rd.eval(&w.word1, self.user)?, self.rd.eval(&w.records, self.user)?, self.rd.eval(&w.from, self.user)?);
@@ -1678,6 +1686,8 @@ impl<'a> rdna::analysis::ExprEnv<'a> for ExprReader<'_, 'a, '_> {
         self.rd.u32(b + at)
     }
     fn load(&mut self, ptr: &'a Ptr, offset: u32) -> Option<u32> {
+        #[cfg(test)]
+        LEAVES_MADE.with(|c| c.set(c.get() + 1));
         let b = self.rd.ptr(ptr, self.user)?;
         self.rd.u32(b.wrapping_add(offset as u64))
     }
