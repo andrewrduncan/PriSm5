@@ -316,12 +316,18 @@ pub mod tune {
         ALL.iter().find(|t| t.name == name).is_some_and(|t| t.value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| if v != UNSET && v > 0 { Some(v - 1) } else { None }).is_ok())
     }
 
-    /// The first read of a switch: its environment variable or default.
+    /// The first read of a switch: its environment variable, else the player's choice where the
+    /// advanced settings list a setting of its name (`dsconfig::advanced`, numeric keys), else its
+    /// default.
     #[cold]
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
-        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
+        let chosen = || {
+            let s = dsconfig::advanced::CATALOGUE.iter().find(|s| s.id == t.name)?;
+            s.chosen(&dsconfig::paths::Paths::current())?.parse().ok()
+        };
+        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).or_else(chosen).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
     }
@@ -1126,6 +1132,14 @@ pub mod tune {
         // #42: a draw left out while its pipeline compiles costs picture (a player's jersey
         // missing for two flips at a camera cut): waiting is the default, leaving out opt-in.
         assert_eq!(ALL[ASYNC_GFX].default, 0);
+        // A setting the player can choose has the switch's name, numeric keys, and the switch's
+        // default as its automatic value.
+        for s in dsconfig::advanced::CATALOGUE.iter() {
+            if let Some(t) = ALL.iter().find(|t| t.name == s.id) {
+                assert!(s.choices.iter().all(|c| c.key.parse::<u64>().is_ok()), "{}", s.id);
+                assert_eq!(s.automatic.parse::<u64>().ok(), Some(t.default), "{}", s.id);
+            }
+        }
         assert_eq!(ALL[ASYNC_GFX_WORKERS].name, "async_gfx_workers");
         assert_eq!(ALL[HELD_RUNS].name, "held_runs");
         assert_eq!(ALL[PAST_REPAIR].name, "past_repair");
