@@ -15222,7 +15222,7 @@ static PAST_STALE_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// `DS_STEP_LAPS=1` (light enough not to change what it measures: the
 /// profiler as a whole moved every boot to one speed, FINDINGS.md
 /// 2026-10-26).
-fn laps() -> bool {
+pub(super) fn laps() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| profiling() || std::env::var("DS_STEP_LAPS").ok().as_deref() == Some("1"))
 }

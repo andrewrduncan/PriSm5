@@ -229,7 +229,7 @@ fn dearest_line() -> String {
     let mut v: Vec<_> = g.iter().collect();
     v.sort_by_key(|(_, c)| std::cmp::Reverse(c[2]));
     let list: Vec<String> = v.iter().take(10).map(|((op, prog), c)| format!("{} {prog:#x}: {}", super::cp::op_name(*op), show(c))).collect();
-    format!("    the dearest command of the chunk that ends last: {}; by packet and program, most time first: {}\n", show(&all), list.join("; "))
+    format!("    the dearest command of the chunk that ends last ({} flips): {}; by packet and program, most time first: {}\n", super::multilaps::flips(), show(&all), list.join("; "))
 }
 
 /// A chunk recorded: from and to (ns since the run was planned), what was expected of it, its
@@ -1206,6 +1206,7 @@ pub fn reset_stats() {
     STOP_WHY.lock().clear();
     *LATE.lock() = [[0.0; 13]; 6];
     DEAREST.lock().clear();
+    super::multilaps::reset();
     super::parstale::reset();
     for c in &PAST {
         c.store(0, Ordering::Relaxed);
@@ -1360,6 +1361,7 @@ pub fn status() -> String {
         super::cp::run_passed_line()
     ) + &late_line()
         + &dearest_line()
+        + &super::multilaps::line()
         + &super::parstale::line()
         + &super::hscensus::line()
         + &idle_line()

@@ -1,0 +1,186 @@
+//! `DS_STEP_LAPS=1`: what the draws of a multi-draw packet cost, its first against the ones after
+//! it. Every eighth packet is not timed: its draws are compared with the one before instead (the
+//! hashes would be in the times).
+
+use super::exec::{draw::draw_sig, DRAW_STEP_NAMES};
+use parking_lot::Mutex;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+const STEPS: usize = DRAW_STEP_NAMES.len();
+
+/// Draws of one place in their packets: how many, their time (ns), those that opened a batch, those
+/// that took the draw before's state (buffer-delta), and their steps.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    draws: u64,
+    wall: u64,
+    opened: u64,
+    delta: u64,
+    steps: [u64; STEPS],
+}
+
+/// The packets of a pair of programs: timed ones, then what the others' following draws differ in
+/// from the draw before: [nothing, user data only, buffers, images].
+#[derive(Clone, Copy, Default)]
+struct Pair {
+    packets: u64,
+    /// The packets' own time (ns): count, arguments, the waits for their writers.
+    own: u64,
+    /// The first draw, the following ones.
+    places: [Place; 2],
+    compared: u64,
+    differ: [u64; 4],
+}
+
+struct Now {
+    begun: Instant,
+    compare: bool,
+    sig: Option<[u64; 5]>,
+    progs: (u64, u64),
+    draws: u64,
+    got: Pair,
+}
+
+thread_local! {
+    static NOW: RefCell<Option<Now>> = const { RefCell::new(None) };
+}
+
+static PACKETS: AtomicU64 = AtomicU64::new(0);
+static FROM: AtomicU64 = AtomicU64::new(0);
+static PAIRS: Mutex<Option<HashMap<(u64, u64), Pair>>> = Mutex::new(None);
+
+/// A packet begins (graphics; `progs`: its vertex and pixel programs).
+pub(super) fn begin(progs: (u64, u64)) {
+    if super::exec::laps() {
+        let compare = PACKETS.fetch_add(1, Relaxed) % 8 == 7;
+        NOW.with(|n| *n.borrow_mut() = Some(Now { begun: Instant::now(), compare, sig: None, progs, draws: 0, got: Pair::default() }));
+    }
+}
+
+/// When a draw of the packet begins (None: no packet, or one not timed).
+pub(super) fn draw_begins() -> Option<Instant> {
+    NOW.with(|n| n.borrow().as_ref().is_some_and(|n| !n.compare)).then(Instant::now)
+}
+
+/// The draw begun at `t` is recorded.
+pub(super) fn draw_ends(t: Option<Instant>) {
+    NOW.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut() {
+            let p = &mut n.got.places[(n.draws > 0) as usize];
+            p.draws += 1;
+            p.wall += t.map_or(0, |t| t.elapsed().as_nanos() as u64);
+            n.draws += 1;
+        }
+    });
+}
+
+/// Its steps (`exec::Laps`), whether it opened its batch and whether it was a buffer-delta draw.
+pub(super) fn steps(local: &[u64], opened: bool, delta: bool) {
+    NOW.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut() {
+            let p = &mut n.got.places[(n.draws > 0) as usize];
+            p.opened += opened as u64;
+            p.delta += delta as u64;
+            for (a, b) in p.steps.iter_mut().zip(local) {
+                *a += b;
+            }
+        }
+    });
+}
+
+/// Its prepared stages, compared with the draw before's where the packet is one of those.
+pub(super) fn prepared(vs: &super::shaders::Prepared, ps: Option<&super::shaders::Prepared>) {
+    NOW.with(|n| {
+        if let Some(n) = n.borrow_mut().as_mut().filter(|n| n.compare) {
+            let sig = draw_sig(vs, ps);
+            if let Some(last) = n.sig.replace(sig) {
+                let k = if sig[3] != last[3] { 3 } else if sig[2] != last[2] { 2 } else { (sig[4] != last[4]) as usize };
+                n.got.differ[k] += 1;
+            }
+        }
+    });
+}
+
+/// The packet is done.
+pub(super) fn end() {
+    let Some(n) = NOW.with(|n| n.borrow_mut().take()) else { return };
+    let mut g = PAIRS.lock();
+    let p = g.get_or_insert_with(HashMap::new).entry(n.progs).or_default();
+    if n.compare {
+        p.compared += 1;
+        for (a, b) in p.differ.iter_mut().zip(n.got.differ) {
+            *a += b;
+        }
+        return;
+    }
+    p.packets += 1;
+    p.own += (n.begun.elapsed().as_nanos() as u64).saturating_sub(n.got.places.iter().map(|x| x.wall).sum());
+    for (a, b) in p.places.iter_mut().zip(n.got.places) {
+        a.draws += b.draws;
+        a.wall += b.wall;
+        a.opened += b.opened;
+        a.delta += b.delta;
+        for (a, b) in a.steps.iter_mut().zip(b.steps) {
+            *a += b;
+        }
+    }
+}
+
+pub(super) fn reset() {
+    FROM.store(super::FRAMES.load(Relaxed), Relaxed);
+    *PAIRS.lock() = None;
+}
+
+/// Flips since the last `reset`.
+pub(super) fn flips() -> u64 {
+    super::FRAMES.load(Relaxed).saturating_sub(FROM.load(Relaxed)).max(1)
+}
+
+fn place(p: &Place) -> String {
+    let n = p.draws.max(1) as f64 * 1e3;
+    let mut s: Vec<(&str, f64)> = DRAW_STEP_NAMES.iter().zip(p.steps).map(|(name, v)| (*name, v as f64 / n)).collect();
+    s.push(("outside the steps", p.wall.saturating_sub(p.steps.iter().sum()) as f64 / n));
+    s.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let list: Vec<String> = s.iter().filter(|x| x.1 >= 0.05).map(|(name, v)| format!("{name} {v:.2}")).collect();
+    format!("{:.1} us ({} draws, {} opened a batch, {} buffer-delta): {}", p.wall as f64 / n, p.draws, p.opened, p.delta, list.join(", "))
+}
+
+/// Status part.
+pub(super) fn line() -> String {
+    let g = PAIRS.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let flips = flips() as f64;
+    let wall = |p: &Pair| p.own + p.places[0].wall + p.places[1].wall;
+    let mut all = Pair::default();
+    for p in m.values() {
+        all.packets += p.packets;
+        all.own += p.own;
+        all.compared += p.compared;
+        for (a, b) in all.differ.iter_mut().zip(p.differ) {
+            *a += b;
+        }
+        for (a, b) in all.places.iter_mut().zip(p.places) {
+            (a.draws, a.wall, a.opened, a.delta) = (a.draws + b.draws, a.wall + b.wall, a.opened + b.opened, a.delta + b.delta);
+            for (a, b) in a.steps.iter_mut().zip(b.steps) {
+                *a += b;
+            }
+        }
+    }
+    let show = |p: &Pair| {
+        format!(
+            "{:.1} packets/flip of {:.1} draws, {:.2} ms/flip, a packet's own part {:.1} us; first draw {}; following draws {}; following draws against the one before ({} packets compared): the same {}, user data only {}, buffers {}, images {}",
+            p.packets as f64 / flips, (p.places[0].draws + p.places[1].draws) as f64 / p.packets.max(1) as f64, wall(p) as f64 / flips / 1e6, p.own as f64 / p.packets.max(1) as f64 / 1e3,
+            place(&p.places[0]), place(&p.places[1]), p.compared, p.differ[0], p.differ[1], p.differ[2], p.differ[3]
+        )
+    };
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_by_key(|(_, p)| std::cmp::Reverse(wall(p)));
+    let mut s = format!("    multi-draw packets by step (`DS_STEP_LAPS`, all recorders, seven of eight timed, {flips} flips): {}\n", show(&all));
+    for ((vs, ps), p) in v.iter().take(10) {
+        s += &format!("      multi-draw vs {vs:#x} ps {ps:#x}: {}\n", show(p));
+    }
+    s
+}

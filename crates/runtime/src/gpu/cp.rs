@@ -7565,6 +7565,7 @@ impl Cp {
     fn draw_indirect_multi(&mut self, indexed: bool, offset: u32, locations: ir::Locations, draw_index: ir::DrawIndex, max_count: u32, count_address: Option<u64>, stride: u32) -> String {
         let (vtx_loc, inst_loc) = (locations.base_vertex, locations.start_instance);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
+        super::multilaps::begin((super::shaders::ngg_addr(self), super::shaders::ps_addr(self)));
         let mut count = max_count;
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -7636,7 +7637,9 @@ impl Cp {
             if args.count == 0 || args.instances == 0 {
                 continue;
             }
+            let t = super::multilaps::draw_begins();
             self.draw(args);
+            super::multilaps::draw_ends(t);
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
             outcome = std::mem::take(&mut self.last_draw).into_owned();
@@ -8642,6 +8645,7 @@ impl Cp {
                     }
                     Draw::IndirectMulti { indexed, offset, locations, draw_index, max_count, count_address, stride } => {
                         multi = Some(self.draw_indirect_multi(indexed, offset, locations, draw_index, max_count, count_address, stride));
+                        super::multilaps::end();
                         None
                     }
                     _ => {

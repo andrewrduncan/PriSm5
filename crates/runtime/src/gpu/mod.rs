@@ -3254,6 +3254,7 @@ pub mod particles;
 pub mod forward;
 pub mod hscensus;
 pub mod par;
+mod multilaps;
 mod parstale;
 pub mod prio;
 pub mod precache;

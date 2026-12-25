@@ -3815,6 +3815,7 @@ impl Exec {
             }
         }
         lap.mark(1);
+        super::super::multilaps::prepared(&vs, ps.as_ref());
         // Diagnosis (`skiprw <hex base>|off`, 2026-11-20): draws whose pixel stage writes the
         // image at that base left out (the G-buffer's in-place decals).
         let skip_rw = SKIP_RW.load(Ordering::Relaxed);
@@ -5374,6 +5375,9 @@ impl Exec {
             r.fresh = false;
         }
         lap.mark(17);
+        if super::laps() {
+            super::super::multilaps::steps(&lap.local[..18], first, was_delta);
+        }
         if super::laps() && !first {
             let c = &DELTA_COST[kind][was_delta as usize];
             c[0].fetch_add(lap.local.iter().sum::<u64>(), Ordering::Relaxed);
@@ -6115,7 +6119,7 @@ static CONSEC_DIFFS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::ato
 
 /// A draw's programs and hashes of its buffer resources, image and sampler
 /// resources and user data.
-fn draw_sig(vs: &shaders::Prepared, ps: Option<&shaders::Prepared>) -> [u64; 5] {
+pub(in crate::gpu) fn draw_sig(vs: &shaders::Prepared, ps: Option<&shaders::Prepared>) -> [u64; 5] {
     use std::hash::{Hash, Hasher};
     let (mut hb, mut hi, mut hu) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
     for p in std::iter::once(vs).chain(ps) {
