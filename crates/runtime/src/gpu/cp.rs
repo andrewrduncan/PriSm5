@@ -5557,6 +5557,13 @@ impl Cp {
     /// `from` into chunks when it is long enough: the first stays here, the
     /// others go to the workers' queue now (`gpu::par`).
     fn par_plan(&mut self, f: &Fetched, from: u64, end: u64) {
+        // (Its chunks are recorded on worker threads, which see no promise of this one: settled
+        // before the hand-over, `maypromise`.)
+        if super::maypromise::active() {
+            if let Some(e) = self.exec.as_mut() {
+                e.settle_promises(super::maypromise::Why::HandOver);
+            }
+        }
         if self.compute && super::tune::cp_classes() && self.name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()) == Some(super::tune::cp_classes_acb()) {
             self.handshake_census(f, from, end);
         }
@@ -10614,6 +10621,14 @@ impl Cp {
             let free = !self.settling && self.held.is_none() && self.past.is_none() && self.past_wait.is_none() && self.par.is_none() && !super::capture::capturing();
             if let Some(own) = self.exec.as_ref().map(|e| e.submit_request().clone()) {
                 if super::maypromise::try_promise(&own, free, a, wide, func, mask, reference).is_ok() {
+                    // (As on the 'P' roads: the awaited value is a GPU write, fe2 and the
+                    // indirect reads go by it. The writer's writes reach the work after this
+                    // wait, in the same batch, by that batch's start barrier: its first scope is
+                    // all work submitted before it on the one device queue, and the writer's
+                    // batch is submitted before this one (`maypromise::settle` at the start of
+                    // `submit_for`), so the barrier covers the work before and after this packet
+                    // alike; `depend_on` then orders CP effects and an async-compute writer.)
+                    self.last_wait_gpu = true;
                     self.last_wait_kind = b'Y';
                     label_event(&self.name, b'Y', a, v0, reference, at);
                     return Flow::Next;

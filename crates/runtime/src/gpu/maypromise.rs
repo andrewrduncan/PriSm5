@@ -10,12 +10,19 @@
 //!   so the writer's batch goes no later than the waiter's would have, and `gpu_hungry` stays the
 //!   judge of both;
 //! - a CP effect the CPU performs (`Exec::act_after_gpu`: it must follow the awaited work);
-//! - a read on the CPU of memory the writer's batches recorded and not yet submitted write: the
-//!   command processor's reads (`Cp::sync_reads`: indirect and multi-draw arguments and their
-//!   count buffers, indirect dispatches, COND_EXEC, CP branches on memory, register pairs, DMA and
-//!   COPY_DATA sources; `Cp::pred_value`: predicates, occlusion and primitive counts), and every
-//!   executor check of unfinished writes before a CPU read (`INFLIGHT`: uploads, batch-start
-//!   copies, descriptor and table reads, write-backs).
+//! - a read on the CPU of memory the writer's batches recorded and not yet submitted write, at the
+//!   places that block anyway (no gate held there: they wait for the GPU): the command processor's
+//!   reads (`Cp::sync_reads`: indirect and multi-draw arguments and their count buffers, indirect
+//!   dispatches, COND_EXEC, CP branches on memory, register pairs, DMA and COPY_DATA sources;
+//!   `Cp::pred_value`: predicates, occlusion and primitive counts), `Exec::sync_for_reads`, and
+//!   `exec::wait_done` given `BUSY`;
+//! - a hand-over to other threads, which see no promise of this one: a parallel run, a held or
+//!   past stretch (`Exec::past_begin`; a stretch past a wait submits first).
+//!
+//! Every other question to `INFLIGHT` (uploads, batch-start copies, descriptor and table reads,
+//! write-backs, many asked under locks the writer's submission needs) never waits: over the
+//! writer's unsubmitted writes it answers `BUSY`, a batch not done, and the caller takes its busy
+//! road; one that waits for that answer settles in `wait_done`, where it would block anyway.
 //!
 //! No cycle (`Graph`): a waiter promises only toward a batch whose recorder itself awaits no
 //! unsubmitted batch, and only while no other queue awaits its own unsubmitted batch; a refused
@@ -34,6 +41,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::exec::OpenWrites;
+
+/// `INFLIGHT`'s answer over writes a promise's writer recorded and has not submitted: a batch
+/// not done (`exec::wait_done` settles the promise, then waits for the writer's real number).
+pub(super) const BUSY: u64 = u64::MAX - 1;
 
 /// A label write in a batch recorded and not yet submitted.
 struct Writer {
@@ -155,8 +166,9 @@ thread_local! {
 
 /// [promised, settled before the waiter's submission, before a CP effect, before a CPU read of
 /// the writer's open writes, settled with the writer's batch already submitted (of all settled),
-/// ns spent settling, settles that waited over 1 ms].
-pub(super) static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// ns spent settling, settles that waited over 1 ms, before a hand-over to other threads,
+/// `BUSY` answers, waits given `BUSY`].
+pub(super) static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub(super) static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 #[derive(Clone, Copy)]
@@ -164,6 +176,7 @@ pub(super) enum Why {
     Submit = 1,
     Effect = 2,
     Read = 3,
+    HandOver = 7,
 }
 
 fn refuse(r: Refusal) -> Result<(), Refusal> {
@@ -244,6 +257,29 @@ fn must_settle(seq: u64, open: &OpenWrites, reads: &[(u64, u64)]) -> bool {
     seq != 0 || open.overlaps_any(reads)
 }
 
+/// `INFLIGHT`'s question on this thread: whether `reads` overlap writes a promise's writer
+/// recorded and has not submitted (answered `BUSY`, without waiting).
+#[inline]
+pub(super) fn busy_for(reads: &[(u64, u64)]) -> bool {
+    active() && busy_slow(reads)
+}
+
+#[cold]
+fn busy_slow(reads: &[(u64, u64)]) -> bool {
+    let busy = PENDING.with(|p| p.borrow().iter().any(|p| p.seq.load(Ordering::Acquire) == 0 && p.open.overlaps_any(reads)));
+    COUNTS[8].fetch_add(busy as u64, Ordering::Relaxed);
+    busy
+}
+
+/// `exec::wait_done` given `BUSY`: settles (the caller blocks here anyway) and gives the newest
+/// writer's batch to wait for (None: nothing left to wait for). The numbers stay for the
+/// executor's next `depend_on`.
+pub(super) fn settle_for_wait() -> Option<u64> {
+    COUNTS[9].fetch_add(1, Ordering::Relaxed);
+    settle(Why::Read);
+    DEPS.with(|d| d.borrow().iter().copied().max())
+}
+
 #[cold]
 fn before_read_slow(reads: &[(u64, u64)]) {
     let hit = PENDING.with(|p| p.borrow().iter().any(|p| must_settle(p.seq.load(Ordering::Acquire), &p.open, reads)));
@@ -264,18 +300,20 @@ pub(super) fn settle(why: Why) {
     let mut deps = Vec::with_capacity(pending.len());
     let mut went_first = true;
     for p in &pending {
+        // (Looked at first, asked only while still unsubmitted: an ask after the submission would
+        // send the writer's next batch early. Its submission clears the ask and gives the number
+        // together, so one ask stands until then.)
         let mut s = p.seq.load(Ordering::Acquire);
         if s == 0 {
             went_first = false;
             p.flag.store(true, Ordering::SeqCst);
+            s = p.seq.load(Ordering::Acquire);
             let mut warned = false;
             while s == 0 {
                 if super::shutting_down() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_micros(20));
-                // (Asked again: a submission between the write's note and the first ask clears it.)
-                p.flag.store(true, Ordering::SeqCst);
                 s = p.seq.load(Ordering::Acquire);
                 if !warned && t0.elapsed() >= std::time::Duration::from_secs(1) {
                     warned = true;
@@ -291,6 +329,9 @@ pub(super) fn settle(why: Why) {
     DEPS.with(|d| d.borrow_mut().extend(deps));
     COUNTS[why as usize].fetch_add(1, Ordering::Relaxed);
     COUNTS[4].fetch_add(went_first as u64, Ordering::Relaxed);
+    // (The write-after-ask race: an ask stored after the writer's submission would hit its next
+    // batch. Asked only after a look found it unsubmitted, so that ask lands on this batch or on
+    // none: `writer_submitted` stores the number before the submit request is cleared.)
     let ns = t0.elapsed().as_nanos() as u64;
     COUNTS[5].fetch_add(ns, Ordering::Relaxed);
     COUNTS[6].fetch_add((ns > 1_000_000) as u64, Ordering::Relaxed);
@@ -302,22 +343,39 @@ pub(super) fn take_deps() -> Vec<u64> {
     DEPS.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
 
-/// The status line: promised and refused by reason, settled by reason.
+/// [flips, batches numbered, label-forced submits] at the last status line.
+static LAST: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+
+/// The status line: submissions and label-forced submits a frame since the last line (the
+/// measure: a pair is worth it only when they fall), promised and refused by reason, settled by
+/// reason.
 pub(super) fn status() -> String {
+    let now = [super::FRAMES.load(Ordering::Relaxed), super::exec::batches_numbered(), super::cp::LABEL_SUBMITS.load(Ordering::Relaxed)];
+    let before = std::mem::replace(&mut *LAST.lock(), now);
+    let flips = now[0].saturating_sub(before[0]).max(1) as f64;
+    let per = format!(
+        "since the last line {:.1} submissions and {:.1} label-forced submits a frame over {} flips; ",
+        now[1].saturating_sub(before[1]) as f64 / flips,
+        now[2].saturating_sub(before[2]) as f64 / flips,
+        now[0].saturating_sub(before[0])
+    );
     let c: Vec<u64> = COUNTS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
     let refused: Vec<String> = REFUSALS.iter().zip(&REFUSED).filter(|(_, n)| n.load(Ordering::Relaxed) > 0).map(|(k, n)| format!("{k} {}", n.load(Ordering::Relaxed))).collect();
-    let settled = c[1] + c[2] + c[3];
+    let settled = c[1] + c[2] + c[3] + c[7];
     format!(
-        "may promise: promised {}, refused {} ({}); settled before the waiter's submission {}, a CP effect {}, a CPU read of the writer's open writes {}; of them with the writer's batch already sent {}; settling {:.1} ms in all, {} over 1 ms",
+        "may promise: {per}promised {}, refused {} ({}); settled before the waiter's submission {}, a CP effect {}, a CPU read of the writer's open writes {}, a hand-over {}; of them with the writer's batch already sent {}; settling {:.1} ms in all, {} over 1 ms; busy answers {}, waits given one {}",
         c[0],
         REFUSED.iter().map(|n| n.load(Ordering::Relaxed)).sum::<u64>(),
         if refused.is_empty() { "none".to_string() } else { refused.join(", ") },
         c[1],
         c[2],
         c[3],
+        c[7],
         c[4].min(settled),
         c[5] as f64 / 1e6,
-        c[6]
+        c[6],
+        c[8],
+        c[9]
     )
 }
 
@@ -340,6 +398,21 @@ mod tests {
         assert!(must_settle(0, &open, &[(0x14f0, 0x40)]), "partly over the records");
         assert!(!must_settle(0, &open, &[(0x3000, 0x100)]), "elsewhere: the promise holds");
         assert!(must_settle(77, &open, &[(0x3000, 0x100)]), "the writer's batch went: settled by a look");
+    }
+
+    /// Settling takes the writer's number once it was submitted, without asking again, and leaves
+    /// nothing active for a hand-over to miss.
+    #[test]
+    fn settling_a_submitted_writer_looks_and_does_not_ask() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let seq = Arc::new(AtomicU64::new(41));
+        PENDING.with(|p| p.borrow_mut().push(Pending { a: 0x40, writer: 9, seq, flag: flag.clone(), open: Arc::new(OpenWrites::default()) }));
+        ACTIVE.with(|c| c.set(true));
+        assert!(!busy_for(&[(0, 1 << 20)]), "submitted: INFLIGHT has its writes");
+        settle(Why::HandOver);
+        assert!(!active());
+        assert!(!flag.load(Ordering::SeqCst), "no ask after the submission");
+        assert_eq!(take_deps(), vec![41]);
     }
 
     /// Two rings promising each other: the second is refused (it takes the blocking road, which

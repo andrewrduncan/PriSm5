@@ -12934,9 +12934,8 @@ fn cp_write_of(seq: u64) -> String {
 /// not read on the CPU what such batches write.
 static INFLIGHT: Inflight = Inflight(RangeLog::new(&INFLIGHT_SPAN));
 
-/// `INFLIGHT`, whose every question before a CPU read first settles a promise of the asking
-/// command processor whose writer has recorded writes there not yet submitted
-/// (`maypromise::before_read`): the answer is then the one a blocking wait would have left.
+/// `INFLIGHT`, answering `BUSY` over writes a promise's writer recorded and has not submitted, on
+/// the promise's thread (`maypromise`).
 struct Inflight(RangeLog);
 
 impl std::ops::Deref for Inflight {
@@ -12947,11 +12946,20 @@ impl std::ops::Deref for Inflight {
 }
 
 impl Inflight {
+    /// Never waits: over writes a promise of this thread's writer recorded and has not submitted,
+    /// `maypromise::BUSY` (a batch not done; a caller that waits for it settles in `wait_done`).
     #[inline]
     fn latest(&self, reads: &[(u64, u64)]) -> Option<u64> {
-        super::maypromise::before_read(reads);
+        if super::maypromise::busy_for(reads) {
+            return Some(super::maypromise::BUSY);
+        }
         self.0.latest(reads)
     }
+}
+
+/// Batches numbered so far (`maypromise::status`: submissions a frame).
+pub(super) fn batches_numbered() -> u64 {
+    NEXT_SEQ.load(Ordering::Relaxed).saturating_sub(1)
 }
 /// Batch-start copies refused because another queue's unfinished batch writes their range
 /// (`Exec::pre_copy`).
@@ -14052,6 +14060,16 @@ pub fn unfinished_writes() -> super::ranges::Ranges {
 
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
+    // (`INFLIGHT`'s answer over a promise's unsubmitted writes: settled here, where the caller
+    // blocks anyway, then the writer's batch awaited.)
+    let seq = if seq == super::maypromise::BUSY {
+        match super::maypromise::settle_for_wait() {
+            Some(s) => s,
+            None => return true,
+        }
+    } else {
+        seq
+    };
     let until = std::time::Instant::now() + max;
     let mut d = DONE.lock();
     while *d < seq {
@@ -14142,6 +14160,15 @@ fn profile_input_wait(seq: u64, why: usize) -> Option<String> {
 /// (A wait of more than 3 s is logged once, with its caller.)
 #[track_caller]
 pub fn wait_done(seq: u64) {
+    // (`INFLIGHT`'s answer over a promise's unsubmitted writes: settled here, as in `wait_done_for`.)
+    let seq = if seq == super::maypromise::BUSY {
+        match super::maypromise::settle_for_wait() {
+            Some(s) => s,
+            None => return,
+        }
+    } else {
+        seq
+    };
     let t = std::time::Instant::now();
     let mut logged = false;
     let unsubmitted = *SUBMITTED.lock() < seq;
@@ -26316,6 +26343,12 @@ impl Exec {
     /// this queue's batch submitted, other queues' batches done): when it
     /// waited, since when.
     pub fn sync_for_reads(&mut self, reads: &[(u64, u64)]) -> Option<std::time::Instant> {
+        // (It may wait for the GPU, so no gate is held here: a promise whose writer recorded
+        // writes in `reads` settles first, and INFLIGHT then answers its real number.)
+        if super::maypromise::active() {
+            super::maypromise::before_read(reads);
+            self.promise_deps();
+        }
         let mut tp = std::mem::take(&mut self.sync_t);
         // Words a copy recorded earlier leaves there were read as forwarded
         // (`gpu::forward`): the copy need not complete first.
@@ -28064,6 +28097,9 @@ impl Exec {
     /// collecting its chunks (`Cp::past_start`): held from here (its own
     /// slots; its batch before the run was submitted).
     pub fn past_begin(&mut self) {
+        // (A held stretch's checks run on other threads too, which see no promise of this one:
+        // settled first.)
+        self.settle_promises(super::maypromise::Why::HandOver);
         // (A batch open here would be held: recorded through the driver.)
         if std::mem::take(&mut self.batch_lists) {
             super::defer::flush();
