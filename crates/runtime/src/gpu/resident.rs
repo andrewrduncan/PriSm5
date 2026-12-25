@@ -1925,7 +1925,12 @@ fn give_slots(c0: usize, c1: usize) -> bool {
     for (i, c) in (c0..=c1).enumerate() {
         let k = *given + i as u32;
         SLOT_GUEST[k as usize].store((c as u64) << SLOT_SHIFT, Ordering::Release);
-        SLOT_OF[c].store(k + 1, Ordering::Release);
+        // (A write marking the chunk out meanwhile wins: the slot stays unused.)
+        if SLOT_OF[c].compare_exchange(0, k + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            *given += i as u32 + 1;
+            SLOT_STATS[SL_REFUSED].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     }
     *given += n;
     SLOT_STATS[SL_MADE].fetch_add(n as u64, Ordering::Relaxed);
@@ -1945,12 +1950,22 @@ pub fn slots_written(base: u64, len: u64) {
     let end = base.saturating_add(len);
     for c in (base >> SLOT_SHIFT) as usize..=(((end - 1) >> SLOT_SHIFT) as usize).min(GUEST_CHUNKS - 1) {
         let k = SLOT_OF[c].load(Ordering::Acquire);
-        if k == 0 || k & SLOT_OUT != 0 {
+        if k & SLOT_OUT != 0 {
+            continue;
+        }
+        let cb = (c as u64) << SLOT_SHIFT;
+        // (The span's chunks are none of a slot's.)
+        if cb >= MIRROR_BASE && cb < MIRROR_END {
+            continue;
+        }
+        if k == 0 {
+            // (Written before any slot: never given one, the write may still be running when a
+            // read would fill it from guest memory.)
+            let _ = SLOT_OF[c].compare_exchange(0, SLOT_OUT, Ordering::AcqRel, Ordering::Acquire);
             continue;
         }
         // (Its pages invalid first, while the slot still answers for them: placements and memos
         // that kept them see their generations move.)
-        let cb = (c as u64) << SLOT_SHIFT;
         super::fe2::invalidate(base.max(cb), end.min(cb + SLOT_BYTES) - base.max(cb));
         if SLOT_OF[c].compare_exchange(k, k | SLOT_OUT, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             let n = SLOT_STATS[SL_OUT].fetch_add(1, Ordering::Relaxed);
@@ -2013,6 +2028,10 @@ fn slots_are_given_kept_and_thrown_out() {
     slots_written(g + 0x10, 4);
     assert!(place_of(g + 0x1234).is_none() && !slot_range(g, PAGE) && !placed_range(g, PAGE));
     assert!(placed_range(h, PAGE), "other chunks keep theirs");
+    // Written before it had a slot: refused, and no slot is spent on it.
+    let w = g + 6 * SLOT_BYTES;
+    slots_written(w + 0x40, 8);
+    assert!(!slot_range(w, PAGE) && place_of(w).is_none());
     // Room for one more slot (four, three given): two chunks need two.
     let k = g + 5 * SLOT_BYTES;
     assert!(!slot_range(k + SLOT_BYTES - 0x1000, 0x2000) && slot_range(k, PAGE));
@@ -2047,6 +2066,27 @@ fn held_parts_in(lo: u64, hi: u64, packed: bool) -> impl Iterator<Item = (u64, u
         [(MIRROR_BASE, MIRROR_END), (MIRROR_END, MIRROR_END)]
     };
     areas.into_iter().map(move |(a, e)| (lo.max(a), hi.min(e))).filter(|(a, e)| a < e)
+}
+
+/// Where the places of a range [first, last] (pages of `page` bytes) end for its granules: the
+/// span's at `span_end`; a range in slots at the end of LAST's slot (it may run over two).
+fn places_end(first: u64, last: u64, page: u64, span_end: u64) -> u64 {
+    if first * page >= span_end { (last * page | (SLOT_BYTES - 1)) + 1 } else { span_end }
+}
+
+#[test]
+fn a_range_over_two_slots_is_backed_to_its_end() {
+    let page = 64 << 10;
+    let span_end = 84 << 30;
+    let slot = span_end + SLOT_BYTES;
+    // Over the seam of two neighbouring slots: granules up to the second slot's end.
+    let (first, last) = ((slot + SLOT_BYTES - page) / page, (slot + SLOT_BYTES + page) / page);
+    assert_eq!(places_end(first, last, page, span_end), slot + 2 * SLOT_BYTES);
+    let gran = 32;
+    let g1 = (last | (gran - 1)).min(places_end(first, last, page, span_end) / page - 1);
+    assert!(g1 >= last, "every page of the range is claimed");
+    assert_eq!(places_end(first, first, page, span_end), slot + SLOT_BYTES);
+    assert_eq!(places_end(5, 9, page, span_end), span_end);
 }
 
 /// The place where the area holding place `at` ends (in places).
@@ -3293,7 +3333,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     // (The places there are: in the small block the zero page and the table come right after; a
     // slot's end its own.)
     let in_slots = first * m.page >= rdna::translate::block_zero();
-    let pages = if in_slots { (first * m.page | (SLOT_BYTES - 1)) / m.page + 1 } else { rdna::translate::block_zero() / m.page };
+    let pages = places_end(first, last, m.page, rdna::translate::block_zero()) / m.page;
     let (g0, g1) = (first & !(gran - 1), (last | (gran - 1)).min(pages - 1));
     let mut g = m.blocks.lock();
     restore_draining(&mut g, m, first / 64, last / 64);

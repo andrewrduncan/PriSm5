@@ -3732,6 +3732,7 @@ impl Cp {
             e.stopped = false;
             e.stop_why = "";
             e.chunk_reads.clear();
+            e.chunk_slot_reads.clear();
             e.stale_reads.clear();
             e.stale_writes.clear();
         }
@@ -4295,6 +4296,8 @@ impl Cp {
             Some("uploads over earlier writes")
         } else if e.closed_copies_over(writes) {
             Some("copies of earlier writes")
+        } else if e.chunk_slot_reads_over(writes) {
+            Some("slot reads of earlier writes")
         } else if e.chunk_reads_over(writes) {
             if gfx_handshakes() && !self.compute {
                 // (Indirect draws' arguments, by their size: `HS_ARG_PAGES`.)

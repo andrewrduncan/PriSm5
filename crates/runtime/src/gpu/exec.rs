@@ -17922,6 +17922,10 @@ pub struct Exec {
     /// A parallel worker's executor: the guest memory the CPU read for its chunk's commands
     /// (descriptors, constants, sizes), checked at the chunk's turn (`par::commit`).
     pub chunk_reads: Vec<(u64, u64)>,
+    /// A parallel worker's executor: the ranges its chunk's commands read from slots (chunk table
+    /// step 3), checked at the chunk's turn against the earlier chunks' writes: a write recorded
+    /// later by another worker throws the slot out only for what is placed after it.
+    pub chunk_slot_reads: Vec<(u64, u64)>,
     /// Diagnosis (`gpu::parstale`): the same by program, and what a run's part wrote.
     pub stale_reads: Vec<super::parstale::Read>,
     pub stale_writes: Vec<super::parstale::Write>,
@@ -19814,6 +19818,7 @@ impl Exec {
                 past_up: HashSet::new(),
                 par_writes: None,
                 chunk_reads: Vec::new(),
+                chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
                 past_stale: Vec::new(),
@@ -20799,6 +20804,12 @@ impl Exec {
             self.job_census(seq, &writes);
         }
         INFLIGHT.note_ranges(seq, &writes);
+        // (What the batch writes throws slots out, whoever noted it: chunk table step 3.)
+        if super::resident::slots_on() {
+            for (a, n) in writes.iter() {
+                super::resident::slots_written(a, n);
+            }
+        }
         crate::cullread::note_submitted(seq, &writes);
         note_track_writes(seq, writes.iter());
         drop(note_gate);
@@ -24726,6 +24737,7 @@ impl Exec {
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
                 INFLIGHT.note(self.last_seq, w);
+                super::resident::slots_written(w.0, w.1);
                 note_track_writes(self.last_seq, std::iter::once(w));
                 if ordered {
                     CP_WRITES.note(self.last_seq, w);
@@ -25554,6 +25566,7 @@ impl Exec {
             }
         }
         super::precache::invalidate_gpu(a, n);
+        super::resident::slots_written(a, n);
         self.forward_ids.extend(super::forward::claimed(self.noting, a, n));
         GPU_PAGES.mark(a, n);
         if profiling() {
@@ -27639,6 +27652,11 @@ impl Exec {
         self.chunk_reads.iter().any(|&(a, n)| n > 0 && writes.overlaps(a, n))
     }
 
+    /// Whether the chunk read from a slot what `writes` writes.
+    pub fn chunk_slot_reads_over(&self, writes: &super::ranges::Ranges) -> bool {
+        self.chunk_slot_reads.iter().any(|&(a, n)| writes.overlaps(a, n))
+    }
+
     /// Whether a closed batch reads a buffer that `writes` writes from a copy made at its start
     /// (`pre_copy`). In a parallel run the earlier chunk's write may be recorded after the copy, by
     /// another worker, so no list has it when the copy is asked for; and batches submitted together
@@ -28157,7 +28175,13 @@ impl Exec {
                                 }
                             }
                             self.mirror_place(base, size, found.tr.plan.resources[i].written)
-                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size)) {
+                        } else if super::fe2::on() && (super::fe2::in_span(base, size) || !found.tr.plan.resources[i].written && super::resident::slot_range(base, size) && {
+                            // (A parallel chunk's slot reads: checked at its turn, `chunk_slot_reads`.)
+                            if self.deferred && !self.held {
+                                self.chunk_slot_reads.push((base, size));
+                            }
+                            true
+                        }) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
                             // logged: every thread's large written bindings took it).
@@ -29840,6 +29864,7 @@ impl Exec {
             for &(b, n) in &j.writes {
                 self.forward_ids.extend(super::forward::claimed(addr, b, n));
                 GPU_PAGES.mark(b, n);
+                super::resident::slots_written(b, n);
                 self.pending.insert(b, n);
                 self.open_writes.add(b, n);
                 self.note_since(b, n);
@@ -31360,6 +31385,7 @@ impl Exec {
                     self.note_open_write(b, n);
                 }
                 GPU_PAGES.mark(b, n);
+                super::resident::slots_written(b, n);
                 self.pending.insert(b, n);
                 self.open_writes.add(b, n);
                 self.note_since(b, n);
