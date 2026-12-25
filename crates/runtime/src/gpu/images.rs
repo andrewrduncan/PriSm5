@@ -5830,6 +5830,8 @@ fn card_watch(base: u64, bytes: u64, last_use: u64, frame: u64, kind: Option<Old
 static OLD_CURSOR: parking_lot::Mutex<Vec<ImageKey>> = parking_lot::Mutex::new(Vec::new());
 /// `tune old_drop`: the longest slice (verdicts and drops), microseconds.
 pub static OLD_SLICE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `tune old_drop`: images dropped a flip at most.
+const OLD_DROPS: usize = 32;
 /// `tune old_drop`: keys looked at a flip.
 const OLD_SLICE: usize = 300;
 /// `tune old_drop`: the textures it let go in the last `AGAIN_SECS`: when, and by which rule.
@@ -5856,7 +5858,7 @@ fn old_drop_part() -> String {
         .collect();
     let c = |i: usize| (CARD_BACK[i][0].load(Relaxed), CARD_BACK[i][1].load(Relaxed) >> 20);
     format!(
-        "; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget, at most {} MiB a flip; longest slice {} us): {}; GPU-written images with their memory unmapped, unused l2 (rule 4, counted, not dropped): {:?} (count, MiB), back within 10 s {:?}, 30 s {:?}, 60 s {:?}, not back after 60 s {:?}",
+        "; old textures dropped (`tune old_drop` {}, l1 {} s, l2 {} s, {} s over half the budget, at most {} MiB and 32 images a flip; longest slice {} us): {}; GPU-written images with their memory unmapped, unused l2 (rule 4, counted, not dropped): {:?} (count, MiB), back within 10 s {:?}, 30 s {:?}, 60 s {:?}, not back after 60 s {:?}",
         super::tune::old_drop(), super::tune::old_drop_l1(), super::tune::old_drop_l2(), super::tune::old_drop_l2_over(), super::tune::old_drop_cap_mib(), OLD_SLICE_US.load(Relaxed), v.join("; "), c(0), c(1), c(2), c(3), c(4)
     )
 }
@@ -19392,11 +19394,13 @@ impl Images {
             }
         }
         drop(m);
-        // (At most `old_drop_cap_mib` a flip; the rest are found again in a later sweep.)
+        // (At most `old_drop_cap_mib` and `OLD_DROPS` images a flip: each drop unwatches its region
+        // and frees memory, 1.5 ms for a slice of up to 64 MiB in NBA's scene. The rest are found
+        // again in a later sweep.)
         let cap = super::tune::old_drop_cap_mib() << 20;
         let (mut out, mut freed) = (Vec::new(), 0u64);
         for (k, rule, sums) in chosen {
-            if freed >= cap {
+            if freed >= cap || out.len() >= OLD_DROPS {
                 break;
             }
             if let Some((e, bytes, _)) = self.drop_image(&k) {
