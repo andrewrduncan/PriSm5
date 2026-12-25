@@ -299,7 +299,7 @@ pub mod tune {
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "image_ages", env: "DS_IMAGE_AGES", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "old_drop", env: "DS_OLD_DROP", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l1", env: "DS_OLD_DROP_L1", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2", env: "DS_OLD_DROP_L2", default: 10, value: AtomicU64::new(UNSET) },
         Tunable { name: "old_drop_l2_over", env: "DS_OLD_DROP_L2_OVER", default: 5, value: AtomicU64::new(UNSET) },
@@ -949,7 +949,9 @@ pub mod tune {
     /// (`old_drop_l2_over` s with video memory over half the budget; instead of `DS_IMAGE_AGE_S`'s
     /// ageing). Never GPU-written images, block views' textures, what was used in the last 3 flips;
     /// GPU-written images whose memory is unmapped and unused `old_drop_l2` s are counted (how
-    /// often their address comes back within 60 s), not dropped. 0: off.
+    /// often their address comes back within 60 s), not dropped. 0: off. 2 by default (NBA's
+    /// Quick Play scene, 2026-12-25: 1.6 GB fewer held on the evo; 9.3 GB dropped on the PC, 84 MiB
+    /// of it made again with the same bytes; no more flips over 1 s than with 0).
     pub fn old_drop() -> u64 {
         get(OLD_DROP)
     }
@@ -1327,6 +1329,7 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
         assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
+        assert_eq!((ALL[OLD_DROP].name, ALL[OLD_DROP].default), ("old_drop", 2));
     }
 
     #[cfg(test)]
