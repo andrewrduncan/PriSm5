@@ -232,21 +232,58 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let address = tr.u64c(!PT_FLAGS);
     let page_at = e(tr.b.bitwise_and(u64t, None, entry, address))?;
     let home = e(tr.b.i_add(u64t, None, page_at, low))?;
+    let slots = crate::translate::slot_entries();
     // (No page is ever in the mirror: its own address alone.)
-    if !crate::translate::mirror_pages() {
+    if !crate::translate::mirror_pages() && !slots {
         return Ok((home, None, mapped));
     }
-    // (The mirror is the span's: entries outside it carry no flags.)
-    let one = tr.u64c(PT_IN_MIRROR);
-    let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
-    let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
-    let base = match tr.mirror_addr {
-        Some(x) => x,
-        None => load_mirror_address(tr, pt)?,
-    };
-    let at = mirror_place(tr, rel)?;
-    let there = e(tr.b.i_add(u64t, None, base, at))?;
-    Ok((home, Some((flagged, there)), mapped))
+    let mut there = None;
+    if crate::translate::mirror_pages() {
+        // (The mirror's span: flagged PT_IN_MIRROR.)
+        let one = tr.u64c(PT_IN_MIRROR);
+        let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
+        let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
+        let base = match tr.mirror_addr {
+            Some(x) => x,
+            None => load_mirror_address(tr, pt)?,
+        };
+        let at = mirror_place(tr, rel)?;
+        there = Some((flagged, e(tr.b.i_add(u64t, None, base, at))?));
+    }
+    if slots {
+        // (Outside it, in a slot: flagged PT_IN_SLOT with the slot's number.)
+        use crate::translate::{PT_IN_SLOT, PT_SLOT_CHUNK_SHIFT, PT_SLOT_SHIFT};
+        let one = tr.u64c(PT_IN_SLOT);
+        let flag = e(tr.b.bitwise_and(u64t, None, entry, one))?;
+        let flagged = e(tr.b.i_not_equal(b, None, flag, z64))?;
+        let (sh, ten) = (tr.u64c(PT_SLOT_SHIFT as u64), tr.u64c(0x3FF));
+        let k = e(tr.b.shift_right_logical(u64t, None, entry, sh))?;
+        let k = e(tr.b.bitwise_and(u64t, None, k, ten))?;
+        let csh = tr.u64c(PT_SLOT_CHUNK_SHIFT as u64);
+        let kat = e(tr.b.shift_left_logical(u64t, None, k, csh))?;
+        let inner = tr.u64c((1u64 << PT_SLOT_CHUNK_SHIFT) - 1);
+        let off = e(tr.b.bitwise_and(u64t, None, a, inner))?;
+        let first = load_slots_address(tr, pt)?;
+        let at = e(tr.b.i_add(u64t, None, first, kat))?;
+        let at = e(tr.b.i_add(u64t, None, at, off))?;
+        there = Some(match there {
+            Some((f, t)) => (e(tr.b.logical_or(b, None, f, flagged))?, e(tr.b.select(u64t, None, flagged, at, t))?),
+            None => (flagged, at),
+        });
+    }
+    Ok((home, there, mapped))
+}
+
+/// The device address of the mirror's first slot, kept behind the page table's entries
+/// ([`crate::translate::PT_SLOTS`]).
+fn load_slots_address(tr: &mut T, pt: Word) -> R<Word> {
+    let u64t = tr.t.u64;
+    let off = tr.u64c(crate::translate::PT_SLOTS);
+    let a = e(tr.b.i_add(u64t, None, pt, off))?;
+    let a = checked_address(tr, a)?;
+    let p = tr.read_ptr(u64t, a)?;
+    let (ma, ops) = aligned(8);
+    e(tr.b.load(u64t, None, p, ma, ops))
 }
 
 /// Where the mirror holds the byte `rel` past the span's start, which it does hold
@@ -310,16 +347,30 @@ pub(in crate::translate) fn pt_translate_on(tr: &mut T, a: Word) -> R<(Word, Wor
 }
 
 /// Whether the page of table entry `next` is mapped and lies behind that of `entry` for the GPU:
-/// both in the mirror, or neither and their memory adjoining.
+/// both in the mirror (or in the same slot), or neither and their memory adjoining.
 fn follows(tr: &mut T, entry: Word, next: Word) -> R<Word> {
-    use crate::translate::{PT_FLAGS, PT_IN_MIRROR, PT_PAGE_SHIFT};
+    use crate::translate::{PT_FLAGS, PT_IN_MIRROR, PT_IN_SLOT, PT_PAGE_SHIFT, PT_SLOT_BITS};
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let (z64, mirror, address, page) = (tr.u64c(0), tr.u64c(PT_IN_MIRROR), tr.u64c(!PT_FLAGS), tr.u64c(1 << PT_PAGE_SHIFT));
     let both = e(tr.b.bitwise_and(u64t, None, entry, next))?;
     let both = e(tr.b.bitwise_and(u64t, None, both, mirror))?;
-    let both = e(tr.b.i_not_equal(b, None, both, z64))?;
+    let mut both = e(tr.b.i_not_equal(b, None, both, z64))?;
+    let mut flags = mirror;
+    if crate::translate::slot_entries() {
+        // (Both in one slot: the same number, the next page behind in it.)
+        let (one, bits) = (tr.u64c(PT_IN_SLOT), tr.u64c(PT_SLOT_BITS));
+        let x = e(tr.b.bitwise_and(u64t, None, entry, next))?;
+        let x = e(tr.b.bitwise_and(u64t, None, x, one))?;
+        let in_slots = e(tr.b.i_not_equal(b, None, x, z64))?;
+        let d = e(tr.b.bitwise_xor(u64t, None, entry, next))?;
+        let d = e(tr.b.bitwise_and(u64t, None, d, bits))?;
+        let same = e(tr.b.i_equal(b, None, d, z64))?;
+        let slot = e(tr.b.logical_and(b, None, in_slots, same))?;
+        both = e(tr.b.logical_or(b, None, both, slot))?;
+        flags = tr.u64c(PT_IN_MIRROR | PT_IN_SLOT);
+    }
     let any = e(tr.b.bitwise_or(u64t, None, entry, next))?;
-    let any = e(tr.b.bitwise_and(u64t, None, any, mirror))?;
+    let any = e(tr.b.bitwise_and(u64t, None, any, flags))?;
     let none = e(tr.b.i_equal(b, None, any, z64))?;
     let home = e(tr.b.bitwise_and(u64t, None, entry, address))?;
     let want = e(tr.b.i_add(u64t, None, home, page))?;

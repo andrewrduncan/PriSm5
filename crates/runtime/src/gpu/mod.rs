@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 248] = [
+    static ALL: [Tunable; 249] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -300,6 +300,7 @@ pub mod tune {
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "slots_read", env: "DS_SLOTS_READ", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_check_all", env: "DS_SLOT_CHECK_ALL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slot_entries", env: "DS_SLOT_ENTRIES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -833,6 +834,7 @@ pub mod tune {
     const RUN_MULTI_START: usize = 245;
     const SLOTS_READ: usize = 246;
     const SLOT_CHECK_ALL: usize = 247;
+    const SLOT_ENTRIES: usize = 248;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -941,6 +943,14 @@ pub mod tune {
     #[inline]
     pub fn slot_check_all() -> bool {
         get(SLOT_CHECK_ALL) != 0
+    }
+
+    /// Live (`tune slot_entries 1`; with slots, `DS_SLOTS_GIB`): pages a slot holds current are
+    /// read through the guest page table in the slot (`pagetable::point_at_mirror`), not over the
+    /// bus in system memory. Off by default; never with a compute queue.
+    #[inline]
+    pub fn slot_entries() -> bool {
+        get(SLOT_ENTRIES) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1295,6 +1305,7 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[SLOTS_READ].name, "slots_read");
         assert_eq!(ALL[SLOT_CHECK_ALL].name, "slot_check_all");
+        assert_eq!(ALL[SLOT_ENTRIES].name, "slot_entries");
     }
 
     #[cfg(test)]

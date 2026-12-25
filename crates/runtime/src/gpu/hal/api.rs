@@ -403,6 +403,8 @@ pub fn init() -> Result<(), String> {
     rdna::translate::set_mirror_pages(crate::gpu::fe2::wanted());
     // (Diagnosis: lookups through the guest page table counted by chunk, `pagetable::count_lookups`.)
     rdna::translate::set_pt_count(std::env::var("DS_PT_COUNT").ok().as_deref() == Some("1"));
+    // (With slots, programs may be told to read a slot's pages in it, `tune slot_entries`.)
+    rdna::translate::set_slot_entries(crate::gpu::resident::slots_wanted() > 0);
     super::B::init()
 }
 

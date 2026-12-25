@@ -767,6 +767,9 @@ pub const PT_FEEDBACK: u64 = ((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8;
 /// Byte offset, from the table's address, of the mirror's device address (u64: that of guest
 /// PT_BASE in the buffer that holds the whole span at guest offsets).
 pub const PT_MIRROR: u64 = PT_FEEDBACK + 8;
+/// Byte offset, from the table's address, of the device address of the mirror's first slot (u64;
+/// 0: no slots, no entry is flagged [`PT_IN_SLOT`]).
+pub const PT_SLOTS: u64 = PT_FEEDBACK + 16;
 /// Set in an entry (a page's address, its low bits free): the mirror holds the page current, for
 /// reads. The write-back stores to the entry's address all the same.
 pub const PT_IN_MIRROR: u64 = 1;
@@ -774,8 +777,18 @@ pub const PT_IN_MIRROR: u64 = 1;
 /// finds it clear in a mapped entry stores 1 into the region's word, so reads cost that only until
 /// the runtime has looked.
 pub const PT_KNOWN: u64 = 2;
+/// Set in an entry outside the span (chunk table step 3, [`slot_entries`]): a slot of the mirror
+/// holds the page current, for reads; the slot's number in [`PT_SLOT_BITS`]. Programs read at
+/// [`PT_SLOTS`]'s address + number · 64 MiB + the address's offset in its 64 MiB; stores go to the
+/// entry's address and there too, as for [`PT_IN_MIRROR`].
+pub const PT_IN_SLOT: u64 = 4;
+/// The slot's number in an entry flagged [`PT_IN_SLOT`] (device addresses stay below 2^48).
+pub const PT_SLOT_SHIFT: u32 = 48;
+pub const PT_SLOT_BITS: u64 = 0x3FF << PT_SLOT_SHIFT;
+/// A slot's size, as a shift (64 MiB, the runtime's `resident::SLOT_SHIFT`).
+pub const PT_SLOT_CHUNK_SHIFT: u32 = 26;
 /// The entry's bits that are no address.
-pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN;
+pub const PT_FLAGS: u64 = PT_IN_MIRROR | PT_KNOWN | PT_IN_SLOT | PT_SLOT_BITS;
 /// The regions reads are reported by: 256 KiB each, a u32 per region from [`PT_REGIONS`] bytes into
 /// the feedback words. (64 pages, what front end 2 checks for CPU writes at a time: every page of a
 /// region read once is checked before each such command from then on.)
@@ -1711,11 +1724,6 @@ pub fn high_addresses() -> bool {
     HIGH_ADDRESSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether the runtime may flag pages [`PT_IN_MIRROR`] (its front end 2's mirror holds them
-/// current). Off, guest loads take the page's own address and stores go there alone: no load of
-/// the mirror's address, no select and no second store per access (macOS, where front end 2 is
-/// off: those cost Demon's Souls ~4 ms a frame, 2026-12-18). On by default; the runtime sets it
-/// once, before translating.
 /// Diagnosis: programs count their lookups through the page table by 64 MiB chunk of guest memory
 /// ([`PT_CHUNK_READS`]): what of them a runtime's own placement of such memory would serve.
 static PT_COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1726,12 +1734,38 @@ pub fn pt_count() -> bool {
     PT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the runtime may flag pages [`PT_IN_MIRROR`] (its front end 2's mirror holds them
+/// current). Off, guest loads take the page's own address and stores go there alone: no load of
+/// the mirror's address, no select and no second store per access (macOS, where front end 2 is
+/// off: those cost Demon's Souls ~4 ms a frame, 2026-12-18). On by default; the runtime sets it
+/// once, before translating.
 static MIRROR_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn set_mirror_pages(on: bool) {
     MIRROR_PAGES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn mirror_pages() -> bool {
     MIRROR_PAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the runtime may flag pages [`PT_IN_SLOT`] (with slots, chunk table step 3): programs
+/// then test that flag too, a few operations a lookup. Off by default; the runtime sets it once,
+/// before translating.
+static SLOT_ENTRIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_slot_entries(on: bool) {
+    SLOT_ENTRIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn slot_entries() -> bool {
+    SLOT_ENTRIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn a_slot_entry_keeps_its_address_and_number_apart() {
+    // (512 slots at most, behind no address bit; the flags take no address bit either.)
+    assert_eq!(PT_SLOT_BITS >> PT_SLOT_SHIFT, 1023);
+    assert_eq!(PT_FLAGS & 0xFFFF_FFFF_F000 & !PT_SLOT_BITS, 0);
+    let e = 0x7f12_3456_7000 | PT_IN_SLOT | 37 << PT_SLOT_SHIFT;
+    assert_eq!((e & !PT_FLAGS, (e & PT_SLOT_BITS) >> PT_SLOT_SHIFT), (0x7f12_3456_7000, 37));
+    assert!(PT_SLOTS + 8 <= PT_DIR && PT_SLOTS > PT_MIRROR);
 }
 
 /// Bytes of a program's push constants that hold the block's device address where the session

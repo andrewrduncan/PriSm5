@@ -1859,7 +1859,8 @@ fn written_line() -> String {
             }
         }
     }
-    format!("; unmarked writes into held chunks {} (tune slot_check_all); MiB out for writes of known size {} (in {} writes); chunks thrown out whole by wider writes {} (by writes of known size, before MiB: {}); of the chunks thrown out, {chunks} had writes of known size over {mib} MiB (of {})", UNMARKED.load(Ordering::Relaxed), MIB_OUT.load(Ordering::Relaxed), MIB_MARKS.load(Ordering::Relaxed), OUT_BY[1].load(Ordering::Relaxed), OUT_BY[0].load(Ordering::Relaxed), chunks * 64)
+    let (bound, given) = slots_bound();
+    format!("; video memory bound in slots {} MiB (of {} MiB for {given} given); unmarked writes into held chunks {} (tune slot_check_all); MiB out for writes of known size {} (in {} writes); chunks thrown out whole by wider writes {} (by writes of known size, before MiB: {}); of the chunks thrown out, {chunks} had writes of known size over {mib} MiB (of {})", bound >> 20, given * (SLOT_BYTES >> 20), UNMARKED.load(Ordering::Relaxed), MIB_OUT.load(Ordering::Relaxed), MIB_MARKS.load(Ordering::Relaxed), OUT_BY[1].load(Ordering::Relaxed), OUT_BY[0].load(Ordering::Relaxed), chunks * 64)
 }
 
 /// Counts a refusal for `why`; the first few of each say their range.
@@ -1889,7 +1890,7 @@ pub const SL_STALE: usize = 4;
 pub const SL_COMPARED: usize = 5;
 
 /// How many slots the session asks for (`DS_SLOTS_GIB`, whole GiB; 0: off).
-fn slots_wanted() -> u32 {
+pub fn slots_wanted() -> u32 {
     let gib: u64 = std::env::var("DS_SLOTS_GIB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     ((gib << 30) >> SLOT_SHIFT).min(SLOTS_MAX as u64) as u32
 }
@@ -1974,6 +1975,23 @@ pub fn chunk_slot(a: u64) -> Option<bool> {
 #[inline]
 pub fn in_slot(a: u64) -> bool {
     !holds(a) && slot_live(a)
+}
+
+/// The slot (its number) whose pages the guest page table may point programs at for guest chunk
+/// `base` (`pagetable::point_at_mirror`, `tune slot_entries`): given, not thrown out, slots read
+/// and not ended. Pages of MiB written are not current there (`slots_written` takes them away).
+pub fn slot_entry_slot(base: u64) -> Option<u32> {
+    if !super::tune::slot_entries() || !super::tune::slots_read() || !slots_on() || holds(base) {
+        return None;
+    }
+    let k = SLOT_OF.get((base >> SLOT_SHIFT) as usize)?.load(Ordering::Acquire);
+    (k != 0 && k & SLOT_OUT == 0).then(|| k - 1)
+}
+
+/// The device address of the first slot's place (0: no slots or no mirror).
+pub fn slot_area_address() -> u64 {
+    let (first, va) = (SLOT_PLACE.load(Ordering::Relaxed), mirror_address());
+    if first == u64::MAX || va == 0 { 0 } else { va + first }
 }
 
 /// Read-only guest [base, base+size) outside the span placed in slots, one piece in the mirror:
@@ -2194,6 +2212,9 @@ pub fn slots_written(base: u64, len: u64) {
                 WRITTEN_MIB[((k & !SLOT_OUT) - 1) as usize].fetch_or(mask, Ordering::Relaxed);
                 if k & SLOT_OUT == 0 {
                     super::fe2::invalidate(base.max(cb), end.min(cb + SLOT_BYTES) - base.max(cb));
+                    // (Table entries pointing at the slot there: back to guest memory, queued now,
+                    // before the writer's batch is submitted.)
+                    super::pagetable::slot_entries_off(base.max(cb), end.min(cb + SLOT_BYTES));
                 }
             }
             let new = mask & !had;
@@ -2219,6 +2240,7 @@ pub fn slots_written(base: u64, len: u64) {
             match SLOT_OF[c].compare_exchange(k, k | SLOT_OUT, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     if k != 0 {
+                        super::pagetable::slot_entries_off(cb, cb + SLOT_BYTES);
                         OUT_BY[wide as usize].fetch_add(1, Ordering::Relaxed);
                         // (Each chunk once.)
                         SLOT_STATS[SL_OUT].fetch_add(1, Ordering::Relaxed);
@@ -2245,6 +2267,22 @@ pub fn slots_end(program: u64) {
     if SLOT_PLACE.load(Ordering::Relaxed) != u64::MAX && !SLOTS_ENDED.swap(true, Ordering::AcqRel) {
         crate::info!("resident: slots ended for the session: program {program:#x} stores to addresses it computes");
     }
+}
+
+/// Video memory bound in the slots now (their 64 KiB pages bound on use), bytes; and the slots given.
+fn slots_bound() -> (u64, u64) {
+    let (first, n) = (SLOT_PLACE.load(Ordering::Relaxed), SLOT_COUNT.load(Ordering::Relaxed) as u64);
+    let Some(m) = MIRROR.get() else { return (0, 0) };
+    if first == u64::MAX {
+        return (0, 0);
+    }
+    let (a, b) = (first / m.page, (first + n * SLOT_BYTES) / m.page);
+    let bits: u64 = (a..b).step_by(64).map(|p| {
+        let w = m.backed.get((p / 64) as usize).map_or(0, |x| x.load(Ordering::Relaxed));
+        // (The area starts and ends on a 64 MiB place: whole words.)
+        w.count_ones() as u64
+    }).sum();
+    (bits * m.page, SLOT_STATS[SL_MADE].load(Ordering::Relaxed))
 }
 
 /// Status part (slots on): the counters.

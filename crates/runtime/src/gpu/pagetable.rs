@@ -24,7 +24,7 @@ use crate::gpu::hal;
 use parking_lot::Mutex;
 #[cfg(gpu_vulkan)]
 use rdna::translate::{block_table, block_zero};
-use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_MIRROR, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
+use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLAGS, PT_IN_MIRROR, PT_IN_SLOT, PT_KNOWN, PT_MIRROR, PT_SLOTS, PT_SLOT_SHIFT, PT_PAGE_SHIFT, PT_MISSES, PT_MISS_FLOOR, PT_MISS_MIX, PT_MISS_SLOTS, PT_REGIONS, PT_REGION_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
@@ -203,11 +203,13 @@ struct Run {
     n: u64,
     /// Device address of the first page, or 0 to clear.
     dev: u64,
+    /// Bits set in every entry of a leaf's run (with `dev`): [`PT_IN_SLOT`] and the slot's number.
+    or: u64,
 }
 
 impl Run {
     fn table(first: u64, n: u64, dev: u64) -> Run {
-        Run { buf: 0, first, n, dev }
+        Run { buf: 0, first, n, dev, or: 0 }
     }
 }
 
@@ -344,7 +346,11 @@ fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
     let mut l = LEAVES.lock();
     let mut runs = Vec::new();
     let pages = outside_runs(&mut l, &mut runs, guest, len, dev);
-    PENDING.lock().extend(runs);
+    let mut p = PENDING.lock();
+    p.extend(runs);
+    // (Entries flagged for a slot there are written over: no longer its.)
+    slot_forget(guest, guest.saturating_add(len));
+    drop(p);
     pages
 }
 
@@ -366,13 +372,13 @@ fn outside_runs(l: &mut Leaves, runs: &mut Vec<Run>, guest: u64, len: u64, dev: 
                 l.of.insert(block, x);
                 // Its entries cleared, then the directory's entry.
                 let (pool, k) = (x / POOL_LEAVES, x % POOL_LEAVES);
-                runs.push(Run { buf: pool as u32 + 1, first: k * LEAF, n: LEAF, dev: 0 });
+                runs.push(Run { buf: pool as u32 + 1, first: k * LEAF, n: LEAF, dev: 0, or: 0 });
                 runs.push(Run::table(PT_DIR / 8 + block, 1, l.pools[pool as usize].1 + k * LEAF * 8));
                 x
             }
         };
         let d = if dev == 0 { 0 } else { dev.wrapping_add(at.wrapping_sub(guest)) };
-        runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d });
+        runs.push(Run { buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first, n, dev: d, or: 0 });
         pages += n;
     }
     pages
@@ -490,6 +496,9 @@ fn table() -> Option<&'static Table> {
                 let mirror = super::resident::mirror_address();
                 MIRROR_AT.store(mirror, Ordering::Relaxed);
                 hal::Cmd::raw(cmd).update_buffer(buf, at + PT_MIRROR, &mirror.to_le_bytes());
+                let slots = super::resident::slot_area_address();
+                SLOTS_AT.store(slots, Ordering::Relaxed);
+                hal::Cmd::raw(cmd).update_buffer(buf, at + PT_SLOTS, &slots.to_le_bytes());
                 hal::end(cmd).ok();
                 if hal::submit(hal::Queue::Main, &[cmd], &[], &[], Some(fence)).is_ok() {
                     hal::wait_fence_done(fence, u64::MAX).ok();
@@ -586,6 +595,10 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
     }
     let mut p = PENDING.lock();
     p.extend(runs);
+    slot_forget(guest, guest.saturating_add(len));
+    for &(g, n, _) in maps {
+        slot_forget(g, g.saturating_add(n));
+    }
     if len > 0 {
         if let Some((first, n, _)) = pages(guest, len) {
             p.push(Run::table(first, n, 0));
@@ -606,6 +619,239 @@ pub(super) fn repoint(guest: u64, len: u64, maps: &[(u64, u64, u64)]) {
 
 /// The mirror's address the table holds (`PT_MIRROR`; 0: there was no mirror, nothing is flagged).
 static MIRROR_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The first slot's device address the table holds (`PT_SLOTS`; 0: no slots, nothing is flagged
+/// [`PT_IN_SLOT`]).
+static SLOTS_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A run of leaf entries flagged [`PT_IN_SLOT`] (chunk table step 3, `tune slot_entries`): its
+/// first guest page, pages, the device address it holds for the first (its import window's), the
+/// leaf's buffer and first entry. Kept so that turning them back writes what was there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SlotRun {
+    page: u64,
+    n: u64,
+    dev: u64,
+    buf: u32,
+    first: u64,
+}
+
+/// By guest chunk (its first byte): the slot pointed at, the runs flagged. Locked after `PENDING`
+/// (and `LEAVES`, and the window list before them).
+static SLOT_ON: Mutex<std::collections::BTreeMap<u64, (u32, Vec<SlotRun>)>> = Mutex::new(std::collections::BTreeMap::new());
+/// Whether `SLOT_ON` holds anything (read without its lock).
+static SLOT_ON_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pages flagged, pages turned back, looks dropped for a change meanwhile (status).
+static SLOT_PT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The parts of `runs` over guest pages [a, b), taken out of it (runs cut at a and b).
+fn take_overlap(runs: &mut Vec<SlotRun>, a: u64, b: u64) -> Vec<SlotRun> {
+    let mut out = Vec::new();
+    let mut kept = Vec::with_capacity(runs.len());
+    for r in runs.drain(..) {
+        let (x, y) = (r.page.max(a), (r.page + r.n).min(b));
+        if x >= y {
+            kept.push(r);
+            continue;
+        }
+        let part = |from: u64, to: u64| SlotRun { page: from, n: to - from, dev: r.dev + (from - r.page) * PAGE, buf: r.buf, first: r.first + (from - r.page) };
+        if r.page < x {
+            kept.push(part(r.page, x));
+        }
+        out.push(part(x, y));
+        if y < r.page + r.n {
+            kept.push(part(y, r.page + r.n));
+        }
+    }
+    *runs = kept;
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_runs_middle_is_taken_and_its_ends_kept() {
+    let r = SlotRun { page: 100, n: 10, dev: 0x10_0000, buf: 2, first: 500 };
+    let mut v = vec![r];
+    let t = take_overlap(&mut v, 103, 105);
+    assert_eq!(t, vec![SlotRun { page: 103, n: 2, dev: 0x10_3000, buf: 2, first: 503 }]);
+    assert_eq!(v, vec![SlotRun { n: 3, ..r }, SlotRun { page: 105, n: 5, dev: 0x10_5000, buf: 2, first: 505 }]);
+    assert!(take_overlap(&mut v, 0, 100).is_empty() && v.len() == 2);
+}
+
+/// Guest [lo, hi)'s entries flagged for a slot are written over by an update queued now (the
+/// caller holds `PENDING`): forgotten, and their chunks looked at again.
+fn slot_forget(lo: u64, hi: u64) {
+    if SLOT_ON_ANY.load(Ordering::Acquire) {
+        let mut s = SLOT_ON.lock();
+        slot_take(&mut s, lo, hi);
+    }
+}
+
+/// `slot_forget`'s part: the runs over guest [lo, hi) taken out (their chunks looked at again).
+fn slot_take(s: &mut std::collections::BTreeMap<u64, (u32, Vec<SlotRun>)>, lo: u64, hi: u64) -> Vec<SlotRun> {
+    let chunk = 1u64 << rdna::translate::PT_SLOT_CHUNK_SHIFT;
+    let (a, b) = (lo >> PT_PAGE_SHIFT, hi.next_multiple_of(PAGE) >> PT_PAGE_SHIFT);
+    let mut out = Vec::new();
+    for (&base, (_, runs)) in s.range_mut(lo & !(chunk - 1)..hi) {
+        let t = take_overlap(runs, a, b);
+        if !t.is_empty() {
+            SEEN[super::fe2::chunk_no(base)].store(0, Ordering::Release);
+            out.extend(t);
+        }
+    }
+    s.retain(|_, (_, r)| !r.is_empty());
+    SLOT_ON_ANY.store(!s.is_empty(), Ordering::Release);
+    out
+}
+
+/// Guest [lo, hi) is written (a MiB marked, a slot thrown out: `resident::slots_written`): entries
+/// pointing at a slot there point at guest memory again, queued now, before the writer's batch is
+/// submitted (which takes `PENDING` then: never a later one).
+pub fn slot_entries_off(lo: u64, hi: u64) {
+    if !SLOT_ON_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut p = PENDING.lock();
+    let mut s = SLOT_ON.lock();
+    slot_off(&mut p, &mut s, lo, hi);
+}
+
+fn slot_off(p: &mut Vec<Run>, s: &mut std::collections::BTreeMap<u64, (u32, Vec<SlotRun>)>, lo: u64, hi: u64) {
+    for r in slot_take(s, lo, hi) {
+        p.push(Run { buf: r.buf, first: r.first, n: r.n, dev: r.dev, or: 0 });
+        SLOT_PT[1].fetch_add(r.n, Ordering::Relaxed);
+    }
+}
+
+/// Whether pages may be flagged for slots now: asked for (`tune slot_entries`), the table told
+/// where the slots are, programs translated for it, and no compute queue (whose batches are not
+/// ordered after the main queue's updates: not in v1).
+fn slot_entries_allowed() -> bool {
+    super::tune::slot_entries() && rdna::translate::slot_entries() && hal::timelines().compute.is_none() && SLOTS_AT.load(Ordering::Relaxed) != 0 && SLOTS_AT.load(Ordering::Relaxed) == super::resident::slot_area_address()
+}
+
+/// Before a look (`point_at_mirror`): when slots were thrown out or switched since, chunks whose
+/// slot may no longer be read through the table point at guest memory again; a change makes the
+/// next look look at every chunk.
+fn slot_sweep(allowed: bool) {
+    static GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+    let g = super::resident::slots_out() ^ (allowed as u64) << 63 ^ (super::tune::slots_read() as u64) << 62;
+    if GEN.swap(g, Ordering::AcqRel) == g {
+        return;
+    }
+    LOOKED.store(0, Ordering::Release);
+    if !SLOT_ON_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut p = PENDING.lock();
+    let mut s = SLOT_ON.lock();
+    let gone: Vec<u64> = s.iter().filter(|(base, (k, _))| !allowed || super::resident::slot_entry_slot(**base) != Some(*k)).map(|(&b, _)| b).collect();
+    let chunk = 1u64 << rdna::translate::PT_SLOT_CHUNK_SHIFT;
+    for base in gone {
+        slot_off(&mut p, &mut s, base, base + chunk);
+    }
+}
+
+/// Flags the pages of slot chunks a look found current in their slot (`point_at_mirror`), and
+/// turns back those no longer: per chunk its first byte, what its bits reflect, the bits. With
+/// the window list read-locked: a window dropped meanwhile is dropped before or after all of it.
+/// A chunk changed since the look (a write's mark, a repaging) is left to the next.
+fn flag_slot_pages(news: &[(u64, super::fe2::MirrorSeen, [u64; super::fe2::WORDS])]) {
+    super::exec::with_windows(|find| {
+        let l = LEAVES.lock();
+        let mut p = PENDING.lock();
+        let mut s = SLOT_ON.lock();
+        for (base, seen, bits) in news {
+            let Some(k) = super::resident::slot_entry_slot(*base) else { continue };
+            if super::fe2::chunk_changes(*base) != Some(seen.changes()) {
+                SEEN[super::fe2::chunk_no(*base)].store(0, Ordering::Release);
+                SLOT_PT[2].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let page0 = base >> PT_PAGE_SHIFT;
+            let pages = 64 * super::fe2::WORDS as u64;
+            // (Another slot's runs left: all turned back first.)
+            if s.get(base).is_some_and(|e| e.0 != k) {
+                slot_off(&mut p, &mut s, *base, base + pages * PAGE);
+            }
+            let mut on = [0u64; super::fe2::WORDS];
+            for r in s.get(base).map(|e| e.1.as_slice()).unwrap_or(&[]) {
+                for q in r.page - page0..r.page - page0 + r.n {
+                    on[q as usize / 64] |= 1 << (q % 64);
+                }
+            }
+            let runs_of = |m: &dyn Fn(usize) -> u64| {
+                let mut v: Vec<(u64, u64)> = Vec::new();
+                for w in 0..super::fe2::WORDS {
+                    let mut x = m(w);
+                    while x != 0 {
+                        let b = x.trailing_zeros() as u64;
+                        let n = (!(x >> b)).trailing_zeros().min(64 - b as u32) as u64;
+                        x &= !((u64::MAX >> (64 - n)) << b);
+                        let a = page0 + 64 * w as u64 + b;
+                        match v.last_mut() {
+                            Some(r) if r.1 == a => r.1 += n,
+                            _ => v.push((a, a + n)),
+                        }
+                    }
+                }
+                v
+            };
+            for (a, b) in runs_of(&|w| on[w] & !bits[w]) {
+                slot_off(&mut p, &mut s, a << PT_PAGE_SHIFT, b << PT_PAGE_SHIFT);
+            }
+            let or = PT_IN_SLOT | (k as u64) << PT_SLOT_SHIFT;
+            let mut made = Vec::new();
+            for (a, b) in runs_of(&|w| bits[w] & !on[w]) {
+                let mut x = a;
+                while x < b {
+                    let Some((st, en, dev)) = find(x << PT_PAGE_SHIFT) else {
+                        x += 1;
+                        continue;
+                    };
+                    let y = b.min(en >> PT_PAGE_SHIFT);
+                    for (block, first, n, at) in blocks(x << PT_PAGE_SHIFT, (y - x) << PT_PAGE_SHIFT) {
+                        // (Pages without a leaf have no entry to flag.)
+                        let Some(&leaf) = l.of.get(&block) else { continue };
+                        let r = SlotRun { page: at >> PT_PAGE_SHIFT, n, dev: dev + (at - st), buf: (leaf / POOL_LEAVES) as u32 + 1, first: leaf % POOL_LEAVES * LEAF + first };
+                        p.push(Run { buf: r.buf, first: r.first, n, dev: r.dev, or });
+                        SLOT_PT[0].fetch_add(n, Ordering::Relaxed);
+                        made.push(r);
+                    }
+                    x = y.max(x + 1);
+                }
+            }
+            if !made.is_empty() {
+                s.entry(*base).or_insert((k, Vec::new())).1.extend(made);
+            }
+            SEEN[super::fe2::chunk_no(*base)].store(seen.word(), Ordering::Release);
+        }
+        SLOT_ON_ANY.store(!s.is_empty(), Ordering::Release);
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_written_slot_range_is_turned_back_at_once() {
+    // A look flagged pages 0x8_0040_0000.. of a chunk; a write's mark during a later chunk's
+    // recording queues their entries back to guest memory at once (the writer's batch, submitted
+    // after it, takes them then), and only the written part's.
+    let base = 0x87f_c000_0000u64;
+    let r = SlotRun { page: base >> PT_PAGE_SHIFT, n: 64, dev: 0x55_0000_0000, buf: 3, first: 7 };
+    {
+        let _p = PENDING.lock();
+        SLOT_ON.lock().insert(base, (9, vec![r]));
+        SLOT_ON_ANY.store(true, Ordering::Release);
+    }
+    slot_entries_off(base + 0x4000, base + 0x6000);
+    let p = std::mem::take(&mut *PENDING.lock());
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].buf, p[0].first, p[0].n, p[0].dev, p[0].or), (3, 11, 2, 0x55_0000_4000, 0));
+    // The rest stays flagged; an update of the window over it (a remap) forgets it, queuing nothing.
+    assert_eq!(SLOT_ON.lock()[&base].1.iter().map(|r| r.n).sum::<u64>(), 62);
+    slot_forget(base, base + 0x40000);
+    assert!(SLOT_ON.lock().is_empty() && !SLOT_ON_ANY.load(Ordering::Acquire) && PENDING.lock().is_empty());
+}
 
 /// In place of a device address in `PENDING`: the pages' entries gain or lose [`PT_IN_MIRROR`].
 const FLAG_ON: u64 = 1;
@@ -698,6 +944,9 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     if !made() || va == 0 || va != MIRROR_AT.load(Ordering::Relaxed) || !mirror_entries() || !super::fe2::on() {
         return;
     }
+    // (Slots' entries: allowed now, and those of slots thrown out or switched off turned back.)
+    let slots = slot_entries_allowed();
+    slot_sweep(slots);
     // (Read before anything looked at: a change during the look makes the next one look again.)
     let stamp = super::fe2::mirror_stamp();
     if super::tune::mirror_still() && still(LOOKED.load(Ordering::Acquire), stamp, want) {
@@ -709,10 +958,23 @@ pub fn point_at_mirror(want: u32, ep: u32) {
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
     let mut news = Vec::new();
-    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let mut slot_news = Vec::new();
+    let span = PT_BASE..PT_END;
+    // (A slot's pages: regions read are known in the span alone; its pages are flagged where armed.)
+    let (takes, pages, holds) = super::fe2::mirror_pages(
+        want,
+        ep,
+        slots,
+        |a| span.contains(&a) && known((a - PT_BASE) >> PT_PAGE_SHIFT),
+        |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host),
+        |at, seen, bits| if span.contains(&at) { news.push((first_of(at), seen, *bits)) } else { slot_news.push((at, seen, *bits)) },
+    );
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
+    }
+    if !slot_news.is_empty() {
+        flag_slot_pages(&slot_news);
     }
     // (After the flags are queued: who finds this needs them in its batch.)
     LOOKED.store(looked(stamp, holds), Ordering::Release);
@@ -908,10 +1170,11 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
             whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: t.at + a * 8, size: (b - a) * 8 });
             at += b - a;
         }
-        for &Run { buf, first, n, dev } in &others {
-            // (The directory, or a leaf: no flags, so no copy of them is kept.)
+        for &Run { buf, first, n, dev, or } in &others {
+            // (The directory, or a leaf: no flags but a slot's (`flag_slot_pages`), whose runs it
+            // keeps itself.)
             for k in 0..n {
-                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
+                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS | or });
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
@@ -1241,7 +1504,7 @@ fn is_queued(runs: &[Run], buf: u32, at: u64) -> bool {
 #[cfg(test)]
 #[test]
 fn a_queued_update_is_found() {
-    let runs = [Run { buf: 1, first: 10, n: 4, dev: 0 }, Run { buf: 2, first: 10, n: 4, dev: 0x1_0000 }];
+    let runs = [Run { buf: 1, first: 10, n: 4, dev: 0, or: 0 }, Run { buf: 2, first: 10, n: 4, dev: 0x1_0000, or: 0 }];
     assert!(is_queued(&runs, 2, 10) && is_queued(&runs, 2, 13));
     assert!(!is_queued(&runs, 2, 14) && !is_queued(&runs, 1, 10), "past its end; a clear");
 }
@@ -1346,7 +1609,7 @@ pub fn status() -> String {
         String::new()
     };
     format!(
-        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
+        "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it); entries into slots (tune slot_entries {}): {} pages flagged, {} turned back, {} looks dropped for a change meanwhile, {} chunks flagged now\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
         STATS[2].load(Ordering::Relaxed),
@@ -1384,7 +1647,12 @@ pub fn status() -> String {
         super::fe2::LOOSE[5].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[0].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
-        super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
+        super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000,
+        if slot_entries_allowed() { "on" } else { "off" },
+        SLOT_PT[0].load(Ordering::Relaxed),
+        SLOT_PT[1].load(Ordering::Relaxed),
+        SLOT_PT[2].load(Ordering::Relaxed),
+        SLOT_ON.lock().len()
     )
 }
 

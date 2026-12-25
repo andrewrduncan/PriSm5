@@ -3217,6 +3217,11 @@ pub struct MirrorSeen {
     loose: Option<u32>,
 }
 
+/// The changes of the chunk holding guest `a` now (`MirrorSeen::changes`; None: no chunk).
+pub fn chunk_changes(a: u64) -> Option<u32> {
+    chunk(a, false).map(|c| c.vgen.load(Ordering::Acquire))
+}
+
 /// The chunks of the mirror, and the one holding `a`.
 pub const MIRROR_CHUNKS: usize = CHUNKS;
 pub fn chunk_no(a: u64) -> usize {
@@ -3258,6 +3263,11 @@ impl MirrorSeen {
         seen_word(self.changes, self.host, self.loose.unwrap_or(u32::MAX))
     }
 
+    /// The chunk's changes it was read at (`chunk_changes`).
+    pub fn changes(&self) -> u32 {
+        self.changes
+    }
+
     /// Whether this was read after `other`, of the same chunk (both counts only grow, and wrap).
     pub fn newer_than(&self, other: &MirrorSeen) -> bool {
         match self.changes.wrapping_sub(other.changes) as i32 {
@@ -3278,7 +3288,7 @@ impl MirrorSeen {
 /// the chunk is current at those counts, None when it is not; `f(chunk address, what it has now, the
 /// bits, 64 pages a word)` for those that may have changed. `ep`: the epoch now, read before the
 /// call. (Takes, pages taken, the newest view all of this holds for.)
-pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl Fn(u64, u32, u64) -> Option<u32>, mut f: impl FnMut(u64, MirrorSeen, &[u64; WORDS])) -> (u64, u64, u32) {
+pub fn mirror_pages(want: u32, ep: u32, slots: bool, known: impl Fn(u64) -> bool, seen: impl Fn(u64, u32, u64) -> Option<u32>, mut f: impl FnMut(u64, MirrorSeen, &[u64; WORDS])) -> (u64, u64, u32) {
     // (The pages of word `w` to read in the mirror, and those of them to check.)
     let word = |c: &Chunk, base: u64, w: usize| -> (u64, u64) {
         // (What GPU work writes counts before the page is valid: it is that only once the batch
@@ -3324,8 +3334,9 @@ pub fn mirror_pages(want: u32, ep: u32, known: impl Fn(u64) -> bool, seen: impl 
     let mut holds = u32::MAX;
     for k in 0..CHUNKS {
         let base = chunk_base(k);
-        // (The span's chunks: the page table's flags are its pages'; slots are read by bindings.)
-        if !super::resident::holds(base) {
+        // (The span's chunks: the page table's flags are its pages'; slots' only with `slots`
+        // (`tune slot_entries`), else they are read by bindings alone.)
+        if !super::resident::holds(base) && !(slots && super::resident::slot_entry_slot(base).is_some()) {
             continue;
         }
         let Some(c) = chunk(base, false) else { continue };

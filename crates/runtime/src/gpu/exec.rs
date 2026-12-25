@@ -2952,6 +2952,15 @@ fn a_window_is_asked_once_a_flip() {
     assert!(!window_kept(a, n));
 }
 
+/// `f` with a finder of the import window holding a guest address ((start, end, device address of
+/// start); valid windows only), the window list read-locked meanwhile: a window dropped is dropped
+/// before or after all `f` queues (`pagetable::flag_slot_pages`).
+pub(super) fn with_windows<R>(f: impl FnOnce(&dyn Fn(u64) -> Option<(u64, u64, u64)>) -> R) -> R {
+    let g = spans_read();
+    let find = |a: u64| g.iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, hal::buffer_address(s.buffer)));
+    f(&find)
+}
+
 /// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
 /// imported as well, for the guest page table, and a parallel chunk notes the read.
 fn outside_span_placed(placed: bool, in_span: bool) -> bool {
