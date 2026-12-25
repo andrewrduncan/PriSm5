@@ -2504,6 +2504,37 @@ fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
     })
 }
 
+/// DCC keys all of the single-colour code, as a fill stores them four at a word (GFX9-10.3 0x10:
+/// the block's colour is its first texel; Mesa ac_descriptors.h GFX9_DCC_CLEAR_SINGLE).
+pub const SINGLE_KEYS: u32 = 0x1010_1010;
+
+/// Single-colour clears (`tune single_clears`): [made, logged only (2), refused, images learned
+/// with single-colour keys (`Images::learn_single`)].
+pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The texel words of `element` for an image of `bytes`-byte texels: only an element of exactly
+/// one texel (4 or 8 bytes) is one.
+pub fn single_texel(element: &[u8], bytes: u32) -> Option<[u32; 2]> {
+    let w = |i: usize| u32::from_le_bytes([element[i], element[i + 1], element[i + 2], element[i + 3]]);
+    match (element.len(), bytes) {
+        (4, 4) => Some([w(0), 0]),
+        (8, 8) => Some([w(0), w(4)]),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_block_origin_element_is_a_texel_only_of_its_own_size() {
+    // Opaque green as a 32_UINT store writes it, read by an RGBA8 image; an 8-byte texel.
+    assert_eq!(single_texel(&[0, 0xff, 0, 0xff], 4), Some([0xff00_ff00, 0]));
+    assert_eq!(clear_word_color(hal::Format::R8G8B8A8_UNORM, [0xff00_ff00, 0]), Some(hal::ClearColor::Float([0.0, 1.0, 0.0, 1.0])));
+    assert_eq!(single_texel(&[1, 2, 3, 4, 5, 6, 7, 8], 8), Some([0x0403_0201, 0x0807_0605]));
+    assert_eq!(single_texel(&[0, 0xff, 0, 0xff], 8), None, "half a texel");
+    assert_eq!(single_texel(&[1, 2, 3, 4, 5, 6, 7, 8], 4), None, "two texels");
+    assert_eq!(single_texel(&[1, 2], 2), None);
+}
+
 /// The texel (as `clear_word_color` takes it) of memory where the 32-bit `word` repeats, for a
 /// texel of `bytes` bytes: None when the word is not one texel repeated (a texel of 1 or 2 bytes
 /// must repeat within it) or a texel wider than 8 bytes.
@@ -7094,6 +7125,9 @@ pub struct Images {
     rewritten: HashMap<ImageKey, Rewrites>,
     /// Cold uploaded textures out of the cache, their memory purgeable (`DS_PURGEABLE`).
     parked: HashMap<ImageKey, Parked>,
+    /// Images read through a T# whose DCC keys a fill set to the single-colour code
+    /// (`learn_single`): base -> (the keys' address, the image).
+    single_meta: HashMap<u64, (u64, ImageKey)>,
 }
 
 unsafe impl Send for Images {}
@@ -12474,7 +12508,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), single_meta: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -16486,6 +16520,81 @@ impl Images {
             out.push((img.image, k.format, color));
         }
         out
+    }
+
+    /// Notes T# `t` read with DCC keys a recent fill set all to the single-colour code
+    /// (`SINGLE_KEYS`): its image is its blocks' first texels (`single_colour`). Whether it was.
+    pub fn learn_single(&mut self, t: &Tsharp) -> bool {
+        let Some(meta) = t.metadata() else { return false };
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if self.clear_known(meta, now).map(|x| x.0) != Some(SINGLE_KEYS) {
+            return false;
+        }
+        let Some(key) = Self::key_of(t).and_then(|k| self.lookup(&k, false)).map(|(k, _)| k) else { return false };
+        if self.single_meta.len() >= 64 {
+            self.single_meta.clear();
+        }
+        if self.single_meta.insert(t.base, (meta, key)) != Some((meta, key)) {
+            SINGLE_ROADS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// The clear a pass storing `element` at the start of every DCC block of [base, base+bytes)
+    /// (`verify::block_origin_fill`) amounts to, for an image read with all its keys the
+    /// single-colour code (`learn_single`): that element all over the image, the hardware taking
+    /// a block's colour from its first texel (GFX9-10.3 DCC key 0x10; Mesa ac_descriptors.h
+    /// GFX9_DCC_CLEAR_SINGLE, radv_meta_clear.c `radv_clear_dcc_comp_to_single`). Refused, with
+    /// why: an image of more than one level, layer or plane, a block-compressed or depth one,
+    /// a pass not over all of it or of another texel size, keys not all that code any more.
+    pub fn single_colour(&self, base: u64, bytes: u64, element: &[u8]) -> Result<(ImageKey, hal::ClearColor), &'static str> {
+        let &(meta, k) = self.single_meta.get(&base).ok_or("no image read with single-colour keys there")?;
+        let img = self.map.get(&k).ok_or("its image is gone")?;
+        if !img.gpu_written {
+            return Err("not a GPU-owned image");
+        }
+        if k.base != base || k.levels != 1 || k.layers != 1 || k.ty3d || is_compressed(k.format) || is_depth(k.format) || self.planes.has_depth(&k) {
+            return Err("more than one level or layer, or a compressed or depth image");
+        }
+        if bytes < img.span {
+            return Err("the pass does not reach every block");
+        }
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        match self.loose_fills.get(&meta).filter(|f| f.recent(now)) {
+            Some(f) if f.word == SINGLE_KEYS && !f.doubted && f.len >= img.span.div_ceil(super::verify::DCC_BLOCK_BYTES as u64) => {}
+            Some(f) if f.word == SINGLE_KEYS && !f.doubted => return Err("the keys' fill does not cover every block"),
+            _ => return Err("the keys are not all the single-colour code now"),
+        }
+        let color = single_texel(element, texel_bytes(k.format)).and_then(|t| clear_word_color(k.format, t)).ok_or("the element is not one texel of the image's format")?;
+        Ok((k, color))
+    }
+
+    /// `single_colour`, the image then taken as cleared whole (`tune single_clears` 1): its
+    /// overwrite mark (the reload of the pass's bytes) goes, as for a fill (`word_filled`).
+    pub fn single_clear(&mut self, base: u64, bytes: u64, element: &[u8]) -> Result<(hal::Image, hal::Format, hal::ClearColor), &'static str> {
+        let (k, color) = self.single_colour(base, bytes, element)?;
+        let why = "a single-colour fast clear";
+        self.unplace(&k, false, why);
+        self.note_filled(&k);
+        let img = self.map.get_mut(&k).ok_or("its image is gone")?;
+        img.written_otherwise();
+        if img.overwritten {
+            img.overwritten = false;
+            note_mark_taken(&k, why);
+            self.overwritten_keys.remove(&k);
+            self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+        }
+        let image = img.image;
+        self.marked_only.remove(&k);
+        self.pending_change += 1;
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.overwrite_clears += 1;
+        SINGLE_ROADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if trace_clears() {
+            crate::info!("trace clears: {:#x} ({:?} {}x{}) cleared to {color:?}: its keys single-colour, its block origins stored {element:02x?}", k.base, k.format, k.width, k.height);
+        }
+        Ok((image, k.format, color))
     }
 
     /// The depth and stencil planes a fill of [base, base+len) with `v` covers, to clear to the
