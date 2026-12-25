@@ -549,10 +549,12 @@ pub fn lockfree_due_line() -> String {
         return String::new();
     }
     let n: Vec<u64> = LOCKFREE_DUE.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let frames = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    let moves = BLOCK_DUE_GEN.load(std::sync::atomic::Ordering::Relaxed) - 1;
     format!(
-        "    lock-free due ({}): block copies asked {} (none due {}, found due under the lock {}), HTILE asked {} (none waiting {}, found waiting {})\n",
+        "    lock-free due ({}): block copies asked {} (none due {}, found due under the lock {}; bases due now {}, the set's memos dropped {} times, {:.1} a flip), HTILE asked {} (none waiting {}, found waiting {})\n",
         if v == 2 { "compare" } else { "on" },
-        n[0], n[1], n[2], n[3], n[4], n[5]
+        n[0], n[1], n[2], BLOCK_DUE_PUB.read().len(), moves, moves as f64 / frames as f64, n[3], n[4], n[5]
     )
 }
 
@@ -1743,11 +1745,12 @@ impl GpuBases {
         }
     }
 
-    /// None due at `b` (`Images::settle_block_due` found none for any texture there).
+    /// None due at `b` (`Images::settle_block_due` found none for any texture there). Without a
+    /// move of `BLOCK_DUE_GEN`: a thread's memo that still says 'due' costs it the lock, no more,
+    /// and the memos are kept until the next base becomes due.
     fn settle(&mut self, b: u64) {
         if self.1.remove(&b) {
             BLOCK_DUE_PUB.write().remove(&b);
-            BLOCK_DUE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
