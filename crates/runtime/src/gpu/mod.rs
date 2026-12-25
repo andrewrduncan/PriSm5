@@ -318,7 +318,7 @@ pub mod tune {
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -585,8 +585,8 @@ pub mod tune {
 
     /// Fast clears whose metadata lies outside front end 2's span (no store counted there) are
     /// decided in the command stream from the metadata's words in the guest memory's own import, as
-    /// without front end 2 (`images::gated_clears`, `exec::clear_on_gpu`); 0: read back on the CPU
-    /// after a drain of the executor's own batches, as before; 2: as 1, and each such decision is
+    /// without front end 2 (`images::gated_clears`, `exec::clear_on_gpu`; the default); 0: read back
+    /// on the CPU after a drain of the executor's own batches; 2: as 1, and each such decision is
     /// compared with the CPU's from the words read back after a drain (`exec::CLEAR_CHECK`).
     #[inline]
     pub fn clear_outside() -> u64 {
