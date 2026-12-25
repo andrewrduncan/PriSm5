@@ -649,6 +649,9 @@ impl GpuBackend for Vulkan {
     fn keeps_image_memory() -> bool {
         crate::gpu::slab::keeping()
     }
+    fn give_back_spare() {
+        crate::gpu::slab::give_back_spare()
+    }
     fn trim_image_memory(excess: u64) {
         crate::gpu::slab::trim_kept(excess)
     }

@@ -673,7 +673,8 @@ pub fn holes_line() -> String {
     let f: Vec<String> = ["under 25 %", "to 50", "to 75", "over"].iter().zip(fill).map(|(n, (c, b))| format!("{n} {c} ({} MiB free)", b >> 20)).collect();
     let w: Vec<String> = names.iter().zip(&WANTED).map(|(n, c)| format!("{n} {}/{}/{}", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed))).collect();
     format!(
-        "      free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
+        "      spare slabs given back while the card was nearly full {}; free room in the slabs by its pieces: {}; slabs by how full: {}; images by size, asked for memory of their own / past the budget / put into a slab's free room: {}\n",
+        SPARE_BACK.load(Relaxed),
         h.join(", "),
         f.join(", "),
         w.join(", ")
@@ -715,7 +716,10 @@ fn helper() {
         STATS[7].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         g = STATE.lock();
         match r {
-            Ok(m) => g.spare.push((ty, m)),
+            Ok(m) => {
+                g.spare.push((ty, m));
+                SPARE_AT.store(clock_ms(), Relaxed);
+            }
             Err(e) => {
                 if g.failed == 0 {
                     crate::warn!("images: a spare {} MiB slab of video memory failed ({e})", slab_size() >> 20);
@@ -753,11 +757,32 @@ pub fn free(m: Mem) {
     let s = g.slabs[m.slab as usize].take().unwrap();
     if !g.spare.iter().any(|x| x.0 == s.ty) {
         g.spare.push((s.ty, s.memory));
+        SPARE_AT.store(clock_ms(), Relaxed);
         return;
     }
     drop(g);
     unsafe { ctx().device.free_tracked(s.memory, None) };
     STATS[8].fetch_add(1, Relaxed);
+}
+
+/// When a spare slab was last put by (`clock_ms`); the spare slabs given back to the driver.
+static SPARE_AT: AtomicU64 = AtomicU64::new(0);
+static SPARE_BACK: AtomicU64 = AtomicU64::new(0);
+/// How long a spare slab stays while the card is nearly full.
+const SPARE_MS: u64 = 4_000;
+
+/// Gives the spare slabs back to the driver, the last of them put by `SPARE_MS` ago or more: the
+/// card is nearly full (`images::maybe_evict`), and a slab nobody uses is room for whatever else
+/// asks for some. The next slab is then allocated by the thread that needs it.
+pub fn give_back_spare() {
+    if !on() || clock_ms() < SPARE_AT.load(Relaxed) + SPARE_MS {
+        return;
+    }
+    let out = std::mem::take(&mut STATE.lock().spare);
+    for (_, memory) in out {
+        unsafe { ctx().device.free_tracked(memory, None) };
+        SPARE_BACK.fetch_add(1, Relaxed);
+    }
 }
 
 /// Video memory images hold now, bytes: their slabs (used or not, spares too) and their

@@ -5030,6 +5030,12 @@ pub fn top_out_line() -> Option<String> {
     (s(0) > 0 || s(4) > 0).then(|| format!("textures without their top level {} ({} MiB, {} MiB left out), made again whole {}, made whole instead {}", s(0), s(1) >> 20, s(2) >> 20, s(3), s(4)))
 }
 
+/// Flips a texture has been in system memory for before it is copied back (`textures_back`).
+const BACK_AFTER: u64 = 8;
+/// `tune textures_back`: [textures copied to video memory, their bytes, put off as other work holds
+/// them (`only_uploaded`), for want of room, copied to system memory again].
+static TEXTURES_BACK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// A texture used within this many flips stays where it is (`promote`).
 const PROMOTE_AGE: u64 = 2;
 /// This process over its eviction mark (`tune vram_high` percent of its budget) at the last
@@ -5521,6 +5527,19 @@ pub fn maybe_evict() {
     st.mark(4);
     age_out(frame, ms, used > budget / 2);
     st.mark(5);
+    if budget > 0 && raw_used > high {
+        hal::give_back_spare();
+    }
+    // (Those every flip uses are copied, `tune textures_back`: up to the mark where the clean-up
+    // starts, as the images the GPU writes, for each of their bytes is read over the bus.)
+    let back = super::tune::textures_back();
+    if back != 0 && budget > 0 && (back == 2 || used < high && !under_pressure() && hal::memory_stats().system_bytes > 0) {
+        if let Some(mut g) = IMAGES.try_lock() {
+            if let Some(im) = g.as_mut() {
+                im.textures_back(frame, high.saturating_sub(used).min(PROMOTE_MAX), back == 2);
+            }
+        }
+    }
     // (Room again under the low mark, no pressure: textures in system memory move back, as many
     // as fit under it, `PROMOTE_MAX` a check at most: evicted, they come back to video memory at
     // their next use.)
@@ -15769,6 +15788,159 @@ impl Images {
         parts.join(", ")
     }
 
+    /// Whether `k` is a texture whose bytes only its uploads change, all of those recorded: its
+    /// memory can be exchanged for a copy (`swap_texture`).
+    fn only_uploaded(&self, k: &ImageKey, i: &Image) -> bool {
+        #[cfg(target_os = "linux")]
+        if key_range_reserved(k, i.span) {
+            return false;
+        }
+        !i.gpu_written
+            && i.gpu_parts.is_empty()
+            && i.source.is_some()
+            && !i.overwritten
+            && !is_depth(k.format)
+            && dropped(k) == 0
+            && !pinned_image(k)
+            && !big_on_small_card(k)
+            && !self.refreshing.contains_key(k)
+            && !self.borrowed.contains_key(k)
+            && !self.shown.contains(k)
+            && !self.pending_clears.contains_key(k)
+            && !self.placed.contains_key(k)
+            && !self.placed.values().any(|p| p.0 == *k)
+            && !self.copied.values().any(|c| c.into == *k)
+    }
+
+    /// `tune textures_back`: textures in system memory used in this flip or the one before, seen
+    /// there `BACK_AFTER` flips ago already (their first uploads are recorded by then), copied to
+    /// video memory, the largest first, at most `room` bytes. With `out` those moved so before go
+    /// to system memory again.
+    fn textures_back(&mut self, frame: u64, room: u64, out: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (Another queue's work is not ordered after the uploads the copy goes with.)
+        if !super::tune::upload_batch() || hal::timelines().compute.is_some() || hal::timelines().copied.is_some() {
+            return;
+        }
+        static SEEN: Mutex<Option<HashMap<ImageKey, (hal::Image, u64)>>> = Mutex::new(None);
+        static BACK: Mutex<Vec<(ImageKey, hal::Image)>> = Mutex::new(Vec::new());
+        let mut back = BACK.lock();
+        let keys: Vec<ImageKey> = if out {
+            std::mem::take(&mut *back).into_iter().filter(|(k, image)| self.map.get(k).is_some_and(|i| i.image == *image)).map(|(k, _)| k).collect()
+        } else {
+            let mut seen = SEEN.lock();
+            let seen = seen.get_or_insert_with(Default::default);
+            let here = |i: &Image| <hal::B as hal::Backend>::in_system(&i.mem);
+            seen.retain(|k, (image, _)| self.map.get(k).is_some_and(|i| i.image == *image && here(i)));
+            let mut c: Vec<(u64, ImageKey)> = Vec::new();
+            for (k, i) in self.map.iter().filter(|(_, i)| here(i) && !i.gpu_written) {
+                let since = seen.entry(*k).or_insert((i.image, frame)).1;
+                if frame.saturating_sub(since) >= BACK_AFTER && frame.saturating_sub(i.used.get()) < PROMOTE_AGE {
+                    c.push((i.bytes, *k));
+                }
+            }
+            c.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
+            c.into_iter().map(|c| c.1).collect()
+        };
+        let mut moved = 0;
+        for k in keys {
+            let Some(i) = self.map.get(&k) else { continue };
+            let bytes = i.bytes;
+            if !self.only_uploaded(&k, i) {
+                TEXTURES_BACK[2].fetch_add(1, Relaxed);
+                if out {
+                    back.push((k, i.image));
+                }
+                continue;
+            }
+            if !out && (moved + bytes > room || !hal::image_fits(&i.mem, bytes, true)) {
+                TEXTURES_BACK[3].fetch_add(1, Relaxed);
+                continue;
+            }
+            match self.swap_texture(k, out) {
+                Ok(Some(image)) => {
+                    moved += bytes;
+                    if out {
+                        TEXTURES_BACK[4].fetch_add(1, Relaxed);
+                    } else {
+                        TEXTURES_BACK[0].fetch_add(1, Relaxed);
+                        TEXTURES_BACK[1].fetch_add(bytes, Relaxed);
+                        hal::note_promoted(1);
+                        back.push((k, image));
+                    }
+                }
+                Ok(None) => {
+                    TEXTURES_BACK[3].fetch_add(1, Relaxed);
+                }
+                Err(e) => {
+                    self.report(format!("moving texture {:#x} between video and system memory: {e}", k.base));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Texture `key` (`only_uploaded`) in new memory, video memory or with `out` system memory, all
+    /// that is known of it kept: the new image. The copy goes with the batched uploads, after those
+    /// recorded before it and ahead of the next batch submitted, so whatever looks the texture up
+    /// from now on finds the new image filled; batches that looked it up before read the old one,
+    /// which nothing writes any more, and it is destroyed once they are done. None: no such memory
+    /// was had, it stays as it was.
+    fn swap_texture(&mut self, key: ImageKey, out: bool) -> Result<Option<hal::Image>, String> {
+        let _texture = TextureAlloc::new();
+        let (image, mem, bytes) = self.create_in_mode(key, out, if out { hal::GuestImageUse::MovedOut } else { hal::GuestImageUse::Texture })?;
+        let unused = |image, mem| super::exec::bury_images(vec![Evicted { image, mem, views: Vec::new(), bytes }]);
+        if <hal::B as hal::Backend>::in_system(&mem) != out {
+            unused(image, mem);
+            return Ok(None);
+        }
+        let Some(from) = self.map.get(&key).map(|i| i.image) else {
+            unused(image, mem);
+            return Ok(None);
+        };
+        self.to_general(image, key.format);
+        let copied = record_batched(None, bytes, &|cmd: hal::CmdBuffer| {
+            let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+            hal::Cmd::raw(cmd).copy_image(from, hal::Layout::General, image, hal::Layout::General, &whole_copy(&key));
+            let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[mb], &[]);
+        });
+        if let Err(e) = copied {
+            unused(image, mem);
+            return Err(e);
+        }
+        // (Taken out and put back: the indices and every memo of its lookups go by that.)
+        let rewritten = self.rewritten.remove(&key);
+        let Some(mut i) = self.map_remove(&key) else {
+            unused(image, mem);
+            return Ok(None);
+        };
+        let gone = Evicted { image: std::mem::replace(&mut i.image, image), mem: std::mem::replace(&mut i.mem, mem), views: i.views.drain().map(|v| v.1).collect(), bytes: std::mem::replace(&mut i.bytes, bytes) };
+        self.map_insert(key, i);
+        if let Some(r) = rewritten {
+            self.rewritten.insert(key, r);
+        }
+        self.last_note = None;
+        self.note_gen += 1;
+        NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        super::exec::bury_images(vec![gone]);
+        Ok(Some(image))
+    }
+
+    /// Status line: textures copied back to video memory, and those the last flip read from system
+    /// memory.
+    fn textures_back_line(&self) -> String {
+        let n = |i: usize| TEXTURES_BACK[i].load(std::sync::atomic::Ordering::Relaxed);
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let here = |gpu: bool| used_last_flip(self.map.values().filter(|i| i.gpu_written == gpu && <hal::B as hal::Backend>::in_system(&i.mem)).map(|i| (i.bytes, i.used.get())), frame);
+        let (t, g) = (here(false), here(true));
+        format!(
+            "    in system memory, used in the last flip: textures {} ({} MiB), images the GPU writes {} ({} MiB); textures copied back to video memory (`tune textures_back` {}) {} ({} MiB), not now for other work on them {}, for want of room {}, to system memory again {}\n",
+            t.0, t.1 >> 20, g.0, g.1 >> 20, super::tune::textures_back(), n(0), n(1) >> 20, n(2), n(3), n(4)
+        )
+    }
+
     /// Textures in system memory (`slab::Mem::in_system`), none written by the GPU or holding
     /// GPU-written blocks, none with an upload pending (`refreshing`: its commit would find the
     /// image gone and release its waiters, a batch that bound it sampling what was there) or used
@@ -19148,7 +19320,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &self.maps_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &self.maps_line() + &self.textures_back_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

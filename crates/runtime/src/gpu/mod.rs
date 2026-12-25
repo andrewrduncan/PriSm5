@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 243] = [
+    static ALL: [Tunable; 244] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -295,6 +295,7 @@ pub mod tune {
         Tunable { name: "lean_tables", env: "DS_LEAN_TABLES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -819,6 +820,7 @@ pub mod tune {
     const LEAN_TABLES: usize = 240;
     const STORE_ARRAYS: usize = 241;
     const RUN_MULTI_START: usize = 242;
+    const TEXTURES_BACK: usize = 243;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -924,6 +926,15 @@ pub mod tune {
     #[inline]
     pub fn tr_set() -> u32 {
         get(TR_SET) as u32
+    }
+
+    /// Textures in system memory that every flip uses are copied back to video memory on the card
+    /// once it has room (1; `Images::swap_texture`): the way of the others, dropped and made again,
+    /// takes none that is in use. 2, to compare the two in one place: those it brought back go to
+    /// system memory again. 0, until measured: they stay there.
+    #[inline]
+    pub fn textures_back() -> u64 {
+        get(TEXTURES_BACK)
     }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
@@ -1233,6 +1244,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_TABLES].name, "lean_tables");
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
+        assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
     }
 
     #[cfg(test)]
