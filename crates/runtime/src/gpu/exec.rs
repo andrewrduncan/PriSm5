@@ -22,7 +22,7 @@ use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{BindingKind, RES_INFO_DWORDS};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod draw;
@@ -9633,7 +9633,7 @@ fn flush_site_lines(flips: u64) -> String {
         let who = if gfx { "graphics command processor" } else { "other command processors" };
         s.push_str(&format!("    waits for own batches per flip, {who} ({:.2} ms in all): {}\n", per(total) / 1e6, parts.join(", ")));
     }
-    s + &flush_for_line(flips) + &own_waits_line(flips)
+    s + &flush_for_line(flips) + &own_waits_line(flips) + &super::feedwait::line(super::FRAMES.load(Ordering::Relaxed) as u64)
 }
 
 /// Shadow merges by window (DS_PROFILE_GPU): (guest, range) -> [merges,
@@ -10714,6 +10714,24 @@ impl Unseen {
             b[0].fetch_add(1, Ordering::Relaxed);
             b[1].fetch_add(n as u64, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod ps_role_tests {
+    use super::*;
+
+    /// The same programs compared, those only one side prepared apart, the dearest first.
+    #[test]
+    fn own_preparations_beside_the_workers() {
+        let own = BTreeMap::from([(0x100, [40_000, 4]), (0x200, [600_000, 10]), (0x300, [9_000_000, 1])]);
+        let workers = BTreeMap::from([(0x100, [5_000, 1]), (0x200, [120_000, 2]), (0x400, [1, 1])]);
+        let s = ps_role_lines(&own, &workers);
+        assert!(s.contains("14 took 0.6 ms, at the workers' time for each program 0.6 ms; 9.0 ms in programs only it prepared"), "{s}");
+        let at = |x: &str| s.find(x).unwrap_or_else(|| panic!("{x}: {s}"));
+        assert!(at("ps 0x300: its own 1 at 9000.0 us, workers none") < at("ps 0x200: its own 10 at 60.0 us, workers 2 at 60.0 us"));
+        assert!(at("ps 0x200") < at("ps 0x100: its own 4 at 10.0 us, workers 1 at 5.0 us"));
+        assert_eq!(ps_role_lines(&own, &BTreeMap::new()), "");
     }
 }
 
@@ -13949,10 +13967,15 @@ fn completion_thread() {
         let n = b.actions.len();
 
         super::cp::set_after_batch(b.seq);
+        let raised = &crate::hle::libs::agcdriver::RAISED;
+        let before = raised.load(Ordering::Relaxed);
         for a in b.actions {
             a();
         }
         super::cp::set_after_batch(0);
+        // (Interrupts another thread raised meanwhile, with nothing outstanding, count here too:
+        // rare, and only the profile's sorting of this batch.)
+        super::feedwait::effects_done(b.seq, n, raised.load(Ordering::Relaxed) - before, !b.gpu_labels.is_empty());
         track_completed(b.seq);
         super::timeline::end("gpu-complete", tl, || format!("{} CP effect(s) of {} #{}", n, b.name, b.seq));
         ACTION_NS.fetch_add(ta.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -15831,6 +15854,46 @@ pub(super) static HAZARD_STEPS: [[AtomicU64; 5]; 3] = [const { [const { AtomicU6
 /// Draw kinds of the profile: recorded by the graphics command processor
 /// serially, in its own chunk of a parallel run, or by a parallel worker.
 pub(super) const DRAW_KINDS: [&str; 3] = ["graphics serial", "graphics own chunks", "graphics workers"];
+/// Pixel programs' preparations by who made them (`DS_STEP_LAPS`): the graphics command processor,
+/// its workers; per program [ns, preparations].
+static PS_ROLES: [Mutex<BTreeMap<u64, [u64; 2]>>; 2] = [const { Mutex::new(BTreeMap::new()) }; 2];
+
+pub(super) fn note_ps_role(worker: bool, ps: u64, ns: u64) {
+    let mut m = PS_ROLES[worker as usize].lock();
+    let e = m.entry(ps).or_default();
+    e[0] += ns;
+    e[1] += 1;
+}
+
+/// The command processor's pixel preparations beside its workers' of the same programs: whether
+/// its draws are dearer, or its programs are. (Only programs both prepared are compared.)
+fn ps_role_lines(own: &BTreeMap<u64, [u64; 2]>, workers: &BTreeMap<u64, [u64; 2]>) -> String {
+    let us = |x: &[u64; 2]| x[0] as f64 / x[1].max(1) as f64 / 1000.0;
+    let (mut ns, mut at_workers, mut n, mut alone) = (0u64, 0.0f64, 0u64, 0u64);
+    for (a, x) in own {
+        match workers.get(a) {
+            Some(w) => {
+                ns += x[0];
+                n += x[1];
+                at_workers += us(w) * 1000.0 * x[1] as f64;
+            }
+            None => alone += x[0],
+        }
+    }
+    if n == 0 {
+        return String::new();
+    }
+    let mut s = format!("    pixel preparations of the graphics command processor beside its workers' of the same programs: {n} took {:.1} ms, at the workers' time for each program {:.1} ms; {:.1} ms in programs only it prepared; by program:\n",
+        ns as f64 / 1e6, at_workers / 1e6, alone as f64 / 1e6);
+    let mut top: Vec<_> = own.iter().collect();
+    top.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
+    for (a, x) in top.into_iter().take(12) {
+        let w = workers.get(a).map_or("none".into(), |w| format!("{} at {:.1} us", w[1], us(w)));
+        s.push_str(&format!("      ps {a:#x}: its own {} at {:.1} us, workers {w}\n", x[1], us(x)));
+    }
+    s
+}
+
 pub(super) const DRAW_STEP_NAMES: [&str; 18] = [
     "vs prepare", "ps prepare", "shader-read sync", "texture sync", "indices", "color targets", "depth target", "pipeline",
     "image hazards", "reserve", "bind vs", "bind ps", "set alloc", "set write", "rendering instance", "dynamic state",
@@ -16972,6 +17035,10 @@ fn draw_steps_line() -> String {
         let parts: Vec<String> = DRAW_STEP_NAMES.iter().zip(steps.iter()).map(|(name, c)| format!("{name} {:.2}", c.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0)).collect();
         s.push_str(&format!("    command processor per draw by step, {kind} ({n} draws, {:.2} us each): {}\n", total as f64 / n as f64 / 1000.0, parts.join(", ")));
     }
+    {
+        let (own, workers) = (PS_ROLES[0].lock().clone(), PS_ROLES[1].lock().clone());
+        s.push_str(&ps_role_lines(&own, &workers));
+    }
     for (kind, steps) in DRAW_KINDS.iter().zip(DRAW_STEPS_GPU.iter()) {
         let n = steps[18].load(Ordering::Relaxed);
         if n == 0 {
@@ -17212,6 +17279,9 @@ fn collect_timestamps(bq: hal::QueryPool, pool: hal::QueryPool, shaders: &[u64],
     let got_pre = hal::query_ticks(bq, BQ_PRE, &mut pre, false) == Ok(true);
     super::titlestamps::batch_done(bq, seq, got_be.then_some(be), shaders.len() as u32);
     if got_be {
+        if let Some(at) = profiling().then(|| super::hitch::gpu_us(be[1])).flatten() {
+            super::feedwait::batch_ended(seq, at);
+        }
         let start = if got_pre && pre[0] != 0 && pre[0] < be[0] { pre[0] } else { be[0] };
         super::hitch::gpu_batch(queue, seq, start, be[1], shaders.len() as u32, batch_key(shaders), || {
             // Its leading commands and its other operations (copies, fills,
@@ -17414,6 +17484,9 @@ pub fn reset_shader_profile() {
     for c in super::gpures::RUN_CENSUS.iter().chain(super::gpures::RUN_CENSUS_OWNER.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
+    for m in &PS_ROLES {
+        m.lock().clear();
+    }
     for c in DRAW_STEPS.iter().flatten().chain(DRAW_STEPS_GPU.iter().flatten()).chain(HAZARD_STEPS.iter().flatten()).chain(CS_STEPS.iter().flatten()).chain(COPY_STEPS.iter().flatten()).chain(DRAW_STEPS_FIRST.iter().flatten()).chain(CS_STEPS_FIRST.iter().flatten()).chain(SYNC_STEPS.iter()).chain(WAIT_NS.iter()).chain(BIND_STEPS_BY.iter().flatten()).chain(PRE_STEPS_BY.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
@@ -17427,6 +17500,7 @@ pub fn reset_shader_profile() {
     PRE_NS.store(0, Ordering::Relaxed);
     BATCH_NS.store(0, Ordering::Relaxed);
     IDLE.lock().1 = None;
+    super::feedwait::reset(super::FRAMES.load(Ordering::Relaxed) as u64);
     IDLE_KINDS.lock().1 = [[0; 2]; 4];
     *IDLE_LEADS.lock() = Default::default();
     *IDLE_WAITS.lock() = Default::default();

@@ -26,6 +26,7 @@ pub mod drawring;
 pub mod frameprobe;
 pub mod slotcensus;
 pub mod hitch;
+pub mod feedwait;
 pub mod runprobe;
 pub mod smalltrack;
 /// Run-time switches for A/B measurements within one run (`tune <name>
