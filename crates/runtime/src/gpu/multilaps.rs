@@ -5,7 +5,8 @@
 use super::exec::{draw::draw_sig, DRAW_STEP_NAMES};
 use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -33,6 +34,10 @@ struct Pair {
     places: [Place; 2],
     compared: u64,
     differ: [u64; 4],
+    /// The compared packets' following draws, per stage (vertex, pixel): [draws, those whose every
+    /// read an earlier draw of the packet made, those with an earlier one's descriptors and
+    /// images, ranges read, of them read before in the packet, words read, of them read before].
+    again: [[u64; 7]; 2],
 }
 
 struct Now {
@@ -42,6 +47,8 @@ struct Now {
     progs: (u64, u64),
     draws: u64,
     got: Pair,
+    /// Ranges read and resources met in this packet (compared packets), per stage.
+    seen: [(HashSet<(u64, u64)>, HashSet<u64>); 2],
 }
 
 thread_local! {
@@ -56,7 +63,7 @@ static PAIRS: Mutex<Option<HashMap<(u64, u64), Pair>>> = Mutex::new(None);
 pub(super) fn begin(progs: (u64, u64)) {
     if super::exec::laps() {
         let compare = PACKETS.fetch_add(1, Relaxed) % 8 == 7;
-        NOW.with(|n| *n.borrow_mut() = Some(Now { begun: Instant::now(), compare, sig: None, progs, draws: 0, got: Pair::default() }));
+        NOW.with(|n| *n.borrow_mut() = Some(Now { begun: Instant::now(), compare, sig: None, progs, draws: 0, got: Pair::default(), seen: Default::default() }));
     }
 }
 
@@ -100,6 +107,36 @@ pub(super) fn prepared(vs: &super::shaders::Prepared, ps: Option<&super::shaders
                 let k = if sig[3] != last[3] { 3 } else if sig[2] != last[2] { 2 } else { (sig[4] != last[4]) as usize };
                 n.got.differ[k] += 1;
             }
+            for (k, p) in [Some(vs), ps].into_iter().enumerate() {
+                let Some(p) = p else { continue };
+                let (ranges, sets) = &mut n.seen[k];
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for r in p.found.resources.iter() {
+                    match r {
+                        super::shaders::Resolved::Buffer(v) => v.hash(&mut h),
+                        super::shaders::Resolved::Global(a, n) => (a, n).hash(&mut h),
+                        super::shaders::Resolved::Image(t) => t.hash(&mut h),
+                        super::shaders::Resolved::ImageTable(e) => e.hash(&mut h),
+                        super::shaders::Resolved::Sampler(s) => s.hash(&mut h),
+                    }
+                }
+                let met = !sets.insert(h.finish());
+                let (mut old, mut words, mut old_words) = (0, 0, 0);
+                for &(a, b) in p.found.reads.iter() {
+                    words += b / 4;
+                    if ranges.contains(&(a, b)) {
+                        old += 1;
+                        old_words += b / 4;
+                    }
+                }
+                ranges.extend(p.found.reads.iter().copied());
+                if n.draws > 0 {
+                    let all = p.found.reads.len() as u64;
+                    for (a, b) in n.got.again[k].iter_mut().zip([1, (old == all) as u64, met as u64, all, old, words, old_words]) {
+                        *a += b;
+                    }
+                }
+            }
         }
     });
 }
@@ -112,6 +149,9 @@ pub(super) fn end() {
     if n.compare {
         p.compared += 1;
         for (a, b) in p.differ.iter_mut().zip(n.got.differ) {
+            *a += b;
+        }
+        for (a, b) in p.again.iter_mut().flatten().zip(n.got.again.iter().flatten()) {
             *a += b;
         }
         return;
@@ -148,6 +188,17 @@ fn place(p: &Place) -> String {
     format!("{:.1} us ({} draws, {} opened a batch, {} buffer-delta): {}", p.wall as f64 / n, p.draws, p.opened, p.delta, list.join(", "))
 }
 
+fn again(a: &[[u64; 7]; 2]) -> String {
+    let part = |name: &str, v: &[u64; 7]| {
+        let pc = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
+        format!(
+            "; {name}: every read made before in the packet {:.0} %, resources met before in it {:.0} %, ranges read before {:.0} % of {:.1} a draw, words {:.0} % of {:.0}",
+            pc(v[1], v[0]), pc(v[2], v[0]), pc(v[4], v[3]), v[3] as f64 / v[0].max(1) as f64, pc(v[6], v[5]), v[5] as f64 / v[0].max(1) as f64
+        )
+    };
+    part("vertex", &a[0]) + &part("pixel", &a[1])
+}
+
 /// Status part.
 pub(super) fn line() -> String {
     let g = PAIRS.lock();
@@ -162,6 +213,9 @@ pub(super) fn line() -> String {
         for (a, b) in all.differ.iter_mut().zip(p.differ) {
             *a += b;
         }
+        for (a, b) in all.again.iter_mut().flatten().zip(p.again.iter().flatten()) {
+            *a += b;
+        }
         for (a, b) in all.places.iter_mut().zip(p.places) {
             (a.draws, a.wall, a.opened, a.delta) = (a.draws + b.draws, a.wall + b.wall, a.opened + b.opened, a.delta + b.delta);
             for (a, b) in a.steps.iter_mut().zip(b.steps) {
@@ -171,9 +225,9 @@ pub(super) fn line() -> String {
     }
     let show = |p: &Pair| {
         format!(
-            "{:.1} packets/flip of {:.1} draws, {:.2} ms/flip, a packet's own part {:.1} us; first draw {}; following draws {}; following draws against the one before ({} packets compared): the same {}, user data only {}, buffers {}, images {}",
+            "{:.1} packets/flip of {:.1} draws, {:.2} ms/flip, a packet's own part {:.1} us; first draw {}; following draws {}; following draws against the one before ({} packets compared): the same {}, user data only {}, buffers {}, images {}{}",
             p.packets as f64 / flips, (p.places[0].draws + p.places[1].draws) as f64 / p.packets.max(1) as f64, wall(p) as f64 / flips / 1e6, p.own as f64 / p.packets.max(1) as f64 / 1e3,
-            place(&p.places[0]), place(&p.places[1]), p.compared, p.differ[0], p.differ[1], p.differ[2], p.differ[3]
+            place(&p.places[0]), place(&p.places[1]), p.compared, p.differ[0], p.differ[1], p.differ[2], p.differ[3], again(&p.again)
         )
     };
     let mut v: Vec<_> = m.iter().collect();
