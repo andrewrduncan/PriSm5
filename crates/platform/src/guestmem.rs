@@ -421,26 +421,59 @@ pub fn bump_generation(start: u64, end: u64) -> u64 {
     generation
 }
 
-/// Whether a mapping change after generation `since`, up to `now` (read before the caller looked
-/// at the mappings), touched any of `ranges` (address, length): true also when the ring no longer
-/// holds every change since `since` (`tune map_range`: a cache entry kept by range).
-pub fn touched_since(since: u64, now: u64, ranges: impl Iterator<Item = (u64, u64)> + Clone) -> bool {
+/// What the mapping changes after a generation did to a set of ranges (`touched_since`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Touch {
+    /// None of them touched it.
+    No,
+    /// One did.
+    Yes,
+    /// The ring no longer holds every change since: not known.
+    Overrun,
+}
+
+/// What the mapping changes after generation `since`, up to `now` (read before the caller looked
+/// at the mappings), did to `ranges`: [start, end) pairs sorted by start and not overlapping,
+/// within `enclosing` (`tune map_range`: a cache entry kept by range). Per change one comparison
+/// with the enclosing range, then a binary search.
+pub fn touched_since(since: u64, now: u64, enclosing: (u64, u64), ranges: &[(u64, u64)]) -> Touch {
     if since >= now {
-        return false;
+        return Touch::No;
     }
     let c = CHANGES.read();
     if c.front().is_none_or(|&(g, _, _)| g > since + 1) {
-        return true;
+        return Touch::Overrun;
     }
     for &(g, s, e) in c.iter().rev() {
         if g <= since {
             break;
         }
-        if g <= now && ranges.clone().any(|(a, n)| a < e && s < a.saturating_add(n)) {
-            return true;
+        if g > now || e <= enclosing.0 || enclosing.1 <= s {
+            continue;
+        }
+        // (The first range ending after the change's start: it or none overlaps.)
+        let i = ranges.partition_point(|r| r.1 <= s);
+        if ranges.get(i).is_some_and(|r| r.0 < e) {
+            return Touch::Yes;
         }
     }
-    false
+    Touch::No
+}
+
+/// `ranges` (address, length) as `touched_since` takes them: sorted, merged, [start, end); and
+/// their enclosing range.
+pub fn merged_ranges(ranges: impl Iterator<Item = (u64, u64)>) -> ((u64, u64), Vec<(u64, u64)>) {
+    let mut v: Vec<(u64, u64)> = ranges.filter(|r| r.1 > 0).map(|(a, n)| (a, a.saturating_add(n))).collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    let enclosing = (out.first().map_or(0, |r| r.0), out.last().map_or(0, |r| r.1));
+    (enclosing, out)
 }
 
 /// Brings a thread's cached runs from generation `from` to `to`: drops the

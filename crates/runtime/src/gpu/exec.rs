@@ -22302,9 +22302,16 @@ impl Exec {
             if keyed {
                 super::maprange::asked(super::maprange::PLACE);
             }
+            // (At switch 0 an untouched entry's stamp still moves on: the counters' shadow.)
             let (lo, hi) = (base & !(4096 - 1), base.saturating_add(size).next_multiple_of(4096));
-            let same = keyed && super::maprange::holds(super::maprange::PLACE, m.map_gen, map_gen, std::iter::once((lo, hi - lo)));
-            let _miss = (keyed && !same).then(|| super::maprange::MissTimer::new(super::maprange::PLACE));
+            let verdict = keyed.then(|| super::maprange::judge_one(super::maprange::PLACE, m.map_gen, map_gen, lo, hi - lo));
+            if let (Some(v), Some(k)) = (verdict, found) {
+                if v.restamps() {
+                    self.place_memo[k].map_gen = map_gen;
+                }
+            }
+            let same = verdict.is_some_and(|v| v.keeps());
+            let _miss = verdict.and_then(|v| super::maprange::MissTimer::new(super::maprange::PLACE, v));
             let gens_ok = m.gens.is_none() || m.gens == memo_gens(base, size);
             if same && !gens_ok {
                 MEMO_GEN_MISS[0].fetch_add(1, Ordering::Relaxed);
@@ -22323,9 +22330,6 @@ impl Exec {
                 }
                 self.fe2_memo_answer(base, size, written, want);
                 place_memo_count(0);
-                if let Some(k) = found {
-                    self.place_memo[k].map_gen = map_gen;
-                }
                 if watch_range().is_some() {
                     watch_place(base, size, 0, true, String::new());
                 }

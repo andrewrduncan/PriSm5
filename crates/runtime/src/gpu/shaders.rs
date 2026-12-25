@@ -2375,8 +2375,11 @@ pub struct Prepared {
     /// preparation made ahead of execution is checked against them).
     pub map_gen: u64,
     /// `tune map_range`: the mapping generation at which no change since `map_gen` had touched
-    /// what it read or could not read (`prep_maps_hold`); 0: none.
+    /// what it read or could not read (`prep_maps_judge`); 0: none.
     pub range_gen: std::sync::atomic::AtomicU64,
+    /// What it read and could not read, merged for `mem::touched_since` (made at the first
+    /// question; shared by its copies).
+    pub merged: Arc<std::sync::OnceLock<((u64, u64), Vec<(u64, u64)>)>>,
     pub images_gen: u64,
     /// Image resources that depth-comparison instructions sample (bit per
     /// resource index) and whether each was a depth view (the only part of a
@@ -2402,6 +2405,7 @@ impl Clone for Prepared {
             user: self.user,
             map_gen: self.map_gen,
             range_gen: std::sync::atomic::AtomicU64::new(self.range_gen.load(std::sync::atomic::Ordering::Relaxed)),
+            merged: self.merged.clone(),
             images_gen: self.images_gen,
             cmp_images: self.cmp_images,
             cmp_depth: self.cmp_depth,
@@ -2950,26 +2954,36 @@ impl DrawPayload {
     }
 }
 
-/// Whether the mappings `p` was prepared under still hold for it at generation `now` (read before
-/// anything is looked at): the same generation, or (`tune map_range`) no change since touched
-/// what it read, what it could not read, nor `extra`. Confirmed so, it is stamped with `now`.
-/// Cache `k` counted (`maprange`).
-pub fn prep_maps_hold(p: &Prepared, k: usize, now: u64, extra: &[(u64, u64)]) -> bool {
+/// What became of the mappings `p` was prepared under at generation `now` (read before anything
+/// is looked at), for cache `k` (`maprange`): the same generation, or whether a change since
+/// touched what it read, what it could not read, or `extra`. Untouched, it is stamped with `now`
+/// (also with the switch off: the counters' shadow); it holds per `Verdict::keeps`.
+pub fn prep_maps_judge(p: &Prepared, k: usize, now: u64, extra: &[(u64, u64)]) -> super::maprange::Verdict {
     use super::maprange as mr;
     mr::asked(k);
     let since = p.map_gen.max(p.range_gen.load(std::sync::atomic::Ordering::Relaxed));
-    let ok = mr::holds(k, since, now, p.unread.iter().chain(p.reads.iter()).chain(extra.iter()).copied());
-    if ok && since != now {
+    if since == now {
+        return mr::Verdict::Same;
+    }
+    let (enc, ranges) = p.merged.get_or_init(|| crate::mem::merged_ranges(p.unread.iter().chain(p.reads.iter()).copied()));
+    let v = if extra.is_empty() {
+        mr::judge(k, since, now, *enc, ranges)
+    } else {
+        let (e, r) = crate::mem::merged_ranges(p.unread.iter().chain(p.reads.iter()).chain(extra.iter()).copied());
+        mr::judge(k, since, now, e, &r)
+    };
+    if v.restamps() {
         p.range_gen.store(now, std::sync::atomic::Ordering::Relaxed);
     }
-    ok
+    v
 }
 
 fn compare_words(p: &Prepared, forward: bool) -> bool {
     // (`tune map_range`: after a mapping change that touched none of its ranges, as before it.)
     let now = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let checked = !prep_maps_hold(p, super::maprange::WORDS, now, &[]);
-    let _miss = checked.then(|| super::maprange::MissTimer::new(super::maprange::WORDS));
+    let verdict = prep_maps_judge(p, super::maprange::WORDS, now, &[]);
+    let checked = !verdict.keeps();
+    let _miss = super::maprange::MissTimer::new(super::maprange::WORDS, verdict);
     if checked && p.unread.iter().any(|&(a, n)| super::cp::guest_readable(a, n)) {
         return false;
     }
@@ -9504,6 +9518,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         user: UserData::new(user),
         map_gen,
         range_gen: std::sync::atomic::AtomicU64::new(0),
+        merged: Default::default(),
         images_gen,
         cmp_images,
         cmp_depth,

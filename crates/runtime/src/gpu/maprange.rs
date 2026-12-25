@@ -24,9 +24,11 @@ pub const WORDS: usize = 3;
 pub const LAST_DRAW: usize = 4;
 const NAMES: [&str; 5] = ["mapped lengths", "mapped behind", "placements", "reused preparations' words", "last draw's preparation"];
 
-/// Per cache: [asked, generation changed since the entry, of those a change touched its ranges,
-/// ns spent on misses for a changed generation (sampled 1 in `SAMPLE`, scaled)].
-static C: [[AtomicU64; 4]; 5] = [const { [const { AtomicU64::new(0) }; 4] }; 5];
+/// Per cache: [asked, past the equality test (generation changed since the entry), ring run
+/// over, range touched, untouched, ns of those questions, ns of misses with the range untouched
+/// (what the switch saves), ns of other misses for a changed generation]; ns sampled 1 in
+/// `SAMPLE`, scaled.
+static C: [[AtomicU64; 8]; 5] = [const { [const { AtomicU64::new(0) }; 8] }; 5];
 const SAMPLE: u64 = 16;
 
 pub fn on() -> bool {
@@ -39,46 +41,76 @@ pub fn asked(k: usize) {
     C[k][0].fetch_add(1, Relaxed);
 }
 
-/// Whether cache `k`'s entry made or confirmed at generation `since` holds at `now`: the same
-/// generation, or (switch on) no change since touched `ranges` (address, length). Counted.
-pub fn holds(k: usize, since: u64, now: u64, ranges: impl Iterator<Item = (u64, u64)> + Clone) -> bool {
+/// What became of an entry's mappings (`judge`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// Made or confirmed at this generation.
+    Same,
+    /// Changes since, none over its ranges.
+    Untouched,
+    Touched,
+    /// Changes since, more than the ring keeps.
+    Overrun,
+}
+
+impl Verdict {
+    /// Whether the entry may be used: the same generation; untouched only with the switch.
+    pub fn keeps(self) -> bool {
+        self == Verdict::Same || (self == Verdict::Untouched && on())
+    }
+
+    /// Whether its stamp moves on to `now` (also with the switch off: the counters' shadow).
+    pub fn restamps(self) -> bool {
+        self == Verdict::Untouched
+    }
+}
+
+/// Cache `k`'s entry made or confirmed at generation `since`, asked at `now`: its ranges
+/// (`mem::merged_ranges`: enclosing, sorted and merged). Counted, the question timed.
+pub fn judge(k: usize, since: u64, now: u64, enclosing: (u64, u64), ranges: &[(u64, u64)]) -> Verdict {
     if since == now {
-        return true;
+        return Verdict::Same;
     }
-    C[k][1].fetch_add(1, Relaxed);
-    let touched = crate::mem::touched_since(since, now, ranges);
-    if touched {
-        C[k][2].fetch_add(1, Relaxed);
-    }
-    !touched && on()
-}
-
-/// A miss of cache `k` for a changed generation begins: timed one in `SAMPLE`.
-#[inline]
-pub fn miss_begin(k: usize) -> Option<std::time::Instant> {
-    (C[k][1].load(Relaxed) % SAMPLE == 0).then(std::time::Instant::now)
-}
-
-/// A miss timed by `miss_begin` ended.
-#[inline]
-pub fn miss_end(k: usize, t: Option<std::time::Instant>) {
+    let n = C[k][1].fetch_add(1, Relaxed);
+    let t = (n % SAMPLE == 0).then(std::time::Instant::now);
+    let v = match crate::mem::touched_since(since, now, enclosing, ranges) {
+        crate::mem::Touch::No => Verdict::Untouched,
+        crate::mem::Touch::Yes => Verdict::Touched,
+        crate::mem::Touch::Overrun => Verdict::Overrun,
+    };
     if let Some(t) = t {
-        C[k][3].fetch_add(t.elapsed().as_nanos() as u64 * SAMPLE, Relaxed);
+        C[k][5].fetch_add(t.elapsed().as_nanos() as u64 * SAMPLE, Relaxed);
     }
+    C[k][match v {
+        Verdict::Overrun => 2,
+        Verdict::Touched => 3,
+        _ => 4,
+    }]
+    .fetch_add(1, Relaxed);
+    v
 }
 
-/// A miss of cache `k` for a changed generation, timed (sampled) until it is dropped.
-pub struct MissTimer(usize, Option<std::time::Instant>);
+/// `judge` for one range [a, a + n).
+pub fn judge_one(k: usize, since: u64, now: u64, a: u64, n: u64) -> Verdict {
+    let r = (a, a.saturating_add(n));
+    judge(k, since, now, r, &[r])
+}
+
+/// A miss of cache `k` after verdict `v`, timed (sampled) until it is dropped.
+pub struct MissTimer(usize, Verdict, Option<std::time::Instant>);
 
 impl MissTimer {
-    pub fn new(k: usize) -> MissTimer {
-        MissTimer(k, miss_begin(k))
+    /// None unless `v` is a changed generation's.
+    pub fn new(k: usize, v: Verdict) -> Option<MissTimer> {
+        (v != Verdict::Same).then(|| MissTimer(k, v, (C[k][1].load(Relaxed) % SAMPLE == 0).then(std::time::Instant::now)))
     }
 }
 
 impl Drop for MissTimer {
     fn drop(&mut self) {
-        miss_end(self.0, self.1.take());
+        if let Some(t) = self.2.take() {
+            C[self.0][if self.1 == Verdict::Untouched { 6 } else { 7 }].fetch_add(t.elapsed().as_nanos() as u64 * SAMPLE, Relaxed);
+        }
     }
 }
 
@@ -88,8 +120,19 @@ pub fn part(flips: u64) -> String {
     let rows: Vec<String> = (0..5)
         .filter(|&k| C[k][0].load(Relaxed) > 0)
         .map(|k| {
-            let c: [u64; 4] = std::array::from_fn(|i| C[k][i].load(Relaxed));
-            format!("{} asked {:.0}, generation changed {:.1}, range touched {:.1}, {:.3} ms on misses", NAMES[k], c[0] as f64 / f, c[1] as f64 / f, c[2] as f64 / f, c[3] as f64 / 1e6 / f)
+            let c: [u64; 8] = std::array::from_fn(|i| C[k][i].load(Relaxed));
+            format!(
+                "{} asked {:.0}, past the equality test {:.1} (ring run over {:.1}, range touched {:.1}, untouched {:.1}; the questions {:.3} ms), ms on misses: untouched {:.3}, others {:.3}",
+                NAMES[k],
+                c[0] as f64 / f,
+                c[1] as f64 / f,
+                c[2] as f64 / f,
+                c[3] as f64 / f,
+                c[4] as f64 / f,
+                c[5] as f64 / 1e6 / f,
+                c[6] as f64 / 1e6 / f,
+                c[7] as f64 / 1e6 / f
+            )
         })
         .collect();
     if rows.is_empty() {
@@ -101,47 +144,69 @@ pub fn part(flips: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::Touch;
 
-    /// The ring's answer, by range: beside it kept; in it, at its edge, unmapped and mapped again
-    /// at the same address: touched; the ring run over: touched.
+    fn one(a: u64, n: u64) -> ((u64, u64), Vec<(u64, u64)>) {
+        crate::mem::merged_ranges(std::iter::once((a, n)))
+    }
+
+    /// The ring's answer, by range: beside it untouched; over its first page, unmapped and mapped
+    /// again inside it: touched; a change after `now` not yet; the ring run over: its own answer.
     #[test]
     fn a_change_counts_only_where_it_touches() {
         // (Addresses of its own: other tests note changes meanwhile.)
         let a = 0x7F66_0000_0000u64;
-        let r = [(a + 0x10_0000, 0x1_0000u64)];
+        let (e, r) = one(a + 0x10_0000, 0x1_0000);
         let g0 = crate::mem::note_change_for_test(a, a + 0x1000);
         let g1 = crate::mem::note_change_for_test(a + 0x11_0000, a + 0x12_0000);
-        assert!(!crate::mem::touched_since(g0, g1, r.iter().copied()), "beside it, right after its end");
+        assert_eq!(crate::mem::touched_since(g0, g1, e, &r), Touch::No, "beside it, right after its end");
         let g2 = crate::mem::note_change_for_test(a + 0xF_0000, a + 0x10_1000);
-        assert!(crate::mem::touched_since(g1, g2, r.iter().copied()), "over its first page");
-        assert!(!crate::mem::touched_since(g2, g2, r.iter().copied()), "nothing since");
-        let g3 = crate::mem::note_change_for_test(a + 0x10_8000, a + 0x10_9000);
+        assert_eq!(crate::mem::touched_since(g1, g2, e, &r), Touch::Yes, "over its first page");
+        assert_eq!(crate::mem::touched_since(g2, g2, e, &r), Touch::No, "nothing since");
+        crate::mem::note_change_for_test(a + 0x10_8000, a + 0x10_9000);
         let g4 = crate::mem::note_change_for_test(a + 0x10_8000, a + 0x10_9000);
-        assert!(crate::mem::touched_since(g2, g4, r.iter().copied()), "unmapped and mapped again inside it");
-        assert!(g3 < g4);
-        // A change after `now` (read before the look) is the next question's.
+        assert_eq!(crate::mem::touched_since(g2, g4, e, &r), Touch::Yes, "unmapped and mapped again inside it");
         let g5 = crate::mem::note_change_for_test(a + 0x20_0000, a + 0x20_1000);
         let g6 = crate::mem::note_change_for_test(a + 0x10_0000, a + 0x10_1000);
-        assert!(!crate::mem::touched_since(g4, g5, r.iter().copied()), "the touching change came after now");
-        assert!(crate::mem::touched_since(g4, g6, r.iter().copied()));
-        // More changes than the ring keeps: unknown, so touched.
-        let mut g = g5;
+        assert_eq!(crate::mem::touched_since(g4, g5, e, &r), Touch::No, "the touching change came after now");
+        assert_eq!(crate::mem::touched_since(g4, g6, e, &r), Touch::Yes);
+        let mut g = g6;
         for i in 0..::platform::guestmem::CHANGES_KEEP as u64 + 1 {
             g = crate::mem::note_change_for_test(a + 0x100_0000 + i * 0x1000, a + 0x100_1000 + i * 0x1000);
         }
-        assert!(crate::mem::touched_since(g5, g, r.iter().copied()), "ring run over");
+        assert_eq!(crate::mem::touched_since(g6, g, e, &r), Touch::Overrun, "ring run over");
     }
 
-    /// Off, a changed generation misses whatever the ranges; counted either way.
+    /// Many ranges: merged and sorted; a change in a gap between two of them, inside the enclosing
+    /// range, touches none; one over the second does.
     #[test]
-    fn off_it_misses_at_any_change_and_counts() {
+    fn ranges_are_merged_and_a_gap_is_untouched() {
+        let a = 0x7F68_0000_0000u64;
+        let (e, r) = crate::mem::merged_ranges([(a + 0x9000, 0x1000), (a, 0x2000), (a + 0x1800, 0x1000), (a + 0x5000, 0)].into_iter());
+        assert_eq!(r, vec![(a, a + 0x2800), (a + 0x9000, a + 0xA000)]);
+        assert_eq!(e, (a, a + 0xA000));
+        let g0 = crate::mem::note_change_for_test(a + 0x10_0000, a + 0x10_1000);
+        let g1 = crate::mem::note_change_for_test(a + 0x3000, a + 0x9000);
+        assert_eq!(crate::mem::touched_since(g0, g1, e, &r), Touch::No, "in the gap");
+        let g2 = crate::mem::note_change_for_test(a + 0x9FFF, a + 0xB000);
+        assert_eq!(crate::mem::touched_since(g1, g2, e, &r), Touch::Yes, "over the second's last byte");
+    }
+
+    /// The verdicts and what they allow: an untouched entry is used only with the switch, but its
+    /// stamp moves on either way; a run-over ring is its own verdict.
+    #[test]
+    fn verdicts_keep_and_restamp() {
         let a = 0x7F67_0000_0000u64;
         let g0 = crate::mem::note_change_for_test(a, a + 0x1000);
         let g1 = crate::mem::note_change_for_test(a + 0x5000, a + 0x6000);
-        let before = C[EXTENT][1].load(Relaxed);
-        assert!(holds(EXTENT, g1, g1, std::iter::empty()));
-        assert_eq!(holds(EXTENT, g0, g1, [(a + 0x2000, 0x1000)].into_iter()), on());
-        assert!(!holds(EXTENT, g0, g1, [(a + 0x5800, 0x10)].into_iter()));
-        assert!(C[EXTENT][1].load(Relaxed) >= before + 2);
+        assert_eq!(judge_one(EXTENT, g1, g1, a + 0x5000, 0x10), Verdict::Same);
+        let v = judge_one(EXTENT, g0, g1, a + 0x2000, 0x1000);
+        assert_eq!(v, Verdict::Untouched);
+        assert_eq!(v.keeps(), on());
+        assert!(v.restamps());
+        let t = judge_one(EXTENT, g0, g1, a + 0x5800, 0x10);
+        assert_eq!(t, Verdict::Touched);
+        assert!(!t.keeps() && !t.restamps());
+        assert!(Verdict::Same.keeps() && !Verdict::Overrun.keeps());
     }
 }

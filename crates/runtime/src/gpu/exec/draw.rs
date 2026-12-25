@@ -359,7 +359,7 @@ impl DrawStageCache {
                 return None;
             }
             let extra = payload.as_ref().map_or(&[][..], |d| d.ranges());
-            if !shaders::prep_maps_hold(p, crate::gpu::maprange::LAST_DRAW, crate::mem::MAP_GEN.load(Ordering::Acquire), extra) || !shaders::depth_views_hold(p) {
+            if !shaders::prep_maps_judge(p, crate::gpu::maprange::LAST_DRAW, crate::mem::MAP_GEN.load(Ordering::Acquire), extra).keeps() || !shaders::depth_views_hold(p) {
                 return None;
             }
             if let Some(payload) = payload {

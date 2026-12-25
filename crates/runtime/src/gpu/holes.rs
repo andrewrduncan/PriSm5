@@ -155,29 +155,32 @@ pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
     use super::maprange as mr;
     mr::asked(mr::EXTENT);
     // (Some(None): kept, but made at another mapping generation that touched its range.)
+    // (Some(v) with the verdict: a kept entry; at switch 0 an untouched one still moves its stamp
+    // on, so that the counters follow what the switch would see.)
     let kept = EXTENT.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation.1 {
             return None;
         }
         let e = c.1.get_mut(&(base, size))?;
-        if mr::holds(mr::EXTENT, e.1, generation.0, std::iter::once((base, size))) {
+        let v = mr::judge_one(mr::EXTENT, e.1, generation.0, base, size);
+        if v.restamps() {
             e.1 = generation.0;
-            return Some(Some(e.0));
         }
-        Some(None)
+        Some((v, e.0))
     });
-    if let Some(Some(v)) = kept {
-        return v;
+    if let Some((v, n)) = kept {
+        if v.keeps() {
+            return n;
+        }
     }
-    let t = kept.and_then(|_| mr::miss_begin(mr::EXTENT));
+    let _miss = kept.and_then(|(v, _)| mr::MissTimer::new(mr::EXTENT, v));
     use crate::mem::VmaKind;
     let st = crate::mem::mapping_read();
     let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
     let first = st.find(base).map(usable);
     let n = mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)));
     drop(st);
-    mr::miss_end(mr::EXTENT, t);
     EXTENT.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation.1 || c.1.len() >= 4096 {
@@ -207,17 +210,19 @@ impl Kept {
         if self.view != generation.1 || self.answers.len() >= Self::MAX {
             *self = Kept { view: generation.1, answers: HashMap::new() };
         }
-        let stale = match self.answers.get_mut(&range) {
-            Some(e) if mr::holds(mr::BEHIND, e.1, generation.0, std::iter::once((range.0, range.1.saturating_sub(range.0)))) => {
+        let mut miss = None;
+        if let Some(e) = self.answers.get_mut(&range) {
+            let v = mr::judge_one(mr::BEHIND, e.1, generation.0, range.0, range.1.saturating_sub(range.0));
+            if v.restamps() {
                 e.1 = generation.0;
+            }
+            if v.keeps() {
                 return e.0;
             }
-            Some(_) => true,
-            None => false,
-        };
-        let t = if stale { mr::miss_begin(mr::BEHIND) } else { None };
+            miss = mr::MissTimer::new(mr::BEHIND, v);
+        }
         let v = ask();
-        mr::miss_end(mr::BEHIND, t);
+        drop(miss);
         self.answers.insert(range, (v, generation.0));
         v
     }
