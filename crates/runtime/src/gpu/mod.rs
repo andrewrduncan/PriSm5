@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 260] = [
+    static ALL: [Tunable; 261] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -312,6 +312,7 @@ pub mod tune {
         Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 384, value: AtomicU64::new(UNSET) },
         Tunable { name: "title_order", env: "DS_TITLE_ORDER", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -565,6 +566,15 @@ pub mod tune {
     #[inline]
     pub fn eop_marker() -> bool {
         get(EOP_MARKER) != 0
+    }
+
+    /// A texture table whose offset is a record's word, bounded by a count where the program
+    /// branches, plus a base word (`rdna::analysis::BufLoad::by_branch`: a ring of descriptors
+    /// that moves each frame) binds the entries its records name, each frame anew; 0: learned
+    /// from what the program was seen to read, as before (one release, for pairs).
+    #[inline]
+    pub fn pick_base() -> u64 {
+        get(PICK_BASE)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -857,6 +867,7 @@ pub mod tune {
     const COPY_BLOCKS: usize = 257;
     const COPY_BLOCKS_MIB: usize = 258;
     const TITLE_ORDER: usize = 259;
+    const PICK_BASE: usize = 260;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1420,6 +1431,7 @@ pub mod tune {
         assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
         assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
         assert_eq!(ALL[TITLE_ORDER].name, "title_order");
+        assert_eq!(ALL[PICK_BASE].name, "pick_base");
     }
 
     #[cfg(test)]
