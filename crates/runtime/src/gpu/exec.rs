@@ -15590,10 +15590,11 @@ static BLOCK_PASS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec<u8>) {
     let flip = super::FRAMES.load(Ordering::Relaxed);
     let mut g = BLOCK_PASSES.lock();
-    let new = match g.iter_mut().find(|b| b.base == base) {
-        Some(b) => {
-            let new = b.program != program || b.bytes != bytes;
-            *b = BlockPass { base, bytes, element: element.clone(), program, flip, drawn: false };
+    let at = g.iter().position(|b| b.base == base);
+    let new = match at {
+        Some(i) => {
+            let new = g[i].program != program || g[i].bytes != bytes;
+            g[i] = BlockPass { base, bytes, element: element.clone(), program, flip, drawn: false };
             new
         }
         None if g.len() < 16 => {
