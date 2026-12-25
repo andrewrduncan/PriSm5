@@ -5439,6 +5439,81 @@ pub(super) fn note_fill(a: u64, n: u64, read: bool) {
     g.push_back((a, a + n, std::time::Instant::now(), read));
 }
 
+/// `tune fill_scan` (#42): per 2 MiB block of GPU-readable guest memory, when a pass first found
+/// it filled (pages present: `mincore`) and no import window over it.
+static FILLED_FIRST: parking_lot::Mutex<Option<HashMap<u64, std::time::Instant>>> = parking_lot::Mutex::new(None);
+
+/// `tune fill_scan`: a thread passes over the GPU-readable mappings once a second, measuring
+/// only: the MiB filled and uncovered (what importing them would pin more), their blocks' first
+/// time seen so (`FILLED_FIRST`), the pass's cost. Started once.
+#[cfg(target_os = "linux")]
+pub(super) fn fill_scan_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("gpu-fill-scan".into()).spawn(|| {
+            let mut n = 0u64;
+            let (mut worst_ms, mut most_mib) = (0f64, 0u64);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let t = std::time::Instant::now();
+                let maps: Vec<(u64, u64)> = {
+                    let m = crate::mem::mapping_read();
+                    m.all().filter(|v| v.prot & crate::mem::PROT_GPU_READ != 0 && v.kind != crate::mem::VmaKind::Reserved && v.size > 0).map(|v| (v.start, v.start + v.size)).collect()
+                };
+                let (mut gpu_mib, mut filled_mib, mut blocks) = (0u64, 0u64, 0u64);
+                let mut vec = vec![0u8; 512];
+                let mut found = Vec::new();
+                for (s, e) in maps {
+                    gpu_mib += (e - s) >> 20;
+                    let mut b = s & !((2 << 20) - 1);
+                    while b < e {
+                        let (lo, hi) = (b.max(s), (b + (2 << 20)).min(e));
+                        b += 2 << 20;
+                        if window_of(lo).is_some_and(|w| w.1 >= hi) {
+                            continue;
+                        }
+                        let pages = ((hi - lo) >> 12) as usize;
+                        // SAFETY: a mapped guest range (identity-mapped host memory); mincore only
+                        // reports residency.
+                        let r = unsafe { libc::mincore(lo as *mut libc::c_void, (hi - lo) as usize, vec.as_mut_ptr()) };
+                        if r != 0 {
+                            continue;
+                        }
+                        let present = vec[..pages].iter().filter(|&&x| x & 1 != 0).count() as u64;
+                        if present > 0 {
+                            filled_mib += present * 4096;
+                            blocks += 1;
+                            found.push(lo >> 21);
+                        }
+                    }
+                }
+                filled_mib >>= 20;
+                let now = std::time::Instant::now();
+                {
+                    let mut g = FILLED_FIRST.lock();
+                    let m = g.get_or_insert_with(HashMap::new);
+                    for k in found {
+                        m.entry(k).or_insert(now);
+                    }
+                }
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                worst_ms = worst_ms.max(ms);
+                most_mib = most_mib.max(filled_mib);
+                n += 1;
+                if n <= 3 || n % 10 == 0 {
+                    crate::info!("fill scan: pass {n} at flip {}: GPU-readable mapped {gpu_mib} MiB, filled and no import over them {filled_mib} MiB in {blocks} blocks (most so far {most_mib}); imported now {} MiB; pass {ms:.1} ms (worst {worst_ms:.1})", super::FRAMES.load(Ordering::Relaxed), live_import_mib());
+                }
+            }
+        });
+    });
+}
+
+/// `tune fill_scan`: how long before now the block of `a` was first found filled and uncovered
+/// (None: never found so).
+pub(super) fn filled_since(a: u64) -> Option<std::time::Duration> {
+    FILLED_FIRST.lock().as_ref().and_then(|m| m.get(&(a >> 21)).map(|t| t.elapsed()))
+}
+
 /// The guest memory imported now (listed windows), MiB.
 pub(super) fn live_import_mib() -> u64 {
     spans_read().iter().filter(|s| s.valid).map(|s| s.end - s.start).sum::<u64>() >> 20

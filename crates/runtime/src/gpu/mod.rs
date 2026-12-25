@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 245] = [
+    static ALL: [Tunable; 246] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -297,6 +297,7 @@ pub mod tune {
         Tunable { name: "draw_pairs", env: "DS_DRAW_PAIRS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_reads", env: "DS_DRAW_READS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "miss_reasons", env: "DS_MISS_REASONS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_scan", env: "DS_FILL_SCAN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -813,6 +814,7 @@ pub mod tune {
     const DRAW_PAIRS: usize = 242;
     const DRAW_READS: usize = 243;
     const MISS_REASONS: usize = 244;
+    const FILL_SCAN: usize = 245;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -893,6 +895,14 @@ pub mod tune {
     /// later pass by its 32 MiB. 0: off.
     pub fn miss_reasons() -> bool {
         get(MISS_REASONS) != 0
+    }
+
+    /// Measurement (#42, Linux): a thread passes over the GPU-readable mappings once a second and
+    /// logs the MiB filled (pages present) that no import covers and the pass's cost; page-in
+    /// passes log how long before the miss each missed block was first found so
+    /// (`exec::fill_scan_start`). Imports nothing. 0: off.
+    pub fn fill_scan() -> bool {
+        get(FILL_SCAN) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1244,6 +1254,7 @@ pub mod tune {
         assert_eq!(ALL[DRAW_PAIRS].name, "draw_pairs");
         assert_eq!(ALL[DRAW_READS].name, "draw_reads");
         assert_eq!(ALL[MISS_REASONS].name, "miss_reasons");
+        assert_eq!(ALL[FILL_SCAN].name, "fill_scan");
     }
 
     #[cfg(test)]

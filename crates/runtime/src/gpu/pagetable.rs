@@ -1044,6 +1044,10 @@ const PAGE_IN_MAX: u64 = 32 << 20;
 /// again (a title loading a match, 2026-12-23; 5f3b35b56 on the breadth line). While one pass runs
 /// the slots stay as they are for a later flip.
 pub fn page_in_misses() {
+    #[cfg(target_os = "linux")]
+    if super::tune::fill_scan() {
+        super::exec::fill_scan_start();
+    }
     if misses().0 == 0 {
         return;
     }
@@ -1111,6 +1115,9 @@ fn page_in(addresses: Vec<u64>) {
     let (mut hist, mut kinds, mut left, mut bytes_now) = ([0u32; 4], [0u32; 6], 0u32, 0u64);
     // [filled last by a read, by the card, neither seen]; the reads' ms before this pass.
     let (mut filled, mut read_ms) = ([0u32; 3], Vec::new());
+    // `tune fill_scan`: the missed pages' blocks found filled and uncovered [5 s or more before,
+    // 1-5 s, under 1 s, never].
+    let mut aged = [0u32; 4];
     let n = addresses.len();
     for at in addresses {
         // (What is left is read again, and reported again.)
@@ -1119,6 +1126,14 @@ fn page_in(addresses: Vec<u64>) {
             continue;
         }
         let before = if reasons { super::exec::block_history_of(at) } else { 0 };
+        if super::tune::fill_scan() {
+            aged[match super::exec::filled_since(at).map(|d| d.as_millis()) {
+                Some(ms) if ms >= 5000 => 0,
+                Some(ms) if ms >= 1000 => 1,
+                Some(_) => 2,
+                None => 3,
+            }] += 1;
+        }
         if reasons {
             match super::exec::last_fill(at) {
                 Some((true, ms)) => {
@@ -1144,6 +1159,9 @@ fn page_in(addresses: Vec<u64>) {
             let entry = if what == super::exec::Missed::Window { written_entry(at) } else { None };
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
+    }
+    if super::tune::fill_scan() {
+        crate::info!("page-in: flip {}: {n} missed pages' blocks found filled and uncovered by the scan: 5 s or more before {}, 1-5 s {}, under 1 s {}, never {}", crate::gpu::FRAMES.load(Ordering::Relaxed), aged[0], aged[1], aged[2], aged[3]);
     }
     if reasons {
         read_ms.sort_unstable();
