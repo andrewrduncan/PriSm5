@@ -149,7 +149,7 @@ pub fn count_lookups() {
     let flip = super::FRAMES.load(Ordering::Relaxed);
     if flip % 30 == 0 {
         let v: Vec<u64> = LOOKUPS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-        crate::info!("gpu: guest page table lookups at flip {flip}: {} in all, {} in chunks a slot holds, {} in chunks thrown out of their slot", v[0], v[1], v[2]);
+        crate::info!("gpu: guest page table lookups at flip {flip} (a sample: one page in {}): {} in all, {} in chunks a slot holds, {} in chunks thrown out of their slot", rdna::translate::PT_COUNT_SAMPLE, v[0], v[1], v[2]);
     }
 }
 

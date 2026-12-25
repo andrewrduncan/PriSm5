@@ -2859,6 +2859,48 @@ fn a_written_binding_throws_slots_out_only_up_to_its_mappings_end() {
     assert_eq!(slot_write_range(&plan, 0, &r, b2, 0x1000).1, 0, "nothing mapped: nothing written");
 }
 
+thread_local! {
+    /// Windows a slot placement imported or used this flip (`fe2_place`): (start, end, flip,
+    /// `CACHE_GEN`), by the window's first 2 MiB block. One use a flip keeps a window from being
+    /// trimmed (`note_window_use`); the page table's entries are there from its import on.
+    static WINDOWS_KEPT: std::cell::Cell<[(u64, u64, u64, u64); 32]> = const { std::cell::Cell::new([(0, 0, u64::MAX, 0); 32]) };
+}
+
+/// Whether a window holding guest [base, base+size) was used this flip by a slot placement on
+/// this thread, with nothing remapped since.
+fn window_kept(base: u64, size: u64) -> bool {
+    let (flip, cgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire));
+    let k = ((base >> 21) % 32) as usize;
+    WINDOWS_KEPT.with(|w| {
+        let (st, e, f, g) = w.get()[k];
+        f == flip && g == cgen && st <= base && base + size <= e
+    })
+}
+
+/// Notes window [start, end) as used this flip (`window_kept`).
+fn window_keep(start: u64, end: u64) {
+    let (flip, cgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire));
+    WINDOWS_KEPT.with(|w| {
+        let mut v = w.get();
+        for b in (start >> 21..=(end - 1) >> 21).take(32) {
+            v[(b % 32) as usize] = (start, end, flip, cgen);
+        }
+        w.set(v);
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_is_asked_once_a_flip() {
+    let (a, n) = (0x87e_0000_0000u64, 0x1000);
+    assert!(!window_kept(a, n));
+    window_keep(a - (1 << 20), a + (4 << 20));
+    assert!(window_kept(a, n) && window_kept(a + (3 << 20), n), "inside it, this flip");
+    assert!(!window_kept(a + (4 << 20), n), "beyond it");
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    assert!(!window_kept(a, n), "remapped since");
+}
+
 /// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
 /// imported as well, for the guest page table, and a parallel chunk notes the read.
 fn outside_span_placed(placed: bool, in_span: bool) -> bool {
@@ -21515,8 +21557,13 @@ impl Exec {
             }
             // (Outside the span the guest page table finds memory only where a window is imported:
             // programs that read the slot's memory at computed addresses read it there, as without
-            // slots. A start had a menu's players vanish without it.)
-            let _ = span(base, size);
+            // slots. A start had a menu's players vanish without it.) Once per window and flip
+            // (`window_kept`): ~3 k such placements a flip each asked span() on the PC.
+            if !window_kept(base, size) {
+                if let Some((_, st, e)) = span(base, size) {
+                    window_keep(st, e);
+                }
+            }
         }
         r
     }

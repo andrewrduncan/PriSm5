@@ -792,6 +792,8 @@ pub const PT_MISSES: u64 = 64;
 pub const PT_CHUNK_READS: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
 pub const PT_COUNT_SHIFT: u32 = 26;
 pub const PT_COUNT_CHUNKS: u64 = PT_SPACE >> PT_COUNT_SHIFT;
+/// One page in this many is counted (a power of two): the counts are a sample, times this.
+pub const PT_COUNT_SAMPLE: u64 = 64;
 /// (A power of two.)
 pub const PT_MISS_SLOTS: u64 = 64;
 /// Byte offset into the feedback words of the odd u64 that deals the blocks out to the slots

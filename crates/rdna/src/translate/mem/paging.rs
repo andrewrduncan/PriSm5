@@ -330,8 +330,23 @@ fn follows(tr: &mut T, entry: Word, next: Word) -> R<Word> {
 }
 
 /// Diagnosis ([`crate::translate::pt_count`]): a lookup at guest `a` is counted in its 64 MiB
-/// chunk's feedback word (addresses past the table's space in the last one).
+/// chunk's feedback word (addresses past the table's space in the last one); only for one 4 KiB
+/// page in [`PT_COUNT_SAMPLE`], picked by a hash of its number: counting every lookup made a flip
+/// 450 ms in NBA's menus (all lanes adding to the same few words).
 fn count_lookup(tr: &mut T, pt: Word, a: Word) -> R<()> {
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let twelve = tr.u64c(12);
+    let page = e(tr.b.shift_right_logical(u64t, None, a, twelve))?;
+    let mix = tr.u64c(0x9E37_79B9_7F4A_7C15);
+    let h = e(tr.b.i_mul(u64t, None, page, mix))?;
+    let top = tr.u64c(64 - crate::translate::PT_COUNT_SAMPLE.trailing_zeros() as u64);
+    let h = e(tr.b.shift_right_logical(u64t, None, h, top))?;
+    let z = tr.u64c(0);
+    let picked = e(tr.b.i_equal(b, None, h, z))?;
+    tr.guarded(picked, &mut |tr| count_lookup_now(tr, pt, a))
+}
+
+fn count_lookup_now(tr: &mut T, pt: Word, a: Word) -> R<()> {
     use crate::translate::{PT_CHUNK_READS, PT_COUNT_CHUNKS, PT_COUNT_SHIFT, PT_FEEDBACK};
     let (u, u64t) = (tr.t.u32, tr.t.u64);
     let off = tr.u64c(PT_FEEDBACK);
