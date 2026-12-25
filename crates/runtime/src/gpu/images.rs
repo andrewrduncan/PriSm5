@@ -3832,6 +3832,72 @@ static OUT_USED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const 
 /// How long a move is watched for `OUT_USED_AGAIN`.
 const OUT_WATCH_MS: u64 = 10_000;
 
+/// `tune vram_order`: an image in system memory that every flip uses changes places with one in
+/// video memory of at least its size, unused for `MoveOut::AGE` flips. That one moves out first
+/// (`Leaves`); once its memory is free (`LEAVES_AFTER` flips on, and the batches submitted till
+/// then done) the other moves in (`Comes`), under pressure too: it takes no more than was freed.
+/// If other work took the room meanwhile, the exchange ends there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Exchange {
+    None,
+    Leaves { cold: ImageKey, hot: ImageKey, since: u64 },
+    Comes { hot: ImageKey, since: u64 },
+}
+static EXCHANGE: parking_lot::Mutex<Exchange> = parking_lot::Mutex::new(Exchange::None);
+static EXCHANGE_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One exchange begun at most this often.
+const EXCHANGE_EVERY_MS: u64 = 250;
+/// Flips an exchange waits for its next step before it is given up.
+const EXCHANGE_FLIPS: u64 = 60;
+/// Looks in a row (`look_at_order`, every `EVICT_CHECK_MS`) that must find an image used in the
+/// last flip before it counts as one every flip uses.
+const HOT_LOOKS: u32 = 3;
+/// An image that came in stays at least this long.
+const BROUGHT_STAYS_MS: u64 = 10_000;
+/// How long after it came in a move out again is counted.
+const BROUGHT_WATCH_MS: u64 = 30_000;
+/// Flips without a use after which a GPU-written image leaves before any texture is dropped.
+const LONG_UNUSED: u64 = 600;
+/// How long a texture made again within the first of `AGAIN_SECS` goes last.
+const CAME_BACK_SECS: u64 = 60;
+/// Exchanges: [begun, the hot image came in, its bytes, given up for want of the room or of a
+/// quiet moment, came in and unused again `BROUGHT_STAYS_MS` later, moved out again within
+/// `BROUGHT_WATCH_MS`].
+static EXCHANGED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Checks at which long unused images stood in for textures, bytes of textures so spared, drops
+/// of textures although they came back lately.
+static SPARED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Of the images to come in (key, bytes) and those that may leave (key, bytes, last use) the pair
+/// to exchange: the largest that comes in for which one of its size up to twice that may leave,
+/// of those the longest unused.
+fn exchange_pick<K: Copy>(hot: &[(K, u64)], cold: &[(K, u64, u64)]) -> Option<(K, K)> {
+    let mut hot = hot.to_vec();
+    hot.sort_unstable_by_key(|h| std::cmp::Reverse(h.1));
+    hot.iter().find_map(|&(h, need)| cold.iter().filter(|c| c.1 >= need && c.1 <= 2 * need).min_by_key(|c| c.2).map(|c| (h, c.0)))
+}
+
+/// Bytes the textures needn't give of `want`: the `cold` ones of long unused GPU-written images,
+/// which move out instead. None when the last check counted on them (`counted`) and none has
+/// moved since (`moved`): something holds them, and room is needed.
+fn spare_textures(want: u64, cold: u64, counted: bool, moved: bool) -> u64 {
+    if counted && !moved { 0 } else { want.min(cold) }
+}
+
+/// Status line of `tune vram_order`.
+fn vram_order_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let e = [0, 1, 2, 3, 4, 5].map(|k| EXCHANGED[k].load(Relaxed));
+    let s = [0, 1, 2].map(|k| SPARED[k].load(Relaxed));
+    if !super::tune::vram_order() && e[0] == 0 && s[0] == 0 {
+        return String::new();
+    }
+    format!(
+        "    memory order (`tune vram_order` {}): exchanges begun {}, came in {} ({} MiB), given up {}; of those in, unused again after 10 s {}, moved out again within 30 s {}; checks where long unused images left instead of textures {} ({} MiB spared), textures dropped again although back lately {}\n",
+        super::tune::vram_order() as u32, e[0], e[1], e[2] >> 20, e[3], e[4], e[5], s[0], s[1] >> 20, s[2]
+    )
+}
+
 /// What becomes of an image moved out `age` ms ago, its last use then `was` and now `now`:
 /// Some(class of `OUT_USED_AGAIN`) if it was used again, None if not.
 fn used_again(age: u64, was: u64, now: u64) -> Option<usize> {
@@ -4669,7 +4735,13 @@ pub fn wants_move_out() -> bool {
         let gone = left_by(&mut LEAVING.lock(), super::FRAMES.load(Relaxed));
         super::exec::bury_images(gone);
     }
-    if MOVE_OUT_WANT.load(Relaxed) == 0 || pressure_clock_ms() < MOVE_OUT_NEXT_MS.load(Relaxed) {
+    if pressure_clock_ms() < MOVE_OUT_NEXT_MS.load(Relaxed) {
+        return false;
+    }
+    if matches!(*EXCHANGE.lock(), Exchange::Leaves { .. }) {
+        return true;
+    }
+    if MOVE_OUT_WANT.load(Relaxed) == 0 {
         return false;
     }
     let found = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.written_to_move_out(super::FRAMES.load(Relaxed), &Default::default()).is_some()));
@@ -4696,6 +4768,21 @@ fn move_out_round() {
     MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 50, Relaxed);
     let mut g = IMAGES.lock();
     let Some(im) = g.as_mut() else { return };
+    let now = *EXCHANGE.lock();
+    if let Exchange::Leaves { cold, hot, since } = now {
+        let frame = super::FRAMES.load(Relaxed);
+        let may = im.map.get(&cold).is_some_and(|i| im.may_move_out(&cold, i, frame) && hal::system_can_take(i.bytes));
+        let went = may && matches!(im.move_image(cold, true), Ok(true));
+        *EXCHANGE.lock() = if went {
+            Exchange::Comes { hot, since: frame }
+        } else if may && frame.saturating_sub(since) < EXCHANGE_FLIPS {
+            now // (A batch was open: again as `move_image` has set.)
+        } else {
+            EXCHANGED[3].fetch_add(1, Relaxed);
+            Exchange::None
+        };
+        return;
+    }
     let mut all = 0;
     let mut wait = 1000;
     // (One that can't move this round is passed over, not the end of the round: the others
@@ -4748,6 +4835,22 @@ fn move_out_pick<K: Copy + Eq + std::hash::Hash>(c: impl Iterator<Item = (K, boo
 #[cfg(test)]
 mod move_out_tests {
     use super::*;
+
+    #[test]
+    fn an_exchange_takes_the_largest_in_for_one_of_its_size_long_unused() {
+        let cold = [('a', 40u64, 5u64), ('b', 60, 3), ('c', 200, 1), ('d', 64, 2)];
+        assert_eq!(exchange_pick(&[('x', 20), ('y', 50)], &cold), Some(('y', 'd')));
+        // Nothing of 90 to 180: the next largest, by one no more than twice its size.
+        assert_eq!(exchange_pick(&[('x', 90), ('y', 30)], &cold), Some(('y', 'b')));
+        assert_eq!(exchange_pick(&[('x', 300)], &cold), None);
+    }
+
+    #[test]
+    fn textures_are_spared_only_while_the_long_unused_do_leave() {
+        assert_eq!(spare_textures(100, 40, false, false), 40);
+        assert_eq!(spare_textures(100, 400, true, true), 100);
+        assert_eq!(spare_textures(100, 400, true, false), 0, "they stayed: the textures give the room");
+    }
 
     #[test]
     fn a_move_out_counts_as_wrong_only_once_the_image_is_used_after_it() {
@@ -4814,6 +4917,18 @@ pub fn written_to_promote() -> Option<ImageKey> {
         let census = IMAGES.try_lock().and_then(|g| g.as_ref().map(|im| im.system_census(super::FRAMES.load(Relaxed), 14)));
         let (used, budget) = hal::device_budget().unwrap_or_default();
         crate::info!("images: in system memory at flip {}: {}; video memory {} of {} MiB ({} MiB idle in slabs), mark {} MiB, under pressure {}; moves back: {} put off, {} put off after a flush, {} made, {} without video memory", super::FRAMES.load(Relaxed), census.unwrap_or_default(), used >> 20, budget >> 20, hal::idle_image_bytes() >> 20, marks(budget).0 >> 20, under_pressure(), PROMOTE_WENT[0].load(Relaxed), PROMOTE_WENT[1].load(Relaxed), PROMOTE_WENT[2].load(Relaxed), PROMOTE_WENT[3].load(Relaxed));
+    }
+    let comes = *EXCHANGE.lock();
+    if let Exchange::Comes { hot, since } = comes {
+        let waited = super::FRAMES.load(Relaxed).saturating_sub(since);
+        if waited > LEAVES_AFTER + EXCHANGE_FLIPS {
+            EXCHANGED[3].fetch_add(1, Relaxed);
+            *EXCHANGE.lock() = Exchange::None;
+        } else if waited > LEAVES_AFTER && ms >= PROMOTE_NEXT_MS.load(Relaxed) {
+            let fits = IMAGES.try_lock().and_then(|g| g.as_ref()?.map.get(&hot).map(|i| hal::image_fits(&i.mem, i.bytes, false)));
+            return (fits == Some(true)).then_some(hot);
+        }
+        return None;
     }
     if under_pressure() {
         return None;
@@ -5216,7 +5331,7 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
-    let split = video_memory_line() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    let split = video_memory_line() + &memory_order_line() + &vram_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
     #[cfg(target_os = "linux")]
     let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -5726,7 +5841,21 @@ pub fn maybe_evict() {
     let timing = CacheTiming::acquired(requested);
     let Some(im) = g.as_mut() else { return };
     st.mark(6);
-    let out = im.evict(frame, want);
+    // (`tune vram_order`: GPU-written images long unused first, which the graphics command
+    // processor moves out at its next flip, `MOVE_OUT_WANT`; textures give the rest.)
+    static COUNTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let spared = if super::tune::vram_order() && limit_start(0).is_some() {
+        let moved = MOVED_OUT[1].load(Relaxed);
+        let s = spare_textures(want, im.long_unused(frame), COUNTED[0].load(Relaxed) != 0, moved != COUNTED[1].load(Relaxed));
+        COUNTED[0].store(s, Relaxed);
+        COUNTED[1].store(moved, Relaxed);
+        SPARED[0].fetch_add((s > 0) as u64, Relaxed);
+        SPARED[1].fetch_add(s, Relaxed);
+        s
+    } else {
+        0
+    };
+    let out = im.evict(frame, want - spared);
     st.mark(7);
     if limit_start(0).is_some() {
         MOVE_OUT_WANT.store(want.saturating_sub(out.1), Relaxed);
@@ -7143,6 +7272,13 @@ pub struct Images {
     /// GPU-written images moved to system memory in the last `OUT_WATCH_MS`: when
     /// (`pressure_clock_ms`) and the flip of their last use then (`OUT_USED_AGAIN`).
     moved_out_at: HashMap<ImageKey, (u64, u64)>,
+    /// `tune vram_order`: looks in a row that found an image in system memory used (`HOT_LOOKS`).
+    hot_looks: HashMap<ImageKey, u32>,
+    /// `tune vram_order`: images an exchange brought in, when, and whether looked at after
+    /// `BROUGHT_STAYS_MS`.
+    brought_at: HashMap<ImageKey, (u64, bool)>,
+    /// `tune vram_order`: textures made again soon after their drop, and when.
+    came_back: HashMap<ImageKey, std::time::Instant>,
     /// Block views (uncompressed images over a block-compressed texture's memory, a texel a block)
     /// that are views of that texture (`block_viewable`): its key and image (`place_of`).
     placed: HashMap<ImageKey, (ImageKey, hal::Image)>,
@@ -13001,7 +13137,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), moved_out_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), moved_out_at: HashMap::default(), hot_looks: HashMap::default(), brought_at: HashMap::default(), came_back: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -13049,6 +13185,9 @@ impl Images {
             if at.elapsed().as_secs() == 0 {
                 EVICTED_AT_ONCE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 EVICTED_AT_ONCE[1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+            if super::tune::vram_order() && again_class(at.elapsed().as_secs()) == Some(0) {
+                self.came_back.insert(key, std::time::Instant::now());
             }
             if let Some(c) = again_class(at.elapsed().as_secs()) {
                 EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -17445,18 +17584,68 @@ impl Images {
     /// not one lent to native work (`move_image` refuses it, as the move back leaves it out), nor
     /// one in `skip` (refused this round).
     fn written_to_move_out(&self, frame: u64, skip: &std::collections::HashSet<ImageKey>) -> Option<ImageKey> {
+        move_out_pick(self.map.iter().map(|(k, i)| (*k, self.may_move_out(k, i, frame), i.used.get())), skip)
+    }
+
+    /// `tune vram_order`: which images in system memory every flip uses, what became of those
+    /// brought in, and the next pair, at most one every `EXCHANGE_EVERY_MS` and only under
+    /// pressure (without it they come back as there is room, `written_to_promote`).
+    fn look_at_exchanges(&mut self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !super::tune::vram_order() {
+            self.hot_looks.clear();
+            self.brought_at.clear();
+            self.came_back.clear();
+            *EXCHANGE.lock() = Exchange::None;
+            return;
+        }
+        self.came_back.retain(|_, at| at.elapsed().as_secs() < CAME_BACK_SECS);
+        let (map, now) = (&self.map, pressure_clock_ms());
+        self.brought_at.retain(|k, (at, looked)| {
+            let age = now.saturating_sub(*at);
+            let Some(i) = map.get(k) else { return false };
+            if age >= BROUGHT_STAYS_MS && !*looked {
+                *looked = true;
+                EXCHANGED[4].fetch_add((frame.saturating_sub(i.used.get()) >= MoveOut::AGE) as u64, Relaxed);
+            }
+            age < BROUGHT_WATCH_MS
+        });
+        let looks = std::mem::take(&mut self.hot_looks);
+        for (k, i) in self.map.iter() {
+            if i.gpu_written && <hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) <= 1 {
+                self.hot_looks.insert(*k, looks.get(k).map_or(1, |n| n.saturating_add(1)));
+            }
+        }
+        if !under_pressure() || limit_start(0).is_none() || *EXCHANGE.lock() != Exchange::None || now < EXCHANGE_NEXT_MS.load(Relaxed) {
+            return;
+        }
+        let hot: Vec<(ImageKey, u64)> = self.hot_looks.iter().filter(|(k, n)| **n >= HOT_LOOKS && !self.shown.contains(k) && !self.refreshing.contains_key(*k)).filter_map(|(k, _)| self.map.get(k).map(|i| (*k, i.bytes))).collect();
+        if hot.is_empty() {
+            return;
+        }
+        let cold: Vec<(ImageKey, u64, u64)> = self.map.iter().filter(|(k, i)| self.may_move_out(k, i, frame)).map(|(k, i)| (*k, i.bytes, i.used.get())).collect();
+        if let Some((hot, cold)) = exchange_pick(&hot, &cold) {
+            EXCHANGE_NEXT_MS.store(now + EXCHANGE_EVERY_MS, Relaxed);
+            EXCHANGED[0].fetch_add(1, Relaxed);
+            *EXCHANGE.lock() = Exchange::Leaves { cold, hot, since: frame };
+        }
+    }
+
+    /// Whether GPU-written image `k` may move to system memory now (`written_to_move_out`).
+    fn may_move_out(&self, k: &ImageKey, i: &Image, frame: u64) -> bool {
         #[cfg(target_os = "linux")]
-        let lent = |k: &ImageKey, i: &Image| key_range_reserved(k, i.span);
+        let lent = || key_range_reserved(k, i.span);
         #[cfg(not(target_os = "linux"))]
-        let lent = |_: &ImageKey, _: &Image| false;
-        move_out_pick(
-            self.map.iter().map(|(k, i)| {
-                let last = MoveOut { written: i.gpu_written, bytes: i.bytes, unused: frame.saturating_sub(i.used.get()) };
-                let may = last.may() && !<hal::B as hal::Backend>::in_system(&i.mem) && !pinned_image(k) && !self.refreshing.contains_key(k) && !self.shown.contains(k);
-                (*k, may && !lent(k, i), i.used.get())
-            }),
-            skip,
-        )
+        let lent = || false;
+        let last = MoveOut { written: i.gpu_written, bytes: i.bytes, unused: frame.saturating_sub(i.used.get()) };
+        // (One an exchange brought in stays a while, or the two would change places in turns.)
+        let brought = || self.brought_at.get(k).is_some_and(|(at, _)| pressure_clock_ms().saturating_sub(*at) < BROUGHT_STAYS_MS);
+        last.may() && !<hal::B as hal::Backend>::in_system(&i.mem) && !pinned_image(k) && !self.refreshing.contains_key(k) && !self.shown.contains(k) && !brought() && !lent()
+    }
+
+    /// Bytes of GPU-written images that may move out and nothing used for `LONG_UNUSED` flips.
+    fn long_unused(&self, frame: u64) -> u64 {
+        self.map.iter().filter(|(k, i)| frame.saturating_sub(i.used.get()) >= LONG_UNUSED && self.may_move_out(k, i, frame)).map(|(_, i)| i.bytes).sum()
     }
 
     /// The counts of `memory_order_line`, at each check of the clean-up.
@@ -17472,6 +17661,7 @@ impl Images {
             c.fetch_add(n, Relaxed);
         }
         SYSTEM_USED[3].fetch_max(written + textures, Relaxed);
+        self.look_at_exchanges(frame);
         let (map, now) = (&self.map, pressure_clock_ms());
         self.moved_out_at.retain(|k, (at, was)| {
             let age = now.saturating_sub(*at);
@@ -17572,6 +17762,16 @@ impl Images {
             index.insert(key.base, i.native_overlap_span(), key);
         }
         let moved = out == <hal::B as hal::Backend>::in_system(&i.mem);
+        if !out && matches!(*EXCHANGE.lock(), Exchange::Comes { hot, .. } if hot == key) {
+            *EXCHANGE.lock() = Exchange::None;
+            if moved {
+                EXCHANGED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                EXCHANGED[2].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                self.brought_at.insert(key, (pressure_clock_ms(), false));
+            } else {
+                EXCHANGED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if !out {
             PROMOTE_WENT[if moved { 2 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -17580,6 +17780,9 @@ impl Images {
                 MOVED_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 MOVED_OUT[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 self.moved_out_at.insert(key, (pressure_clock_ms(), used));
+                if self.brought_at.remove(&key).is_some() {
+                    EXCHANGED[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             } else {
                 MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
             }
@@ -18037,7 +18240,7 @@ impl Images {
             .filter(|(k, i)| !pinned_image(k) && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && !<hal::B as hal::Backend>::in_system(&i.mem) && frame.saturating_sub(i.used.get()) >= ROOM_AGE && !(own && in_slab(&i.mem)))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
-        cands.sort_unstable_by_key(|c| c.0);
+        cands.sort_unstable_by_key(|c| (self.came_back.contains_key(&c.1), c.0));
         let (mut out, mut freed, now) = (Vec::new(), 0u64, std::time::Instant::now());
         for (_, k) in cands {
             if freed >= want {
@@ -18065,6 +18268,9 @@ impl Images {
             .map
             .iter()
             .filter(|(k, i)| !pinned_image(k) && !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !<hal::B as hal::Backend>::in_system(&i.mem) && demote { short } else { age })
+            // (`tune vram_order`: one made again soon after its last drop is still in use: only at
+            // the long age.)
+            .filter(|(k, i)| !self.came_back.contains_key(*k) || frame.saturating_sub(i.used.get()) >= age)
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         let mut superseded = self.superseded(frame);
@@ -18074,7 +18280,8 @@ impl Images {
             superseded.retain(|(_, k)| self.map.get(k).is_some_and(|i| i.bytes <= WRITE_BACK_MAX));
         }
         cands.extend(superseded);
-        cands.sort_unstable_by_key(|c| c.0);
+        // (Those that came back lately last.)
+        cands.sort_unstable_by_key(|c| (self.came_back.contains_key(&c.1), c.0));
         let now = std::time::Instant::now();
         self.evicted_at.retain(|_, at| again_class(now.duration_since(*at).as_secs()).is_some());
         let (mut out, mut freed) = (Vec::new(), 0u64);
@@ -18092,6 +18299,9 @@ impl Images {
                     SUPERSEDED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.evicted_at.insert(k, now);
+                    if self.came_back.contains_key(&k) {
+                        SPARED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 out.push(e);
             }
