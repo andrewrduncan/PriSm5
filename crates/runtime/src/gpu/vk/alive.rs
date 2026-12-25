@@ -121,6 +121,20 @@ impl State {
         self.cbs.entry(cb).or_default().sets.insert(set, w);
     }
 
+    /// Command buffers made in `pool`: one given out again was freed since, with its pool or
+    /// alone, and is no longer the old pool's (a reset of that one leaves it alone).
+    fn allocated(&mut self, pool: u64, cbs: &[u64]) {
+        self.pools.values_mut().for_each(|of| of.retain(|c| !cbs.contains(c)));
+        cbs.iter().for_each(|c| self.reset(*c));
+        self.pools.entry(pool).or_default().extend(cbs);
+    }
+
+    fn reset_commands(&mut self, pool: u64) {
+        for cb in self.pools.get(&pool).cloned().unwrap_or_default() {
+            self.reset(cb);
+        }
+    }
+
     fn reset_pool(&mut self, pool: u64) {
         self.sets.retain(|_, s| s.pool != pool);
     }
@@ -249,6 +263,7 @@ pub fn install(device: ash::Device) -> ash::Device {
     f0.reset_descriptor_pool = reset_descriptor_pool;
     f0.update_descriptor_sets = update_descriptor_sets;
     f0.allocate_command_buffers = allocate_command_buffers;
+    f0.destroy_command_pool = destroy_command_pool;
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
     f0.reset_command_buffer = reset_command_buffer;
@@ -319,11 +334,20 @@ unsafe extern "system" fn allocate_command_buffers(d: vk::Device, i: *const vk::
     let r = unsafe { (next().fp_v1_0().allocate_command_buffers)(d, i, out) };
     if r == vk::Result::SUCCESS {
         with(|s| unsafe {
-            let of = s.pools.entry((*i).command_pool.as_raw()).or_default();
-            of.extend((0..(*i).command_buffer_count as usize).map(|k| (*out.add(k)).as_raw()));
+            let cbs: Vec<u64> = (0..(*i).command_buffer_count as usize).map(|k| (*out.add(k)).as_raw()).collect();
+            s.allocated((*i).command_pool.as_raw(), &cbs);
         });
     }
     r
+}
+
+// (Noted before the driver may give its handle, or its command buffers', to another.)
+unsafe extern "system" fn destroy_command_pool(d: vk::Device, p: vk::CommandPool, a: Alloc<'_>) {
+    with(|s| {
+        s.reset_commands(p.as_raw());
+        s.pools.remove(&p.as_raw());
+    });
+    unsafe { (next().fp_v1_0().destroy_command_pool)(d, p, a) }
 }
 
 unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, i: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
@@ -342,11 +366,7 @@ unsafe extern "system" fn reset_command_buffer(cb: vk::CommandBuffer, f: vk::Com
 }
 
 unsafe extern "system" fn reset_command_pool(d: vk::Device, p: vk::CommandPool, f: vk::CommandPoolResetFlags) -> vk::Result {
-    with(|s| {
-        for cb in s.pools.get(&p.as_raw()).cloned().unwrap_or_default() {
-            s.reset(cb);
-        }
-    });
+    with(|s| s.reset_commands(p.as_raw()));
     unsafe { (next().fp_v1_0().reset_command_pool)(d, p, f) }
 }
 
@@ -396,8 +416,16 @@ unsafe extern "system" fn queue_submit2(q: vk::Queue, n: u32, infos: *const vk::
             }
         }
     });
+    // (Each fault in words once: one that comes again and again does not take the others' lines.)
+    static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     for (cb, w) in wrong {
-        if CHECKED[1].fetch_add(1, Ordering::Relaxed) < 40 {
+        CHECKED[1].fetch_add(1, Ordering::Relaxed);
+        let new = {
+            let mut said = SAID.lock();
+            let said = said.get_or_insert_default();
+            said.len() < 200 && w.iter().filter(|w| said.insert((*w).clone())).count() > 0
+        };
+        if new {
             crate::error!("names check: command buffer {cb:#x} is submitted and names what is gone ({} in all): {}", w.len(), w.iter().take(6).cloned().collect::<Vec<_>>().join("; "));
         }
     }
@@ -461,5 +489,20 @@ mod tests {
         s.late.clear();
         s.note(cb, Kind::View, view, "an attachment");
         assert_eq!(s.late.len(), 1);
+    }
+    /// A command buffer given out again from another pool is not the freed one's: the old pool's
+    /// reset leaves it recorded; its own pool's does not.
+    #[test]
+    fn a_command_buffer_given_out_again_belongs_to_its_new_pool() {
+        let mut s = State::default();
+        let (old, new, cb) = (1, 2, 3);
+        s.allocated(old, &[cb]);
+        s.allocated(new, &[cb]);
+        s.begin(cb);
+        s.cbs.get_mut(&cb).unwrap().ended = true;
+        s.reset_commands(old);
+        assert!(s.check(cb).is_empty(), "{:?}", s.check(cb));
+        s.reset_commands(new);
+        assert!(s.check(cb)[0].contains("was reset"));
     }
 }
