@@ -553,6 +553,12 @@ pub trait GpuBackend: super::Backend {
     fn end_conditional(cmd: Self::Cmd) {
         let _ = cmd;
     }
+    /// Whether `begin_conditional` can take its dword from `buf` (Metal: only a buffer with a GPU
+    /// address). Asked before recording conditional work: false, the caller takes another path.
+    fn conditional_on(buf: Self::Buffer) -> bool {
+        let _ = buf;
+        Self::conditional()
+    }
     fn set_viewport(cmd: Self::Cmd, v: Viewport);
     fn set_scissor(cmd: Self::Cmd, r: Rect);
     fn set_cull_mode(cmd: Self::Cmd, c: CullMode);

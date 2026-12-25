@@ -109,6 +109,12 @@ impl Cmd {
         G::conditional()
     }
 
+    /// Whether `begin_conditional` can take its dword from `buf` (`Gpu::conditional_on`).
+    #[inline]
+    pub fn conditional_on(buf: Buffer) -> bool {
+        G::conditional_on(buf)
+    }
+
     #[inline]
     pub fn begin_conditional(self, buf: Buffer, offset: u64) {
         G::begin_conditional(self.0, buf, offset)

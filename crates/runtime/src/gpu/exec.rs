@@ -24309,16 +24309,15 @@ impl Exec {
         let Ok(pipe) = super::images::clear_gate_pipe() else { return no(2) };
         let region = 4 * CLEAR_REGION as u64;
         let Some(buf) = self.clear_regions(region * list.len() as u64) else { return no(2) };
+        if !hal::Cmd::conditional_on(buf) {
+            return no(2);
+        }
         let mut from = Vec::with_capacity(list.len());
         let mut outside = 0u64;
         for g in &list {
             if !super::fe2::on() {
-                // (Metal, without front end 2: the metadata's words where the GPU reads guest
-                // memory, its import, which shader stores bound in place write. Not under a home,
-                // whose copy in video memory may be newer.)
-                let n = super::images::CLEAR_SAMPLE;
-                match span(g.meta, n).filter(|_| !super::homes::overlaps(g.meta, n)) {
-                    Some((b, start, _)) => from.push((b, g.meta - start)),
+                match self.guest_import_place(g.meta, super::images::CLEAR_SAMPLE) {
+                    Some(p) => from.push(p),
                     None => return false,
                 }
                 continue;
@@ -24435,6 +24434,24 @@ impl Exec {
         self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
         super::images::with(|im| im.gated_done(&list));
         true
+    }
+
+    /// Where GPU work recorded now reads guest [base, base + size) without front end 2 (Metal):
+    /// the import holding all of it, as (buffer, offset), where shader stores bound in place
+    /// land. None, and the caller drains and reads on the CPU, when:
+    /// - no one import holds all of it;
+    /// - a video-memory home overlaps it (its copy there may be newer);
+    /// - CPU writes of ours to guest memory are still to run: the recording batch's own actions
+    ///   (those that only raise an interrupt aside), or an earlier batch's not yet performed.
+    ///   They land after this batch reads, and it would read the old bytes.
+    /// Used by `clear_on_gpu`, `reload_on_gpu` and `gds_load`. (`gpu_cp_store`'s copies order
+    /// themselves after those writes instead.)
+    fn guest_import_place(&self, base: u64, size: u64) -> Option<(hal::Buffer, u64)> {
+        if !cfg!(gpu_metal) || size == 0 || self.actions.len() > self.raises || self.cpu_action_seq.max(self.cpu_dep_seq) > done_seq() || super::homes::overlaps(base, size) {
+            return None;
+        }
+        let (buf, start, end) = span(base, size)?;
+        (start <= base && end >= base.checked_add(size)?).then_some((buf, base - start))
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
@@ -24835,12 +24852,11 @@ impl Exec {
         let mut need = [0; 3];
         for r in &list {
             if !super::fe2::on() {
-                // (Metal, without front end 2: the bytes where the GPU reads guest memory, its
-                // import, which earlier work's stores reached in place; no home, checked above.
-                // No page counters either, so every reload is unconditional, as after a drain.)
-                match span(r.base, r.size) {
-                    Some((buf, start, end)) if end >= r.base + r.size => from.push((buf, r.base - start)),
-                    _ => return false,
+                // (No page counters without front end 2: every reload is unconditional, as after
+                // a drain.)
+                match self.guest_import_place(r.base, r.size) {
+                    Some(p) => from.push(p),
+                    None => return false,
                 }
             } else if !super::fe2::in_span(r.base, r.size) {
                 // Outside the mirror's span: read as a buffer binding there reads it, from the
@@ -25606,9 +25622,9 @@ impl Exec {
                 _ => return false,
             }
         } else {
-            match span(src, bytes).filter(|_| cfg!(gpu_metal) && !super::homes::overlaps(src, bytes)) {
-                Some((b, st, end)) if end >= src + bytes => (b, src - st),
-                _ => return false,
+            match self.guest_import_place(src, bytes) {
+                Some(p) => p,
+                None => return false,
             }
         };
         self.begin();
