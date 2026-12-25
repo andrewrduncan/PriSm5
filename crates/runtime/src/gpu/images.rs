@@ -542,6 +542,11 @@ pub fn htile_waits_for(key: &ImageKey) -> bool {
 /// check, of those found waiting under the lock].
 pub(crate) static LOCKFREE_DUE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// `DS_IMAGE_HOLDS`: [storage binds, of them repeats of the last storage bind at that address
+/// (same image, mip, layers and program, no block copy taken there between): the binds a storage
+/// memo (STORAGE-MEMO.md) could answer without the lock, at most].
+pub(crate) static STORE_BINDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// `tune fill_index` 2: [walks compared (fills' ranges, `rendered_at`), answers that differed from the index's].
 pub(crate) static FILL_INDEX: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -7387,6 +7392,9 @@ pub struct Images {
     /// Every image, for the scrubber's turns (`tune scrub_steps`): kept at insert and removal
     /// (a `TurnSet`), so no walk over all images makes a list of them.
     scrub_set: TurnSet<ImageKey>,
+    /// `DS_IMAGE_HOLDS`: the last storage bind at each address (key, mip, first layer, layers,
+    /// program), to count repeats (`STORE_BINDS`); a block copy taken there ends it.
+    last_store: HashMap<u64, (ImageKey, u32, u32, u32, u64)>,
     /// GPU-owned images reloaded from guest memory after buffer writes
     /// covered them: cleared (all zero) / uploaded.
     pub overwrite_clears: u64,
@@ -10567,7 +10575,7 @@ fn holds_floor() -> u64 {
     *FLOOR.get_or_init(|| std::env::var("DS_HOLDS_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200) * 1000)
 }
 
-fn holds_on() -> bool {
+pub(crate) fn holds_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("DS_IMAGE_HOLDS").ok().as_deref(), Some("1" | "2")))
 }
@@ -12925,7 +12933,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -15415,6 +15423,10 @@ impl Images {
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
         let out = self.block_copies(keys);
+        // (A copy took the source's sequence number: the next store there is no repeat.)
+        for c in &out {
+            self.last_store.remove(&c.key.base);
+        }
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst]) || c.tail.as_ref().is_some_and(|(image, _)| reserved_image_handles(&[*image]))) { return Vec::new(); }
         // (GPU work writes a texture without its top level (`TOP_OUT`) there: these copies go to
@@ -20566,6 +20578,13 @@ impl Images {
         if mark_storage {
             // (Its blocks may be due in a compressed texture there: `block_copies_due`.)
             self.gpu_bases.due(key.base);
+            if holds_on() {
+                let now = (key, t.base_level, base_layer, layer_count, BINDING_SHADER.with(|s| s.get()));
+                STORE_BINDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.last_store.insert(key.base, now) == Some(now) {
+                    STORE_BINDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
