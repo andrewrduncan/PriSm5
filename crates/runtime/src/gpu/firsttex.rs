@@ -1,6 +1,6 @@
 //! `tune first_tex` (`DS_FIRST_TEX`, default 0): what textures met for the first time cost under
 //! the image cache's one lock (`images::with`), by step, and how long threads waited for that
-//! lock: per flip beside each frame of 60 ms or more (`first-tex:` lines, as `hitch:` lines go),
+//! lock by the waiter's thread class, with the longest single wait: per flip beside each frame of 60 ms or more (`first-tex:` lines, as `hitch:` lines go),
 //! per frametimes window, and on the status line since the start (FIRST-TEXTURE.md, 25 Dec).
 //!
 //! The steps are timed where they run under the lock: an image's creation, its memory (a slab's
@@ -29,35 +29,59 @@ pub enum Step {
 const STEPS: usize = 9;
 const NAMES: [&str; STEPS] = ["create", "slab memory", "own memory", "bind", "upload+submit", "reap wait", "watch", "hash", "view"];
 
-/// first textures, their ns under the lock (whole), ns by step, waits for the lock (>= 1 us), their ns.
+/// The waiters' thread classes (`images::hold_class`).
+const CLASSES: usize = 4;
+const CLASS_NAMES: [&str; CLASSES] = ["graphics", "workers", "compute", "other"];
+
+/// first textures, their ns under the lock (whole), ns by step, waits for the lock (>= 1 us) and
+/// their ns by the waiter's class; the longest single wait (ns << 2 | class: the larger ns wins).
 struct Acc {
     first: AtomicU64,
     held: AtomicU64,
     steps: [AtomicU64; STEPS],
-    waits: AtomicU64,
-    wait_ns: AtomicU64,
+    waits: [AtomicU64; CLASSES],
+    wait_ns: [AtomicU64; CLASSES],
+    longest: AtomicU64,
 }
 
 impl Acc {
     const fn new() -> Self {
-        Acc { first: AtomicU64::new(0), held: AtomicU64::new(0), steps: [const { AtomicU64::new(0) }; STEPS], waits: AtomicU64::new(0), wait_ns: AtomicU64::new(0) }
+        Acc {
+            first: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            steps: [const { AtomicU64::new(0) }; STEPS],
+            waits: [const { AtomicU64::new(0) }; CLASSES],
+            wait_ns: [const { AtomicU64::new(0) }; CLASSES],
+            longest: AtomicU64::new(0),
+        }
     }
+    /// The summed fields, then the longest (kept as a maximum).
     fn fields(&self) -> impl Iterator<Item = &AtomicU64> {
-        [&self.first, &self.held].into_iter().chain(self.steps.iter()).chain([&self.waits, &self.wait_ns])
+        [&self.first, &self.held].into_iter().chain(self.steps.iter()).chain(self.waits.iter()).chain(self.wait_ns.iter()).chain([&self.longest])
     }
     /// Its values, and zeroes it (each field taken at once: nothing added meanwhile is lost).
     fn take(&self) -> Vec<u64> {
         self.fields().map(|f| f.swap(0, Relaxed)).collect()
     }
     fn add(&self, v: &[u64]) {
-        for (f, x) in self.fields().zip(v) {
-            f.fetch_add(*x, Relaxed);
+        for (i, (f, x)) in self.fields().zip(v).enumerate() {
+            if i == LONGEST {
+                f.fetch_max(*x, Relaxed);
+            } else {
+                f.fetch_add(*x, Relaxed);
+            }
         }
     }
     fn get(&self) -> Vec<u64> {
         self.fields().map(|f| f.load(Relaxed)).collect()
     }
 }
+
+/// Where the figures sit in `Acc::take`'s values.
+const STEP0: usize = 2;
+const WAITS0: usize = STEP0 + STEPS;
+const WAIT_NS0: usize = WAITS0 + CLASSES;
+const LONGEST: usize = WAIT_NS0 + CLASSES;
 
 /// This flip's, this window's, and since the start.
 static FLIP: Acc = Acc::new();
@@ -87,11 +111,14 @@ pub fn step_ns(s: Step, ns: u64) {
     FLIP.steps[s as usize].fetch_add(ns, Relaxed);
 }
 
-/// A thread waited `ns` for the image cache's lock.
-pub fn lock_wait(ns: u64) {
+/// A thread of `class` (`images::hold_class`: graphics, workers, compute, other) waited `ns` for
+/// the image cache's lock.
+pub fn lock_wait(ns: u64, class: usize) {
     if ns >= 1000 {
-        FLIP.waits.fetch_add(1, Relaxed);
-        FLIP.wait_ns.fetch_add(ns, Relaxed);
+        let c = class.min(CLASSES - 1);
+        FLIP.waits[c].fetch_add(1, Relaxed);
+        FLIP.wait_ns[c].fetch_add(ns, Relaxed);
+        FLIP.longest.fetch_max(ns << 2 | c as u64, Relaxed);
     }
 }
 
@@ -113,14 +140,16 @@ impl Drop for First {
 
 fn text(v: &[u64]) -> String {
     let ms = |ns: u64| ns as f64 / 1e6;
-    let steps: Vec<String> = (0..STEPS).filter(|&k| v[2 + k] > 0).map(|k| format!("{} {:.1}", NAMES[k], ms(v[2 + k]))).collect();
+    let steps: Vec<String> = (0..STEPS).filter(|&k| v[STEP0 + k] > 0).map(|k| format!("{} {:.1}", NAMES[k], ms(v[STEP0 + k]))).collect();
+    let waits: Vec<String> = (0..CLASSES).filter(|&c| v[WAITS0 + c] > 0).map(|c| format!("{} {} of {:.1} ms", CLASS_NAMES[c], v[WAITS0 + c], ms(v[WAIT_NS0 + c]))).collect();
+    let longest = if v[LONGEST] == 0 { String::new() } else { format!("; longest wait {:.1} ms ({})", ms(v[LONGEST] >> 2), CLASS_NAMES[(v[LONGEST] & 3) as usize]) };
     format!(
-        "{} first textures, {:.1} ms under the image lock; steps under the lock, ms: {}; waits for the image lock: {} of {:.1} ms",
+        "{} first textures, {:.1} ms under the image lock; steps under the lock, ms: {}; waits for the image lock: {}{}",
         v[0],
         ms(v[1]),
         if steps.is_empty() { "none".to_string() } else { steps.join(", ") },
-        v[2 + STEPS],
-        ms(v[3 + STEPS])
+        if waits.is_empty() { "none".to_string() } else { waits.join(", ") },
+        longest
     )
 }
 
@@ -174,19 +203,22 @@ mod tests {
             step_ns(Step::OwnMemory, 3_000_000);
             step_ns(Step::ReapWait, 500_000);
         }
-        lock_wait(4_000_000);
-        lock_wait(500); // under 1 us: not a wait
+        lock_wait(4_000_000, 1);
+        lock_wait(1_500_000, 0);
+        lock_wait(2_500_000, 1);
+        lock_wait(500, 0); // under 1 us: not a wait
         let line = roll(7, 75_000).expect("a 75 ms frame is named");
         assert!(line.starts_with("first-tex: flip 7 took 75 ms: 1 first textures"), "{line}");
         assert!(line.contains("create 2.0, own memory 3.0, reap wait 0.5"), "{line}");
-        assert!(line.contains("waits for the image lock: 1 of 4.0 ms"), "{line}");
+        assert!(line.contains("waits for the image lock: graphics 1 of 1.5 ms, workers 2 of 6.5 ms; longest wait 4.0 ms (workers)"), "{line}");
         step_ns(Step::View, 1_000_000);
         assert!(roll(8, 33_000).is_none(), "a 33 ms frame is not named");
         let d: Vec<u64> = TOTAL.get().iter().zip(&total0).map(|(a, b)| a - b).collect();
         assert_eq!(d[0], 1, "first textures");
-        assert_eq!(d[2 + Step::Create as usize], 2_000_000);
-        assert_eq!(d[2 + Step::View as usize], 1_000_000, "the second flip's view");
-        assert_eq!((d[2 + STEPS], d[3 + STEPS]), (1, 4_000_000), "one wait of 4 ms");
+        assert_eq!(d[STEP0 + Step::Create as usize], 2_000_000);
+        assert_eq!(d[STEP0 + Step::View as usize], 1_000_000, "the second flip's view");
+        assert_eq!((d[WAITS0 + 1], d[WAIT_NS0 + 1]), (2, 6_500_000), "two workers' waits");
+        assert!(TOTAL.get()[LONGEST] >> 2 >= 4_000_000, "the longest kept as a maximum");
         assert!(text(&TOTAL.get()).contains("ms under the image lock"));
     }
 }

@@ -12605,7 +12605,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     };
     let timing = CacheTiming::acquired(requested);
     if let Some(a) = ft_asked {
-        super::firsttex::lock_wait(a.elapsed().as_nanos() as u64);
+        super::firsttex::lock_wait(a.elapsed().as_nanos() as u64, hold_class());
     }
     if holder_trace() {
         let l = std::panic::Location::caller();
