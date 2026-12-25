@@ -2774,38 +2774,91 @@ pub static PROMISED: AtomicU64 = AtomicU64::new(0);
 pub static MDI_PACKETS: AtomicU64 = AtomicU64::new(0);
 
 /// Batches submitted early because a label they wrote was awaited (`submit_requested`, the
-/// stretch settled for it): [all, the next command after one an indirect or multi-draw, whose
-/// arguments the CPU reads from GPU-written memory (the reason such a wait must reach the card)].
-pub static LABEL_SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// stretch settled for it).
+pub static LABEL_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+/// What came first after a label-forced submit that could need the awaited work done on the CPU
+/// (`LabelNext`), [whether the CPU reads there a range unfinished GPU work writes: no, yes]. A
+/// direct draw or dispatch reads nothing on the CPU: the submit before it could have been left out
+/// (the wait kept in stream order).
+pub static LABEL_NEXT: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+
+/// `LABEL_NEXT`'s kinds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LabelNext {
+    MultiDraw,
+    IndirectDraw,
+    IndirectDispatch,
+    Direct,
+    /// A packet the command processor executes by reading memory (COPY_DATA from memory, COND_EXEC,
+    /// SET_SH_REG_INDEX).
+    CpRead,
+    /// None of them before the next label-forced submit.
+    Nothing,
+}
 
 thread_local! {
-    /// A label-forced submit came last on this command processor: its next command is counted.
+    /// A label-forced submit came last on this command processor, and no consumer since.
     static AFTER_LABEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Counts a label-forced submit.
+/// Counts a label-forced submit (one before it whose consumer never came: `Nothing`).
 fn label_submitted() {
-    LABEL_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
-    AFTER_LABEL.with(|a| a.set(true));
+    LABEL_SUBMITS.fetch_add(1, Ordering::Relaxed);
+    if AFTER_LABEL.with(|a| a.replace(true)) {
+        LABEL_NEXT[LabelNext::Nothing as usize][0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The consumer kind of a packet, if it is one.
+fn label_consumer(opcode: u32) -> Option<LabelNext> {
+    Some(match opcode {
+        op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => LabelNext::MultiDraw,
+        op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => LabelNext::IndirectDraw,
+        op::DISPATCH_INDIRECT => LabelNext::IndirectDispatch,
+        op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DISPATCH_DIRECT => LabelNext::Direct,
+        op::COPY_DATA | op::COND_EXEC | op::SET_SH_REG_INDEX => LabelNext::CpRead,
+        _ => return None,
+    })
+}
+
+/// Whether a packet after a label-forced submit is its consumer: then counted, with `reads` (the
+/// range the CPU reads for it, if any) checked against unfinished GPU work's writes.
+fn after_label(opcode: u32, reads: impl FnOnce() -> Option<(u64, u64)>) {
+    if !AFTER_LABEL.with(|a| a.get()) {
+        return;
+    }
+    let Some(k) = label_consumer(opcode) else { return };
+    AFTER_LABEL.with(|a| a.set(false));
+    let pending = reads().is_some_and(|(a, n)| super::exec::pending_writes(a, n).is_some());
+    LABEL_NEXT[k as usize][pending as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 #[test]
-fn a_label_submit_counts_its_next_command_once() {
-    // (Each test runs on its own thread: the flag is this one's.)
-    let n = || LABEL_SUBMITS[1].load(Ordering::Relaxed);
-    let before = n();
-    after_label(op::DRAW_INDEX_INDIRECT_MULTI);
-    assert_eq!(n(), before, "no label submit before it");
+fn a_label_submit_counts_its_consumer_once_by_kind() {
+    // (Each test runs on its own thread: the flag is this one's; the counts are shared, so only
+    // growth is asserted.)
+    let n = |k: LabelNext| LABEL_NEXT[k as usize][0].load(Ordering::Relaxed);
+    let (m0, d0, x0) = (n(LabelNext::MultiDraw), n(LabelNext::Direct), n(LabelNext::Nothing));
+    after_label(op::DRAW_INDEX_INDIRECT_MULTI, || None);
     label_submitted();
-    after_label(op::DRAW_INDEX_INDIRECT_MULTI);
-    after_label(op::DRAW_INDEX_INDIRECT_MULTI);
-    assert!(n() >= before + 1);
+    // (State packets are passed: the flag waits for the consumer.)
+    after_label(op::SET_SH_REG, || None);
+    after_label(op::SET_CONTEXT_REG, || None);
+    after_label(op::DRAW_INDEX_INDIRECT_MULTI, || None);
+    after_label(op::DRAW_INDEX_2, || None);
+    assert!(n(LabelNext::MultiDraw) >= m0 + 1);
     label_submitted();
-    after_label(op::DRAW_INDEX_2);
-    let mid = n();
-    after_label(op::DRAW_INDIRECT);
-    assert_eq!(n(), mid, "the flag went with the direct draw");
+    after_label(op::DRAW_INDEX_2, || None);
+    assert!(n(LabelNext::Direct) >= d0 + 1);
+    // (Two submits with no consumer between: the first counted as such.)
+    label_submitted();
+    label_submitted();
+    assert!(n(LabelNext::Nothing) >= x0 + 1);
+    assert_eq!(label_consumer(op::DISPATCH_DIRECT), Some(LabelNext::Direct));
+    assert_eq!(label_consumer(op::COPY_DATA), Some(LabelNext::CpRead));
+    assert_eq!(label_consumer(op::WAIT_REG_MEM), None);
 }
 
 /// `DS_MDI_PROBE=1` (diagnosis, off): whether the records of a multi-draw packet bind the same
@@ -2855,19 +2908,53 @@ fn mdi_probe_record() {
     });
 }
 
-/// The packet ended: counted, the first 8 that differ named.
+/// The flip from which packets are counted (`DS_MDI_PROBE_FROM`, default 0: play, not the menus
+/// and loading before it).
+pub fn mdi_probe_from() -> u64 {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| std::env::var("DS_MDI_PROBE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Packets whose records bind different descriptors, by their (vertex, pixel) programs.
+static MDI_DIFFER: parking_lot::Mutex<Option<HashMap<[u64; 2], u64>>> = parking_lot::Mutex::new(None);
+
+/// The packet ended: counted (from `mdi_probe_from` on), the differing ones by their programs.
 fn mdi_probe_end(records: u64, empty: u64) {
     let Some(p) = MDI.with(|m| m.borrow_mut().take()) else { return };
+    if super::capture::flips() < mdi_probe_from() {
+        return;
+    }
     MDI_PROBE[0].fetch_add(1, Ordering::Relaxed);
     MDI_PROBE[3].fetch_add(records, Ordering::Relaxed);
     MDI_PROBE[4].fetch_add(empty, Ordering::Relaxed);
     if p.differ {
-        if MDI_PROBE[2].fetch_add(1, Ordering::Relaxed) < 8 {
-            crate::info!("multi-draw probe: a packet of {records} records binds different descriptors per record (vertex {:#x}, pixel {:#x})", p.addrs[0], p.addrs[1]);
-        }
+        MDI_PROBE[2].fetch_add(1, Ordering::Relaxed);
+        *MDI_DIFFER.lock().get_or_insert_with(HashMap::new).entry(p.addrs).or_default() += 1;
     } else {
         MDI_PROBE[1].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_probe_names_differing_packets_by_their_programs() {
+    for (addrs, differ) in [([0x10, 0x20], true), ([0x10, 0x20], true), ([0x30, 0x40], true), ([0x50, 0x60], false)] {
+        MDI.with(|m| *m.borrow_mut() = Some(MdiProbe { differ, addrs, ..Default::default() }));
+        mdi_probe_end(3, 0);
+    }
+    let l = mdi_probe_programs();
+    assert!(l.starts_with("vertex 0x10 pixel 0x20"), "{l}");
+    assert!(l.contains("vertex 0x30 pixel 0x40") && !l.contains("0x50"), "{l}");
+}
+
+/// The 16 program pairs with the most differing packets, with their share of them.
+pub fn mdi_probe_programs() -> String {
+    let g = MDI_DIFFER.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let all: u64 = m.values().sum();
+    let mut v: Vec<(&[u64; 2], &u64)> = m.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    v.iter().take(16).map(|(a, n)| format!("vertex {:#x} pixel {:#x} {:.1} %", a[0], a[1], **n as f64 * 100.0 / all.max(1) as f64)).collect::<Vec<_>>().join(", ")
 }
 
 /// The next command after a label-forced submit: counted when its arguments come from memory.
@@ -8484,6 +8571,19 @@ impl Cp {
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);
                 break;
             }
+            // (Here, before a parallel run takes it: a run's first packet is its first command.)
+            after_label(opcode, || {
+                let w = |i: u64| f.rd(cur + 4 * (1 + i)) as u64;
+                match opcode {
+                    // (A multi-draw: its first record.)
+                    op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => Some((self.draw_indirect_base + w(0), 20)),
+                    op::DISPATCH_INDIRECT => Some((self.dispatch_indirect_base + w(0), 12)),
+                    // (From memory: source select 1.)
+                    op::COPY_DATA if w(0) & 0xf == 1 => Some((w(1) | w(2) << 32, 8)),
+                    op::COND_EXEC => Some((w(0) | w(1) << 32, 4)),
+                    _ => None,
+                }
+            });
             // (The rest of a multi-draw packet begins no run.)
             let skip = self.par_skip.0 == end && cur < self.par_skip.1 || self.multi_draw_at(cur) != 0;
             if self.past.is_some() && self.par.is_none() && !skip && self.begins_run(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && super::par::workers() > 0 && self.plan_ahead(&f, cur, end) {
@@ -8794,7 +8894,6 @@ impl Cp {
                 for s in self.take_ahead().iter().flatten() {
                     s.cancel();
                 }
-                after_label(opcode);
             }
             // (Past a label wait, the queue asking waits for what follows the
             // wait in any case: it gets the label when the stretch settles.)
