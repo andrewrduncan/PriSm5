@@ -2962,6 +2962,10 @@ pub struct FastClear {
     pub layers: u128,
 }
 
+/// Uses with such clears whose metadata has no counter of its stores: [outside front end 2's
+/// mirror; inside it, so written again since the first of them, or by an unmarked store].
+pub static CLEARS_UNCOUNTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Uses with such clears left to the CPU: by a parallel recorder, on the compute queue, off;
 /// layers or levels, writes that mark no stores.
 pub static CLEARS_LEFT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -3014,6 +3018,8 @@ pub struct GatedClear {
     /// gate takes the metadata's words as written, as the read-back after a drain does.
     pub counter: Option<(hal::Buffer, u64)>,
     pub before: u32,
+    /// No counter though front end 2 is on: decided by the words alone (`tune clear_by_words`).
+    pub by_words: bool,
 }
 
 /// Blocks of a block-compressed texture that GPU work stored through an
@@ -15060,12 +15066,18 @@ impl Images {
             };
             let Some(parts) = gated_parts(k, layers) else { return left(3) };
             let &(_, clear) = self.meta_of.get(&meta)?;
-            let (counter, before) = match self.meta_watch.get(k).and_then(|w| w.counters()) {
-                Some((buf, at, 1, before)) => (Some((buf, at)), before),
+            let (counter, before, by_words) = match self.meta_watch.get(k).and_then(|w| w.counters()) {
+                Some((buf, at, 1, before)) => (Some((buf, at)), before, false),
                 Some(_) => return None,
                 // (Without front end 2 no store is counted: the words decide, `GatedClear::counter`.)
-                None if !super::fe2::on() => (None, 0),
-                None => return left(4),
+                None if !super::fe2::on() => (None, 0, false),
+                None => {
+                    CLEARS_UNCOUNTED[super::fe2::in_span(meta, CLEAR_SAMPLE) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if super::tune::clear_by_words() == 0 {
+                        return left(4);
+                    }
+                    (None, 0, true)
+                }
             };
             let cmask = self.is_cmask(meta);
             for (skip, first, count) in parts {
@@ -15075,7 +15087,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter, before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter, before, by_words });
             }
         }
         Some(out)
@@ -19077,7 +19089,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &self.maps_line() + &zero_census_line() + &reloads_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &self.maps_line() + &zero_census_line() + &reloads_line() + &super::exec::clear_words_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

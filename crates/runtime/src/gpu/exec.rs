@@ -14074,6 +14074,106 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
     }
 }
 
+/// Fast clears decided by their metadata's words alone (`tune clear_by_words`): on the card with
+/// the metadata [outside front end 2's mirror, inside it]; left to the CPU as [a CP write into the
+/// words was still due, no import holds them whole]; [after an unfinished batch of the compute
+/// family's queue].
+static CLEAR_WORDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// `tune clear_by_words` 2: by the CPU's kind of answer, then the card's (`clear_answer`).
+static CLEAR_KINDS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+/// Of them, by the CPU's kind: another clear done than the CPU's. Then the gate's answer not that
+/// of the words it was given.
+static CLEAR_OTHER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static CLEAR_GATE_WRONG: AtomicU64 = AtomicU64::new(0);
+const CLEAR_KIND_NAMES: [&str; 3] = ["the clear's code", "an earlier fill's value", "none"];
+
+/// What the metadata's first words say of a clear nobody gave the value of: 0 their code (one
+/// value throughout), 1 the value `kept` of an earlier fill, 2 none; and the word that counts.
+fn clear_answer(words: &[u32], kept: Option<u32>, depth: bool) -> (usize, Option<u32>) {
+    let one = if depth { super::images::uniform_htile(words) } else { super::images::uniform_word(words) };
+    match (one, kept) {
+        (Some(v), _) => (0, Some(v)),
+        (None, Some(v)) => (1, Some(v)),
+        (None, None) => (2, None),
+    }
+}
+
+/// The conditions (mask, value) a word opens, a bit each.
+fn clear_opens(word: Option<u32>, conditions: &[(u32, u32)]) -> u32 {
+    conditions.iter().enumerate().filter(|(_, c)| word.is_some_and(|w| w & c.0 == c.1)).fold(0, |a, (i, _)| a | 1 << i)
+}
+
+/// `tune clear_by_words` 2, the batch complete: the card's answer (its region `card`) against the
+/// one the CPU reads from guest memory now.
+fn check_clear_words(g: &super::images::GatedClear, conditions: &[(u32, u32)], card: &[u32]) {
+    use rdna::kernels::{CLEAR_OPEN_AT, CLEAR_SLOTS, CLEAR_WORDS as WORDS, CLEAR_WORDS_AT};
+    if !super::cp::guest_readable(g.meta, super::images::CLEAR_SAMPLE) {
+        return;
+    }
+    let depth = super::images::is_depth(g.key.format);
+    let conditions = &conditions[..conditions.len().min(CLEAR_SLOTS as usize)];
+    // SAFETY: readable guest memory.
+    let now: [u32; WORDS as usize] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile((g.meta + 4 * i as u64) as *const u32) });
+    let seen = &card[CLEAR_WORDS_AT as usize..][..WORDS as usize];
+    let ((cpu, word), (gpu, given)) = (clear_answer(&now, g.kept, depth), clear_answer(seen, g.kept, depth));
+    let done = (0..conditions.len()).filter(|&i| card[CLEAR_OPEN_AT as usize + i] != 0).fold(0, |a, i| a | 1 << i);
+    CLEAR_KINDS[cpu][gpu].fetch_add(1, Ordering::Relaxed);
+    let wrong = done != clear_opens(given, conditions);
+    CLEAR_GATE_WRONG.fetch_add(wrong as u64, Ordering::Relaxed);
+    let other = done != clear_opens(word, conditions);
+    CLEAR_OTHER[cpu].fetch_add(other as u64, Ordering::Relaxed);
+    if other || wrong || cpu != gpu {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+            crate::warn!(
+                "fast clear by its words: {:#x} {}x{} {:?}, metadata {:#x}: the CPU's answer {} ({word:08x?}), the card's {} ({given:08x?}); cleared {done:#b}; its words {seen:08x?}, now {now:08x?}{}",
+                g.key.base, g.key.width, g.key.height, g.key.format, g.meta, CLEAR_KIND_NAMES[cpu], CLEAR_KIND_NAMES[gpu], if wrong { " (THE GATE IS WRONG)" } else { "" }
+            );
+        }
+    }
+}
+
+/// The status line of the clears decided by their words.
+pub fn clear_words_line() -> String {
+    let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let w: Vec<u64> = CLEAR_WORDS.iter().map(n).collect();
+    let u: Vec<u64> = super::images::CLEARS_UNCOUNTED.iter().map(n).collect();
+    let mut s = format!(
+        "    fast clears without a counter of their metadata's stores: uses with it outside the mirror {}, inside {}; decided by its words in the command stream (`tune clear_by_words` {}) {} outside, {} inside; left to the CPU {} with a CP write due, {} without an import; {} after an unfinished batch of the compute queue\n",
+        u[0], u[1], super::tune::clear_by_words(), w[0], w[1], w[2], w[3], w[4]
+    );
+    let kinds: Vec<Vec<u64>> = CLEAR_KINDS.iter().map(|k| k.iter().map(n).collect()).collect();
+    let all: u64 = kinds.iter().flatten().sum();
+    if all > 0 {
+        let parts: Vec<String> = CLEAR_KIND_NAMES.iter().enumerate().map(|(i, name)| format!("{name} {}: the card's {:?}, another clear done {}", kinds[i].iter().sum::<u64>(), kinds[i], n(&CLEAR_OTHER[i]))).collect();
+        s.push_str(&format!("    fast clears by their words, checked against the CPU's answer after a drain: {all}; by that answer (the card's as [code, fill's value, none]): {}; gate wrong {}\n", parts.join("; "), n(&CLEAR_GATE_WRONG)));
+    }
+    s
+}
+
+#[cfg(test)]
+mod clear_words_tests {
+    use super::*;
+
+    /// One code throughout, else the fill's value, else nothing; what each opens.
+    #[test]
+    fn answers_as_the_cpu_does() {
+        let codes = [(0xFF, 0x00), (0xFF, 0x40), (0xFF, 0x20)];
+        assert_eq!(clear_answer(&[0x4040_4040; 16], None, false), (0, Some(0x4040_4040)));
+        assert_eq!(clear_opens(Some(0x4040_4040), &codes), 0b010);
+        let mut mixed = [0x4040_4040; 16];
+        mixed[15] = 0;
+        assert_eq!(clear_answer(&mixed, Some(0), false), (1, Some(0)));
+        assert_eq!(clear_opens(Some(0), &codes), 0b001);
+        assert_eq!(clear_answer(&mixed, None, false), (2, None));
+        assert_eq!(clear_opens(None, &codes), 0, "nothing told is not a word of 0");
+        // A word of several bytes is a code for depth only; uncompressed (FF) opens nothing.
+        assert_eq!(clear_answer(&[0xFFFF_FFF0; 16], None, false), (2, None));
+        assert_eq!(clear_answer(&[0xFFFF_FFF0; 16], None, true), (0, Some(0xFFFF_FFF0)));
+        assert_eq!(clear_opens(Some(0xFFFF_FFFF), &codes), 0);
+    }
+}
+
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
 /// 80 -> 1110, C0 -> 1111, RGBA; 10 and 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c.
@@ -17937,6 +18037,8 @@ pub struct Exec {
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
     clear_bufs: Vec<(hal::Buffer, u64)>,
+    /// `clear_back`: buffer, address, size.
+    clear_read: Option<(hal::Buffer, usize, u64)>,
     /// `reload_on_gpu`'s buffers with their sizes: the tiled bytes', the rows', the gate's.
     reload_bufs: [Vec<(hal::Buffer, u64)>; 3],
     /// The images its commands used.
@@ -19816,6 +19918,7 @@ impl Exec {
                 held_fills: Vec::new(),
                 held_metas: HashSet::new(),
                 clear_bufs: Vec::new(),
+                clear_read: None,
                 reload_bufs: Default::default(),
                 held_keys: HashSet::new(),
                 held_extra: super::ranges::Ranges::new(),
@@ -23566,6 +23669,16 @@ impl Exec {
         self.record_fast_clears(clears, check);
     }
 
+    /// Where the metadata's words of a clear are read in the command stream when it lies outside
+    /// front end 2's mirror: the guest memory's own import, which shader stores bound there write in
+    /// place (a resident shadow over them merged back first, in the stream).
+    fn meta_import(&mut self, meta: u64, n: u64) -> Option<(hal::Buffer, u64)> {
+        if self.resident.iter().any(|s| s.guest < meta + n && meta < s.guest + s.range) && (self.flush_resident(Some(&[(meta, n)])).is_err() || self.stopped) {
+            return None;
+        }
+        span(meta, n).filter(|&(_, start, end)| start <= meta && end >= meta + n).map(|(b, start, _)| (b, meta - start))
+    }
+
     /// Records the fast clears pending for `keys` by shader writes that may have reached their
     /// metadata, the GPU deciding each when it gets there (`rdna::kernels::clear_gate`): a write's
     /// range is what its descriptor spans, and few of those over a transient heap store into the
@@ -23580,6 +23693,13 @@ impl Exec {
             return false;
         }
         let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
+        // (Decided by the words alone: no store the CPU still owes them may be due, as the drain
+        // sees to otherwise.)
+        let words: Vec<(u64, u64)> = list.iter().filter(|g| g.by_words).map(|g| (g.meta, super::images::CLEAR_SAMPLE)).collect();
+        if !words.is_empty() && CP_WRITES.latest(&words).is_some_and(|s| s > done_seq()) {
+            CLEAR_WORDS[2].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
         self.resolve_overwrites(&over);
@@ -23606,6 +23726,16 @@ impl Exec {
                 }
                 continue;
             }
+            if g.by_words && !super::fe2::in_span(g.meta, super::images::CLEAR_SAMPLE) {
+                match self.meta_import(g.meta, super::images::CLEAR_SAMPLE) {
+                    Some(f) => from.push(f),
+                    None => {
+                        CLEAR_WORDS[3].fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                }
+                continue;
+            }
             match self.fe2_place(g.meta, super::images::CLEAR_SAMPLE, false) {
                 Some((b, at, n)) if n >= super::images::CLEAR_SAMPLE && !self.stopped => from.push((b, at)),
                 _ => return false,
@@ -23615,8 +23745,18 @@ impl Exec {
         if !self.recording {
             return false;
         }
+        // (Another queue's stores into words that decide alone: its submitted batches come before
+        // the full barrier here, all queues being one of the device's; on the compute family's
+        // queue it is waited for.)
+        if !words.is_empty()
+            && xq_tracking()
+            && let Some(s) = XC_WRITES.latest(&words).filter(|&s| s > done_seq())
+        {
+            CLEAR_WORDS[4].fetch_add(1, Ordering::Relaxed);
+            self.xq_need(s, XR_UPLOAD);
+        }
         // (The write-back counts the pages it lists; it is a full barrier of its own.)
-        if !(self.fe2_marked && self.fe2_scatter()) {
+        if !(self.fe2_marked && self.fe2_scatter()) || !words.is_empty() {
             self.barrier();
         }
         // What each condition stands for: (mask, value) of the metadata's word, and its clear.
@@ -23692,10 +23832,44 @@ impl Exec {
             }
         }
         self.barrier();
-        // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
-        self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
+        if words.is_empty() {
+            // (As for `reload_on_gpu`: what another queue submits once they are not pending follows.)
+            self.fixed_here(list.iter().map(|g| g.key), "fast clear decided on the GPU");
+            super::images::with(|im| im.gated_done(&list));
+            return true;
+        }
+        for g in list.iter().filter(|g| g.by_words) {
+            CLEAR_WORDS[super::fe2::in_span(g.meta, super::images::CLEAR_SAMPLE) as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        // (Submitted at once: the less time for a store of the title's CPU into the words.)
+        let back = if super::tune::clear_by_words() == 2 { self.clear_back(region * list.len() as u64) } else { None };
+        match back {
+            Some((b, at)) => {
+                hal::Cmd::raw(self.cmd()).copy_buffer(buf, b, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: region * list.len() as u64 }]);
+                self.barrier();
+                self.flush_for("fast clear check");
+                for (i, (g, cs)) in list.iter().zip(&conditions).enumerate().filter(|(_, (g, _))| g.by_words) {
+                    // SAFETY: a region of the host-visible copy, its batch complete.
+                    let card: [u32; CLEAR_REGION as usize] = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((at as *const u32).add(CLEAR_REGION as usize * i + k)) });
+                    check_clear_words(g, &cs.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), &card);
+                }
+            }
+            None => self.submit_for("fast clear by its words"),
+        }
         super::images::with(|im| im.gated_done(&list));
         true
+    }
+
+    /// A host-visible copy of `clear_on_gpu`'s regions (`tune clear_by_words` 2), at least `need`
+    /// bytes: the buffer and its address.
+    fn clear_back(&mut self, need: u64) -> Option<(hal::Buffer, usize)> {
+        if let Some((b, at, _)) = self.clear_read.filter(|b| b.2 >= need) {
+            return Some((b, at));
+        }
+        let n = need.next_power_of_two().max(64 << 10);
+        let (b, _, at) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST).ok()?;
+        self.clear_read = Some((b, at as usize, n));
+        Some((b, at as usize))
     }
 
     /// A buffer of at least `need` bytes for `clear_on_gpu`'s regions; outgrown ones stay, as
@@ -23705,7 +23879,7 @@ impl Exec {
             return Some(b);
         }
         let n = need.next_power_of_two().max(64 << 10);
-        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
+        let (b, _) = hal::device_buffer(n, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::PREDICATE).ok()?;
         self.clear_bufs.push((b, n));
         Some(b)
     }
