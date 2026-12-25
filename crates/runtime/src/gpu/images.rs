@@ -19311,7 +19311,13 @@ impl Images {
             .map
             .values()
             .filter(|i| i.key.base == t.base)
-            .map(|i| format!("{}x{}x{} {:?} l{} m{}{}{}", i.key.width, i.key.height, i.key.layers, i.key.format, i.key.layers, i.key.levels, if i.gpu_written { " gpu" } else { "" }, if i.key == key { " =key" } else { "" }))
+            .map(|i| {
+                // (Who wrote it last: the program that last bound it as a storage image and that
+                // binding's generation, and the last frame GPU work wrote it.)
+                let w = if i.writer != 0 { format!(" storage by {:#x} gen {}", i.writer, i.write_gen) } else { String::new() };
+                let f = i.used.last_written().map(|f| format!(" written f{f}")).unwrap_or_default();
+                format!("{}x{}x{} {:?} l{} m{}{}{w}{f}{}", i.key.width, i.key.height, i.key.layers, i.key.format, i.key.layers, i.key.levels, if i.gpu_written { " gpu" } else { "" }, if i.key == key { " =key" } else { "" })
+            })
             .collect();
         let pick = match self.lookup(&key, false) {
             Some((k, "exact")) => format!("exact{}", if self.map[&k].gpu_written { "" } else { " (uploaded)" }),

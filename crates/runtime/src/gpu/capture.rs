@@ -1111,6 +1111,17 @@ pub fn draw(cp: &Cp, what: &str) {
                             });
                             let _ = writeln!(s, "      {name} image {:#x}: {d}", t.base);
                         }
+                        // An image table's entries as the T# above: the object each resolves to,
+                        // and who wrote the ones at its base last (each base once).
+                        if let super::shaders::Resolved::ImageTable(e) = r {
+                            let mut seen = std::collections::BTreeSet::new();
+                            for t in e.iter().flatten() {
+                                if seen.insert(t.base) {
+                                    let d = super::images::with(|im| im.describe(t));
+                                    let _ = writeln!(s, "      {name} table image {:#x}: {d}", t.base);
+                                }
+                            }
+                        }
                     }
                 }
                 // Pixel watch: images the stage writes through image stores
