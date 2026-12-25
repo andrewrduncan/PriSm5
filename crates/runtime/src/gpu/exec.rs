@@ -11733,8 +11733,12 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
         return (true, String::new());
     }
     if let Ok(false) = first {
+        // (With the hang guard, its short report at once, instead of every program of the batch,
+        // whose disassembly took 18 s of a hung GPU in Madden 27, `hang_guard`.)
         static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
+        if hang_guard_on() {
+            hang_guard(r);
+        } else if LOGGED.fetch_add(1, Ordering::Relaxed) < 2 {
             let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
             crate::warn!("gpu[{}]: batch #{} still running after 2 s (shaders {}; {})", r.name, r.seq, list.join(" "), ops_line(&r.ops));
             if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
@@ -11754,7 +11758,12 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             None => Err("no compute queue".to_string()),
         };
         match res {
-            Ok(true) => return (true, String::new()),
+            Ok(true) => {
+                // (The end of a batch reported as still running: an outside watchdog,
+                // tools/mac-watchdog.sh, guards the machine again from this line on.)
+                crate::warn!("gpu[{}]: batch #{} finished after {} ms", r.name, r.seq, t0.elapsed().as_millis());
+                return (true, String::new());
+            }
             Ok(false) => {
                 let waited = t0.elapsed().as_secs();
                 let after = progress();
@@ -11781,6 +11790,90 @@ fn wait_release_done(q: usize, r: &Release) -> (bool, String) {
             Err(e) => return (false, format!("{e}")),
         }
     }
+}
+
+/// `DS_HANG_GUARD`: a batch still running after 2 s is reported at once, shortly (`hang_guard`).
+/// On by default with Metal, off elsewhere (`1` turns it on, `0` off).
+fn hang_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_HANG_GUARD").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg!(gpu_metal),
+    })
+}
+
+/// Swap in use and in all, bytes (macOS: `vm.swapusage`; `physical_memory` counts swap as free
+/// memory there). None elsewhere.
+fn swap_used() -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut x: libc::xsw_usage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::xsw_usage>();
+        if unsafe { libc::sysctlbyname(c"vm.swapusage".as_ptr(), (&mut x as *mut libc::xsw_usage).cast(), &mut len, std::ptr::null_mut(), 0) } == 0 {
+            return Some((x.xsu_used, x.xsu_total));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swap_use_is_read_on_macos() {
+    let (used, total) = swap_used().expect("vm.swapusage");
+    assert!(used <= total);
+}
+
+/// A batch still running after 2 s (`wait_release_done`): with the guard on, a report of the
+/// batch and of the machine's memory (with `DS_CRUMBS=1`, how far the GPU got, the commands that
+/// may be running and the program it is in), at once and in a second or so. The process ends at
+/// the device loss (`lose_device`), once the GPU has given the batch up.
+///
+/// Why: Madden 27's 12 s batches, each followed by device loss with video memory over budget,
+/// froze the Mac after a few runs (2026-12-24); in 40 runs every batch still running after 2 s
+/// ended so (11 of 11). The full report (every program of the batch) took 18 s of the hang.
+/// The guard first ended the process here too, but one ended while its GPU work hung stayed in the
+/// kernel's exit, its ~10 GB of memory wired, for an hour and more: several such would take the
+/// machine's memory. A running Metal command buffer can't be cancelled; the GPU's own timeout
+/// is what ends it.
+fn hang_guard(r: &Release) {
+    if !hang_guard_on() {
+        return;
+    }
+    let mib = |b: u64| b >> 20;
+    let mem = crate::platform::sys::physical_memory().map_or("memory unknown".to_string(), |(total, free, _, _)| format!("memory {} MiB free of {} MiB", mib(free), mib(total)));
+    let swap = swap_used().map_or(String::new(), |(used, total)| format!(", swap {} MiB used of {} MiB", mib(used), mib(total)));
+    let mem = mem + &swap;
+    let vram = hal::device_budget().map_or(String::new(), |(used, budget)| format!("; GPU side {} of {} MiB budget", mib(used), mib(budget)));
+    let list: Vec<String> = r.shaders.iter().map(|a| format!("{a:#x}")).collect();
+    crate::error!(
+        "gpu[{}]: hang guard: batch #{} of {} command(s) still running after 2 s; the process ends at the device loss; {mem}{vram}; shaders {}; {}",
+        r.name,
+        r.seq,
+        r.shaders.len(),
+        list.join(" "),
+        ops_line(&r.ops)
+    );
+    // How far the GPU got (`DS_CRUMBS=1`), and only the program it is stuck in, disassembled
+    // after the line above is out.
+    crate::log::flush();
+    if let Some(k) = crumbs::read(&r.name).filter(|_| crumbs::on()) {
+        let next = r.shaders.get(k as usize).copied();
+        // (Crumbs follow dispatches only: the commands before `k` are done, and the one running is
+        // `k` or a draw after it up to the next dispatch.)
+        let end = (k as usize + 1..r.shaders.len()).find(|&i| r.shaders[i] & DRAW_KEY == 0).unwrap_or(r.shaders.len().saturating_sub(1)) as u32;
+        crate::error!("gpu[{}]: hang guard: the GPU reached command {k} of {}; next is {}; the one running is among {k}..={end}", r.name, r.shaders.len(), next.map_or("none".to_string(), |a| format!("{a:#x}")));
+        // (Those commands, and the one before, as noted at recording: sizes, draw counts, packets.)
+        log_batch_disp_in(&r.name, r.seq, k.saturating_sub(1)..=end);
+        crate::log::flush();
+        if let Some(a) = next {
+            log_program(a & 0x0000_FFFF_FFFF_FFFF);
+        }
+    }
+    crate::log::flush();
+    // (Not ended here: a process ended while its GPU work hung stayed in the kernel's exit with its
+    // memory wired, ~10 GB, 50 minutes and more after the kill (Madden 27, 2026-12-24). The
+    // device loss ends it once the GPU has given the batch up, `lose_device`.)
 }
 
 /// Batches waited for past 10 s while other GPU work completed (`wait_release_done`).
@@ -31986,10 +32079,10 @@ impl Exec {
         if hal::checkpoints_on() {
             hal::checkpoint(self.cmd(), hal::mark::DISPATCH, p.addr);
         }
-        if self.batch_disp.len() < BATCH_DISP_MAX {
+        if self.batch_disp.len() < batch_disp_max() {
             self.batch_disp.push(match indirect {
-                Some(a) => DispNote { cs: p.addr, groups: [0; 3], local, indirect: Some(a), packet: cp.packet_addr(), user: user_words(&p), draw: false },
-                None => DispNote { cs: p.addr, groups, local, indirect: None, packet: cp.packet_addr(), user: user_words(&p), draw: false },
+                Some(a) => DispNote { cs: p.addr, groups: [0; 3], local, indirect: Some(a), packet: cp.packet_addr(), user: user_words(&p), draw: false, at: self.batch_shaders.len() as u32 },
+                None => DispNote { cs: p.addr, groups, local, indirect: None, packet: cp.packet_addr(), user: user_words(&p), draw: false, at: self.batch_shaders.len() as u32 },
             });
         }
         let start = [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)];
@@ -32893,8 +32986,14 @@ pub(super) struct DispNote {
     /// A draw: `cs` its pixel program, `groups` [count, instances, first
     /// instance], `local` [screen scissor TL, BR, viewport X scale bits].
     pub(super) draw: bool,
+    /// Its command's place in the batch (`batch_shaders`, what `DS_CRUMBS` counts).
+    pub(super) at: u32,
 }
-pub(super) const BATCH_DISP_MAX: usize = 64;
+/// The dispatches and draws noted per batch: 64, or 512 with `DS_CRUMBS=1`, whose stuck command
+/// is often past the 64th (Madden 27's 12 s batch: 155 of 198) and is logged with its note.
+pub(super) fn batch_disp_max() -> usize {
+    if crumbs::on() { 512 } else { 64 }
+}
 /// The last batches' dispatches by queue and sequence (a bounded window).
 static BATCH_DISP: Mutex<std::collections::VecDeque<(String, u64, Vec<DispNote>)>> = Mutex::new(std::collections::VecDeque::new());
 
@@ -32921,7 +33020,12 @@ fn note_batch_disp(queue: &str, seq: u64, d: Vec<DispNote>) {
 /// indirect ones the arguments' words as guest memory holds them now (the
 /// GPU may read a newer copy).
 fn log_batch_disp(queue: &str, seq: u64) {
-    let d = BATCH_DISP.lock().iter().find(|e| e.0 == queue && e.1 == seq).map(|e| e.2.clone());
+    log_batch_disp_in(queue, seq, 0..=u32::MAX)
+}
+
+/// `log_batch_disp` of the commands at places `at` only (each line led by its place).
+fn log_batch_disp_in(queue: &str, seq: u64, at: std::ops::RangeInclusive<u32>) {
+    let d = BATCH_DISP.lock().iter().find(|e| e.0 == queue && e.1 == seq).map(|e| e.2.iter().filter(|n| at.contains(&n.at)).copied().collect::<Vec<_>>());
     let Some(d) = d else {
         crate::info!("gpu[{queue}]: batch #{seq}: no dispatches noted");
         return;
@@ -32946,7 +33050,7 @@ fn log_batch_disp(queue: &str, seq: u64) {
                 "unreadable".to_string()
             };
             let user: Vec<String> = n.user.iter().map(|w| format!("{w:#x}")).collect();
-            format!("{l}; packet @{:#x} now [{now}]; user [{}]", n.packet, user.join(" "))
+            format!("{}: {l}; packet @{:#x} now [{now}]; user [{}]", n.at, n.packet, user.join(" "))
         })
         .collect();
     crate::info!("gpu[{queue}]: batch #{seq} dispatches:\n    {}", lines.join("\n    "));
