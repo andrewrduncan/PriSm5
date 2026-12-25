@@ -225,11 +225,11 @@ fixed! {
     sceErrorDialogTerminate => 0,
     // WebBrowserDialog: closed by the user as soon as it opens (3: finished), so that a title
     // waiting for its end does not wait for good.
-    sceWebBrowserDialogInitialize => 0,
-    sceWebBrowserDialogOpen => 0,
+    sceWebBrowserDialogInitialize => super::absent::WEB_DIALOG.set(1),
+    sceWebBrowserDialogOpen => super::absent::WEB_DIALOG.set(3),
     sceWebBrowserDialogUpdateStatus => 3,
     sceWebBrowserDialogGetResult => 0,
-    sceWebBrowserDialogTerminate => 0,
+    sceWebBrowserDialogTerminate => super::absent::WEB_DIALOG.set(0),
     // The user's use of a paid online feature, told to the system.
     sceNpNotifyPremiumFeature => 0,
     // LibcInternalExt diagnostics hooks.
@@ -297,8 +297,8 @@ fixed! {
     scePsmlMfsrRequestCapture => 0,
     scePsmlMfsrIsCaptureInProgress => 0,
     scePsmlMfsrSelectConfig => 0,
-    scePsmlMfsr2Init => 0x8A8A_0012u32, // the console has no upscaler (its later calls: `absent`)
-    scePsmlMfsr2CreateContext => 0x8A8A_0001u32,
+    scePsmlMfsr2Init => 0x80B0_0001u32,
+    scePsmlMfsr2CreateContext => 0x80B0_0001u32,
     // Rudp (offline: contexts are made, nothing is sent or received).
     sceRudpCreateContext => 1,
     sceRudpWrite => 0x8077_0013u32,

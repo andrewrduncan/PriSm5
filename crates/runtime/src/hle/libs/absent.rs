@@ -28,11 +28,13 @@ const DIALOG_ERROR_NOT_INITIALIZED: i32 = 0x80B8_0003u32 as i32;
 const DIALOG_ERROR_ALREADY_INITIALIZED: i32 = 0x80B8_0004u32 as i32;
 const DIALOG_ERROR_ARG_NULL: i32 = 0x80B8_000Du32 as i32;
 
-/// The install dialog (libScePlayGoDialog): 0 none, 1 initialized, 3 finished. The whole game is
-/// installed, so an opened dialog has nothing to wait for and is finished at once.
-struct InstallDialog(AtomicI32);
+/// A system dialog's state: 0 none, 1 initialized, 3 finished (an opened one has nothing to wait
+/// for and is finished at once).
+pub(super) struct Dialog(AtomicI32);
 
-impl InstallDialog {
+impl Dialog {
+    /// The message and browser dialogs' steps, which `online` and `missing` accept in any order.
+    pub(super) fn set(&self, state: i32) -> i32 { self.0.store(state, Ordering::Relaxed); 0 }
     fn init(&self) -> i32 {
         self.0.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).map_or(DIALOG_ERROR_ALREADY_INITIALIZED, |_| 0)
     }
@@ -44,7 +46,10 @@ impl InstallDialog {
     fn term(&self) -> i32 { if self.0.swap(0, Ordering::Relaxed) == 0 { DIALOG_ERROR_NOT_INITIALIZED } else { 0 } }
 }
 
-static INSTALL_DIALOG: InstallDialog = InstallDialog(AtomicI32::new(0));
+/// The install dialog (libScePlayGoDialog): the whole game is installed.
+static INSTALL_DIALOG: Dialog = Dialog(AtomicI32::new(0));
+pub(super) static MSG_DIALOG: Dialog = Dialog(AtomicI32::new(0));
+pub(super) static WEB_DIALOG: Dialog = Dialog(AtomicI32::new(0));
 static APP_LAUNCHER: AtomicI32 = AtomicI32::new(0);
 
 /// `sceNpAppLauncherLaunchApp`'s answer: no other app is started, so the launcher is never ready.
@@ -53,6 +58,9 @@ fn launch_app(ready: bool, name: bool) -> i32 {
 }
 
 sysv! {
+    fn sceMsgDialogGetStatus() -> i32 { MSG_DIALOG.status() }
+    fn sceWebBrowserDialogGetStatus() -> i32 { WEB_DIALOG.status() }
+
     fn scePlayGoDialogInitialize() -> i32 { INSTALL_DIALOG.init() }
     fn scePlayGoDialogOpen(param: *const u8) -> i32 { INSTALL_DIALOG.open(!param.is_null()) }
     fn scePlayGoDialogGetStatus() -> i32 { INSTALL_DIALOG.status() }
@@ -107,9 +115,6 @@ fixed! {
     scePsmlMfsr2ReleaseContext => MFSR2_ERROR_NOT_INITIALIZED,
     scePsmlMfsr2GetDispatchPacketsSizeInDwords => MFSR2_ERROR_NOT_INITIALIZED,
     scePsmlMfsr2GetDispatchPackets => MFSR2_ERROR_NOT_INITIALIZED,
-    // The dialogs end at once (`missing`, `online`): their state read without an update.
-    sceWebBrowserDialogGetStatus => 3,
-    sceMsgDialogGetStatus => 3,
     // Told to the system, nothing comes back.
     sceSystemServicePowerTick => 0,
     sceSystemServiceReportAbnormalTermination => 0,
@@ -157,7 +162,7 @@ mod tests {
 
     #[test]
     fn install_dialog_of_an_installed_game_is_finished_once_opened() {
-        let d = InstallDialog(AtomicI32::new(0));
+        let d = Dialog(AtomicI32::new(0));
         assert_eq!((d.status(), d.open(true), d.term()), (0, DIALOG_ERROR_NOT_INITIALIZED, DIALOG_ERROR_NOT_INITIALIZED));
         assert_eq!((d.init(), d.init(), d.status()), (0, DIALOG_ERROR_ALREADY_INITIALIZED, 1));
         assert_eq!((d.open(false), d.status()), (DIALOG_ERROR_ARG_NULL, 1));
@@ -167,6 +172,26 @@ mod tests {
     #[test]
     fn no_other_app_is_ever_launched() {
         for (ready, name) in [(false, false), (false, true), (true, false), (true, true)] { assert_ne!(launch_app(ready, name), 0); }
+    }
+
+    /// A dialog's state read before it was opened is not "finished".
+    #[test]
+    fn a_dialog_is_finished_only_once_opened() {
+        let call = |nid: &str, lib: &str| {
+            let f: extern "sysv64" fn(u64) -> i64 = unsafe { std::mem::transmute(crate::hle::registry().lookup(lib, nid).unwrap().addr as usize) };
+            f(0) as i32
+        };
+        let web = "libSceWebBrowserDialog";
+        let status = || call("CFTG6a8TjOU", web);
+        assert_eq!(status(), 0);
+        WEB_DIALOG.set(1);
+        assert_eq!(status(), 1);
+        WEB_DIALOG.set(3);
+        assert_eq!(status(), 3);
+        WEB_DIALOG.set(0);
+        assert_eq!(status(), 0);
+        MSG_DIALOG.set(0);
+        assert_eq!(call("CWVW78Qc3fI", "libSceMsgDialog.native"), 0);
     }
 
     /// Each import as titles name it (library and hash) finds its function here.
