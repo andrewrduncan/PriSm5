@@ -522,11 +522,11 @@ fn last_used(store: &std::path::Path) -> std::time::SystemTime {
 const OLD_DONE: &str = "old-list.done";
 
 /// (plan key, spec hash) of each translation the newest store of another translator version
-/// loaded in its runs (its load lists, the newest first, in order), with `missing_only` those
-/// this store lacks: what the version before an update used, made again ahead
-/// (`precompile::old_list_ahead`). Empty once that pass was through (`old_list_done`).
-pub fn old_list(missing_only: bool) -> Vec<(u64, u64)> {
-    old_store().map_or_else(Vec::new, |old| missing_in(&old, |k, s| missing_only && path(k, s).is_some_and(|p| p.exists())))
+/// loaded in its runs (its load lists, the newest first, in order): what the version before an
+/// update used, made again ahead (`precompile::old_list_ahead`, by program: the spec hashes
+/// are that version's). Empty once that pass was through (`old_list_done`).
+pub fn old_list() -> Vec<(u64, u64)> {
+    old_store().map_or_else(Vec::new, |old| missing_in(&old, |_, _| false))
 }
 
 /// The newest store of another translator version while the pass over its lists isn't through
@@ -749,7 +749,7 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
     );
 }
 
-fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
+pub(crate) fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     // (Translations made with 64-bit image atomics on, a device setting: kept apart.)
     let wide = if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
     // (And those made with Float64 on.)
