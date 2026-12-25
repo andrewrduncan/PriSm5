@@ -186,6 +186,25 @@ fn is_fill(p: &Prepared) -> bool {
     movs_ok && st.buf_srsrc() == 0 && st.vdst() == 0 && st.buf_vaddr() == 4 && st.buf_idxen()
 }
 
+/// Why `fill_value` takes no word from a dispatch of the fill kernel (`FILL`, its operands
+/// included): None for another program or one it takes. Diagnosis (`Exec`'s dispatch logs it once
+/// per program and reason, with the V# and s4..s7).
+pub fn fill_refused(p: &Prepared) -> Option<&'static str> {
+    if p.user.len() < 8 || !is_fill(p) || fill_value(p).is_some() {
+        return None;
+    }
+    Some(fill_refusal(&p.user[4..8]))
+}
+
+/// The reason for `fill_refused` from the value s4..s7 of a fill `fill_value` did not take.
+fn fill_refusal(value: &[u32]) -> &'static str {
+    if value.iter().any(|&w| w != value[0]) {
+        "s4..s7 differ"
+    } else {
+        "one word, neither 0 nor all ones, through a format that does not store it unchanged"
+    }
+}
+
 /// The constant fill kernel: the element index (`v_lshl_add_u32`, as the fill kernel's), a
 /// `v_mov_b32` of an inline 0 or -1 and one `buffer_store_format_x` of it at that index through
 /// the V# in s[0:3]. Star Wars Galactic Racer clears its display buffers' CMASK so every frame
@@ -732,6 +751,12 @@ mod tests {
         let mut code = REG_FILL_CODE;
         code[4] |= 1 << 16;
         assert_eq!(word(&code, &user), None);
+    }
+
+    #[test]
+    fn a_refused_fill_says_whether_its_components_differ() {
+        assert_eq!(fill_refusal(&[0, 0, 0, 0x3f80_0000]), "s4..s7 differ");
+        assert!(fill_refusal(&[0x3f80_0000; 4]).starts_with("one word"));
     }
 
     #[test]
