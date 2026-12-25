@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 266] = [
+    static ALL: [Tunable; 267] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -318,6 +318,7 @@ pub mod tune {
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "run_ahead", env: "DS_RUN_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -878,6 +879,7 @@ pub mod tune {
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
+    const RUN_AHEAD: usize = 266;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1067,6 +1069,15 @@ pub mod tune {
     #[inline]
     pub fn tex_large_check() -> bool {
         get(TEX_LARGE) & 4 != 0
+    }
+
+    /// A parallel run of the graphics command processor seen for the first time hands all its
+    /// draws to the compile workers at its planning, in the run's order, before its chunks are
+    /// recorded (`Cp::run_ahead`): of a session's first uses 81 % were in no scan and all
+    /// workers slept at 94 % (native-ad91, 2026-12-25). A run met again costs a set look-up.
+    #[inline]
+    pub fn run_ahead() -> bool {
+        get(RUN_AHEAD) != 0
     }
 
     /// The lean lane works a part that a program's draw-time expressions share out once a
@@ -1500,6 +1511,7 @@ pub mod tune {
         assert_eq!(ALL[PICK_BASE].name, "pick_base");
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
+        assert_eq!(ALL[RUN_AHEAD].name, "run_ahead");
     }
 
     #[cfg(test)]

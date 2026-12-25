@@ -217,6 +217,11 @@ impl DrawsSeen {
     /// it, and 26 of the 28 pipelines the command processor made itself in the longest frame were
     /// of programs never handed over; 2026-12-23.)
     fn pick(&mut self, keys: &[DrawKey], max: usize) -> (Vec<usize>, usize) {
+        self.pick_in(keys, max, false)
+    }
+
+    /// `pick`; `ordered`: the new draws in the scan's order (`submit_run_draws`), not ranked.
+    fn pick_in(&mut self, keys: &[DrawKey], max: usize, ordered: bool) -> (Vec<usize>, usize) {
         if self.draws.len() > DRAWS_SEEN_MAX {
             *self = Self::default();
         }
@@ -233,6 +238,9 @@ impl DrawsSeen {
             ranked[if new_programs { 0 } else if new_state { 1 } else { 2 }].push(i);
         }
         let mut picked = ranked.concat();
+        if ordered {
+            picked.sort_unstable();
+        }
         let over = picked.len().saturating_sub(max);
         picked.truncate(max);
         // (Those over the limit are not marked, so a later scan hands them over.)
@@ -284,6 +292,60 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
     ensure_workers();
     POOL.jobs.lock().extend(jobs);
     POOL.cv.notify_all();
+}
+
+/// `tune run_ahead`: [runs scanned, their draws found, handed over, scan ns, runs met again,
+/// their look-ups' ns].
+static RUN_AHEAD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A run met again (`Cp::run_ahead`): its look-up's `ns`.
+pub fn note_run_seen(ns: u64) {
+    RUN_AHEAD[4].fetch_add(1, Ordering::Relaxed);
+    RUN_AHEAD[5].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// The draws of a parallel run seen for the first time (`Cp::run_ahead`, after `ns` of
+/// scanning): each new one handed to the workers in the run's order, ahead of the jobs queued
+/// (the run's chunks are recorded next), the first first.
+pub fn submit_run_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRegs)>, ns: u64) {
+    RUN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+    RUN_AHEAD[1].fetch_add(draws.len() as u64, Ordering::Relaxed);
+    RUN_AHEAD[3].fetch_add(ns, Ordering::Relaxed);
+    let keys: Vec<DrawKey> = draws
+        .iter()
+        .map(|(vs, ps, regs)| DrawKey {
+            programs: (shaders::ngg_addr_of(vs.regs()), ps.as_ref().map_or(0, |p| shaders::ps_addr_of(p.regs()))),
+            state: regs.hash64(),
+            regs: (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs()))),
+        })
+        .collect();
+    let (picked, _) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick_in(&keys, usize::MAX, true);
+    let mut draws: Vec<_> = draws.into_iter().map(Some).collect();
+    let jobs: Vec<Job> = picked.into_iter().filter_map(|i| draws[i].take()).map(|d| Job::Draw(Box::new(d))).collect();
+    if jobs.is_empty() {
+        return;
+    }
+    RUN_AHEAD[2].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+    ensure_workers();
+    {
+        let mut q = POOL.jobs.lock();
+        for j in jobs.into_iter().rev() {
+            q.push_front(j);
+        }
+    }
+    POOL.cv.notify_all();
+}
+
+/// Status part of `tune run_ahead`.
+fn run_ahead_line() -> String {
+    let [runs, found, handed, ns, again, again_ns] = std::array::from_fn(|k| RUN_AHEAD[k].load(Ordering::Relaxed));
+    format!(
+        "    runs handed to the compile workers at their planning (`tune run_ahead` {}): {runs} runs scanned ({:.1} ms), {found} draws found, {handed} handed over; runs met again {again} ({:.2} ms of look-ups, {:.0} ns each)\n",
+        super::tune::run_ahead() as u8,
+        ns as f64 / 1e6,
+        again_ns as f64 / 1e6,
+        if again > 0 { again_ns as f64 / again as f64 } else { 0.0 },
+    )
 }
 
 /// A scanned draw: its stages prepared from the registers the scan saw, then its pipeline
@@ -714,7 +776,7 @@ pub fn status() -> String {
         )
     } else {
         String::new()
-    };
+    } + &if super::tune::run_ahead() || RUN_AHEAD[0].load(Ordering::Relaxed) > 0 { run_ahead_line() } else { String::new() };
     if s[SCANS] == 0 && s[AT_WAITS] == 0 {
         return gfx;
     }
@@ -987,4 +1049,19 @@ mod compile_limit_tests {
         assert!((1..=2).contains(&peak.load(Ordering::SeqCst)));
         assert_eq!(*gate.active.lock(), 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_runs_draws_go_over_in_its_order_and_each_once() {
+    let k = |p: u64, st: u64, r: u64| DrawKey { programs: (p, 0x10), state: st, regs: (r, 0) };
+    // (Ranked, the new programs would go first: 2 before 1.)
+    let keys = [k(1, 7, 1), k(1, 8, 2), k(2, 7, 3), k(1, 8, 2)];
+    let mut seen = DrawsSeen::default();
+    let (picked, over) = seen.pick_in(&keys, usize::MAX, true);
+    assert_eq!((picked, over), (vec![0, 1, 2], 0), "in order, the repeat once");
+    let (again, _) = seen.pick_in(&keys, usize::MAX, true);
+    assert!(again.is_empty(), "a run met again hands nothing over");
+    let mut ranked = DrawsSeen::default();
+    assert_eq!(ranked.pick(&keys, usize::MAX).0, vec![0, 2, 1], "a waiting draw's scan still ranks");
 }

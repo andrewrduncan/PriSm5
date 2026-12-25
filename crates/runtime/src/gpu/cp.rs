@@ -5392,6 +5392,9 @@ impl Cp {
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
         let PlanScan { ends, ats, draws, progs, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        if super::tune::run_ahead() && self.main_gfx && !self.compute && super::compile::gfx_ahead() {
+            self.run_ahead(f, from, run_end, sig);
+        }
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
@@ -6671,6 +6674,41 @@ impl Cp {
         super::compile::submit_draws(draws, ns);
     }
 
+    /// `tune run_ahead`: a run seen for the first time (by its signature, on this thread) hands
+    /// its draws to the compile workers before its chunks are recorded, in the run's order, from
+    /// this command processor's registers at the run's start (`scan_commands`, as at a waiting
+    /// draw, but over the workers' run too). A key that turns out otherwise at execution costs a
+    /// compile, never a draw: execution makes its own. A run met again: one set look-up.
+    fn run_ahead(&self, f: &Fetched, from: u64, end: u64, sig: u64) {
+        thread_local! {
+            static SEEN: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
+        }
+        let t = Instant::now();
+        let new = SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() >= 1 << 16 {
+                s.clear();
+            }
+            s.insert(sig)
+        });
+        if !new {
+            super::compile::note_run_seen(t.elapsed().as_nanos() as u64);
+            return;
+        }
+        let (cmds, _, ns) = self.scan_commands_in(f, from, end, None, true, true);
+        let draws: Vec<_> = cmds
+            .into_iter()
+            .filter_map(|c| {
+                let [vs, ps] = c.stages;
+                match (vs, c.gfx) {
+                    (Some(vs), Some(g)) if vs.regs().kind == super::shaders::StageKind::Vertex => Some((vs, ps, g)),
+                    _ => None,
+                }
+            })
+            .collect();
+        super::compile::submit_run_draws(draws, ns);
+    }
+
     /// Direct dispatches of program `addr` of 1 to `small` workgroups right
     /// after the current command, up to `max`, before a dispatch of another
     /// program, a draw or a call (`exec`: the first
@@ -6770,13 +6808,19 @@ impl Cp {
     /// reads next, `ScanPath`, but for one GPU work still writes, as it
     /// answers for a range): the commands, why it ended, its nanoseconds.
     fn scan_commands(&self, f: &Fetched, from: u64, end: u64, whole: Option<&dyn Fn(u64, u64) -> bool>, want_gfx: bool) -> (Vec<AheadCmd>, usize, u64) {
+        self.scan_commands_in(f, from, end, whole, want_gfx, false)
+    }
+
+    /// `scan_commands`; `run`: the range is a run the parallel workers record, its commands kept
+    /// (`run_ahead`; elsewhere such a run's commands are left to its workers).
+    fn scan_commands_in(&self, f: &Fetched, from: u64, end: u64, whole: Option<&dyn Fn(u64, u64) -> bool>, want_gfx: bool, run: bool) -> (Vec<AheadCmd>, usize, u64) {
         use super::ahead::{END_ARGS, END_BUFFER, END_HEADER, END_INVALID, END_MAX, END_PREDICATED};
         const WAIT_SCAN_MAX: usize = 1024;
         let t0 = Instant::now();
         let goes_on = whole.filter(|_| super::compile::scan_goes_on());
         let whole = whole.is_some();
         // Runs this command processor would split among parallel workers.
-        let par_min = if !whole && f.words.is_empty() && !super::capture::capturing() && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) {
+        let par_min = if !run && !whole && f.words.is_empty() && !super::capture::capturing() && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) {
             if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() }
         } else {
             usize::MAX
