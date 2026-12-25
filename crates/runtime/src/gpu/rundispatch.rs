@@ -754,13 +754,19 @@ mod tests {
         let late = || crate::gpu::fe2::UNIMPORTED_WB[6].load(Relaxed);
         let before = late();
         let (bytes, placed) = d.run_placed().unwrap();
-        let got = super::words(&bytes[0]);
+        let at_l1 = super::words(&bytes[0]);
         assert!(late() > before, "the stores went the late way (else the test proves nothing)");
+        // A LATER batch's label (L2) announces them too (MAIN 20:14Z): one that writes nothing, so
+        // its end-of-pipe label is the card's own, right after.
+        let l2 = super::Dispatch { code: vec![0xbf810000], user: Vec::new(), buffers: Vec::new(), from: None, ..d };
+        l2.run_placed().unwrap();
+        let at_l2 = super::words(unsafe { std::slice::from_raw_parts(placed[0] as *const u8, 80 * 4) });
         let want: Vec<u32> = (0..80).map(|i| if i < 64 { i } else { 0xDEAD }).collect();
-        if got != want {
+        if at_l1 != want || at_l2 != want {
             eprintln!("{}", failure_evidence(placed[0], 80 * 4));
         }
-        assert_eq!(got, want, "seen when the label was");
+        let wrong: Vec<&str> = [(at_l1 != want, "its own label (L1)"), (at_l2 != want, "the next batch's label (L2)")].into_iter().filter(|w| w.0).map(|w| w.1).collect();
+        assert!(wrong.is_empty(), "stores missing when seen through {}", wrong.join(" and "));
     }
 
     #[test]
