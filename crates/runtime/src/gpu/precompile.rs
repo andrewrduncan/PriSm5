@@ -468,21 +468,27 @@ fn program_ranks(list: &[(u64, u64)]) -> HashMap<u64, u32> {
 /// What to translate ahead from the specs kept today (`(code hash, spec, is it graphics)`): those of
 /// the old list's programs whose translation `have` lacks, by their program's first place, one
 /// spec of each program before any program's second (a spec whose key the old list names exactly
-/// first), so every program gets its first-needed spec early. Also (programs listed, of them with
-/// no spec kept).
-fn old_order<C>(list: &[(u64, u64)], cands: Vec<(u64, C, Spec, bool)>, have: impl Fn(u64, u64) -> bool) -> (Vec<(u64, C, Spec, bool)>, usize, usize) {
+/// first), so every program gets its first-needed spec early. Also [programs listed,
+/// of them with no spec kept, of them with every kept spec's translation here already].
+fn old_order<C>(list: &[(u64, u64)], cands: Vec<(u64, C, Spec, bool)>, have: impl Fn(u64, u64) -> bool) -> (Vec<(u64, C, Spec, bool)>, [usize; 3]) {
     let ranks = program_ranks(list);
     let exact: std::collections::HashSet<(u64, u64)> = list.iter().copied().collect();
     let mut by: HashMap<u64, Vec<(bool, u64, C, Spec, bool)>> = HashMap::new();
     let mut seen = std::collections::HashSet::new();
+    let mut kept = std::collections::HashSet::new();
     for (h, c, spec, gfx) in cands {
         let k = super::shaders::stored_keys(h, &spec);
-        if !ranks.contains_key(&(k.0 & PROGRAM)) || !seen.insert(k) || have(k.0, k.1) {
+        if !ranks.contains_key(&(k.0 & PROGRAM)) || !seen.insert(k) {
+            continue;
+        }
+        kept.insert(k.0 & PROGRAM);
+        if have(k.0, k.1) {
             continue;
         }
         by.entry(k.0 & PROGRAM).or_default().push((!exact.contains(&k), h, c, spec, gfx));
     }
-    let unmatched = ranks.keys().filter(|p| !by.contains_key(p)).count();
+    let unmatched = ranks.keys().filter(|p| !kept.contains(*p)).count();
+    let all_there = kept.iter().filter(|p| !by.contains_key(*p)).count();
     // (By round, then by the program's place: a program's j-th spec after every program's j-1-th.)
     let mut out: Vec<((usize, u32), (u64, C, Spec, bool))> = Vec::new();
     for (p, mut v) in by {
@@ -491,16 +497,18 @@ fn old_order<C>(list: &[(u64, u64)], cands: Vec<(u64, C, Spec, bool)>, have: imp
     }
     out.sort_by_key(|e| e.0);
     let out = out.into_iter().map(|e| e.1).collect();
-    (out, ranks.len(), unmatched)
+    (out, [ranks.len(), unmatched, all_there])
 }
 
-/// [listed missing, translated, already there, no code or spec kept, refused, pipelines' jobs
+/// [listed missing, translated, already there, (unused since the lists are matched by program:
+/// `OLD_PROGRAMS`), refused, pipelines' jobs
 /// queued, ms, ms stood back while the title waited, pipelines' jobs done, translations through].
 static OLD: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// `OLD`'s first five by stage: [compute, graphics].
 static OLD_STAGE: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
-/// [programs in the old lists, of them with no spec kept here (never learned: made at first use)].
-static OLD_PROGRAMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// [programs in the old lists, of them with no spec kept here (never learned: made at first use),
+/// of them with every kept spec's translation here already (a draw's, or a pass before)].
+static OLD_PROGRAMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Waits while the title waits (`hitch::title_waited_within`: a draw for a translation or a
 /// pipeline, or a title thread for a file submission, 2 ms or more, in the last half second):
@@ -551,9 +559,13 @@ fn old_lists_are_matched_by_program_one_spec_of_each_first() {
     let old = vec![(key(0xb, 1).0, 1), (key(0xa, 1).0, 2), (key(0xc, 0).0, 3), (key(0xb, 1).0, 4)];
     let cands = vec![(0xa, 'a', spec(1), false), (0xb, 'b', spec(1), true), (0xb, 'B', spec(1), true), (0xd, 'd', spec(1), false)];
     // (Specs are the same per program here, so the second of 0xb is one key: made once.)
-    let (v, programs, unmatched) = old_order(&old, cands.clone(), |_, _| false);
+    let (v, programs) = old_order(&old, cands.clone(), |_, _| false);
     assert_eq!(v.iter().map(|e| e.1).collect::<String>(), "ba");
-    assert_eq!((programs, unmatched), (3, 1));
+    assert_eq!(programs, [3, 1, 0]);
+    // (A program whose translations are all here is no program without a spec.)
+    let (v, programs) = old_order(&old, cands.clone(), |k, _| k == key(0xa, 1).0);
+    assert_eq!(v.iter().map(|e| e.1).collect::<String>(), "b");
+    assert_eq!(programs, [3, 1, 1]);
     // One spec of each program before any program's second; an exactly named key first in its program.
     let cands = vec![(0xb, '2', spec(1), true), (0xa, 'a', spec(1), false), (0xb, '1', Spec { cs_local_size: [9, 1, 1], ..spec(1) }, true)];
     let exact = key(0xb, 1);
@@ -561,8 +573,9 @@ fn old_lists_are_matched_by_program_one_spec_of_each_first() {
     let (v, ..) = old_order(&old, cands.clone(), |_, _| false);
     assert_eq!(v.iter().map(|e| e.1).collect::<String>(), "2a1");
     // What this store holds is passed (a pass cut short goes on).
-    let (v, ..) = old_order(&old, cands, |k, s| (k, s) == exact);
+    let (v, programs) = old_order(&old, cands, |k, s| (k, s) == exact);
     assert_eq!(v.iter().map(|e| e.1).collect::<String>(), "1a");
+    assert_eq!(programs, [2, 0, 0]);
 }
 
 #[cfg(test)]
@@ -644,9 +657,10 @@ pub fn old_list_ahead() {
                 }
             }
         }
-        let (list, programs, unmatched) = old_order(&list, cands, |k, s| super::trcache::path(k, s).is_some_and(|p| p.exists()));
-        OLD_PROGRAMS[0].store(programs as u64, Ordering::Relaxed);
-        OLD_PROGRAMS[1].store(unmatched as u64, Ordering::Relaxed);
+        let (list, programs) = old_order(&list, cands, |k, s| super::trcache::path(k, s).is_some_and(|p| p.exists()));
+        for (c, n) in OLD_PROGRAMS.iter().zip(programs) {
+            c.store(n as u64, Ordering::Relaxed);
+        }
         if list.is_empty() {
             // (Nothing missing: a start going on with the pipelines, or none to make.)
             crate::info!("{}", old_line());
@@ -696,12 +710,11 @@ pub fn old_list_ahead() {
 fn old_line() -> String {
     let [n, _, _, _, _, _, ms, back, _, _] = OLD.each_ref().map(|x| x.load(Ordering::Relaxed));
     let st = |g: usize, i: usize| OLD_STAGE[g][i].load(Ordering::Relaxed);
-    let [programs, unmatched] = OLD_PROGRAMS.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let [programs, unmatched, all_there] = OLD_PROGRAMS.each_ref().map(|x| x.load(Ordering::Relaxed));
     let (jobs, done) = (PARTS.jobs.load(Ordering::Relaxed), PARTS.done.load(Ordering::Relaxed));
     let played = super::hitch::flipped();
     format!(
-        "gpu: after an update: the version before loaded {programs} programs; {} with no spec kept here (left to their first use); {n} translations of the rest to make: compute {} made, {} there already, {} no longer translate; graphics {} made, {} there already, {} no longer translate; in {:.1} s, {} the first picture; pipelines' jobs {done} of {jobs} done; stood back {:.1} s while the title waited (`old_list_ahead`)",
-        unmatched,
+        "gpu: after an update: the version before loaded {programs} programs; {unmatched} with no spec kept here (left to their first use), {all_there} with all their translations here already; {n} translations of the rest to make: compute {} made, {} there already, {} no longer translate; graphics {} made, {} there already, {} no longer translate; in {:.1} s, {} the first picture; pipelines' jobs {done} of {jobs} done; stood back {:.1} s while the title waited (`old_list_ahead`)",
         st(0, 1), st(0, 2), st(0, 4), st(1, 1), st(1, 2), st(1, 4),
         ms as f64 / 1000.0,
         if played { "after" } else { "before" },
