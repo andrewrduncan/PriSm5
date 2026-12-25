@@ -517,7 +517,55 @@ pub struct Cp {
 /// measured yet), and the frame it was last planned in.
 struct RunCost {
     costs: Vec<f32>,
+    /// The draws of each command (`tune multi_share`; else empty): a chunk that executed a part of
+    /// a multi-draw measured that part's share.
+    draws: Vec<u32>,
     seen: u64,
+}
+
+/// `tune multi_share`: where `m` workers' chunks begin, cut inside multi-draw packets too: command
+/// and draw. `weights` and `draws` of each command; the command processor's own part before them
+/// weighs `main` of a chunk's. No part of a packet makes fewer than `min` draws. Chunks that would
+/// begin at the same place are one.
+fn share_places(weights: &[f64], draws: &[u32], main: f64, m: usize, min: u32) -> Vec<(usize, u32)> {
+    let total: f64 = weights.iter().sum();
+    let mut out: Vec<(usize, u32)> = Vec::with_capacity(m);
+    let (mut i, mut before) = (0, 0.0);
+    for j in 0..m {
+        let target = total * (main + j as f64) / (main + m as f64);
+        while i < weights.len() && before + weights[i] <= target {
+            before += weights[i];
+            i += 1;
+        }
+        if i == weights.len() {
+            break;
+        }
+        let (part, d) = ((target - before) / weights[i], draws[i]);
+        let k = (part * d as f64).round() as u32;
+        let at = if d < 2 * min {
+            (i + (part >= 0.5) as usize, 0)
+        } else if k < min {
+            (i, 0)
+        } else if d - k < min {
+            (i + 1, 0)
+        } else {
+            (i, k)
+        };
+        let last = out.last().copied().unwrap_or((0, 0));
+        if at.0 < weights.len() && at > last && (at.0 > last.0 || last.1 == 0 || at.1 - last.1 >= min) {
+            out.push(at);
+        }
+    }
+    out
+}
+
+/// Each command's weight for `share_places`: its measured cost; not measured (the command
+/// processor's own part is not), its draws at the mean measured cost of one.
+fn share_weights(costs: &[f32], draws: &[u32]) -> Vec<f64> {
+    let known = || costs.iter().zip(draws).filter(|(c, _)| c.is_finite());
+    let (sum, n) = known().fold((0.0, 0.0), |(s, n), (&c, &d)| (s + c as f64, n + d as f64));
+    let each = if sum > 0.0 && n > 0.0 { sum / n } else { 1.0 };
+    costs.iter().zip(draws).map(|(&c, &d)| if c.is_finite() { (c as f64).max(1e-3) } else { each * d.max(1) as f64 }).collect()
 }
 
 /// Splits commands [main_n, n) into `m` chunks of about equal summed cost
@@ -806,6 +854,15 @@ struct ParRun {
     from: u64,
 }
 
+impl ParRun {
+    /// The draw chunk `i` begins at, and the command it ends in with the draw it ends before
+    /// (`Cp::note_chunk_costs`; 0: at the packets' own bounds).
+    fn parts(&self, i: usize) -> (u32, (usize, u32)) {
+        let end = self.firsts.get(i + 1).zip(self.starts.get(i + 1)).map_or((0, 0), |(&c, s)| (c, s.1));
+        (self.starts.get(i).map_or(0, |s| s.1), end)
+    }
+}
+
 /// How many frames a run's cut is kept (`Cp::run_cuts`).
 const CUT_FRAMES: u64 = 600;
 
@@ -826,6 +883,8 @@ struct Unheld {
 /// flushes or cache actions, its signature (packet headers), why it ends and where.
 struct PlanScan {
     ends: Vec<u64>,
+    /// The commands' packets.
+    ats: Vec<u64>,
     /// The draws of each command: a multi-draw's records (its count where memory holds that is
     /// not read here: 1).
     draws: Vec<u32>,
@@ -850,6 +909,22 @@ impl PlanScan {
     }
 }
 
+/// Whether a run of commands that make `draws` draws each is cut inside its multi-draw packets
+/// (`tune multi_share`: the fewest draws of a part).
+fn shares(draws: &[u32]) -> bool {
+    let min = super::tune::multi_share() as u32;
+    min != 0 && draws.iter().any(|&d| d >= 2 * min)
+}
+
+/// `tune multi_share`: [runs cut inside a packet, the packets, chunks that begin inside one].
+static SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Status part of `tune multi_share`.
+pub fn shared_line() -> String {
+    let v = SHARED.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!("    multi-draw packets shared among the workers (`tune multi_share` {}): {} in {} runs, {} chunks begun inside one\n", super::tune::multi_share(), v[1], v[0], v[2])
+}
+
 /// How a run is split whose commands make `draws` draws each: its chunks (`most` at most) and the
 /// fewest commands of one; None: too short to split. `by_draws`: its length is its draws, else its
 /// commands (`tune run_multi_start` 2), and the fewest commands are those that make `chunk_min`
@@ -858,6 +933,11 @@ impl PlanScan {
 fn run_chunks(draws: &[u32], by_draws: bool, par_min: usize, chunk_min: usize, most: usize) -> Option<(usize, usize)> {
     let n = draws.len();
     let length = if by_draws { draws.iter().map(|&d| d as usize).sum() } else { n };
+    // (Cut inside its packets, `share_places`: more chunks than commands.)
+    if by_draws && shares(draws) {
+        let chunks = most.min(length / chunk_min);
+        return (length >= par_min && chunks >= 2).then_some((chunks, 1));
+    }
     let chunks = most.min(length / chunk_min).min(n);
     (length >= par_min && chunks >= 2).then(|| (chunks, (chunk_min * n).div_ceil(length).clamp(1, n / chunks)))
 }
@@ -4644,6 +4724,7 @@ impl Cp {
     fn plan_scan(&mut self, f: &Fetched, from: u64, end: u64, max: usize) -> PlanScan {
         // The run's commands, its end and the indirect arguments read in it.
         let mut ends: Vec<u64> = Vec::new();
+        let mut ats: Vec<u64> = Vec::new();
         let mut draws: Vec<u32> = Vec::new();
         let mut args: Vec<(u64, u64)> = Vec::new();
         // (A count or a dispatch among them: the CPU reads those.)
@@ -4721,6 +4802,7 @@ impl Cp {
                 }
                 dispatched |= matches!(node.op, Op::Dispatch(_));
                 ends.push(next);
+                ats.push(at);
                 draws.push(match node.op {
                     Op::Draw(Draw::IndirectMulti { max_count, count_address: None, .. }) => max_count.clamp(1, 1 << 16),
                     _ => 1,
@@ -4820,17 +4902,58 @@ impl Cp {
             HS_STATS[0].fetch_add(own_waits.len() as u64, Ordering::Relaxed);
             HS_STATS[3].fetch_add(hs_events, Ordering::Relaxed);
         }
-        PlanScan { ends, draws, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+        PlanScan { ends, ats, draws, args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end }
+    }
+
+    /// `tune multi_share`: where `m` workers' chunks of a run begin (command, draw), and what each
+    /// was expected to cost, by what the split went by (`par::Laps`). None: not cut inside a packet.
+    fn share_run(&mut self, draws: &[u32], m: usize, sig: u64) -> Option<(Vec<(usize, u32)>, (usize, Vec<f64>))> {
+        let n = draws.len();
+        // (`plan_chunks`' key and entry.)
+        let sig = (sig ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let frame = super::FRAMES.load(Ordering::Relaxed);
+        let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], draws: Vec::new(), seen: frame });
+        rc.seen = frame;
+        if rc.costs.len() != n {
+            return None;
+        }
+        if rc.draws != draws {
+            rc.draws = draws.to_vec();
+        }
+        let weights = share_weights(&rc.costs, draws);
+        let measured = rc.costs.iter().any(|c| c.is_finite());
+        let mut places = share_places(&weights, draws, super::par::main_weight(), m, super::tune::multi_share() as u32);
+        // (Fewer commands than chunks: cut only inside one, the largest in halves at least.)
+        if n <= m && places.iter().all(|p| p.1 == 0) {
+            let (i, &d) = draws.iter().enumerate().max_by_key(|d| d.1)?;
+            places = vec![(i, d / 2)];
+        }
+        let inside = places.iter().filter(|p| p.1 != 0);
+        if inside.clone().next().is_none() {
+            return None;
+        }
+        let mut packets: Vec<usize> = inside.clone().map(|p| p.0).collect();
+        SHARED[2].fetch_add(packets.len() as u64, Ordering::Relaxed);
+        packets.dedup();
+        SHARED[1].fetch_add(packets.len() as u64, Ordering::Relaxed);
+        SHARED[0].fetch_add(1, Ordering::Relaxed);
+        let before = |&(i, k): &(usize, u32)| weights[..i].iter().sum::<f64>() + if k == 0 { 0.0 } else { weights[i] * k as f64 / draws[i] as f64 };
+        let at: Vec<f64> = places.iter().map(before).chain([weights.iter().sum()]).collect();
+        let est = at.windows(2).map(|w| w[1] - w[0]).collect();
+        Some((places, (if measured { 0 } else { 1 }, est)))
     }
 
     /// A split run's chunks (`par_plan`, `plan_ahead`) and the walks of the command stream for
     /// their start states and the run's end state (`tune past_runs`; not for a held run).
     /// `timing`: `tune cp_classes`' counters.
     #[allow(clippy::too_many_arguments)]
-    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], draws: Option<&[u32]>, run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
+    fn plan_chunks(&mut self, f: &Fetched, from: u64, ends: &[u64], ats: &[u64], draws: Option<&[u32]>, run_end: u64, n: usize, chunks: usize, chunk_min: usize, sig: u64, held_run: bool, timing: bool, whole: bool) -> PlanChunks {
+        let shared = draws.filter(|d| !whole && shares(d)).and_then(|d| self.share_run(d, chunks - 1, sig));
         // The main command processor's chunk first (`par::main_weight`
         // times a worker's), then equal ones for the workers' queue.
-        let (mut main_n, m) = recording_split(n, chunks, chunk_min, super::par::main_weight(), whole);
+        // (Cut inside packets: `share_run` has the places.)
+        let (mut main_n, m) = if shared.is_some() { (0, 1) } else { recording_split(n, chunks, chunk_min, super::par::main_weight(), whole) };
+        let draws = draws.filter(|_| shared.is_none());
         // (`draws`, a multi-draw's records counted: the shares are of the draws.)
         if let Some(d) = draws.filter(|_| !whole) {
             let w = super::par::main_weight();
@@ -4846,7 +4969,7 @@ impl Cp {
                 self.run_costs_pruned = frame;
                 self.run_costs.retain(|_, r| r.seen + 120 >= frame);
             }
-            let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], seen: frame });
+            let rc = self.run_costs.entry(sig).or_insert_with(|| RunCost { costs: vec![f32::NAN; n], draws: Vec::new(), seen: frame });
             rc.seen = frame;
             if rc.costs.len() == n {
                 cost_firsts(&rc.costs, main_n, n, m, chunk_min)
@@ -4871,7 +4994,15 @@ impl Cp {
             let each = (0..firsts.len()).map(|i| sum(firsts[i], firsts.get(i + 1).copied().unwrap_or(n))).collect();
             (if by_cost { 0 } else if draws.is_some() { 1 } else { 2 }, each)
         };
-        let starts: Vec<super::par::Place> = firsts.iter().map(|&i| (if i == 0 { from } else { ends[i - 1] }, 0)).collect();
+        let mut starts: Vec<super::par::Place> = firsts.iter().map(|&i| (if i == 0 { from } else { ends[i - 1] }, 0)).collect();
+        let (mut firsts, mut est) = (firsts, est);
+        if let Some((places, shares)) = shared {
+            // (A part of the first command is the command processor's: its part is not empty.)
+            main_n = places[0].0.max(1);
+            starts = places.iter().map(|&(i, k)| if k != 0 { (ats[i], k) } else { (if i == 0 { from } else { ends[i - 1] }, 0) }).collect();
+            firsts = places.iter().map(|p| p.0).collect();
+            est = shares;
+        }
         // The state at each chunk's start.
         let mut st = self.chunk_state();
         let mut states: Vec<Box<ChunkState>> = Vec::new();
@@ -4989,7 +5120,7 @@ impl Cp {
         };
         let start = self.chunk_state();
         let whole = self.main_gfx && !self.compute && super::par::whole_run() && scan.pure_direct();
-        let chunks = self.plan_chunks(f, from, &scan.ends, by_draws.then_some(&scan.draws[..]), scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
+        let chunks = self.plan_chunks(f, from, &scan.ends, &scan.ats, by_draws.then_some(&scan.draws[..]), scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
         self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks }));
         PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
         PLAN_AHEAD[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5051,7 +5182,7 @@ impl Cp {
             }
         }
         let whole = self.main_gfx && !self.compute && !held_run && super::par::whole_run() && scan.pure_direct();
-        let PlanScan { ends, draws, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
+        let PlanScan { ends, ats, draws, mut args, cpu_args, passed, stamps, own_waits, cp_writes, sync, sig, why, run_end } = scan;
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
@@ -5060,6 +5191,8 @@ impl Cp {
         let most = (k + 1) * super::par::split();
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let most = if held_run { most.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { most };
+        // (A held run is not cut inside a packet: its parts' counts are its stretch's.)
+        let by_draws = by_draws && !(held_run && shares(&draws));
         let split = run_chunks(&draws, by_draws, par_min, chunk_min, most).filter(|_| !held_run || n >= super::tune::held_min());
         let Some((chunks, chunk_min)) = split else {
             // Not again before execution passes this run's end.
@@ -5203,7 +5336,7 @@ impl Cp {
         // The chunks: planned ahead, else now.
         let pc = match ahead {
             Some(pc) => pc,
-            None => self.plan_chunks(f, from, &ends, by_draws.then_some(&draws[..]), run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
+            None => self.plan_chunks(f, from, &ends, &ats, by_draws.then_some(&draws[..]), run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
         };
         let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est } = pc;
         lap.mark(4);
@@ -5362,7 +5495,7 @@ impl Cp {
             self.stop_rest = (s.0, to.0);
         }
         // (Before the run ends below.)
-        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?, p.parts(i))));
         // `tune par_cut`: the chunk was dropped at its turn (`par::commit`): its run ends before
         // it from now on.
         if let Some(pr) = self.par.as_ref().filter(|p| p.cut_sig != 0 && done.stopped == p.starts.get(i).copied() && matches!(done.why, "uploads over earlier writes" | "copies of earlier writes" | "CPU reads of earlier writes")) {
@@ -5398,8 +5531,8 @@ impl Cp {
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
         }
-        if let Some((sig, n, first)) = cost_key {
-            self.note_chunk_costs(sig, n, first, &done.costs);
+        if let Some((sig, n, first, parts)) = cost_key {
+            self.note_chunk_costs(sig, n, first, &done.costs, parts);
         }
         // This queue's later work and CP effects follow the chunk's batches
         // (a label written after the run must wait for them).
@@ -5441,15 +5574,15 @@ impl Cp {
         let (done, waited) = run.collect_held(i);
         tw.end(&self.name, || "wait: held chunk".into());
         HELD_RUNS[4].fetch_add(waited, Ordering::Relaxed);
-        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?, p.parts(i))));
         let mut taken: Option<Box<Unheld>> = None;
         if last {
             taken = self.par.take().and_then(|p| p.unheld);
         } else if let Some(pr) = self.par.as_mut() {
             pr.waited_ns += waited;
         }
-        if let Some((sig, n, first)) = cost_key {
-            self.note_chunk_costs(sig, n, first, &done.costs);
+        if let Some((sig, n, first, parts)) = cost_key {
+            self.note_chunk_costs(sig, n, first, &done.costs, parts);
         }
         if done.stopped.is_some() {
             super::par::note_stop(done.why);
@@ -6083,7 +6216,7 @@ impl Cp {
             if pr.sig != 0 && !done.costs.is_empty() {
                 if let Some(&first) = pr.firsts.get(i) {
                     let (sig, n) = (pr.sig, pr.n);
-                    self.note_chunk_costs(sig, n, first, &done.costs);
+                    self.note_chunk_costs(sig, n, first, &done.costs, pr.parts(i));
                 }
             }
             writes.extend(&done.writes);
@@ -6183,8 +6316,28 @@ impl Cp {
     /// `first`) into its run's costs (`tune par_cost`): smoothed; a chunk's
     /// first command (it carries the chunk's setup) only when unknown, as
     /// the mean of the others.
-    fn note_chunk_costs(&mut self, sig: u64, n: usize, first: usize, costs: &[u32]) {
+    /// `parts`: the draw its first command began at, and the command its end lies in with the draw
+    /// it ended before (`tune multi_share`).
+    fn note_chunk_costs(&mut self, sig: u64, n: usize, first: usize, costs: &[u32], parts: (u32, (usize, u32))) {
         let Some(rc) = self.run_costs.get_mut(&sig) else { return };
+        let (from, (last, to)) = parts;
+        if rc.costs.len() == n && (from != 0 || to != 0) {
+            // A packet's part stands for the packet by its share of the draws.
+            let RunCost { costs: known, draws, .. } = rc;
+            for (j, &c) in costs.iter().enumerate() {
+                let at = first + j;
+                let (Some(slot), Some(&d)) = (known.get_mut(at), draws.get(at)) else { break };
+                let lo = if j == 0 { from } else { 0 };
+                let hi = if at == last && to != 0 { to } else { d };
+                // (A chunk's first whole command carries its setup, as below.)
+                if hi <= lo || (j == 0 && from == 0 && hi == d) {
+                    continue;
+                }
+                let v = c as f32 * d as f32 / (hi - lo) as f32;
+                *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
+            }
+            return;
+        }
         if rc.costs.len() != n || costs.len() < 2 {
             return;
         }
@@ -11026,7 +11179,7 @@ mod whole_run_tests {
     }
     #[test]
     fn whole_run_excludes_each_ordering_hazard() {
-        let mut s = PlanScan { ends: vec![4, 8], draws: vec![1, 1], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
+        let mut s = PlanScan { ends: vec![4, 8], ats: vec![0, 4], draws: vec![1, 1], args: vec![], cpu_args: false, passed: vec![], stamps: vec![], own_waits: vec![], cp_writes: vec![], sync: false, sig: 1, why: 0, run_end: 8 };
         assert!(s.pure_direct());
         s.args.push((1, 4)); assert!(!s.pure_direct()); s.args.clear();
         s.passed.push((1, 2, false)); assert!(!s.pure_direct()); s.passed.clear();
@@ -11489,6 +11642,21 @@ mod ir_check_tests {
         assert_eq!(part(&mut cp, (multi, 0), (after, 0)), (10, [109, 209, 9]));
         // A part past what the packet draws draws nothing.
         assert_eq!(part(&mut cp, (multi, 10), (after, 0)).0, 0);
+    }
+
+    #[test]
+    fn a_dear_packet_is_shared_at_its_draws() {
+        // One packet of 100 draws among cheap commands, four equal parts (this processor's first).
+        let draws = [1, 1, 100, 1, 1];
+        assert_eq!(share_places(&[1.0, 1.0, 96.0, 1.0, 1.0], &draws, 1.0, 3, 8), [(2, 24), (2, 50), (2, 76)]);
+        // A packet alone; more parts than its draws allow: none under eight.
+        assert_eq!(share_places(&[1.0], &[32], 1.0, 3, 8), [(0, 8), (0, 16), (0, 24)]);
+        assert_eq!(share_places(&[1.0], &[20], 1.0, 7, 8), [(0, 8)]);
+        // Small packets are not cut, and no two chunks begin at one place.
+        assert_eq!(share_places(&[1.0, 1.0, 1.0], &[4, 4, 4], 1.0, 5, 8), [(1, 0), (2, 0)]);
+        // Not measured: at the mean cost of a measured draw.
+        assert_eq!(share_weights(&[f32::NAN, 20.0], &[4, 10]), [8.0, 20.0]);
+        assert_eq!(share_weights(&[f32::NAN, f32::NAN], &[4, 10]), [4.0, 10.0]);
     }
 
     /// The planner's and the walk's state (`Cp::apply_state`) and the scan ahead's are the command

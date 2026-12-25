@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 246] = [
+    static ALL: [Tunable; 247] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -298,6 +298,7 @@ pub mod tune {
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "multi_share", env: "DS_MULTI_SHARE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -829,6 +830,7 @@ pub mod tune {
     const RELOAD_LOG: usize = 243;
     const RELOAD_ROWS: usize = 244;
     const RUN_MULTI_START: usize = 245;
+    const MULTI_SHARE: usize = 246;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -921,6 +923,15 @@ pub mod tune {
     #[inline]
     pub fn run_multi_start() -> u64 {
         get(RUN_MULTI_START)
+    }
+
+    /// A run's chunks begin and end inside multi-draw packets too, at one of their draws: the
+    /// fewest draws of such a part (`cp::share_places`; needs `run_multi_start` 2). 0: a packet is
+    /// one worker's, however many draws it makes (one of 130 took 15 ms, the others waiting).
+    /// Off until measured.
+    #[inline]
+    pub fn multi_share() -> u64 {
+        get(MULTI_SHARE)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1273,6 +1284,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
+        assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
     }
 
     #[cfg(test)]
@@ -4694,6 +4706,7 @@ pub fn status_ex(with_stacks: bool) -> String {
             }
         )
     ));
+    s.push_str(&cp::shared_line());
     s.push_str(&format!(
         "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
         cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))
