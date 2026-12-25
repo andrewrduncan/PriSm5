@@ -575,9 +575,47 @@ fn layers_reached(meta: u64, per: u64, layers: u32, b: u64, e: u64, fill: bool) 
     mask
 }
 
-/// The word of a metadata block whose first dwords `words` hold one byte value throughout, as
-/// a fast clear leaves it (DCC codes 00, 40, 80, C0, 10, 20 and FF; HTILE 0 and all ones);
-/// None: other data (`Exec::record_fast_clears`, CP DMA fills).
+/// Whether a fast clear on metadata `meta` with no store counted is decided by its words outside
+/// front end 2's span (`tune clear_outside`).
+pub fn outside_clear(meta: u64) -> bool {
+    super::tune::clear_outside() != 0 && super::fe2::on() && !super::fe2::in_span(meta, CLEAR_SAMPLE) && !super::homes::overlaps(meta, CLEAR_SAMPLE)
+}
+
+/// The code a fast clear's read-back metadata words give, as `exec::record_fast_clears` decides
+/// it with no value known (and the gate kernel, `rdna::kernels::clear_gate`, with no counter): one
+/// code throughout the sample (colour: one byte repeated), else the fill's value the writes may have
+/// replaced (`kept`), else none.
+pub fn read_clear_code(words: &[u32], depth: bool, kept: Option<u32>) -> Option<u32> {
+    let one = if depth { uniform_htile(words) } else { uniform_word(words) };
+    one.or(kept)
+}
+
+#[test]
+fn a_read_back_clear_code_is_one_code_throughout_else_the_kept_fill() {
+    let w = |v: u32| [v; (CLEAR_SAMPLE / 4) as usize];
+    // Colour: one byte repeated through every word.
+    assert_eq!(read_clear_code(&w(0), false, None), Some(0));
+    assert_eq!(read_clear_code(&w(0xCCCC_CCCC), false, None), Some(0xCCCC_CCCC));
+    assert_eq!(read_clear_code(&w(0x0000_00CC), false, None), None, "not one byte throughout");
+    // Depth (HTILE): any word, the same throughout.
+    assert_eq!(read_clear_code(&w(0x0000_00F0), true, None), Some(0xF0));
+    // Mixed: the fill's value the writes may have replaced, else none.
+    let mut m = w(0);
+    m[3] = 0xFFFF_FFFF;
+    assert_eq!((read_clear_code(&m, false, None), read_clear_code(&m, true, Some(0x5))), (None, Some(0x5)));
+    assert_eq!(read_clear_code(&w(0), false, Some(0x5)), Some(0), "one code throughout wins over the kept one");
+}
+
+#[test]
+fn metadata_outside_the_span_is_decided_by_its_words_only_when_switched_on_under_front_end_2() {
+    let meta = 0x8000_0000_0000;
+    // (Tests run without front end 2: its own road, `gated_clears`' first arm, stays.)
+    assert_eq!(outside_clear(meta), super::fe2::on() && !super::fe2::in_span(meta, CLEAR_SAMPLE));
+    assert!(super::tune::set("clear_outside", 0));
+    assert!(!outside_clear(meta), "switched off");
+    assert!(super::tune::set("clear_outside", 1));
+}
+
 /// The word of an HTILE block whose first dwords `words` all hold it: HTILE states are whole
 /// words (`htile_clears`; Astro Bot's depth clears fill 0xfffffff0), not byte codes.
 pub fn uniform_htile(words: &[u32]) -> Option<u32> {
@@ -585,6 +623,9 @@ pub fn uniform_htile(words: &[u32]) -> Option<u32> {
     words.iter().all(|&w| w == first).then_some(first)
 }
 
+/// The word of a metadata block whose first dwords `words` hold one byte value throughout, as
+/// a fast clear leaves it (DCC codes 00, 40, 80, C0, 10, 20 and FF; HTILE 0 and all ones);
+/// None: other data (`Exec::record_fast_clears`, CP DMA fills).
 pub fn uniform_word(words: &[u32]) -> Option<u32> {
     let first = *words.first()?;
     (first.to_le_bytes().iter().all(|&x| x == first as u8) && words.iter().all(|&w| w == first)).then_some(first)
@@ -15858,6 +15899,10 @@ impl Images {
                 Some(_) => return None,
                 // (Without front end 2 no store is counted: the words decide, `GatedClear::counter`.)
                 None if !super::fe2::on() => (None, 0),
+                // (Outside the span no store is counted either (`tune clear_outside`): the words in
+                // the guest memory's own import decide, which shader stores bound there write in
+                // place; not under a home, whose copy in video memory may be newer.)
+                None if outside_clear(meta) => (None, 0),
                 None => return left(4),
             };
             let cmask = self.is_cmask(meta);
