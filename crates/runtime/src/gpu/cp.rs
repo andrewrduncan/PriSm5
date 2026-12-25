@@ -446,6 +446,8 @@ pub struct Cp {
     par_skip: (u64, u64),
     /// Its commands (`tune cp_classes`: serial commands by run length).
     par_skip_n: usize,
+    /// Where that run begins (`SERIAL_WHY_BACK`).
+    par_skip_from: u64,
     /// The next run planned before the stretch past a run settled (`plan_ahead`).
     pre_plan: Option<Box<PrePlan>>,
     /// The serial run being watched (`RUN_EPOCHS`): its end, its epoch when
@@ -3032,14 +3034,17 @@ fn epoch_wait_lines() -> String {
 static CP_CLASSES: [[AtomicU64; 3]; 10] = [const { [const { AtomicU64::new(0) }; 3] }; 10];
 /// The graphics command processor's serial commands by why they were not in
 /// a parallel run (`tune cp_classes`): `SERIAL_WHY_NAMES`.
-static SERIAL_WHY: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static SERIAL_WHY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// The same in draws and dispatches: a multi-draw counts its records (the most it may have where
 /// memory holds their number).
-static SERIAL_WHY_DRAWS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static SERIAL_WHY_DRAWS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// Multi-draws among them: [packets, records].
 static SERIAL_MULTI: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The graphics queue's last reason (index 14).
 const SERIAL_WHY_MULTI: &str = "a multi-draw, which begins no run";
+/// And its index 15: commands before the run that is not planned again (`Cp::par_skip`): a stretch
+/// past a parallel run had scanned that run, was dropped, and execution went back before it.
+const SERIAL_WHY_BACK: &str = "gone back before a run not split";
 /// Runs handed out that begin at a multi-draw (`tune run_multi_start`).
 pub static RUNS_AT_MULTI: AtomicU64 = AtomicU64::new(0);
 /// The same for the compute queue `tune cp_classes_acb` names, and its
@@ -3396,7 +3401,7 @@ pub fn classes_line() -> String {
         })
         .collect();
     let mut s = format!("    graphics command processor per flip by packet class (waits apart; {:.2} ms in all): {}\n", total as f64 / flips / 1e6, parts.join("; "));
-    let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI])).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
+    let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI, SERIAL_WHY_BACK])).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
     s.push_str(&format!("    its serial commands per flip by why they were not in a parallel run: {}\n", why.join(", ")));
     let d: Vec<f64> = DRAW_ORIGIN.iter().map(|c| c.load(Ordering::Relaxed) as f64 / flips).collect();
     let dt: Vec<String> = ["a run's first chunk", "the rest of a stopped chunk", "runs too short to split", "other", "the packet a worker stopped at"]
@@ -3433,7 +3438,7 @@ pub fn classes_line() -> String {
         d[0], d[1], d[2], d[3], stops as f64 / flips, places.len(), top.join("; ")
     ));
     let per = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / flips;
-    let draws: Vec<String> = SERIAL_WHY_DRAWS.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI])).filter(|(c, _)| c.load(Ordering::Relaxed) > 0).map(|(c, name)| format!("{name} {:.1}", per(c))).collect();
+    let draws: Vec<String> = SERIAL_WHY_DRAWS.iter().zip(SERIAL_WHY_NAMES.into_iter().chain([SERIAL_WHY_MULTI, SERIAL_WHY_BACK])).filter(|(c, _)| c.load(Ordering::Relaxed) > 0).map(|(c, name)| format!("{name} {:.1}", per(c))).collect();
     s.push_str(&format!(
         "    the same with a multi-draw's records counted, {:.1} in all: {}; multi-draws among them {:.1} packets, {:.1} records (`tune run_multi_start` {})\n",
         SERIAL_WHY_DRAWS.iter().map(per).sum::<f64>(),
@@ -3825,6 +3830,7 @@ impl Cp {
             par: None,
             par_skip: (0, 0),
             par_skip_n: 0,
+            par_skip_from: 0,
             pre_plan: None,
             run_watch: None,
             par_pool: super::par::Pool::new(),
@@ -5325,6 +5331,7 @@ impl Cp {
         let Some((chunks, chunk_min)) = run_chunks(&scan.draws, by_draws, super::tune::multi_share() as u32, par_min, chunk_min, (super::par::workers() + 1) * super::par::split()) else {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
+            self.par_skip_from = from;
             return false;
         };
         let start = self.chunk_state();
@@ -5407,6 +5414,7 @@ impl Cp {
             // Not again before execution passes this run's end.
             self.par_skip = (end, run_end);
             self.par_skip_n = n;
+            self.par_skip_from = from;
             if self.main_gfx && super::tune::cp_classes() {
                 self.run_watch = Some((run_end, super::precache::epoch() as u32, Instant::now()));
                 RUN_EPOCHS[0].fetch_add(1, Ordering::Relaxed);
@@ -5426,6 +5434,7 @@ impl Cp {
             if skip {
                 self.par_skip = (end, run_end);
                 self.par_skip_n = n;
+                self.par_skip_from = from;
                 HELD_RUNS[10].fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -8536,6 +8545,8 @@ impl Cp {
                     0
                 } else if f.live {
                     1
+                } else if self.par_skip.0 == end && cur < self.par_skip_from {
+                    15
                 } else if self.par_skip.0 == end && cur < self.par_skip.1 {
                     match self.par_skip_n {
                         0 | 1 => 2,
