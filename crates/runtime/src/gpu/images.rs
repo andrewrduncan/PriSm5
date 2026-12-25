@@ -16962,7 +16962,15 @@ impl Images {
         let mut kinds: Vec<_> = kinds.into_iter().collect();
         kinds.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[1]));
         let top: Vec<String> = kinds.iter().take(8).map(|((f, w, h), v)| format!("{f:?} {w}x{h} {} ({} MiB)", v[0], v[1] >> 20)).collect();
-        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}\n", parts.join("; "), top.join(", ")) + &kinds.first().map_or(String::new(), |(k, _)| self.kind_line(*k, frame))
+        // (Textures, the rest of the cache, by last use too: how much of them a stretch of play needs, #24.)
+        let mut tex = [[0u64; 2]; 4];
+        for i in self.map.values().filter(|i| !i.gpu_written) {
+            let a = [60, 600, 3600].iter().position(|&x| frame.saturating_sub(i.used.get()) <= x).unwrap_or(3);
+            tex[a][0] += 1;
+            tex[a][1] += i.bytes;
+        }
+        let tex: Vec<String> = ["60 flips", "600", "3600", "longer"].iter().zip(tex).map(|(n, c)| format!("{n} {} ({} MiB)", c[0], c[1] >> 20)).collect();
+        format!("    GPU-written images kept, by size and last use (flips ago; per class: images, MiB, written over since, unmapped): {}; unused over 120 flips, the most by format and size: {}; textures by last use (flips ago, at most): {}\n", parts.join("; "), top.join(", "), tex.join(", ")) + &kinds.first().map_or(String::new(), |(k, _)| self.kind_line(*k, frame))
     }
 
     /// What the images of one format and size are that hold the most of the unused ones (`kept_line`):
