@@ -27140,6 +27140,16 @@ impl Exec {
         hungry
     }
 
+    /// Whether a batch is being recorded while no submitted one is unfinished.
+    pub fn open_and_dry(&self) -> bool {
+        self.recording && NEXT_SEQ.load(Ordering::Acquire).saturating_sub(done_seq() + 1) == 0
+    }
+
+    /// Whether a render pass is open: a batch sent now ends it, and the next draw begins another.
+    pub fn pass_open(&self) -> bool {
+        self.rendering.is_some()
+    }
+
     /// Whether the recording batch should be submitted now: another queue
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.

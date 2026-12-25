@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 266] = [
+    static ALL: [Tunable; 267] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -318,6 +318,7 @@ pub mod tune {
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "feed_inside", env: "DS_FEED_INSIDE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -878,6 +879,16 @@ pub mod tune {
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
+    const FEED_INSIDE: usize = 266;
+
+    /// Where, besides after each packet, a queue's own command processor asks whether the recording
+    /// batch should go to the card now (`Exec::submit_requested`). 1: between the draws of a
+    /// multi-draw packet, which holds hundreds: without it the card stood empty until the whole
+    /// packet was recorded. 0: after the packet only. Live.
+    #[inline]
+    pub fn feed_inside() -> u64 {
+        get(FEED_INSIDE)
+    }
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1500,6 +1511,7 @@ pub mod tune {
         assert_eq!(ALL[PICK_BASE].name, "pick_base");
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
+        assert_eq!(ALL[FEED_INSIDE].name, "feed_inside");
     }
 
     #[cfg(test)]
@@ -4688,6 +4700,7 @@ pub fn profile_report() -> String {
     s.push_str(&cp::wait_stats());
     s.push_str(&cp::classes_line());
     s.push_str(&cp::op_census_line());
+    s.push_str(&cp::unasked_line());
     s.push_str(&cp::cb_census_line());
     s.push_str(&exec::write_logs_line());
     s.push_str(&exec::f3_regions_line());

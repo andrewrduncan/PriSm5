@@ -359,6 +359,11 @@ pub struct Cp {
     /// executed yet (`multi_draw_at`), and the draw the packet being executed ends before.
     multi_first: super::par::Place,
     multi_to: u32,
+    /// When it last asked whether its batch should be sent (us; profiling: `note_asked`).
+    asked_us: u64,
+    /// Tests: a card that stays empty, and the time its checks see (`feed_between_draws`).
+    #[cfg(test)]
+    dry_clock: Option<u64>,
     /// Opcode of the packet being executed (private packets: 0x100 + op).
     cur_opcode: u32,
     waiting_on: u64,
@@ -3272,6 +3277,52 @@ fn op_census(opcode: u32, depth: u32, refused: Option<&'static str>) {
     }
 }
 
+/// Batches sent between two draws of a multi-draw packet (`Cp::feed_between_draws`), and those
+/// of them that ended an open render pass.
+static FED_INSIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// When a multi-draw packet's batch goes to the card between two of its draws: each time ends the
+/// render pass, so only to a card that has been empty for `DRY_US`, after `DRAWS` draws at least,
+/// and `SENDS` times a packet at most.
+#[derive(Default)]
+struct Between {
+    /// When the card was first seen empty, of the checks since it last had work (us).
+    dry_since: Option<u64>,
+    /// Draws since the packet began or its last send, and its sends.
+    draws: u32,
+    sends: u32,
+}
+
+impl Between {
+    const DRY_US: u64 = 100;
+    const DRAWS: u32 = 16;
+    const SENDS: u32 = 4;
+
+    /// After a draw, the card empty (`dry`) at `now`: whether the batch goes now.
+    fn send(&mut self, dry: bool, now: u64) -> bool {
+        self.draws += 1;
+        self.dry_since = if dry { self.dry_since.or(Some(now)) } else { None };
+        let go = self.dry_since.is_some_and(|t| now.saturating_sub(t) >= Self::DRY_US) && self.draws >= Self::DRAWS && self.sends < Self::SENDS;
+        if go {
+            *self = Between { dry_since: None, draws: 0, sends: self.sends + 1 };
+        }
+        go
+    }
+}
+
+/// Profiling, by packet opcode: [stretches of 200 us or more in which the main graphics command
+/// processor did not ask whether its open batch should be sent and at whose end the card had
+/// nothing left, their us, the longest].
+static UNASKED: [[AtomicU64; 3]; 256] = [const { [const { AtomicU64::new(0) }; 3] }; 256];
+
+/// Status part of `tune feed_inside`.
+pub fn unasked_line() -> String {
+    let mut v: Vec<(usize, [u64; 3])> = UNASKED.iter().enumerate().map(|(k, c)| (k, c.each_ref().map(|x| x.load(Ordering::Relaxed)))).filter(|x| x.1[0] > 0).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1[1]));
+    let list: Vec<String> = v.iter().take(8).map(|(k, [n, us, max])| format!("{} {n} ({} ms, longest {:.1})", op_name(*k as u32), us / 1000, *max as f64 / 1000.0)).collect();
+    format!("    batches sent between a multi-draw's draws (`tune feed_inside` {}) {}, {} of them inside a render pass; stretches >= 0.2 ms not asked, the card empty at their end (profiling): {}\n", super::tune::feed_inside(), FED_INSIDE[0].load(Ordering::Relaxed), FED_INSIDE[1].load(Ordering::Relaxed), list.join(", "))
+}
+
 /// The census line (`DS_OP_CENSUS=1`; "" otherwise), per flip since the profile's reset.
 pub fn op_census_line() -> String {
     if !op_census_on() {
@@ -3796,6 +3847,9 @@ impl Cp {
             cur_packet: 0,
             multi_first: (0, 0),
             multi_to: u32::MAX,
+            asked_us: 0,
+            #[cfg(test)]
+            dry_clock: None,
             cur_opcode: 0,
             waiting_on: 0,
             wait_flag: None,
@@ -7393,6 +7447,50 @@ impl Cp {
     }
 
     /// Hands recorded GPU work to the device without waiting.
+    /// `tune feed_inside` 1, after a draw of a multi-draw packet with more to come: sends the
+    /// recording batch if the card has had nothing left for a while (`Between`). The packet goes on
+    /// at its next draw as if nothing had happened: only the batch and the render pass end. Not on
+    /// a parallel worker, whose batches go at its chunk's turn, nor in a held stretch, whose
+    /// batches go when it settles.
+    fn feed_between_draws(&mut self, between: &mut Between) {
+        if self.held.is_some() || self.past.is_some() || self.past_wait.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(us) = self.dry_clock.as_mut() {
+            *us += 60;
+            if between.send(true, *us) {
+                FED_INSIDE[0].fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let Some(e) = self.exec.as_ref().filter(|e| !e.is_deferred()) else { return };
+        let (dry, pass) = (e.open_and_dry(), e.pass_open());
+        self.note_asked(self.cur_opcode);
+        if between.send(dry, super::hitch::now_us()) {
+            FED_INSIDE[0].fetch_add(1, Ordering::Relaxed);
+            FED_INSIDE[1].fetch_add(pass as u64, Ordering::Relaxed);
+            self.submit_gpu("between draws");
+        }
+    }
+
+    /// Profiling: the main graphics command processor asks whether its batch should be sent now,
+    /// after a packet (or a draw of one) of `opcode`: the time since it last asked, if the card
+    /// has nothing left (`UNASKED`).
+    fn note_asked(&mut self, opcode: u32) {
+        if !self.main_gfx || !super::exec::profiling() {
+            return;
+        }
+        let now = super::hitch::now_us();
+        let since = now.saturating_sub(std::mem::replace(&mut self.asked_us, now));
+        if since >= 200 && self.exec.as_ref().is_some_and(|e| e.open_and_dry()) {
+            let c = &UNASKED[opcode as usize & 0xFF];
+            c[0].fetch_add(1, Ordering::Relaxed);
+            c[1].fetch_add(since, Ordering::Relaxed);
+            c[2].fetch_max(since, Ordering::Relaxed);
+        }
+    }
+
     fn submit_gpu(&mut self, why: &'static str) {
         if let Some(e) = self.exec.as_mut() {
             e.submit_for(why);
@@ -8001,7 +8099,9 @@ impl Cp {
             return "not executed (8-bit indices)".into();
         };
         let (mut drawn, mut outcome) = (0u32, String::new());
-        for i in self.multi_draw_at(self.cur_packet)..count.min(1 << 16).min(self.multi_to) {
+        let upto = count.min(1 << 16).min(self.multi_to);
+        let (feed_inside, mut between) = (super::tune::feed_inside() & 1 != 0, Between::default());
+        for i in self.multi_draw_at(self.cur_packet)..upto {
             let a = self.draw_indirect_base + offset as u64 + i as u64 * stride;
             if !guest_readable(a, rec) {
                 break;
@@ -8048,6 +8148,9 @@ impl Cp {
             }
             drawn += 1;
             MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
+            if feed_inside && i + 1 < upto {
+                self.feed_between_draws(&mut between);
+            }
             outcome = std::mem::take(&mut self.last_draw).into_owned();
         }
         let detail = if capturing { format!(" [count {count_src}, stride {stride}, args {}]", subs.join(" ")) } else { String::new() };
@@ -8693,6 +8796,9 @@ impl Cp {
                     }
                     None => break,
                 }
+            }
+            if !small_reg_packet {
+                self.note_asked(opcode);
             }
             if self.held.is_none() && self.exec.as_mut().is_some_and(|e| e.submit_requested(small_reg_packet)) {
                 let ta = class_start(acb_ops);
@@ -11861,6 +11967,7 @@ mod ir_check_tests {
         };
         // Ten records: indices, instances, first index, base vertex, start instance.
         let records = put(&(0..10u32).flat_map(|i| [3, 1, 0, 100 + i, 200 + i]).collect::<Vec<_>>());
+        let many = put(&(0..100u32).flat_map(|i| [3, 1, 0, 100 + i, 200 + i]).collect::<Vec<_>>());
         let head = |op: u32, n: usize| 3 << 30 | (n as u32 - 1) << 16 | op << 8;
         let mut packet = |op: u32, words: &[u32]| {
             let from = put(&[head(op, words.len())]);
@@ -11885,6 +11992,31 @@ mod ir_check_tests {
         assert_eq!(part(&mut cp, (multi, 0), (after, 0)), (10, [109, 209, 9]));
         // A part past what the packet draws draws nothing.
         assert_eq!(part(&mut cp, (multi, 10), (after, 0)).0, 0);
+        // `tune feed_inside`: a packet of 100 draws whose batch goes to an empty card between them,
+        // at most four times: each draw once, with its own registers, as without.
+        let base = packet(op::SET_BASE, &[1, many as u32, (many >> 32) as u32]);
+        packet(op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0x8C, 0x8D, 1 << 31 | 0x8E, 100, 0, 0, 20, 0]);
+        let end = packet(op::NUM_INSTANCES, &[1]);
+        crate::gpu::tune::set("feed_inside", 1);
+        for (clock, sends) in [(None, 0), (Some(0), 4)] {
+            cp.dry_clock = clock;
+            let before = FED_INSIDE[0].load(Ordering::Relaxed);
+            assert_eq!(part(&mut cp, (base, 0), (end, 0)), (100, [199, 299, 99]));
+            assert_eq!(FED_INSIDE[0].load(Ordering::Relaxed) - before, sends);
+        }
+    }
+
+    #[test]
+    fn a_batch_goes_between_draws_only_to_a_card_long_empty() {
+        let at = |b: &mut Between, dry: bool, n: u64, step: u64| (0..n).filter(|k| b.send(dry, 1000 + k * step)).collect::<Vec<_>>();
+        // Empty all along: every 16 draws, four times.
+        assert_eq!(at(&mut Between::default(), true, 200, 50), [15, 31, 47, 63]);
+        // Quick draws: only once it has been empty for 100 us; a busy card: never.
+        assert_eq!(at(&mut Between::default(), true, 40, 4), [25]);
+        assert!(at(&mut Between::default(), false, 200, 50).is_empty());
+        // Work in between begins the wait again.
+        let mut b = Between::default();
+        assert!((0..30).all(|k| !b.send(k % 2 == 0, 1000 + 90 * k)));
     }
 
     #[test]
