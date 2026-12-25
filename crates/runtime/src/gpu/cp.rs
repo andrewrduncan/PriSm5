@@ -1015,6 +1015,42 @@ fn a_rest_is_planned_again_at_most_three_times_and_never_twice_from_one_packet()
     assert_eq!(resplit_due(true, 0, (0x100, 5), 0x100, 6), Ok(()));
 }
 
+/// A chunk's stop (`tune par_resplit` 1) plans the rest again: the run's end skipped no more, the
+/// stopping images kept for the settle only where an overwrite stopped it, counted as marked
+/// before the split or since; the same packet again in the frame, and a fourth plan, go on alone.
+/// (With 0 nothing changes but the counts.)
+#[test]
+fn a_stopped_chunk_plans_the_rest_again_from_its_stop() {
+    use super::images::ImageKey;
+    let key = |base: u64| ImageKey { base, format: crate::gpu::hal::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+    let (a, b) = (key(0x1000_0000), key(0x2000_0000));
+    let mut cp = Cp::new("gpu-gfx", false);
+    let before = RESPLIT.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let moved = |i: usize, before: &[u64]| RESPLIT[i].load(Ordering::Relaxed) - before[i];
+    // Off: counted, nothing changed.
+    assert!(super::tune::set("par_resplit", 0));
+    cp.par_skip = (0x9000, 0x8800);
+    assert!(!cp.resplit_after_stop((0x8000, 0), "overwritten image", &[a, b], (5, 1), 4, 0));
+    assert_eq!(cp.par_skip, (0x9000, 0x8800));
+    assert!(cp.resplit.is_none());
+    assert_eq!(moved(4, &before), 1, "marked after the split");
+    assert!(super::tune::set("par_resplit", 1));
+    // On: the rest from the stop, both images to settle.
+    assert!(cp.resplit_after_stop((0x8000, 0), "overwritten image", &[a, b], (3, 1), 4, 0));
+    assert_eq!(cp.par_skip, (0, 0));
+    let r = cp.resplit.take().unwrap();
+    assert_eq!((r.at, r.keys.clone(), r.n), (0x8000, vec![a, b], 1));
+    assert_eq!(moved(3, &before), 1, "marked before the split");
+    // The same packet again in the frame: alone.
+    assert!(!cp.resplit_after_stop((0x8000, 0), "overwritten image", &[a], (3, 1), 4, 1));
+    // Another stop (not an overwrite): planned again, nothing to settle.
+    assert!(cp.resplit_after_stop((0x8400, 0), "block copy", &[], (0, 0), 4, 1));
+    assert!(cp.resplit.take().unwrap().keys.is_empty());
+    // A run planned three times already: alone.
+    assert!(!cp.resplit_after_stop((0x8800, 0), "overwritten image", &[b], (3, 1), 4, RESPLITS_MAX));
+    assert!(super::tune::set("par_resplit", 0));
+}
+
 impl ParRun {
     /// The draw chunk `i` begins at, and the command it ends in with the draw it ends before
     /// (`Cp::note_chunk_costs`; 0: at the packets' own bounds).
