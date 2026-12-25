@@ -9813,6 +9813,28 @@ fn trace_place() -> (u64, u64) {
     })
 }
 
+/// A read-only binding of at least 1 MiB served from imported guest memory across PCIe under front
+/// end 2 (the mirror's span does not hold it, no slot was given): once per program and resource,
+/// why no slot (`resident::slot_refusal`) and who wrote the range (`journal_writers`, with
+/// DS_WRITE_JOURNAL=1) (diagnosis).
+fn note_host_read(queue: &str, stage: impl std::fmt::Debug, program: u64, res: usize, base: u64, size: u64) {
+    static SEEN: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    {
+        let mut s = SEEN.lock();
+        if s.len() >= 48 || s.contains(&(program, res)) {
+            return;
+        }
+        s.push((program, res));
+    }
+    let why = super::resident::slot_refusal(base, size).unwrap_or("none now (a slot may be given)");
+    let who = journal_writers(base, size);
+    crate::info!(
+        "gpu[{queue}]: {stage:?} program {program:#x} resource {res} reads {base:#x}+{size:#x} from guest memory across PCIe: no slot because {why}; writers {} (flip {})",
+        if who.is_empty() { if write_journal_on() { "none journaled".to_string() } else { "not journaled (DS_WRITE_JOURNAL=1)".to_string() } } else { who.join(", ") },
+        super::FRAMES.load(Ordering::Relaxed)
+    );
+}
+
 fn trace_bind(queue: &str, shader: u64, base: u64, size: u64, written: bool, unbounded: bool, placement: Placement) {
     let (at, end) = trace_binds();
     if at == 0 || base >= end || base.saturating_add(size) <= at {
@@ -29674,6 +29696,9 @@ impl Exec {
                             bound.placements.push((placement, bound_size, found.tr.plan.resources[i].written));
                         }
                         trace_bind(&self.name, p.addr, base, size, found.tr.plan.resources[i].written, matches!(*res_i, Resolved::Global(_, None)), placement);
+                        if placement == Placement::Host && !found.tr.plan.resources[i].written && size >= 1 << 20 && super::fe2::on() {
+                            note_host_read(&self.name, p.stage, p.addr, i, base, size);
+                        }
                         if super::smalltrack::on() {
                             let k = PLACEMENTS.iter().position(|&x| x == placement).unwrap_or(7);
                             super::smalltrack::bound(base, size, found.tr.plan.resources[i].written, k, &self.name, p.addr, matches!(*res_i, Resolved::Global(_, None)));
