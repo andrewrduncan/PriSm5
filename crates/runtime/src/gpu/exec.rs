@@ -7780,6 +7780,217 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// fast clears, home write-backs, completion actions, promises, mirror
 /// mode's work, held, past a wait or segment stamps], then [parts checked,
 /// pure parts].
+/// Overwritten images' reloads in the command stream (`reload_on_gpu`), not done by [a held or
+/// parallel recorder, tune off or no front end 2, homes, `gpu_reloads` refused (placed, depth,
+/// layout, mapping...), no place in the mirror, no buffers, recording failed], [7] done; outside
+/// the mirror's span [8 tune 3, 9 gated on the mirror's write watch, 10 a resident shadow's merge
+/// failed, 11 not imported whole], [12] images reloaded from the import (of [7]).
+/// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
+pub static RELOAD_GPU_NO: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `tune reload_check`: [images checked, of them differing from the source the card read beside
+/// the reload, bytes compared, bytes differing, not checkable, images whose source moved after
+/// the reload read it, bytes moved], and the same question for the old way (tune
+/// image_reload_gpu 3, the CPU's reload after a drain): [7 images checked, 8 moved by the next
+/// drain, 9 bytes moved].
+pub static RELOAD_CHECK: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// `tune reload_check`: the host-visible buffer the card copies the reloads' sources into
+/// (buffer, memory, mapping, size; grown, the old one kept: check mode only).
+static RELOAD_SNAP: parking_lot::Mutex<Option<(hal::Buffer, hal::Memory, usize, u64)>> = parking_lot::Mutex::new(None);
+
+fn reload_snap(size: u64) -> Option<hal::Buffer> {
+    let mut g = RELOAD_SNAP.lock();
+    if let Some(&(b, _, _, n)) = g.as_ref().filter(|x| x.3 >= size) {
+        let _ = n;
+        return Some(b);
+    }
+    let (b, m, p) = hal::host_buffer(size.next_multiple_of(1 << 20), hal::BufUsage::TRANSFER_DST).ok()?;
+    *g = Some((b, m, p as usize, size.next_multiple_of(1 << 20)));
+    Some(b)
+}
+
+/// `tune reload_check`: large shader buffer writes noted (base, size, queue, its batch, program,
+/// flip), the last 256.
+static RELOAD_WRITERS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, String, u64, u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn note_reload_writer(base: u64, size: u64, queue: &str, batch: u64, program: u64) {
+    let mut g = RELOAD_WRITERS.lock();
+    if g.len() >= 256 {
+        g.pop_front();
+    }
+    g.push_back((base, size, queue.to_string(), batch, program, super::FRAMES.load(Ordering::Relaxed)));
+}
+
+/// The last writers noted over [base, base + size), newest first.
+fn reload_writers(base: u64, size: u64) -> String {
+    let g = RELOAD_WRITERS.lock();
+    let w: Vec<String> = g.iter().rev().filter(|w| w.0 < base + size && base < w.0 + w.1).take(4).map(|w| format!("{} batch {} cs {:#x} flip {} ({:#x}+{:#x})", w.2, w.3, w.4, w.5, w.0, w.1)).collect();
+    if w.is_empty() { "none noted".into() } else { w.join("; ") }
+}
+
+/// Of each `ROWS_OF` rows of `ROW` bytes of a reload's source one is compared (`tune reload_rows`),
+/// another at each reload.
+const ROW: u64 = 256;
+const ROWS_OF: u64 = 64;
+/// What the card writes behind the rows once they are copied and the reload is done.
+const ROWS_MARK: u32 = 0x5253_7721;
+
+/// A reload whose source's rows are compared once the card is through with it (`tune
+/// reload_rows`), on a thread of its own: no batch, queue or command processor waits for it.
+struct RowCheck {
+    base: u64,
+    size: u64,
+    first: u64,
+    /// The rows as the CPU read them at recording.
+    before: Vec<u8>,
+    /// Work that writes into the source was still unfinished then: `before` is no reference.
+    open: bool,
+    /// The newest writer known then.
+    newest: u64,
+    buf: hal::Buffer,
+    at: usize,
+    room: u64,
+    flip: u64,
+    queue: String,
+}
+
+/// Host-visible buffers free for the rows: (buffer, address, bytes).
+static ROWS_FREE: parking_lot::Mutex<Vec<(hal::Buffer, usize, u64)>> = parking_lot::Mutex::new(Vec::new());
+static ROWS_SEND: std::sync::OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<RowCheck>>> = std::sync::OnceLock::new();
+/// By whether a writer was still unfinished at recording (no, yes): [reloads, the card read what
+/// the CPU had, something else that is still there, something else that is gone again, what the
+/// CPU had but it has changed since].
+static ROWS_SEEN: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+/// [Reloads the card was not through with in time, rows not readable or no buffer, of the last
+/// two of `ROWS_SEEN` those with no later writer known].
+static ROWS_MISC: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The offsets of the rows compared of a source of `size` bytes, from row `first` on.
+fn rows_of(size: u64, first: u64) -> impl Iterator<Item = u64> {
+    (first % ROWS_OF..size / ROW).step_by(ROWS_OF as usize).map(|r| r * ROW)
+}
+
+/// The rows of guest memory at `base` as they are now.
+fn guest_rows(base: u64, size: u64, first: u64) -> Option<Vec<u8>> {
+    if !super::cp::guest_readable(base, size) {
+        return None;
+    }
+    let mut v = Vec::with_capacity((size / ROWS_OF + ROW) as usize);
+    for o in rows_of(size, first) {
+        // SAFETY: readable guest memory; other threads and the card may store there meanwhile.
+        v.extend((0..ROW / 8).flat_map(|i| unsafe { std::ptr::read_volatile((base + o + 8 * i) as *const u64) }.to_le_bytes()));
+    }
+    Some(v)
+}
+
+/// What the rows say (`ROWS_SEEN`'s second index less one): 0 the card read what the CPU had and
+/// it is still so, 1 the card read something else, which is still there, 2 which is gone again, 3
+/// it read what the CPU had and that has changed since.
+fn rows_say(before: &[u8], card: &[u8], after: &[u8]) -> usize {
+    match (card == before, card == after) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+        (true, false) => 3,
+    }
+}
+
+fn rows_thread(get: std::sync::mpsc::Receiver<RowCheck>) {
+    for c in get {
+        let t = std::time::Instant::now();
+        let n = c.before.len();
+        // SAFETY: the check's own host-visible buffer, its mark behind the rows.
+        let mark = || unsafe { std::ptr::read_volatile((c.at + n) as *const u32) } == ROWS_MARK;
+        while !mark() && t.elapsed() < std::time::Duration::from_secs(1) && !super::shutting_down() {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        if !mark() {
+            // (The card may still write there: the buffer is not used again.)
+            ROWS_MISC[0].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let later = pending_writes(c.base, c.size).is_some_and(|s| s > c.newest);
+        let after = guest_rows(c.base, c.size, c.first);
+        // SAFETY: as above, written before the mark.
+        let card = unsafe { std::slice::from_raw_parts(c.at as *const u8, n) }.to_vec();
+        ROWS_FREE.lock().push((c.buf, c.at, c.room));
+        let Some(after) = after else {
+            ROWS_MISC[1].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let k = rows_say(&c.before, &card, &after);
+        let s = &ROWS_SEEN[c.open as usize];
+        s[0].fetch_add(1, Ordering::Relaxed);
+        s[1 + k].fetch_add(1, Ordering::Relaxed);
+        if k >= 2 && !later {
+            ROWS_MISC[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // A source nobody was writing any more read as something else: written between.
+        static SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        if (k == 1 || k == 2) && (!c.open || k == 2) && SAID[c.open as usize].fetch_add(1, Ordering::Relaxed) < 40 {
+            let odd: Vec<u64> = rows_of(c.size, c.first).enumerate().filter(|(i, _)| card[i * ROW as usize..][..ROW as usize] != c.before[i * ROW as usize..][..ROW as usize]).map(|(_, o)| o).collect();
+            crate::warn!(
+                "reload rows: {:#x}+{:#x} recorded at flip {} by {}: the card read other bytes than the CPU at recording in {} of {} rows (from {:#x} to {:#x}); {}; {} at recording; a later writer {}; writers noted: {}",
+                c.base, c.size, c.flip, c.queue, odd.len(), n as u64 / ROW, odd.first().unwrap_or(&0), odd.last().unwrap_or(&0),
+                if k == 1 { "the card's are there now" } else { "neither's are there now" }, if c.open { "a writer unfinished" } else { "NO WRITER UNFINISHED" },
+                if later { "known" } else { "not known" }, reload_writers(c.base, c.size)
+            );
+        }
+    }
+}
+
+/// The status line of `tune reload_rows`.
+pub fn reload_rows_line() -> String {
+    let v = |a: &[AtomicU64]| a.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let (sure, open, m) = (v(&ROWS_SEEN[0]), v(&ROWS_SEEN[1]), v(&ROWS_MISC));
+    if sure[0] + open[0] + m[0] + m[1] == 0 {
+        return String::new();
+    }
+    let say = |s: &[u64]| format!("{} (the card read what the CPU had at recording {}, or that and it changed since {}; SOMETHING ELSE, still there {}, gone again {})", s[0], s[1], s[4], s[2], s[3]);
+    format!(
+        "    reloads' source rows without a wait (`tune reload_rows`, image_reload_gpu {}): no writer unfinished at recording {}; a writer unfinished then, so no reference {}; changed after the card with no later writer known {}; not through in time {}, not readable {}\n",
+        super::tune::image_reload_gpu(), say(&sure), say(&open), m[2], m[0], m[1]
+    )
+}
+
+#[cfg(test)]
+mod reload_rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_cover_the_source_and_tell_who_was_first() {
+        // One row in 64, inside the source, every row within 64 reloads.
+        let size = 3 * ROW * ROWS_OF + 5 * ROW;
+        assert_eq!(rows_of(size, 0).collect::<Vec<_>>(), [0, 64 * ROW, 128 * ROW, 192 * ROW]);
+        assert_eq!(rows_of(size, 70).collect::<Vec<_>>(), [6 * ROW, 70 * ROW, 134 * ROW]);
+        let mut all: Vec<u64> = (0..ROWS_OF).flat_map(|f| rows_of(size, f)).collect();
+        all.sort();
+        assert_eq!(all, (0..size / ROW).map(|r| r * ROW).collect::<Vec<_>>());
+        let (a, b, c) = (&[1u8; 4][..], &[2u8; 4][..], &[3u8; 4][..]);
+        assert_eq!([rows_say(a, a, a), rows_say(a, b, b), rows_say(a, b, c), rows_say(a, b, a), rows_say(a, a, b)], [0, 1, 2, 2, 3]);
+    }
+}
+
+/// At most one reload check a second (`tune reload_check`).
+fn reload_check_due() -> bool {
+    static NEXT: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut n = NEXT.lock();
+    if n.is_some_and(|t| now < t) {
+        return false;
+    }
+    *n = Some(now + std::time::Duration::from_secs(1));
+    true
+}
+/// Fast clears decided in the command stream (`clear_on_gpu`) not done there, past its first
+/// checks (`images::CLEARS_LEFT`), by [none gated, a stop resolving overwrites, recording /
+/// pipeline / regions, no mirror place, outside the mirror's span: tune image_reload_gpu 3, a
+/// resident shadow's merge failed, not imported whole], [7] done, [8] metadata read from the
+/// import (clears of [7]).
+pub static CLEAR_GPU_NO: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
 pub static SEAM_BLOCK: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// Consecutive parts of one run in a fused group left apart (`seamless_replay`):
 /// [the earlier impure, the later impure, the later's leading barrier not
@@ -9972,6 +10183,78 @@ static FIX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// it blocks.)
 const FIX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Overwritten images an executor reloads now, with its submit request (its identity): from
+/// before it looks at their marks until the reload is submitted and the marks are off. Two that
+/// found the same mark both reloaded, and the later reload could cover what the other had drawn
+/// since. (The mark itself stays until the submission: who sees none uses the image at once.)
+static RELOADING: Mutex<Vec<(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = Mutex::new(Vec::new());
+static RELOADING_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+/// [Reloads that waited for another executor's of the same image, microseconds they waited, waits
+/// given up: done through the CPU after a drain].
+pub(crate) static RELOADING_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// How long one waits for another's reload at most (it drains the GPU where the bytes go through
+/// the CPU).
+const RELOADING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Images this executor reloads (`RELOADING`), given up at its end.
+struct ReloadClaim(std::sync::Arc<std::sync::atomic::AtomicBool>, Vec<super::images::ImageKey>);
+
+impl ReloadClaim {
+    /// Whether an executor other than that of `mine` reloads one of `keys`.
+    fn elsewhere(g: &[(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)], keys: &[super::images::ImageKey], mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        g.iter().any(|(k, o)| !std::sync::Arc::ptr_eq(o, mine) && keys.contains(k))
+    }
+
+    fn put(mut g: parking_lot::MutexGuard<Vec<(super::images::ImageKey, std::sync::Arc<std::sync::atomic::AtomicBool>)>>, keys: Vec<super::images::ImageKey>, mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> ReloadClaim {
+        g.extend(keys.iter().map(|k| (*k, mine.clone())));
+        ReloadClaim(mine.clone(), keys)
+    }
+
+    /// `keys` for the executor of `mine`, all at once; they come back while another has one of them.
+    fn now(keys: Vec<super::images::ImageKey>, mine: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<ReloadClaim, Vec<super::images::ImageKey>> {
+        let g = RELOADING.lock();
+        if Self::elsewhere(&g, &keys, mine) {
+            return Err(keys);
+        }
+        Ok(Self::put(g, keys, mine))
+    }
+
+    /// `now`, after whoever has one of them. The caller holds nothing the other one may need to
+    /// submit: no lock, no open batch. None: not within `wait`.
+    fn after(keys: Vec<super::images::ImageKey>, mine: &std::sync::Arc<std::sync::atomic::AtomicBool>, wait: std::time::Duration) -> Option<ReloadClaim> {
+        let t = std::time::Instant::now();
+        let mut g = RELOADING.lock();
+        let mut free = true;
+        while Self::elsewhere(&g, &keys, mine) {
+            if t.elapsed() > wait || super::shutting_down() || DEVICE_LOST.load(Ordering::Relaxed) {
+                free = false;
+                break;
+            }
+            RELOADING_CV.wait_for(&mut g, std::time::Duration::from_millis(1));
+        }
+        RELOADING_STATS[0].fetch_add(1, Ordering::Relaxed);
+        RELOADING_STATS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if !free {
+            RELOADING_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self::put(g, keys, mine))
+    }
+}
+
+impl Drop for ReloadClaim {
+    fn drop(&mut self) {
+        let mut g = RELOADING.lock();
+        for k in &self.1 {
+            if let Some(i) = g.iter().position(|(x, o)| x == k && std::sync::Arc::ptr_eq(o, &self.0)) {
+                g.swap_remove(i);
+            }
+        }
+        drop(g);
+        RELOADING_CV.notify_all();
+    }
+}
+
 /// `DS_FIXES_OPEN=0`: a batch ends at each reload and fast clear, as before 2026-12-17.
 fn fixes_open() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11955,6 +12238,40 @@ mod open_fixes_tests {
         assert!(ask_for_fixes(&fixes, &[key(0x1000), key(0x2000)], &a));
         assert_eq!(asked(), [false, true, false]);
         assert!(!ask_for_fixes(&fixes, &[key(0x3000)], &c));
+    }
+
+    #[test]
+    fn an_image_is_reloaded_by_one_executor_at_a_time() {
+        let key = |base| ImageKey { base, format: hal::Format::R8_UNORM, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        let [a, b] = [(); 2].map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (x, y, z) = (key(0x7771_0000), key(0x7772_0000), key(0x7773_0000));
+        let held = |k: ImageKey| RELOADING.lock().iter().filter(|(q, _)| *q == k).count();
+        let long = std::time::Duration::from_secs(20);
+        let first = ReloadClaim::now(vec![x, y], &a).ok().unwrap();
+        // Another image, and one's own again: at once.
+        assert!(ReloadClaim::now(vec![z], &b).is_ok() && ReloadClaim::now(vec![x], &a).is_ok());
+        assert_eq!((held(x), held(y), held(z)), (1, 1, 0));
+        // The same image: not at once, and only when the first is through.
+        assert_eq!(ReloadClaim::now(vec![z, y], &b).err(), Some(vec![z, y]));
+        let through = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = {
+            let (b, through) = (b.clone(), through.clone());
+            std::thread::spawn(move || {
+                let c = ReloadClaim::after(vec![y], &b, long);
+                assert!(through.load(Ordering::SeqCst), "taken while another reloads it");
+                assert!(c.is_some());
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        through.store(true, Ordering::SeqCst);
+        drop(first);
+        other.join().unwrap();
+        assert_eq!((held(x), held(y)), (0, 0));
+        // One that never ends is given up, counted, and nothing taken.
+        let _stuck = ReloadClaim::now(vec![x], &a).ok().unwrap();
+        let given_up = RELOADING_STATS[2].load(Ordering::Relaxed);
+        assert!(ReloadClaim::after(vec![x], &b, std::time::Duration::from_millis(5)).is_none());
+        assert_eq!((held(x), RELOADING_STATS[2].load(Ordering::Relaxed)), (1, given_up + 1));
     }
 }
 
@@ -14006,6 +14323,48 @@ fn completion_thread() {
 /// copy pending, under one image-cache lock (a lock per texture and per
 /// query took ~0.9 us per draw, run 20261011-135122).
 pub(crate) fn image_hazards(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
+    let extra = v.len();
+    let r = image_hazards_inner(stages, v);
+    if super::tune::reload_log() {
+        reload_log_uses(stages, v, extra);
+    }
+    r
+}
+
+/// `tune reload_log`: images reloaded after buffer writes covered them, by base: (flip of the
+/// reload, the readers logged since: program, thread).
+static RELOADED: parking_lot::Mutex<Option<HashMap<u64, (u64, Vec<(u64, String)>)>>> = parking_lot::Mutex::new(None);
+
+/// `tune reload_log`: a reload of `keys` (`how`: the path) on this executor, logged and watched.
+fn reload_log(keys: &[(super::images::ImageKey, u64)], how: &str, queue: &str, batch: u64) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = RELOADED.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    for (k, size) in keys {
+        crate::info!("reload log: flip {flip} {queue} batch {batch}: image {:#x} {}x{} {:?} ({:#x} bytes) reloaded {how}", k.base, k.width, k.height, k.format, size);
+        m.insert(k.base, (flip, Vec::new()));
+    }
+}
+
+/// `tune reload_log`: a command's sampled images (`v[extra..]`) that were reloaded: each new
+/// reader (program, thread) after a reload is logged with its attachments.
+fn reload_log_uses(stages: &[&Prepared], v: &[super::images::ImageKey], extra: usize) {
+    let mut g = RELOADED.lock();
+    let Some(m) = g.as_mut() else { return };
+    let thread = std::thread::current().name().unwrap_or("?").to_string();
+    let prog = stages.last().map_or(0, |p| p.addr);
+    for k in v.get(extra..).unwrap_or(&[]) {
+        let Some((at, seen)) = m.get_mut(&k.base) else { continue };
+        if seen.len() >= 8 || seen.iter().any(|s| s.0 == prog && s.1 == thread) {
+            continue;
+        }
+        seen.push((prog, thread.clone()));
+        let att: Vec<String> = v[..extra.min(v.len())].iter().map(|a| format!("{:#x} {}x{} {:?}", a.base, a.width, a.height, a.format)).collect();
+        crate::info!("reload log: flip {} {thread}: image {:#x} (reloaded at flip {at}) sampled by program {prog:#x} (stages {}), drawing to [{}]", super::FRAMES.load(Ordering::Relaxed), k.base, stages.len(), att.join(", "));
+    }
+}
+
+fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey>) -> bool {
     // This thread's memos first (no lock); the cache's lock only on a miss
     // or when a fast clear or overwrite is pending somewhere. `v` holds the
     // attachments' keys (kept); the stages' images are added.
@@ -17977,6 +18336,8 @@ pub struct Exec {
     pub(crate) stopped: bool,
     /// Why (statistics), and the reason a caller gives a flush that follows.
     pub(crate) stop_why: &'static str,
+    /// The image whose overwrite stopped it (`tune cp_classes`: the stops' places, `cp`).
+    pub(crate) stop_image: u64,
     flush_why: &'static str,
     /// What it is for (profile, `FLUSH_FOR`): a packet's opcode, or 0 and the guest range read.
     pub(super) flush_what: (u64, u64, u64),
@@ -19842,6 +20203,7 @@ impl Exec {
                 held_base: 0,
                 stopped: false,
                 stop_why: "",
+                stop_image: 0,
                 flush_why: "",
                 flush_what: (0, 0, 0),
                 recent_writes: Default::default(),
@@ -23607,21 +23969,26 @@ impl Exec {
             super::images::CLEARS_LEFT[if self.deferred { 0 } else if self.batch_c { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return false };
+        let no = |k: usize| {
+            CLEAR_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let Some(list) = super::images::with(|im| im.gated_clears(keys)) else { return no(0) };
         // A clear comes over what buffer writes left in the image's memory.
         let over: Vec<super::images::ImageKey> = list.iter().map(|g| g.key).collect();
         self.resolve_overwrites(&over);
         if self.stopped {
-            return false;
+            return no(1);
         }
         self.begin();
         if !self.recording {
-            return false;
+            return no(2);
         }
-        let Ok(pipe) = super::images::clear_gate_pipe() else { return false };
+        let Ok(pipe) = super::images::clear_gate_pipe() else { return no(2) };
         let region = 4 * CLEAR_REGION as u64;
-        let Some(buf) = self.clear_regions(region * list.len() as u64) else { return false };
+        let Some(buf) = self.clear_regions(region * list.len() as u64) else { return no(2) };
         let mut from = Vec::with_capacity(list.len());
+        let mut outside = 0u64;
         for g in &list {
             if !super::fe2::on() {
                 // (Metal, without front end 2: the metadata's words where the GPU reads guest
@@ -23634,11 +24001,33 @@ impl Exec {
                 }
                 continue;
             }
-            match self.fe2_place(g.meta, super::images::CLEAR_SAMPLE, false) {
-                Some((b, at, n)) if n >= super::images::CLEAR_SAMPLE && !self.stopped => from.push((b, at)),
-                _ => return false,
+            let n = super::images::CLEAR_SAMPLE;
+            if !super::fe2::in_span(g.meta, n) {
+                // Outside the mirror's span: the metadata's words in the guest memory's own import,
+                // which shader stores bound there write in place (as `reload_on_gpu`; a resident
+                // shadow over them merged back first, in the stream).
+                if super::tune::image_reload_gpu() == 3 {
+                    return no(4);
+                }
+                if self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
+                    return no(5);
+                }
+                match span(g.meta, n) {
+                    Some((b, start, end)) if start <= g.meta && end >= g.meta + n => {
+                        from.push((b, g.meta - start));
+                        outside += 1;
+                    }
+                    _ => return no(6),
+                }
+                continue;
+            }
+            match self.fe2_place(g.meta, n, false) {
+                Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
+                _ => return no(3),
             }
         }
+        CLEAR_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
+        CLEAR_GPU_NO[8].fetch_add(outside, Ordering::Relaxed);
         self.begin();
         if !self.recording {
             return false;
@@ -24090,15 +24479,37 @@ impl Exec {
     fn reload_on_gpu(&mut self, keys: &[super::images::ImageKey]) -> bool {
         // (A parallel recorder's earlier neighbours may still be recording uses of the image: it
         // stops at the drain, and the reload is done in order.)
-        if self.held || self.deferred || super::tune::image_reload_gpu() == 0 || !(super::fe2::on() || cfg!(gpu_metal)) || super::homes::any() {
-            return false;
+        let no = |k: usize| {
+            RELOAD_GPU_NO[k].fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        if self.held || self.deferred {
+            return no(0);
         }
-        let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
+        if super::tune::image_reload_gpu() == 0 || !(super::fe2::on() || cfg!(gpu_metal)) {
+            return no(1);
+        }
+        if super::homes::any() {
+            return no(2);
+        }
+        let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return no(3) };
+        // (On the main queue: a batch of the compute family's queue follows all of the main queue's
+        // work before it, but a main-queue batch that samples the image once its mark is gone would
+        // not wait for a reload over there.)
+        self.xq_image_work();
+        if xq_tracking() {
+            let from: Vec<(u64, u64)> = list.iter().map(|r| (r.base, r.size)).collect();
+            if let Some(w) = XC_WRITES.latest(&from) {
+                self.xq_need(w, XR_UPLOAD);
+            }
+        }
         self.begin();
         if !self.recording {
             return false;
         }
         let mut from = Vec::with_capacity(list.len());
+        let mut outside = 0u64;
+        let mut outside_at: Vec<u64> = Vec::new();
         let mut need = [0; 3];
         for r in &list {
             if !super::fe2::on() {
@@ -24109,23 +24520,70 @@ impl Exec {
                     Some((buf, start, end)) if end >= r.base + r.size => from.push((buf, r.base - start)),
                     _ => return false,
                 }
+            } else if !super::fe2::in_span(r.base, r.size) {
+                // Outside the mirror's span: read as a buffer binding there reads it, from the
+                // guest memory's own import, which the writers stored into in place (a resident
+                // shadow over it merged back first, in the stream). The mirror's write watch
+                // does not cover it.
+                if super::tune::image_reload_gpu() == 3 {
+                    return no(8);
+                }
+                if r.wants_write_back() {
+                    return no(9);
+                }
+                if self.resident.iter().any(|s| s.guest < r.base + r.size && r.base < s.guest + s.range) && (self.flush_resident(Some(&[(r.base, r.size)])).is_err() || self.stopped) {
+                    return no(10);
+                }
+                match span(r.base, r.size) {
+                    Some((buf, start, end)) if start <= r.base && end >= r.base + r.size => {
+                        from.push((buf, r.base - start));
+                        outside += 1;
+                        outside_at.push(r.base);
+                    }
+                    _ => return no(11),
+                }
             } else {
                 match self.fe2_place(r.base, r.size, false) {
                     Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
-                    _ => return false,
+                    _ => return no(4),
                 }
             }
             let (t, l) = r.buffer_sizes();
             need = [need[0].max(t), need[1].max(l), need[2].max(r.gate_size())];
         }
-        let Some(bufs) = self.reload_buffers(need) else { return false };
+        let Some(bufs) = self.reload_buffers(need) else { return no(5) };
+        // (`tune reload_check`: a snapshot of the sources the reload reads, copied beside it.)
+        let check = !outside_at.is_empty() && super::tune::reload_check() && reload_check_due();
+        let snap_buf = if check { reload_snap(list.iter().filter(|r| outside_at.contains(&r.base)).map(|r| r.size).sum()) } else { None };
+        let mut snaps: Vec<(u64, u64, u64, Option<u64>)> = Vec::new();
+        let mut rows: Vec<RowCheck> = Vec::new();
+        if super::tune::reload_rows() {
+            for r in list.iter().filter(|r| outside_at.contains(&r.base)) {
+                rows.extend(self.reload_rows(r.base, r.size));
+            }
+        }
         self.begin();
-        if !self.recording {
+        if !self.recording || self.batch_c {
             return false;
         }
         // (The write-back counts the pages it lists; it is a full barrier of its own.)
         if !(list.iter().any(|r| r.wants_write_back()) && self.fe2_marked && self.fe2_scatter()) {
             self.barrier();
+        }
+        if let Some(sb) = snap_buf {
+            let (mut off, done) = (0u64, done_seq());
+            for (r, &(buf, at)) in list.iter().zip(&from) {
+                if outside_at.contains(&r.base) {
+                    hal::Cmd::raw(self.cmd()).copy_buffer(buf, sb, &[hal::BufferCopy { src_offset: at, dst_offset: off, size: r.size }]);
+                    snaps.push((r.base, r.size, off, INFLIGHT.latest(&[(r.base, r.size)]).filter(|&s| s > done)));
+                    off += r.size;
+                }
+            }
+        }
+        for c in &rows {
+            let Some(&(buf, at)) = list.iter().zip(&from).find(|(r, _)| r.base == c.base).map(|(_, f)| f) else { continue };
+            let copies: Vec<hal::BufferCopy> = rows_of(c.size, c.first).enumerate().map(|(i, o)| hal::BufferCopy { src_offset: at + o, dst_offset: i as u64 * ROW, size: ROW }).collect();
+            hal::Cmd::raw(self.cmd()).copy_buffer(buf, c.buf, &copies);
         }
         for (r, (buf, at)) in list.iter().zip(from) {
             match r.record(self.cmd(), buf, at, bufs) {
@@ -24135,17 +24593,108 @@ impl Exec {
                     self.dyncache.cs_pipeline = pipe;
                     self.dyncache.pushed[1] = PushedSet::default();
                 }
-                Err(_) => return false,
+                Err(_) => return no(6),
             }
+        }
+        if !rows.is_empty() {
+            // (The mark after the copies: a barrier more behind the reload while this is on.)
+            self.barrier();
+            for c in &rows {
+                hal::Cmd::raw(self.cmd()).update_buffer(c.buf, c.before.len() as u64, &ROWS_MARK.to_le_bytes());
+            }
+            self.barrier();
+            let send = ROWS_SEND.get_or_init(|| {
+                let (put, get) = std::sync::mpsc::channel();
+                let _ = std::thread::Builder::new().name("reload-rows".into()).spawn(move || rows_thread(get));
+                parking_lot::Mutex::new(put)
+            });
+            let send = send.lock();
+            for c in rows {
+                let _ = send.send(c);
+            }
+        }
+        RELOAD_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
+        RELOAD_GPU_NO[12].fetch_add(outside, Ordering::Relaxed);
+        if super::tune::reload_log() {
+            let ks: Vec<(super::images::ImageKey, u64)> = keys.iter().filter_map(|k| list.iter().find(|r| r.base == k.base).map(|r| (*k, r.size))).collect();
+            let how = if outside > 0 { "on the GPU from the import" } else { "on the GPU from the mirror" };
+            reload_log(&ks, how, &self.name, self.batch_count);
         }
         // Another queue's command processor uses the images as they are once their marks are gone:
         // what it submits then must follow this reload.
         match super::tune::image_reload_gpu() {
             2 => self.flush_for("image reload"),
-            _ => self.fixed_here(keys.iter().copied(), "image reload"),
+            4 => self.fixed_here(keys.iter().copied(), "image reload"),
+            // (Its batch left open for others to ask for, as a fast clear's: one flip with bright
+            // outlines in 57 of 982 of a held view, none of 769 with a drain, 2026-12-25.)
+            _ => self.submit_for("image reload"),
         }
-        super::images::with(|im| im.reloaded_on_gpu(keys));
+        super::images::with(|im| im.reloaded_on_gpu(keys, &list));
+        if !snaps.is_empty() {
+            let batch = self.batch_count;
+            self.flush_for("reload check");
+            if !self.stopped {
+                let g = RELOAD_SNAP.lock();
+                let Some(&(_, _, ptr, _)) = g.as_ref() else { return true };
+                for k in keys.iter() {
+                    let Some(&(_, size, off, pending)) = snaps.iter().find(|s| s.0 == k.base) else { continue };
+                    let snap = unsafe { std::slice::from_raw_parts((ptr + off as usize) as *const u8, size as usize) };
+                    match super::images::with(|im| im.check_snapshot(k, snap)) {
+                        Ok(c) => {
+                            RELOAD_CHECK[0].fetch_add(1, Ordering::Relaxed);
+                            RELOAD_CHECK[2].fetch_add(c.bytes, Ordering::Relaxed);
+                            if c.image_diff > 0 {
+                                RELOAD_CHECK[1].fetch_add(1, Ordering::Relaxed);
+                                RELOAD_CHECK[3].fetch_add(c.image_diff, Ordering::Relaxed);
+                                crate::warn!("reload check: image {:#x} {}x{} {:?} differs from the source the card read beside its reload in {} of {} bytes: a fault of the reload itself", k.base, k.width, k.height, k.format, c.image_diff, c.bytes);
+                            }
+                            if c.moved > 0 {
+                                RELOAD_CHECK[5].fetch_add(1, Ordering::Relaxed);
+                                RELOAD_CHECK[6].fetch_add(c.moved, Ordering::Relaxed);
+                                crate::warn!(
+                                    "reload check: image {:#x} {}x{}: {} source bytes moved after the reload read them (box {:?}); ours: {} batch {batch}; a submitted batch unfinished then writing it: {:?} (finished up to {}); writers seen over it: {}",
+                                    k.base, k.width, k.height, c.moved, c.boxed, self.name, pending, done_seq(), reload_writers(k.base, size)
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            RELOAD_CHECK[4].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
         true
+    }
+
+    /// `tune reload_rows`: the source's rows as the CPU reads them now, and a buffer for the card's.
+    fn reload_rows(&mut self, base: u64, size: u64) -> Option<RowCheck> {
+        static TURN: AtomicU64 = AtomicU64::new(0);
+        let first = TURN.fetch_add(1, Ordering::Relaxed) % ROWS_OF;
+        // (Asked before the bytes are read: a writer that ends between is no longer in the way.)
+        let (open, newest) = (self.writes_unfinished(base, size), pending_writes(base, size).unwrap_or(0));
+        let made = guest_rows(base, size, first).filter(|b| !b.is_empty()).and_then(|before| {
+            let need = before.len() as u64 + 4;
+            let free = {
+                let mut g = ROWS_FREE.lock();
+                g.iter().position(|b| b.2 >= need).map(|i| g.swap_remove(i))
+            };
+            let (buf, at, room) = match free {
+                Some(b) => b,
+                None => {
+                    let n = need.next_multiple_of(256 << 10);
+                    let (b, _, p) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST).ok()?;
+                    (b, p as usize, n)
+                }
+            };
+            // SAFETY: a free buffer of ours, `need` bytes long at least.
+            unsafe { std::ptr::write_volatile((at + before.len()) as *mut u32, 0) };
+            Some(RowCheck { base, size, first, before, open, newest, buf, at, room, flip: super::FRAMES.load(Ordering::Relaxed), queue: self.name.clone() })
+        });
+        if made.is_none() {
+            ROWS_MISC[1].fetch_add(1, Ordering::Relaxed);
+        }
+        made
     }
 
     /// Video-memory buffers of at least `need` bytes for `reload_on_gpu`: this executor's, used by
@@ -24183,7 +24732,39 @@ impl Exec {
             return;
         }
         self.end_rendering();
-        if self.reload_on_gpu(keys) || self.stopped {
+        // (A recorder that may not submit reloads nothing here: it stops at the drain below.)
+        let claim = if self.held || self.deferred {
+            None
+        } else {
+            // (All of `keys`, marked or not: until 2026-12-25 05:00Z only the marked ones, and one
+            // marked between that look and the list of the reloads was reloaded without a claim.)
+            match ReloadClaim::now(keys.to_vec(), &self.submit_request) {
+                Ok(c) => Some(c),
+                Err(keys) => {
+                    // (Not with a batch open: the other one may wait for what it holds.)
+                    self.submit_for("another's image reload");
+                    if self.stopped {
+                        return;
+                    }
+                    ReloadClaim::after(keys, &self.submit_request, RELOADING_WAIT)
+                }
+            }
+        };
+        // (In the command stream with the claim only: without it, after the drain. Again while a
+        // write covered an image between the look at it and the submission: its mark stayed,
+        // `Images::reloaded_on_gpu`.)
+        for _ in 0..3 {
+            if !super::images::with(|im| im.overwrites_pending(keys)) {
+                return;
+            }
+            if claim.is_none() || !self.reload_on_gpu(keys) {
+                break;
+            }
+            if self.stopped {
+                return;
+            }
+        }
+        if self.stopped {
             return;
         }
         // Writers that bound a video-memory home left their data there: it
@@ -24199,11 +24780,41 @@ impl Exec {
                 }
             }
         }
+        if self.stop_image == 0 && super::tune::cp_classes() {
+            self.stop_image = keys.iter().find(|k| super::images::with(|im| im.overwrites_pending(std::slice::from_ref(k)))).map_or(keys[0].base, |k| k.base);
+        }
         self.flush_for("overwritten image");
         if self.stopped {
             return;
         }
+        // (`tune reload_check` with the old way, tune image_reload_gpu 3: the sources outside the
+        // mirror as the CPU reads them now, compared after one more drain.)
+        let old_way: Vec<(u64, Vec<u8>)> = if super::tune::reload_check() && super::tune::image_reload_gpu() == 3 && reload_check_due() {
+            super::images::with(|im| im.overwritten_spans(keys)).into_iter().filter(|&(b, n)| !super::fe2::in_span(b, n) && super::cp::guest_readable(b, n)).map(|(b, n)| (b, unsafe { std::slice::from_raw_parts(b as *const u8, n as usize) }.to_vec())).collect()
+        } else {
+            Vec::new()
+        };
+        if super::tune::reload_log() {
+            let ks: Vec<(super::images::ImageKey, u64)> = super::images::with(|im| im.overwritten_spans(keys)).into_iter().filter_map(|(b, n)| keys.iter().find(|k| k.base == b).map(|k| (*k, n))).collect();
+            reload_log(&ks, "on the CPU after a drain", &self.name, self.batch_count);
+        }
+        let t = std::time::Instant::now();
         super::images::with(|im| im.reload_overwritten(keys));
+        RELOAD_CPU[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        RELOAD_CPU[1].fetch_add(1, Ordering::Relaxed);
+        if !old_way.is_empty() {
+            self.flush_for("reload check");
+            for (b, v) in &old_way {
+                let g = unsafe { std::slice::from_raw_parts(*b as *const u8, v.len()) };
+                let moved = v.iter().zip(g).filter(|(x, y)| x != y).count() as u64;
+                RELOAD_CHECK[7].fetch_add(1, Ordering::Relaxed);
+                if moved > 0 {
+                    RELOAD_CHECK[8].fetch_add(1, Ordering::Relaxed);
+                    RELOAD_CHECK[9].fetch_add(moved, Ordering::Relaxed);
+                    crate::warn!("reload check (old way): image {b:#x}: {moved} source bytes moved after the CPU read them; writers seen over it: {}", reload_writers(*b, v.len() as u64));
+                }
+            }
+        }
     }
 
     /// Copies blocks that GPU work stored through an uncompressed view into
@@ -27251,6 +27862,7 @@ impl Exec {
         // (The stretch settles: its stop is behind it.)
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         // The batch being recorded ends the stretch's work (closed after it).
         self.close_held();
         // (Copies of its own: no claim of the stretch's share decides them.)
@@ -27299,6 +27911,7 @@ impl Exec {
         self.past_grow = false;
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
@@ -27348,6 +27961,7 @@ impl Exec {
         self.past_grow = false;
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
@@ -27366,6 +27980,7 @@ impl Exec {
     pub fn held_reset(&mut self) {
         self.stopped = false;
         self.stop_why = "";
+        self.stop_image = 0;
         self.held_reads.clear();
         self.held_kinds.clear();
         self.cp_written.clear();
@@ -30758,6 +31373,11 @@ impl Exec {
                 self.held_note(&writes_here, &sized_here, fill);
             }
         } else if !repeat && (fill.is_some() || super::images::may_note(&writes_here)) {
+            if super::tune::reload_check() || super::tune::reload_rows() {
+                for &(b, n) in sized_here.iter().filter(|w| w.1 >= 1 << 20) {
+                    note_reload_writer(b, n, &self.name, self.batch_count, p.addr);
+                }
+            }
             super::images::with(|im| match fill {
                 // (The fill's own range noted as the fill alone: `note_meta_writes_but_fill`.)
                 Some(((base, len), v)) => {
