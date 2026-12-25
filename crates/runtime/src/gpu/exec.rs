@@ -1296,13 +1296,11 @@ pub(crate) fn handed_out(site: &'static str) {
     }
     UNPUBLISHED.fetch_add(1, Ordering::Relaxed);
     let mut g = UNPUBLISHED_AT.lock();
-    match g.iter_mut().find(|e| e.0 == site) {
-        Some(e) => e.1 += 1,
-        None if g.len() < 8 => {
-            crate::info!("gpu: {site} handed out a view or image with nothing published (OpenGen): it could be destroyed before the batch names it");
-            g.push((site, 1));
-        }
-        None => {}
+    if let Some(e) = g.iter_mut().find(|e| e.0 == site) {
+        e.1 += 1;
+    } else if g.len() < 8 {
+        crate::info!("gpu: {site} handed out a view or image with nothing published (OpenGen): it could be destroyed before the batch names it");
+        g.push((site, 1));
     }
 }
 
