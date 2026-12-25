@@ -6834,6 +6834,7 @@ pub fn tex_census_window() -> String {
 }
 
 fn step_ends(now: std::time::Instant, name: &'static str) {
+    helper_at(name);
     UPLOAD_STEPS.with(|c| {
         if let Some(mut s) = c.get() {
             s.end(now, name);
@@ -12076,10 +12077,15 @@ fn helper_sender() -> Option<&'static std::sync::mpsc::Sender<RefreshJob>> {
             let rx = rx.clone();
             // (A guest signal stack: untiling and hashing read guest memory.)
             let r = crate::thread::spawn_host(&format!("gpu-tex-help{i}"), 8 << 20, Box::new(move || loop {
+                HELPER_NO.with(|c| c.set(i as u8));
+                helper_at("idle");
                 let job = match rx.lock().recv() {
                     Ok(j) => j,
                     Err(_) => return,
                 };
+                helper_at("starting a job");
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_micros(HELPER_DELAY_US.load(Relaxed)));
                 let wait = job.wait.clone();
                 let t0 = std::time::Instant::now();
                 let r = run_refresh(job);
@@ -12101,6 +12107,25 @@ fn helper_sender() -> Option<&'static std::sync::mpsc::Sender<RefreshJob>> {
         Some(tx)
     })
     .as_ref()
+}
+
+thread_local! {
+    /// This thread's number among the texture helpers (255: not one).
+    static HELPER_NO: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
+}
+/// Each helper's last step ended ("idle" between jobs), for a batch's long wait (`handed_wait`).
+static HELPER_NOW: Mutex<[&'static str; 16]> = Mutex::new(["idle"; 16]);
+/// [hand-overs that waited 50 ms or more, their ns, the longest ns].
+static HANDED_LONG: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// (Tests: each helper job starts this many us late.)
+#[cfg(test)]
+static HELPER_DELAY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn helper_at(step: &'static str) {
+    let i = HELPER_NO.with(|c| c.get());
+    if i != 255 {
+        HELPER_NOW.lock()[i as usize % 16] = step;
+    }
 }
 
 /// The jobs this thread runs itself: all of them with `tune tex_helpers` 0, else none (the rest
@@ -12147,9 +12172,21 @@ pub fn handed_wait() {
                 }
             }
         }
+        let ns = t0.elapsed().as_nanos() as u64;
         if super::tune::tex_census() {
             tex_own(8, 1);
-            tex_own(9, t0.elapsed().as_nanos() as u64);
+            tex_own(9, ns);
+        }
+        if ns >= 50_000_000 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let n = HANDED_LONG[0].fetch_add(1, Relaxed);
+            HANDED_LONG[1].fetch_add(ns, Relaxed);
+            HANDED_LONG[2].fetch_max(ns, Relaxed);
+            if n < 20 {
+                let at = *HELPER_NOW.lock();
+                let k = (super::tune::tex_helpers().clamp(1, 16)) as usize;
+                crate::info!("images: a batch's hand-over waited {} ms for {} texture uploads on helper threads; the helpers' last steps: {}", ns / 1_000_000, pending.len(), at[..k].join("; "));
+            }
         }
         super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("waiting for {} texture uploads on helper threads", pending.len()));
     }
@@ -12161,6 +12198,7 @@ pub fn handed_wait() {
 #[test]
 fn a_batch_hand_over_waits_for_every_upload_handed_and_keeps_none_done() {
     use std::sync::Arc;
+    crate::hle::kernel::time::init();
     let (slow, quick) = (Arc::new(RefreshWait::default()), Arc::new(RefreshWait::default()));
     *quick.done.lock() = true;
     HANDED.lock().extend([slow.clone(), quick.clone()]);
@@ -12193,7 +12231,8 @@ pub fn helpers_status() -> String {
     if v[0] == 0 {
         return String::new();
     }
-    format!("    texture helpers (`tune tex_helpers`): {} uploads handed, {} run, {} failed, {:.0} ms on the helpers\n", v[0], v[1], v[2], v[3] as f64 / 1e6)
+    let l: Vec<u64> = HANDED_LONG.iter().map(|a| a.load(Relaxed)).collect();
+    format!("    texture helpers (`tune tex_helpers`): {} uploads handed, {} run, {} failed, {:.0} ms on the helpers; hand-overs that waited 50 ms or more {} ({:.0} ms, longest {:.0} ms)\n", v[0], v[1], v[2], v[3] as f64 / 1e6, l[0], l[1] as f64 / 1e6, l[2] as f64 / 1e6)
 }
 
 /// After the lock: this thread's deferred re-uploads (chosen and detiled
@@ -21239,6 +21278,55 @@ mod promote_tests {
             store(1, 2, 301);
             assert_eq!(read(), [100, 301, 200, 103, 104, 305, 106, 107, 208]);
         }
+    }
+
+    /// A texture's first upload handed to a helper that starts it late (`HELPER_DELAY_US`): the
+    /// batch's hand-over waits for it, and the image holds guest memory's bytes, not what it held
+    /// before (`tune tex_helpers`, `handed_wait`).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_slow_helper_upload_is_in_the_image_before_the_batch() {
+        const N: usize = 32 * 32;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(super::super::tune::set("tex_helpers", 1));
+        HELPER_DELAY_US.store(40_000, std::sync::atomic::Ordering::Relaxed);
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 75, 9, 32, 32, 1, 9, 0xfac);
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "helper test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, len as usize) };
+        let k = Images::key_of(&t).unwrap();
+        assert!(reupload_on_cpu(&k, &t), "a texture whose upload is left for after the lock");
+        defer_refreshes(false);
+        let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+        let t0 = std::time::Instant::now();
+        finish_refreshes().unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(30), "handed over, not run here");
+        assert!(!HANDED.lock().is_empty(), "one job with the helper");
+        handed_wait();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(40), "the hand-over waited for the slow job");
+        flush_uploads();
+        let (dst, _m, at) = hal::host_buffer((N * 16) as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        with(|im| {
+            im.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: 32, height: 32, depth: 1 } };
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+            });
+        });
+        let got = unsafe { std::slice::from_raw_parts(at as *const u32, N * 4) };
+        assert!(got.iter().all(|&x| x == 0x5a5a_5a5a), "the image holds guest memory's bytes");
+        HELPER_DELAY_US.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::super::tune::set("tex_helpers", 0));
     }
 
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
