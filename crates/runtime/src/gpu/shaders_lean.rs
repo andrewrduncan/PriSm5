@@ -358,9 +358,14 @@ fn slot(key: u64) -> usize {
     ((key ^ (key >> 21) ^ (key >> 43)) as usize) & (PLAN_SLOTS - 1)
 }
 
-/// The plan table's entries a key may take: 1, direct-mapped.
+/// The plan table's entries a key may take (`tune lean_ways`: 1 direct-mapped, 2, 4 or 8).
 fn ways() -> usize {
-    1
+    match super::super::tune::lean_ways() {
+        8.. => 8,
+        4..=7 => 4,
+        2..=3 => 2,
+        _ => 1,
+    }
 }
 
 /// Compiled plans by key in `PLAN_SLOTS` entries: a key's set is the `ways` entries from its slot

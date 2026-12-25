@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 269] = [
+    static ALL: [Tunable; 270] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -322,6 +322,7 @@ pub mod tune {
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -612,6 +613,15 @@ pub mod tune {
     #[inline]
     pub fn first_tex() -> bool {
         get(FIRST_TEX) != 0
+    }
+
+    /// The lean lane's compiled plans per thread: the entries a plan's key may take in the 1,024
+    /// (`shaders_lean::Table`): 1 direct-mapped (a key's one slot, as before), 2, 4 or 8: sets of
+    /// that many, the least recently used given up. Live (a plan placed under another value is
+    /// compiled again at worst).
+    #[inline]
+    pub fn lean_ways() -> u64 {
+        get(LEAN_WAYS)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -913,6 +923,7 @@ pub mod tune {
     const CLEAR_OUTSIDE: usize = 266;
     const TEX_CENSUS: usize = 267;
     const FIRST_TEX: usize = 268;
+    const LEAN_WAYS: usize = 269;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1538,6 +1549,7 @@ pub mod tune {
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
+        assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
     }
 
     #[cfg(test)]
