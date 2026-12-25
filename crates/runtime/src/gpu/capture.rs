@@ -749,46 +749,92 @@ fn changed(key: (u64, bool), raw: &[u8], texel: usize) -> Option<usize> {
 /// draws that wrote them (watch-only captures).
 static WATCH_TEXELS: Mutex<Option<std::collections::HashMap<(u64, bool), Vec<u8>>>> = Mutex::new(None);
 
-/// `capture pixel=<x>,<y>` without a draw range: the draws that change the
-/// watched pixel of their color target 0 or depth, with the values, from a
-/// one-texel read back after each draw (whole-target dumps of a frame's
-/// thousands of draws take far too long).
-fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
+/// One watched texel's report line: the value the map held for `key` (the texel after the
+/// previous draw that touched it, or before the first one, `seed_texel`) against `now`; None
+/// when unchanged. With nothing held (no read before the draw) only the value after it.
+fn watch_line(m: &mut std::collections::HashMap<(u64, bool), Vec<u8>>, key: (u64, bool), now: Vec<u8>, what: &str) -> Option<String> {
     let hex = |b: &[u8]| b.iter().rev().map(|v| format!("{v:02x}")).collect::<String>();
+    let before = m.insert(key, now.clone());
+    match before {
+        Some(b) if b == now => None,
+        Some(b) => Some(format!("{what} {} -> {}", hex(&b), hex(&now))),
+        None => Some(format!("{what} {}", hex(&now))),
+    }
+}
+
+/// Records a target's texel read before the first draw of the capture that uses it (the
+/// value the frame found there); a target already held keeps its value.
+fn seed_texel(m: &mut std::collections::HashMap<(u64, bool), Vec<u8>>, key: (u64, bool), before: Vec<u8>) {
+    m.entry(key).or_insert(before);
+}
+
+/// The watched pixel's color-target-0 texel ((base, false), value, label) and depth texel
+/// ((base, true), ...), read back now.
+fn read_watched(cp: &Cp, x: u32, y: u32, skip: &dyn Fn((u64, bool)) -> bool) -> Vec<((u64, bool), Vec<u8>, String)> {
     let mut out = Vec::new();
-    let mut note = |key: (u64, bool), now: Vec<u8>, what: String| {
-        let mut g = WATCH_TEXELS.lock();
-        let before = g.get_or_insert_with(Default::default).insert(key, now.clone());
-        if before.as_ref() != Some(&now) {
-            out.push(match before {
-                Some(b) => format!("{what} {} -> {}", hex(&b), hex(&now)),
-                None => format!("{what} {}", hex(&now)),
-            });
-        }
-    };
     if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
         let (x, y) = scaled(x, y, s.width, s.height);
-        if x < s.width && y < s.height {
+        if x < s.width && y < s.height && !skip((s.base, false)) {
             if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
                 Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, x, y)?, t.key.format))
             }) {
-                note((s.base, false), raw, format!("cb0 {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height));
+                out.push(((s.base, false), raw, format!("cb0 {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height)));
             }
         }
     }
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let (x, y) = scaled(x, y, d.width, d.height);
-        if x < d.width && y < d.height {
+        if x < d.width && y < d.height && !skip((d.base, true)) {
             if let Ok(raw) = super::images::with(|im| -> Result<Vec<u8>, String> {
                 let t = im.target(&d)?;
                 im.read_back_texel(t.image, t.key.format, super::hal::Aspects::DEPTH, x, y)
             }) {
                 let z = (raw.len() == 4).then(|| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
-                note((d.base, true), raw, format!("depth {:#x} z({x},{y}){}", d.base, z.map(|z| format!(" = {z}")).unwrap_or_default()));
+                out.push(((d.base, true), raw, format!("depth {:#x} z({x},{y}){}", d.base, z.map(|z| format!(" = {z}")).unwrap_or_default())));
             }
         }
     }
+    out
+}
+
+/// Whether the draw about to run has a target the watch holds no value of yet (its first in
+/// the capture): `seed_watch` then reads it before the draw (watch-only captures).
+pub fn watch_needs_seed(cp: &Cp) -> bool {
+    if !watching() || dumps_env().is_some() || ps_listed(cp) {
+        return false;
+    }
+    let g = WATCH_TEXELS.lock();
+    let held = |k: (u64, bool)| g.as_ref().is_some_and(|m| m.contains_key(&k));
+    let c = super::exec::color_surface(cp, 0).ok().flatten().is_some_and(|s| !held((s.base, false)));
+    let d = super::exec::depth_surface(cp).is_some_and(|d| !held((d.base, true)));
+    c || d
+}
+
+/// Reads the watched pixel of the draw's targets that the watch doesn't hold yet, before the
+/// draw (the caller completes the work before it first): the first report of a target then
+/// says what the frame found there and what this draw made of it, not only the latter.
+pub fn seed_watch(cp: &Cp) {
+    let Some((x, y)) = *WATCH_PIXEL.lock() else { return };
+    let held: std::collections::HashSet<(u64, bool)> = WATCH_TEXELS.lock().as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default();
+    let read = read_watched(cp, x, y, &|k| held.contains(&k));
+    let mut g = WATCH_TEXELS.lock();
+    let m = g.get_or_insert_with(Default::default);
+    for (key, raw, _) in read {
+        seed_texel(m, key, raw);
+    }
+}
+
+/// `capture pixel=<x>,<y>` without a draw range: the draws that change the
+/// watched pixel of their color target 0 or depth, with the values, from a
+/// one-texel read back after each draw (whole-target dumps of a frame's
+/// thousands of draws take far too long). A target's first draw also has the
+/// value read before it (`seed_watch`).
+fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
+    let read = read_watched(cp, x, y, &|_| false);
+    let mut g = WATCH_TEXELS.lock();
+    let m = g.get_or_insert_with(Default::default);
+    let out: Vec<String> = read.into_iter().filter_map(|(key, raw, what)| watch_line(m, key, raw, &what)).collect();
     (!out.is_empty()).then(|| out.join("; "))
 }
 
@@ -1363,5 +1409,28 @@ mod saved_tests {
         assert!(super::more_than_saved(&mut saved, 0x1000, 1 << 20));
         assert!(!super::more_than_saved(&mut saved, 0x1000, 4096));
         assert!(super::more_than_saved(&mut saved, 0x2000, 16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{seed_texel, watch_line};
+
+    #[test]
+    fn a_first_report_says_what_the_frame_found_there() {
+        let mut m = std::collections::HashMap::new();
+        let k = (0x1000, false);
+        // Read before the target's first draw: its report has 'before -> after'.
+        seed_texel(&mut m, k, vec![0x00, 0x20, 0x3f, 0x00]);
+        assert_eq!(watch_line(&mut m, k, vec![0x75, 0x91, 0xda, 0x2f], "cb0").as_deref(), Some("cb0 003f2000 -> 2fda9175"));
+        // A later seed keeps the value the last draw left.
+        seed_texel(&mut m, k, vec![0, 0, 0, 0]);
+        assert_eq!(watch_line(&mut m, k, vec![0x75, 0x91, 0xda, 0x2f], "cb0"), None);
+        // A draw that leaves its target's first value alone is no change.
+        let k2 = (0x2000, true);
+        seed_texel(&mut m, k2, vec![1, 2]);
+        assert_eq!(watch_line(&mut m, k2, vec![1, 2], "depth"), None);
+        // Nothing read before (no seed): only the value after, as before.
+        assert_eq!(watch_line(&mut m, (0x3000, false), vec![0xff], "cb0").as_deref(), Some("cb0 ff"));
     }
 }
