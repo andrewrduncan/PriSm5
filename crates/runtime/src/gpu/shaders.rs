@@ -1055,7 +1055,7 @@ pub struct Reader<'a> {
     /// of the compute queues' busy samples, run 20261013-115322).
     ptrs: Vec<(&'a Ptr, u64, u64)>,
     /// Address of the program (program-relative pointers).
-    code_base: u64,
+    pub(super) code_base: u64,
     /// Pointers resolved so far by the plan's chain number
     /// (`Plan::chain_ids`): loads and resources naming equal chains find
     /// them without hashing or comparing chains (`ptr_hash` was 7.8% of the

@@ -836,10 +836,17 @@ fn piece(rd: &mut Reader, vals: &mut Vals, root: Root, b: u64, off: u32, out: &m
     let addr = b + off as u64;
     if super::super::tune::lean_runs() == 2 {
         // (The run was clear of forwarded copies: a piece on its own reads guest memory as it is.)
-        let differ = out.iter().enumerate().any(|(i, &w)| w != unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) });
+        let differ = out.iter().enumerate().find_map(|(i, &w)| {
+            let now = unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) };
+            (w != now).then_some((i, w, now))
+        });
         RUN_STATS[3].fetch_add(1, Ordering::Relaxed);
-        if differ {
-            RUN_STATS[4].fetch_add(1, Ordering::Relaxed);
+        if let Some((i, w, now)) = differ {
+            // (May be the title writing between the run's read and this one: address and program
+            // tell a word that changes there from a wrong place in the run.)
+            if RUN_STATS[4].fetch_add(1, Ordering::Relaxed) < 20 {
+                crate::info!("lean runs: program {:#x}: word {:#x} ({} of a piece of {} at {off} from its base, run [{lo}, {hi})) was {w:#x} in the run, {now:#x} read on its own", rd.code_base, addr + 4 * i as u64, i, out.len());
+            }
         }
     }
     RUN_STATS[0].fetch_add(1, Ordering::Relaxed);
