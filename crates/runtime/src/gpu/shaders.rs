@@ -6371,9 +6371,9 @@ fn table_kind(p: &Prepared, i: usize) -> String {
     let learn = [translate::Learn::Tables, translate::Learn::Pools].into_iter().find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
     if let Some(at) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| translate::learn_info_offset(plan, i, l)) {
         let number = p.sgpr_data.get((at + translate::IMAGE_TABLE_LEN) as usize).copied().unwrap_or(0);
-        let kind = match (number, by_branch) {
-            (0, true) => "picked by bounded records and a base",
-            (0, false) => "listed whole",
+        let kind = match number {
+            _ if by_branch && super::tablelearn::is_watched(number) => "picked by bounded records and a base",
+            0 => "listed whole",
             _ => "learned",
         };
         return format!("{kind} (exact) at [{}]", offsets(at).join(" "));
@@ -9269,6 +9269,10 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 }
                 spec.resources.push(ResSpec::Image { dim, class, depth: false, order: 0 });
                 resources.push(Resolved::ImageTable(entries));
+                // (Of a pick a branch bounds, misses are counted: `tablelearn::watch`.)
+                if by_branch && number == 0 && picked.is_some() {
+                    number = super::tablelearn::watch((plan_key, i as u32), addr);
+                }
                 match picked {
                     Some(p) if learn || pool => learned.push((i, p, number)),
                     Some(p) => picks.push((i, p)),
