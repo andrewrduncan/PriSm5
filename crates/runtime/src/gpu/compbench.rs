@@ -369,6 +369,13 @@ const FINGERPRINT_SAMPLE: u64 = 127;
 /// the special-mode lists before their guess, `shaders::note_program`, 2026-11-15 night; 10: the
 /// spec flag word's bits from 40 up as they are now, `Learn::Pools` 41 and `bvh_hw` 42, after
 /// branches had used them otherwise, 2026-12-19).
+///
+/// Also raised by every change of the analysis that alters a program's resource list
+/// (`rdna::analysis::Plan::resources`: their number, order or kinds): exact key specs (`K` lines)
+/// and graphics recipes (`G` lines, since 2026-12-25) record resource lists and carry this number;
+/// records of another number are passed. Recipes recorded before they carried it are tried, and
+/// one whose resources no plan of its program takes is marked dead (`precompile::mark_if_unfit`):
+/// 225 of NBA's 1464 recipes failed at every start until then.
 pub(crate) const PREPARATION_RULES: u32 = 10;
 
 /// The translation fingerprint of the prepared shaders: a sample of the game's compute

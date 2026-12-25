@@ -422,10 +422,15 @@ fn load() {
         // (Read as text even with bytes that are not: a write cut by a power loss; such lines are
         // passed, the rest read.)
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
+            let dead = dead_recipes(&text);
             for (k, line) in text.lines().enumerate() {
                 let rank = k as u32;
-                if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
-                    if g.set.insert(r.clone()) {
+                if line.starts_with("G ") && gfx_rules(line).is_some_and(|n| n != super::compbench::PREPARATION_RULES) {
+                    GFX_DEAD[2].fetch_add(1, Ordering::Relaxed);
+                } else if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
+                    if dead.contains(&recipe_digest(&r)) {
+                        GFX_DEAD[1].fetch_add(1, Ordering::Relaxed);
+                    } else if g.set.insert(r.clone()) {
                         add_recipe(&mut g, rank, r);
                         STATS[LOADED].fetch_add(1, Ordering::Relaxed);
                     }
@@ -1408,6 +1413,9 @@ fn run_gfx(i: usize, keep_ok: bool) {
             GFX_DONE[2].fetch_add(1, Ordering::Relaxed);
         }
         Ok(None) | Err(_) => {
+            if made.is_err() {
+                mark_if_unfit(&r, vs_addr, ps_addr);
+            }
             let n = GFX_DONE[3].fetch_add(1, Ordering::Relaxed);
             if n < 8 {
                 crate::info!("gpu: precompile of graphics pipeline vs {:#x} ps {:#x} failed: {}", r.vs, r.ps, made.err().unwrap_or_else(|| "not made (skipped after a crash, or its creation failed)".into()));
@@ -2052,11 +2060,68 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
 /// `G <vs hash> <ps hash> ; <vertex stage> ; <pixel stage | -> ; <state>`;
 /// the state: rect, colors, blend (hex), write masks, depth format,
 /// primitive class, depth clamp.
+/// A recipe's name for its dead mark: its line as this version writes it without the rules number,
+/// hashed.
+fn recipe_digest(r: &GfxRecipe) -> u64 {
+    fnv64(gfx_body(r).as_bytes())
+}
+
+/// The preparation rules a `G` line was written under (its last word, `r<n>`); None for lines
+/// written before recipes carried them (2026-12-25), which are tried and marked dead when they
+/// fail on a plan mismatch (`mark_if_unfit`).
+fn gfx_rules(line: &str) -> Option<u32> {
+    line.trim_end().rsplit(' ').next()?.strip_prefix('r')?.parse().ok()
+}
+
+/// [recipes marked dead this session, loaded recipes passed as dead, recipes of other preparation
+/// rules passed]: recipes an older analysis wrote, whose resources no plan of their programs takes
+/// (`shaders::spec_fits_code`).
+pub(crate) static GFX_DEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The recipes a store marks dead (`g- <digest>` lines), unless the same recipe was written again
+/// after its mark (a session made it after all).
+fn dead_recipes(text: &str) -> std::collections::HashSet<u64> {
+    let mut last: HashMap<u64, (usize, usize)> = HashMap::new();
+    for (k, line) in text.lines().enumerate() {
+        if let Some(d) = line.strip_prefix("g- ").and_then(|d| u64::from_str_radix(d.trim(), 16).ok()) {
+            last.entry(d).or_default().1 = k + 1;
+        } else if let Some(r) = line.strip_prefix("G ").and_then(parse_gfx) {
+            last.entry(recipe_digest(&r)).or_default().0 = k + 1;
+        }
+    }
+    last.into_iter().filter(|(_, (g, d))| d > g).map(|(d, _)| d).collect()
+}
+
+/// A recipe that failed: marked dead in the store, once, only when a stage's recorded resources
+/// fit no plan of its kept code (an older analysis wrote it; it would fail at every start). The
+/// plan is made again here, so a failure of another kind (the store unreadable, the work
+/// cancelled, memory short) never marks a recipe whose resources fit; nor one whose code is not
+/// kept or does not decode.
+fn mark_if_unfit(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) {
+    static MARKED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    let Some((vs, ps)) = gfx_specs(r, vs_addr, ps_addr) else { return };
+    let unfit = |h: u64, s: &Spec| code_of(h).is_some_and(|c| !super::shaders::spec_fits_code(&c, h, s));
+    if !(unfit(r.vs, &vs) || ps.as_ref().is_some_and(|p| unfit(r.ps, p))) {
+        return;
+    }
+    let d = recipe_digest(r);
+    if MARKED.lock().get_or_insert_with(Default::default).insert(d) {
+        GFX_DEAD[0].fetch_add(1, Ordering::Relaxed);
+        store_line(&format!("g- {d:016x}\n"));
+    }
+}
+
+/// A `G` line: the recipe, then the preparation rules it was written under (`gfx_rules`; a word
+/// older versions' readers pass).
 fn format_gfx(r: &GfxRecipe) -> String {
+    format!("{} r{}\n", gfx_body(r), super::compbench::PREPARATION_RULES)
+}
+
+fn gfx_body(r: &GfxRecipe) -> String {
     let st = &r.state;
     let join = |v: Vec<String>| v.join("/");
     format!(
-        "G {:016x} {:016x} ; {} ; {} ; {} {} {} {} {} {} {} {}\n",
+        "G {:016x} {:016x} ; {} ; {} ; {} {} {} {} {} {} {} {}",
         r.vs,
         r.ps,
         format_stage(&r.vs_seen),
@@ -2215,12 +2280,15 @@ pub fn status() -> String {
     let made = if super::tune::precompile() >= 2 {
         let g: Vec<u64> = GFX_DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!(
-            "{made}; graphics pipelines made from objects: {} ({:.1} s), {} present already, {} failed ({} created for draws measuring LOD statistics in rotation); objects' jobs queued again ahead of the start-up ones: {} compute, {} graphics",
+            "{made}; graphics pipelines made from objects: {} ({:.1} s), {} present already, {} failed ({} created for draws measuring LOD statistics in rotation); recipes whose resources no plan of their programs takes: {} marked dead now, {} passed as marked, {} of other preparation rules passed; objects' jobs queued again ahead of the start-up ones: {} compute, {} graphics",
             g[0],
             g[1] as f64 / 1e9,
             g[2],
             g[3],
             g[4],
+            GFX_DEAD[0].load(Ordering::Relaxed),
+            GFX_DEAD[1].load(Ordering::Relaxed),
+            GFX_DEAD[2].load(Ordering::Relaxed),
             URGENT[0].load(Ordering::Relaxed),
             URGENT[1].load(Ordering::Relaxed)
         )
@@ -2405,6 +2473,45 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_marked_dead_is_passed_until_it_is_written_again() {
+        let r = |h: u64| GfxRecipe {
+            vs: h,
+            vs_seen: StageSeen {
+                user_sgprs: 4,
+                wave64: true,
+                base_instance: None,
+                ps_input_addr: 0,
+                ps_inputs: Vec::new(),
+                mrt: std::array::from_fn(|_| MrtSpec { export_format: 0, class: 0, swizzle: 0 }),
+                early_tests: false,
+                early_ok: false,
+                depth_side: rdna::translate::DepthSide::of(0),
+                lod_measure: false,
+                resources: vec![ResSpec::Sampler],
+                pos_xform: 0,
+                learn: Learn::No,
+            },
+            ps: 0,
+            ps_seen: None,
+            state: super::super::exec::GfxState { rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 },
+        };
+        let (good, old) = (r(0x1111), r(0x2222));
+        // (An older version's line: no rules number.)
+        let old_line = gfx_body(&old) + "\n";
+        let mark = format!("g- {:016x}\n", recipe_digest(&old));
+        assert_eq!(gfx_rules(&old_line), None);
+        assert_eq!(gfx_rules(&format_gfx(&good)), Some(crate::gpu::compbench::PREPARATION_RULES));
+        // (The digest is the same with and without the rules number: a mark holds for both.)
+        assert_eq!(recipe_digest(&parse_gfx(old_line.trim_end().strip_prefix("G ").unwrap()).unwrap()), recipe_digest(&old));
+        let store = format_gfx(&good) + &old_line;
+        assert!(dead_recipes(&store).is_empty());
+        let marked = store.clone() + &mark;
+        assert_eq!(dead_recipes(&marked), [recipe_digest(&old)].into_iter().collect());
+        // (Learned again after its mark, by a session whose analysis takes it: alive.)
+        assert!(dead_recipes(&(marked + &format_gfx(&old))).is_empty());
+    }
+
+    #[test]
     fn graphics_lines_round_trip() {
         let stage = |ps: bool| StageSeen {
             user_sgprs: 12,
@@ -2475,7 +2582,7 @@ pub(crate) fn translation_corpus(out: &std::path::Path) -> i32 {
     let mut batch = CorpusBatch::new(workers);
     let recipes: Vec<GfxRecipe> = gfx_learned(|g| g.recipes.iter().map(|e| e.1.clone()).collect());
     for r in &recipes {
-        let recipe_digest = fnv(&format_gfx(r));
+        let recipe_digest = fnv(&(gfx_body(r) + "\n"));
         let Some(vs_code) = code_of(r.vs) else {
             batch.push(CorpusJob::Ready(format!("g {:016x} {:016x} {recipe_digest:016x} ERR:no_vs_code -", r.vs, r.ps)));
             continue;
