@@ -777,9 +777,10 @@ struct ParRun {
     sig: u64,
     n: usize,
     firsts: Vec<usize>,
-    /// The cycles of each command of the main command processor's own part so far, and the count
-    /// when the last ended (`tune run_multi_start` 3; None: not timed, or noted already).
-    own_costs: Option<(u64, Vec<u32>)>,
+    /// The cycles of each command of the main command processor's own part so far, its waits taken
+    /// off, and the cycle count and time waited when the last ended (`tune run_multi_start` 3;
+    /// None: not timed, or noted already).
+    own_costs: Option<(u64, u64, Vec<u32>)>,
     /// What its chunks' batches write (`DS_RUN_PROBE` only).
     writes: super::ranges::Ranges,
     /// The state at its end, walked when it was planned (`tune
@@ -881,6 +882,12 @@ fn commands_for_cost(costs: &[f32], share: f64, min: usize, max: usize) -> Optio
         sum <= want
     });
     (want > 0.0).then(|| k.count().clamp(min, max))
+}
+
+/// What of a command's `cycles` was work: without the `waited` nanoseconds in it (a wait is as long
+/// wherever the command is recorded, and made a run's first draws look dear).
+fn work_cycles(cycles: u64, waited: u64, hz: f64) -> u32 {
+    cycles.saturating_sub((waited as f64 * hz / 1e9) as u64).min(u32::MAX as u64) as u32
 }
 
 /// Newly measured costs folded into the known ones from the first on: half and half, or as they
@@ -2824,6 +2831,19 @@ pub static RUNS_AT_MULTI: AtomicU64 = AtomicU64::new(0);
 /// Runs whose first part, the command processor's own, was measured out by the commands' costs
 /// (`tune run_multi_start` 3).
 pub static OWN_PART_BY_COST: AtomicU64 = AtomicU64::new(0);
+/// Split runs by `tune run_multi_start` (0-3): [runs, commands of the command processor's own
+/// part, of the whole run, draws of its own part, of the whole run (2 and 3 count them)].
+static OWN_PART: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
+
+/// The mean own part of a run for each setting that split any (the status line).
+pub fn own_part_line() -> String {
+    let parts: Vec<String> = OWN_PART.iter().enumerate().filter_map(|(v, c)| {
+        let [runs, own, all, own_draws, all_draws] = std::array::from_fn(|i| c[i].load(Ordering::Relaxed));
+        let mean = |x: u64| x as f64 / runs as f64;
+        (runs > 0).then(|| format!("{v}: {runs} runs, {:.1} of {:.1} commands, {:.1} of {:.1} draws", mean(own), mean(all), mean(own_draws), mean(all_draws)))
+    }).collect();
+    format!("    the command processor's own part of a run, mean by `run_multi_start` since boot: {}\n", if parts.is_empty() { "none".into() } else { parts.join("; ") })
+}
 /// The same for the compute queue `tune cp_classes_acb` names, and its
 /// commands recorded in its own chunks of runs (index 14).
 static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -4794,6 +4814,13 @@ impl Cp {
         if costed.is_some() {
             PAR_COSTED.fetch_add(1, Ordering::Relaxed);
         }
+        {
+            let sum = |d: &[u32]| d.iter().map(|&x| x as u64).sum::<u64>();
+            let c = &OWN_PART[(super::tune::run_multi_start() as usize).min(3)];
+            for (c, v) in c.iter().zip([1, main_n as u64, n as u64, draws.map_or(0, |d| sum(&d[..main_n])), draws.map_or(0, sum)]) {
+                c.fetch_add(v, Ordering::Relaxed);
+            }
+        }
         let per = (n - main_n) / m;
         let firsts: Vec<usize> = costed.or_else(by_draws).unwrap_or_else(|| (0..m).map(|i| main_n + i * per).collect());
         let starts: Vec<u64> = firsts.iter().map(|&i| if i == 0 { from } else { ends[i - 1] }).collect();
@@ -5243,7 +5270,7 @@ impl Cp {
                 e.par_writes = Some(run.writes.clone());
             }
         }
-        let own_costs = (sig != 0 && !held_run && super::tune::run_multi_start() >= 3).then(|| (crate::hostarch::cycles(), Vec::with_capacity(main_n)));
+        let own_costs = (sig != 0 && !held_run && super::tune::run_multi_start() >= 3).then(|| (crate::hostarch::cycles(), super::timeline::waited_ns(), Vec::with_capacity(main_n)));
         let buf = self.cur_buf;
         self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, own_costs, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, cut_sig });
         lap.mark(5);
@@ -6099,7 +6126,7 @@ impl Cp {
     /// A part left early or not timed notes nothing.
     fn note_own_costs(&mut self) {
         let Some(pr) = self.par.as_mut() else { return };
-        let Some((_, costs)) = pr.own_costs.take() else { return };
+        let Some((_, _, costs)) = pr.own_costs.take() else { return };
         if pr.next != 0 || pr.firsts.first() != Some(&costs.len()) {
             return;
         }
@@ -8152,10 +8179,10 @@ impl Cp {
             class_end(class, t);
             // (Its own part of a run, command by command: `note_own_costs`.)
             if self.par.as_ref().is_some_and(|p| p.own_costs.is_some()) && (is_command(opcode) || self.run_multi(opcode)) {
-                if let Some((last, costs)) = self.par.as_mut().and_then(|p| p.own_costs.as_mut()) {
-                    let now = crate::hostarch::cycles();
-                    costs.push(now.wrapping_sub(*last).min(u32::MAX as u64) as u32);
-                    *last = now;
+                if let Some((last, last_waited, costs)) = self.par.as_mut().and_then(|p| p.own_costs.as_mut()) {
+                    let (now, waited) = (crate::hostarch::cycles(), super::timeline::waited_ns());
+                    costs.push(work_cycles(now.wrapping_sub(*last), waited - *last_waited, super::threadcpu::tsc_hz()));
+                    (*last, *last_waited) = (now, waited);
                 }
             }
             acb_op_end(opcode, ta);
@@ -10872,6 +10899,9 @@ mod multi_run_tests {
         assert_eq!(commands_for_cost(&costs, 0.9, 1, 80), Some(80));
         costs[40] = f32::NAN;
         assert_eq!(commands_for_cost(&costs, 0.1, 1, 80), None);
+        // A command's waits are no cost: 1,000 cycles of 4,000 waited at 2 GHz; never below 0.
+        assert_eq!(work_cycles(4000, 500, 2e9), 3000);
+        assert_eq!(work_cycles(400, 500, 2e9), 0);
         // Costs measured fill the gap as they are and are smoothed where one is known.
         let mut known = [f32::NAN, 8.0, 5.0];
         fold_costs(&mut known, &[4, 4]);

@@ -1116,7 +1116,7 @@ pub fn status() -> String {
         whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed));
     let multi = format!("    runs begun at a multi-draw: {} (`tune run_multi_start` {}); the command processor's own part by cost in {} runs\n",
         super::cp::RUNS_AT_MULTI.load(Ordering::Relaxed), super::tune::run_multi_start(), super::cp::OWN_PART_BY_COST.load(Ordering::Relaxed));
-    past + &whole + &multi + &format!(
+    past + &whole + &multi + &super::cp::own_part_line() + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled, {} cut where a chunk was dropped before ({} such places noted); main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),
