@@ -12,17 +12,22 @@ pub(super) const PIECE: u64 = 64 << 20;
 /// Ranges begin at multiples of this: of every texel block's bytes (12 and 16 among them).
 const STEP: u64 = 48 << 10;
 
-/// A piece's free ranges, by start: none touches the next.
-struct Room(Vec<(u64, u64)>);
+/// A piece's free ranges, by start: none touches the next; ranges begin at multiples of the step.
+/// (Also the batch-start copies' supply's, `copysupply`.)
+pub(super) struct Room(Vec<(u64, u64)>, u64);
 
 impl Room {
-    fn new(size: u64) -> Room {
-        Room(vec![(0, size / STEP * STEP)])
+    pub(super) fn new(size: u64) -> Room {
+        Room::stepped(size, STEP)
+    }
+
+    pub(super) fn stepped(size: u64, step: u64) -> Room {
+        Room(vec![(0, size / step * step)], step)
     }
 
     /// The first free range that holds `size` bytes: where, and the bytes taken.
-    fn take(&mut self, size: u64) -> Option<(u64, u64)> {
-        let size = size.max(1).next_multiple_of(STEP);
+    pub(super) fn take(&mut self, size: u64) -> Option<(u64, u64)> {
+        let size = size.max(1).next_multiple_of(self.1);
         let i = self.0.iter().position(|r| r.1 >= size)?;
         let (at, left) = self.0[i];
         if left == size {
@@ -33,7 +38,7 @@ impl Room {
         Some((at, size))
     }
 
-    fn give(&mut self, at: u64, size: u64) {
+    pub(super) fn give(&mut self, at: u64, size: u64) {
         let i = self.0.partition_point(|r| r.0 < at);
         self.0.insert(i, (at, size));
         if self.0.get(i + 1).is_some_and(|n| n.0 == at + size) {
@@ -42,6 +47,11 @@ impl Room {
         if i > 0 && self.0[i - 1].0 + self.0[i - 1].1 == at {
             self.0[i - 1].1 += self.0.remove(i).1;
         }
+    }
+
+    /// Free bytes.
+    pub(super) fn free(&self) -> u64 {
+        self.0.iter().map(|r| r.1).sum()
     }
 }
 

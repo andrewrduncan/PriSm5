@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 257] = [
+    static ALL: [Tunable; 259] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -309,6 +309,8 @@ pub mod tune {
         Tunable { name: "old_drop_cap_mib", env: "DS_OLD_DROP_CAP_MIB", default: 64, value: AtomicU64::new(UNSET) },
         Tunable { name: "system_stock", env: "DS_SYSTEM_STOCK", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "staging_mib", env: "DS_STAGING_MIB", default: if cfg!(target_os = "macos") { 0 } else { 128 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks", env: "DS_COPY_BLOCKS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "copy_blocks_mib", env: "DS_COPY_BLOCKS_MIB", default: 256, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -851,6 +853,8 @@ pub mod tune {
     const OLD_DROP_CAP_MIB: usize = 254;
     const SYSTEM_STOCK: usize = 255;
     const STAGING_MIB: usize = 256;
+    const COPY_BLOCKS: usize = 257;
+    const COPY_BLOCKS_MIB: usize = 258;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1007,6 +1011,19 @@ pub mod tune {
     /// 0: a buffer an upload, kept by size.
     pub fn staging_mib() -> u64 {
         get(STAGING_MIB)
+    }
+
+    /// Batch-start copies into blocks of one supply of video memory, given back after their batch's
+    /// fence (`copysupply`), in place of a segment per batch slot. Off by default (A/B).
+    #[inline]
+    pub fn copy_blocks() -> bool {
+        get(COPY_BLOCKS) != 0
+    }
+
+    /// The most video memory the batch-start copies' supply takes (`copysupply`), MiB.
+    #[inline]
+    pub fn copy_blocks_mib() -> u64 {
+        get(COPY_BLOCKS_MIB)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1386,6 +1403,8 @@ pub mod tune {
         assert_eq!(ALL[OLD_DROP_CAP_MIB].name, "old_drop_cap_mib");
         assert_eq!(ALL[SYSTEM_STOCK].name, "system_stock");
         assert_eq!(ALL[STAGING_MIB].name, "staging_mib");
+        assert_eq!(ALL[COPY_BLOCKS].name, "copy_blocks");
+        assert_eq!(ALL[COPY_BLOCKS_MIB].name, "copy_blocks_mib");
     }
 
     #[cfg(test)]
@@ -3413,6 +3432,7 @@ pub mod slab;
 mod sysstock;
 mod segreserve;
 mod stagesupply;
+mod copysupply;
 pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
