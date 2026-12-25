@@ -2292,6 +2292,7 @@ pub fn slots_line() -> String {
 /// Slots are given on first use, two chunks get neighbours, places and guest addresses go both
 /// ways, and a chunk anyone writes is thrown out and refused from then on. (Guest chunks high in
 /// the table's space, which no other test uses; the session's slots off again after.)
+#[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
 #[test]
 fn slots_are_given_kept_and_thrown_out() {
     let first = with_slots(super::block::bytes(), 5).1;
@@ -2385,6 +2386,7 @@ fn slots_are_given_kept_and_thrown_out() {
 
 /// fe2's chunk table reaches past the most slots behind the block, in either layout (a start
 /// once had none: "the chunk table ends before them").
+#[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
 #[test]
 fn the_chunk_table_covers_every_slot() {
     let (end, first) = with_slots(super::block::bytes(), SLOTS_MAX as u32);
@@ -3300,6 +3302,7 @@ fn mark_page_of(at: u64, map_page: u64, span_end: u64) -> Option<u64> {
     (at < span_end).then(|| (guest_at(at) - MIRROR_BASE) / 32 / map_page)
 }
 
+#[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
 #[test]
 fn a_slots_page_has_no_written_bits() {
     let span_end = rdna::translate::block_zero();
