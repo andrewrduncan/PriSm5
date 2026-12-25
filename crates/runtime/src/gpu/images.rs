@@ -12163,6 +12163,8 @@ pub fn handed_wait() {
     let pending: Vec<std::sync::Arc<RefreshWait>> = HANDED.lock().iter().filter(|w| !*w.done.lock()).cloned().collect();
     if !pending.is_empty() {
         let t0 = std::time::Instant::now();
+        // (What the helpers were doing as the wait began: after it they are mostly idle.)
+        let at = *HELPER_NOW.lock();
         for w in &pending {
             let mut g = w.done.lock();
             while !*g {
@@ -12183,9 +12185,8 @@ pub fn handed_wait() {
             HANDED_LONG[1].fetch_add(ns, Relaxed);
             HANDED_LONG[2].fetch_max(ns, Relaxed);
             if n < 20 {
-                let at = *HELPER_NOW.lock();
                 let k = (super::tune::tex_helpers().clamp(1, 16)) as usize;
-                crate::info!("images: a batch's hand-over waited {} ms for {} texture uploads on helper threads; the helpers' last steps: {}", ns / 1_000_000, pending.len(), at[..k].join("; "));
+                crate::info!("images: a batch's hand-over waited {} ms for {} texture uploads on helper threads; the helpers' steps as it began: {}", ns / 1_000_000, pending.len(), at[..k].join("; "));
             }
         }
         super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("waiting for {} texture uploads on helper threads", pending.len()));
