@@ -7433,13 +7433,16 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
 /// Whether a program may write guest memory that no binding lists: a store or an atomic through an
 /// address it computes, or through a V# known only when it runs. Loads there (`Output::guest_reads`
 /// is set for them too) write nothing. Decided from the program each time, not kept with stored
-/// translations. Programs with calls count as writing: what they call is not all in `insts`.
+/// translations. A call is no write of its own: a callee runs only when linked into `insts`
+/// (`link_calls`), where its stores are seen as the program's, and a call with none linked is
+/// skipped (`rdna::pcflow::PcFlow::successors`). (Counted as writing before: 0x9caa598d2078c2d1,
+/// whose two calls go through a jump table behind its code and are never linked, turned shared
+/// copies off for the session, and on the evo 102 programs were so marked for calls alone.)
 /// Image stores are no part of it: on Vulkan an image has memory of its own
 /// (`exec::IMAGES_IN_GUEST_MEMORY`), elsewhere they are a kind of unseen work of their own.
 fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
     use rdna::Enc;
-    !plan.calls.is_empty()
-        || plan.resources.iter().any(|r| r.runtime && r.written)
+    plan.resources.iter().any(|r| r.runtime && r.written)
         || insts.iter().any(|i| {
             let writes = || i.name().is_none_or(|n| n.contains("_store") || n.contains("_atomic"));
             match i.enc {
@@ -7449,6 +7452,22 @@ fn writes_unbound(insts: &[rdna::Inst], plan: &Plan) -> bool {
                 _ => false,
             }
         })
+}
+
+/// A call writes what its linked callee stores; one with no callee linked writes nothing.
+#[test]
+fn a_call_writes_what_its_linked_callee_stores() {
+    // s_swappc_b64 s[14:15], s[0:1] ; s_endpgm
+    let main = rdna::decode_program(&[0xBE8E_2100, 0xBF81_0000]).unwrap();
+    let plan = rdna::analysis::analyze(&main, 2, 0);
+    assert_eq!(plan.calls.len(), 1);
+    assert!(!writes_unbound(&main, &plan), "no callee linked: the call is skipped");
+    // +0x100: global_store_dword v[0:1], v2, off ; s_setpc_b64 s[14:15]
+    let storing = rdna::pcflow::link(&main, &[(0x100, &[0xdc70_8000, 0x007d_0200, 0xBE80_200E])]).unwrap();
+    assert!(writes_unbound(&storing, &rdna::analysis::analyze(&storing, 2, 0)));
+    // +0x100: v_mov_b32 v0, s2 ; s_setpc_b64 s[14:15]
+    let pure = rdna::pcflow::link(&main, &[(0x100, &[0x7E00_0202, 0xBE80_200E])]).unwrap();
+    assert!(!writes_unbound(&pure, &rdna::analysis::analyze(&pure, 2, 0)));
 }
 
 /// Loads through computed addresses alone are no writes; each way to store there is one.

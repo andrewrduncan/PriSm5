@@ -124,6 +124,40 @@ fn check_upto(want: u32, wanted: u32, ep: u32) -> u32 {
 }
 
 #[cfg(test)]
+mod run_claim_tests {
+    use super::*;
+
+    /// A run's claims across a chunk's border: an earlier part's claim serves later
+    /// parts of the same run, until the page is written again.
+    #[test]
+    fn claims_hold_across_chunks_for_later_parts_of_the_run() {
+        // (An address both layouts of the mirror hold, the small one in its second area.)
+        let edge = 0x10_4000_0000;
+        assert!(super::super::resident::holds(edge - 2 * PAGE) && super::super::resident::holds(edge + 2 * PAGE));
+        let (a, b) = (edge - 2 * PAGE, edge + 2 * PAGE);
+        let claim = |run, part| {
+            let mut out = Vec::new();
+            run_claim(a, b, run, part, &mut out);
+            out
+        };
+        assert!(!run_shared(edge, 7, 9), "nothing claimed yet");
+        assert_eq!(claim(7, 2), [(a, b)], "one run of pages, through the border");
+        assert!((a..b).step_by(PAGE as usize).all(|p| run_shared(p, 7, 2) && run_shared(p, 7, 3)));
+        assert!(!run_shared(a, 7, 1), "not for an earlier part");
+        assert!(!run_shared(a, 8, 3), "not for another run");
+        assert!(!run_shared(b, 7, 3), "not past the end");
+        assert!(claim(7, 5).is_empty(), "left to part 2");
+        chunk(edge, false).unwrap().pgen[idx(edge)].fetch_add(1, Ordering::AcqRel);
+        assert!(!run_shared(edge, 7, 5) && run_shared(edge + PAGE, 7, 5), "written since: claimed anew, its neighbour not");
+        assert_eq!(claim(7, 5), [(edge, edge + PAGE)]);
+        // Outside the span nothing is kept: every part copies.
+        let mut out = Vec::new();
+        run_claim(MIRROR_END, MIRROR_END + PAGE, 7, 2, &mut out);
+        assert!(out == [(MIRROR_END, MIRROR_END + PAGE)] && !run_shared(MIRROR_END, 7, 2));
+    }
+}
+
+#[cfg(test)]
 mod check_ahead_tests {
     use super::check_upto;
 
@@ -233,6 +267,40 @@ struct Chunk {
     /// faults: `burst`), and the doublings of its last hold.
     hold_until: AtomicU64,
     hold_level: AtomicU8,
+    /// Claims of parallel runs (`run_claim`), from the chunk's first on.
+    runs: std::sync::OnceLock<RunClaims>,
+    /// The upload census (`up_census_on`), per page: (flip + 1) << 32 | its generation at its
+    /// last upload; 0: never uploaded.
+    up_last: std::sync::OnceLock<Box<[AtomicU64]>>,
+}
+
+/// Run-shared uploads (`Exec::fe2_share`) in one chunk.
+struct RunClaims {
+    /// Per page the parallel run and part whose batch claimed it for its copy and the page's
+    /// generation then (`Chunk::pgen`, low 16 bits): run << 24 | part << 16 | generation; 0: none.
+    /// Of a run, the earliest part's claim is kept.
+    pages: Box<[AtomicU64]>,
+    /// Per 64-page word the run that last claimed a page there: a lookup for another run needs no
+    /// page entry (every page a check needs is looked up, and at an arrival the page entries' loads
+    /// cost the workers ~6% more CPU a flip; 2026-10-31). Runs of other queues claiming in the same
+    /// word take it from each other: their lookups then miss, and those pages are copied again, as
+    /// without sharing.
+    words: [AtomicU64; WORDS],
+}
+
+/// One zeroed word a page of a chunk: 128 KiB, made with the chunk's first claim or upload. (From
+/// the heap once larger blocks were freed: then resident as a whole, not only what is touched.)
+fn page_words() -> Box<[AtomicU64]> {
+    // SAFETY: an AtomicU64 of zero bytes is a valid one.
+    unsafe { Box::<[AtomicU64]>::new_zeroed_slice(CHUNK_PAGES).assume_init() }
+}
+
+impl Chunk {
+    /// The low 16 bits of a page's generation, as a claim keeps them.
+    #[inline]
+    fn gen16(&self, i: usize) -> u64 {
+        self.pgen[i].load(Ordering::Acquire) as u64 & 0xffff
+    }
 }
 
 /// A value on a cache line of its own (`Chunk::cgen`).
@@ -891,9 +959,6 @@ impl Drop for UpKind {
     }
 }
 
-/// Per page of the span: (flip + 1) << 32 | its generation at its last
-/// upload; 0: never uploaded.
-static UP_LAST: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 /// By caller and path: [pages uploaded, of them unchanged since an upload
 /// in the same flip, unchanged since their last upload in an earlier flip].
 static UP_COUNTS: [[[AtomicU64; 3]; 5]; 4] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 5] }; 4];
@@ -926,15 +991,17 @@ pub fn upload_census(a: u64, b: u64) {
     if !up_census_on() {
         return;
     }
-    // (Zeroed pages: only those of pages uploaded become resident.)
-    let last = UP_LAST.get_or_init(|| unsafe { Box::<[AtomicU64]>::new_zeroed_slice(((MIRROR_END - MIRROR_BASE) / PAGE) as usize).assume_init() });
     let flip = super::FRAMES.load(Ordering::Relaxed) + 1;
     let (mut n, mut again, mut later) = (0u64, 0u64, 0u64);
     let mut p = (a & !(PAGE - 1)).max(MIRROR_BASE);
     let hi = b.min(MIRROR_END);
     while p < hi {
-        let pg = chunk(p, false).map_or(0, |c| c.pgen[idx(p)].load(Ordering::Acquire));
-        let old = last[((p - MIRROR_BASE) / PAGE) as usize].swap(flip << 32 | pg as u64, Ordering::AcqRel);
+        let Some(c) = chunk(p, true) else {
+            p += PAGE;
+            continue;
+        };
+        let pg = c.pgen[idx(p)].load(Ordering::Acquire);
+        let old = c.up_last.get_or_init(page_words)[idx(p)].swap(flip << 32 | pg as u64, Ordering::AcqRel);
         n += 1;
         if old != 0 && old as u32 == pg {
             if old >> 32 == flip {
@@ -970,18 +1037,6 @@ pub fn upload_census(a: u64, b: u64) {
     g.by[caller][kind] += again;
 }
 
-/// Run-shared uploads (`Exec::fe2_share`): per page of the span, the
-/// parallel run and part whose batch claimed it for its copy and the page's
-/// generation then (`Chunk::pgen`, low 16 bits): run << 24 | part << 16 |
-/// generation; 0: none. Of a run, the earliest part's claim is kept.
-static RUN_UP: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
-/// Per 64-page word of the span, the run that last claimed a page there
-/// (`run_claim`): a lookup for another run needs no page entry (every page a
-/// check needs is looked up, and at an arrival the page entries' loads cost
-/// the workers ~6% more CPU a flip; 2026-10-31). Runs of other queues
-/// claiming in the same word take it from each other: their lookups then
-/// miss, and those pages are copied again, as without sharing.
-static RUN_WORD: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 /// Runs that claimed a page, by their low bits (`run_any`): a check by a
 /// part of a run without claims passes its pages by whole runs as a batch
 /// without uploads does (`ensure`'s `mine_any`).
@@ -992,22 +1047,8 @@ static RUN_SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Parts past this share nothing (the entry's field is 8 bits).
 pub const RUN_CHUNKS: u32 = 254;
 
-fn run_up() -> &'static [AtomicU64] {
-    // (Zeroed pages: only those of pages a run uploads become resident.)
-    RUN_UP.get_or_init(|| unsafe { Box::<[AtomicU64]>::new_zeroed_slice(((MIRROR_END - MIRROR_BASE) / PAGE) as usize).assume_init() })
-}
-
-fn run_word() -> &'static [AtomicU64] {
-    RUN_WORD.get_or_init(|| unsafe { Box::<[AtomicU64]>::new_zeroed_slice(((MIRROR_END - MIRROR_BASE) / PAGE / 64) as usize).assume_init() })
-}
-
-#[inline]
-fn page_gen16(p: u64) -> u64 {
-    chunk(p, false).map_or(0, |c| c.pgen[idx(p)].load(Ordering::Acquire) as u64 & 0xffff)
-}
-
-/// Claims pages [a, b) (page-aligned) for the batch of part `chunk` of
-/// parallel run `run` (`Exec::fe2_share`; `chunk` at most RUN_CHUNKS;
+/// Claims pages [a, b) (page-aligned) for the batch of part `chunk_part` of
+/// parallel run `run` (`Exec::fe2_share`; `chunk_part` at most RUN_CHUNKS;
 /// part 0 the main command processor's own, before the workers' chunks): a
 /// page an earlier part or batch of the run claimed, unchanged since, is
 /// left to that claim; the others are claimed and pushed onto `out` as runs,
@@ -1015,7 +1056,7 @@ fn page_gen16(p: u64) -> u64 {
 /// workers that followed one take wake together, and looked up before any of
 /// them had claimed, each would copy every page. Pages outside the span are
 /// pushed as they are.
-pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>) {
+pub fn run_claim(a: u64, b: u64, run: u64, chunk_part: u32, out: &mut Vec<(u64, u64)>) {
     let mut push = |x: u64, y: u64| match out.last_mut() {
         Some(l) if l.1 == x => l.1 = y,
         _ => out.push((x, y)),
@@ -1024,8 +1065,6 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
         push(a, b);
         return;
     }
-    let t = run_up();
-    let words = run_word();
     let r = run & 0xff_ffff_ffff;
     let any = &RUN_ANY[(r & 255) as usize];
     if any.load(Ordering::Relaxed) != r {
@@ -1034,18 +1073,24 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
     let (mut claimed, mut left) = (0u64, 0u64);
     let mut p = a;
     while p < b {
+        let Some(c) = chunk(p, true) else {
+            push(p, p + PAGE);
+            p += PAGE;
+            continue;
+        };
+        let t = c.runs.get_or_init(|| RunClaims { pages: page_words(), words: std::array::from_fn(|_| AtomicU64::new(0)) });
         // (The word's tag before the page's claim: a lookup that sees the
         // claim sees the tag.)
-        let w = &words[((p - MIRROR_BASE) / PAGE / 64) as usize];
+        let w = &t.words[idx(p) / 64];
         if w.load(Ordering::Relaxed) != r {
             w.store(r, Ordering::Release);
         }
-        let g = page_gen16(p);
-        let new = r << 24 | (chunk as u64) << 16 | g;
-        let e = &t[((p - MIRROR_BASE) / PAGE) as usize];
+        let g = c.gen16(idx(p));
+        let new = r << 24 | (chunk_part as u64) << 16 | g;
+        let e = &t.pages[idx(p)];
         let won = e
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                let earlier = old >> 24 == r && (old >> 16 & 0xff) as u32 <= chunk && old & 0xffff == g;
+                let earlier = old >> 24 == r && (old >> 16 & 0xff) as u32 <= chunk_part && old & 0xffff == g;
                 (!earlier).then_some(new)
             })
             .is_ok();
@@ -1057,7 +1102,7 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
             stamp(p, p + PAGE, STAMP_LEFT);
         }
         if traced(p, p + PAGE).is_some() {
-            trace_event(p, &format!("run {r:#x} part {chunk}: {} (page generation {g})", if won { "claimed for this part's copy" } else { "left to an earlier part's copy" }));
+            trace_event(p, &format!("run {r:#x} part {chunk_part}: {} (page generation {g})", if won { "claimed for this part's copy" } else { "left to an earlier part's copy" }));
         }
         p += PAGE;
     }
@@ -1072,21 +1117,19 @@ pub fn run_any(run: u64) -> bool {
     RUN_ANY[(run & 255) as usize].load(Ordering::Acquire) == run & 0xff_ffff_ffff
 }
 
-/// Whether page `p` is claimed by a batch of part `chunk` or an earlier part
+/// Whether page `p` is claimed by a batch of part `chunk_part` or an earlier part
 /// of parallel run `run`, unchanged since (`run_claim`):
 /// that batch is queued before the asking one, its copies landing first.
 #[inline]
-pub fn run_shared(p: u64, run: u64, chunk: u32) -> bool {
-    let (Some(t), Some(words)) = (RUN_UP.get(), RUN_WORD.get()) else { return false };
-    if !super::resident::holds(p) {
+pub fn run_shared(p: u64, run: u64, chunk_part: u32) -> bool {
+    let Some(c) = chunk(p, false) else { return false };
+    let Some(t) = c.runs.get() else { return false };
+    let i = idx(p);
+    if t.words[i / 64].load(Ordering::Acquire) != run & 0xff_ffff_ffff {
         return false;
     }
-    let i = ((p - MIRROR_BASE) / PAGE) as usize;
-    if words[i / 64].load(Ordering::Acquire) != run & 0xff_ffff_ffff {
-        return false;
-    }
-    let v = t[i].load(Ordering::Acquire);
-    let hit = v >> 24 == run & 0xff_ffff_ffff && (v >> 16 & 0xff) as u32 <= chunk && v & 0xffff == page_gen16(p);
+    let v = t.pages[i].load(Ordering::Acquire);
+    let hit = v >> 24 == run & 0xff_ffff_ffff && (v >> 16 & 0xff) as u32 <= chunk_part && v & 0xffff == c.gen16(i);
     if hit {
         // (Counted per thread: every worker adding to one word made the
         // lookups slow.)
@@ -1413,6 +1456,8 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         sum_host: AtomicU64::new(0),
         hold_until: AtomicU64::new(0),
         hold_level: AtomicU8::new(0),
+        runs: std::sync::OnceLock::new(),
+        up_last: std::sync::OnceLock::new(),
     }));
     match slot.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => unsafe { &*new },

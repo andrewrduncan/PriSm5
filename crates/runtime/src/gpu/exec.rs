@@ -10908,6 +10908,9 @@ const IMAGES_IN_GUEST_MEMORY: bool = cfg!(gpu_metal);
 /// One that only loads through addresses it computes is none (290,582 of a race's 959,000 clamps
 /// were kept out of the prologue for programs that reach such addresses, loads included).
 fn unseen_by(tr: &shaders::Translated, bound: &Bound) -> u8 {
+    if tr.writes_unbound {
+        super::precache::unlisted_write(tr.program_hash);
+    }
     unseen_kinds(tr.writes_unbound, tr.spec.gpu_loads != 0 || tr.spec.gpu_res != 0, !bound.shadows.is_empty(), !bound.linear_stores.is_empty(), !bound.stored.is_empty())
 }
 
@@ -23331,9 +23334,13 @@ impl Exec {
 
     pub(super) fn pre_copy(&mut self, base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
         let mut clk = PreClock::start();
-        // Over `pre_max`: read in place.
+        // Over `pre_max`: read in place, or from a copy shared with later batches (`precache::big`).
         let shares = self.shares_pre && !self.batch_c;
-        if size == 0 || size > super::tune::pre_max() || self.pre_failed {
+        if size == 0 || self.pre_failed {
+            return None;
+        }
+        let big = size > super::tune::pre_max();
+        if big && !(shares && super::precache::big(base, size)) {
             return None;
         }
         if super::homes::overlaps(base, size) {
@@ -23403,6 +23410,9 @@ impl Exec {
             }
         }
         PreClock::set(&mut clk, 5);
+        if big && !super::precache::big_wanted(base, size) {
+            return None;
+        }
         let off = self.pre_used.next_multiple_of(self.ring_align);
         let Some((src, start, _)) = span(al, n) else { return None };
         // (Profiling: why no shared copy served it; left out of the clock.)
@@ -23418,6 +23428,12 @@ impl Exec {
             c.t0 = c.t0.wrapping_add(crate::hostarch::cycles().wrapping_sub(t));
         }
         let shared = if share { super::precache::insert(base, size, n) } else { None };
+        if big {
+            if shared.is_none() {
+                return None;
+            }
+            super::precache::big_made(base, size);
+        }
         // The batch's own segment for copies not shared.
         if shared.is_none() && !self.pre_room(off + n) {
             PRE_FULL.fetch_add(1, Ordering::Relaxed);
@@ -32354,6 +32370,7 @@ pub fn status() -> String {
         )
         + &super::images::card_write_back_line()
         + &super::precache::status()
+        + &super::cp::zpass_status()
         + &super::precompile::status()
         + &super::lockstat::status()
         + &super::defer::status()
