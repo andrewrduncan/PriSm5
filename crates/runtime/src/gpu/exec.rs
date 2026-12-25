@@ -2861,29 +2861,31 @@ fn a_written_binding_throws_slots_out_only_up_to_its_mappings_end() {
 
 thread_local! {
     /// Windows a slot placement imported or used this flip (`fe2_place`): (start, end, flip,
-    /// `CACHE_GEN`), by the window's first 2 MiB block. One use a flip keeps a window from being
-    /// trimmed (`note_window_use`); the page table's entries are there from its import on.
-    static WINDOWS_KEPT: std::cell::Cell<[(u64, u64, u64, u64); 32]> = const { std::cell::Cell::new([(0, 0, u64::MAX, 0); 32]) };
+    /// `CACHE_GEN`, `SPAN_GEN`), by the window's 2 MiB blocks. A use keeps a window from being
+    /// dropped only while no batch begun after it is open (`window_cold` reads the use's
+    /// `SPAN_GEN`): a new generation stamps it again. The page table's entries are there from
+    /// its import on.
+    static WINDOWS_KEPT: std::cell::Cell<[(u64, u64, u64, u64, u64); 32]> = const { std::cell::Cell::new([(0, 0, u64::MAX, 0, 0); 32]) };
 }
 
 /// Whether a window holding guest [base, base+size) was used this flip by a slot placement on
 /// this thread, with nothing remapped since.
 fn window_kept(base: u64, size: u64) -> bool {
-    let (flip, cgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire));
+    let (flip, cgen, sgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire));
     let k = ((base >> 21) % 32) as usize;
     WINDOWS_KEPT.with(|w| {
-        let (st, e, f, g) = w.get()[k];
-        f == flip && g == cgen && st <= base && base + size <= e
+        let (st, e, f, g, sg) = w.get()[k];
+        f == flip && g == cgen && sg == sgen && st <= base && base + size <= e
     })
 }
 
 /// Notes window [start, end) as used this flip (`window_kept`).
 fn window_keep(start: u64, end: u64) {
-    let (flip, cgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire));
+    let (flip, cgen, sgen) = (super::FRAMES.load(Ordering::Relaxed), CACHE_GEN.load(Ordering::Acquire), SPAN_GEN.load(Ordering::Acquire));
     WINDOWS_KEPT.with(|w| {
         let mut v = w.get();
         for b in (start >> 21..=(end - 1) >> 21).take(32) {
-            v[(b % 32) as usize] = (start, end, flip, cgen);
+            v[(b % 32) as usize] = (start, end, flip, cgen, sgen);
         }
         w.set(v);
     })
@@ -2899,6 +2901,9 @@ fn a_window_is_asked_once_a_flip() {
     assert!(!window_kept(a + (4 << 20), n), "beyond it");
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     assert!(!window_kept(a, n), "remapped since");
+    window_keep(a - (1 << 20), a + (4 << 20));
+    SPAN_GEN.fetch_add(1, Ordering::AcqRel);
+    assert!(!window_kept(a, n), "a batch begun since: its use stamped again");
 }
 
 /// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
