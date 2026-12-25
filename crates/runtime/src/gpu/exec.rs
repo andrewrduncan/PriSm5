@@ -7618,8 +7618,24 @@ fn writes_from_cpu(actions: usize, raises: usize, fallback: bool) -> bool {
     fallback || actions > raises
 }
 
+/// Whether CPU writes of ours to guest memory are still to run, for a batch recorded now that reads
+/// the guest memory's import: the recording batch holds `actions`, `raises` of them interrupts that
+/// write nothing, or `cpu_seq`, the last batch whose writes the CPU performs after it, is past `done`.
+/// (`Exec::cpu_writes_to_come`.)
+fn cpu_writes_pending(actions: usize, raises: usize, cpu_seq: u64, done: u64) -> bool {
+    writes_from_cpu(actions, raises, false) || cpu_seq > done
+}
+
 #[cfg(test)]
 mod raise_order_tests {
+    #[test]
+    fn a_read_of_the_import_is_refused_while_cpu_writes_are_to_come() {
+        assert!(!super::cpu_writes_pending(0, 0, 7, 7), "all performed");
+        assert!(!super::cpu_writes_pending(2, 2, 7, 9), "interrupts write nothing");
+        assert!(super::cpu_writes_pending(3, 2, 7, 9), "a write in the recording batch");
+        assert!(super::cpu_writes_pending(0, 0, 8, 7), "an earlier batch's, not yet performed");
+    }
+
     use super::{holds_alias, writes_from_cpu};
 
     /// Guest memory mapped again at the same addresses: the new import holds its own alias
@@ -7958,9 +7974,10 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
 /// parallel recorder, tune off or no front end 2, homes, `gpu_reloads` refused (placed, depth,
 /// layout, mapping...), no place in the mirror, no buffers, recording failed], [7] done; outside
 /// the mirror's span [8 tune 3, 9 gated on the mirror's write watch, 10 a resident shadow's merge
-/// failed, 11 not imported whole], [12] images reloaded from the import (of [7]).
+/// failed, 11 not imported whole], [12] images reloaded from the import (of [7]),
+/// [13] outside the span with CPU writes of ours still to run (`Exec::cpu_writes_to_come`).
 /// `RELOAD_CPU`: those after a drain on the CPU instead (`reload_overwritten`): [ns, calls].
-pub static RELOAD_GPU_NO: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+pub static RELOAD_GPU_NO: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 pub static RELOAD_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `tune reload_check`: [images checked, of them differing from the source the card read beside
 /// the reload, bytes compared, bytes differing, not checkable, images whose source moved after
@@ -8162,8 +8179,9 @@ fn reload_check_due() -> bool {
 /// checks (`images::CLEARS_LEFT`), by [none gated, a stop resolving overwrites, recording /
 /// pipeline / regions, no mirror place, outside the mirror's span: tune image_reload_gpu 3, a
 /// resident shadow's merge failed, not imported whole], [7] done, [8] metadata read from the
-/// import (clears of [7]), [9] outside the span under a home (`tune clear_outside`).
-pub static CLEAR_GPU_NO: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// import (clears of [7]), [9] outside the span under a home (`tune clear_outside`),
+/// [10] there with CPU writes of ours still to run (`Exec::cpu_writes_to_come`).
+pub static CLEAR_GPU_NO: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// `tune clear_outside` 2: one gate decided by its words, against the CPU's decision from the words
 /// read back after a drain (`images::read_clear_code`, the conditions the gate opened by): counted,
 /// the first differences named with their target, metadata and words.
@@ -24483,6 +24501,9 @@ impl Exec {
                 if self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
                     return no(5);
                 }
+                if self.cpu_writes_to_come() {
+                    return no(10);
+                }
                 match span(g.meta, n) {
                     Some((b, start, end)) if start <= g.meta && end >= g.meta + n => {
                         from.push((b, g.meta - start));
@@ -24616,6 +24637,13 @@ impl Exec {
         true
     }
 
+    /// Whether CPU writes of ours to guest memory are still to run: the recording batch's own (its
+    /// actions, those that only raise an interrupt aside), or an earlier batch's (this queue's, or
+    /// another's a wait passed on). They land after this batch reads the guest memory's import.
+    fn cpu_writes_to_come(&self) -> bool {
+        cpu_writes_pending(self.actions.len(), self.raises, self.cpu_action_seq.max(self.cpu_dep_seq), done_seq())
+    }
+
     /// Where GPU work recorded now reads guest [base, base + size) without front end 2 (Metal):
     /// the import holding all of it, as (buffer, offset), where shader stores bound in place
     /// land. None, and the caller drains and reads on the CPU, when:
@@ -24625,9 +24653,10 @@ impl Exec {
     ///   (those that only raise an interrupt aside), or an earlier batch's not yet performed.
     ///   They land after this batch reads, and it would read the old bytes.
     /// Used by `clear_on_gpu`, `reload_on_gpu` and `gds_load`. (`gpu_cp_store`'s copies order
-    /// themselves after those writes instead.)
+    /// themselves after those writes instead.) (With front end 2 those two ask `cpu_writes_to_come`
+    /// themselves for what lies outside its span.)
     fn guest_import_place(&self, base: u64, size: u64) -> Option<(hal::Buffer, u64)> {
-        if !cfg!(gpu_metal) || size == 0 || self.actions.len() > self.raises || self.cpu_action_seq.max(self.cpu_dep_seq) > done_seq() || super::homes::overlaps(base, size) {
+        if !cfg!(gpu_metal) || size == 0 || self.cpu_writes_to_come() || super::homes::overlaps(base, size) {
             return None;
         }
         let (buf, start, end) = span(base, size)?;
@@ -25053,6 +25082,9 @@ impl Exec {
                 }
                 if self.resident.iter().any(|s| s.guest < r.base + r.size && r.base < s.guest + s.range) && (self.flush_resident(Some(&[(r.base, r.size)])).is_err() || self.stopped) {
                     return no(10);
+                }
+                if self.cpu_writes_to_come() {
+                    return no(13);
                 }
                 match span(r.base, r.size) {
                     Some((buf, start, end)) if start <= r.base && end >= r.base + r.size => {
