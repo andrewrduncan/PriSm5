@@ -16,6 +16,7 @@ pub mod os {
 }
 pub mod vm;
 pub mod guestmem;
+pub mod mapstats;
 pub mod sections;
 
 #[cfg(unix)]

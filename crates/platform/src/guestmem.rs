@@ -245,6 +245,7 @@ impl MappingTable {
     /// Finds a free, aligned range of `size` bytes at or above `hint`.
     #[inline]
     pub fn find_free(&self, hint: u64, size: u64, align: u64, limit: u64) -> Option<u64> {
+        let _walk = crate::mapstats::Walk::new(0);
         let align = align.max(PAGE);
         let mut cand = align_up(hint, align);
         for (_, v) in self.vmas.range(..) {
@@ -383,6 +384,7 @@ impl MappingTable {
     /// Virtual aliases of a physical range that dmem_release will unmap.
     /// A caller can use this before changing the table to retire GPU users.
     pub fn direct_release_ranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        let _walk = crate::mapstats::Walk::new(1);
         let end = start + len;
         self.vmas.values()
             .filter(|v| v.kind == VmaKind::Direct && v.phys < end && start < v.phys + v.size)
@@ -691,6 +693,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         let index = self.section_spans.get().or_else(|| {
             let _build = self.building_section_spans.try_lock()?;
             Some(self.section_spans.get_or_init(|| {
+                let _walk = crate::mapstats::Walk::new(2);
                 let mut index: [SectionSpans; 2] = Default::default();
                 for mapping in self.table.vmas.values() {
                     let Some((section, offset)) = section_backing(&self.hooks, mapping) else { continue };
@@ -801,7 +804,10 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
 
     /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
     /// are left reserved only if `keep_reserved`.
+    #[track_caller]
     pub fn unmap_range(&mut self, start: u64, end: u64) {
+        let same = self.vmas_over(start, end).next().is_none();
+        crate::mapstats::changed("unmap", std::panic::Location::caller(), end.saturating_sub(start), same);
         self.unmap_range_for(start, end, crate::sections::SPLIT_UNMAP);
     }
 
@@ -831,6 +837,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
     #[allow(clippy::too_many_arguments)]
+    #[track_caller]
     pub fn map(
         &mut self,
         addr: u64,
@@ -851,6 +858,8 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
             return Err(MemError::Busy);
         }
         let request = MapRequest { addr, size, kind, prot, phys, mtype, name };
+        let same = matches!(&existing[..], [v] if (v.start, v.size, v.kind, v.prot, v.phys, v.mtype) == (addr, size, kind, prot, phys, mtype));
+        crate::mapstats::changed(if existing.is_empty() { "map" } else { "map over" }, std::panic::Location::caller(), size, same);
         self.hooks.before_replacement(request, &existing);
         if !existing.is_empty() {
             self.unmap_range_for(addr, addr + size, crate::sections::SPLIT_MAP_OVER);
@@ -870,7 +879,10 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         Ok(addr)
     }
 
+    #[track_caller]
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
+        let same = self.vmas_over(start, end).all(|v| v.kind == VmaKind::Reserved || v.prot == prot);
+        crate::mapstats::changed("protect", std::panic::Location::caller(), end.saturating_sub(start), same);
         self.hooks.trace_map("protect", start, end, format_args!("prot {prot:#x}"));
         if prot & 7 == 0 {
             self.hooks.note_unmap(&self.table, "protect none", start, end);
@@ -905,6 +917,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         Some(cand)
     }
 
+    #[track_caller]
     pub fn dmem_release(&mut self, start: u64, len: u64) {
         let vas = self.table.dmem_release(start, len);
         for (s, e) in vas {

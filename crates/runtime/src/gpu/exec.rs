@@ -32627,6 +32627,7 @@ pub fn status() -> String {
         + &fill_partial_line()
         + &super::track::status()
         + &crate::mem::remap_status()
+        + &::platform::mapstats::line()
         + &crate::mem::prot_census()
         + &crate::hosted::status()
         + &crate::placement::status()
