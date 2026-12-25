@@ -281,6 +281,13 @@ mod store_tests {
         };
         let left = || ["a", "b", "c"].map(|n| store(n).join("1-2.tr").exists());
         (make("a", 100), make("b", 200), make("c", 300));
+        // While the pass over the newest other store's lists isn't through here, that one stays.
+        assert_eq!(prune_others(&base, &store("c"), 0), (1, 1));
+        assert_eq!(left(), [false, true, true]);
+        make("a", 100);
+        for own in ["a", "c"] {
+            std::fs::write(store(own).join(OLD_DONE), b"").unwrap();
+        }
         assert_eq!(prune_others(&base, &store("c"), 2000), (2, 0));
         assert_eq!(left(), [true, true, true]);
         // Back to the first one, the oldest of them: in use, it stays, and `b` is the longest unused.
