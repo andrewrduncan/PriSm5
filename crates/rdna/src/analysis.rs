@@ -794,6 +794,9 @@ pub struct Plan {
     /// Made by the last of the analysis's runs (`analyze_opts`): pointers may be `Ptr::Words`, and
     /// user data past the program's own may stand for `flats`.
     pub words: bool,
+    /// An s_buffer_load read through a V# the program puts together from computed words, which
+    /// only a run with `words` reads (`buffer_base`): what makes that run worth it for a table.
+    pub made_vsharp: bool,
     /// Parts of the vertex program's outputs that are the same all over a draw (`crate::flat`), as
     /// further user data: `Prov::User(user_sgprs + i)` is `flats[i]`. Whoever resolves the plan
     /// gets their values from the vertex program and its user data, or leaves them out.
@@ -1629,17 +1632,29 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     // (And for one that writes a buffer whose V# it picks from a table: `Resource::picked`.)
     let written = |p: &Plan| p.resources.iter().filter(|r| r.runtime && r.written).count();
     let mut follow = false;
+    // (Whether a run that follows values met a V# put together from computed words, kept or not.)
+    let mut made_vsharp = plan.made_vsharp;
     // (Or with a descriptor still not resolved: a T# that both sides of a branch load from a list.)
     if tables(&plan) > 0 || written(&plan) > 0 || !plan.errors.is_empty() {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, false);
+        made_vsharp |= p.made_vsharp;
         if (tables(&p) < tables(&plan) || written(&p) < written(&plan) || p.errors.len() < plan.errors.len()) && tables(&p) <= tables(&plan) && unresolved(&p) <= unresolved(&plan) {
             (plan, thorough, follow) = (p, true, true);
         }
     }
+    // Again for one whose table's offset is read through a V# the program puts together from
+    // computed words (its address from user data, its stride set in place: `s_pack_ll_b32_b16`,
+    // `s_or_b32`): read only with `words`. Kept as `follow` is.
+    let mut words = false;
+    if tables(&plan) > 0 && made_vsharp {
+        let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, true);
+        if tables(&p) < tables(&plan) && unresolved(&p) <= unresolved(&plan) && p.errors.len() <= plan.errors.len() {
+            (plan, thorough, follow, words) = (p, true, true, true);
+        }
+    }
     // Last, for a program that would be refused: pointers made of computed words, and what the
     // vertex program hands over for a whole draw.
-    let mut words = false;
-    if !plan.errors.is_empty() {
+    if !plan.errors.is_empty() && !words {
         let p = run(code, user_sgprs, user_base, &HashSet::new(), true, true, true);
         if p.errors.is_empty() && unresolved(&p) < unresolved(&plan) {
             (plan, thorough, follow, words) = (p, true, true, true);
@@ -2929,6 +2944,9 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
                     Some(s) => plan.table_sums.insert(ins.pc, (s.1.clone(), s.2)),
                     None => plan.table_sums.remove(&ins.pc),
                 };
+                if st.words.is_none() && !plan.made_vsharp && buffer_base(&dwords, false).is_none() && buffer_base(&dwords, true).is_some() {
+                    plan.made_vsharp = true;
+                }
                 match buffer_words(&dwords, off, ins.smem_offset() as u32, off_expr, n, st.words.is_some()) {
                     Some(w) => plan.buffer_words.insert(ins.pc, w),
                     None => plan.buffer_words.remove(&ins.pc),
@@ -4129,6 +4147,41 @@ mod tests {
         assert!(anew.table_picks.is_empty(), "{:?}", anew.table_picks);
         // A copy of the value compared (s_mov_b32 s17, s12): picked.
         assert_eq!(program(&[sop1("s_mov_b32", 17, 12)], true, 17).table_picks.len(), 1);
+    }
+
+
+    /// A table's offset read from a small buffer whose V# the program puts together (its address
+    /// from user data, its stride set in place, as the club boxes' light map of NBA 2K27 does):
+    /// the offset is known when the draw is prepared, and the plan holds the one T# it names, read
+    /// at that entry, in place of a table (learned, before: a ring of descriptors moved on).
+    #[test]
+    fn a_table_offset_read_through_a_made_vsharp_names_one_texture() {
+        let mut w = Vec::new();
+        w.push(sop1("s_mov_b32", 24, 12));
+        w.push(sop2("s_pack_ll_b32_b16", 16, 13, 128));
+        w.extend([sop2("s_or_b32", 25, 16, LIT), 0x10000]);
+        w.push(sop1("s_mov_b32", 26, 193)); // -1
+        w.extend([sop1("s_mov_b32", 27, LIT), 0x3000_5004]);
+        w.extend(smem("s_buffer_load_dword", 21, 24, None, 4));
+        w.push(0xbf8c_c07f); // s_waitcnt lgkmcnt(0)
+        w.push(sop2("s_lshl_b32", 22, 21, 128 + 5));
+        w.extend(smem("s_buffer_load_dwordx8", 28, 0, Some(22), 0));
+        w.push(0xbf8c_c07f);
+        w.extend([0xf000_0708, 0x0007_1e26]); // image_load v30, [v38], s[28:35]
+        w.push(0xbf81_0000);
+        let plan = analyze(&crate::decode_program(&w).unwrap(), 14, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.resources.iter().all(|r| r.kind != ResKind::ImageTable), "{:?}", plan.resources);
+        let r = plan.resources.iter().find(|r| r.kind == ResKind::Image).expect("the image");
+        // The heap at 0x20000 (32-byte records, a ring of 2^30); the small buffer at 0x10000 says
+        // entry 7; entry 7's words are 0xa0 + k.
+        let user = [0x20000, 32 << 16, 1 << 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10000, 0];
+        let mut mem: HashMap<u64, u32> = [(0x10004, 7)].into_iter().collect();
+        for k in 0..8u64 {
+            mem.insert(0x20000 + 7 * 32 + 4 * k, 0xa0 + k as u32);
+        }
+        let words: Vec<Option<u32>> = r.dwords.iter().map(|d| Mem { user: &user, mem: &mem }.leaf(d)).collect();
+        assert_eq!(words, (0..8).map(|k| Some(0xa0 + k)).collect::<Vec<_>>());
     }
 
 }
