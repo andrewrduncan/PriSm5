@@ -2772,6 +2772,48 @@ pub static PROMISED: AtomicU64 = AtomicU64::new(0);
 /// draws they expanded to, and those packets whose count GPU work wrote
 /// (diagnostics: how much of the per-draw work they cause).
 pub static MDI_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+/// Batches submitted early because a label they wrote was awaited (`submit_requested`, the
+/// stretch settled for it): [all, the next command after one an indirect or multi-draw, whose
+/// arguments the CPU reads from GPU-written memory (the reason such a wait must reach the card)].
+pub static LABEL_SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// A label-forced submit came last on this command processor: its next command is counted.
+    static AFTER_LABEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts a label-forced submit.
+fn label_submitted() {
+    LABEL_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
+    AFTER_LABEL.with(|a| a.set(true));
+}
+
+#[cfg(test)]
+#[test]
+fn a_label_submit_counts_its_next_command_once() {
+    // (Each test runs on its own thread: the flag is this one's.)
+    let n = || LABEL_SUBMITS[1].load(Ordering::Relaxed);
+    let before = n();
+    after_label(op::DRAW_INDEX_INDIRECT_MULTI);
+    assert_eq!(n(), before, "no label submit before it");
+    label_submitted();
+    after_label(op::DRAW_INDEX_INDIRECT_MULTI);
+    after_label(op::DRAW_INDEX_INDIRECT_MULTI);
+    assert!(n() >= before + 1);
+    label_submitted();
+    after_label(op::DRAW_INDEX_2);
+    let mid = n();
+    after_label(op::DRAW_INDIRECT);
+    assert_eq!(n(), mid, "the flag went with the direct draw");
+}
+
+/// The next command after a label-forced submit: counted when its arguments come from memory.
+fn after_label(opcode: u32) {
+    if AFTER_LABEL.with(|a| a.replace(false)) && matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI | op::DISPATCH_INDIRECT) {
+        LABEL_SUBMITS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
 /// Waits passed on a GPU queue's write that ended no copy-cache epoch
 /// (`Cp::last_wait_gpu`).
 pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -8678,6 +8720,7 @@ impl Cp {
                 for s in self.take_ahead().iter().flatten() {
                     s.cancel();
                 }
+                after_label(opcode);
             }
             // (Past a label wait, the queue asking waits for what follows the
             // wait in any case: it gets the label when the stretch settles.)
@@ -8686,6 +8729,7 @@ impl Cp {
                 // Another queue waits for a label written past the run (in
                 // the recording batch or one closed and held since).
                 self.held_stop("label", next);
+                label_submitted();
                 match self.settle_held() {
                     Some(c) => {
                         cur = c;
@@ -8696,6 +8740,7 @@ impl Cp {
             }
             if self.held.is_none() && self.exec.as_mut().is_some_and(|e| e.submit_requested(small_reg_packet)) {
                 let ta = class_start(acb_ops);
+                label_submitted();
                 self.submit_gpu("label");
                 acb_op_end(1, ta);
             }
