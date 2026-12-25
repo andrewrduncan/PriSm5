@@ -22236,7 +22236,7 @@ impl Exec {
                     }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
                 } else {
-                    hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[c.range]);
+                    hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, c.color, &[c.range]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -27276,7 +27276,7 @@ impl Exec {
         self.note_since(a, n);
         self.own_gen += 1;
         self.clean_evict(std::iter::once((a, n)));
-        if verify::enabled() {
+        if verify::logs_writes() {
             self.pending_log.push((a, n));
         }
     }
@@ -32406,7 +32406,13 @@ impl Exec {
                             im.zero_filled(base, len).into_iter().map(|(i, f)| ImageClear::zeros(i, f)).collect()
                         } else {
                             im.note_overwrites(&[(base, len)]);
-                            Vec::new()
+                            // (`tune fill_formats` 1: a colour image the fill covers whole is cleared to
+                            // the texel the word repeats, its overwrite mark taken again: no reload.)
+                            if v != 0 && super::tune::fill_formats() == 1 {
+                                im.word_filled(base, len, v).into_iter().map(|(i, f, c)| ImageClear::colour(i, f, c)).collect()
+                            } else {
+                                Vec::new()
+                            }
                         };
                         im.note_meta_fill(base, len, v);
                         for (k, c) in im.plane_fills(base, len, v) {
@@ -33157,7 +33163,7 @@ impl Exec {
                 self.pending.insert(b, n);
                 self.open_writes.add(b, n);
                 self.note_since(b, n);
-                if verify::enabled() {
+                if verify::logs_writes() {
                     self.pending_log.push((b, n));
                 }
             }

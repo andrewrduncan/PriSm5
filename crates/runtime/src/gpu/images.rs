@@ -2744,6 +2744,22 @@ fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
     })
 }
 
+/// The texel (as `clear_word_color` takes it) of memory where the 32-bit `word` repeats, for a
+/// texel of `bytes` bytes: None when the word is not one texel repeated (a texel of 1 or 2 bytes
+/// must repeat within it) or a texel wider than 8 bytes.
+pub fn texel_of_word(bytes: u32, word: u32) -> Option<[u32; 2]> {
+    let b = word.to_le_bytes();
+    match bytes {
+        1 | 2 => (0..4).all(|i| b[i] == b[i % bytes as usize]).then_some([word, 0]),
+        4 => Some([word, 0]),
+        8 => Some([word, word]),
+        _ => None,
+    }
+}
+
+/// Colour images cleared because a fill of their memory repeated one texel (`Images::word_filled`).
+pub static WORD_FILL_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The colour a fast clear to the registers gives a target of `format`: CB_COLORn_CLEAR_WORD0/1
 /// hold one texel as it lies in memory (components in the target's COMP_SWAP order, sRGB ones
 /// encoded), which is the host texel (`cb_layout`). Clears take linear values, so sRGB
@@ -2784,6 +2800,20 @@ pub fn clear_word_color(format: hal::Format, words: [u32; 2]) -> Option<hal::Cle
 mod layout_tests {
     use super::*;
     use hal::Format as F;
+
+    #[test]
+    fn a_word_repeated_over_memory_is_a_texel_only_when_the_texel_repeats_in_it() {
+        assert_eq!(texel_of_word(4, 0xFF00_00FF), Some([0xFF00_00FF, 0]));
+        assert_eq!(texel_of_word(8, 0x3C00_3C00), Some([0x3C00_3C00, 0x3C00_3C00]));
+        assert_eq!(texel_of_word(2, 0x1234_1234), Some([0x1234_1234, 0]));
+        assert_eq!(texel_of_word(2, 0x1234_5678), None);
+        assert_eq!(texel_of_word(1, 0x7F7F_7F7F), Some([0x7F7F_7F7F, 0]));
+        assert_eq!(texel_of_word(1, 0x7F7F_7F00), None);
+        assert_eq!(texel_of_word(16, 0), None);
+        // The word an RGBA8 fill of opaque red repeats is that texel's colour.
+        let c = texel_of_word(texel_bytes(F::R8G8B8A8_UNORM), 0xFF00_00FF).and_then(|t| clear_word_color(F::R8G8B8A8_UNORM, t));
+        assert_eq!(c, Some(hal::ClearColor::Float([1.0, 0.0, 0.0, 1.0])));
+    }
 
     #[test]
     fn clear_words_are_a_texel() {
@@ -17816,6 +17846,47 @@ impl Images {
         out
     }
 
+    /// The GPU-written colour images a fill of [base, base+len) with the word `word` covers whole
+    /// (`tune fill_formats`): each with the colour of the texel the word repeats
+    /// (`texel_of_word`, `clear_word_color`), to clear it to; their marks of an overwrite are taken
+    /// again, as `zero_filled`'s, so none is reloaded. An image whose texel is not that word
+    /// repeated, compressed, of depth, or without a clear colour keeps its mark (reloaded).
+    pub fn word_filled(&mut self, base: u64, len: u64, word: u32) -> Vec<(hal::Image, hal::Format, hal::ClearColor)> {
+        let mut out = Vec::new();
+        if len == 0 || self.owned.is_empty() {
+            return out;
+        }
+        let mut keys = Vec::new();
+        self.owned.covered(base, len, |k| keys.push(k));
+        for k in keys {
+            if !self.map.get(&k).is_some_and(|i| i.gpu_written) || is_compressed(k.format) || is_depth(k.format) || self.planes.has_depth(&k) {
+                continue;
+            }
+            let Some(color) = texel_of_word(texel_bytes(k.format), word).and_then(|t| clear_word_color(k.format, t)) else { continue };
+            self.unplace(&k, false, "cleared by a fill");
+            self.note_filled(&k);
+            let Some(img) = self.map.get_mut(&k) else { continue };
+            img.written_otherwise();
+            if img.overwritten {
+                img.overwritten = false;
+                note_mark_taken(&k, "a fill of its memory");
+                self.overwritten_keys.remove(&k);
+                self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+            }
+            self.marked_only.remove(&k);
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.overwrite_clears += 1;
+            WORD_FILL_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if trace_clears() {
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) cleared to {color:?} by a fill of {word:#x} over {base:#x}+{len:#x}", k.base, k.format, k.width, k.height);
+            }
+            out.push((img.image, k.format, color));
+        }
+        out
+    }
+
     /// The depth and stencil planes a fill of [base, base+len) with `v` covers, to clear to the
     /// value it stores in the batch that records the fill (`Planes::fills`); with each, the
     /// image if all its depth is replaced (an overwrite noted before needs no reload).
@@ -21947,7 +22018,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait; {} after a fill of one texel, `tune fill_formats`), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -21991,6 +22062,7 @@ impl Images {
             crate::mem::PROBE_CLEAN.load(Relaxed),
             self.overwrite_clears,
             ZERO_FILL_CLEARS.load(std::sync::atomic::Ordering::Relaxed),
+            WORD_FILL_CLEARS.load(std::sync::atomic::Ordering::Relaxed),
             self.overwrite_uploads,
             self.overwrite_unwritten,
             self.overwrite_untold,

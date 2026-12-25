@@ -47,7 +47,7 @@ impl PlaneFill {
 }
 
 /// A clear to record for an image (`Exec::clear_images`): `depth` and `stencil` for depth
-/// formats, zeros for the others.
+/// formats, `color` for the others.
 #[derive(Clone, Copy)]
 pub struct ImageClear {
     pub image: hal::Image,
@@ -55,19 +55,25 @@ pub struct ImageClear {
     pub range: hal::Subresources,
     pub depth: f32,
     pub stencil: u32,
+    pub color: hal::ClearColor,
 }
 
 impl ImageClear {
     /// All of an image to zeros.
     pub fn zeros(image: hal::Image, format: hal::Format) -> Self {
-        ImageClear { image, format, range: hal::Subresources::all(format.aspects()), depth: 0.0, stencil: 0 }
+        ImageClear { image, format, range: hal::Subresources::all(format.aspects()), depth: 0.0, stencil: 0, color: hal::ClearColor::Float([0.0; 4]) }
+    }
+
+    /// All of a colour image to `color` (`Images::word_filled`).
+    pub fn colour(image: hal::Image, format: hal::Format, color: hal::ClearColor) -> Self {
+        ImageClear { color, ..Self::zeros(image, format) }
     }
 
     /// The clear `f` makes.
     pub fn of_plane(image: hal::Image, f: &PlaneFill) -> Self {
         let aspects = if f.stencil { hal::Aspects::STENCIL } else { hal::Aspects::DEPTH };
         let range = hal::Subresources { base_layer: f.base_layer, layers: f.layers, ..hal::Subresources::all(aspects) };
-        ImageClear { image, format: f.key.format, range, depth: f.depth, stencil: f.stencil_value }
+        ImageClear { image, format: f.key.format, range, depth: f.depth, stencil: f.stencil_value, color: hal::ClearColor::Float([0.0; 4]) }
     }
 }
 
