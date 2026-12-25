@@ -122,6 +122,12 @@ impl DisplayReadback {
     pub(crate) fn rgba8(self, hdr: bool) -> Result<(Vec<u8>, u32, u32), String> {
         let Self { raw, format, width, height } = self;
         // HDR10 as the display shows it; other buffers opaque, since display alpha is not shown.
+        // (The values the title handed over, in nits, beside the picture: HDR's black, middle and peak.)
+        if hdr {
+            if let Some(line) = super::images::hdr10_nits_line(format, &raw) {
+                crate::info!("screenshot HDR10 {width}x{height}: {line}");
+            }
+        }
         let rgba = if hdr { super::images::hdr10_to_srgb8(format, &raw) } else { None }.or_else(|| {
             super::images::to_rgba8(format, &raw).map(|mut v| {
                 v.chunks_exact_mut(4).for_each(|p| p[3] = 255);

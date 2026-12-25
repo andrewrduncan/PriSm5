@@ -2752,6 +2752,61 @@ fn r11g11b10(v: u32) -> [f32; 3] {
     [f(v & 0x3F, (v >> 6) & 0x1F, 6), f((v >> 11) & 0x3F, (v >> 17) & 0x1F, 6), f((v >> 22) & 0x1F, (v >> 27) & 0x1F, 5)]
 }
 
+/// The ST 2084 (PQ) EOTF: a 10-bit code's nits.
+fn pq_nits(c: u32) -> f64 {
+    let (m1, m2, c1, c2, c3) = (0.159_301_76f64, 78.843_75, 0.835_937_5, 18.851_562_5, 18.687_5);
+    let e = (c.min(1023) as f64 / 1023.0).powf(1.0 / m2);
+    10000.0 * ((e - c1).max(0.0) / (c2 - c3 * e)).powf(1.0 / m1)
+}
+
+/// A display buffer's HDR10 values as the title handed them over (`DS_HDR_TONEMAP` diagnosis): the
+/// luminance (BT.2020 Y) of every 16th texel in nits at its 1st, 10th, 50th, 90th, 99th percentile
+/// and its most, the mean, and the share of texels at 1,000 nits or more.
+pub fn hdr10_nits_line(format: hal::Format, raw: &[u8]) -> Option<String> {
+    use hal::Format as F;
+    let bgr = match format {
+        F::A2B10G10R10_UNORM_PACK32 => false,
+        F::A2R10G10B10_UNORM_PACK32 => true,
+        _ => return None,
+    };
+    let lut: Vec<f64> = (0..1024).map(pq_nits).collect();
+    let mut y: Vec<f64> = raw
+        .chunks_exact(4)
+        .step_by(16)
+        .map(|p| {
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            let (lo, g, hi) = (lut[(v & 0x3FF) as usize], lut[((v >> 10) & 0x3FF) as usize], lut[((v >> 20) & 0x3FF) as usize]);
+            let (r, b) = if bgr { (hi, lo) } else { (lo, hi) };
+            0.2627 * r + 0.6780 * g + 0.0593 * b
+        })
+        .collect();
+    if y.is_empty() {
+        return None;
+    }
+    y.sort_unstable_by(|a, b| a.total_cmp(b));
+    let at = |q: f64| y[((y.len() - 1) as f64 * q) as usize];
+    let mean = y.iter().sum::<f64>() / y.len() as f64;
+    let bright = y.iter().filter(|&&v| v >= 1000.0).count() as f64 / y.len() as f64;
+    Some(format!(
+        "luminance in nits: 1 % {:.3}, 10 % {:.2}, 50 % {:.1}, 90 % {:.1}, 99 % {:.0}, most {:.0}; mean {:.1}; at 1,000 or more {:.2} %",
+        at(0.01), at(0.10), at(0.5), at(0.9), at(0.99), y[y.len() - 1], mean, bright * 100.0
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn hdr10_values_are_read_in_nits() {
+    // (PQ codes: 0 is 0 nits, 1023 is 10,000; 520 is ~100, 769 ~1,000.)
+    assert_eq!(pq_nits(0), 0.0);
+    assert!((pq_nits(1023) - 10000.0).abs() < 1.0);
+    assert!((pq_nits(520) - 100.0).abs() < 3.0 && (pq_nits(769) - 1000.0).abs() < 25.0);
+    // A grey of code 520 in all three channels: ~100 nits everywhere, nothing at 1,000.
+    let v = 520u32 | 520 << 10 | 520 << 20;
+    let raw: Vec<u8> = std::iter::repeat(v.to_le_bytes()).take(64).flatten().collect();
+    let l = hdr10_nits_line(hal::Format::A2R10G10B10_UNORM_PACK32, &raw).unwrap();
+    assert!(l.contains("50 % 10") && l.ends_with("at 1,000 or more 0.00 %"), "{l}");
+}
+
 /// A display buffer's 10:10:10:2 texels holding HDR10 (PQ-encoded BT.2020) as opaque sRGB RGBA8 for
 /// screenshots: PQ decoded to nits, 203 nits (BT.2408 reference white) as 1.0, BT.2020 to BT.709
 /// primaries, highlights rolled off by the brightest channel (all three scaled alike: clipped one
