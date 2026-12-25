@@ -535,6 +535,26 @@ static BY_PROGRAM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The costs a run begins with: each command's draws at what one of its program's costs in other
 /// runs (`known`, cycles), NaN for a program not measured yet.
+/// The program addresses of a run's commands (`plan_scan`'s `progs`: the low address words,
+/// SPI_SHADER_PGM_LO, pixel and vertex in a graphics run's, compute in a compute run's; `LARGE`
+/// marked), with the high words `hi` (PGM_HI: pixel, vertex, compute) as they stand: for
+/// `trcache::want` (0: none).
+fn run_programs(progs: &[u64], compute: bool, hi: [u32; 3]) -> impl Iterator<Item = u64> + '_ {
+    let at = move |lo: u64, k: usize| (lo & 0xFFFF_FFFF | (hi[k] as u64 & 0xFF) << 32) << 8;
+    progs.iter().flat_map(move |&p| {
+        let p = p & !LARGE;
+        if compute { [at(p, 2), 0] } else { [at(p, 0), at(p >> 32, 1)] }
+    })
+}
+
+#[test]
+fn a_runs_programs_are_its_commands_pixel_and_vertex_or_compute() {
+    let g: Vec<u64> = run_programs(&[0x0000_0200_0000_0100 | LARGE, 0x0000_0300_0000_0101], false, [0x12, 0x34, 0x56]).collect();
+    assert_eq!(g, [0x12_0000_0100 << 8, 0x34_0000_0200 << 8, 0x12_0000_0101 << 8, 0x34_0000_0300 << 8]);
+    let c: Vec<u64> = run_programs(&[0x0000_0000_0000_0400], true, [0x12, 0x34, 0x1ff]).collect();
+    assert_eq!(c, [0xff_0000_0400 << 8, 0]);
+}
+
 fn costs_by_program(known: &HashMap<u64, f32>, progs: &[u64], draws: Option<&[u32]>) -> Vec<f32> {
     let one = |i: usize| draws.and_then(|d| d.get(i)).map_or(1, |&d| d.max(1)) as f32;
     progs.iter().enumerate().map(|(i, p)| known.get(p).map_or(f32::NAN, |&c| c * one(i))).collect()
@@ -5570,6 +5590,14 @@ impl Cp {
             None => self.plan_chunks(f, from, &ends, &ats, by_draws.then_some(&draws[..]), &progs, run_end, n, chunks, chunk_min, sig, held_run, lap.0.is_some(), whole),
         };
         let PlanChunks { main_n, firsts, starts, states, end_state, end_unknown, sig, est } = pc;
+        // The programs its chunks will meet, from the store ahead (`tune store_ahead`): pixel,
+        // vertex (the pair `plan_scan` follows) or compute, by address.
+        // (`plan_scan` follows the low address words, SPI_SHADER_PGM_LO_*; the high ones, rarely
+        // written, as they stand. Not followed with `tune cost_by_program` 0: the first only.)
+        if super::tune::store_ahead() != 0 {
+            let hi = |r: u32| self.reg(Space::Sh, r + 1);
+            super::trcache::want(run_programs(&progs, self.compute, [hi(0x008), hi(0x0C8), hi(0x20C)]));
+        }
         lap.mark(4);
         let mut workers = Vec::new();
         for i in 0..k.min(starts.len()) {

@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 274] = [
+    static ALL: [Tunable; 275] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -327,6 +327,7 @@ pub mod tune {
         Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "store_ahead", env: "DS_STORE_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -619,6 +620,15 @@ pub mod tune {
     #[inline]
     pub fn tex_helpers() -> u64 {
         get(TEX_HELPERS)
+    }
+
+    /// The programs a parallel run's chunks will meet asked for from the translation store when
+    /// the run is planned (`trcache::want`): their files decoded by several threads at once
+    /// instead of one by one on the worker that meets them (NBA's 471 ms frame: 95 loaded, 3-6 ms
+    /// each, 30 in a row on one worker). 0: not (loads as before), 1: asked.
+    #[inline]
+    pub fn store_ahead() -> u64 {
+        get(STORE_AHEAD)
     }
 
     /// Texture uploads' census (`images::tex_census_line`): per step of an upload (as the hitch
@@ -977,6 +987,7 @@ pub mod tune {
     const LOCKFREE_DUE: usize = 271;
     const FILL_INDEX: usize = 272;
     const SCRUB_STEPS: usize = 273;
+    const STORE_AHEAD: usize = 274;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1603,6 +1614,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
+        assert_eq!(ALL[STORE_AHEAD].name, "store_ahead");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
