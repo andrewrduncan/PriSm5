@@ -7817,6 +7817,150 @@ fn reload_writers(base: u64, size: u64) -> String {
     if w.is_empty() { "none noted".into() } else { w.join("; ") }
 }
 
+/// Of each `ROWS_OF` rows of `ROW` bytes of a reload's source one is compared (`tune reload_rows`),
+/// another at each reload.
+const ROW: u64 = 256;
+const ROWS_OF: u64 = 64;
+/// What the card writes behind the rows once they are copied and the reload is done.
+const ROWS_MARK: u32 = 0x5253_7721;
+
+/// A reload whose source's rows are compared once the card is through with it (`tune
+/// reload_rows`), on a thread of its own: no batch, queue or command processor waits for it.
+struct RowCheck {
+    base: u64,
+    size: u64,
+    first: u64,
+    /// The rows as the CPU read them at recording.
+    before: Vec<u8>,
+    /// Work that writes into the source was still unfinished then: `before` is no reference.
+    open: bool,
+    /// The newest writer known then.
+    newest: u64,
+    buf: hal::Buffer,
+    at: usize,
+    room: u64,
+    flip: u64,
+    queue: String,
+}
+
+/// Host-visible buffers free for the rows: (buffer, address, bytes).
+static ROWS_FREE: parking_lot::Mutex<Vec<(hal::Buffer, usize, u64)>> = parking_lot::Mutex::new(Vec::new());
+static ROWS_SEND: std::sync::OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<RowCheck>>> = std::sync::OnceLock::new();
+/// By whether a writer was still unfinished at recording (no, yes): [reloads, the card read what
+/// the CPU had, something else that is still there, something else that is gone again, what the
+/// CPU had but it has changed since].
+static ROWS_SEEN: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+/// [Reloads the card was not through with in time, rows not readable or no buffer, of the last
+/// two of `ROWS_SEEN` those with no later writer known].
+static ROWS_MISC: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The offsets of the rows compared of a source of `size` bytes, from row `first` on.
+fn rows_of(size: u64, first: u64) -> impl Iterator<Item = u64> {
+    (first % ROWS_OF..size / ROW).step_by(ROWS_OF as usize).map(|r| r * ROW)
+}
+
+/// The rows of guest memory at `base` as they are now.
+fn guest_rows(base: u64, size: u64, first: u64) -> Option<Vec<u8>> {
+    if !super::cp::guest_readable(base, size) {
+        return None;
+    }
+    let mut v = Vec::with_capacity((size / ROWS_OF + ROW) as usize);
+    for o in rows_of(size, first) {
+        // SAFETY: readable guest memory; other threads and the card may store there meanwhile.
+        v.extend((0..ROW / 8).flat_map(|i| unsafe { std::ptr::read_volatile((base + o + 8 * i) as *const u64) }.to_le_bytes()));
+    }
+    Some(v)
+}
+
+/// What the rows say (`ROWS_SEEN`'s second index less one): 0 the card read what the CPU had and
+/// it is still so, 1 the card read something else, which is still there, 2 which is gone again, 3
+/// it read what the CPU had and that has changed since.
+fn rows_say(before: &[u8], card: &[u8], after: &[u8]) -> usize {
+    match (card == before, card == after) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+        (true, false) => 3,
+    }
+}
+
+fn rows_thread(get: std::sync::mpsc::Receiver<RowCheck>) {
+    for c in get {
+        let t = std::time::Instant::now();
+        let n = c.before.len();
+        // SAFETY: the check's own host-visible buffer, its mark behind the rows.
+        let mark = || unsafe { std::ptr::read_volatile((c.at + n) as *const u32) } == ROWS_MARK;
+        while !mark() && t.elapsed() < std::time::Duration::from_secs(1) && !super::shutting_down() {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        if !mark() {
+            // (The card may still write there: the buffer is not used again.)
+            ROWS_MISC[0].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let later = pending_writes(c.base, c.size).is_some_and(|s| s > c.newest);
+        let after = guest_rows(c.base, c.size, c.first);
+        // SAFETY: as above, written before the mark.
+        let card = unsafe { std::slice::from_raw_parts(c.at as *const u8, n) }.to_vec();
+        ROWS_FREE.lock().push((c.buf, c.at, c.room));
+        let Some(after) = after else {
+            ROWS_MISC[1].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let k = rows_say(&c.before, &card, &after);
+        let s = &ROWS_SEEN[c.open as usize];
+        s[0].fetch_add(1, Ordering::Relaxed);
+        s[1 + k].fetch_add(1, Ordering::Relaxed);
+        if k >= 2 && !later {
+            ROWS_MISC[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // A source nobody was writing any more read as something else: written between.
+        static SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        if (k == 1 || k == 2) && (!c.open || k == 2) && SAID[c.open as usize].fetch_add(1, Ordering::Relaxed) < 40 {
+            let odd: Vec<u64> = rows_of(c.size, c.first).enumerate().filter(|(i, _)| card[i * ROW as usize..][..ROW as usize] != c.before[i * ROW as usize..][..ROW as usize]).map(|(_, o)| o).collect();
+            crate::warn!(
+                "reload rows: {:#x}+{:#x} recorded at flip {} by {}: the card read other bytes than the CPU at recording in {} of {} rows (from {:#x} to {:#x}); {}; {} at recording; a later writer {}; writers noted: {}",
+                c.base, c.size, c.flip, c.queue, odd.len(), n as u64 / ROW, odd.first().unwrap_or(&0), odd.last().unwrap_or(&0),
+                if k == 1 { "the card's are there now" } else { "neither's are there now" }, if c.open { "a writer unfinished" } else { "NO WRITER UNFINISHED" },
+                if later { "known" } else { "not known" }, reload_writers(c.base, c.size)
+            );
+        }
+    }
+}
+
+/// The status line of `tune reload_rows`.
+pub fn reload_rows_line() -> String {
+    let v = |a: &[AtomicU64]| a.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let (sure, open, m) = (v(&ROWS_SEEN[0]), v(&ROWS_SEEN[1]), v(&ROWS_MISC));
+    if sure[0] + open[0] + m[0] + m[1] == 0 {
+        return String::new();
+    }
+    let say = |s: &[u64]| format!("{} (the card read what the CPU had at recording {}, or that and it changed since {}; SOMETHING ELSE, still there {}, gone again {})", s[0], s[1], s[4], s[2], s[3]);
+    format!(
+        "    reloads' source rows without a wait (`tune reload_rows`, image_reload_gpu {}): no writer unfinished at recording {}; a writer unfinished then, so no reference {}; changed after the card with no later writer known {}; not through in time {}, not readable {}\n",
+        super::tune::image_reload_gpu(), say(&sure), say(&open), m[2], m[0], m[1]
+    )
+}
+
+#[cfg(test)]
+mod reload_rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_cover_the_source_and_tell_who_was_first() {
+        // One row in 64, inside the source, every row within 64 reloads.
+        let size = 3 * ROW * ROWS_OF + 5 * ROW;
+        assert_eq!(rows_of(size, 0).collect::<Vec<_>>(), [0, 64 * ROW, 128 * ROW, 192 * ROW]);
+        assert_eq!(rows_of(size, 70).collect::<Vec<_>>(), [6 * ROW, 70 * ROW, 134 * ROW]);
+        let mut all: Vec<u64> = (0..ROWS_OF).flat_map(|f| rows_of(size, f)).collect();
+        all.sort();
+        assert_eq!(all, (0..size / ROW).map(|r| r * ROW).collect::<Vec<_>>());
+        let (a, b, c) = (&[1u8; 4][..], &[2u8; 4][..], &[3u8; 4][..]);
+        assert_eq!([rows_say(a, a, a), rows_say(a, b, b), rows_say(a, b, c), rows_say(a, b, a), rows_say(a, a, b)], [0, 1, 2, 2, 3]);
+    }
+}
+
 /// At most one reload check a second (`tune reload_check`).
 fn reload_check_due() -> bool {
     static NEXT: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
@@ -24268,6 +24412,12 @@ impl Exec {
         let check = !outside_at.is_empty() && super::tune::reload_check() && reload_check_due();
         let snap_buf = if check { reload_snap(list.iter().filter(|r| outside_at.contains(&r.base)).map(|r| r.size).sum()) } else { None };
         let mut snaps: Vec<(u64, u64, u64, Option<u64>)> = Vec::new();
+        let mut rows: Vec<RowCheck> = Vec::new();
+        if super::tune::reload_rows() {
+            for r in list.iter().filter(|r| outside_at.contains(&r.base)) {
+                rows.extend(self.reload_rows(r.base, r.size));
+            }
+        }
         self.begin();
         if !self.recording {
             return false;
@@ -24286,6 +24436,11 @@ impl Exec {
                 }
             }
         }
+        for c in &rows {
+            let Some(&(buf, at)) = list.iter().zip(&from).find(|(r, _)| r.base == c.base).map(|(_, f)| f) else { continue };
+            let copies: Vec<hal::BufferCopy> = rows_of(c.size, c.first).enumerate().map(|(i, o)| hal::BufferCopy { src_offset: at + o, dst_offset: i as u64 * ROW, size: ROW }).collect();
+            hal::Cmd::raw(self.cmd()).copy_buffer(buf, c.buf, &copies);
+        }
         for (r, (buf, at)) in list.iter().zip(from) {
             match r.record(self.cmd(), buf, at, bufs) {
                 // The next dispatch binds its own pipeline and pushes all its descriptors: these
@@ -24295,6 +24450,23 @@ impl Exec {
                     self.dyncache.pushed[1] = PushedSet::default();
                 }
                 Err(_) => return no(6),
+            }
+        }
+        if !rows.is_empty() {
+            // (The mark after the copies: a barrier more behind the reload while this is on.)
+            self.barrier();
+            for c in &rows {
+                hal::Cmd::raw(self.cmd()).update_buffer(c.buf, c.before.len() as u64, &ROWS_MARK.to_le_bytes());
+            }
+            self.barrier();
+            let send = ROWS_SEND.get_or_init(|| {
+                let (put, get) = std::sync::mpsc::channel();
+                let _ = std::thread::Builder::new().name("reload-rows".into()).spawn(move || rows_thread(get));
+                parking_lot::Mutex::new(put)
+            });
+            let send = send.lock();
+            for c in rows {
+                let _ = send.send(c);
             }
         }
         RELOAD_GPU_NO[7].fetch_add(1, Ordering::Relaxed);
@@ -24349,6 +24521,36 @@ impl Exec {
             }
         }
         true
+    }
+
+    /// `tune reload_rows`: the source's rows as the CPU reads them now, and a buffer for the card's.
+    fn reload_rows(&mut self, base: u64, size: u64) -> Option<RowCheck> {
+        static TURN: AtomicU64 = AtomicU64::new(0);
+        let first = TURN.fetch_add(1, Ordering::Relaxed) % ROWS_OF;
+        // (Asked before the bytes are read: a writer that ends between is no longer in the way.)
+        let (open, newest) = (self.writes_unfinished(base, size), pending_writes(base, size).unwrap_or(0));
+        let made = guest_rows(base, size, first).filter(|b| !b.is_empty()).and_then(|before| {
+            let need = before.len() as u64 + 4;
+            let free = {
+                let mut g = ROWS_FREE.lock();
+                g.iter().position(|b| b.2 >= need).map(|i| g.swap_remove(i))
+            };
+            let (buf, at, room) = match free {
+                Some(b) => b,
+                None => {
+                    let n = need.next_multiple_of(256 << 10);
+                    let (b, _, p) = hal::host_buffer(n, hal::BufUsage::TRANSFER_DST).ok()?;
+                    (b, p as usize, n)
+                }
+            };
+            // SAFETY: a free buffer of ours, `need` bytes long at least.
+            unsafe { std::ptr::write_volatile((at + before.len()) as *mut u32, 0) };
+            Some(RowCheck { base, size, first, before, open, newest, buf, at, room, flip: super::FRAMES.load(Ordering::Relaxed), queue: self.name.clone() })
+        });
+        if made.is_none() {
+            ROWS_MISC[1].fetch_add(1, Ordering::Relaxed);
+        }
+        made
     }
 
     /// Video-memory buffers of at least `need` bytes for `reload_on_gpu`: this executor's, used by
@@ -30998,7 +31200,7 @@ impl Exec {
                 self.held_note(&writes_here, &sized_here, fill);
             }
         } else if !repeat && (fill.is_some() || super::images::may_note(&writes_here)) {
-            if super::tune::reload_check() {
+            if super::tune::reload_check() || super::tune::reload_rows() {
                 for &(b, n) in sized_here.iter().filter(|w| w.1 >= 1 << 20) {
                     note_reload_writer(b, n, &self.name, self.batch_count, p.addr);
                 }

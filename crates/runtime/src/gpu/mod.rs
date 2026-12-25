@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 244] = [
+    static ALL: [Tunable; 245] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -296,6 +296,7 @@ pub mod tune {
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_check", env: "DS_RELOAD_CHECK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -809,6 +810,7 @@ pub mod tune {
     const STORE_ARRAYS: usize = 241;
     const RELOAD_CHECK: usize = 242;
     const RELOAD_LOG: usize = 243;
+    const RELOAD_ROWS: usize = 244;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -884,6 +886,14 @@ pub mod tune {
     /// 0: off.
     pub fn reload_log() -> bool {
         get(RELOAD_LOG) != 0
+    }
+
+    /// Diagnosis: a sample of the source of every image reloaded from the import, as the CPU reads
+    /// it at recording, as the card reads it beside the reload and as it is once the card is
+    /// through, compared without a wait (`exec::RowCheck`).
+    #[inline]
+    pub fn reload_rows() -> bool {
+        get(RELOAD_ROWS) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1223,6 +1233,7 @@ pub mod tune {
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[RELOAD_CHECK].name, "reload_check");
         assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
+        assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
     }
 
     #[cfg(test)]
