@@ -24322,7 +24322,27 @@ impl Exec {
     /// 0x81602ff00 on its scene's depth); with the clear's code left in it, that write read as a
     /// second clear and the scene drawn before it was lost (only sky and fog, 2026-12-23).
     pub(crate) fn expand_htile(&mut self, key: super::images::ImageKey) {
-        for (meta, len) in super::images::with(|im| im.htile_to_expand(&key)) {
+        // (Not under the lock for a target with none waiting, `tune lockfree_due`: one depth
+        // target cleared and not drawn keeps `htile_waits` up, and every depth draw asked here:
+        // 3.5 M waits, 92 s in hold131.)
+        let lf = super::tune::lockfree_due();
+        let waits = lf == 0 || {
+            use super::images::LOCKFREE_DUE as N;
+            N[3].fetch_add(1, Ordering::Relaxed);
+            let w = super::images::htile_waits_for(&key);
+            if !w {
+                N[4].fetch_add(1, Ordering::Relaxed);
+            }
+            w
+        };
+        if !waits && lf == 1 {
+            return;
+        }
+        let blocks = super::images::with(|im| im.htile_to_expand(&key));
+        if !waits && !blocks.is_empty() {
+            super::images::LOCKFREE_DUE[5].fetch_add(1, Ordering::Relaxed);
+        }
+        for (meta, len) in blocks {
             // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
             self.barrier_wanted = true;
             match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
@@ -25649,14 +25669,50 @@ impl Exec {
         if keys.is_empty() || !super::images::block_copies_possible(keys) {
             return;
         }
+        // (Nor where none is due, `tune lockfree_due`: a base GPU work once wrote stays in the set
+        // above for good, and the workers asked under the lock for every such command: 3.2 M
+        // waits, 97 s over all threads in hold131's 11 minutes.)
+        let lf = super::tune::lockfree_due();
+        let due = lf == 0 || {
+            use super::images::LOCKFREE_DUE as N;
+            N[0].fetch_add(1, Ordering::Relaxed);
+            let d = super::images::block_copies_due(keys);
+            if !d {
+                N[1].fetch_add(1, Ordering::Relaxed);
+            }
+            d
+        };
+        if !due && lf == 1 {
+            return;
+        }
+        let missed = |found: bool| {
+            if found && !due {
+                super::images::LOCKFREE_DUE[2].fetch_add(1, Ordering::Relaxed);
+            }
+        };
         if self.deferred {
             // The copies must precede every use in program order.
-            if super::images::with(|im| !im.block_copies(keys).is_empty()) {
+            let found = super::images::with(|im| {
+                let found = !im.block_copies(keys).is_empty();
+                if !found && lf != 0 {
+                    im.settle_block_due(keys);
+                }
+                found
+            });
+            missed(found);
+            if found {
                 self.stop("block copy");
             }
             return;
         }
-        let copies = super::images::with(|im| im.take_block_copies(keys));
+        let copies = super::images::with(|im| {
+            let copies = im.take_block_copies(keys);
+            if lf != 0 {
+                im.settle_block_due(keys);
+            }
+            copies
+        });
+        missed(!copies.is_empty());
         if !copies.is_empty() {
             self.xq_image_work();
         }
@@ -33317,6 +33373,7 @@ pub fn status() -> String {
         + &super::images::tex_census_line()
         + &super::images::helpers_status()
         + &super::firsttex::status_line()
+        + &super::images::lockfree_due_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::resident::slots_line()

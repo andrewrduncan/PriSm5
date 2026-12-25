@@ -512,7 +512,7 @@ fn htile_bytes(width: u32, height: u32) -> u64 {
 /// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
 /// that were neither drawn over nor written since: they still hold the title's clear code.
 #[derive(Default)]
-struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>);
+struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>, [u32; HTILE_SLOTS]);
 
 /// Whether any block waits to be marked (`ClearedHtile`): a draw asks this without the lock.
 static HTILE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -521,24 +521,86 @@ pub fn htile_waits() -> bool {
     HTILE_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Depth images with HTILE blocks waiting (`ClearedHtile`) by `htile_slot` of their key: a draw
+/// to a target whose slot is 0 has none waiting (`htile_waits_for`, `tune lockfree_due`). Set under
+/// the image cache's lock before it is let go, after each change (`ClearedHtile::publish`).
+static HTILE_KEYS: [std::sync::atomic::AtomicU32; HTILE_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; HTILE_SLOTS];
+const HTILE_SLOTS: usize = 32;
+
+fn htile_slot(key: &ImageKey) -> usize {
+    ((key.base >> 12) ^ (key.base >> 24) ^ key.width as u64) as usize % HTILE_SLOTS
+}
+
+/// Whether HTILE blocks of depth target `key` may wait to be marked (false: `htile_to_expand`
+/// finds none), without the lock.
+pub fn htile_waits_for(key: &ImageKey) -> bool {
+    HTILE_KEYS[htile_slot(key)].load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// `tune lockfree_due`'s checks: [block copies asked, none due by the lock-free check, of those
+/// found due under the lock (compare mode: a miss), HTILE asked, none waiting by the lock-free
+/// check, of those found waiting under the lock].
+pub(crate) static LOCKFREE_DUE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// 'lock-free due:' on the status line while `tune lockfree_due` is on.
+pub fn lockfree_due_line() -> String {
+    let v = super::tune::lockfree_due();
+    if v == 0 {
+        return String::new();
+    }
+    let n: Vec<u64> = LOCKFREE_DUE.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!(
+        "    lock-free due ({}): block copies asked {} (none due {}, found due under the lock {}), HTILE asked {} (none waiting {}, found waiting {})\n",
+        if v == 2 { "compare" } else { "on" },
+        n[0], n[1], n[2], n[3], n[4], n[5]
+    )
+}
+
 impl ClearedHtile {
     fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
         let blocks = self.0.entry(key).or_default();
         blocks.retain(|b| b.0 != base);
         blocks.push((base, len));
+        self.publish();
+    }
+
+    /// `HTILE_KEYS` from the images held: each slot moved by its count's change since the last
+    /// time (`self.1`), so a slot that holds an image before and after never reads 0 between,
+    /// and the caches of tests running beside each other add up.
+    fn publish(&mut self) {
+        let mut n = [0u32; HTILE_SLOTS];
+        for k in self.0.keys() {
+            n[htile_slot(k)] += 1;
+        }
+        for ((slot, was), now) in HTILE_KEYS.iter().zip(&mut self.1).zip(n) {
+            if now > *was {
+                slot.fetch_add(now - *was, std::sync::atomic::Ordering::Release);
+            } else if now < *was {
+                slot.fetch_sub(*was - now, std::sync::atomic::Ordering::Release);
+            }
+            *was = now;
+        }
     }
 
     /// Other data in [base, base + len): a block that begins there holds what the title put there.
     fn written_over(&mut self, base: u64, len: u64) {
         let end = base.saturating_add(len);
+        let before = self.0.len();
         self.0.retain(|_, blocks| {
             blocks.retain(|b| !(b.0 >= base && b.0 < end));
             !blocks.is_empty()
         });
+        if self.0.len() != before {
+            self.publish();
+        }
     }
 
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
-        self.0.remove(key).unwrap_or_default()
+        let blocks = self.0.remove(key).unwrap_or_default();
+        if !blocks.is_empty() {
+            self.publish();
+        }
+        blocks
     }
 }
 
@@ -560,6 +622,33 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     assert_eq!(c.0.len(), 1);
     c.written_over(0x2000, 0x1001);
     assert!(c.0.is_empty());
+}
+
+/// The lock-free answer for a depth target (`htile_waits_for`, `tune lockfree_due`): waiting from
+/// its clear's application until its blocks are taken or written over, and never 0 for a target
+/// while it waits, whatever else comes and goes in its slot.
+#[test]
+fn a_targets_htile_wait_is_seen_without_the_lock() {
+    let key = |base: u64| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+    // (Slots apart from the other HTILE test's keys, whose caches run beside this one.)
+    let (a, b) = (key(0x7a51_3000), key(0x7a52_3000));
+    assert!(htile_slot(&a) != htile_slot(&key(1)) && htile_slot(&b) != htile_slot(&key(1)));
+    let count = |k: &ImageKey| HTILE_KEYS[htile_slot(k)].load(std::sync::atomic::Ordering::Acquire);
+    let (a0, b0) = (count(&a), count(&b));
+    let mut c = ClearedHtile::default();
+    c.applied(a, 0x7a51_0000, 0x100);
+    assert!(htile_waits_for(&a));
+    assert_eq!(count(&a), a0 + 1);
+    c.applied(a, 0x7a51_0100, 0x100);
+    assert_eq!(count(&a), a0 + 1, "one image, however many blocks");
+    c.applied(b, 0x7a52_0000, 0x100);
+    assert_eq!(count(&b), b0 + 1);
+    assert_eq!(c.take(&a).len(), 2);
+    assert_eq!(count(&a), a0, "taken");
+    assert!(c.take(&a).is_empty());
+    assert_eq!(count(&a), a0);
+    c.written_over(0x7a52_0000, 0x10);
+    assert_eq!(count(&b), b0, "written over by the title");
 }
 
 /// The layers of a layered surface (metadata at `meta`, `per` bytes a layer, `layers`) whose
@@ -1066,6 +1155,9 @@ struct Tls {
     /// Of the published GPU-written bases (`GPU_BASES_GEN`, kept in `gpu_base_gen`).
     gpu_base: HashMap<u64, bool>,
     gpu_base_gen: u64,
+    /// Of the published bases where block copies may be due (`BLOCK_DUE_GEN`, in `due_base_gen`).
+    due_base: HashMap<u64, bool>,
+    due_base_gen: u64,
     depth_feed: HashMap<u64, bool>,
     views: HashMap<[u32; 8], ViewMemo>,
     samplers: HashMap<([u32; 4], bool, u32), hal::Sampler>,
@@ -1608,9 +1700,19 @@ static GPU_BASES_PUB: std::sync::LazyLock<parking_lot::RwLock<super::fx::Set<u64
 /// Changes of `GPU_BASES_PUB` (starts at 1: a thread's memo starts at 0, empty either way).
 static GPU_BASES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// `Images::gpu_bases`: a set whose changes are published (`GPU_BASES_PUB`).
+/// Of the GPU-written bases, those where block copies may be due (`GpuBases::due`): GPU work
+/// wrote an image there, or an image came there, since a check under the lock found none due for
+/// any compressed texture there (`Images::settle_block_due`). Published, as `GPU_BASES_PUB`, under
+/// the image cache's lock before it is let go: a command that would have asked under the lock
+/// after the change sees it here too (`block_copies_due`).
+static BLOCK_DUE_PUB: std::sync::LazyLock<parking_lot::RwLock<super::fx::Set<u64>>> = std::sync::LazyLock::new(Default::default);
+/// Changes of `BLOCK_DUE_PUB` (starts at 1, as `GPU_BASES_GEN`).
+static BLOCK_DUE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `Images::gpu_bases`: a set whose changes are published (`GPU_BASES_PUB`), with its bases where
+/// block copies may be due (`BLOCK_DUE_PUB`).
 #[derive(Default)]
-struct GpuBases(super::fx::Set<u64>);
+struct GpuBases(super::fx::Set<u64>, super::fx::Set<u64>);
 
 impl GpuBases {
     fn insert(&mut self, b: u64) -> bool {
@@ -1619,6 +1721,7 @@ impl GpuBases {
             GPU_BASES_PUB.write().insert(b);
             GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        self.due(b);
         new
     }
 
@@ -1628,7 +1731,24 @@ impl GpuBases {
             GPU_BASES_PUB.write().remove(b);
             GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        self.settle(*b);
         had
+    }
+
+    /// Block copies may be due at `b` (GPU work wrote an image there, or one came there).
+    fn due(&mut self, b: u64) {
+        if self.0.contains(&b) && self.1.insert(b) {
+            BLOCK_DUE_PUB.write().insert(b);
+            BLOCK_DUE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// None due at `b` (`Images::settle_block_due` found none for any texture there).
+    fn settle(&mut self, b: u64) {
+        if self.1.remove(&b) {
+            BLOCK_DUE_PUB.write().remove(&b);
+            BLOCK_DUE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn contains(&self, b: &u64) -> bool {
@@ -1660,20 +1780,38 @@ fn gpu_bases_are_published_on_change_only() {
 /// Whether block copies may be pending for `keys` (`block_copies_possible`, from this thread's
 /// memo of GPU-written bases, or the published set: never under the image cache's lock).
 pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
+    published_any(keys, &GPU_BASES_PUB, &GPU_BASES_GEN, |m| (&mut m.gpu_base_gen, &mut m.gpu_base))
+}
+
+/// Whether block copies may be due for `keys` (`tune lockfree_due`): one of their compressed
+/// textures' bases is in `BLOCK_DUE_PUB`. False: `Images::block_copies` finds none for them.
+pub fn block_copies_due(keys: &[ImageKey]) -> bool {
+    published_any(keys, &BLOCK_DUE_PUB, &BLOCK_DUE_GEN, |m| (&mut m.due_base_gen, &mut m.due_base))
+}
+
+/// Whether the base of one of the compressed 2D textures among `keys` is in the published set
+/// `set` (changes counted in `gen`), from this thread's memo of it (`memo`) where it holds.
+fn published_any(
+    keys: &[ImageKey],
+    set: &parking_lot::RwLock<super::fx::Set<u64>>,
+    gen: &std::sync::atomic::AtomicU64,
+    memo: fn(&mut Tls) -> (&mut u64, &mut HashMap<u64, bool>),
+) -> bool {
     // (No list while the memo answers: nearly every textured draw asks.)
     let asked = || keys.iter().filter(|k: &&ImageKey| is_compressed(k.format) && !k.ty3d).map(|k| k.base);
     if asked().next().is_none() {
         return false;
     }
-    let g = GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let known: Option<bool> = tls(|m| {
-        if m.gpu_base_gen != g {
-            m.gpu_base_gen = g;
-            m.gpu_base.clear();
+    let g = gen.load(std::sync::atomic::Ordering::Acquire);
+    let known: Option<bool> = tls(|t| {
+        let (mg, m) = memo(t);
+        if *mg != g {
+            *mg = g;
+            m.clear();
         }
         let mut any = false;
         for b in asked() {
-            match m.gpu_base.get(&b) {
+            match m.get(&b) {
                 Some(&x) => any |= x,
                 None => return None,
             }
@@ -1685,14 +1823,15 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     }
     let cands: Vec<u64> = asked().collect();
     let flags: Vec<bool> = {
-        let s = GPU_BASES_PUB.read();
+        let s = set.read();
         cands.iter().map(|b| s.contains(b)).collect()
     };
-    tls(|m| {
+    tls(|t| {
+        let (mg, m) = memo(t);
         // (A change since `g` was read: the flags may be of the newer set; not kept.)
-        if m.gpu_base_gen == g && GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire) == g {
+        if *mg == g && gen.load(std::sync::atomic::Ordering::Acquire) == g {
             for (b, f) in cands.iter().zip(&flags) {
-                m.gpu_base.insert(*b, *f);
+                m.insert(*b, *f);
             }
         }
     });
@@ -9956,6 +10095,7 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
             mark_native_written(im, storage.key, backing.id, true)?;
             im.write_seq += 1;
             let generation = im.write_seq;
+            im.gpu_bases.due(storage.key.base);
             let img = im.map.get_mut(&storage.key).unwrap();
             img.write_gen = generation;
             img.mip_gens.resize(1, 0);
@@ -15423,6 +15563,26 @@ impl Images {
         !self.gpu_bases.is_empty() && keys.iter().any(|k| is_compressed(k.format) && !k.ty3d && self.gpu_bases.contains(&k.base))
     }
 
+    /// After a check under the lock (`tune lockfree_due`): the bases of the compressed textures
+    /// among `keys` where no texture at all has a block copy due leave `BLOCK_DUE_PUB`, so the
+    /// commands that sample them stop asking under the lock until GPU work writes there again.
+    pub fn settle_block_due(&mut self, keys: &[ImageKey]) {
+        for k in keys {
+            if !is_compressed(k.format) || k.ty3d || !self.gpu_bases.1.contains(&k.base) {
+                continue;
+            }
+            let there: Vec<ImageKey> = self.by_base.get(&k.base).into_iter().flatten().copied().filter(|kk| is_compressed(kk.format) && !kk.ty3d).collect();
+            // (A texture held for another's use answers nothing now, not "none due".)
+            #[cfg(target_os = "linux")]
+            if reserved_image_access(&there) {
+                continue;
+            }
+            if self.block_copies(&there).is_empty() {
+                self.gpu_bases.settle(k.base);
+            }
+        }
+    }
+
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
@@ -18907,6 +19067,8 @@ impl Images {
             }
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        // (A texture there may take blocks GPU work stored before it came: `block_copies_due`.)
+        self.gpu_bases.due(key.base);
         // (A new image at the key: its guest bytes' baseline is taken anew, now, if the GPU's.)
         self.card_bytes.remove(&key);
         if card {
@@ -20508,6 +20670,10 @@ impl Images {
             // `depth_copies_possible` see it from now on.
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        if mark_storage {
+            // (Its blocks may be due in a compressed texture there: `block_copies_due`.)
+            self.gpu_bases.due(key.base);
+        }
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
         if mark_storage {
@@ -21286,6 +21452,57 @@ mod promote_tests {
                 im.pending_clears.remove(&k);
             });
         }
+    }
+
+    /// Block copies due for a compressed texture without the lock (`block_copies_due`, `tune
+    /// lockfree_due`): none before GPU work stores into its blocks' view; due after each store,
+    /// before the store's lock is let go; none again once the copy was taken under the lock, and
+    /// none after a check that found nothing (`settle_block_due`).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn block_copies_due_are_seen_without_the_lock() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0a40_0000;
+        let mut view = Tsharp::decode(&[0; 8]);
+        (view.base, view.format, view.ty, view.width, view.height, view.depth, view.sw_mode, view.dst_sel) = (base, 75, 9, 32, 32, 0, 9, 0xfac);
+        let tex = Tsharp { format: 173, width: 128, height: 128, ..view };
+        let k = Images::key_of(&tex).unwrap();
+        assert!(is_compressed(k.format));
+        let len = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "block due test").unwrap();
+        with(|im| {
+            im.view_as(&tex, false, 1, None).unwrap();
+        });
+        assert!(!block_copies_due(&[k]), "nothing stored there");
+        let store = || {
+            with(|im| {
+                im.view_as(&view, true, 1, None).unwrap();
+            })
+        };
+        store();
+        assert!(block_copies_possible(&[k]) && block_copies_due(&[k]), "stored");
+        let taken = with(|im| {
+            let c = im.take_block_copies(&[k]);
+            im.settle_block_due(&[k]);
+            c
+        });
+        assert_eq!(taken.len(), 1);
+        assert!(!block_copies_due(&[k]), "copied");
+        assert!(with(|im| im.block_copies(&[k]).is_empty()));
+        store();
+        assert!(block_copies_due(&[k]), "stored again");
+        // (A check that finds the copy due leaves it due; the copy taken, settled again.)
+        with(|im| im.settle_block_due(&[k]));
+        assert!(block_copies_due(&[k]));
+        with(|im| {
+            im.take_block_copies(&[k]);
+            im.settle_block_due(&[k]);
+        });
+        assert!(!block_copies_due(&[k]));
     }
 
     /// An array of blocks stored a layer at a time, each through a view that names one layer more,
