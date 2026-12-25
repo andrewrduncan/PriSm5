@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 272] = [
+    static ALL: [Tunable; 273] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -324,6 +324,7 @@ pub mod tune {
         Tunable { name: "slot_stamps", env: "DS_SLOT_STAMPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_steps", env: "DS_TEX_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "held_storage", env: "DS_HELD_STORAGE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lock_holds", env: "DS_LOCK_HOLDS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -641,6 +642,14 @@ pub mod tune {
         get(HELD_STORAGE)
     }
 
+    /// Diagnostics: the image cache's holds of 100 us or more by the caller of `images::with` and
+    /// the holder's thread class, per flip, listed beside every flip of 80 ms or more
+    /// (`images::flip_holds_line`); 0: off.
+    #[inline]
+    pub fn lock_holds() -> bool {
+        get(LOCK_HOLDS) != 0
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -943,6 +952,7 @@ pub mod tune {
     const SLOT_STAMPS: usize = 269;
     const TEX_STEPS: usize = 270;
     const HELD_STORAGE: usize = 271;
+    const LOCK_HOLDS: usize = 272;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1571,6 +1581,7 @@ pub mod tune {
         assert_eq!(ALL[SLOT_STAMPS].name, "slot_stamps");
         assert_eq!(ALL[TEX_STEPS].name, "tex_steps");
         assert_eq!(ALL[HELD_STORAGE].name, "held_storage");
+        assert_eq!(ALL[LOCK_HOLDS].name, "lock_holds");
     }
 
     #[cfg(test)]

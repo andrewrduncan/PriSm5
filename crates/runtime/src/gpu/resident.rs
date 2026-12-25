@@ -2065,7 +2065,52 @@ struct Young {
 }
 
 /// One writer of a watched chunk: [stamps, of them over a watched range's MiB].
-type Stampers = std::collections::HashMap<(&'static str, u32, u64, u32, u64, u64), [u64; 2]>;
+/// A watched chunk's stampers by (file, line, program, binding): [stamps (over by at most the
+/// count it took over, `stamper_note`), of them over a watched range's MiB, a sample write's
+/// base and length].
+type Stampers = std::collections::HashMap<(&'static str, u32, u64, u32), [u64; 4]>;
+
+/// The most a watched chunk's stamper table holds.
+const STAMPERS_MAX: usize = 64;
+
+/// Counts a stamp by `key` in `st` ("space saving": a new stamper in a full table takes the
+/// least counted one's place and count, so the most frequent stay, each count over by at most
+/// the one it took over). True: it took a place over.
+fn stamper_note(st: &mut Stampers, key: (&'static str, u32, u64, u32), base: u64, len: u64, own: bool) -> bool {
+    let mut took = false;
+    if !st.contains_key(&key) && st.len() >= STAMPERS_MAX {
+        if let Some((&k, &v)) = st.iter().min_by_key(|(_, v)| v[0]) {
+            st.remove(&k);
+            st.insert(key, [v[0], 0, base, len]);
+            took = true;
+        }
+    }
+    let v = st.entry(key).or_insert([0, 0, base, len]);
+    v[0] += 1;
+    v[1] += own as u64;
+    took
+}
+
+#[cfg(test)]
+#[test]
+fn the_most_frequent_stamper_stays_in_a_full_table() {
+    let mut st = Stampers::new();
+    // (Many writers once each, first: they fill the table.)
+    for i in 0..200u64 {
+        stamper_note(&mut st, ("a.rs", i as u32, i, 0), i << 12, 4096, false);
+    }
+    // Then the frequent one, alternating with new one-off writers.
+    for i in 0..1000u64 {
+        stamper_note(&mut st, ("hot.rs", 7, 0x80, 3), 0x1000, 64, true);
+        stamper_note(&mut st, ("b.rs", i as u32, i, 1), i << 12, 4096, false);
+    }
+    assert_eq!(st.len(), STAMPERS_MAX);
+    let mut v: Vec<_> = st.iter().collect();
+    v.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[0]));
+    assert_eq!(*v[0].0, ("hot.rs", 7, 0x80, 3));
+    assert!(v[0].1[0] >= 1000 && v[0].1[1] == 1000);
+    assert_eq!(v[0].1[2..], [0x1000, 64]);
+}
 
 /// `tune slot_stamps`' counts: ranges by base (at most `YOUNG_MAX`, 1 MiB to a chunk), and for
 /// the chunks of the most refused (`WATCHED`) the writes that stamp them.
@@ -2075,6 +2120,8 @@ struct Stamps {
     /// [stamps into the chunk, of them over a watched range's MiB, flip watched from].
     chunk: std::collections::HashMap<u64, [u64; 3]>,
     lost: u64,
+    /// Stamper places taken over (`stamper_note`).
+    taken: u64,
 }
 static STAMPS: parking_lot::Mutex<Option<Stamps>> = parking_lot::Mutex::new(None);
 const YOUNG_MAX: usize = 256;
@@ -2090,7 +2137,7 @@ fn young_seen(base: u64, end: u64, c: usize, by_mib: bool) {
     }
     let (program, res) = STAMPER.with(|s| s.get());
     let mut g = STAMPS.lock();
-    let s = g.get_or_insert_with(|| Stamps { young: Default::default(), stampers: Default::default(), chunk: Default::default(), lost: 0 });
+    let s = g.get_or_insert_with(|| Stamps { young: Default::default(), stampers: Default::default(), chunk: Default::default(), lost: 0, taken: 0 });
     if !s.young.contains_key(&base) && s.young.len() >= YOUNG_MAX {
         s.lost += 1;
         return;
@@ -2136,13 +2183,9 @@ fn stamp_seen(base: u64, len: u64, at: &'static std::panic::Location<'static>) {
         e[0] += 1;
         e[1] += own as u64;
         let st = s.stampers.entry(c).or_default();
-        let key = (at.file().rsplit('/').next().unwrap_or(""), at.line(), program, res, base, len);
-        if st.len() < 512 || st.contains_key(&key) {
-            let v = st.entry(key).or_insert([0, 0]);
-            v[0] += 1;
-            v[1] += own as u64;
-        } else {
-            s.lost += 1;
+        let key = (at.file().rsplit('/').next().unwrap_or(""), at.line(), program, res);
+        if stamper_note(st, key, base, len, own) {
+            s.taken += 1;
         }
     }
 }
@@ -2166,12 +2209,12 @@ pub fn stamps_line() -> String {
             let c = **b >> SLOT_SHIFT;
             let ch = s.chunk.get(&c).copied();
             let flips = ch.map_or(1, |x| f.saturating_sub(x[2]).max(1));
-            let mut w: Vec<(&(&str, u32, u64, u32, u64, u64), &[u64; 2])> = s.stampers.get(&c).map(|m| m.iter().collect()).unwrap_or_default();
+            let mut w: Vec<(&(&str, u32, u64, u32), &[u64; 4])> = s.stampers.get(&c).map(|m| m.iter().collect()).unwrap_or_default();
             w.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v[0]));
             let who: Vec<String> = w
                 .iter()
                 .take(5)
-                .map(|((file, line, p, r, wb, wn), v)| format!("{file}:{line} program {p:#x} res {r} {wb:#x}+{wn:#x} x{} ({:.1} a flip, over its own MiB {})", v[0], v[0] as f64 / flips as f64, v[1]))
+                .map(|((file, line, p, r), v)| format!("{file}:{line} program {p:#x} res {r} (e.g. {:#x}+{:#x}) x{} ({:.1} a flip, over its own MiB {})", v[2], v[3], v[0], v[0] as f64 / flips as f64, v[1]))
                 .collect();
             format!(
                 "{b:#x}..{:#x} (program {:#x} res {}, since flip {}): refused {} (by the chunk's one stamp {}, by its MiB's {}); chunk {c:#x}: {} stamps over {} flips ({:.1} a flip; over the range's own MiB {}); by [{}]",
@@ -2180,7 +2223,7 @@ pub fn stamps_line() -> String {
             )
         })
         .collect();
-    format!("; slot stamps (tune slot_stamps): {} ranges refused for their age, {} not counted; {}", s.young.len(), s.lost, parts.join(" | "))
+    format!("; slot stamps (tune slot_stamps): {} ranges refused for their age, {} refusals not counted (table full); stampers by frequency ({} places taken over): {}", s.young.len(), s.lost, s.taken, parts.join(" | "))
 }
 
 /// The latest write stamp of chunk `c`'s MiB `out` (by MiB where it has a slot, else the chunk's).

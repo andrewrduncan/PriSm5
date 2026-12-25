@@ -6145,6 +6145,26 @@ mod held_mark_tests {
         assert_eq!(im.held_mark_reason(&ok, &[n2]), 9);
     }
 
+    /// What shares a refused storage image's memory is named: a transcode's texture, a depth
+    /// image, another GPU-written image over it, another image at its base.
+    #[test]
+    fn shared_memory_is_named_by_what_shares_it() {
+        const C: hal::Format = hal::Format::R8G8B8A8_UNORM;
+        let mut im = cache();
+        let grid = add(&mut im, 0x5000_0000, hal::Format::R32G32B32A32_UINT, true);
+        add(&mut im, 0x5000_0000, hal::Format::BC1_RGBA_UNORM_BLOCK, false);
+        assert_eq!(im.shared_kind(&grid), 0);
+        let plane = add(&mut im, 0x5100_0000, hal::Format::R32_SFLOAT, true);
+        add(&mut im, 0x5100_0000, hal::Format::D32_SFLOAT, true);
+        assert_eq!(im.shared_kind(&plane), 1);
+        let a = add(&mut im, 0x5200_0000, C, true);
+        add(&mut im, 0x5202_0000, C, true);
+        assert_eq!(im.shared_kind(&a), 2);
+        let b = add(&mut im, 0x5300_0000, C, true);
+        add(&mut im, 0x5300_0000, hal::Format::R8_UNORM, false);
+        assert_eq!(im.shared_kind(&b), 3);
+    }
+
     /// At the commit, each note is checked again: what the run's chunks did since the binding (a
     /// fast clear, an overwrite, a newer depth image, a reload, a remake, a drop of the image)
     /// and a lookup of its memory since drop the stretch, with nothing marked.
@@ -10587,6 +10607,67 @@ pub fn flip_steps_line(hitch: bool) -> Option<String> {
     hitch.then(|| rows.join("; "))
 }
 
+/// `tune lock_holds`: this flip's holds of the image cache of 100 us or more, by the caller of
+/// `with` and the holder's class (`hold_class`): count, ns, longest ns, a thread's name; and its
+/// waits of 100 us or more by the waiter's class: count, ns, longest ns and where.
+#[derive(Default)]
+struct FlipHolds {
+    holds: HashMap<(&'static str, u32, usize), (u64, u64, u64, String)>,
+    waits: [(u64, u64, u64, &'static str, u32); 4],
+}
+
+static FLIP_HOLDS: Mutex<Option<FlipHolds>> = Mutex::new(None);
+
+const HOLD_CLASSES: [&str; 4] = ["graphics", "workers", "compute", "other"];
+
+fn note_flip_hold(at: &'static std::panic::Location<'static>, ns: u64, waited: bool) {
+    let class = hold_class();
+    let mut g = FLIP_HOLDS.lock();
+    let h = g.get_or_insert_with(Default::default);
+    if waited {
+        let w = &mut h.waits[class];
+        w.0 += 1;
+        w.1 += ns;
+        if ns > w.2 {
+            *w = (w.0, w.1, ns, at.file().rsplit('/').next().unwrap_or(""), at.line());
+        }
+        return;
+    }
+    let e = h.holds.entry((at.file().rsplit('/').next().unwrap_or(""), at.line(), class)).or_insert_with(|| (0, 0, 0, String::new()));
+    e.0 += 1;
+    e.1 += ns;
+    if ns > e.2 {
+        e.2 = ns;
+        if class == 3 {
+            e.3 = crate::log::thread_name();
+        }
+    }
+}
+
+/// `tune lock_holds`: the flip's holds, taken (cleared for the next); listed when the flip took
+/// 80 ms or more (`long`): the eight sites holding longest in sum, then the waits by class,
+/// the longest waiter first.
+pub fn flip_holds_line(long: bool) -> Option<String> {
+    if !super::tune::lock_holds() {
+        return None;
+    }
+    let h = FLIP_HOLDS.lock().take()?;
+    if !long {
+        return None;
+    }
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let mut v: Vec<_> = h.holds.into_iter().collect();
+    v.sort_unstable_by(|a, b| b.1 .1.cmp(&a.1 .1));
+    let held: Vec<String> = v.iter().take(8).map(|((f, l, c), (n, ns, max, name))| {
+        let who = if name.is_empty() { HOLD_CLASSES[*c].to_string() } else { format!("{} ({name})", HOLD_CLASSES[*c]) };
+        format!("{f}:{l} by {who}: {n} holds, {:.1} ms, longest {:.2} ms", ms(*ns), ms(*max))
+    }).collect();
+    let mut w: Vec<(usize, &(u64, u64, u64, &'static str, u32))> = h.waits.iter().enumerate().filter(|(_, w)| w.0 > 0).collect();
+    w.sort_unstable_by(|a, b| b.1 .2.cmp(&a.1 .2));
+    let waits: Vec<String> = w.iter().map(|(c, (n, ns, max, f, l))| format!("{} {n} waits, {:.1} ms, longest {:.2} ms at {f}:{l}", HOLD_CLASSES[*c], ms(*ns), ms(*max))).collect();
+    Some(format!("held {}; waited (longest waiter first): {}", if held.is_empty() { "nothing 100 us or longer".into() } else { held.join("; ") }, if waits.is_empty() { "none".into() } else { waits.join("; ") }))
+}
+
 fn note_step(k: usize, t: Option<std::time::Instant>) {
     use std::sync::atomic::Ordering::Relaxed;
     if let Some(t) = t {
@@ -12139,6 +12220,10 @@ const HELD_REASONS: [&str; 13] = [
 ];
 /// [binding lookups, commit checks] by reason (`HELD_REASONS`'s index).
 static HELD_COUNTS: [[std::sync::atomic::AtomicU64; 13]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 13] }; 2];
+/// `held_mark_reason` 12 by what shares the memory (`Images::shared_kind`).
+static HELD_SHARED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const SHARED_KINDS: [&str; 4] = ["a block-compressed texture (transcode)", "a depth image (plane view)", "another GPU-written image", "another image at its base"];
+
 /// Notes made, notes applied, stretches committed with notes, sampled lookups stopped.
 static HELD_NOTES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -12206,9 +12291,13 @@ pub fn held_storage_line() -> Option<String> {
         if v.is_empty() { "none".to_string() } else { v.join(", ") }
     };
     let n = |i: usize| HELD_NOTES[i].load(Relaxed);
+    let shared: Vec<String> = (0..4).filter_map(|k| {
+        let c = HELD_SHARED[k].load(Relaxed);
+        (c > 0).then(|| format!("{} {c}", SHARED_KINDS[k]))
+    }).collect();
     Some(format!(
-        "    held storage bindings (tune held_storage {}): {}; marks noted {}, applied {} in {} stretches; sampled lookups of a noted image's memory stopped {}; at the commit: {}\n",
-        super::tune::held_storage(), list(0), n(0), n(1), n(2), n(3), list(1)
+        "    held storage bindings (tune held_storage {}): {}; memory shared with: {}; marks noted {}, applied {} in {} stretches; lookups of a noted image's memory since {}; at the commit: {}\n",
+        super::tune::held_storage(), list(0), if shared.is_empty() { "none".to_string() } else { shared.join(", ") }, n(0), n(1), n(2), n(3), list(1)
     ))
 }
 
@@ -12923,7 +13012,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
             crate::warn!("images: no texture scrubber thread ({e})");
         }
     });
-    let asked = (holds_on() || super::tune::tex_steps()).then(std::time::Instant::now);
+    let asked = (holds_on() || super::tune::tex_steps() || super::tune::lock_holds()).then(std::time::Instant::now);
     let requested = super::timeline::mark();
     let mut g = if holder_trace() {
         match IMAGES.try_lock_for(std::time::Duration::from_millis(1)) {
@@ -12947,6 +13036,9 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         let ns = (b - a).as_nanos() as u64;
         if ns >= 1000 {
             flip_tex(6, ns);
+        }
+        if ns >= 100_000 && super::tune::lock_holds() {
+            note_flip_hold(std::panic::Location::caller(), ns, true);
         }
         if ns >= 1000 && holds_on() {
             let w = &WAITS[hold_class()];
@@ -12996,6 +13088,12 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
             let e = s.get_or_insert_with(HashMap::default).entry((l.file(), l.line())).or_insert((0, 0));
             e.0 += 1;
             e.1 += ns;
+        }
+    }
+    if let Some(t) = held_from.filter(|_| super::tune::lock_holds()) {
+        let ns = t.elapsed().as_nanos() as u64;
+        if ns >= 100_000 {
+            note_flip_hold(std::panic::Location::caller(), ns, false);
         }
     }
     if holder_trace() {
@@ -20421,7 +20519,27 @@ impl Images {
     /// `held_mark_reason` for a T#'s image, against this thread's notes.
     fn held_storage_reason(&self, t: &Tsharp) -> u8 {
         let Some(key) = Self::key_of(t) else { return 1 };
-        HELD_MARKS.with(|m| self.held_mark_reason(&key, m.borrow().as_ref().map_or(&[][..], |h| &h.marks)))
+        let r = HELD_MARKS.with(|m| self.held_mark_reason(&key, m.borrow().as_ref().map_or(&[][..], |h| &h.marks)));
+        if r == 12 {
+            HELD_SHARED[self.shared_kind(&key)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// What shares a storage image's memory (`held_mark_reason` 12; `HELD_SHARED`'s index): a
+    /// block-compressed texture at its base (a transcode's), a depth image at its base (a plane
+    /// view's), another GPU-written image over its memory, another image at its base.
+    fn shared_kind(&self, key: &ImageKey) -> usize {
+        let others: Vec<&ImageKey> = self.by_base.get(&key.base).map_or(Vec::new(), |v| v.iter().filter(|k| *k != key).collect());
+        if others.iter().any(|k| is_compressed(k.format)) {
+            0
+        } else if others.iter().any(|k| depth_feed_format(k).is_some()) {
+            1
+        } else if self.map.get(key).is_some_and(|i| self.owned.find_overlap(key.base, i.span, |k| k != *key).is_some()) {
+            2
+        } else {
+            3
+        }
     }
 
     /// Why a held binding of `key` for writing cannot leave its mark for the commit (0: it can):

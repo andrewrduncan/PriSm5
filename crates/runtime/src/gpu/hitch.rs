@@ -481,6 +481,9 @@ pub fn flip(n: u64, us: u64) {
     s.pending.push_back(Pending { n, start: prev, end: us, median, hitch });
     take_pending(&mut s);
     let tex = super::images::flip_steps_line(hitch);
+    if let Some(h) = super::images::flip_holds_line(d >= 80_000) {
+        crate::info!("hitch holds: flip {n} ({:.1} ms): {h}", d as f64 / 1e3);
+    }
     if !hitch {
         return;
     }
