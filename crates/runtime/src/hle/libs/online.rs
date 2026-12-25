@@ -236,7 +236,7 @@ sysv! {
                 crate::info!("MsgDialog mode {mode}");
             }
         }
-        super::absent::MSG_DIALOG.set(DIALOG_FINISHED)
+        crate::hle::libs::absent::MSG_DIALOG.set(DIALOG_FINISHED)
     }
     fn sceNpProfileDialogGetResult(result: *mut u8) -> i32 {
         if !result.is_null() { std::ptr::write_bytes(result, 0, 4); }
@@ -411,9 +411,9 @@ fixed! {
     sceSslTerm => 0,
     // Dialogs
     sceCommonDialogInitialize => 0,
-    sceMsgDialogInitialize => super::absent::MSG_DIALOG.set(1),
+    sceMsgDialogInitialize => crate::hle::libs::absent::MSG_DIALOG.set(1),
     sceMsgDialogUpdateStatus => DIALOG_FINISHED,
-    sceMsgDialogTerminate => super::absent::MSG_DIALOG.set(0),
+    sceMsgDialogTerminate => crate::hle::libs::absent::MSG_DIALOG.set(0),
     sceNpProfileDialogInitialize => 0,
     sceNpProfileDialogOpen => 0,
     sceNpProfileDialogUpdateStatus => DIALOG_FINISHED,
