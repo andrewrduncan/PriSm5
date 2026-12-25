@@ -697,6 +697,18 @@ pub struct GuestMemory<H: GuestMemoryHooks> {
     observer_seq: u64,
     section_spans: std::sync::OnceLock<[SectionSpans; 2]>,
     building_section_spans: parking_lot::Mutex<()>,
+    /// The range of a change made of several (`one_change`), and whether a part covering it has
+    /// moved the generation yet.
+    one_change: Option<(u64, u64)>,
+    one_bumped: std::sync::atomic::AtomicBool,
+}
+
+/// Whether a part [start, end) of a change makes a generation of its own: unless it lies inside
+/// `one`, the range of the change it is part of (`GuestMemory::one_change`), after a part covering
+/// all of it moved the generation at its own place (`bumped`), and makes nothing readable
+/// (`adds`: a reader could keep "not readable" under that generation).
+fn own_generation(one: Option<(u64, u64)>, bumped: bool, start: u64, end: u64, adds: bool) -> bool {
+    adds || !bumped || !one.is_some_and(|(s, e)| s <= start && end <= e)
 }
 
 impl<H: GuestMemoryHooks> GuestMemory<H> {
@@ -708,7 +720,41 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
             observer_seq: 0,
             section_spans: std::sync::OnceLock::new(),
             building_section_spans: parking_lot::Mutex::new(()),
+            one_change: None,
+            one_bumped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Notes a change of [start, end) that takes readability away or keeps it: a new generation,
+    /// unless it is a later part of a `one_change`.
+    fn bump(&self, start: u64, end: u64) {
+        self.bump_part(start, end, false);
+    }
+
+    /// `bump`; `adds`: the change may make pages readable (always a generation of its own).
+    fn bump_part(&self, start: u64, end: u64, adds: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if own_generation(self.one_change, self.one_bumped.load(Relaxed), start, end, adds) {
+            bump_with_observer(self.hooks.observer(), start, end);
+            if self.one_change == Some((start, end)) {
+                self.one_bumped.store(true, Relaxed);
+            }
+        }
+    }
+
+    /// Runs `f`, a change of [start, end) made of several (an unmap and a map of one command), as
+    /// one change. The first part covering the whole range moves the generation at its own place
+    /// (an unmap after its `rg_clear`: `rg_readable` and `MAP_GEN` are read without the lock, so a
+    /// generation moved before would let a reader keep "readable" under it); the parts inside the
+    /// range after it make none, unless they make pages readable. (Every part used to be a change
+    /// of its own: two of the 256 kept for the caches' `touched_since` per AMM unmap.)
+    pub fn one_change<R>(&mut self, start: u64, end: u64, f: impl FnOnce(&mut Self) -> R) -> R {
+        use std::sync::atomic::Ordering::Relaxed;
+        let outer = (self.one_change.replace((start, end)), self.one_bumped.swap(false, Relaxed));
+        let r = f(self);
+        self.one_change = outer.0;
+        self.one_bumped.store(outer.1, Relaxed);
+        r
     }
 
     pub fn observer_sequence(&self) -> u64 { self.observer_seq }
@@ -865,7 +911,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         self.hooks.trace_map("unmap", start, end, format_args!(""));
         self.hooks.note_unmap(&self.table, "unmap", start, end);
         crate::readability::rg_clear(start, end);
-        bump_with_observer(self.hooks.observer(), start, end);
+        self.bump(start, end);
         self.split_at(start, why);
         self.split_at(end, why);
         // (A window the host kept stays in the map whatever is unmapped over it: without its entry
@@ -920,7 +966,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         self.rg_update(addr, addr + size);
         let v = self.table.vmas.get(&addr).expect("mapping just inserted");
         self.hooks.observer().mapped(observer_map_event(&mut self.observer_seq, &self.hooks, v));
-        bump_with_observer(self.hooks.observer(), addr, addr + size);
+        self.bump_part(addr, addr + size, kind != VmaKind::Reserved && prot != 0);
         self.hooks.trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)
     }
@@ -936,7 +982,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
         // Before the pages change too: a bulk reader that checked the table
         // before taking `GUEST_READERS` sees the generation move
         // (`table_view_held`).
-        bump_with_observer(self.hooks.observer(), start, end);
+        self.bump(start, end);
         let keys: Vec<u64> = self.vmas.range(start..end).map(|(k, _)| *k).collect();
         for k in keys {
             let v = self.table.vmas.get_mut(&k).unwrap();
@@ -950,7 +996,7 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
             self.hooks.observer().protected(observer_map_event(&mut self.observer_seq, &self.hooks, v), old_prot);
         }
         self.rg_update(start, end);
-        bump_with_observer(self.hooks.observer(), start, end);
+        self.bump_part(start, end, prot & 7 != 0);
         Ok(())
     }
 
@@ -1756,4 +1802,17 @@ mod section_span_tests {
         assert!(spans.unique(0x2c0, 0x300, 0x12c0));
         assert!(spans.unique(0x130, 0x140, 0x1130));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_later_part_of_one_change_makes_no_generation() {
+    let one = Some((0x1000, 0x3000));
+    assert!(own_generation(None, true, 0x1000, 0x2000, false), "no one_change");
+    assert!(own_generation(one, false, 0x1000, 0x3000, false), "the first part: at its own place");
+    assert!(!own_generation(one, true, 0x1000, 0x3000, false));
+    assert!(!own_generation(one, true, 0x1000, 0x2000, false));
+    assert!(own_generation(one, true, 0x1000, 0x3000, true), "making pages readable");
+    assert!(own_generation(one, true, 0x0, 0x2000, false), "reaching below: a change of its own");
+    assert!(own_generation(one, true, 0x2000, 0x4000, false), "reaching above");
 }

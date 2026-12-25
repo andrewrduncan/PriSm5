@@ -1220,8 +1220,11 @@ fn amm_unmap_locked(a: &mut Amm, m: &mut mem::MemState, va: u64, size: u64, prt:
     history::note(if prt { "unmap to PRT" } else { "unmap" }, va, size, 0);
     let pages = owned_take(a, va, size);
     release_pages(a, m, pages);
-    m.unmap_range(va, va + size);
-    let r = m.map(va, size, VmaKind::Reserved, 0, 0, 0, if prt { "amm-prt" } else { "amm" });
+    // (Unmapped and reserved again: one change, one generation.)
+    let r = m.one_change(va, va + size, |m| {
+        m.unmap_range(va, va + size);
+        m.map(va, size, VmaKind::Reserved, 0, 0, 0, if prt { "amm-prt" } else { "amm" })
+    });
     r.map(|_| ()).map_err(|e| {
         crate::warn!("amm: unmap {va:#x}+{size:#x}: re-reserving failed: {e:?}");
         ENOMEM
@@ -1519,8 +1522,10 @@ mod amm_record_tests {
             assert_eq!(m.find(va).unwrap().kind, VmaKind::Direct);
             assert_eq!(a.owned.get(&va).unwrap().1, PAGE);
         }
+        let g0 = mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         amm_unmap(&mut a, va, PAGE, true).unwrap();
         let mut m = MEM.lock();
+        assert_eq!(mem::MAP_GEN.load(std::sync::atomic::Ordering::SeqCst), g0 + 1, "unmapped and reserved again: one generation");
         assert!(prt_unbacked(&m, va, PAGE));
         m.unmap_range(va, va + PAGE);
     }
