@@ -2826,6 +2826,20 @@ fn a_missed_page_says_why_it_cannot_be_imported() {
     assert_eq!(missed_unusable(VmaKind::Direct, 0x33), None);
 }
 
+/// Whether front end 2 placed a range outside the span (in slots, chunk table step 3): its window is
+/// imported as well, for the guest page table, and a parallel chunk notes the read.
+fn outside_span_placed(placed: bool, in_span: bool) -> bool {
+    placed && !in_span
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_placement_keeps_its_window_for_the_page_table() {
+    assert!(outside_span_placed(true, false));
+    assert!(!outside_span_placed(true, true), "the span's pages are flagged into the mirror instead");
+    assert!(!outside_span_placed(false, false));
+}
+
 /// Imports the guest memory around `a` (a page shaders read through the guest page table
 /// without a mapping, `pagetable::page_in_misses`), so that later commands find it mapped:
 /// the 2 MiB block around it, within what the title has mapped. Also the bytes imported.
@@ -21459,8 +21473,14 @@ impl Exec {
         let r = self.fe2_place_now(base, size, written);
         // (A parallel chunk's reads from slots, whoever placed them (bindings, indirect arguments,
         // copies' sources, clears' samples, memos): checked at its turn, `chunk_slot_reads`.)
-        if r.is_some() && self.deferred && !self.held && !super::fe2::in_span(base, size) {
-            self.chunk_slot_reads.push((base, size));
+        if outside_span_placed(r.is_some(), super::fe2::in_span(base, size)) {
+            if self.deferred && !self.held {
+                self.chunk_slot_reads.push((base, size));
+            }
+            // (Outside the span the guest page table finds memory only where a window is imported:
+            // programs that read the slot's memory at computed addresses read it there, as without
+            // slots. A start had a menu's players vanish without it.)
+            let _ = span(base, size);
         }
         r
     }
