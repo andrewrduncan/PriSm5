@@ -1774,7 +1774,8 @@ pub fn place_of(a: u64) -> Option<u64> {
 // to a slot, given on the chunk's first read-only placement (`slot_range`) and kept for the
 // session. Only for READ-only bindings: a chunk anyone writes (a written binding, the command
 // processor, a program storing where no binding lists) is thrown out and read the old way again.
-// `DS_SLOTS_GIB` (default 0: off) sets how many; 64 KiB pages are bound only on use.
+// `DS_SLOTS_GIB` sets how many (unset: by the card, `slots_wanted`); 64 KiB pages are bound only
+// on use.
 
 /// A slot's size (fe2's chunk).
 pub const SLOT_SHIFT: u32 = 26;

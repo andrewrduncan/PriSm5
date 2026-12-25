@@ -1711,11 +1711,6 @@ pub fn high_addresses() -> bool {
     HIGH_ADDRESSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether the runtime may flag pages [`PT_IN_MIRROR`] (its front end 2's mirror holds them
-/// current). Off, guest loads take the page's own address and stores go there alone: no load of
-/// the mirror's address, no select and no second store per access (macOS, where front end 2 is
-/// off: those cost Demon's Souls ~4 ms a frame, 2026-12-18). On by default; the runtime sets it
-/// once, before translating.
 /// Diagnosis: programs count their lookups through the page table by 64 MiB chunk of guest memory
 /// ([`PT_CHUNK_READS`]): what of them a runtime's own placement of such memory would serve.
 static PT_COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1726,6 +1721,11 @@ pub fn pt_count() -> bool {
     PT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the runtime may flag pages [`PT_IN_MIRROR`] (its front end 2's mirror holds them
+/// current). Off, guest loads take the page's own address and stores go there alone: no load of
+/// the mirror's address, no select and no second store per access (macOS, where front end 2 is
+/// off: those cost Demon's Souls ~4 ms a frame, 2026-12-18). On by default; the runtime sets it
+/// once, before translating.
 static MIRROR_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn set_mirror_pages(on: bool) {
     MIRROR_PAGES.store(on, std::sync::atomic::Ordering::Relaxed);
