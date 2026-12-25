@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 268] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -319,6 +319,7 @@ pub mod tune {
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_mib_back", env: "DS_SLOT_MIB_BACK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -590,6 +591,16 @@ pub mod tune {
     #[inline]
     pub fn slot_mib_back() -> u64 {
         get(SLOT_MIB_BACK)
+    }
+
+    /// Fast clears whose metadata lies outside front end 2's span (no store counted there) are
+    /// decided in the command stream from the metadata's words in the guest memory's own import, as
+    /// without front end 2 (`images::gated_clears`, `exec::clear_on_gpu`); 0: read back on the CPU
+    /// after a drain of the executor's own batches, as before; 2: as 1, and each such decision is
+    /// compared with the CPU's from the words read back after a drain (`exec::CLEAR_CHECK`).
+    #[inline]
+    pub fn clear_outside() -> u64 {
+        get(CLEAR_OUTSIDE)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -889,6 +900,7 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
     const SLOT_MIB_BACK: usize = 266;
+    const CLEAR_OUTSIDE: usize = 267;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1512,6 +1524,7 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[SLOT_MIB_BACK].name, "slot_mib_back");
+        assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
     }
 
     #[cfg(test)]
