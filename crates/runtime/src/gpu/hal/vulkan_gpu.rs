@@ -652,6 +652,18 @@ impl GpuBackend for Vulkan {
     fn image_memory_ahead(full: bool) {
         crate::gpu::slab::nearly_full(full)
     }
+    fn image_slab(mem: &Self::ImageMemory) -> Option<u32> {
+        mem.slab()
+    }
+    fn slab_worth_emptying() -> bool {
+        crate::gpu::slab::worth_emptying()
+    }
+    fn empty_a_slab(movable: &std::collections::HashMap<u32, u64>) -> Option<u32> {
+        crate::gpu::slab::empty_one(movable)
+    }
+    fn slab_stays(slab: u32) {
+        crate::gpu::slab::stays(slab)
+    }
     fn trim_image_memory(excess: u64) {
         crate::gpu::slab::trim_kept(excess)
     }

@@ -94,6 +94,9 @@ pub enum GuestImageUse {
     Storage,
     /// To leave video memory: made in system memory or not at all, also where a slab has room.
     MovedOut,
+    /// A texture that changes its place in video memory: made in free room the slabs have, or not
+    /// at all.
+    Moved,
 }
 
 /// An image: always optimally tiled and single-sampled.

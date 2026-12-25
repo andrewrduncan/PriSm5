@@ -1116,7 +1116,11 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
         // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
         // its VkImage behind, and while memory was out every draw sampling a texture not made
         // yet failed again.)
-        let mem = if purpose == super::GuestImageUse::MovedOut { crate::gpu::slab::system_only(req) } else { crate::gpu::slab::alloc(req, requires, prefers, system_first) };
+        let mem = match purpose {
+            super::GuestImageUse::MovedOut => crate::gpu::slab::system_only(req),
+            super::GuestImageUse::Moved => crate::gpu::slab::free_room_only(req),
+            _ => crate::gpu::slab::alloc(req, requires, prefers, system_first, purpose == super::GuestImageUse::Texture),
+        };
         let mem = match mem {
             Ok(m) => m,
             Err(e) => {

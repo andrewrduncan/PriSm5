@@ -4521,6 +4521,18 @@ pub(crate) fn buried_images() -> usize {
     IMAGE_GRAVE.lock().len()
 }
 
+/// A number for now: a batch open at this moment, of any executor, began before it
+/// (`none_open_since`).
+pub(crate) fn batches_now() -> u64 {
+    SPAN_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Whether every batch open when `batches_now` gave `n` has been submitted since.
+pub(crate) fn none_open_since(n: u64) -> bool {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    oldest_open_gen() >= n
+}
+
 /// Whether no executor has a batch open or closed and not submitted, asked as
 /// `no_batch_names_images` is, for an image no submitted batch still in flight uses.
 pub(crate) fn no_batch_open() -> bool {

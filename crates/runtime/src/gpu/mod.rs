@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 244] = [
+    static ALL: [Tunable; 245] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -296,6 +296,7 @@ pub mod tune {
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "textures_back", env: "DS_TEXTURES_BACK", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "empty_slabs", env: "DS_EMPTY_SLABS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -821,6 +822,7 @@ pub mod tune {
     const STORE_ARRAYS: usize = 241;
     const RUN_MULTI_START: usize = 242;
     const TEXTURES_BACK: usize = 243;
+    const EMPTY_SLABS: usize = 244;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -935,6 +937,14 @@ pub mod tune {
     #[inline]
     pub fn textures_back() -> u64 {
         get(TEXTURES_BACK)
+    }
+
+    /// Half-empty slabs of image memory are emptied and given back to the driver, whatever the
+    /// budget says (`Images::empty_slabs`), and images the GPU writes, which cannot be moved so,
+    /// get slabs apart from the textures'. 0, until measured: a slab stays while anything is in it.
+    #[inline]
+    pub fn empty_slabs() -> bool {
+        get(EMPTY_SLABS) != 0
     }
 
     /// Under video-memory pressure textures go after the short age whether or not system memory
@@ -1245,6 +1255,7 @@ pub mod tune {
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
+        assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
     }
 
     #[cfg(test)]
