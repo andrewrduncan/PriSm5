@@ -19,6 +19,7 @@ pub mod cp;
 pub mod front;
 pub mod ircheck;
 pub mod labelhold;
+pub(crate) mod maypromise;
 pub mod pace;
 pub mod desc;
 pub mod emucheck;
@@ -43,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 266] = [
+    static ALL: [Tunable; 267] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -318,6 +319,7 @@ pub mod tune {
         Tunable { name: "pick_base", env: "DS_PICK_BASE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "may_promise", env: "DS_MAY_PROMISE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -879,6 +881,17 @@ pub mod tune {
     const PICK_BASE: usize = 263;
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
+    const MAY_PROMISE: usize = 266;
+
+    /// A command processor whose label wait another queue's batch satisfies, recorded and not
+    /// yet submitted, goes on recording instead of having that batch sent at once; the promise
+    /// settles before its own submission, a CP effect or a CPU read of that batch's writes
+    /// (`gpu::maypromise`, native-session/MAY-PROMISE.md). 0 until a pair shows it. Read at
+    /// each wait (set before the start).
+    #[inline]
+    pub fn may_promise() -> bool {
+        get(MAY_PROMISE) != 0
+    }
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1501,6 +1514,7 @@ pub mod tune {
         assert_eq!(ALL[PICK_BASE].name, "pick_base");
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
+        assert_eq!(ALL[MAY_PROMISE].name, "may_promise");
     }
 
     #[cfg(test)]
@@ -4895,6 +4909,9 @@ pub fn status_ex(with_stacks: bool) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    if tune::may_promise() {
+        s.push_str(&format!("    {}\n", maypromise::status()));
+    }
     if cp::mdi_probe_on() {
         let [n, same, differ, records, empty] = cp::MDI_PROBE.each_ref().map(|x| x.load(Ordering::Relaxed));
         s.push_str(&format!("    multi-draw probe: {n} packets, records binding the same descriptors in {same}, different in {differ}; {records} records, {empty} with no vertices or instances (from flip {}, DS_MDI_PROBE_FROM); the differing by their programs: {}\n", cp::mdi_probe_from(), cp::mdi_probe_programs()));

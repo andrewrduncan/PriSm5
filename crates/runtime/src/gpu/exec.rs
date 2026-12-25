@@ -12932,7 +12932,27 @@ fn cp_write_of(seq: u64) -> String {
 /// writes and deferred CP writes): a queue that passed a label wait on a
 /// promise (`Cp::wait`) runs ahead of the batch writing the label and must
 /// not read on the CPU what such batches write.
-static INFLIGHT: RangeLog = RangeLog::new(&INFLIGHT_SPAN);
+static INFLIGHT: Inflight = Inflight(RangeLog::new(&INFLIGHT_SPAN));
+
+/// `INFLIGHT`, whose every question before a CPU read first settles a promise of the asking
+/// command processor whose writer has recorded writes there not yet submitted
+/// (`maypromise::before_read`): the answer is then the one a blocking wait would have left.
+struct Inflight(RangeLog);
+
+impl std::ops::Deref for Inflight {
+    type Target = RangeLog;
+    fn deref(&self) -> &RangeLog {
+        &self.0
+    }
+}
+
+impl Inflight {
+    #[inline]
+    fn latest(&self, reads: &[(u64, u64)]) -> Option<u64> {
+        super::maypromise::before_read(reads);
+        self.0.latest(reads)
+    }
+}
 /// Batch-start copies refused because another queue's unfinished batch writes their range
 /// (`Exec::pre_copy`).
 pub static PRE_INFLIGHT_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -12951,7 +12971,7 @@ pub static PRE_OPEN_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// The bindings of a frame ask some ten thousand times and nearly always hear no: that answer comes
 /// from one table of counts (`OPEN_PAGES`), without a lock; the executors' lists are read after it.
 #[derive(Default)]
-struct OpenWrites(Mutex<OpenRanges>);
+pub(super) struct OpenWrites(Mutex<OpenRanges>);
 
 #[derive(Default)]
 struct OpenRanges {
@@ -13010,6 +13030,11 @@ impl OpenPages {
 }
 
 impl OpenWrites {
+    /// Whether any of `reads` overlaps these writes (`maypromise::before_read`).
+    pub(super) fn overlaps_any(&self, reads: &[(u64, u64)]) -> bool {
+        self.0.lock().ranges.overlaps_any(reads)
+    }
+
     /// One more executor's, asked by all until it is dropped.
     fn listed() -> std::sync::Arc<OpenWrites> {
         let o = std::sync::Arc::new(OpenWrites::default());
@@ -13019,7 +13044,7 @@ impl OpenWrites {
         o
     }
 
-    fn add(&self, a: u64, n: u64) {
+    pub(super) fn add(&self, a: u64, n: u64) {
         if n == 0 {
             return;
         }
@@ -21074,6 +21099,8 @@ impl Exec {
     pub(super) fn last_submitted(&self) -> u64 { self.last_seq }
 
     pub fn submit_for(&mut self, why: &'static str) {
+        // (A promise of this command processor's first: its batch follows the writer's.)
+        self.settle_promises(super::maypromise::Why::Submit);
         self.label_close();
         if !self.recording {
             return;
@@ -21460,6 +21487,9 @@ impl Exec {
         }
         if let Some(m) = UNSUBMITTED_LABELS.lock().as_mut() {
             m.retain(|_, f| !std::sync::Arc::ptr_eq(f, &self.submit_request));
+        }
+        if super::tune::may_promise() {
+            super::maypromise::writer_submitted(&self.submit_request, seq);
         }
         self.submit_request.store(false, Ordering::SeqCst);
         self.fixes_queued();
@@ -25656,6 +25686,8 @@ impl Exec {
 
     /// `after_gpu`; `raise`: `f` only raises an interrupt (`raise_after_gpu`).
     fn act_after_gpu(&mut self, f: Action, write: Option<(u64, u64)>, ordered: bool, raise: bool) -> Option<u64> {
+        // (An effect follows the awaited work: a promise of this command processor's first.)
+        self.settle_promises(super::maypromise::Why::Effect);
         self.write_late_labels();
         // (A CPU action's target is never held: released first, and not held
         // again; the completion thread must never wait on a held page.)
@@ -25778,6 +25810,30 @@ impl Exec {
     /// label wait passed on a value that batch will write): later batches
     /// follow it on the device queue, CP writes are deferred behind it.
     /// `by_cpu`: the CPU writes that value after the batch completed.
+    /// Settles this command processor's promises (`maypromise`) and orders what it records from
+    /// now on after their writers' batches, as a wait passed on their promises would.
+    pub(super) fn settle_promises(&mut self, why: super::maypromise::Why) {
+        if super::maypromise::active() {
+            super::maypromise::settle(why);
+        }
+        for seq in super::maypromise::take_deps() {
+            self.depend_on(seq, false);
+        }
+    }
+
+    /// Orders what this executor records from now on after the batches of promises settled
+    /// meanwhile (`maypromise::before_read`).
+    pub(super) fn promise_deps(&mut self) {
+        for seq in super::maypromise::take_deps() {
+            self.depend_on(seq, false);
+        }
+    }
+
+    /// The executor's submit request (`maypromise`: a waiter's own, by which it is known).
+    pub(super) fn submit_request(&self) -> &std::sync::Arc<std::sync::atomic::AtomicBool> {
+        &self.submit_request
+    }
+
     pub fn depend_on(&mut self, seq: u64, by_cpu: bool) {
         // (Batches up to `seq` whose write-backs without an import the CPU has not stored yet:
         // their stores come with their CPU effects.)
@@ -27067,6 +27123,10 @@ impl Exec {
             // and submits. A parallel worker's batch goes at its turn.)
             if !(self.deferred && (!self.held || self.par_worker)) {
                 UNSUBMITTED_LABELS.lock().get_or_insert_with(HashMap::new).insert(a & !7, self.submit_request.clone());
+                // (A plain recording batch's: another queue may go on past a wait for it.)
+                if super::tune::may_promise() && !self.deferred && !self.held {
+                    super::maypromise::note_writer(a, v, n, &self.submit_request, &self.open_writes);
+                }
                 // Another queue already blocks on it: submit at the next packet.
                 if super::tune::label_early() && super::cp::waited_now_for(a, v, n) {
                     self.submit_request.store(true, Ordering::SeqCst);
@@ -28746,6 +28806,11 @@ impl Exec {
                 // (Deferred recording: `submit_specs` plays the lists.)
                 Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, pre_reads, awaited: false, xwait: 0, cpu_wait, name })
             });
+            // (Its label writes are noted only outside held and parallel recording: none comes
+            // this way. Should one, the waiters it holds settle on this number.)
+            if super::tune::may_promise() {
+                super::maypromise::writer_submitted(&self.submit_request, seq);
+            }
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
             }

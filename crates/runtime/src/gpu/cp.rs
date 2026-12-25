@@ -3147,6 +3147,7 @@ fn label_history(addr: u64, max: usize) -> String {
             b'K' => format!("wait ref {:#x}: passed, its counter moved on past it (value now {:#x})", e.reference, e.value),
             b'V' => format!("changed to {:#x}, seen by the label sampler (no CP wrote it: the CPU or shader work)", e.value),
             b'Q' => format!("a wait for {:#x} latched by the label sampler (value {:#x})", e.reference, e.value),
+            b'Y' => format!("wait ref {:#x}: gone past on an unsubmitted batch's write, may_promise (value now {:#x})", e.reference, e.value),
             _ => format!("wait ref {:#x}: satisfied (value {:#x})", e.reference, e.value),
         };
         out.push_str(&format!("\n    {:>10.3} ms {} {what} (packet {:#x})", e.us as f64 / 1000.0, e.queue, e.packet));
@@ -7542,6 +7543,14 @@ impl Cp {
     /// the draws after the first then find nothing pending.
     #[track_caller]
     fn sync_reads(&mut self, reads: &[(u64, u64)]) -> bool {
+        // (A promise whose writer recorded writes here settles first: what follows sees the
+        // writer's batch submitted, as after a blocking wait.)
+        if super::maypromise::active() {
+            super::maypromise::before_read(reads);
+            if let Some(e) = self.exec.as_mut() {
+                e.promise_deps();
+            }
+        }
         // Past a label wait, a read that dropped a stretch on this label
         // before: the stretch stops before it (the packet runs again once
         // the label passed), keeping what it recorded.
@@ -8313,6 +8322,8 @@ impl Cp {
     /// render backend, bit 63 valid); BOOL64 / BOOL32: a value in memory.
     fn pred_value(&self) -> Option<(bool, String)> {
         let pr = self.pred?;
+        // (A read on the CPU: a promise whose writer recorded writes there settles first.)
+        super::maypromise::before_read(&[(pr.addr, 16 * 16)]);
         let (visible, what) = match pr.op {
             // (Not from memory: its counters may still be on their way there, `zpass_dump`.)
             1 => (true, "zpass: every query reads visible".into()),
@@ -10596,6 +10607,18 @@ impl Cp {
         }
         if let Some(why) = self.past_wait_not(a) {
             note_why(&PAST_WAIT_NOT, why);
+        }
+        // Another queue's batch, recorded and not yet submitted, satisfies it: recording goes on
+        // and the promise settles later (`tune may_promise`, `maypromise`).
+        if super::tune::may_promise() {
+            let free = !self.settling && self.held.is_none() && self.past.is_none() && self.past_wait.is_none() && self.par.is_none() && !super::capture::capturing();
+            if let Some(own) = self.exec.as_ref().map(|e| e.submit_request().clone()) {
+                if super::maypromise::try_promise(&own, free, a, wide, func, mask, reference).is_ok() {
+                    self.last_wait_kind = b'Y';
+                    label_event(&self.name, b'Y', a, v0, reference, at);
+                    return Flow::Next;
+                }
+            }
         }
         label_event(&self.name, b'S', a, v0, reference, at);
         super::labelhold::blocked(&self.name, at, a);
