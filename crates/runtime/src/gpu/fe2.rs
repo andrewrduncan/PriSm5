@@ -62,7 +62,9 @@ const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
 pub const WORDS: usize = CHUNK_PAGES / 64;
 /// Chunks by place in the mirror (chunk table, step 2), and behind them one that never holds a
 /// chunk: where an address the mirror does not hold counts (`chunk_no`).
-const CHUNKS: usize = (super::resident::PLACES >> CHUNK_SHIFT) as usize + 1;
+/// (The span's places, the block's tail behind them (zero page, page table: under 2 GiB), and the
+/// most slots that may follow (chunk table step 3); the last entry is `NO_CHUNK`.)
+const CHUNKS: usize = ((super::resident::PLACES + (2 << 30)) >> CHUNK_SHIFT) as usize + super::resident::SLOTS_MAX + 1;
 const NO_CHUNK: usize = CHUNKS - 1;
 // (A chunk's places follow on as its addresses do, in both layouts: the small block's areas and
 // the distance they move by are whole chunks, so `idx` and a chunk's guest base agree.)

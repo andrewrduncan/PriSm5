@@ -2075,6 +2075,15 @@ fn slots_are_given_kept_and_thrown_out() {
     assert!(place_of(h).is_none());
 }
 
+/// fe2's chunk table reaches past the most slots behind the block, in either layout (a start
+/// once had none: "the chunk table ends before them").
+#[test]
+fn the_chunk_table_covers_every_slot() {
+    let (end, first) = with_slots(super::block::bytes(), SLOTS_MAX as u32);
+    assert!(first >= super::block::bytes() && (((end >> SLOT_SHIFT) as usize) < super::fe2::MIRROR_CHUNKS));
+    assert!(((first >> SLOT_SHIFT) as usize + SLOTS_MAX) < super::fe2::MIRROR_CHUNKS);
+}
+
 #[test]
 fn slots_go_behind_the_block_whole() {
     assert_eq!(with_slots(5 << 20, 0), (5 << 20, u64::MAX));
