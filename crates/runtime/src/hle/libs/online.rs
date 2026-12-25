@@ -10,6 +10,17 @@ pub const NP_ERROR_SIGNED_OUT: u32 = 0x8055_0006;
 const NET_ERROR_ENETDOWN: u32 = 0x8041_0132;
 const NET_ERROR_EBADF: u32 = 0x8041_0109;
 const NETCTL_ERROR_NOT_CONNECTED: u32 = 0x8041_2108;
+/// SCE_NET_CTL_ERROR_NOT_AVAIL (name from memory, not from a Sony header): the asked information
+/// does not exist now. A title (2026-12-25) takes exactly this answer for the IP address when it
+/// plays locally and goes on with 127.0.0.1; any other error there ends it ('DEV ERROR').
+const NETCTL_ERROR_NOT_AVAIL: u32 = 0x8041_2109;
+
+/// `sceNetCtlGetInfo`'s answer offline for information code `code`: what only a connection gives
+/// (IP address 14, netmask 15, default route 16, primary and secondary DNS 17, 18) is not
+/// available; the rest stays "not connected", as before.
+fn netctl_info_answer(code: i32) -> u32 {
+    if (14..=18).contains(&code) { NETCTL_ERROR_NOT_AVAIL } else { NETCTL_ERROR_NOT_CONNECTED }
+}
 const HTTP_ERROR_NETWORK: u32 = 0x8043_1063;
 const DIALOG_FINISHED: i32 = 3;
 
@@ -182,6 +193,16 @@ sysv! {
     fn sceNetCtlGetState(state: *mut i32) -> i32 {
         if !state.is_null() { *state = 0; } // DISCONNECTED
         0
+    }
+    fn sceNetCtlGetInfo(code: i32, info: *mut u8) -> i32 {
+        let r = netctl_info_answer(code);
+        static SAID: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        let mut g = SAID.lock().unwrap();
+        if (0..64).contains(&code) && *g >> code & 1 == 0 {
+            *g |= 1 << code;
+            crate::info!("sceNetCtlGetInfo({code}) -> {r:#x} (offline)");
+        }
+        r as i32
     }
     fn sceNetCtlRegisterCallback(f: u64, arg: u64, cid: *mut i32) -> i32 {
         if !cid.is_null() { *cid = next_id(); }
@@ -372,7 +393,6 @@ fixed! {
     // NetCtl
     sceNetCtlInit => 0,
     sceNetCtlTerm => 0,
-    sceNetCtlGetInfo => NETCTL_ERROR_NOT_CONNECTED,
     sceNetCtlGetNatInfo => NETCTL_ERROR_NOT_CONNECTED,
     sceNetCtlCheckCallback => 0,
     sceNetCtlUnregisterCallback => 0,
@@ -646,6 +666,13 @@ sysv! {
         crate::hle::write_cstr(out, 0x50, "NP");
         0
     }
+}
+
+#[cfg(test)]
+#[test]
+fn offline_the_address_is_not_available_and_the_rest_not_connected() {
+    assert_eq!((netctl_info_answer(14), netctl_info_answer(16), netctl_info_answer(18)), (0x8041_2109, 0x8041_2109, 0x8041_2109));
+    assert_eq!((netctl_info_answer(2), netctl_info_answer(4), netctl_info_answer(19)), (0x8041_2108, 0x8041_2108, 0x8041_2108));
 }
 
 #[cfg(test)]
