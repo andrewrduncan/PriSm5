@@ -87,8 +87,18 @@ pub static ASYNC_GFX: Setting = Setting {
     systems: &["windows", "linux"],
 };
 
+/// After an update, the shaders the game used before are made again ahead (`old_list_ahead`).
+pub static OLD_LIST_AHEAD: Setting = Setting {
+    id: "old_list_ahead",
+    name: "Shaders after an update",
+    about: "Remakes the shaders used before an update in the background, so play stalls less afterwards.",
+    choices: &[Choice { key: "1", label: "Remake ahead" }, Choice { key: "0", label: "When first used" }],
+    automatic: "1",
+    systems: &["windows", "linux"],
+};
+
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &OLD_LIST_AHEAD];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {
