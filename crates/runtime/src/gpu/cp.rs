@@ -3869,7 +3869,7 @@ impl Cp {
         let mut commands = 0u64;
         let mut last = crate::hostarch::cycles();
         self.chunk_dearest = None;
-        let mut clocks = (self.chunk_costs.is_some() && super::exec::profiling()).then(super::par::Clocks::start);
+        let mut clocks = (self.chunk_costs.is_some() && super::exec::laps()).then(super::par::Clocks::start);
         while cur < to {
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
