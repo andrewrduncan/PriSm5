@@ -249,6 +249,8 @@ fn numeric(v: &Val) -> (i64, u64, f64) {
 sysv! {
     // ---- Value
     fn json_value_ctor(this: u64) { with(|s| s.construct(this, Val::Null, true)) }
+    /// `Value(ValueType)`: an empty value of the type (null, false, 0, "", [], {}).
+    fn json_value_ctor_type(this: u64, t: u32) { with(|s| s.construct(this, Val::of_type(t), true)) }
     fn json_value_ctor_bool(this: u64, b: u32) { with(|s| s.construct(this, Val::Bool(b as u8 != 0), true)) }
     fn json_value_ctor_long(this: u64, v: i64) { with(|s| s.construct(this, Val::Int(v), true)) }
     fn json_value_ctor_ulong(this: u64, v: u64) { with(|s| s.construct(this, Val::UInt(v), true)) }
@@ -288,6 +290,25 @@ sysv! {
         with(|s| {
             let it = s.iter(this, false) | (i & 0xffff_ffff);
             match s.at(it) { Some((_, v)) if i <= u32::MAX as u64 => s.value_ref(v), _ => s.null_ref() }
+        })
+    }
+    /// `const Value& getValue(size_t) const`: as `operator[](size_t)`, the shared null past the end.
+    fn json_value_get_value_num(this: u64, i: u64) -> u64 { json_value_index_num(this, i) }
+    /// `const Value& getValue(const String& key) const`: the member, or the shared null.
+    fn json_value_get_value_key(this: u64, key: u64) -> u64 {
+        with(|s| {
+            let k = s.bytes(key);
+            match s.id(this).and_then(|id| s.tree.member(id, &k, false)) { Some(m) => s.value_ref(m), None => s.null_ref() }
+        })
+    }
+    /// `Value* referValue(size_t)`: the element at an index, or null when the value is not an
+    /// array or the index is past its end (as `referValue(const String&)`: nothing is added).
+    fn json_value_refer_value_num(this: u64, i: u64) -> u64 {
+        with(|s| {
+            let Some(id) = s.id(this) else { return 0 };
+            if !matches!(s.tree.val(id), Some(Val::Array(_))) || i > u32::MAX as u64 { return 0; }
+            let it = s.iter(this, false) | (i & 0xffff_ffff);
+            match s.at(it) { Some((_, v)) => s.value_ref(v), None => 0 }
         })
     }
     fn json_value_count(this: u64) -> u64 { with(|s| s.id(this).map_or(0, |id| s.tree.count(id) as u64)) }
@@ -387,6 +408,7 @@ sysv! {
     fn json_array_push_back(this: u64, v: u64) -> i32 {
         with(|s| { if let (Some(a), Some(v)) = (s.id(this), s.id(v)) { s.tree.push(a, v); } 0 })
     }
+    fn json_object_size(this: u64) -> u64 { with(|s| s.id(this).map_or(0, |id| s.tree.count(id) as u64)) }
     fn json_array_size(this: u64) -> u64 { with(|s| s.id(this).map_or(0, |id| s.tree.count(id) as u64)) }
     fn json_array_empty(this: u64) -> u32 { with(|s| s.id(this).is_none_or(|id| s.tree.count(id) == 0) as u32) }
     fn json_array_back(this: u64) -> u64 {
@@ -434,6 +456,14 @@ sysv! {
         0
     }
     fn json_initializer_terminate(this: u64) -> i32 { 0 }
+    /// Four more global callback setters of the same shape, `(this, callback, user) -> int`, whose
+    /// names no hash gave (Resident Evil Requiem sets them one after another at its start and
+    /// accepts 0 or 0x80848104 from each). Recorded nowhere: like the null-access callback, the
+    /// library would only call them on a failed access or a parse error.
+    fn json_initializer_set_callback(this: u64, callback: u64, user: u64) -> i32 {
+        crate::debug!("json2: global callback {callback:#x} ({user:#x}) accepted, not called");
+        0
+    }
     /// 00oCq0RwSAY, inferred: `Initializer::setGlobalNullAccessCallback(callback, user)`; the
     /// callback `(ValueType, const Value*, void*) -> const Value&` gives the value null access returns.
     fn json_initializer_set_null_callback(this: u64, callback: u64, user: u64) -> i32 {
@@ -471,6 +501,7 @@ pub fn register(r: &mut Registry) {
         }
     };
     cd("_ZN3sce4Json5ValueC1Ev", json_value_ctor as _);
+    cd("_ZN3sce4Json5ValueC1ENS0_9ValueTypeE", json_value_ctor_type as _);
     cd("_ZN3sce4Json5ValueC1Eb", json_value_ctor_bool as _);
     cd("_ZN3sce4Json5ValueC1El", json_value_ctor_long as _);
     cd("_ZN3sce4Json5ValueC1Em", json_value_ctor_ulong as _);
@@ -521,6 +552,10 @@ pub fn register(r: &mut Registry) {
         ("_ZNK3sce4Json5ValueixEPKc", json_value_index_key as _),
         ("_ZNK3sce4Json5ValueixEm", json_value_index_num as _),
         ("_ZNK3sce4Json5Value5countEv", json_value_count as _),
+        ("_ZNK3sce4Json5Value8getValueEm", json_value_get_value_num as _),
+        ("_ZNK3sce4Json5Value8getValueERKNS0_6StringE", json_value_get_value_key as _),
+        ("_ZN3sce4Json5Value10referValueEm", json_value_refer_value_num as _),
+        ("_ZNK3sce4Json6Object4sizeEv", json_object_size as _),
         ("_ZN3sce4Json5Value10referArrayEv", json_value_refer_array as _),
         ("_ZN3sce4Json5Value11referObjectEv", json_value_refer_object as _),
         ("_ZN3sce4Json5Value10referValueERKNS0_6StringE", json_value_refer_value as _),
@@ -558,6 +593,9 @@ pub fn register(r: &mut Registry) {
     ] {
         r.func(L, name, addr as u64);
     }
+    for nid in ["Xbl-LYVFNEE", "ukQodCmg99s", "bJWBpvGCIJU", "6tTbrt1O1SY"] {
+        r.func_nid(L, nid, &format!("sce::Json global callback setter ({nid}, inferred)"), json_initializer_set_callback as *const () as u64);
+    }
     r.func_nid(L, "00oCq0RwSAY", "sce::Json::Initializer::setGlobalNullAccessCallback (00oCq0RwSAY, inferred)", json_initializer_set_null_callback as *const () as u64);
 }
 
@@ -575,6 +613,37 @@ mod tests {
     unsafe fn text(st: u64) -> String {
         let p = unsafe { json_string_c_str(st) } as *const std::ffi::c_char;
         unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    /// Resident Evil Requiem's imports: a typed constructor, getValue by index and key,
+    /// referValue by index (null past the end or off an array), Object::size.
+    #[test]
+    fn typed_ctor_get_value_refer_by_index_object_size() {
+        unsafe {
+            let t = obj();
+            json_value_ctor_type(t, ty::OBJECT);
+            assert_eq!(json_value_get_type(t), ty::OBJECT);
+            json_value_dtor(t);
+
+            let v = obj();
+            json_value_ctor(v);
+            let src = r#"{"a":[10,20],"k":"x"}"#;
+            assert_eq!(json_parser_parse(v, src.as_ptr(), src.len() as u64), 0);
+            assert_eq!(json_object_size(json_value_get_object(v)), 2);
+            let key = obj();
+            json_string_ctor_cstr(key, c("a").as_ptr() as _);
+            let a = json_value_get_value_key(v, key);
+            assert_eq!(json_value_get_type(a), ty::ARRAY);
+            assert_eq!(*(json_value_get_uinteger(json_value_get_value_num(a, 1)) as *const u64), 20);
+            assert_eq!(json_value_get_type(json_value_get_value_num(a, 5)), ty::NULL);
+            let e = json_value_refer_value_num(a, 0);
+            assert_ne!(e, 0);
+            assert_eq!(*(json_value_get_uinteger(e) as *const u64), 10);
+            assert_eq!(json_value_refer_value_num(a, 2), 0);
+            assert_eq!(json_value_refer_value_num(v, 0), 0);
+            json_string_dtor(key);
+            json_value_dtor(v);
+        }
     }
 
     #[test]
