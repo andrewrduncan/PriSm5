@@ -26,6 +26,7 @@ pub mod rpc;
 ///   convar <name> <value>    one of them set (`title`: the title's own again; tests)
 ///   pslog [vs=]<prog> [draws] buffers of the next draws with that pixel (or vertex) program -> pslog/
 ///   imgseq <base>[,..] <n> [step] those GPU images at each of the next n flips -> imgseq/
+///   pixprobe <ps>:<x>,<y>:<pc>=<reg>,.. registers BEFORE the instruction at pc, at one pixel, per flip
 ///   shot <name>              screenshot of the next presented flip -> <name>.png (the run directory)
 ///   burst <name> <n> [x y w h] [half]  shots of the next n flips, each one (cropped, at half size) -> <name>_NNN.png
 ///   dump                     dump all GPU images at the next flip
@@ -90,7 +91,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "pslog", "imgseq", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "pslog", "imgseq", "pixprobe", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -1005,6 +1006,13 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
                 Ok(())
             }
+            "pixprobe" => {
+                // Diagnosis: `pixprobe <hex ps>:<x>,<y>:<hex pc>=<v<k>|s<k>|scc>[,..]` / `pixprobe
+                // off`: at that pixel of the image drawn, each register's value BEFORE the
+                // instruction at its pc, logged per flip ('pixprobe flip').
+                let rest = line.trim_start().strip_prefix("pixprobe").unwrap_or("").trim();
+                gpu::shaders::set_pixprobe(rest).map(|d| info!("control: pixprobe {d} at flip {flip}"))
+            }
             "imgseq" => {
                 // Diagnosis: `imgseq <base>[,<base>..] <flips> [step]`: those GPU images read at
                 // each of the next flips (every step-th texel and row, default 4) ->
@@ -1029,6 +1037,8 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let a = a.trim_start_matches("vs=");
                 let ps = if a == "off" { Some(0) } else { u64::from_str_radix(a.trim_start_matches("0x"), 16).ok() };
                 let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(400).clamp(1, 100_000);
+                // (A third number: KiB saved of each buffer, default 64.)
+                gpu::capture::set_ps_log_max(parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64));
                 match ps {
                     Some(ps) => {
                         gpu::capture::set_ps_log(ps, n, vs);

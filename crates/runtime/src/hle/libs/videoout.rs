@@ -1196,6 +1196,19 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             }
         }
     }
+    // `pixprobe`: its entries once the GPU work submitted so far is done (the draws of the
+    // flips named beside them; a frame not yet submitted cannot mix in).
+    if let Some((_, pp)) = crate::gpu::shaders::pixprobe_on() {
+        if crate::gpu::present::ready() && crate::gpu::exec::enabled() {
+            crate::gpu::images::with(|im| im.one_shot_empty());
+            let (flips, draws) = crate::gpu::capture::take_pixprobe_flips();
+            if let Some((n, got)) = crate::gpu::pagetable::take_pixprobe() {
+                if n > 0 || draws > 0 {
+                    crate::info!("pixprobe flip {flip}: {}", crate::gpu::shaders::pixprobe_text(&pp, &flips, draws, n, &got));
+                }
+            }
+        }
+    }
     // (A NaN census a shot's collapsed colour channel asked for: `images::picture_channel_check`.)
     if crate::gpu::images::take_nan_census_request() && crate::gpu::present::ready() && crate::gpu::exec::enabled() {
         let lines = crate::gpu::images::with(|im| im.nan_census());

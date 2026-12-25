@@ -45,7 +45,8 @@ pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
 const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
-const FEEDBACK_BYTES: u64 = PT_REGIONS + 4 * REGIONS as u64;
+use rdna::translate::FEEDBACK_BYTES;
+const _: () = assert!(rdna::translate::PT_REGION_COUNT == REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
 
 /// The regions programs were found to read, 64 a word (`note_regions`).
@@ -1013,6 +1014,18 @@ fn no_block_hides_another_ones_missing_page_for_long() {
     // Every slot is one, and a lone table of 64 blocks fills most of them.
     let used: std::collections::BTreeSet<u64> = (0..64).filter_map(|b| miss_slot(table + (b << 16), miss_mix(3))).collect();
     assert!(used.iter().all(|&k| k < PT_MISS_SLOTS) && used.len() > 24, "{}", used.len());
+}
+
+/// The pixel probe's range since the last call (`rdna::translate::PixProbe`): the count of entries
+/// the shaders made (more than `PIXPROBE_SLOTS`: cut off) and the (value, tag) of those written,
+/// in slot order; cleared. Call only when the GPU work that may write them is done.
+pub fn take_pixprobe() -> Option<(u32, Vec<(u32, u32)>)> {
+    use rdna::translate::{PIXPROBE_SLOTS, PT_PIXPROBE};
+    let t = TABLE.get().and_then(|t| t.as_ref())?;
+    let w = |i: usize| unsafe { std::sync::atomic::AtomicU32::from_ptr(t.feedback.add(PT_PIXPROBE as usize / 4 + i) as *mut u32) };
+    let n = w(0).swap(0, Ordering::Relaxed);
+    let got = (0..(n as u64).min(PIXPROBE_SLOTS) as usize).map(|k| (w(2 + 2 * k).swap(0, Ordering::Relaxed), w(3 + 2 * k).swap(0, Ordering::Relaxed))).collect();
+    Some((n, got))
 }
 
 /// The guest addresses read unmapped since the last call, at most one a slot (`PT_MISSES`).

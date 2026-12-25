@@ -249,13 +249,20 @@ fn more_than_saved(saved: &mut std::collections::HashMap<u64, u64>, a: u64, n: u
 /// many draws are left (0: off).
 static PS_LOG: AtomicU64 = AtomicU64::new(0);
 static PS_LOG_LEFT: AtomicU64 = AtomicU64::new(0);
+/// `pslog <ps> [draws] [KiB]`: how much of each buffer is saved (default 64 KiB).
+static PS_LOG_MAX: AtomicU64 = AtomicU64::new(64 << 10);
+
+/// The size of each buffer `pslog` saves, in KiB (1 to 4096).
+pub fn set_ps_log_max(kib: u64) {
+    PS_LOG_MAX.store(kib.clamp(1, 4096) << 10, Ordering::Relaxed);
+}
 /// `pslog vs=<program> [entries]`: the vertex (NGG) program logged beside it (`vs_log`), and
 /// entries left.
 static VS_LOG: AtomicU64 = AtomicU64::new(0);
 static VS_LOG_LEFT: AtomicU64 = AtomicU64::new(0);
 
 /// Saves, at each of the next `draws` draws with pixel program `ps`, the bytes of the buffers it
-/// binds (whole up to 64 KiB) and the first 4 KiB behind its plain pointers, as
+/// binds (whole up to 64 KiB, or the size `set_ps_log_max` gives) and the first 4 KiB behind its plain pointers, as
 /// `pslog/f<flip>-<draw>-<resource>-<address>.bin`: what a frame gave that program, frame by
 /// frame, without capturing the frame. `ps` 0 turns it off.
 /// With `vs`, keyed on the vertex program: at the first such draw of each flip into each depth
@@ -267,8 +274,24 @@ pub fn set_ps_log(ps: u64, draws: u64, vs: bool) {
     target.store(ps, Ordering::Relaxed);
 }
 
+/// Flips of the draws with the pixel-probed program since the last `take_pixprobe_flips`.
+static PIXPROBE_FLIPS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Whether a pixel probe is set (fast path of `ps_log`).
+pub static PIXPROBE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The flips whose draws ran the pixel-probed program since the last call, and their draws.
+pub fn take_pixprobe_flips() -> (Vec<u64>, u64) {
+    let f = std::mem::take(&mut *PIXPROBE_FLIPS.lock());
+    (f.into_iter().collect(), PIXPROBE_DRAWS.swap(0, Ordering::Relaxed))
+}
+static PIXPROBE_DRAWS: AtomicU64 = AtomicU64::new(0);
+
 /// The draw path's hook (one load when off).
 pub fn ps_log(cp: &super::cp::Cp) {
+    if PIXPROBE_ON.load(Ordering::Relaxed) && super::shaders::pixprobe_on().is_some_and(|p| p.0 == super::shaders::ps_addr(cp)) {
+        PIXPROBE_FLIPS.lock().insert(flips());
+        PIXPROBE_DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
     let vs = VS_LOG.load(Ordering::Relaxed);
     if vs != 0 && sh_addr(cp, 0xC8) == vs {
         vs_log(cp);
@@ -289,7 +312,7 @@ pub fn ps_log(cp: &super::cp::Cp) {
     for (i, r) in p.resources.iter().enumerate() {
         let (a, n) = match r {
             super::shaders::Resolved::Buffer(v) => match v.byte_size().filter(|&n| n > 0) {
-                Some(n) => (v.base, n.min(64 << 10)),
+                Some(n) => (v.base, n.min(PS_LOG_MAX.load(Ordering::Relaxed))),
                 None => continue,
             },
             super::shaders::Resolved::Global(a, n) => (*a, n.unwrap_or(4096).min(4096)),
@@ -299,6 +322,24 @@ pub fn ps_log(cp: &super::cp::Cp) {
         let Some(n) = (0..).map(|k| n >> k).take_while(|&m| m >= 4).find(|&m| crate::gpu::cp::guest_readable(a, m)) else { continue };
         let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
         let _ = std::fs::write(dir.join(format!("f{flip}-{d}-{i}-{a:x}.bin")), bytes);
+    }
+    // Its user data, and what the pointers there lead to, two levels deep (512 bytes, then 256
+    // behind each pointer in those): tables of pointers the program loads its constants through.
+    let rsrc2 = cp.reg(Space::Sh, 0x0B);
+    let n = (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32);
+    let user: Vec<u32> = (0..n).map(|i| cp.reg(Space::Sh, 0x0C + i)).collect();
+    let _ = std::fs::write(dir.join(format!("f{flip}-{d}-user.bin")), user.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    let pointer = |a: u64, n: u64| (a >= 1 << 32 && a & 3 == 0 && crate::gpu::cp::guest_readable(a, n)).then(|| unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) });
+    for k in 0..user.len().saturating_sub(1) {
+        let a = user[k] as u64 | (user[k + 1] as u64) << 32;
+        let Some(b) = pointer(a, 512) else { continue };
+        let _ = std::fs::write(dir.join(format!("f{flip}-{d}-u{k}-{a:x}.bin")), b);
+        for (j, w) in b.chunks_exact(8).enumerate() {
+            let a2 = u64::from_le_bytes(w.try_into().unwrap());
+            if let Some(b2) = pointer(a2, 256) {
+                let _ = std::fs::write(dir.join(format!("f{flip}-{d}-u{k}+{:x}-{a2:x}.bin", j * 8)), b2);
+            }
+        }
     }
 }
 

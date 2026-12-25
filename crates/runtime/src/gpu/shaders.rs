@@ -4362,6 +4362,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         resources,
         binding_base: 0,
         probe: probe_for(addr),
+        pixprobe: pixprobe_for(addr),
         dump: dump_for(addr),
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -5439,6 +5440,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         resources,
         binding_base: PS_BINDING_BASE,
         probe: probe_for(addr),
+        pixprobe: pixprobe_for(addr),
         dump: None,
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -5577,6 +5579,97 @@ fn parse_probe(v: &str) -> Option<(u64, u32, u32, u32)> {
     let vg = n | file | conv;
     let from = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
     Some((a, pc, vg, from))
+}
+
+/// The pixel probe (`pixprobe`): its program and its setting (see `rdna::translate::PixProbe`).
+static PIXPROBE: parking_lot::Mutex<Option<(u64, rdna::translate::PixProbe)>> = parking_lot::Mutex::new(None);
+
+/// The pixel probe for the program at `addr`, if it is the one probed.
+pub fn pixprobe_for(addr: u64) -> Option<rdna::translate::PixProbe> {
+    PIXPROBE.lock().filter(|p| p.0 == addr).map(|p| p.1)
+}
+
+/// The program the pixel probe watches and its (pc, register) pairs, if one is set.
+pub fn pixprobe_on() -> Option<(u64, rdna::translate::PixProbe)> {
+    *PIXPROBE.lock()
+}
+
+/// `<ps>:<x>,<y>:<pc>=<register>[,<pc>=<register>..]` (hex addresses and pcs; registers `v<k>`,
+/// `s<k>` or `scc`; at most 8 pairs). The pixel in the coordinates of the image drawn.
+pub fn parse_pixprobe(v: &str) -> Option<(u64, rdna::translate::PixProbe)> {
+    use rdna::translate::{PixProbe, PIXPROBE_PCS, PROBE_SCC, PROBE_SGPR};
+    let mut it = v.trim().splitn(3, ':');
+    let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+    let (x, y) = it.next()?.split_once(',')?;
+    let (x, y) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
+    let mut at = [(u32::MAX, 0); PIXPROBE_PCS];
+    let mut n = 0;
+    for pair in it.next()?.split(',').filter(|p| !p.trim().is_empty()) {
+        let (pc, r) = pair.split_once('=')?;
+        let pc = u32::from_str_radix(pc.trim().trim_start_matches("0x"), 16).ok()?;
+        let r = r.trim();
+        let reg = if r == "scc" {
+            PROBE_SCC
+        } else if let Some(k) = r.strip_prefix('s') {
+            k.parse::<u32>().ok().filter(|&k| k < 128)? | PROBE_SGPR
+        } else {
+            r.strip_prefix('v').unwrap_or(r).parse::<u32>().ok().filter(|&k| k < 256)?
+        };
+        *at.get_mut(n)? = (pc, reg);
+        n += 1;
+    }
+    (n > 0).then_some((a, PixProbe { x, y, at }))
+}
+
+/// `pixprobe <ps>:<x>,<y>:<pc>=<reg>,..` / `pixprobe off` (control command): the program is
+/// translated anew with the probe (or without).
+pub fn set_pixprobe(v: &str) -> Result<String, String> {
+    let p = if v.trim() == "off" { None } else { Some(parse_pixprobe(v).ok_or("usage: pixprobe <hex ps>:<x>,<y>:<hex pc>=<v<k>|s<k>|scc>[,..] | off (the register's value BEFORE the instruction at pc)")?) };
+    *PIXPROBE.lock() = p;
+    super::capture::PIXPROBE_ON.store(p.is_some(), std::sync::atomic::Ordering::Relaxed);
+    Ok(match p {
+        Some((a, pp)) => format!("{a:#x} at ({}, {}): {}", pp.x, pp.y, describe_pixprobe(&pp)),
+        None => "off".into(),
+    })
+}
+
+/// The probe's (pc, register) pairs as text, in their index order.
+pub fn describe_pixprobe(pp: &rdna::translate::PixProbe) -> String {
+    pp.at.iter().enumerate().filter(|(_, p)| p.0 != u32::MAX).map(|(k, &(pc, r))| format!("{k}: {pc:#x} {}", reg_name(r))).collect::<Vec<_>>().join(", ")
+}
+
+/// A pixel probe read as one log line: the probed draws' flips, the entry count ("cut off" past
+/// the slots), then per invocation (tag) its entries in order: `<pc> <reg> = <hex> (<float>)`.
+pub fn pixprobe_text(pp: &rdna::translate::PixProbe, flips: &[u64], draws: u64, n: u32, got: &[(u32, u32)]) -> String {
+    use rdna::translate::{PIXPROBE_SLOTS, PIXPROBE_WRITTEN};
+    let mut out = format!("{draws} draw(s) of flips {flips:?}; {n} entr{}{}", if n == 1 { "y" } else { "ies" }, if n as u64 > PIXPROBE_SLOTS { " (cut off: only the first are kept)" } else { "" });
+    let mut last = u32::MAX;
+    for &(v, t) in got {
+        if t & PIXPROBE_WRITTEN == 0 {
+            out.push_str("; (slot not written yet)");
+            continue;
+        }
+        let inv = (t >> 8) & 0xFFF;
+        if inv != last {
+            out.push_str(&format!("\n    invocation {inv}:"));
+            last = inv;
+        }
+        let k = (t & 0xFF) as usize;
+        let (pc, r) = pp.at.get(k).copied().unwrap_or((u32::MAX, 0));
+        out.push_str(&format!(" {pc:#x} {}={v:08x}({})", reg_name(r), f32::from_bits(v)));
+    }
+    out
+}
+
+fn reg_name(r: u32) -> String {
+    use rdna::translate::{PROBE_SCC, PROBE_SGPR};
+    if r & PROBE_SCC != 0 {
+        "scc".into()
+    } else if r & PROBE_SGPR != 0 {
+        format!("s{}", r & 0xFFF)
+    } else {
+        format!("v{}", r & 0xFFF)
+    }
 }
 
 /// `probe <shader>:<pc>:<vgpr>[:<n>]` / `probe off` (control command).
@@ -5899,6 +5992,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         resources,
         binding_base: 0,
         probe: None,
+        pixprobe: None,
         dump: super::capture::vs_dump_for(addr).and_then(|(first, inst, count)| {
             let at = super::capture::vs_dump_pc().filter(|pc| insts.iter().any(|i| i.pc == *pc));
             at.or_else(|| pos_export(insts).map(|i| i.pc)).map(|pc| (pc, [first, inst, count]))
@@ -8182,6 +8276,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         resources,
         binding_base: 0,
         probe: None,
+        pixprobe: None,
         dump: None,
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -8255,6 +8350,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         resources,
         binding_base: PS_BINDING_BASE,
         probe: probe_for(addr),
+        pixprobe: pixprobe_for(addr),
         dump: None,
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -8347,6 +8443,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         resources,
         binding_base: 0,
         probe: probe_for(addr),
+        pixprobe: pixprobe_for(addr),
         dump: dump_for(addr),
         force_dispatcher: super::tune::block_chain() == 0,
         dispatcher_for_loops: super::tune::block_chain() == 2,
@@ -9512,6 +9609,22 @@ fn ps_input_addr(ctx: &dyn Fn(u32) -> u32) -> u32 {
 
 #[cfg(test)]
 mod front_face_tests {
+
+    #[test]
+    fn a_pixel_probe_reads_its_pairs() {
+        use rdna::translate::{PROBE_SCC, PROBE_SGPR};
+        let (a, p) = super::parse_pixprobe("0x80119013d00:1920,1080:7dc=v29,8a8=scc,5c0=s104").unwrap();
+        assert_eq!(a, 0x80119013d00);
+        assert_eq!((p.x, p.y), (1920, 1080));
+        assert_eq!(&p.at[..3], &[(0x7dc, 29), (0x8a8, PROBE_SCC), (0x5c0, 104 | PROBE_SGPR)]);
+        assert!(p.at[3..].iter().all(|x| x.0 == u32::MAX));
+        assert!(super::parse_pixprobe("1:1,1:0=v1,4=v2,8=v3,c=v4,10=v5,14=v6,18=v7,1c=v8,20=v9").is_none(), "nine pairs");
+        assert!(super::parse_pixprobe("1:1:0=v1").is_none());
+        assert!(super::parse_pixprobe("1:1,1:0=v300").is_none());
+        let text = super::pixprobe_text(&p, &[700], 2, 300, &[(0x3f80_0000, 1 << 31 | 5 << 8), (7, 1 << 31 | 9 << 8 | 2)]);
+        assert!(text.contains("cut off") && text.contains("invocation 5: 0x7dc v29=3f800000(1)") && text.contains("invocation 9: 0x5c0 s104=00000007"), "{text}");
+    }
+
     use super::*;
 
     /// The register by its number: at another (0x2878C, CB_BLEND3_CONTROL) the mark never came.

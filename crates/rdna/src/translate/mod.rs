@@ -382,6 +382,9 @@ pub struct Spec {
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
     pub probe: Option<(u32, u32)>,
+    /// Debugging (fragment, diagnosis): the pixel probe ([`PixProbe`]). Hashed; not kept in the
+    /// learned store (`to_words` leaves it out).
+    pub pixprobe: Option<PixProbe>,
     /// Debugging (compute): (pc, workgroup id): after each execution of the
     /// instruction at pc, the invocations of that workgroup write their
     /// registers to the debug binding (see [`DUMP_STRIDE`]). Vertex stage:
@@ -818,6 +821,14 @@ pub fn miss_slot(guest: u64, mix: u64) -> Option<u64> {
 /// title's choice (fixed mappings); one flat table over all of it would take 2 GiB. Entry 0
 /// stays 0: what has no entry is looked up there.
 pub const PT_DIR: u64 = PT_FEEDBACK + 256;
+/// Regions the feedback words count reads of ([`PT_REGIONS`], a u32 each).
+pub const PT_REGION_COUNT: u64 = (PT_END - PT_BASE) >> PT_REGION_SHIFT;
+/// Byte offset into the feedback words of the pixel probe's range ([`PixProbe`]), after the
+/// regions: a u32 count (u64 room), then [`PIXPROBE_SLOTS`] entries of a u32 value and a u32 tag.
+/// The feedback words end after it ([`FEEDBACK_BYTES`]).
+pub const PT_PIXPROBE: u64 = PT_REGIONS + 4 * PT_REGION_COUNT;
+/// Size of the feedback words.
+pub const FEEDBACK_BYTES: u64 = PT_PIXPROBE + 8 + 8 * PIXPROBE_SLOTS;
 /// Guest memory a directory entry covers (log2).
 pub const PT_DIR_SHIFT: u32 = 21;
 /// The end of the guest addresses the directory covers (its size: 34 MiB): that of all guest
@@ -1315,6 +1326,7 @@ impl Spec {
         self.resources.hash(state);
         self.binding_base.hash(state);
         self.probe.hash(state);
+        self.pixprobe.hash(state);
         self.dump.hash(state);
         self.force_dispatcher.hash(state);
         self.dispatcher_for_loops.hash(state);
@@ -1519,6 +1531,29 @@ pub const LOD_INFO_ENABLED: u32 = 1 << 31;
 pub const PROBE_SGPR: u32 = 1 << 12;
 pub const PROBE_UINT: u32 = 1 << 13;
 pub const PROBE_SINT: u32 = 1 << 14;
+/// Pixel probe register: SCC (see [`PixProbe`]).
+pub const PROBE_SCC: u32 = 1 << 15;
+
+/// Pixel probe (fragment programs, diagnosis): at the pixel (x, y) of the image drawn, BEFORE the
+/// instruction at each listed pc runs (for a branch: the condition it reads), an invocation whose
+/// lane is active there appends the register's raw 32 bits to the feedback words
+/// ([`PT_PIXPROBE`]). A pc whose instruction the lane never reaches active gives no entry, so a pc
+/// at the program's start tells "ran, exit not taken" from "never ran". Each entry is tagged with
+/// its invocation (the slot of that invocation's first entry: two draws over one pixel give two
+/// tags) and the index of its pc in `at`. Registers as `Spec::probe`'s, or [`PROBE_SCC`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PixProbe {
+    pub x: u32,
+    pub y: u32,
+    /// (pc, register); unused pairs have pc u32::MAX.
+    pub at: [(u32, u32); PIXPROBE_PCS],
+}
+/// Pcs a pixel probe can name.
+pub const PIXPROBE_PCS: usize = 8;
+/// Entries the pixel probe's range holds (more are counted, not written).
+pub const PIXPROBE_SLOTS: u64 = 256;
+/// Entry tag: written (bit 31), invocation (bits 8..20), pc index (bits 0..8).
+pub const PIXPROBE_WRITTEN: u32 = 1 << 31;
 
 /// Dwords per invocation in the debug binding: VGPRs 0..256, SGPRs at 256
 /// (128), SCC at 384, execution count at 385.
@@ -2498,6 +2533,8 @@ pub(crate) struct T<'a> {
     pub pc_var: Word,
     /// Probe value (see `Spec::probe`).
     pub probe_var: Option<Word>,
+    /// The pixel probe's invocation tag (u32::MAX until its first entry; see `PixProbe`).
+    pub pixprobe_inv: Option<Word>,
     /// Loop watchdog binding and this invocation's block counter (programs
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
@@ -5064,6 +5101,7 @@ impl Spec {
             resources: Vec::new(),
             binding_base: 0,
             probe: None,
+            pixprobe: None,
             dump: None,
             force_dispatcher: false,
             dispatcher_for_loops: false,
@@ -5424,7 +5462,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
     let guest_access = guest_access(code, plan);
-    let physical = spec.addresses || spec.gpu_res != 0 || guest_access;
+    // (A pixel probe writes the feedback words through the table's device address.)
+    let physical = spec.addresses || spec.gpu_res != 0 || guest_access || (spec.pixprobe.is_some() && spec.stage == Stage::Fragment);
     if physical {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
@@ -5674,6 +5713,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         mrt_mask: 0,
         pc_var: 0,
         probe_var: None,
+        pixprobe_inv: None,
         watchdog: None,
         loop_ctr: None,
         stop_at: None,
@@ -6031,6 +6071,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
         tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+    }
+    if tr.spec.pixprobe.is_some() && tr.spec.stage == Stage::Fragment && !tr.spec.pt_linear {
+        let none = tr.u(u32::MAX);
+        tr.pixprobe_inv = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(none)));
     }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().chain(tr.plan.inst_tables.values()).copied().collect();
     table_pcs.sort();
@@ -8911,6 +8955,13 @@ fn print_spirv_counts(tr: &T, guest: usize) {
 
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
+    if let (Some(pp), Some(_)) = (tr.spec.pixprobe, tr.pixprobe_inv) {
+        for (k, &(pc, reg)) in pp.at.iter().enumerate() {
+            if pc == ins.pc {
+                emit_pixprobe(tr, pp, k as u32, reg)?;
+            }
+        }
+    }
     if spirv_counts() {
         let before = spirv_len(tr);
         let r = translate_one(tr, ins);
@@ -9013,6 +9064,81 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
 
 /// Register dump of the invocations of workgroup `g`, or of a range of
 /// vertices (see `Spec::dump`).
+/// One pixel probe entry (see [`PixProbe`]), before the instruction at its pc.
+fn emit_pixprobe(tr: &mut T, pp: PixProbe, k: u32, reg: u32) -> R<()> {
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (Some(fc), Some(inv)) = (tr.frag_coord, tr.pixprobe_inv) else { return Ok(()) };
+    let n = reg & 0xFFF;
+    let v = if reg & PROBE_SCC != 0 {
+        let c = tr.get_scc()?;
+        tr.bool_to_u(c)?
+    } else if reg & PROBE_SGPR != 0 {
+        tr.sreg(n)?
+    } else {
+        tr.vreg(n)?
+    };
+    let f = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
+    let fx = e(tr.b.composite_extract(tr.t.f32, None, f, [0]))?;
+    let fy = e(tr.b.composite_extract(tr.t.f32, None, f, [1]))?;
+    let px = e(tr.b.convert_f_to_u(u, None, fx))?;
+    let py = e(tr.b.convert_f_to_u(u, None, fy))?;
+    let wx = tr.u(pp.x);
+    let wy = tr.u(pp.y);
+    let ex = e(tr.b.i_equal(bt, None, px, wx))?;
+    let ey = e(tr.b.i_equal(bt, None, py, wy))?;
+    let here = e(tr.b.logical_and(bt, None, ex, ey))?;
+    let act = tr.active()?;
+    let cond = e(tr.b.logical_and(bt, None, here, act))?;
+    let pt = mem::page_table(tr)?;
+    tr.guarded(cond, &mut |tr| {
+        let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
+        let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        let off = tr.u64c(PT_FEEDBACK);
+        let fa = e(tr.b.i_add(u64t, None, pt, off))?;
+        let fp = e(tr.b.convert_u_to_ptr(p64, None, fa))?;
+        let (ma, ops) = mem::mem_aligned(8);
+        let fb = e(tr.b.load(u64t, None, fp, ma, ops))?;
+        // The count (also past the slots: "cut off").
+        let co = tr.u64c(PT_PIXPROBE);
+        let ca = e(tr.b.i_add(u64t, None, fb, co))?;
+        let cp = e(tr.b.convert_u_to_ptr(p32, None, ca))?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let sem = tr.u(0);
+        let one = tr.u(1);
+        let slot = e(tr.b.atomic_i_add(u, None, cp, scope, sem, one))?;
+        // The invocation's tag: its first entry's slot.
+        let old = e(tr.b.load(u, None, inv, None, []))?;
+        let none = tr.u(u32::MAX);
+        let first = e(tr.b.i_equal(bt, None, old, none))?;
+        let tag = e(tr.b.select(u, None, first, slot, old))?;
+        ok(tr.b.store(inv, tag, None, []))?;
+        let max = tr.u(PIXPROBE_SLOTS as u32);
+        let fits = e(tr.b.u_less_than(bt, None, slot, max))?;
+        tr.guarded(fits, &mut |tr| {
+            let s64 = e(tr.b.u_convert(u64t, None, slot))?;
+            let eight = tr.u64c(8);
+            let so = e(tr.b.i_mul(u64t, None, s64, eight))?;
+            let first = tr.u64c(PT_PIXPROBE + 8);
+            let so = e(tr.b.i_add(u64t, None, so, first))?;
+            let ea = e(tr.b.i_add(u64t, None, fb, so))?;
+            let vp = e(tr.b.convert_u_to_ptr(p32, None, ea))?;
+            let (ma, ops) = mem::mem_aligned(4);
+            ok(tr.b.store(vp, v, ma, ops))?;
+            let four = tr.u64c(4);
+            let ta = e(tr.b.i_add(u64t, None, ea, four))?;
+            let tp = e(tr.b.convert_u_to_ptr(p32, None, ta))?;
+            let lo = tr.u(0xFFF);
+            let t12 = e(tr.b.bitwise_and(u, None, tag, lo))?;
+            let eightc = tr.u(8);
+            let t12 = e(tr.b.shift_left_logical(u, None, t12, eightc))?;
+            let kw = tr.u(PIXPROBE_WRITTEN | k);
+            let word = e(tr.b.bitwise_or(u, None, t12, kw))?;
+            let (ma, ops) = mem::mem_aligned(4);
+            ok(tr.b.store(tp, word, ma, ops))
+        })
+    })
+}
+
 fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
@@ -9121,6 +9247,7 @@ impl Spec {
             resources,
             binding_base,
             probe,
+            pixprobe: _,
             dump,
             force_dispatcher,
             dispatcher_for_loops,
@@ -9466,6 +9593,7 @@ impl Spec {
             resources,
             binding_base,
             probe,
+            pixprobe: None,
             dump,
             force_dispatcher: f(3),
             dispatcher_for_loops: f(4),
@@ -11066,6 +11194,85 @@ pub(crate) mod tests {
         b.code_base = 0x7_1234_5000;
         let (ta, tb) = (translate(&code, &plan, &a).unwrap(), translate(&code, &plan, &b).unwrap());
         assert_eq!(ta.spirv, tb.spirv);
+    }
+
+    /// The pixel probe takes a register's value BEFORE the instruction at its pc: v1 is 1.0 before
+    /// the second `v_mov_b32 v1` (which makes it 2.0), and the probe's store writes 1.0; the
+    /// module is valid, and has a probe store for each named pc (the start too).
+    #[test]
+    fn the_pixel_probe_reads_before_the_instruction() {
+        // v_mov_b32 v1, 1.0; v_mov_b32 v1, 2.0; s_endpgm
+        let code = crate::decode_program(&[0x7E0202F2u32, 0x7E0202F4, 0xBF810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut s = ps_spec(&[]);
+        let mut at = [(u32::MAX, 0); PIXPROBE_PCS];
+        at[0] = (4, 1);
+        s.pixprobe = Some(PixProbe { x: 3, y: 5, at });
+        let out = translate(&code, &plan, &s).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        // In the function's order: the probe stores (through a device pointer) a value loaded from
+        // v1's variable after 1.0 was stored to it and before 2.0 was.
+        let w = &out.spirv;
+        let (mut consts, mut ptrs, mut loads) = (HashMap::default(), std::collections::HashSet::new(), HashMap::default());
+        let mut var_stores: Vec<(usize, u32, u32)> = Vec::new();
+        let mut casts: HashMap<u32, u32> = HashMap::default();
+        let mut probe_values = Vec::new();
+        let mut i = 5;
+        while i < w.len() {
+            let (op, n) = (w[i] & 0xFFFF, (w[i] >> 16) as usize);
+            let a = &w[i + 1..i + n];
+            match op {
+                43 => {
+                    consts.insert(a[1], a[2]);
+                }
+                61 => {
+                    loads.insert(a[1], (i, a[2]));
+                }
+                120 => {
+                    ptrs.insert(a[1]);
+                }
+                124 | 83 => {
+                    casts.insert(a[1], a[2]);
+                }
+                // (A lane-guarded register write: select(active, new, old).)
+                169 => {
+                    casts.insert(a[1], a[3]);
+                }
+                62 if ptrs.contains(&a[0]) => probe_values.push(a[1]),
+                62 => var_stores.push((i, a[0], a[1])),
+                _ => {}
+            }
+            i += n.max(1);
+        }
+        let mut seen = 0;
+        for v in &probe_values {
+            let Some(&(at, var)) = loads.get(v) else { continue };
+            let value = |mut id: u32| {
+                while let Some(&x) = casts.get(&id) {
+                    id = x;
+                }
+                consts.get(&id).copied()
+            };
+            let when = |bits: u32| var_stores.iter().find(|s| s.1 == var && value(s.2) == Some(bits)).map(|s| s.0);
+            if let (Some(one), Some(two)) = (when(1.0f32.to_bits()), when(2.0f32.to_bits())) {
+                assert!(one < at && at < two, "loaded at {at}: 1.0 stored at {one}, 2.0 at {two}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 1, "one probe store of v1: {probe_values:?}");
+        // Without the probe: no such store (same program, no device pointer stores).
+        s.pixprobe = None;
+        let plain = translate(&code, &plan, &s).unwrap();
+        assert!(plain.spirv.len() < out.spirv.len());
+    }
+
+    /// The pixel probe's range lies past the regions, inside the feedback words, 8-aligned.
+    #[test]
+    fn the_pixel_probe_range_ends_the_feedback_words() {
+        assert!(PT_PIXPROBE >= PT_REGIONS + 4 * PT_REGION_COUNT);
+        assert_eq!(PT_PIXPROBE % 8, 0);
+        assert_eq!(FEEDBACK_BYTES, PT_PIXPROBE + 8 + 8 * PIXPROBE_SLOTS);
+        assert!(PT_MISSES + 8 * PT_MISS_SLOTS <= PT_REGIONS);
     }
 
     fn ps_spec(inputs: &[(u8, bool)]) -> Spec {
