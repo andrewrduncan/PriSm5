@@ -4909,7 +4909,8 @@ pub fn status_ex(with_stacks: bool) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    if tune::may_promise() {
+    // (Also while switched off live: the windows of a 0-against-1 alternation compare.)
+    if tune::may_promise() || maypromise::ever_on() {
         s.push_str(&format!("    {}\n", maypromise::status()));
     }
     if cp::mdi_probe_on() {

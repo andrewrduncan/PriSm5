@@ -185,7 +185,16 @@ fn refuse(r: Refusal) -> Result<(), Refusal> {
 }
 
 /// A GPU-side label write recorded in an open batch (`Exec::gpu_cp_write`), while the switch is on.
+/// Whether the switch was ever on in this session (the status line stays once it was).
+pub(super) fn ever_on() -> bool {
+    NOTED.load(Ordering::Relaxed) || COUNTS[0].load(Ordering::Relaxed) > 0 || REFUSED.iter().any(|n| n.load(Ordering::Relaxed) > 0)
+}
+
+/// Whether a label write was ever noted (`writer_submitted` looks no further before).
+static NOTED: AtomicBool = AtomicBool::new(false);
+
 pub(super) fn note_writer(a: u64, value: u64, bytes: u8, flag: &Arc<AtomicBool>, open: &Arc<OpenWrites>) {
+    NOTED.store(true, Ordering::Relaxed);
     let mut g = WRITERS.lock();
     let w = g.get_or_insert_with(Writers::default);
     let seq = w.cells.entry(id(flag)).or_default().clone();
@@ -195,6 +204,10 @@ pub(super) fn note_writer(a: u64, value: u64, bytes: u8, flag: &Arc<AtomicBool>,
 /// The executor's open batch was submitted as batch `seq` (after its label writes' promises were
 /// made): its label writes leave, and promises toward it settle at once.
 pub(super) fn writer_submitted(flag: &Arc<AtomicBool>, seq: u64) {
+    // (Every submission asks, the switch on or not: one lock-free look while none was noted.)
+    if !NOTED.load(Ordering::Relaxed) {
+        return;
+    }
     let me = id(flag);
     {
         let mut g = WRITERS.lock();

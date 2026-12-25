@@ -21515,9 +21515,9 @@ impl Exec {
         if let Some(m) = UNSUBMITTED_LABELS.lock().as_mut() {
             m.retain(|_, f| !std::sync::Arc::ptr_eq(f, &self.submit_request));
         }
-        if super::tune::may_promise() {
-            super::maypromise::writer_submitted(&self.submit_request, seq);
-        }
+        // (Whatever the switch says now: switched off live, a waiter may still hold a promise
+        // toward this batch.)
+        super::maypromise::writer_submitted(&self.submit_request, seq);
         self.submit_request.store(false, Ordering::SeqCst);
         self.fixes_queued();
         st.mark(7);
@@ -28844,9 +28844,7 @@ impl Exec {
             });
             // (Its label writes are noted only outside held and parallel recording: none comes
             // this way. Should one, the waiters it holds settle on this number.)
-            if super::tune::may_promise() {
-                super::maypromise::writer_submitted(&self.submit_request, seq);
-            }
+            super::maypromise::writer_submitted(&self.submit_request, seq);
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
             }
