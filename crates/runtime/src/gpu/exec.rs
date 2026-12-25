@@ -2859,6 +2859,11 @@ fn revalidate_spans() {
         return;
     }
     let ranges: Vec<(u64, u64)> = changed.iter().map(|&(a, b)| (a, b - a)).collect();
+    if super::tune::miss_reasons() {
+        for &(a, n) in &ranges {
+            block_history(a, a + n, 2);
+        }
+    }
     for &(a, n) in &ranges {
         super::fe2::invalidate(a, n);
         super::fe2::hash_clear_range(a, n);
@@ -4939,6 +4944,11 @@ fn evict_cold_imports() {
     }
     drop(under_way);
     // (Cold, they are all left to their next use there; one used meanwhile is imported again.)
+    if super::tune::miss_reasons() {
+        for r in &ranges_dead {
+            block_history(r.start, r.end, 3);
+        }
+    }
     reimport_dropped(ranges_dead, flips, false);
 }
 
@@ -5390,7 +5400,35 @@ fn import_log() -> bool {
 /// import over the same window waits for the one in progress instead.
 #[track_caller]
 fn import_span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
-    import_span_win(base, size, 0)
+    let r = import_span_win(base, size, 0);
+    if r.is_some() && super::tune::miss_reasons() {
+        block_history(base, base + size, 1);
+    }
+    r
+}
+
+/// `tune miss_reasons` (#42): per 2 MiB block of guest memory, what last became of its import:
+/// 1 imported, 2 dropped by a remap of its pages, 3 dropped as cold (the trim, the number or the
+/// host heap's budget). Absent: never imported.
+static BLOCK_HISTORY: parking_lot::Mutex<Option<HashMap<u64, u8>>> = parking_lot::Mutex::new(None);
+
+fn block_history(start: u64, end: u64, what: u8) {
+    let mut g = BLOCK_HISTORY.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    let mut b = start >> 21;
+    while b << 21 < end {
+        // (A drop is noted only over blocks imported before.)
+        if what == 1 || m.contains_key(&b) {
+            m.insert(b, what);
+        }
+        b += 1;
+    }
+}
+
+/// `tune miss_reasons`: what had become of the import of the block of guest address `a`:
+/// 0 never imported, else as `BLOCK_HISTORY`.
+pub(super) fn block_history_of(a: u64) -> u8 {
+    BLOCK_HISTORY.lock().as_ref().and_then(|m| m.get(&(a >> 21)).copied()).unwrap_or(0)
 }
 
 /// One import window per guest page (`DS_IMPORT_UNION`, on by default): an import over listed

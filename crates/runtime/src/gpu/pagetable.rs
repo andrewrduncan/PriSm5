@@ -1104,12 +1104,27 @@ fn one_pass_at_a_time() {
 /// Imports what lies at the guest addresses shaders missed.
 fn page_in(addresses: Vec<u64>) {
     let mut room = PAGE_IN_MAX;
+    let reasons = super::tune::miss_reasons();
+    // `tune miss_reasons`: [never imported, dropped by a remap, dropped as cold, imported then
+    // (the entry cleared otherwise)] of the pages imported now, the other kinds by `Missed`, and
+    // those left for a later pass.
+    let (mut hist, mut kinds, mut left, mut bytes_now) = ([0u32; 4], [0u32; 6], 0u32, 0u64);
+    let n = addresses.len();
     for at in addresses {
         // (What is left is read again, and reported again.)
         if room == 0 {
-            break;
+            left += 1;
+            continue;
         }
+        let before = if reasons { super::exec::block_history_of(at) } else { 0 };
         let (what, bytes) = super::exec::import_missed(at);
+        if reasons {
+            kinds[what as usize] += 1;
+            if what == super::exec::Missed::Imported || what == super::exec::Missed::Failed {
+                hist[[0, 3, 1, 2][before.min(3) as usize]] += 1;
+            }
+            bytes_now += bytes;
+        }
         room = room.saturating_sub(bytes);
         PAGED_IN.fetch_add(bytes, Ordering::Relaxed);
         static LOGGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -1117,6 +1132,9 @@ fn page_in(addresses: Vec<u64>) {
             let entry = if what == super::exec::Missed::Window { written_entry(at) } else { None };
             crate::info!("gpu: guest page table: {at:#x} read unmapped by a shader ({} such reads so far): {what:?}{}; {}{}; batch {} completed", misses().0, entry.map_or(String::new(), |e| format!(", its entry {e:#x}")), crate::hle::libs::ampr::history::of(at), lost_tree_line(at), super::exec::completed_seq());
         }
+    }
+    if reasons {
+        crate::info!("page-in: flip {}: {n} pages read unmapped ({} reads so far): imported now {} (never imported before {}, dropped by a remap {}, dropped as cold {}, imported and its entry cleared otherwise {}), {} MiB; in a window already {}, unmapped by the title {}, reserved {}, no access {}, failed {}; left for a later pass {left}", crate::gpu::FRAMES.load(Ordering::Relaxed), misses().0, kinds[0], hist[0], hist[1], hist[2], hist[3], bytes_now >> 20, kinds[1], kinds[2], kinds[3], kinds[4], kinds[5]);
     }
 }
 

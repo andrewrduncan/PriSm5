@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 244] = [
+    static ALL: [Tunable; 245] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -296,6 +296,7 @@ pub mod tune {
         Tunable { name: "store_arrays", env: "DS_STORE_ARRAYS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_pairs", env: "DS_DRAW_PAIRS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_reads", env: "DS_DRAW_READS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "miss_reasons", env: "DS_MISS_REASONS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -811,6 +812,7 @@ pub mod tune {
     const STORE_ARRAYS: usize = 241;
     const DRAW_PAIRS: usize = 242;
     const DRAW_READS: usize = 243;
+    const MISS_REASONS: usize = 244;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -883,6 +885,14 @@ pub mod tune {
     /// Needs `draw_pairs` (its flips). 0: off.
     pub fn draw_reads() -> bool {
         get(DRAW_READS) != 0
+    }
+
+    /// Diagnosis (#42): each pass that imports pages shaders read unmapped through the guest page
+    /// table logs its flip and the pages by what had become of their 2 MiB block's import: never
+    /// imported, dropped by a remap, dropped as cold (`exec::BLOCK_HISTORY`), and those left for a
+    /// later pass by its 32 MiB. 0: off.
+    pub fn miss_reasons() -> bool {
+        get(MISS_REASONS) != 0
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1233,6 +1243,7 @@ pub mod tune {
         assert_eq!(ALL[STORE_ARRAYS].name, "store_arrays");
         assert_eq!(ALL[DRAW_PAIRS].name, "draw_pairs");
         assert_eq!(ALL[DRAW_READS].name, "draw_reads");
+        assert_eq!(ALL[MISS_REASONS].name, "miss_reasons");
     }
 
     #[cfg(test)]
