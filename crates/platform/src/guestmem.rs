@@ -1261,6 +1261,86 @@ pub fn kernel_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, 
     Ok(done)
 }
 
+/// The most `file_read_at` reads at once: what a reading thread keeps for it, and what one hold of
+/// `GUEST_READERS` copies.
+#[cfg(target_os = "linux")]
+const FILE_PIECE: usize = 4 << 20;
+
+/// `from` into this process's memory at `dest`, by the kernel: a page not mapped (any more) ends it
+/// with EFAULT, as it ends a file read there, not in our fault handler. The bytes copied.
+#[cfg(target_os = "linux")]
+fn kernel_copy(from: &[u8], dest: u64) -> std::io::Result<usize> {
+    let local = libc::iovec { iov_base: from.as_ptr() as *mut _, iov_len: from.len() };
+    let remote = libc::iovec { iov_base: dest as *mut _, iov_len: from.len() };
+    // SAFETY: `local` is `from`; the kernel checks the pages at `remote`.
+    let n = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+    if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+/// `kernel_read_at` for a `read` that may wait for a disk; the same results. On Linux a kernel
+/// access of guest pages holds `GUEST_READERS`: a disk's wait under it kept every mapping change
+/// out, and behind the first of those everyone who looks at guest memory (a read of 64 KiB took
+/// 370 ms, and so did the frame, 2026-12-25). So the file is read without the lock into memory of
+/// the thread's own, a piece at a time, and only copied under it. A mapping change meanwhile is met
+/// as by a read that began after it: where the memory is gone, the copy fails with EFAULT.
+#[cfg(target_os = "linux")]
+pub fn file_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    thread_local!(static PIECE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) });
+    // (Taken while in use; an early return only costs the next read a new one.)
+    let mut piece = PIECE.take();
+    let most = buf.len().min(FILE_PIECE);
+    if piece.len() < most {
+        piece.resize(most, 0);
+    }
+    let failed = |done: usize, e: std::io::Error| {
+        KERNEL_READ_STATUS[2].fetch_add(1, Relaxed);
+        observer.log_memory(MemoryLogLevel::Warn, format_args!("{}: file read failed after {done} of {} bytes: {e}", what(done as u64), buf.len()));
+        e
+    };
+    let mut done = 0;
+    while done < buf.len() {
+        let at = offset.checked_add(done as u64).ok_or_else(|| std::io::Error::other("file offset overflow"))?;
+        let want = (buf.len() - done).min(FILE_PIECE);
+        let n = match read(&mut piece[..want], at) {
+            Ok(n) if n <= want => n,
+            Ok(_) => return Err(std::io::Error::other("file read exceeded destination")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failed(done, e)),
+        };
+        if n == 0 {
+            KERNEL_READ_STATUS[1].fetch_add(1, Relaxed);
+            break;
+        }
+        if n < want {
+            KERNEL_READ_STATUS[0].fetch_add(1, Relaxed);
+        }
+        let mut from = 0;
+        while from < n {
+            let base = buf.as_ptr() as u64 + done as u64;
+            let label = || what(done as u64);
+            let result = kernel_io(observer, &label, base, (n - from) as u64, true, || kernel_copy(&piece[from..n], base));
+            observer.note_kernel_read(base, (n - from) as u64, offset + done as u64, &result, &label);
+            match result {
+                Ok(0) => return Err(failed(done, std::io::Error::from_raw_os_error(libc::EFAULT))),
+                Ok(copied) => (from, done) = (from + copied, done + copied),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(failed(done, e)),
+            }
+        }
+    }
+    PIECE.set(piece);
+    Ok(done)
+}
+
+/// (Elsewhere as `kernel_read_at`: Windows holds no lock over a file read; macOS does.)
+#[cfg(not(target_os = "linux"))]
+pub fn file_read_at(observer: &impl VmObserver, what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    kernel_read_at(observer, what, buf, offset, read)
+}
+
 /// A stable, read-only view of guest mappings. Some GPU callers must keep
 /// mappings stable while updating their page table or writing guest memory.
 /// Keep the lock order of the memory manager: mappings, readers, arming.

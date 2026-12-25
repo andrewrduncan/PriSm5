@@ -446,7 +446,7 @@ unsafe fn memory_read(user: i32, slot: u32, buf: *mut u8, size: u64, offset: i64
     let announce = || crate::platform::file_hooks::host_write(buf as u64, size);
     let read = |out: &mut [u8], f: &std::fs::File| {
         let what = |done| format!("save data memory read [{:#x}+{size:#x}] into {:#x}", offset as u64 + done, buf as u64 + done);
-        crate::mem::kernel_read_at(&what, out, offset as u64, |b, at| f.seek_read(b, at))
+        crate::mem::file_read_at(&what, out, offset as u64, |b, at| f.seek_read(b, at))
     };
     match unsafe { memory_read_from(&path, buf, size, offset, announce, read) } {
         Ok(()) => 0,
