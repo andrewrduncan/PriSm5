@@ -16215,7 +16215,7 @@ const PLACE_MEMO_WAYS: usize = 4;
 /// answer is not given again once anyone wrote its chunk).
 #[inline]
 fn place_gen() -> u64 {
-    crate::mem::MAP_GEN.load(Ordering::Acquire) ^ super::resident::slots_out() << 40
+    crate::mem::MAP_GEN.load(Ordering::Acquire) ^ super::resident::slots_out() << 40 ^ (super::tune::slots_read() as u64) << 63
 }
 
 /// A placement of the executor's batch (`Exec::fe2_place`).

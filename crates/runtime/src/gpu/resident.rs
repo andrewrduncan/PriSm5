@@ -1754,7 +1754,7 @@ pub fn placed_range(base: u64, size: u64) -> bool {
 /// `slot_range` gives them.
 #[inline]
 pub fn placed_live(base: u64, size: u64) -> bool {
-    holds_range(base, size) || size > 0 && slot_live(base) && slot_live(base + size - 1) && placed_range(base, size)
+    holds_range(base, size) || size > 0 && super::tune::slots_read() && slot_live(base) && slot_live(base + size - 1) && placed_range(base, size)
 }
 
 #[inline]
@@ -1804,6 +1804,27 @@ pub const SL_MADE: usize = 0;
 pub const SL_REUSED: usize = 1;
 pub const SL_OUT: usize = 2;
 pub const SL_REFUSED: usize = 3;
+/// Ranges refused a slot (`SL_REFUSED`'s), by why: [two chunks, one with a slot and the other none
+/// or one not beside it; no room; a write marked a chunk out while it was being given; a chunk
+/// thrown out (not in `SL_REFUSED`: written memory); over more than two chunks (not in it either)].
+pub static REFUSED_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const RF_NEIGHBOURS: usize = 0;
+const RF_ROOM: usize = 1;
+const RF_RACED: usize = 2;
+const RF_OUT: usize = 3;
+const RF_WIDE: usize = 4;
+
+/// Counts a refusal for `why`; the first few of each say their range.
+fn slot_refused(why: usize, base: u64, end: u64) {
+    let n = REFUSED_WHY[why].fetch_add(1, Ordering::Relaxed);
+    if why <= RF_RACED {
+        SLOT_STATS[SL_REFUSED].fetch_add(1, Ordering::Relaxed);
+    }
+    if n < 6 {
+        let ks: Vec<u32> = ((base >> SLOT_SHIFT)..=((end - 1) >> SLOT_SHIFT)).take(3).map(|c| SLOT_OF.get(c as usize).map_or(0, |k| k.load(Ordering::Relaxed))).collect();
+        crate::info!("resident: slot refused ({}): guest {base:#x}..{end:#x}, chunks' slots {ks:x?}", ["no neighbours", "no room", "written while given", "thrown out", "over more than two chunks"][why]);
+    }
+}
 pub const SL_STALE: usize = 4;
 pub const SL_COMPARED: usize = 5;
 
@@ -1871,16 +1892,22 @@ pub fn in_slot(a: u64) -> bool {
 /// its chunks' slots, given now where they have none (two chunks: two neighbouring slots, both new
 /// or both kept). False: slots off, part of it in the span, a chunk thrown out, no room.
 pub fn slot_range(base: u64, size: u64) -> bool {
-    if size == 0 || !slots_on() {
+    // (`tune::slots_read` 0: none read now, all kept, writes still throw out.)
+    if size == 0 || !slots_on() || !super::tune::slots_read() {
         return false;
     }
     let end = base.saturating_add(size);
     let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
-    if c1 >= GUEST_CHUNKS || c1 > c0 + 1 || holds(base) || holds(end - 1) || base < MIRROR_END && end > MIRROR_BASE {
+    if c1 >= GUEST_CHUNKS || holds(base) || holds(end - 1) || base < MIRROR_END && end > MIRROR_BASE {
+        return false;
+    }
+    if c1 > c0 + 1 {
+        slot_refused(RF_WIDE, base, end);
         return false;
     }
     let ks = [SLOT_OF[c0].load(Ordering::Acquire), SLOT_OF[c1].load(Ordering::Acquire)];
     if ks.iter().any(|&k| k & SLOT_OUT != 0) {
+        slot_refused(RF_OUT, base, end);
         return false;
     }
     if ks[0] != 0 && (c0 == c1 || ks[1] == ks[0] + 1) {
@@ -1890,7 +1917,7 @@ pub fn slot_range(base: u64, size: u64) -> bool {
         }
         return true;
     }
-    give_slots(c0, c1)
+    give_slots(c0, c1, base, end)
 }
 
 /// `DS_SLOT_CHECK=1`: pages of slots' placements are compared with guest memory soon after their
@@ -1925,7 +1952,7 @@ pub fn slot_check_pages(n: usize) -> Vec<u64> {
 }
 
 #[cold]
-fn give_slots(c0: usize, c1: usize) -> bool {
+fn give_slots(c0: usize, c1: usize, base: u64, end: u64) -> bool {
     let mut given = SLOTS_GIVEN.lock();
     let ks = [SLOT_OF[c0].load(Ordering::Acquire), SLOT_OF[c1].load(Ordering::Acquire)];
     if ks.iter().any(|&k| k & SLOT_OUT != 0) {
@@ -1937,8 +1964,12 @@ fn give_slots(c0: usize, c1: usize) -> bool {
     }
     // (One of two chunks with a slot already, the other none or one elsewhere: no neighbours.)
     let n = (c1 - c0 + 1) as u32;
-    if ks.iter().any(|&k| k != 0) || *given + n > SLOT_COUNT.load(Ordering::Relaxed) {
-        SLOT_STATS[SL_REFUSED].fetch_add(1, Ordering::Relaxed);
+    if ks.iter().any(|&k| k != 0) {
+        slot_refused(RF_NEIGHBOURS, base, end);
+        return false;
+    }
+    if *given + n > SLOT_COUNT.load(Ordering::Relaxed) {
+        slot_refused(RF_ROOM, base, end);
         return false;
     }
     for (i, c) in (c0..=c1).enumerate() {
@@ -1947,7 +1978,7 @@ fn give_slots(c0: usize, c1: usize) -> bool {
         // (A write marking the chunk out meanwhile wins: the slot stays unused.)
         if SLOT_OF[c].compare_exchange(0, k + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
             *given += i as u32 + 1;
-            SLOT_STATS[SL_REFUSED].fetch_add(1, Ordering::Relaxed);
+            slot_refused(RF_RACED, base, end);
             return false;
         }
     }
@@ -2021,9 +2052,11 @@ pub fn slots_line() -> String {
     }
     let v: Vec<u64> = SLOT_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    slots (chunk table, step 3): {} of {} given (made), placements answered from a slot {} (reused), chunks thrown out {}, ranges refused {}, stale pages {} of {} compared{}\n",
-        v[SL_MADE], SLOT_COUNT.load(Ordering::Relaxed), v[SL_REUSED], v[SL_OUT], v[SL_REFUSED], v[SL_STALE], v[SL_COMPARED],
-        if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else { "" }
+        "    slots (chunk table, step 3): {} of {} given (made), placements answered from a slot {} (reused), chunks thrown out {}, ranges refused {} (no neighbours {}, no room {}, written while given {}; not counted there: a chunk thrown out {}, over more than two chunks {}), stale pages {} of {} compared{}\n",
+        v[SL_MADE], SLOT_COUNT.load(Ordering::Relaxed), v[SL_REUSED], v[SL_OUT], v[SL_REFUSED],
+        REFUSED_WHY[RF_NEIGHBOURS].load(Ordering::Relaxed), REFUSED_WHY[RF_ROOM].load(Ordering::Relaxed), REFUSED_WHY[RF_RACED].load(Ordering::Relaxed),
+        REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED],
+        if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else if !super::tune::slots_read() { "; not read now (slots_read 0)" } else { "" }
     )
 }
 
@@ -2046,7 +2079,9 @@ fn slots_are_given_kept_and_thrown_out() {
     assert!(slot_range(h + SLOT_BYTES - 0x1000, 0x2000));
     assert!(placed_range(h + SLOT_BYTES - 0x1000, 0x2000) && mirror_at(h + SLOT_BYTES) - mirror_at(h) == SLOT_BYTES);
     // A chunk with a slot beside one without: no neighbours to give.
+    let nb = REFUSED_WHY[RF_NEIGHBOURS].load(Ordering::Relaxed);
     assert!(!slot_range(g + SLOT_BYTES - 0x1000, 0x2000));
+    assert_eq!(REFUSED_WHY[RF_NEIGHBOURS].load(Ordering::Relaxed), nb + 1);
     // Written: thrown out, read the old way from then on.
     slots_written(g + 0x10, 4);
     assert!(place_of(g + 0x1234) == Some(first + 0x1234) && !slot_range(g, PAGE) && !placed_live(g, PAGE));
@@ -2059,6 +2094,15 @@ fn slots_are_given_kept_and_thrown_out() {
     assert_eq!(mirror_at(t + 0x10), at);
     assert_eq!(guest_at(at), t + 0x10);
     assert!(placed_range(t, PAGE) && !placed_live(t, PAGE) && !slot_range(t, PAGE) && !in_slot(t));
+    // Switched off live: nothing is read from slots, they stay given and answer for their places.
+    assert!(super::tune::set("slots_read", 0));
+    assert!(!slot_range(h, PAGE) && !placed_live(h, PAGE) && place_of(h).is_some());
+    assert!(super::tune::set("slots_read", 1));
+    assert!(slot_range(h, PAGE) && placed_live(h, PAGE));
+    // Refused by why.
+    let (wide, out) = (REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), REFUSED_WHY[RF_OUT].load(Ordering::Relaxed));
+    assert!(!slot_range(g + 0x1000, 3 * SLOT_BYTES) && REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed) == wide + 1);
+    assert!(!slot_range(t, PAGE) && REFUSED_WHY[RF_OUT].load(Ordering::Relaxed) == out + 1);
     // Written before it had a slot: refused, and no slot is spent on it.
     let w = g + 6 * SLOT_BYTES;
     slots_written(w + 0x40, 8);
@@ -2066,7 +2110,9 @@ fn slots_are_given_kept_and_thrown_out() {
     // Room for one more slot (five, four given): two chunks need two.
     let k = g + 5 * SLOT_BYTES;
     assert!(!slot_range(k + SLOT_BYTES - 0x1000, 0x2000) && slot_range(k, PAGE));
+    let room = REFUSED_WHY[RF_ROOM].load(Ordering::Relaxed);
     assert!(!slot_range(g + 4 * SLOT_BYTES, PAGE), "all five given");
+    assert_eq!(REFUSED_WHY[RF_ROOM].load(Ordering::Relaxed), room + 1);
     // Ended: places still answer, nothing is read anew.
     SLOTS_ENDED.store(true, Ordering::Release);
     assert!(place_of(k).is_some() && !placed_live(k, PAGE) && !slot_range(k, PAGE));
