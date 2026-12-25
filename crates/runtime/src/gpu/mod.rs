@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 245] = [
+    static ALL: [Tunable; 246] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -222,7 +222,7 @@ pub mod tune {
         Tunable { name: "submit_fuse", env: "DS_SUBMIT_FUSE", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "behind_quiet", env: "DS_BEHIND_QUIET", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "behind_us", env: "DS_BEHIND_US", default: 300, value: AtomicU64::new(UNSET) },
-        Tunable { name: "async_gfx", env: "DS_ASYNC_GFX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "async_gfx", env: "DS_ASYNC_GFX", default: if cfg!(target_os = "macos") { 1 } else { 0 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "async_gfx_workers", env: "DS_ASYNC_GFX_WORKERS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "held_runs", env: "DS_HELD_RUNS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "past_repair", env: "DS_PAST_REPAIR", default: 1, value: AtomicU64::new(UNSET) },
@@ -297,6 +297,7 @@ pub mod tune {
         Tunable { name: "reload_check", env: "DS_RELOAD_CHECK", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_log", env: "DS_RELOAD_LOG", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reload_rows", env: "DS_RELOAD_ROWS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "run_multi_start", env: "DS_RUN_MULTI_START", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -319,12 +320,18 @@ pub mod tune {
         ALL.iter().find(|t| t.name == name).is_some_and(|t| t.value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| if v != UNSET && v > 0 { Some(v - 1) } else { None }).is_ok())
     }
 
-    /// The first read of a switch: its environment variable or default.
+    /// The first read of a switch: its environment variable, else the player's choice where the
+    /// advanced settings list a setting of its name (`dsconfig::advanced`, numeric keys), else its
+    /// default.
     #[cold]
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
-        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
+        let chosen = || {
+            let s = dsconfig::advanced::CATALOGUE.iter().find(|s| s.id == t.name)?;
+            s.chosen(&dsconfig::paths::Paths::current())?.parse().ok()
+        };
+        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).or_else(chosen).unwrap_or(t.default);
         t.value.store(v, Ordering::Relaxed);
         v
     }
@@ -811,6 +818,7 @@ pub mod tune {
     const RELOAD_CHECK: usize = 242;
     const RELOAD_LOG: usize = 243;
     const RELOAD_ROWS: usize = 244;
+    const RUN_MULTI_START: usize = 245;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -894,6 +902,15 @@ pub mod tune {
     #[inline]
     pub fn reload_rows() -> bool {
         get(RELOAD_ROWS) != 0
+    }
+
+    /// Runs for the parallel workers begin at a multi-draw packet too (1; `Cp::begins_run`), and
+    /// their length and shares are their draws, not their packets (2, the default since
+    /// 2026-12-25: a hall of 6,700 draws, many in multi-draws of ten: 140.5 to 121.8 ms a frame).
+    /// 0, as before: a run begins at the next plain draw or dispatch.
+    #[inline]
+    pub fn run_multi_start() -> u64 {
+        get(RUN_MULTI_START)
     }
 
     /// A command processor's read of memory that only batches it submitted before still write
@@ -1160,6 +1177,17 @@ pub mod tune {
         assert_eq!(ALL[BEHIND_QUIET].name, "behind_quiet");
         assert_eq!(ALL[BEHIND_US].name, "behind_us");
         assert_eq!(ALL[ASYNC_GFX].name, "async_gfx");
+        // #42: a draw left out while its pipeline compiles costs picture (a player's jersey
+        // missing for two flips at a camera cut): waiting is the default, leaving out opt-in.
+        assert_eq!(ALL[ASYNC_GFX].default, if cfg!(target_os = "macos") { 1 } else { 0 });
+        // A setting the player can choose has the switch's name, numeric keys, and the switch's
+        // default as its automatic value, on the systems that list it.
+        for s in dsconfig::advanced::CATALOGUE.iter().filter(|s| s.systems.contains(&std::env::consts::OS)) {
+            if let Some(t) = ALL.iter().find(|t| t.name == s.id) {
+                assert!(s.choices.iter().all(|c| c.key.parse::<u64>().is_ok()), "{}", s.id);
+                assert_eq!(s.automatic.parse::<u64>().ok(), Some(t.default), "{}", s.id);
+            }
+        }
         assert_eq!(ALL[ASYNC_GFX_WORKERS].name, "async_gfx_workers");
         assert_eq!(ALL[HELD_RUNS].name, "held_runs");
         assert_eq!(ALL[PAST_REPAIR].name, "past_repair");
@@ -1234,6 +1262,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_CHECK].name, "reload_check");
         assert_eq!(ALL[RELOAD_LOG].name, "reload_log");
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
+        assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
     }
 
     #[cfg(test)]
@@ -2429,10 +2458,15 @@ pub mod tune {
     }
 
     /// Graphics pipelines missing at a draw compiled in the background
-    /// (`exec::draw` `async_gfx`): 1 (default) a draw that may be left out
-    /// meanwhile is (no memory writes, no depth or stencil clear, every target
-    /// it writes drawn into in 3 of the 4 frames before); 0 every draw waits
-    /// for its pipeline (as before 2026-11-13). Live.
+    /// (`exec::draw` `async_gfx`): 1 a draw that may be left out meanwhile is
+    /// (no memory writes, no depth or stencil clear, every target it writes
+    /// drawn into in 3 of the 4 frames before); 0 (default since 2026-12-25; macOS keeps 1, and
+    /// its app doesn't list the setting)
+    /// every draw waits for its pipeline, and the first wait scans the draws
+    /// after it so their missing pipelines are made in parallel meanwhile
+    /// (`gfx_ahead`). Leaving out costs picture: #42, NBA 2K27's menu scene
+    /// lost a player's jersey, shorts and shoes for two flips at a camera cut
+    /// (11 and 15 draws left out; 0 left out and whole with 0). Live.
     #[inline]
     pub fn async_gfx() -> u64 {
         get(ASYNC_GFX)

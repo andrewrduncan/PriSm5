@@ -24495,7 +24495,7 @@ impl Exec {
             // outlines in 57 of 982 of a held view, none of 769 with a drain, 2026-12-25.)
             _ => self.submit_for("image reload"),
         }
-        super::images::with(|im| im.reloaded_on_gpu(keys));
+        super::images::with(|im| im.reloaded_on_gpu(keys, &list));
         if !snaps.is_empty() {
             let batch = self.batch_count;
             self.flush_for("reload check");

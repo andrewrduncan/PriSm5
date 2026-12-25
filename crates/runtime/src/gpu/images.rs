@@ -10785,6 +10785,11 @@ static RELOADS_STORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// The images reloaded most in the command stream, by bytes.
 fn reloads_line() -> String {
+    let c: Vec<u64> = RELOAD_RACES.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    reloads_by_line() + &format!("    reloads in the command stream against their image's mark: {}; covered by another write between listing and taking the mark off {}, reloaded by another executor meanwhile {}\n", c[0], c[1], c[2])
+}
+
+fn reloads_by_line() -> String {
     let g = RELOADS_BY.lock();
     let mut v: Vec<_> = g.iter().collect();
     v.sort_by_key(|(_, c)| std::cmp::Reverse(c[0] * c[1]));
@@ -10813,6 +10818,8 @@ pub(super) struct GpuReload {
     unless_unwritten: Option<(hal::Buffer, u64, u32, u32)>,
     /// With that: how its rows are stored into it by a shader (`rdna::kernels::rows_to_image`).
     store: Option<RowsStore>,
+    /// How often writes had covered it when it was listed (`RELOAD_RACES`).
+    notes: u64,
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -15516,6 +15523,7 @@ impl Images {
                     self.marked_only.remove(&k);
                 }
                 OVERWRITE_BY.lock().insert(k.base, (b, n));
+                *OVER_NOTES.lock().entry(k.base).or_default() += 1;
             }
         }
     }
@@ -16681,7 +16689,7 @@ impl Images {
             let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
             let m = &lay.mips[0];
             let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store });
+            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, notes: over_notes(k.base) });
         }
         Some(out)
     }
@@ -16727,8 +16735,18 @@ impl Images {
     }
 
     /// The overwritten images among `keys` were reloaded in the command stream (`gpu_reloads`).
-    pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey]) {
+    pub(super) fn reloaded_on_gpu(&mut self, keys: &[ImageKey], list: &[GpuReload]) {
         for k in keys {
+            if let Some(r) = list.iter().find(|r| r.base == k.base) {
+                use std::sync::atomic::Ordering::Relaxed;
+                RELOAD_RACES[0].fetch_add(1, Relaxed);
+                let (again, gone) = (over_notes(k.base) != r.notes, self.map.get(k).is_some_and(|i| i.image == r.image && !i.overwritten));
+                for (c, hit) in RELOAD_RACES[1..].iter().zip([again, gone]) {
+                    if hit && c.fetch_add(1, Relaxed) < 20 {
+                        crate::warn!("reload race: image {:#x} {}x{} {:?}: {}", k.base, k.width, k.height, k.format, if gone { "another executor reloaded it meanwhile" } else { "covered by another write since the reload was listed" });
+                    }
+                }
+            }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
             if super::exec::profiling() {
@@ -19832,6 +19850,18 @@ pub(super) struct SnapCheck {
     pub moved: u64,
     pub bytes: u64,
     pub boxed: Option<[u32; 4]>,
+}
+
+/// How often a buffer write covered the GPU-owned images at a base (`note_overwrites_marked`).
+static OVER_NOTES: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// Reloads in the command stream whose image's mark was no longer theirs when it was taken off:
+/// [reloads, covered by another write since they were listed (that mark is lost, the image keeps
+/// older bytes), reloaded by another executor meanwhile (the later one's bytes may land over newer
+/// contents)].
+static RELOAD_RACES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn over_notes(base: u64) -> u64 {
+    OVER_NOTES.lock().get(&base).copied().unwrap_or(0)
 }
 
 static OVERWRITE_BY: parking_lot::Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());

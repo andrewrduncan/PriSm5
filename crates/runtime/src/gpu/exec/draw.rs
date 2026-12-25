@@ -4472,6 +4472,11 @@ impl Exec {
                                 }
                             }
                         }
+                        // Waiting by default (`async_gfx` 0): the draws after this one queue
+                        // their missing pipelines first, made in parallel while this one is.
+                        if inline_made.is_none() && super::super::tune::async_gfx() == 0 && crate::gpu::compile::gfx_ahead() {
+                            cp.prefetch_gfx(&|a, n| self.writes_unfinished(a, n));
+                        }
                         let t = std::time::Instant::now();
                         let created = std::cell::Cell::new(inline_made.is_some());
                         let p = match inline_made {
