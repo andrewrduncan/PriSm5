@@ -2774,7 +2774,10 @@ static SERIAL_WHY_ACB: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 static HS_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The graphics command processor's own draws (`tune cp_classes`) by where they come from: [a
 /// run's first chunk, the rest of a chunk its worker stopped, a run too short to split, other].
-static DRAW_ORIGIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// [4]: the packet a worker stopped at, where the command processor resumes (else counted in
+/// [1]). `DRAW_ORIGIN_NS`: their time as `cp_classes` takes it, [ns, waits ns].
+static DRAW_ORIGIN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static DRAW_ORIGIN_NS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 /// Where the graphics queue's runs' chunks stopped (`tune cp_classes`): (run's signature, chunk,
 /// bytes from the run's first command, why, image) -> [stops, last frame, frames seen].
 type StopPlace = (u64, usize, u64, &'static str, u64);
@@ -3018,7 +3021,7 @@ pub fn reset_classes() {
     }
     OP_REFUSED.lock().clear();
     *STOP_PLACES.lock() = None;
-    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(DRAW_ORIGIN.iter()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
+    for c in CP_CLASSES.iter().flatten().chain(ACB_OPS.iter().flatten()).chain(STRETCH_OPS.iter().flatten()).chain(IDRAW_PARTS.iter().flatten()).chain(SERIAL_WHY.iter()).chain(SERIAL_WHY_ACB.iter()).chain(HS_CENSUS.iter()).chain(DRAW_ORIGIN.iter()).chain(DRAW_ORIGIN_NS.iter().flatten()).chain(PLAN_PHASES.iter()).chain(PLAN_WALK.iter()).chain(PLAN_MAIN_WRITES.iter()).chain(RUN_EPOCHS.iter()).chain(CB_CENSUS.iter().flatten()) {
         c.store(0, Ordering::Relaxed);
     }
     CP_CLASSES_FROM.store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3118,6 +3121,15 @@ pub fn classes_line() -> String {
     let why: Vec<String> = SERIAL_WHY.iter().zip(SERIAL_WHY_NAMES).map(|(c, name)| format!("{name} {:.1}", c.load(Ordering::Relaxed) as f64 / flips)).collect();
     s.push_str(&format!("    its serial commands per flip by why they were not in a parallel run: {}\n", why.join(", ")));
     let d: Vec<f64> = DRAW_ORIGIN.iter().map(|c| c.load(Ordering::Relaxed) as f64 / flips).collect();
+    let dt: Vec<String> = ["a run's first chunk", "the rest of a stopped chunk", "runs too short to split", "other", "the packet a worker stopped at"]
+        .iter()
+        .zip(DRAW_ORIGIN.iter().zip(&DRAW_ORIGIN_NS))
+        .map(|(name, (n, t))| {
+            let (n, ns, w) = (n.load(Ordering::Relaxed), t[0].load(Ordering::Relaxed), t[1].load(Ordering::Relaxed));
+            format!("{name} {:.1} packets {:.2} ms ({:.1} us each; waits {:.2} ms, {:.1} us each)", n as f64 / flips, ns as f64 / flips / 1e6, ns as f64 / n.max(1) as f64 / 1e3, w as f64 / flips / 1e6, w as f64 / n.max(1) as f64 / 1e3)
+        })
+        .collect();
+    s.push_str(&format!("    its draw packets per flip by origin, timed as the classes (waits apart): {}\n", dt.join("; ")));
     let mut places: Vec<(StopPlace, [u64; 3])> = STOP_PLACES.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
     let stops: u64 = places.iter().map(|p| p.1[0]).sum();
     places.sort_by_key(|p| std::cmp::Reverse(p.1[0]));
@@ -7997,8 +8009,12 @@ impl Cp {
                 SERIAL_WHY[k].fetch_add(1, Ordering::Relaxed);
             }
             let dispatch = matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
+            let mut origin: Option<usize> = None;
             if classes && command && !dispatch && self.main_gfx {
-                let k = if self.stop_rest.0 <= cur && cur < self.stop_rest.1 {
+                let k = if self.stop_rest.0 == cur {
+                    // (The packet its worker stopped at: the command processor resumes there.)
+                    4
+                } else if self.stop_rest.0 <= cur && cur < self.stop_rest.1 {
                     1
                 } else if self.par.is_some() {
                     0
@@ -8008,7 +8024,9 @@ impl Cp {
                     3
                 };
                 DRAW_ORIGIN[k].fetch_add(1, Ordering::Relaxed);
+                origin = Some(k);
             }
+            let t_origin = class_start(origin.is_some());
             let class = if command {
                 (if self.par.is_some() { 0 } else { 2 }) + dispatch as usize
             } else if is_state(opcode) {
@@ -8063,6 +8081,11 @@ impl Cp {
             self.wait_ctx = None;
             self.compile_ctx.set(None);
             class_end(class, t);
+            if let (Some(k), Some((t0, w0))) = (origin, t_origin) {
+                let waited = super::timeline::waited_ns().saturating_sub(w0);
+                DRAW_ORIGIN_NS[k][0].fetch_add((t0.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
+                DRAW_ORIGIN_NS[k][1].fetch_add(waited, Ordering::Relaxed);
+            }
             acb_op_end(opcode, ta);
             stretch_op_end(opcode, tw);
             if self.held.is_some() {
