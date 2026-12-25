@@ -115,6 +115,7 @@ impl Equeue {
         }
         drop(e);
         if any {
+            crate::thread::note_signal(self as *const _ as u64, || format!("equeue '{}' event ({ident},{filter})", self.name));
             self.cv.notify_all();
         }
         any

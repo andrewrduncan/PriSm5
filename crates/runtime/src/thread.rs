@@ -163,9 +163,75 @@ pub struct WaitGuard(Option<&'static GuestThread>);
 impl Drop for WaitGuard {
     fn drop(&mut self) {
         if let Some(t) = self.0 {
-            *t.wait.lock() = None;
+            let w = t.wait.lock().take();
+            if let (Some(w), Some(min)) = (w, long_wait_ms()) {
+                long_wait(t, &w, min);
+            }
         }
     }
+}
+
+/// `DS_WAIT_LONG_MS=N` (diagnosis, unset or 0: off): a guest thread's HLE wait of N ms or more is
+/// logged when it ends (thread, kind, object, its details then, who last signalled the object and
+/// what) and, while a timeline records, drawn on the thread's own track (`gpu::timeline`).
+pub fn long_wait_ms() -> Option<u64> {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_WAIT_LONG_MS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0))
+}
+
+/// The latest signal of each waited-on object (`DS_WAIT_LONG_MS`): by object, the signalling thread's
+/// name, when, and what it signalled.
+static SIGNALS: Mutex<Option<std::collections::HashMap<u64, (String, std::time::Instant, String)>>> = Mutex::new(None);
+
+/// Object `obj` (as its waits name it, `waiting`) is signalled now by the calling thread, guest or
+/// host (nothing unless `DS_WAIT_LONG_MS`).
+pub fn note_signal(obj: u64, what: impl FnOnce() -> String) {
+    if long_wait_ms().is_none() {
+        return;
+    }
+    let e = (crate::log::thread_name(), std::time::Instant::now(), what());
+    SIGNALS.lock().get_or_insert_with(Default::default).insert(obj, e);
+}
+
+/// Lines logged for long waits; past `LONG_WAIT_LINES` only counted (job workers idle in long
+/// waits all the time), the timeline still gets them.
+static LONG_WAITS: AtomicU64 = AtomicU64::new(0);
+const LONG_WAIT_LINES: u64 = 4000;
+
+/// Who last signalled a waited-on object, against a wait from `since` to `end`.
+fn describe_signal(rec: Option<(String, std::time::Instant, String)>, since: std::time::Instant, end: std::time::Instant) -> String {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    match rec {
+        None => "never signalled (since DS_WAIT_LONG_MS)".to_string(),
+        Some((who, at, what)) => match at.checked_duration_since(since) {
+            Some(d) => format!("last signalled by '{who}' {:.2} ms into the wait ({:.2} ms before its end): {what}", ms(d), ms(end.saturating_duration_since(at))),
+            None => format!("last signalled by '{who}' {:.2} ms before the wait began: {what}", ms(since.duration_since(at))),
+        },
+    }
+}
+
+#[test]
+fn a_long_wait_says_who_signalled_its_object_and_when() {
+    let t0 = std::time::Instant::now();
+    let (at, end) = (t0 + std::time::Duration::from_millis(40), t0 + std::time::Duration::from_millis(42));
+    assert_eq!(describe_signal(Some(("vblank".into(), at, "equeue 'flip' event (1,-13)".into())), t0, end), "last signalled by 'vblank' 40.00 ms into the wait (2.00 ms before its end): equeue 'flip' event (1,-13)");
+    assert_eq!(describe_signal(Some(("w".into(), t0, "sema 's' +1".into())), at, end), "last signalled by 'w' 40.00 ms before the wait began: sema 's' +1");
+    assert!(describe_signal(None, t0, end).starts_with("never signalled"));
+}
+
+fn long_wait(t: &GuestThread, w: &WaitInfo, min_ms: u64) {
+    let took = w.since.elapsed();
+    if took.as_millis() < min_ms as u128 {
+        return;
+    }
+    let detail = w.detail.map(|d| d(w.obj)).unwrap_or_default();
+    let by = describe_signal(SIGNALS.lock().as_ref().and_then(|m| m.get(&w.obj).cloned()), w.since, std::time::Instant::now());
+    let flip = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    let name = t.name();
+    if LONG_WAITS.fetch_add(1, Ordering::Relaxed) < LONG_WAIT_LINES {
+        crate::info!("long wait: thread {} '{name}' {:.1} ms in {} {:#x} (ended at flip {flip}) {detail}; {by}", t.id, took.as_secs_f64() * 1e3, w.what, w.obj);
+    }
+    crate::gpu::timeline::span_ago(took.as_micros() as u64, || format!("wait {:.1} ms: {} {:#x} {detail}; {by}", took.as_secs_f64() * 1e3, w.what, w.obj));
 }
 
 /// Records that the current guest thread is about to block on `obj`.

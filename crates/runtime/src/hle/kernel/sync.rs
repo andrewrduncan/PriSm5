@@ -418,6 +418,7 @@ impl GCond {
     fn note_signal(&self, broadcast: bool) {
         (if broadcast { &self.broadcasts } else { &self.signals }).fetch_add(1, Ordering::Relaxed);
         self.last_by.store(crate::thread::current().map_or(0, |t| t.id), Ordering::Relaxed);
+        crate::thread::note_signal(self as *const _ as u64, || if broadcast { "cond broadcast".into() } else { "cond signal".into() });
         self.last_ms.store(crate::log::elapsed_ms() as u64, Ordering::Relaxed);
     }
     fn signal(&self) {
@@ -875,6 +876,7 @@ sysv! {
         let mut c = s.count.lock();
         if *c + n > s.max { return sce(EINVAL); }
         *c += n;
+        crate::thread::note_signal(h, || format!("sema '{}' +{n}", s.name));
         s.cv.notify_all();
         0
     }
@@ -918,6 +920,7 @@ sysv! {
         let mut c = s.count.lock();
         if *c == i32::MAX { return posix_err(EOVERFLOW); }
         *c += 1;
+        crate::thread::note_signal(s as *const GSema as u64, || "posix sem +1".into());
         s.cv.notify_one();
         0
     }
@@ -939,6 +942,7 @@ sysv! {
     fn sceKernelSetEventFlag(h: u64, bits: u64) -> i32 {
         let Some(e) = ef_from(h) else { return sce(ESRCH) };
         *e.bits.lock() |= bits;
+        crate::thread::note_signal(h, || format!("event flag '{}' bits {bits:#x}", e.name));
         e.cv.notify_all();
         0
     }
