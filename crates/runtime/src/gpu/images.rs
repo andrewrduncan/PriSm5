@@ -12035,6 +12035,29 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
     r
 }
 
+/// Waits, without the image cache's lock, until the uploads in flight leave room for one more of
+/// `bytes`: `submit_held` waits for the card under it (17-29 ms each while a level loaded, every
+/// recorder behind it). At most 1 s; then `submit_held` waits as before.
+fn wait_for_room(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    let mut waited = false;
+    while !with(|im| im.room_for(bytes)) && t0.elapsed().as_millis() < 1000 {
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    if waited {
+        let ns = t0.elapsed().as_nanos() as u64;
+        ROOM_WAITS[0].fetch_add(1, Relaxed);
+        ROOM_WAITS[1].fetch_add(ns, Relaxed);
+        ROOM_WAITS[2].fetch_max(ns, Relaxed);
+        super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("room for a large texture among the uploads in flight ({} MiB; not under the image cache's lock)", bytes >> 20));
+    }
+}
+
+/// `wait_for_room`: [waits, ns, the longest ns].
+static ROOM_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Large deferred uploads (`place_large`): [recorded, tried again as a mapping changed, left to the
 /// CPU, ns in all, ns of them under the cache's lock, the longest of those].
 static LARGE_LATER: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
@@ -12042,10 +12065,11 @@ static LARGE_LATER: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atom
 /// The status line of [`LARGE_LATER`].
 fn large_later_line() -> String {
     let copied = [0, 1, 2, 3, 4].map(|i| COPIED_IN[i].load(std::sync::atomic::Ordering::Relaxed));
+    let room = [0, 1, 2].map(|i| ROOM_WAITS[i].load(std::sync::atomic::Ordering::Relaxed));
     let [n, again, cpu, all, locked, most] = [0, 1, 2, 3, 4, 5].map(|i| LARGE_LATER[i].load(std::sync::atomic::Ordering::Relaxed));
     format!(
-        "    large textures uploaded after the image cache's lock: {n} ({:.1} ms, of them {:.1} under it, the longest {:.2}), {again} chosen again as a mapping changed, {cpu} left to the CPU; bytes in no import window copied into the staging {} times ({} MiB, {:.1} ms, the longest {:.1}), {} without room there\n",
-        all as f64 / 1e6, locked as f64 / 1e6, most as f64 / 1e6, copied[0], copied[1] >> 20, copied[2] as f64 / 1e6, copied[3] as f64 / 1e6, copied[4]
+        "    large textures uploaded after the image cache's lock: {n} ({:.1} ms, of them {:.1} under it, the longest {:.2}), {again} chosen again as a mapping changed, {cpu} left to the CPU; bytes in no import window copied into the staging {} times ({} MiB, {:.1} ms, the longest {:.1}), {} without room there; waits for room outside the lock {} ({:.1} ms, the longest {:.1})\n",
+        all as f64 / 1e6, locked as f64 / 1e6, most as f64 / 1e6, copied[0], copied[1] >> 20, copied[2] as f64 / 1e6, copied[3] as f64 / 1e6, copied[4], room[0], room[1] as f64 / 1e6, room[2] as f64 / 1e6
     )
 }
 
@@ -12161,6 +12185,8 @@ fn place_large(job: &RefreshJob) -> Option<Result<Prepared, String>> {
             }
         }
         let stage = staged.as_ref().map(|s| s.0.of);
+        // (Its tiled bytes and its rows.)
+        wait_for_room(2 * c.parts.iter().map(|&(mip, layer, _, _)| range(mip, layer).1).sum::<u64>());
         let done = with(|im| {
             let t_locked = std::time::Instant::now();
             // (Its image dropped or written by the GPU meanwhile: nothing to copy, `commit_refresh`.)
@@ -12822,6 +12848,14 @@ impl Images {
             self.copy_timeline = sem;
         }
         Some((self.copy_pool, self.copy_timeline))
+    }
+
+    /// Whether an upload of `bytes` is submitted without a wait for the card (`submit_held`);
+    /// finished ones are recycled first.
+    fn room_for(&mut self, bytes: u64) -> bool {
+        self.reap(usize::MAX, u64::MAX);
+        let held: u64 = self.inflight.iter().map(|x| x.3.bytes()).sum();
+        self.inflight.is_empty() || (self.inflight.len() < MAX_INFLIGHT && held + bytes <= DETILE_INFLIGHT)
     }
 
     /// Records and submits a transfer reading what `s` holds without waiting
