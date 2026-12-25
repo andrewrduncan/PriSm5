@@ -2980,13 +2980,31 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
     Ok(())
 }
 
+/// The written-bit maps' bit page for the mirror page at place `at` (maps of `map_page` pages; the
+/// span's places end at `span_end`). A dword's bit: a page's bits are page / 32 bytes at
+/// page_index * page / 32. The map goes by guest pages, as the write-back reads it (`mark_word`):
+/// the place's guest page. None: a slot's place (chunk table step 3): slots are only read, and
+/// their guest pages lie outside what the maps cover.
+fn mark_page_of(at: u64, map_page: u64, span_end: u64) -> Option<u64> {
+    (at < span_end).then(|| (guest_at(at) - MIRROR_BASE) / 32 / map_page)
+}
+
+#[test]
+fn a_slots_page_has_no_written_bits() {
+    let span_end = rdna::translate::block_zero();
+    let map_page = 64 << 10;
+    assert_eq!(mark_page_of(0, map_page, span_end), Some(0));
+    assert_eq!(mark_page_of(span_end - 1, map_page, span_end), Some((guest_at(span_end - 1) - MIRROR_BASE) / 32 / map_page));
+    // (Behind the span: the zero page, page table and slots.)
+    assert_eq!(mark_page_of(span_end, map_page, span_end), None);
+    assert_eq!(mark_page_of(with_slots(super::block::bytes(), 4).1 + 0x1234, map_page, span_end), None);
+}
+
 /// Claims the written-bit maps' bit page covering mirror page `p` (in
 /// every map) for the next bind, when it has none yet.
 fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> Result<(), String> {
     let Some(sm) = SPARSE_MARKS.get() else { return Ok(()) };
-    // (A dword's bit: a page's bits are page / 32 bytes at page_index * page / 32. The map goes
-    // by guest pages, as the write-back reads it (`mark_word`): place `p`'s guest page.)
-    let k = (guest_at(p * m.page) - MIRROR_BASE) / 32 / sm.page;
+    let Some(k) = mark_page_of(p * m.page, sm.page, rdna::translate::block_zero()) else { return Ok(()) };
     let (w, bit) = ((k / 64) as usize, 1u64 << (k % 64));
     if g.mark_claimed[w] & bit != 0 {
         return Ok(());
