@@ -24612,10 +24612,9 @@ impl Exec {
     /// executor's number until the batch it records into is submitted (one inside a draw keeps
     /// the draw's).
     fn own_work<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let outer = self.open_gen.work_begins();
-        let r = f(self);
-        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
-        r
+        // DIAGNOSIS ONLY (diag/clear-guard-off, never for main): the guard taken out, the net kept:
+        // a lookup with no number out counts in 'handed out with nothing published'.
+        f(self)
     }
 
     fn resolve_pending_clears(&mut self, keys: &[super::images::ImageKey]) {

@@ -2950,7 +2950,6 @@ impl Exec {
         }
         // (Its own work from here: the upscaled frame's output and the UI layer below look images
         // up before the draw does, and with no batch open they were destroyable until `begin`.)
-        let outer = self.open_gen.work_begins();
         if ps_now == super::super::upcomp::SCENE_COMPOSITE_PS {
             self.up_plan = super::super::upcomp::take_plan();
         } else if ps_now == super::super::uiscale::COMPOSITE_PS {
@@ -2971,6 +2970,8 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
+        // DIAGNOSIS ONLY (diag/clear-guard-off): the number taken late again, after the output and UI layer.
+        let outer = self.open_gen.work_begins();
         let r = self.draw_inner(cp, &args, false);
         self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         set_snap_verts(None);
