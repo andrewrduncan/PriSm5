@@ -31537,6 +31537,22 @@ impl Exec {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("gpu[{}]: fill kernel cs {:#x} stays a dispatch: indirect {}, COMPUTE_NUM_THREAD_X {:#x}, start {:?}", self.name, p.addr, indirect.is_some(), cp.reg(Space::Sh, 0x207), [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)]));
         }
+        if let Some(why) = verify::fill_refused(&p) {
+            // Once per program and reason: a fill kernel whose value is not taken (so its
+            // writes reload what they cover).
+            static SEEN: Mutex<Vec<(u64, &'static str)>> = Mutex::new(Vec::new());
+            let mut g = SEEN.lock();
+            if g.len() < 64 && !g.contains(&(p.addr, why)) {
+                g.push((p.addr, why));
+                drop(g);
+                let d = super::desc::Vsharp::decode(&p.user[0..4]);
+                crate::info!(
+                    "gpu[{}]: fill kernel cs {:#x} not a fill: {why}; V# base {:#x} records {} stride {} format {} dst_sel {:#x} add_tid {} oob {} (raw {:08x?}); s4..s7 {:08x?}; groups {groups:?} local {local:?} threads x {threads_x} (initiator {initiator:#x}), indirect {}, start {:?} (flip {})",
+                    self.name, p.addr, d.base, d.num_records, d.stride, d.format, d.dst_sel, d.add_tid, d.oob_select, d.raw, &p.user[4..8], indirect.is_some(),
+                    [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)], super::FRAMES.load(Ordering::Relaxed)
+                );
+            }
+        }
         if verify::is_pattern_fill(&p) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("gpu[{}]: pattern fill cs {:#x}: plain {plain} (indirect {}), fill_dma {}, fe2 {}, mirror mode {}", self.name, p.addr, indirect.is_some(), super::tune::fill_dma(), super::fe2::on(), super::resident::mirror_mode()));
