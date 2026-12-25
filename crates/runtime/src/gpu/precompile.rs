@@ -423,6 +423,7 @@ fn load() {
         // passed, the rest read.)
         if let Some(text) = STORE.get().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()) {
             let dead = dead_recipes(&text);
+            *UNNUMBERED.lock() = Some(unnumbered_recipes(&text));
             for (k, line) in text.lines().enumerate() {
                 let rank = k as u32;
                 if line.starts_with("G ") && gfx_rules(line).is_some_and(|n| n != super::compbench::PREPARATION_RULES) {
@@ -2057,9 +2058,6 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     Some(StageSeen { user_sgprs, wave64, base_instance, ps_input_addr, ps_inputs, mrt, early_tests, early_ok, depth_side, lod_measure, resources, pos_xform, learn })
 }
 
-/// `G <vs hash> <ps hash> ; <vertex stage> ; <pixel stage | -> ; <state>`;
-/// the state: rect, colors, blend (hex), write masks, depth format,
-/// primitive class, depth clamp.
 /// A recipe's name for its dead mark: its line as this version writes it without the rules number,
 /// hashed.
 fn recipe_digest(r: &GfxRecipe) -> u64 {
@@ -2074,9 +2072,46 @@ fn gfx_rules(line: &str) -> Option<u32> {
 }
 
 /// [recipes marked dead this session, loaded recipes passed as dead, recipes of other preparation
-/// rules passed]: recipes an older analysis wrote, whose resources no plan of their programs takes
-/// (`shaders::spec_fits_code`).
-pub(crate) static GFX_DEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// rules passed, recipes of today's rules that failed and fit no plan]: recipes an older analysis
+/// wrote, whose resources no plan of their programs takes (`shaders::spec_fits_code`). The last
+/// are never marked: written by today's analysis, their plan differs by its mode (a data waiter's,
+/// `DS_GPU_DATA_LOADS`, `gpu_lengths`), not by its age; their number says whether recording the
+/// plan mode in recipes is worth it.
+pub(crate) static GFX_DEAD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The digests of loaded recipes written without a rules number (before 2026-12-25), the only
+/// ones `mark_if_unfit` marks dead.
+static UNNUMBERED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// The recipes a store holds only in lines without a rules number: one also written with a number
+/// counts as numbered.
+fn unnumbered_recipes(text: &str) -> std::collections::HashSet<u64> {
+    let (mut old, mut numbered) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for line in text.lines().filter(|l| l.starts_with("G ")) {
+        if let Some(r) = parse_gfx(&line[2..]) {
+            if gfx_rules(line).is_some() { &mut numbered } else { &mut old }.insert(recipe_digest(&r));
+        }
+    }
+    old.retain(|d| !numbered.contains(d));
+    old
+}
+
+/// What a failed recipe's fit gives: nothing, a dead mark (an older version's recipe that fits no
+/// plan), or a count (today's rules, `GFX_DEAD[3]`).
+#[derive(Debug, PartialEq)]
+enum Unfit {
+    Fits,
+    MarkDead,
+    TodaysRules,
+}
+
+fn unfit_verdict(fits: bool, unnumbered: bool) -> Unfit {
+    match (fits, unnumbered) {
+        (true, _) => Unfit::Fits,
+        (false, true) => Unfit::MarkDead,
+        (false, false) => Unfit::TodaysRules,
+    }
+}
 
 /// The recipes a store marks dead (`g- <digest>` lines), unless the same recipe was written again
 /// after its mark (a session made it after all).
@@ -2092,8 +2127,9 @@ fn dead_recipes(text: &str) -> std::collections::HashSet<u64> {
     last.into_iter().filter(|(_, (g, d))| d > g).map(|(d, _)| d).collect()
 }
 
-/// A recipe that failed: marked dead in the store, once, only when a stage's recorded resources
-/// fit no plan of its kept code (an older analysis wrote it; it would fail at every start). The
+/// A recipe that failed: marked dead in the store, once, only when it was written without a rules
+/// number and a stage's recorded resources fit no plan of its kept code (an older analysis wrote
+/// it; it would fail at every start). The
 /// plan is made again here, so a failure of another kind (the store unreadable, the work
 /// cancelled, memory short) never marks a recipe whose resources fit; nor one whose code is not
 /// kept or does not decode.
@@ -2101,18 +2137,26 @@ fn mark_if_unfit(r: &GfxRecipe, vs_addr: u64, ps_addr: u64) {
     static MARKED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
     let Some((vs, ps)) = gfx_specs(r, vs_addr, ps_addr) else { return };
     let unfit = |h: u64, s: &Spec| code_of(h).is_some_and(|c| !super::shaders::spec_fits_code(&c, h, s));
-    if !(unfit(r.vs, &vs) || ps.as_ref().is_some_and(|p| unfit(r.ps, p))) {
-        return;
-    }
     let d = recipe_digest(r);
+    let unnumbered = UNNUMBERED.lock().as_ref().is_some_and(|u| u.contains(&d));
+    match unfit_verdict(!(unfit(r.vs, &vs) || ps.as_ref().is_some_and(|p| unfit(r.ps, p))), unnumbered) {
+        Unfit::Fits => return,
+        Unfit::TodaysRules => {
+            GFX_DEAD[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Unfit::MarkDead => {}
+    }
     if MARKED.lock().get_or_insert_with(Default::default).insert(d) {
         GFX_DEAD[0].fetch_add(1, Ordering::Relaxed);
         store_line(&format!("g- {d:016x}\n"));
     }
 }
 
-/// A `G` line: the recipe, then the preparation rules it was written under (`gfx_rules`; a word
-/// older versions' readers pass).
+/// `G <vs hash> <ps hash> ; <vertex stage> ; <pixel stage | -> ; <state> r<rules>`;
+/// the state: rect, colors, blend (hex), write masks, depth format,
+/// primitive class, depth clamp, fill mode; then the preparation rules it was written under
+/// (`gfx_rules`; a word older versions' readers pass).
 fn format_gfx(r: &GfxRecipe) -> String {
     format!("{} r{}\n", gfx_body(r), super::compbench::PREPARATION_RULES)
 }
@@ -2280,7 +2324,7 @@ pub fn status() -> String {
     let made = if super::tune::precompile() >= 2 {
         let g: Vec<u64> = GFX_DONE.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!(
-            "{made}; graphics pipelines made from objects: {} ({:.1} s), {} present already, {} failed ({} created for draws measuring LOD statistics in rotation); recipes whose resources no plan of their programs takes: {} marked dead now, {} passed as marked, {} of other preparation rules passed; objects' jobs queued again ahead of the start-up ones: {} compute, {} graphics",
+            "{made}; graphics pipelines made from objects: {} ({:.1} s), {} present already, {} failed ({} created for draws measuring LOD statistics in rotation); recipes whose resources no plan of their programs takes: {} marked dead now, {} passed as marked, {} of other preparation rules passed, {} of today's rules failed fitting no plan (not marked); objects' jobs queued again ahead of the start-up ones: {} compute, {} graphics",
             g[0],
             g[1] as f64 / 1e9,
             g[2],
@@ -2289,6 +2333,7 @@ pub fn status() -> String {
             GFX_DEAD[0].load(Ordering::Relaxed),
             GFX_DEAD[1].load(Ordering::Relaxed),
             GFX_DEAD[2].load(Ordering::Relaxed),
+            GFX_DEAD[3].load(Ordering::Relaxed),
             URGENT[0].load(Ordering::Relaxed),
             URGENT[1].load(Ordering::Relaxed)
         )
@@ -2509,6 +2554,15 @@ mod tests {
         assert_eq!(dead_recipes(&marked), [recipe_digest(&old)].into_iter().collect());
         // (Learned again after its mark, by a session whose analysis takes it: alive.)
         assert!(dead_recipes(&(marked + &format_gfx(&old))).is_empty());
+        // Only a recipe without a rules number is marked; one held with and without counts as numbered.
+        assert_eq!(unnumbered_recipes(&store), [recipe_digest(&old)].into_iter().collect());
+        assert!(unnumbered_recipes(&(store.clone() + &format_gfx(&old))).is_empty());
+        assert_eq!(unfit_verdict(false, true), Unfit::MarkDead);
+        assert_eq!(unfit_verdict(false, false), Unfit::TodaysRules, "numbered and unfitting: counted, never marked");
+        assert_eq!(unfit_verdict(true, true), Unfit::Fits);
+        // (Older versions' readers take a numbered line: the word after the fill mode is passed,
+        // as the parser here, unchanged in that part since 2026-12-11, shows.)
+        assert!(parse_gfx(format_gfx(&good).trim_end().strip_prefix("G ").unwrap()) == parse_gfx(&gfx_body(&good)[2..]));
     }
 
     #[test]
