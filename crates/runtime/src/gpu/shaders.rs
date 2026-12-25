@@ -5090,11 +5090,15 @@ fn vertex_words<R: RegRead + ?Sized>(cp: &R, code_hash: u64, user_sgprs: u16, us
 /// Resolves and translates the pixel shader bound on `cp`.
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     VERTEX_WORDS_OF.with(|c| c.set(0));
-    match prepare_ps_once(cp) {
+    let r = match prepare_ps_once(cp) {
         // (Its plan was made just now: `vertex_words` knows it from here on.)
         Err(e) if e == VERTEX_WORDS_MISSING => prepare_ps_once(cp),
         r => r,
+    };
+    if let Ok(p) = &r {
+        super::drawdump::prepared(cp, ngg_addr_of(cp), p);
     }
+    r
 }
 
 fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {

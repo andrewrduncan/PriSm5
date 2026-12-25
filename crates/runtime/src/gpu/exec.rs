@@ -32629,6 +32629,7 @@ pub fn status() -> String {
         + &crate::mem::remap_status()
         + &::platform::mapstats::line()
         + &super::holes::extent_line()
+        + &super::drawdump::arm()
         + &crate::mem::prot_census()
         + &crate::hosted::status()
         + &crate::placement::status()

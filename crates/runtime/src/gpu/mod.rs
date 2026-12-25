@@ -3432,6 +3432,7 @@ mod present_metal;
 pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
+pub mod drawdump;
 pub mod holes;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
