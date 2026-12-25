@@ -2750,29 +2750,31 @@ fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
 /// At the commit the images are settled (`Images::single_settled`) BEFORE the stretch's
 /// overwrites are applied, so a write after the clear still reloads; a dropped stretch leaves
 /// nothing behind, the image cache untouched.
+/// Each is recorded with the Vulkan image cleared: one replaced by the commit is not settled but
+/// marked overwritten (`Images::single_settled_held`).
 #[derive(Default, Debug)]
-pub struct HeldSingles(pub Vec<ImageKey>);
+pub struct HeldSingles(pub Vec<(ImageKey, hal::Image)>);
 
 impl HeldSingles {
-    /// A clear of `k` recorded in the stretch.
-    pub fn cleared<S: std::hash::BuildHasher>(&mut self, k: ImageKey, over: &mut std::collections::HashSet<ImageKey, S>) {
+    /// A clear of `k` (Vulkan image `image`) recorded in the stretch.
+    pub fn cleared<S: std::hash::BuildHasher>(&mut self, k: ImageKey, image: hal::Image, over: &mut std::collections::HashSet<ImageKey, S>) {
         over.remove(&k);
-        if !self.0.contains(&k) {
-            self.0.push(k);
+        if !self.0.contains(&(k, image)) {
+            self.0.push((k, image));
         }
     }
 
     /// Another chunk's clears (`Exec::merge_held_chunk`).
     pub fn merge(&mut self, other: &HeldSingles) {
-        for &k in &other.0 {
-            if !self.0.contains(&k) {
-                self.0.push(k);
+        for &e in &other.0 {
+            if !self.0.contains(&e) {
+                self.0.push(e);
             }
         }
     }
 
     /// The images to settle at the commit, before the overwrites; empty after.
-    pub fn take(&mut self) -> Vec<ImageKey> {
+    pub fn take(&mut self) -> Vec<(ImageKey, hal::Image)> {
         std::mem::take(&mut self.0)
     }
 }
@@ -2786,8 +2788,12 @@ mod held_singles_tests {
         ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false }
     }
 
+    fn img(raw: u64) -> hal::Image {
+        <hal::Image as hal::AsRaw>::from_raw(raw)
+    }
+
     /// What a commit applies: (images settled, then images marked overwritten).
-    fn commit(s: &mut HeldSingles, over: &mut HashSet<ImageKey>) -> (Vec<ImageKey>, HashSet<ImageKey>) {
+    fn commit(s: &mut HeldSingles, over: &mut HashSet<ImageKey>) -> (Vec<(ImageKey, hal::Image)>, HashSet<ImageKey>) {
         (s.take(), std::mem::take(over))
     }
 
@@ -2795,8 +2801,8 @@ mod held_singles_tests {
     fn a_held_clear_settles_at_the_commit_and_takes_the_pass_out_of_the_overwrites() {
         let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
         over.insert(key(1)); // the pass's own writes, noted in the stretch
-        s.cleared(key(1), &mut over);
-        assert_eq!(commit(&mut s, &mut over), (vec![key(1)], HashSet::new()));
+        s.cleared(key(1), img(1), &mut over);
+        assert_eq!(commit(&mut s, &mut over), (vec![(key(1), img(1))], HashSet::new()));
         assert!(s.0.is_empty());
     }
 
@@ -2804,9 +2810,9 @@ mod held_singles_tests {
     fn a_dropped_stretch_leaves_nothing_to_settle() {
         let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
         over.insert(key(1));
-        s.cleared(key(1), &mut over);
+        s.cleared(key(1), img(1), &mut over);
         // (`Exec::past_drop`: the stretch's notes are cleared, nothing reaches the image cache.)
-        s.0.clear();
+        s.take();
         over.clear();
         assert_eq!(commit(&mut s, &mut over), (vec![], HashSet::new()));
     }
@@ -2815,30 +2821,76 @@ mod held_singles_tests {
     fn two_clears_of_one_image_in_a_stretch_settle_it_once() {
         let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
         over.insert(key(1));
-        s.cleared(key(1), &mut over);
+        s.cleared(key(1), img(1), &mut over);
         over.insert(key(1));
-        s.cleared(key(1), &mut over);
-        s.cleared(key(2), &mut over);
-        assert_eq!(commit(&mut s, &mut over), (vec![key(1), key(2)], HashSet::new()));
+        s.cleared(key(1), img(1), &mut over);
+        s.cleared(key(2), img(2), &mut over);
+        assert_eq!(commit(&mut s, &mut over), (vec![(key(1), img(1)), (key(2), img(2))], HashSet::new()));
     }
 
     #[test]
     fn a_write_after_the_clear_still_reloads_and_one_before_it_does_not() {
         let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
-        // Before: another write, then the pass: the clear covers both.
         over.insert(key(1));
-        s.cleared(key(1), &mut over);
-        // After: a write into the second image after its clear stays an overwrite, applied after
-        // the settling (the reload wins, as without the clear).
-        s.cleared(key(2), &mut over);
+        s.cleared(key(1), img(1), &mut over);
+        s.cleared(key(2), img(2), &mut over);
         over.insert(key(2));
         let (settled, marked) = commit(&mut s, &mut over);
-        assert_eq!(settled, vec![key(1), key(2)]);
+        assert_eq!(settled, vec![(key(1), img(1)), (key(2), img(2))]);
         assert_eq!(marked, HashSet::from([key(2)]));
-        // Two chunks merged keep both.
-        let mut a = HeldSingles(vec![key(1)]);
-        a.merge(&HeldSingles(vec![key(1), key(3)]));
-        assert_eq!(a.0, vec![key(1), key(3)]);
+        let mut a = HeldSingles(vec![(key(1), img(1))]);
+        a.merge(&HeldSingles(vec![(key(1), img(1)), (key(3), img(3))]));
+        assert_eq!(a.0, vec![(key(1), img(1)), (key(3), img(3))]);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod held_single_images_tests {
+    use super::*;
+
+    fn add(im: &mut Images, base: u64, raw: u64, overwritten: bool) -> ImageKey {
+        let key = ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false };
+        im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+            source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+            write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+            mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten,
+            writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(1) });
+        if overwritten {
+            im.overwritten_keys.insert(key);
+            im.pending_overwrites += 1;
+        }
+        key
+    }
+
+    /// Point 2: settled by key and image; an image replaced before the commit is given back to be
+    /// marked overwritten, and its mark is left as it was.
+    #[test]
+    fn a_held_clear_settles_only_the_image_it_cleared() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let a = add(&mut im, 0x1000_0000, 1, true);
+        let b = add(&mut im, 0x2000_0000, 2, true);
+        let cleared = [(a, im.image_of(&a).unwrap()), (b, <hal::Image as hal::AsRaw>::from_raw(9))];
+        let back = im.single_settled_held(&cleared);
+        assert_eq!(back, vec![b], "b holds another Vulkan image now");
+        assert!(!im.map[&a].overwritten && !im.overwritten_keys.contains(&a), "a: the reload of the pass's bytes is not needed");
+        assert!(im.map[&b].overwritten && im.overwritten_keys.contains(&b), "b untouched");
+        // An image gone altogether is given back too.
+        let c = add(&mut im, 0x3000_0000, 3, false);
+        let ci = im.image_of(&c).unwrap();
+        im.map.remove(&c);
+        assert_eq!(im.single_settled_held(&[(c, ci)]), vec![c]);
+    }
+
+    /// Point 1: a block view placed on another image, or copied into one, is refused on a held
+    /// stretch.
+    #[test]
+    fn a_held_clear_refuses_an_image_placed_on_another() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let a = add(&mut im, 0x1000_0000, 1, false);
+        let t = add(&mut im, 0x4000_0000, 4, false);
+        assert_eq!(im.single_held_refusal(&a), Ok(()));
+        im.placed.insert(a, (t, im.image_of(&t).unwrap()));
+        assert_eq!(im.single_held_refusal(&a), Err("placed on another image"));
     }
 }
 
@@ -2848,8 +2900,8 @@ pub const SINGLE_KEYS: u32 = 0x1010_1010;
 
 /// Single-colour clears (`tune single_clears`): [made (settled), logged only (2), refused, images
 /// learned with single-colour keys (`Images::learn_single`), recorded in a held stretch that was
-/// dropped].
-pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// dropped, recorded in a held stretch whose image was replaced before its commit].
+pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The texel words of `element` for an image of `bytes`-byte texels: only an element of exactly
 /// one texel (4 or 8 bytes) is one.
@@ -18058,6 +18110,12 @@ impl Images {
     /// `single_colour` for a held executor: the keys' fill may be one of its own `held` fills
     /// (recorded in its stretch, not yet the image cache's), the last of them first.
     pub fn single_colour_held(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill]) -> Result<(ImageKey, hal::ClearColor), &'static str> {
+        self.single_colour_in(base, bytes, element, held, &[]).map(|(k, c, _)| (k, c))
+    }
+
+    /// `single_colour_held`, also given the blocks the held work before a held run filled (`run`:
+    /// their words are not known to its chunks, so keys among them refuse), and the keys' address.
+    fn single_colour_in(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill], run: &[(u64, u64)]) -> Result<(ImageKey, hal::ClearColor, u64), &'static str> {
         let &(meta, k) = self.single_meta.get(&base).ok_or("no image read with single-colour keys there")?;
         let img = self.map.get(&k).ok_or("its image is gone")?;
         if !img.gpu_written {
@@ -18070,14 +18128,52 @@ impl Images {
             return Err("the pass does not reach every block");
         }
         let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        let keys = held.iter().rev().find(|f| f.base == meta).map(|f| (f.word, f.len, f.doubted)).or_else(|| self.loose_fills.get(&meta).filter(|f| f.recent(now)).map(|f| (f.word, f.len, f.doubted)));
+        let own = held.iter().rev().find(|f| f.base == meta).map(|f| (f.word, f.len, f.doubted));
+        if own.is_none() && run.iter().any(|&(a, n)| meta >= a && meta < a.saturating_add(n)) {
+            return Err("the keys filled by the held work before its run");
+        }
+        let keys = own.or_else(|| self.loose_fills.get(&meta).filter(|f| f.recent(now)).map(|f| (f.word, f.len, f.doubted)));
         match keys {
             Some((SINGLE_KEYS, len, false)) if len >= img.span.div_ceil(super::verify::DCC_BLOCK_BYTES as u64) => {}
             Some((SINGLE_KEYS, _, false)) => return Err("the keys' fill does not cover every block"),
             _ => return Err("the keys are not all the single-colour code now"),
         }
         let color = single_texel(element, texel_bytes(k.format)).and_then(|t| clear_word_color(k.format, t)).ok_or("the element is not one texel of the image's format")?;
-        Ok((k, color))
+        Ok((k, color, meta))
+    }
+
+    /// A single-colour clear on a held stretch (`Exec::single_clear_pass`): `single_colour_in`,
+    /// refused for an image that is a block view of another image or copied into one (`placed`,
+    /// `copied`: readers in the stretch look at the other image, which the clear does not reach;
+    /// the image cache unplaces it only at the commit). Gives the key, the Vulkan image cleared
+    /// (`single_settled_held` settles only that one), the colour and the keys' address.
+    pub fn single_held(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill], run: &[(u64, u64)]) -> Result<(ImageKey, hal::Image, hal::ClearColor, u64), &'static str> {
+        let (k, c, meta) = self.single_colour_in(base, bytes, element, held, run)?;
+        self.single_held_refusal(&k)?;
+        Ok((k, self.image_of(&k).ok_or("its image is gone")?, c, meta))
+    }
+
+    /// Why a held stretch may not clear `k` by itself: a block view placed on another image or
+    /// copied into one.
+    fn single_held_refusal(&self, k: &ImageKey) -> Result<(), &'static str> {
+        if self.placed.contains_key(k) || self.copied.contains_key(k) {
+            return Err("placed on another image");
+        }
+        Ok(())
+    }
+
+    /// A held stretch's single-colour clears at its commit (`HeldSingles`): each image still the
+    /// one cleared is settled (`single_settled`); the keys of those replaced since (another
+    /// Vulkan image now, or none) are given back, to be marked overwritten like the stretch's
+    /// other writes (the clear reached an image that is gone).
+    pub fn single_settled_held(&mut self, cleared: &[(ImageKey, hal::Image)]) -> Vec<ImageKey> {
+        let (same, gone): (Vec<_>, Vec<_>) = cleared.iter().partition(|(k, i)| self.image_of(k) == Some(*i));
+        let same: Vec<ImageKey> = same.into_iter().map(|(k, _)| k).collect();
+        self.single_settled(&same);
+        if !gone.is_empty() {
+            SINGLE_ROADS[5].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        gone.into_iter().map(|(k, _)| k).collect()
     }
 
     /// The Vulkan image of cached image `k`, if it is cached.
