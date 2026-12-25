@@ -6310,6 +6310,22 @@ static AHEAD_KEYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// differs (`spec_diff`).
 static AHEAD_SPECS: Mutex<Option<HashMap<u64, Vec<(u64, u64, rdna::translate::Spec)>>>> = Mutex::new(None);
 
+/// `tune held_storage` 2: what each storage binding of a stage that stops a held stretch would
+/// do were it to go on (`images::held_storage_line`).
+fn count_held_storage(found: &shaders::Found) {
+    for b in &found.tr.out.bindings {
+        match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
+            (BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_), Some(Resolved::Image(t))) if t.raw != [0; 8] => super::images::held_storage_count(t),
+            (BindingKind::StorageImageArray(_), Some(Resolved::ImageTable(entries))) => {
+                for t in entries.iter().flatten() {
+                    super::images::held_storage_count(t);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The view an image binding's variable takes where it is not the T#'s own: a cube's faces as a
 /// 2D array, and a 2D texture or 2D array in the dimension the program's instructions address
 /// (`shaders::d2_resources`).
@@ -28222,6 +28238,12 @@ impl Exec {
         self.held = true;
         self.past = true;
         self.held_reset();
+        // Its storage bindings leave their write marks for the commit (`tune held_storage`).
+        if super::tune::held_storage() == 1 {
+            super::images::held_marks_begin();
+        } else {
+            super::images::held_marks_take();
+        }
         // (Its work so far was submitted: a request now is for a label it
         // holds, `held_label_requested`.)
         self.submit_request.store(false, Ordering::SeqCst);
@@ -28238,6 +28260,8 @@ impl Exec {
     /// as its held batches fill them.
     pub fn past_begin_growing(&mut self) {
         self.past_begin();
+        // (Its storage bindings stop it, as before: no commit check past a label wait.)
+        super::images::held_marks_take();
         // Past a label wait it records in program order, with no workers:
         // its copies forward globally as before.
         super::forward::hold_drop();
@@ -28396,6 +28420,9 @@ impl Exec {
     /// writes; its image notes go to the image cache; the open batch goes
     /// on as an ordinary one.
     pub fn past_commit(&mut self) {
+        // (Applied by the settling's check, `past_marks_hold`: none left here.)
+        let left = super::images::held_marks_take();
+        debug_assert!(left.is_empty(), "held storage marks left at the commit");
         self.past_commit_begin();
         self.submit_repair_first();
         self.submit_closed();
@@ -28488,10 +28515,23 @@ impl Exec {
         self.held_extra.clear();
     }
 
+    /// The stretch's storage bindings' write marks (`tune held_storage`), made now that the
+    /// run's chunks are in, when each still holds (`images::held_marks_apply`); Err: the
+    /// stretch must be dropped (none made where the check refuses). The marks are taken.
+    pub fn past_marks_hold(&mut self) -> Result<(), String> {
+        let marks = super::images::held_marks_take();
+        if marks.is_empty() {
+            return Ok(());
+        }
+        super::images::with(|im| im.held_marks_apply(&marks))
+    }
+
     /// What it recorded past the run is dropped (`Cp::past_settle`): its
     /// closed batches and its open one (begun past the run: the batch
     /// before it was submitted) never go to the GPU.
     pub fn past_drop(&mut self) {
+        // (Its storage bindings' marks: never made.)
+        super::images::held_marks_take();
         super::forward::hold_drop();
         super::forward::drop_entries(&std::mem::take(&mut self.forward_ids));
         self.discard_closed();
@@ -30058,10 +30098,16 @@ impl Exec {
         }
         // Held batches: a storage image's binding marks it written in the
         // image cache, which the work before them would see.
-        if self.held && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_))), |f| f.storage_image) {
+        // (`tune held_storage`: past a parallel run, those of images the GPU writes already go
+        // on, their marks left for the commit, `images::held_marks_apply`.)
+        if self.held && facts.map_or_else(|| found.tr.out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::StorageImageArray(_))), |f| f.storage_image) && !(self.past && super::images::held_marks_on()) {
+            if self.past && super::tune::held_storage() == 2 {
+                count_held_storage(found);
+            }
             self.stop("storage image");
             return Err(STOPPED.into());
         }
+        let marks_before = super::images::held_marks_binding(true);
         bound.imgs.clear();
         bound.img_arrays.clear();
         bound.images.clear();
@@ -30248,7 +30294,19 @@ impl Exec {
             Ok(())
         });
         BindClock::mark(&mut clk, 16);
+        super::images::held_marks_binding(false);
         let refreshed = super::images::finish_refreshes();
+        // (A storage image that cannot leave its mark for the commit: the stop, as before; the
+        // stage's marks given back.)
+        if r.as_ref().err().is_some_and(|e| super::images::held_marks_stop(e)) {
+            super::images::held_marks_truncate(marks_before);
+            refreshed?;
+            self.stop("storage image");
+            return Err(STOPPED.into());
+        }
+        if r.is_err() {
+            super::images::held_marks_truncate(marks_before);
+        }
         for f in failed {
             self.report(f);
         }

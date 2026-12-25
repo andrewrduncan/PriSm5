@@ -43,7 +43,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 271] = [
+    static ALL: [Tunable; 272] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -323,6 +323,7 @@ pub mod tune {
         Tunable { name: "gpu_released", env: "DS_GPU_RELEASED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "slot_stamps", env: "DS_SLOT_STAMPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_steps", env: "DS_TEX_STEPS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "held_storage", env: "DS_HELD_STORAGE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -630,6 +631,16 @@ pub mod tune {
         get(TEX_STEPS) != 0
     }
 
+    /// Past a parallel run, the graphics thread's held stretch goes on past a binding of a storage
+    /// image the GPU already writes: its write mark in the image cache is noted and applied when
+    /// the stretch commits, after the run's chunks, each note checked again then (the stretch
+    /// dropped if one no longer holds; `images::held_marks_apply`). 0: it stops there, as before;
+    /// 1: goes on; 2: stops, and counts what would go on and why not (`images::held_storage_line`).
+    #[inline]
+    pub fn held_storage() -> u64 {
+        get(HELD_STORAGE)
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -931,6 +942,7 @@ pub mod tune {
     const GPU_RELEASED: usize = 268;
     const SLOT_STAMPS: usize = 269;
     const TEX_STEPS: usize = 270;
+    const HELD_STORAGE: usize = 271;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1558,6 +1570,7 @@ pub mod tune {
         assert_eq!(ALL[GPU_RELEASED].name, "gpu_released");
         assert_eq!(ALL[SLOT_STAMPS].name, "slot_stamps");
         assert_eq!(ALL[TEX_STEPS].name, "tex_steps");
+        assert_eq!(ALL[HELD_STORAGE].name, "held_storage");
     }
 
     #[cfg(test)]

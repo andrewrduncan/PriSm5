@@ -6070,6 +6070,157 @@ fn released_part() -> String {
 }
 
 #[cfg(test)]
+mod held_mark_tests {
+    use super::*;
+
+    fn add(im: &mut Images, base: u64, format: hal::Format, written: bool) -> ImageKey {
+        let key = ImageKey { base, format, width: 256, height: 256, layers: 1, levels: 1, ty3d: false, cube: false };
+        let n = im.map.len() as u64 + 1;
+        im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(base + n), key, views: HashMap::default(), gpu_written: written,
+            source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+            write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+            mip_gens: Vec::new(), span: 0x40000, volume_guest_span: 0, layout: None, overwritten: false,
+            writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0x40000, used: UseStamp::new(1) });
+        im.by_base.entry(base).or_default().push(key);
+        if written {
+            im.owned.insert(base, 0x40000, key);
+        }
+        key
+    }
+
+    fn note(im: &Images, key: ImageKey) -> HeldMark {
+        HeldMark { t: Tsharp::decode(&[0; 8]), want: None, format: None, frame: 1, key, image: im.map[&key].image, range: (key.base, im.map[&key].span) }
+    }
+
+    fn notes(v: Vec<HeldMark>) -> HeldMarks {
+        HeldMarks { marks: v, ..Default::default() }
+    }
+
+    fn cache() -> Images {
+        Images::empty(Default::default(), Default::default(), Default::default(), Default::default())
+    }
+
+    /// A held storage binding goes on only for an image the GPU writes already, alone over its
+    /// memory, with nothing pending that its mark would have to come before.
+    #[test]
+    fn only_an_image_the_gpu_writes_already_goes_on() {
+        const C: hal::Format = hal::Format::R8G8B8A8_UNORM;
+        let mut im = cache();
+        let ok = add(&mut im, 0x1000_0000, C, true);
+        assert_eq!(im.held_mark_reason(&ok, &[]), 0);
+        let up = add(&mut im, 0x1100_0000, C, false);
+        assert_eq!(im.held_mark_reason(&up, &[]), 2, "uploaded: binding it converts it");
+        let missing = ImageKey { base: 0x1200_0000, ..ok };
+        assert_eq!(im.held_mark_reason(&missing, &[]), 1);
+        let plane = add(&mut im, 0x1300_0000, hal::Format::R32_SFLOAT, true);
+        assert_eq!(im.held_mark_reason(&plane, &[]), 5, "a depth plane fed for the first time");
+        im.depth_feeds.insert(plane.base);
+        assert_eq!(im.held_mark_reason(&plane, &[]), 0);
+        let placed = add(&mut im, 0x1400_0000, C, true);
+        im.placed.insert(placed, (ok, im.map[&ok].image));
+        assert_eq!(im.held_mark_reason(&placed, &[]), 3);
+        let cleared = add(&mut im, 0x1500_0000, C, true);
+        im.pending_clears.insert(cleared, (0, None, None, 0));
+        assert_eq!(im.held_mark_reason(&cleared, &[]), 6);
+        let over = add(&mut im, 0x1600_0000, C, true);
+        im.map.get_mut(&over).unwrap().overwritten = true;
+        assert_eq!(im.held_mark_reason(&over, &[]), 7);
+        let refresh = add(&mut im, 0x1700_0000, C, true);
+        im.refreshing.insert(refresh, Default::default());
+        assert_eq!(im.held_mark_reason(&refresh, &[]), 8);
+        // (A block transcode's view over a texture's memory: the texture's copies decide by its marks.)
+        let grid = add(&mut im, 0x1800_0000, hal::Format::R32G32B32A32_UINT, true);
+        assert_eq!(im.held_mark_reason(&grid, &[]), 0);
+        add(&mut im, 0x1800_0000, hal::Format::BC1_RGBA_UNORM_BLOCK, false);
+        assert_eq!(im.held_mark_reason(&grid, &[]), 12);
+        // (A GPU-written image overlapping it from another base.)
+        let a = add(&mut im, 0x1900_0000, C, true);
+        add(&mut im, 0x1902_0000, C, true);
+        assert_eq!(im.held_mark_reason(&a, &[]), 12);
+        // Noted: its own note lets it go on again; another's over its memory does not.
+        let n = note(&im, ok);
+        assert_eq!(im.held_mark_reason(&ok, &[n]), 0);
+        let near = ImageKey { format: hal::Format::R32_UINT, ..ok };
+        let n2 = HeldMark { key: near, ..n };
+        assert_eq!(im.held_mark_reason(&ok, &[n2]), 9);
+    }
+
+    /// At the commit, each note is checked again: what the run's chunks did since the binding (a
+    /// fast clear, an overwrite, a newer depth image, a reload, a remake, a drop of the image)
+    /// and a lookup of its memory since drop the stretch, with nothing marked.
+    #[test]
+    fn the_commit_refuses_what_the_chunks_changed_since() {
+        const C: hal::Format = hal::Format::R8G8B8A8_UNORM;
+        let fresh = || {
+            let mut im = cache();
+            let k = add(&mut im, 0x2000_0000, C, true);
+            let n = notes(vec![note(&im, k)]);
+            (im, k, n)
+        };
+        let (im, _, n) = fresh();
+        assert_eq!(im.held_marks_check(&n), Ok(()));
+        let (mut im, k, n) = fresh();
+        im.pending_clears.insert(k, (0, None, None, 0));
+        assert_eq!(im.held_marks_check(&n), Err(6), "a fast clear");
+        assert!(im.held_marks_apply(&n).is_err());
+        assert_eq!(im.map[&k].write_gen, 0, "nothing marked");
+        let (mut im, k, n) = fresh();
+        im.map.get_mut(&k).unwrap().overwritten = true;
+        assert_eq!(im.held_marks_check(&n), Err(7), "an overwrite");
+        let (mut im, k, n) = fresh();
+        im.refreshing.insert(k, Default::default());
+        assert_eq!(im.held_marks_check(&n), Err(8), "a reload");
+        let (mut im, k, n) = fresh();
+        im.map.get_mut(&k).unwrap().image = <hal::Image as hal::AsRaw>::from_raw(0x99);
+        assert_eq!(im.held_marks_check(&n), Err(10), "a remake");
+        let (mut im, k, n) = fresh();
+        im.map.remove(&k);
+        assert_eq!(im.held_marks_check(&n), Err(11), "gone");
+        let (im, _, mut n) = fresh();
+        n.read_again = true;
+        assert_eq!(im.held_marks_check(&n), Err(9), "its memory looked up again");
+        // A newer depth image over a depth plane the stretch wrote.
+        let mut im = cache();
+        let plane = add(&mut im, 0x3000_0000, hal::Format::R32_SFLOAT, true);
+        im.depth_feeds.insert(plane.base);
+        im.map.get_mut(&plane).unwrap().write_gen = 1;
+        let n = notes(vec![note(&im, plane)]);
+        assert_eq!(im.held_marks_check(&n), Ok(()));
+        let depth = add(&mut im, 0x3000_0000, hal::Format::D32_SFLOAT, true);
+        im.map.get_mut(&depth).unwrap().block_gen = 2;
+        assert_eq!(im.held_marks_check(&n), Err(4), "a newer depth image");
+    }
+
+    /// A stage that stops gives its marks back; the stretch's are taken once; a thread without a
+    /// stretch notes none.
+    #[test]
+    fn a_stopped_stage_gives_its_marks_back_and_a_take_ends_the_stretch() {
+        let im = {
+            let mut im = cache();
+            add(&mut im, 0x4000_0000, hal::Format::R8G8B8A8_UNORM, true);
+            im
+        };
+        let k = *im.map.keys().next().unwrap();
+        assert!(!held_marks_on());
+        assert_eq!(held_marks_binding(true), 0);
+        held_marks_begin();
+        let push = || HELD_MARKS.with(|m| m.borrow_mut().as_mut().unwrap().marks.push(note(&im, k)));
+        push();
+        let before = held_marks_binding(true);
+        assert_eq!(before, 1);
+        push();
+        push();
+        held_marks_binding(false);
+        held_marks_truncate(before);
+        let taken = held_marks_take();
+        assert_eq!(taken.marks.len(), 1);
+        assert!(!taken.binding);
+        assert!(!held_marks_on());
+        assert!(held_marks_take().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod released_tests {
     use super::*;
 
@@ -11938,6 +12089,127 @@ fn coalesced_remap_keeps_whole_coverage_in_either_order() {
         merge_remap_parts(&mut older, newer);
         assert_eq!(older, None);
     }
+}
+
+/// A held stretch's storage binding whose write mark waits for the stretch's commit
+/// (`tune held_storage`): the lookup made again then, with its mark, in recording order.
+#[derive(Clone, Copy)]
+pub struct HeldMark {
+    t: Tsharp,
+    want: Option<hal::ViewDim>,
+    format: Option<hal::Format>,
+    frame: u64,
+    key: ImageKey,
+    image: hal::Image,
+    /// The image's guest memory (base, span).
+    range: (u64, u64),
+}
+
+/// A held stretch's marks (`held_marks_begin`).
+#[derive(Default)]
+pub struct HeldMarks {
+    marks: Vec<HeldMark>,
+    /// A lookup of a noted image's memory since (a read that chose by its marks without the
+    /// noted one, or a write marked at once): the commit drops the stretch.
+    read_again: bool,
+    /// A stage's bindings are being looked up (`held_marks_binding`): only their storage
+    /// lookups leave their marks for the commit.
+    binding: bool,
+}
+
+impl HeldMarks {
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty() && !self.read_again
+    }
+}
+
+thread_local! {
+    /// This thread's held stretch's marks; None: lookups mark as they go.
+    static HELD_MARKS: std::cell::RefCell<Option<HeldMarks>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The error a lookup in a held stretch gives where it cannot leave its mark for later: the
+/// executor stops there, as it did at every storage binding before (`held_marks_stop`).
+pub const HELD_MARK_STOP: &str = "held stretch: a binding that cannot leave its write mark for the commit";
+
+/// Why a storage binding could not go on, or a note no longer held at the commit (`held_mark_reason`).
+const HELD_REASONS: [&str; 13] = [
+    "goes on", "not in the cache yet", "not GPU-written", "a view placed in another image", "a newer depth image", "a depth plane not yet fed",
+    "a pending fast clear", "overwritten (a reload pending)", "a re-upload pending", "another noted image's memory", "another image found", "gone", "memory shared with another image",
+];
+/// [binding lookups, commit checks] by reason (`HELD_REASONS`'s index).
+static HELD_COUNTS: [[std::sync::atomic::AtomicU64; 13]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 13] }; 2];
+/// Notes made, notes applied, stretches committed with notes, sampled lookups stopped.
+static HELD_NOTES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A held stretch past a parallel run begins on this thread: its storage bindings leave their
+/// marks for the commit.
+pub fn held_marks_begin() {
+    HELD_MARKS.with(|m| *m.borrow_mut() = Some(HeldMarks::default()));
+}
+
+/// The stretch's marks, taken (the thread marks as it goes again).
+pub fn held_marks_take() -> HeldMarks {
+    HELD_MARKS.with(|m| m.borrow_mut().take()).unwrap_or_default()
+}
+
+pub fn held_marks_on() -> bool {
+    HELD_MARKS.with(|m| m.borrow().is_some())
+}
+
+/// A stage's bindings are looked up from here (true) to their end (false); returns how many
+/// marks the stretch held before them (a stage that stops gives its own back:
+/// `held_marks_truncate`).
+pub fn held_marks_binding(on: bool) -> usize {
+    HELD_MARKS.with(|m| m.borrow_mut().as_mut().map_or(0, |h| {
+        h.binding = on;
+        h.marks.len()
+    }))
+}
+
+pub fn held_marks_truncate(n: usize) {
+    HELD_MARKS.with(|m| {
+        if let Some(h) = m.borrow_mut().as_mut() {
+            h.marks.truncate(n);
+        }
+    });
+}
+
+/// Whether a noted binding of this stretch writes memory `t` reads.
+fn held_noted_over(t: &Tsharp) -> bool {
+    let Some(n) = guest_size(t) else { return false };
+    HELD_MARKS.with(|m| m.borrow().as_ref().is_some_and(|h| h.marks.iter().any(|h| h.range.0 < t.base + n && t.base < h.range.0 + h.range.1)))
+}
+
+/// Whether a binding's error is the stop `HELD_MARK_STOP` names.
+pub fn held_marks_stop(e: &str) -> bool {
+    e.starts_with(HELD_MARK_STOP)
+}
+
+/// `tune held_storage` 2: what a held storage binding would do (counted with the lookups').
+pub fn held_storage_count(t: &Tsharp) {
+    let r = with(|im| im.held_storage_reason(t));
+    HELD_COUNTS[0][r as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The status line's: held storage bindings by what they did, the commit's checks.
+pub fn held_storage_line() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if super::tune::held_storage() == 0 {
+        return None;
+    }
+    let list = |i: usize| {
+        let v: Vec<String> = (0..HELD_REASONS.len()).filter_map(|r| {
+            let n = HELD_COUNTS[i][r].load(Relaxed);
+            (n > 0).then(|| format!("{} {n}", HELD_REASONS[r]))
+        }).collect();
+        if v.is_empty() { "none".to_string() } else { v.join(", ") }
+    };
+    let n = |i: usize| HELD_NOTES[i].load(Relaxed);
+    Some(format!(
+        "    held storage bindings (tune held_storage {}): {}; marks noted {}, applied {} in {} stretches; sampled lookups of a noted image's memory stopped {}; at the commit: {}\n",
+        super::tune::held_storage(), list(0), n(0), n(1), n(2), n(3), list(1)
+    ))
 }
 
 /// [handed to the workers, finished, failed, ns run].
@@ -20099,7 +20371,130 @@ impl Images {
     }
 
     fn view_full_mode(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>, mark_storage: bool) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+        let binding = HELD_MARKS.with(|m| m.borrow().as_ref().map(|h| h.binding));
+        if binding == Some(true) && mark_storage {
+            return self.held_storage_lookup(t, frame, want, format);
+        }
+        // (Any other full lookup of memory a noted binding writes chooses by the image's marks
+        // without it, or marks before it: the commit drops the stretch. Memo hits give what
+        // they would with the mark made: it changes no generation of theirs.)
+        if binding.is_some() && held_noted_over(t) {
+            HELD_MARKS.with(|m| {
+                if let Some(h) = m.borrow_mut().as_mut() {
+                    h.read_again = true;
+                }
+            });
+            HELD_NOTES[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.view_full_lookup(t, storage, frame, want, format, mark_storage, LookupMode::Real)
+    }
+
+    /// A held stretch's storage binding (`held_marks_on`): looked up without its mark, which is
+    /// noted for the commit, where the image is one the GPU writes already and nothing it is
+    /// part of decides by its marks before then (`held_mark_reason`); else the stop.
+    fn held_storage_lookup(&mut self, t: &Tsharp, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image, UseStamp), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let refuse = |r: u8| {
+            HELD_COUNTS[0][r as usize].fetch_add(1, Relaxed);
+            Err(format!("{HELD_MARK_STOP} ({})", HELD_REASONS[r as usize]))
+        };
+        let r = self.held_storage_reason(t);
+        if r != 0 {
+            return refuse(r);
+        }
+        let key = Self::key_of(t).unwrap();
+        let range = (key.base, self.map[&key].span);
+        let (view, image, used) = self.view_full_lookup(t, true, frame, want, format, false, LookupMode::Real)?;
+        if self.map.get(&key).map(|i| i.image) != Some(image) {
+            return refuse(10);
+        }
+        HELD_COUNTS[0][0].fetch_add(1, Relaxed);
+        HELD_NOTES[0].fetch_add(1, Relaxed);
+        HELD_MARKS.with(|m| {
+            if let Some(h) = m.borrow_mut().as_mut() {
+                h.marks.push(HeldMark { t: *t, want, format, frame, key, image, range });
+            }
+        });
+        Ok((view, image, used))
+    }
+
+    /// `held_mark_reason` for a T#'s image, against this thread's notes.
+    fn held_storage_reason(&self, t: &Tsharp) -> u8 {
+        let Some(key) = Self::key_of(t) else { return 1 };
+        HELD_MARKS.with(|m| self.held_mark_reason(&key, m.borrow().as_ref().map_or(&[][..], |h| &h.marks)))
+    }
+
+    /// Why a held binding of `key` for writing cannot leave its mark for the commit (0: it can):
+    /// an image the GPU writes already, no view of it placed in another, no depth image newer
+    /// than it, no depth plane it would feed first, no fast clear, reload or re-upload pending,
+    /// no other image over its memory (a block transcode's texture, a depth image's plane
+    /// view: their copies decide by its marks), none of `notes` but its own over its memory.
+    fn held_mark_reason(&self, key: &ImageKey, notes: &[HeldMark]) -> u8 {
+        let Some(img) = self.map.get(key) else { return 1 };
+        let (base, span) = (key.base, img.span);
+        if !img.gpu_written {
+            2
+        } else if self.placed.contains_key(key) || self.copied.contains_key(key) {
+            3
+        } else if self.newer_depth(key).is_some() {
+            4
+        } else if matches!(key.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM) && !self.depth_feeds.contains(&key.base) {
+            5
+        } else if self.pending_clears.contains_key(key) {
+            6
+        } else if img.overwritten {
+            7
+        } else if self.refreshing.contains_key(key) {
+            8
+        } else if notes.iter().any(|n| n.key != *key && n.range.0 < base + span && base < n.range.0 + n.range.1) {
+            9
+        } else if self.by_base.get(&base).is_some_and(|v| v.iter().any(|k| k != key)) || self.owned.find_overlap(base, span, |k| k != *key).is_some() {
+            12
+        } else {
+            0
+        }
+    }
+
+    /// Whether every note of a held stretch still holds now that the run's chunks are in: the
+    /// same image under its key, and nothing they did since (a fast clear, a reload, a newer
+    /// depth image, a remake) that the mark would have to come before. Err: the first reason.
+    fn held_marks_check(&self, notes: &HeldMarks) -> Result<(), u8> {
+        if notes.read_again {
+            return Err(9);
+        }
+        for n in &notes.marks {
+            let r = match self.map.get(&n.key) {
+                None => 11,
+                Some(i) if i.image != n.image => 10,
+                Some(_) => self.held_mark_reason(&n.key, &[]),
+            };
+            if r != 0 {
+                return Err(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// A held stretch commits (`Exec::past_commit`, after its run's chunks): its notes checked
+    /// again, then each lookup made again with its mark, in recording order. Err: the stretch
+    /// is dropped (nothing marked when the check refuses).
+    pub fn held_marks_apply(&mut self, notes: &HeldMarks) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Err(r) = self.held_marks_check(notes) {
+            HELD_COUNTS[1][r as usize].fetch_add(1, Relaxed);
+            return Err(format!("a storage image changed before the commit ({})", HELD_REASONS[r as usize]));
+        }
+        for n in &notes.marks {
+            let (_, image, _) = self.view_full_lookup(&n.t, true, n.frame, n.want, n.format, true, LookupMode::Real)?;
+            if image != n.image {
+                HELD_COUNTS[1][10].fetch_add(1, Relaxed);
+                return Err("a storage image changed before the commit (another image found)".into());
+            }
+        }
+        HELD_COUNTS[1][0].fetch_add(notes.marks.len() as u64, Relaxed);
+        HELD_NOTES[1].fetch_add(notes.marks.len() as u64, Relaxed);
+        HELD_NOTES[2].fetch_add(1, Relaxed);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

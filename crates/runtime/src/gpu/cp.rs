@@ -6457,9 +6457,17 @@ impl Cp {
             Some("images with pending clears or reloads")
         } else if super::tune::past_drop() {
             Some("dropped (past_drop)")
+        } else if let Err(e) = e.past_marks_hold() {
+            // (Last: it makes the marks when they hold.)
+            crate::debug!("past run: {e}");
+            Some("a storage image changed before the commit")
         } else {
             None
         };
+        // (Marks a drop above left: never made.)
+        if dropped.is_some() {
+            super::images::held_marks_take();
+        }
         super::par::note_past(why, dropped);
         if dropped.is_none() {
             e.past_commit();

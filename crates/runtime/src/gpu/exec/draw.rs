@@ -479,6 +479,31 @@ impl BoundImages {
     }
 }
 
+/// The generations a buffer-delta draw after this one may take the stages' images and samplers
+/// for: only where each stage's came from the binding memos for the same ones. A stage looked
+/// up under the image cache's lock (a storage image's, among them one a held stretch bound
+/// without its write mark, `images::held_marks_apply`) is never remembered as bound.
+fn delta_bind_gens(notes: [Option<([u64; 3], bool)>; 2], has_ps: bool) -> Option<[u64; 3]> {
+    match notes {
+        [Some((g0, true)), Some((g1, true))] if g0 == g1 => Some(g0),
+        [Some((g0, true)), None] if !has_ps => Some(g0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stage_bound_under_the_lock_is_never_remembered_for_a_delta_draw() {
+    let g = [1, 2, 3];
+    assert_eq!(delta_bind_gens([Some((g, true)), Some((g, true))], true), Some(g));
+    assert_eq!(delta_bind_gens([Some((g, true)), None], false), Some(g));
+    // (A storage image's stage, held or not: under the lock.)
+    assert_eq!(delta_bind_gens([Some((g, true)), Some((g, false))], true), None);
+    assert_eq!(delta_bind_gens([Some((g, false)), None], false), None);
+    assert_eq!(delta_bind_gens([Some((g, true)), None], true), None);
+    assert_eq!(delta_bind_gens([Some((g, true)), Some(([9, 2, 3], true))], true), None);
+}
+
 /// Candidates between additions of an executor's counts to the shared ones.
 const DELTA_FLUSH: u64 = 1024;
 
@@ -5313,11 +5338,7 @@ impl Exec {
         // The stages' images and samplers for a buffer-delta draw after this
         // one: when both came from the binding memos for the same generations.
         if has_sig {
-            let g = match notes {
-                [Some((g0, true)), Some((g1, true))] if g0 == g1 => Some(g0),
-                [Some((g0, true)), None] if ps.is_none() => Some(g0),
-                _ => None,
-            };
+            let g = delta_bind_gens(notes, ps.is_some());
             // (Not again when every stage took them over: they are those.)
             if g.is_some() && reused < bounds.len() {
                 for (k, b) in bounds.iter().enumerate() {

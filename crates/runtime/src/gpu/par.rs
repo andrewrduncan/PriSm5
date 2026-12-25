@@ -1241,6 +1241,7 @@ pub fn status() -> String {
     } else {
         String::new()
     };
+    let past = format!("{past}{}", super::images::held_storage_line().unwrap_or_default());
     let whole = format!("    whole-run recording: enabled {}, runs {}, commands {} (first chunk handed to workers; ordered primary batches)\n",
         whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed));
     let multi = format!("    runs begun at a multi-draw: {} (`tune run_multi_start` {})\n", super::cp::RUNS_AT_MULTI.load(Ordering::Relaxed), super::tune::run_multi_start());
