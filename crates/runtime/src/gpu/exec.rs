@@ -23710,6 +23710,11 @@ impl Exec {
         if !self.recording {
             return false;
         }
+        // (A batch begun since may be the compute family's queue's: no passes there.)
+        if self.batch_c {
+            super::images::CLEARS_LEFT[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let Ok(pipe) = super::images::clear_gate_pipe() else { return false };
         let region = 4 * CLEAR_REGION as u64;
         let Some(buf) = self.clear_regions(region * list.len() as u64) else { return false };
@@ -23743,6 +23748,11 @@ impl Exec {
         }
         self.begin();
         if !self.recording {
+            return false;
+        }
+        // (A batch begun since may be the compute family's queue's: no passes there.)
+        if self.batch_c {
+            super::images::CLEARS_LEFT[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         // (Another queue's stores into words that decide alone: its submitted batches come before
@@ -24240,6 +24250,16 @@ impl Exec {
             return false;
         }
         let Some(list) = super::images::with(|im| im.gpu_reloads(keys)) else { return false };
+        // (On the main queue: a batch of the compute family's queue follows all of the main queue's
+        // work before it, but a main-queue batch that samples the image once its mark is gone would
+        // not wait for a reload over there.)
+        self.xq_image_work();
+        if xq_tracking() {
+            let from: Vec<(u64, u64)> = list.iter().map(|r| (r.base, r.size)).collect();
+            if let Some(w) = XC_WRITES.latest(&from) {
+                self.xq_need(w, XR_UPLOAD);
+            }
+        }
         self.begin();
         if !self.recording {
             return false;
@@ -24266,7 +24286,7 @@ impl Exec {
         }
         let Some(bufs) = self.reload_buffers(need) else { return false };
         self.begin();
-        if !self.recording {
+        if !self.recording || self.batch_c {
             return false;
         }
         // (The write-back counts the pages it lists; it is a full barrier of its own.)
