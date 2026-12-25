@@ -347,6 +347,8 @@ thread_local! {
 pub static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Lean preparations made with their plan's shared parts (`tune shared_parts`).
 static PARTED: AtomicU64 = AtomicU64::new(0);
+/// Descriptor words whose parts were numbered when a plan was made: how many, cycles, the longest.
+static NUMBERED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn slot(key: u64) -> usize {
     ((key ^ (key >> 21) ^ (key >> 43)) as usize) & (PLAN_SLOTS - 1)
@@ -410,6 +412,18 @@ impl Build {
             Ptr::Words(w) => Part::PtrWords(self.prov_part(&w[0])?, self.prov_part(&w[1])?),
         };
         self.part(part)
+    }
+
+    /// A whole descriptor word's part, its numbering timed (`NUMBERED`).
+    fn number(&mut self, p: &Prov) -> Option<u16> {
+        let t = crate::hostarch::cycles();
+        let part = self.prov_part(p);
+        let c = crate::hostarch::cycles().wrapping_sub(t);
+        for (k, v) in [(0, 1), (1, c)] {
+            NUMBERED[k].fetch_add(v, Ordering::Relaxed);
+        }
+        NUMBERED[2].fetch_max(c, Ordering::Relaxed);
+        part
     }
 
     /// A descriptor word's part.
@@ -490,7 +504,7 @@ fn root_of(p: &Ptr, nodes: &mut Build) -> Option<Root> {
             // node's number is the next one: nothing is pushed in between.)
             let at = nodes.len() as u16;
             let mut full = |x: Word, p: &Prov, high: bool| match x {
-                Word::Bad if matches!(p, Prov::Expr(_) | Prov::Record(_)) => Word::Full(at, high, nodes.prov_part(p).unwrap_or(NO_PART)),
+                Word::Bad if matches!(p, Prov::Expr(_) | Prov::Record(_)) => Word::Full(at, high, nodes.number(p).unwrap_or(NO_PART)),
                 x => x,
             };
             let (lo, hi) = (full(lo, &w[0], false), full(hi, &w[1], true));
@@ -535,7 +549,7 @@ fn word_of(p: &Prov, nodes: &mut Build) -> Word {
 fn part_numbers(nodes: &mut Build, dwords: &[Prov]) -> Option<[u16; 8]> {
     let mut v = [NO_PART; 8];
     for (p, at) in dwords.iter().zip(&mut v) {
-        *at = nodes.prov_part(p)?;
+        *at = nodes.number(p)?;
     }
     Some(v)
 }
@@ -1945,7 +1959,12 @@ pub fn status() -> String {
                 p[0], p[5], p[1], p[2], p[3], p[4]
             )
     };
-    let parted = format!("    lean preparations made with shared parts (`tune shared_parts` {}): {}\n", super::super::tune::shared_parts() as u8, PARTED.load(Ordering::Relaxed));
+    let n: Vec<u64> = NUMBERED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let ms = |c: u64| c as f64 * 1e3 / hz;
+    let parted = format!(
+        "    lean preparations made with shared parts (`tune shared_parts` {}): {}; plans' words numbered {}, {:.3} ms in all, the longest {:.3} ms\n",
+        super::super::tune::shared_parts() as u8, PARTED.load(Ordering::Relaxed), n[0], ms(n[1]), ms(n[2])
+    );
     let timing = parted + &pixel_line() + &costs_line() + &phase_line + &format!("    stage preparation cycles (since the last profile reset): lean {}, full path with the lane off {}, full path for what the lane left {}, lean again on warm caches {}
 ", per(0), per(1), per(2), per(3));
     if s.iter().all(|&x| x == 0) {
