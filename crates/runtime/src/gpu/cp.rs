@@ -2800,14 +2800,23 @@ pub enum LabelNext {
 thread_local! {
     /// A label-forced submit came last on this command processor, and no consumer since.
     static AFTER_LABEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the batches unfinished right after it write (`DS_MDI_PROBE=1` only: a copy). At the
+    /// consumer the ring has waited for the label, so those batches are done by then and the live
+    /// log no longer holds them.
+    static LABEL_WRITES: std::cell::RefCell<super::ranges::Ranges> = std::cell::RefCell::new(super::ranges::Ranges::default());
 }
 
 /// Counts a label-forced submit (one before it whose consumer never came: `Nothing`).
 fn label_submitted() {
+    label_submitted_with(|| mdi_probe_on().then(super::exec::unfinished_writes));
+}
+
+fn label_submitted_with(writes: impl FnOnce() -> Option<super::ranges::Ranges>) {
     LABEL_SUBMITS.fetch_add(1, Ordering::Relaxed);
     if AFTER_LABEL.with(|a| a.replace(true)) {
         LABEL_NEXT[LabelNext::Nothing as usize][0].fetch_add(1, Ordering::Relaxed);
     }
+    LABEL_WRITES.with(|w| *w.borrow_mut() = writes().unwrap_or_default());
 }
 
 /// The consumer kind of a packet, if it is one.
@@ -2823,14 +2832,15 @@ fn label_consumer(opcode: u32) -> Option<LabelNext> {
 }
 
 /// Whether a packet after a label-forced submit is its consumer: then counted, with `reads` (the
-/// range the CPU reads for it, if any) checked against unfinished GPU work's writes.
+/// range the CPU reads for it, if any) checked against what the batches unfinished at the submit
+/// write (`LABEL_WRITES`, with the probe on; else every one counts as not reading them).
 fn after_label(opcode: u32, reads: impl FnOnce() -> Option<(u64, u64)>) {
     if !AFTER_LABEL.with(|a| a.get()) {
         return;
     }
     let Some(k) = label_consumer(opcode) else { return };
     AFTER_LABEL.with(|a| a.set(false));
-    let pending = reads().is_some_and(|(a, n)| super::exec::pending_writes(a, n).is_some());
+    let pending = reads().is_some_and(|(a, n)| LABEL_WRITES.with(|w| w.borrow().overlaps(a, n)));
     LABEL_NEXT[k as usize][pending as usize].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -2852,6 +2862,14 @@ fn a_label_submit_counts_its_consumer_once_by_kind() {
     label_submitted();
     after_label(op::DRAW_INDEX_2, || None);
     assert!(n(LabelNext::Direct) >= d0 + 1);
+    // (A read of what the submitted batches write: counted as such.)
+    let y = || LABEL_NEXT[LabelNext::IndirectDraw as usize][1].load(Ordering::Relaxed);
+    let y0 = y();
+    let mut w = super::ranges::Ranges::default();
+    w.insert(0x1000, 0x100);
+    label_submitted_with(|| Some(w));
+    after_label(op::DRAW_INDIRECT, || Some((0x1080, 20)));
+    assert!(y() >= y0 + 1);
     // (Two submits with no consumer between: the first counted as such.)
     label_submitted();
     label_submitted();
@@ -8902,8 +8920,10 @@ impl Cp {
                 // Another queue waits for a label written past the run (in
                 // the recording batch or one closed and held since).
                 self.held_stop("label", next);
+                // (Counted once the held stretch went off: its writes are what the consumer waits for.)
+                let settled = self.settle_held();
                 label_submitted();
-                match self.settle_held() {
+                match settled {
                     Some(c) => {
                         cur = c;
                         continue;
@@ -8913,8 +8933,8 @@ impl Cp {
             }
             if self.held.is_none() && self.exec.as_mut().is_some_and(|e| e.submit_requested(small_reg_packet)) {
                 let ta = class_start(acb_ops);
-                label_submitted();
                 self.submit_gpu("label");
+                label_submitted();
                 acb_op_end(1, ta);
             }
             if opcode == op::REWIND {

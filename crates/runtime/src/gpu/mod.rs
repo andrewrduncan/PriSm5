@@ -4868,7 +4868,7 @@ pub fn status_ex(with_stacks: bool) -> String {
 "));
     }
     s.push_str(&format!(
-        "    label-forced submits: {}; the first that could need the awaited work on the CPU (with a read of what unfinished GPU work writes / without): {}\n",
+        "    label-forced submits: {}; the first that could need the awaited work on the CPU (reading what the batches it sent off write / not; read only with DS_MDI_PROBE=1): {}\n",
         cp::LABEL_SUBMITS.load(Ordering::Relaxed),
         ["multi-draw", "indirect draw", "indirect dispatch", "direct draw or dispatch", "CP memory read", "none before the next"]
             .iter()

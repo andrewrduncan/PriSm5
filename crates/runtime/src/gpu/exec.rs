@@ -14004,6 +14004,15 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
     INFLIGHT.latest(&r).max(CP_WRITES.latest(&r))
 }
 
+/// What the unfinished batches write (shader writes and deferred CP writes), as one union: a
+/// copy, for diagnostics (`cp::label_submitted` with `DS_MDI_PROBE=1`).
+pub fn unfinished_writes() -> super::ranges::Ranges {
+    let done = done_seq();
+    let mut u = INFLIGHT.log.read().union_after(done);
+    u.extend(&CP_WRITES.log.read().union_after(done));
+    u
+}
+
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + max;
