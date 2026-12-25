@@ -6600,8 +6600,9 @@ static UPLOAD_TABLE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// compared with the CPU's detiling (`DS_GPU_DETILE_CHECK=1`), of them
 /// differing, of them whose guest bytes changed during the upload, video-
 /// memory buffers made, uploads whose transfer ran on the copy queue, 3D volumes (their chunks
-/// counted as uploads)].
-static GPU_DETILE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// counted as uploads), uploads that read their tiled bytes in place (shared memory,
+/// `DetilePlan::read_in_place`; none of their bytes counted as copied)].
+static GPU_DETILE: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 /// Re-uploads after the lock by cause (`ZERO_CENSUS`'s numbers): [all, that copied nothing, ns].
 static REFRESH_CAUSE: [[std::sync::atomic::AtomicU64; 3]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 7];
@@ -11160,6 +11161,37 @@ pub(super) struct DetilePlan {
 }
 
 impl DetilePlan {
+    /// Points the detiling at its tiled bytes where they already are, in the one source that holds
+    /// them all (an import window over guest memory or the staging they were copied into,
+    /// `Source`), instead of a packed copy in video memory: each dispatch's source offset becomes
+    /// its bytes' place from the bound offset (the first byte's, rounded down to the binding
+    /// alignment), its bound the range's length. Returns (buffer, bound offset, length, the
+    /// source), or None with the plan unchanged: no one source holds them all, or the range is
+    /// past 4 GiB (the push constants' 32 bits) or not whole words.
+    /// `align`: storage buffer binding offsets' alignment.
+    fn read_in_place(&mut self, sources: &[Source], align: u64) -> Option<(hal::Buffer, u64, u64, Source)> {
+        let lo = self.tiled.iter().map(|&(g, _, _)| g).min()?;
+        let hi = self.tiled.iter().map(|&(g, n, _)| g + n).max()?;
+        let s = *sources.iter().find(|s| s.from <= lo && hi <= s.to)?;
+        let align = align.max(4);
+        let bound = (s.at + (lo - s.from)) / align * align;
+        let len = s.at + (hi - s.from) - bound;
+        if len > u32::MAX as u64 || len % 4 != 0 {
+            return None;
+        }
+        let mut moved = Vec::with_capacity(self.dispatches.len());
+        for (pc, _, _) in &self.dispatches {
+            let off = u32::from_le_bytes(pc[0..4].try_into().ok()?) as u64;
+            let &(g, _, at) = self.tiled.iter().find(|&&(_, n, at)| at <= off && off < at + n.max(1))?;
+            moved.push((s.at + (g + (off - at) - s.from) - bound) as u32);
+        }
+        for ((pc, _, _), off) in self.dispatches.iter_mut().zip(moved) {
+            pc[0..4].copy_from_slice(&off.to_le_bytes());
+            pc[40..44].copy_from_slice(&(len as u32).to_le_bytes());
+        }
+        Some((s.buf, bound, len, s))
+    }
+
     /// The bytes from `base` on that the detiling reads, when its packed tiled bytes lie just as
     /// they do from `base` on in guest memory (whole textures' do): it can read them in place.
     fn in_place(&self, base: u64) -> Option<u64> {
@@ -11279,6 +11311,68 @@ fn detile_plan(lay: &tiling::Layout, base: u64, block: bool, parts: &[(usize, u3
         detiled += len as u64;
     }
     Ok(DetilePlan { tiled, t_total, l_total, l_at, zero: (zero_at, zero_len), regions, dispatches, detiled })
+}
+
+#[cfg(test)]
+mod read_in_place_tests {
+    use super::{DetilePlan, Source};
+    use crate::gpu::hal;
+
+    fn pc(src_off: u32) -> (Vec<u8>, u32, u32) {
+        let mut w = [0u32; rdna::kernels::DETILE_PC_WORDS];
+        w[0] = src_off;
+        w[10] = 0x400;
+        (w.iter().flat_map(|w| w.to_le_bytes()).collect(), 1, 1)
+    }
+
+    fn word(d: &(Vec<u8>, u32, u32), i: usize) -> u32 {
+        u32::from_le_bytes(d.0[4 * i..4 * i + 4].try_into().unwrap())
+    }
+
+    fn plan() -> DetilePlan {
+        const G: u64 = 0x7000_0000;
+        // Two tiled ranges packed at 0 and 0x300; the third dispatch reads 0x40 into the second.
+        DetilePlan {
+            tiled: vec![(G + 0x1000, 0x300, 0), (G + 0x5000, 0x100, 0x300)],
+            t_total: 0x400,
+            l_total: 0,
+            l_at: vec![],
+            zero: (0, 0),
+            regions: vec![],
+            dispatches: vec![pc(0), pc(0x300), pc(0x340)],
+            detiled: 0,
+        }
+    }
+
+    /// Each dispatch reads the same guest bytes in place as it did in the packed copy: in a
+    /// staging source at an offset, the bound offset rounded down to the alignment.
+    #[test]
+    fn dispatches_read_their_bytes_where_they_are() {
+        let mut p = plan();
+        let s = Source { from: 0x7000_0000, to: 0x7001_0000, buf: hal::Buffer::default(), at: 0x80 };
+        let (_, bound, len, _) = p.read_in_place(&[s], 256).unwrap();
+        assert_eq!((bound, len), (0x1000, 0x4180));
+        // Guest G+0x1000 is at 0x1080 in the buffer, 0x80 from the bound; G+0x5000 at 0x5080.
+        assert_eq!(p.dispatches.iter().map(|d| word(d, 0)).collect::<Vec<_>>(), [0x80, 0x4080, 0x40c0]);
+        assert!(p.dispatches.iter().all(|d| word(d, 10) == 0x4180));
+    }
+
+    /// No one source over all the bytes: the plan stays as it was (the copy's offsets).
+    #[test]
+    fn bytes_in_two_sources_are_copied() {
+        let mut p = plan();
+        let a = Source { from: 0x7000_0000, to: 0x7000_4000, buf: hal::Buffer::default(), at: 0 };
+        let b = Source { from: 0x7000_4000, to: 0x7001_0000, buf: hal::Buffer::default(), at: 0 };
+        assert!(p.read_in_place(&[a, b], 256).is_none());
+        assert_eq!(p.dispatches.iter().map(|d| (word(d, 0), word(d, 10))).collect::<Vec<_>>(), [(0, 0x400), (0x300, 0x400), (0x340, 0x400)]);
+    }
+}
+
+/// `DS_DETILE_IN_PLACE=0`: with shared memory too, an upload detiled on the GPU copies its tiled
+/// bytes into video memory first (`DetilePlan::read_in_place`).
+fn detile_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DETILE_IN_PLACE").ok().as_deref() != Some("0"))
 }
 
 /// `DS_RELOAD_IN_PLACE=0`: a reload in the command stream copies the tiled bytes before it detiles
@@ -13515,11 +13609,20 @@ impl Images {
         use std::sync::atomic::Ordering::Relaxed;
         let t0 = std::time::Instant::now();
         let pipe = detile_pipe()?;
-        let plan = detile_plan(lay, t.base, block, parts, zeroed, range)?;
+        let mut plan = detile_plan(lay, t.base, block, parts, zeroed, range)?;
+        // Shared memory (`hal::Caps::shared_memory`, decided with the device): the detiling reads
+        // the tiled bytes where they are, through the import window or in the staging, with no
+        // copy into video memory first and no buffer for one. (`DS_DETILE_IN_PLACE=0`: copied, as
+        // for a discrete GPU, where one copy over the bus beats the detiling's scattered reads.)
+        let direct = if hal::caps().shared_memory && detile_in_place() { plan.read_in_place(sources, hal::caps().min_storage_align) } else { None };
+        if direct.is_some() {
+            GPU_DETILE[12].fetch_add(1, Relaxed);
+        }
+        let plan = plan;
         let (tiled, l_at, t_total, l_total, detiled) = (&plan.tiled, &plan.l_at, plan.t_total, plan.l_total, plan.detiled);
         // Their copies from the import windows (or the staging), split at their boundaries.
         let mut copies: Vec<(hal::Buffer, hal::BufferCopy)> = Vec::new();
-        for &(g, n, at) in tiled {
+        for &(g, n, at) in tiled.iter().filter(|_| direct.is_none()) {
             let end = g + n;
             let mut x = g;
             while x < end {
@@ -13529,21 +13632,31 @@ impl Images {
                 x = e;
             }
         }
-        let tbuf = self.detile_take(t_total.max(256))?;
+        let tbuf = if direct.is_some() { None } else { Some(self.detile_take(t_total.max(256))?) };
         let lbuf = match self.detile_take(l_total.max(16)) {
             Ok(b) => b,
             Err(e) => {
-                self.release_detile(vec![tbuf]);
+                self.release_detile(tbuf.into_iter().collect());
                 return Err(e);
             }
         };
-        let (tb, lb) = (tbuf.0, lbuf.0);
+        let lb = lbuf.0;
+        // The tiled bytes the detiling reads: in place (buffer, bound offset, length), or the
+        // copy's buffer; and where a tiled range (guest address, offset in the copy) is in it.
+        let (tb, t_off, t_len) = match (direct, &tbuf) {
+            (Some((buf, at, len, _)), _) => (buf, at, len),
+            (None, Some(b)) => (b.0, 0, hal::WHOLE_SIZE),
+            (None, None) => unreachable!("a tiled buffer is taken unless read in place"),
+        };
+        let in_tb = |g: u64, at: u64| direct.map_or(at, |(_, _, _, s)| s.at + (g - s.from));
+        let mut dev: Vec<(hal::Buffer, hal::Memory, u64)> = tbuf.into_iter().collect();
+        dev.push(lbuf);
         // (Rows, then the tiled bytes.)
         let readback = if gpu_detile_check() {
             match hal::host_buffer(l_total.max(16) + t_total.max(256), hal::BufUsage::TRANSFER_DST) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    self.release_detile(vec![tbuf, lbuf]);
+                    self.release_detile(dev);
                     return Err(e);
                 }
             }
@@ -13556,8 +13669,8 @@ impl Images {
         // The transfer from guest memory on the copy queue (beside the
         // frames' work on the main queue), the rest on the main queue once
         // it is done (checked runs wait for that part); all on the main queue
-        // without a copy queue.
-        let on_copy = self.copy_parts();
+        // without a copy queue. (Read in place: nothing to transfer.)
+        let on_copy = if direct.is_some() { None } else { self.copy_parts() };
         let record_copies = |cmd: hal::CmdBuffer| {
             let mut k = 0;
             while k < copies.len() {
@@ -13576,10 +13689,11 @@ impl Images {
             if on_copy.is_none() {
                 record_copies(cmd);
             }
-            plan.record(cmd, pipe, hal::buffer_range(tb, 0, hal::WHOLE_SIZE), lb, image, None, |cmd| {
+            plan.record(cmd, pipe, hal::buffer_range(tb, t_off, t_len), lb, image, None, |cmd| {
                 if let Some(rb) = rb {
                     hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
-                    hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
+                    let back: Vec<hal::BufferCopy> = tiled.iter().map(|&(g, n, at)| hal::BufferCopy { src_offset: in_tb(g, at), dst_offset: rows_bytes + at, size: n }).collect();
+                    hal::Cmd::raw(cmd).copy_buffer(tb, rb, &back);
                     let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
                 }
@@ -13590,12 +13704,12 @@ impl Images {
         // order it against the image's other uses), unless checked.
         if readback.is_some() && on_copy.is_none() {
             self.one_shot(record);
-            self.release_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage });
+            self.release_held(Held { dev, copy_cmd: None, stage });
         } else if let Some((pool, sem)) = on_copy {
             match self.submit_copy_part(pool, sem, record_copies) {
                 Some((x, v)) => {
                     GPU_DETILE[10].fetch_add(1, Relaxed);
-                    let held = Held { dev: vec![tbuf, lbuf], copy_cmd: Some(x), stage };
+                    let held = Held { dev, copy_cmd: Some(x), stage };
                     if readback.is_some() {
                         self.one_shot_after(Some((sem, v)), record);
                         self.release_held(held);
@@ -13604,12 +13718,12 @@ impl Images {
                     }
                 }
                 None => {
-                    self.release_detile(vec![tbuf, lbuf]);
+                    self.release_detile(dev);
                     return Err("the copy queue refused the transfer".into());
                 }
             }
         } else {
-            self.submit_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage }, DETILE_INFLIGHT, None, record);
+            self.submit_held(Held { dev, copy_cmd: None, stage }, DETILE_INFLIGHT, None, record);
         }
         // DS_GPU_DETILE_CHECK=1: each part against the CPU's detiling of the
         // tiled bytes the GPU copied (laid out at their texture offsets).
@@ -13657,7 +13771,9 @@ impl Images {
         }
         GPU_DETILE[0].fetch_add(1, Relaxed);
         GPU_DETILE[1].fetch_add(parts.len() as u64, Relaxed);
-        GPU_DETILE[2].fetch_add(tiled.iter().map(|x| x.1).sum::<u64>(), Relaxed);
+        if direct.is_none() {
+            GPU_DETILE[2].fetch_add(tiled.iter().map(|x| x.1).sum::<u64>(), Relaxed);
+        }
         GPU_DETILE[3].fetch_add(detiled, Relaxed);
         GPU_DETILE[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         Ok(detiled)
@@ -20435,7 +20551,7 @@ impl Images {
         let g: Vec<u64> = GPU_DETILE.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if g[0] + g[4] > 0 {
             let checked = if gpu_detile_check() { format!(", {} (mip, layer)s compared with the CPU's detiling of the bytes copied, {} differing, {} tiled ranges changed in guest memory during their upload", g[6], g[7], g[8]) } else { String::new() };
-            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {} ({} us in all, the longest {} us, the last of {} MiB; {} freed at once), given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_MADE[0].load(Relaxed) / 1000, DETILE_MADE[1].load(Relaxed) / 1000, DETILE_MADE[2].load(Relaxed) >> 20, DETILE_MADE[3].load(Relaxed), DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[4])
+            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {} ({} us in all, the longest {} us, the last of {} MiB; {} freed at once), given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}; read in place, shared memory: {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_MADE[0].load(Relaxed) / 1000, DETILE_MADE[1].load(Relaxed) / 1000, DETILE_MADE[2].load(Relaxed) >> 20, DETILE_MADE[3].load(Relaxed), DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[12], g[4])
         } else {
             String::new()
         };
