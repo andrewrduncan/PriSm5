@@ -11575,15 +11575,18 @@ pub(crate) mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 2;
         spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+        // (A translation takes its spec's set, whatever the thread's.)
         let fn_u64_vars = |set: u32| {
-            with_tr_set(set, || {
+            let mut spec = spec.clone();
+            spec.tr_set = set;
+            {
                 let out = translate(&code, &plan, &spec).unwrap();
                 spirv_val(&out.spirv).unwrap();
                 let m = rspirv::dr::load_words(&out.spirv).unwrap();
                 let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
                 let p = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypePointer && i.operands[0] == Operand::StorageClass(StorageClass::Function) && Some(i.operands[1].unwrap_id_ref()) == u64t).and_then(|i| i.result_id);
                 m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.result_type.is_some() && i.result_type == p).count()
-            })
+            }
         };
         assert_eq!(fn_u64_vars(tr_set::GIVEN), 0);
         assert_eq!(fn_u64_vars(tr_set::GIVEN | tr_set::PAGE_MEMO), 2);
