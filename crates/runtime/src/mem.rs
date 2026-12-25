@@ -43,12 +43,16 @@ pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches referen
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const MODULE_END: u64 = 0x10_0000_0000;
 /// (Native arm64 macOS: the host holds about [6, 448) GiB and the allocator two ~12 GiB ranges
-/// above that, so the modules go at 1 TiB. Their code runs translated, which works at any
-/// address: `recomp`.)
+/// above that (to some 506 GiB), so the modules go high: at 960 GiB, below 1008 GiB, where PS5
+/// libc's address checks end. Its mspace create (`sceLibcMspaceCreate`) refuses a base outside
+/// [4 MiB, 1008 GiB) and [8, 15) TiB, and a title's malloc replacement makes its first mspace in
+/// a static buffer of its own image at libc's start: at 1 TiB, Resident Evil Requiem's came back
+/// null and libc raised 0xa0020014. Their code runs translated, which works at any address:
+/// `recomp`.)
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const MODULE_BASE: u64 = 0x100_0000_0000;
+pub const MODULE_BASE: u64 = 0xF0_0000_0000;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const MODULE_END: u64 = 0x108_0000_0000;
+pub const MODULE_END: u64 = 0xF8_0000_0000;
 /// The application area: where a title's fixed and hinted mappings go (from here up).
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
 /// Mappings without an address go first in the system-managed area below the executable, as
