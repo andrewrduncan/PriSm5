@@ -1219,7 +1219,7 @@ static MEMO_GENS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic
 static TRACK_WHY_AT_RESET: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 fn memo_note(k: usize) {
-    if super::exec::profiling_on() {
+    if super::exec::profiling_on() || holds_on() {
         MEMO_STATS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1247,6 +1247,69 @@ pub fn reset_memo_stats() {
 /// than the CPU-uploaded one at the key, a texture the CPU rewrites often (`rewritten` live), its
 /// tracked region another than before the lookup].
 static ONE_CALL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// `DS_IMAGE_HOLDS`: images made (a key new to the map), by class [GPU-written, a texture from
+/// guest memory, other] x by when the same key was last dropped [this flip, within 10 flips,
+/// within 600, earlier or never]: what making anew could reuse instead (NBA: ~105 images made a
+/// second in play, hold155). And the shapes remade within 600 flips most often.
+static MADE: [[std::sync::atomic::AtomicU64; 4]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 3];
+/// The flip each key was last dropped at (emptied at `DROPPED_KEYS`), and remakes by shape
+/// (format, width, height, GPU-written; at most `REMADE_SHAPES`). Both under the image lock.
+static DROPPED_AT: parking_lot::Mutex<Option<HashMap<ImageKey, u64>>> = parking_lot::Mutex::new(None);
+static REMADE: parking_lot::Mutex<Option<HashMap<(hal::Format, u32, u32, bool), u64>>> = parking_lot::Mutex::new(None);
+const DROPPED_KEYS: usize = 1 << 17;
+const REMADE_SHAPES: usize = 4096;
+
+fn census_dropped(key: &ImageKey) {
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut g = DROPPED_AT.lock();
+    let m = g.get_or_insert_with(HashMap::default);
+    if m.len() >= DROPPED_KEYS {
+        m.clear();
+    }
+    m.insert(*key, frame);
+}
+
+fn census_made(key: &ImageKey, img: &Image) {
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let class = if img.gpu_written { 0 } else if img.source.is_some() { 1 } else { 2 };
+    let ago = DROPPED_AT.lock().as_ref().and_then(|m| m.get(key)).map(|&f| frame.saturating_sub(f));
+    let when = match ago {
+        Some(0) => 0,
+        Some(1..=10) => 1,
+        Some(11..=600) => 2,
+        _ => 3,
+    };
+    MADE[class][when].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if when < 3 {
+        let mut g = REMADE.lock();
+        let m = g.get_or_insert_with(HashMap::default);
+        let shape = (key.format, key.width, key.height, img.gpu_written);
+        if m.len() < REMADE_SHAPES || m.contains_key(&shape) {
+            *m.entry(shape).or_insert(0) += 1;
+        }
+    }
+}
+
+/// The holds census's lines on the view memos (`memo_stats_line`: misses by reason, GPU_IMAGES_GEN's
+/// moves by cause) and on images made (`MADE`); "" unless `DS_IMAGE_HOLDS`.
+pub fn holds_memo_line() -> String {
+    if !holds_on() {
+        return String::new();
+    }
+    let m = MADE.each_ref().map(|c| c.each_ref().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)));
+    let mut top: Vec<((hal::Format, u32, u32, bool), u64)> = REMADE.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
+    top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let top: Vec<String> = top.iter().take(8).map(|((f, w, h, g), n)| format!("{f:?} {w}x{h}{} {n}", if *g { " GPU" } else { "" })).collect();
+    format!(
+        "{}\n    images made (same key dropped: this flip / within 10 / within 600 / earlier or never): GPU-written {:?}, textures from guest memory {:?}, other {:?}; remade most: {}\n",
+        memo_stats_line(),
+        m[0],
+        m[1],
+        m[2],
+        top.join(", ")
+    )
+}
 
 pub fn memo_stats_line() -> String {
     let s: Vec<u64> = MEMO_STATS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
@@ -19307,6 +19370,9 @@ impl Images {
             gpu_images_changed(4);
         }
         let card = img.gpu_written;
+        if holds_on() && !self.map.contains_key(&key) {
+            census_made(&key, &img);
+        }
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "linux")]
@@ -19345,6 +19411,9 @@ impl Images {
             return None;
         }
         let img = self.map.remove(key)?;
+        if holds_on() {
+            census_dropped(key);
+        }
         #[cfg(target_os = "linux")]
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.remove(key.base, key);

@@ -33392,6 +33392,7 @@ pub fn status() -> String {
         + &super::images::lockfree_due_line()
         + &super::images::fill_index_line()
         + &bind_census_line()
+        + &super::images::holds_memo_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::resident::slots_line()
