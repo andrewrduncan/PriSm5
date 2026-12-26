@@ -46,8 +46,10 @@ pub(super) fn guest_store_ptrs(tr: &mut T, a: Word) -> R<Vec<(Word, Word)>> {
     let z = zero_page(tr)?;
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     let mut to = vec![(home, ok_)];
-    if let Some((flag, there)) = mirrored {
-        to.push((there, e(tr.b.logical_and(b, None, ok_, flag))?));
+    // (Flagged or not: `mirror_copy`.)
+    if mirrored.is_some() {
+        let (there, go) = mirror_copy(tr, a)?;
+        to.push((there, e(tr.b.logical_and(b, None, ok_, go))?));
     }
     to.into_iter()
         .map(|(dev, go)| {

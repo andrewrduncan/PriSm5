@@ -249,6 +249,36 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     Ok((home, Some((flagged, there)), mapped))
 }
 
+/// The two places that hold a guest page: its own memory, and the mirror.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::translate) enum Side {
+    Home,
+    Mirror,
+}
+
+/// Guest address `a`'s place in the mirror for a store, and whether to store there: wherever the
+/// mirror is and the span holds `a`, its page flagged [`crate::translate::PT_IN_MIRROR`] or not.
+/// Flags are for reads: pages of regions no program has read through the table have none, and the
+/// mirror may hold them current all the same. (One it does not is taken from guest memory before
+/// its next use, which holds the store too.)
+pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
+    use crate::translate::{PT_BASE, PT_END};
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let pt = page_table(tr)?;
+    let (first, span, z64) = (tr.u64c(PT_BASE), tr.u64c(PT_END - PT_BASE), tr.u64c(0));
+    let rel = e(tr.b.i_sub(u64t, None, a, first))?;
+    let inside = e(tr.b.u_less_than(b, None, rel, span))?;
+    let inside = mirror_holds(tr, rel, inside)?;
+    let base = match tr.mirror_addr {
+        Some(x) => x,
+        None => load_mirror_address(tr, pt)?,
+    };
+    let there = e(tr.b.i_not_equal(b, None, base, z64))?;
+    let go = e(tr.b.logical_and(b, None, inside, there))?;
+    let at = mirror_place(tr, rel)?;
+    Ok((e(tr.b.i_add(u64t, None, base, at))?, go))
+}
+
 /// Where the mirror holds the byte `rel` past the span's start, which it does hold
 /// ([`crate::translate::mirror_offset`] for programs).
 pub(in crate::translate) fn mirror_place(tr: &mut T, rel: Word) -> R<Word> {
@@ -525,7 +555,14 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // (A V# only in the program's registers has no binding, so no address entry either: the
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
-    let (dev, mapped) = pt_translate(tr, ga, entry)?;
+    let (dev, mapped) = match tr.rt_copy {
+        None => pt_translate(tr, ga, entry)?,
+        Some(Side::Home) => {
+            let (home, _, mapped) = pt_lookup(tr, ga, entry)?;
+            (home, mapped)
+        }
+        Some(Side::Mirror) => mirror_copy(tr, ga)?,
+    };
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;

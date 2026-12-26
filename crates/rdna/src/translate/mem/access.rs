@@ -230,8 +230,28 @@ pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool
     Ok(out)
 }
 
+/// Makes the store `f` through a V# the page table is asked for (`T::rt_vsharp`) in guest memory
+/// and in the mirror: made only where reads look, the CPU never saw it, or later work of the GPU
+/// read what the mirror held before. Every other store: once.
+fn both_copies(tr: &mut T, f: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+    if tr.rt_vsharp.is_none() || tr.spec.pt_linear || !crate::translate::mirror_pages() {
+        return f(tr);
+    }
+    let mut done = Ok(());
+    for copy in [Side::Home, Side::Mirror] {
+        tr.rt_copy = Some(copy);
+        done = done.and_then(|()| f(tr));
+    }
+    tr.rt_copy = None;
+    done
+}
+
 /// Stores dwords at byte address `addr` (one 8/16-byte store when aligned).
 pub(super) fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
+    both_copies(tr, &mut |tr| store_dwords_once(tr, var, addr, vals))
+}
+
+fn store_dwords_once(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
     let u = tr.t.u32;
     let n = vals.len() as u32;
     let scalar = |tr: &mut T| -> R<()> {
@@ -349,6 +369,10 @@ pub(super) fn load_bytes_funnel(tr: &mut T, var: Word, addr: Word, nbytes: u32) 
 /// Stores the low `nbytes` (1 or 2) bytes of `v` at a byte address
 /// (atomic read-modify-write of the containing dword).
 pub(super) fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()> {
+    both_copies(tr, &mut |tr| store_bytes_once(tr, var, addr, v, nbytes))
+}
+
+fn store_bytes_once(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()> {
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;

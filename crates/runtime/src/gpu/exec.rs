@@ -19469,6 +19469,10 @@ pub struct Exec {
     title_orders: u64,
     /// Dispatches since the last full barrier (`COMPUTE_STRETCHES`).
     stretch: u64,
+    /// The open batch has a program that stores through V#s only it knows: the next command starts
+    /// a batch of its own (`reserve`). What it needs of guest memory is copied into the mirror at
+    /// its batch's start, which has to be after those stores.
+    rt_stored: bool,
     /// The source line of the last `cmd()` (what was recorded after an open
     /// batched dispatch: `BATCH_MISS_SITES`).
     last_cmd_line: std::cell::Cell<u32>,
@@ -21265,6 +21269,7 @@ impl Exec {
                 cmd_uses: std::cell::Cell::new(0),
                 title_orders: 0,
                 stretch: 0,
+                rt_stored: false,
                 last_cmd_line: std::cell::Cell::new(0),
                 cs_streak: (0, 0),
                 cs_peeked: HashSet::new(),
@@ -28746,6 +28751,9 @@ impl Exec {
     /// `stages` (submits the batch and starts the next one otherwise).
     /// `push`: the command pushes its descriptors (no set from the pool).
     fn reserve(&mut self, stages: &[&Prepared], push: bool) {
+        if std::mem::take(&mut self.rt_stored) && self.recording {
+            self.submit_for("stores through run-time V#s");
+        }
         self.begin();
         if !self.recording {
             return;
@@ -33567,6 +33575,7 @@ impl Exec {
             self.capture_framegen_inputs(&p);
         }
         self.unseen.recorded(why);
+        self.rt_stored |= p.tr.plan.resources.iter().any(|r| r.runtime && r.written);
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound);
         self.tap_recs(&p, &bound);
