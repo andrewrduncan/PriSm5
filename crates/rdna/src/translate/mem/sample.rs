@@ -374,26 +374,46 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     // (Gradients choose no level then.)
     let mut derivs = derivs.filter(|_| !texels);
     let coord = if cube {
-        if idim != ImageDim::Cube {
+        // A cube instruction gives face coordinates from 1 to 2 and slice * 8 + face. Any other reads
+        // the faces as an array's layers: coordinates from 0 to 1, slice * 6 + face.
+        let layers = idim != ImageDim::Cube;
+        let (one, half_way) = (tr.f(1.0), tr.f(0.5));
+        let at = |k: usize| cs.get(k).copied();
+        // (A 1D instruction names no y, one without an array no face.)
+        let (y, face) = match idim {
+            ImageDim::Cube | ImageDim::D2Array => (at(1), at(2)),
+            ImageDim::D1Array => (None, at(1)),
+            ImageDim::D1 => (None, None),
+            _ => (at(1), None),
+        };
+        if face.is_none() {
             tr.warn(format!("{:#x}: cube image sampled with dim {:?}", ins.pc, idim));
         }
-        let face = cs.get(2).copied().unwrap_or_else(|| tr.f(0.0));
-        // (A 1D instruction names no y.)
-        let y = cs.get(1).copied().unwrap_or_else(|| tr.f(0.0));
+        let (mut x, mut y) = (cs[0], y.unwrap_or(half_way));
+        let mut face = face.unwrap_or_else(|| tr.f(0.0));
+        if layers {
+            let zero = tr.f(0.0);
+            for c in [&mut x, &mut y] {
+                let v = tr.glsl3(f, GLOp::FClamp, *c, zero, one)?;
+                *c = e(tr.b.f_add(f, None, v, one))?;
+            }
+            let last = tr.f(if rdim == ImageDim::CubeArray { 8191.0 } else { 5.0 });
+            let l = tr.glsl1(f, GLOp::RoundEven, face)?;
+            face = tr.glsl3(f, GLOp::FClamp, l, zero, last)?;
+        }
         if rdim == ImageDim::CubeArray {
-            // Face coordinate = slice * 8 + face.
-            let k8 = tr.f(8.0);
-            let q = e(tr.b.f_div(f, None, face, k8))?;
+            let per = tr.f(if layers { 6.0 } else { 8.0 });
+            let q = e(tr.b.f_div(f, None, face, per))?;
             let slice = tr.glsl1(f, GLOp::Floor, q)?;
-            let s8 = e(tr.b.f_mul(f, None, slice, k8))?;
-            let fc = e(tr.b.f_sub(f, None, face, s8))?;
-            let d = cube_dir(tr, cs[0], y, fc)?;
+            let first = e(tr.b.f_mul(f, None, slice, per))?;
+            let fc = e(tr.b.f_sub(f, None, face, first))?;
+            let d = cube_dir(tr, x, y, fc)?;
             let x = e(tr.b.composite_extract(f, None, d, [0]))?;
             let y = e(tr.b.composite_extract(f, None, d, [1]))?;
             let z = e(tr.b.composite_extract(f, None, d, [2]))?;
             e(tr.b.composite_construct(tr.t.v4f, None, [x, y, z, slice]))?
         } else {
-            cube_dir(tr, cs[0], y, face)?
+            cube_dir(tr, x, y, face)?
         }
     } else {
         let n_space = match idim {
