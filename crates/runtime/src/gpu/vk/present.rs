@@ -377,8 +377,11 @@ unsafe fn draw_layers(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, ds
                 t.key = Some(l.key);
             }
             barrier(c, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            // (A layer with round corners: its spans, `overlay::spans`; the picture shows past.)
+            for (sx, sy, sw, sh) in l.spans() {
+                blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (sx, sy, sw, sh), dst, (l.x + sx, l.y + sy, sw, sh));
+            }
             let at = (l.x, l.y, l.w, l.h);
-            blit(c, cmd, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (0, 0, l.w, l.h), dst, at);
             out.push(at);
         }
     }

@@ -21,8 +21,9 @@
 //! - "Some graphics may be missing" while draws or dispatches were left out in the last
 //!   `MISSING_FOR`.
 //!
-//! The box is drawn like the performance overlay (Windows: GDI; elsewhere `platform::text`), at
-//! 203 nits in an HDR10 frame, above that overlay when it shows. Off (the setting, or
+//! The box is a card of the look (`dsconfig::theme`) with round corners, drawn like the
+//! performance overlay (Windows: GDI; elsewhere `platform::text`), at 203 nits in an HDR10
+//! frame, above that overlay when it shows. Off (the setting, or
 //! `DS_SHADER_PROGRESS=0`) costs an atomic load a frame.
 
 use parking_lot::Mutex;
@@ -42,11 +43,6 @@ const MISSING_FOR: Duration = Duration::from_secs(2);
 const EVERY: Duration = Duration::from_millis(250);
 
 static OFF: AtomicBool = AtomicBool::new(false);
-
-/// The box shows (the setting is Automatic).
-pub fn enabled() -> bool {
-    !OFF.load(Relaxed)
-}
 
 /// The setting read again from advanced.txt (at the start, when the panel opens and every 2 s
 /// while it is open); true when it changed.
@@ -180,7 +176,7 @@ fn shown() -> Option<Shown> {
 /// The box's lines: the title and the count, the time left, the missing graphics.
 pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     let left = match s.left {
-        None => "Working out how long it takes".to_string(),
+        None => "Calculating…".to_string(),
         Some(0..=1) => "Almost done".to_string(),
         Some(n @ 2..=89) => format!("About {n} s left"),
         Some(n) => format!("About {} min left", n.div_ceil(60)),
@@ -195,6 +191,8 @@ pub struct Picture {
     pub w: u32,
     pub h: u32,
     pub px: Arc<Vec<u8>>,
+    /// Its corners' radius in pixels (`overlay::Layer::corner`).
+    pub corner: u32,
 }
 
 static DRAWN: Mutex<Option<(Shown, u32, bool, Arc<Picture>)>> = Mutex::new(None);
@@ -220,19 +218,15 @@ pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
         crate::textbox::to_pq(&mut px, 203.0);
     }
     let g = GENERATION.fetch_add(1, Relaxed) + 1;
-    let p = Arc::new(Picture { key: (g, frame_h as u64), w, h, px: Arc::new(px) });
+    let corner = (dsconfig::theme::RADIUS * (frame_h as f32 / 1080.0).max(0.6)).round() as u32;
+    let p = Arc::new(Picture { key: (g, frame_h as u64), w, h, px: Arc::new(px), corner });
     *d = Some((s, frame_h, hdr, p.clone()));
     Some(p)
 }
 
-/// The box's colours (the performance overlay's).
-const BACK: [u8; 3] = [11, 11, 13];
-const EDGE: [u8; 3] = [58, 53, 44];
-const TEXT: [u8; 3] = [240, 232, 212];
-const DIM: [u8; 3] = [150, 144, 132];
-const BAR: [u8; 3] = [196, 160, 92];
-const TRACK: [u8; 3] = [40, 38, 34];
-const WARN: [u8; 3] = [255, 196, 92];
+/// The box's colours: the look's (`dsconfig::theme`): a card, the bar in the accent on a rule's
+/// grey, a warning in the changed amber.
+use dsconfig::theme::{ACCENT as BAR, BACK, CHANGED as WARN, HINT as DIM, INK as TEXT, LINE as TRACK};
 /// Its size at 1080 lines: width, and height without and with the missing line.
 const W: f32 = 360.0;
 const H: f32 = 84.0;
@@ -247,15 +241,12 @@ fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
     let dh = if missing.is_some() { H_MISSING } else { H };
     let (w, h) = ((W * scale).round() as u32, (dh * scale).round() as u32);
     let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale };
-    for r in [(0.0, 0.0, W, 1.0), (0.0, dh - 1.0, W, 1.0), (0.0, 0.0, 1.0, dh), (W - 1.0, 0.0, 1.0, dh)] {
-        c.fill(r, EDGE);
-    }
     c.label(&title, (14.0, 8.0, W - 130.0, 26.0), 19.0, TEXT, Align::Left);
     c.label(&count, (W - 124.0, 8.0, 110.0, 26.0), 19.0, DIM, Align::Right);
     let bar = (14.0, 40.0, W - 28.0, 6.0);
-    c.fill(bar, TRACK);
+    c.fill_round(bar, 3.0, TRACK);
     let f = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
-    c.fill((bar.0, bar.1, (bar.2 * f.clamp(0.0, 1.0)).max(2.0), bar.3), BAR);
+    c.fill_round((bar.0, bar.1, (bar.2 * f.clamp(0.0, 1.0)).max(6.0), bar.3), 3.0, BAR);
     c.label(&left, (14.0, 52.0, W - 28.0, 24.0), 17.0, DIM, Align::Left);
     if let Some(m) = &missing {
         c.label(m, (14.0, 76.0, W - 28.0, 24.0), 17.0, WARN, Align::Left);
@@ -300,9 +291,6 @@ fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
             DeleteObject(b as _);
         };
         fill(RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, BACK);
-        let edge = CreateSolidBrush(rgb(EDGE));
-        FrameRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, edge);
-        DeleteObject(edge as _);
         let f = if s.total > 0 { (s.done as f32 / s.total as f32).clamp(0.0, 1.0) } else { 0.0 };
         let (bx, by, bw, bh) = (px(14.0), px(40.0), px(W - 28.0), px(6.0).max(2));
         fill(RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, TRACK);
@@ -391,7 +379,7 @@ mod tests {
         let s = t.step(at(t0, 1000), Sample { waiting: 4, done: 1, left_out: 3 }).unwrap();
         assert!(s.missing);
         let (_, count, left, missing) = lines(&s);
-        assert_eq!((count.as_str(), left.as_str()), ("1 / 5", "Working out how long it takes"));
+        assert_eq!((count.as_str(), left.as_str()), ("1 / 5", "Calculating…"));
         assert_eq!(missing.as_deref(), Some("Some graphics may be missing until then"));
         let s = t.step(at(t0, 3500), Sample { waiting: 3, done: 2, left_out: 3 }).unwrap();
         assert!(!s.missing, "no draw left out for MISSING_FOR");

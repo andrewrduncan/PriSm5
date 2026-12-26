@@ -1093,13 +1093,19 @@ enum Job {
     Gfx(usize),
 }
 
-/// The precompile's work for the shader progress (`crate::shaderprog`): (pipelines queued,
-/// done: made, present already, without a spec or failed).
+/// Jobs taken from `QUEUE` by the workers, and of them finished (`work`).
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// The precompile's work for the shader progress (`crate::shaderprog`): (jobs queued or being
+/// done, jobs finished). In jobs, not pipelines: an object looked at, a program's or a graphics
+/// pipeline's job, each one.
 pub fn work() -> (usize, u64) {
     let q = QUEUE.lock();
     let queued = q.fresh.len() + q.ready.len();
     drop(q);
-    (queued, [0, 2, 3, 4].iter().map(|&i| DONE[i].load(Ordering::Relaxed)).sum())
+    let done = FINISHED.load(Ordering::Relaxed);
+    (queued + TAKEN.load(Ordering::Relaxed).saturating_sub(done) as usize, done)
 }
 
 static QUEUE: Mutex<Queues> = Mutex::new(Queues { fresh: std::collections::VecDeque::new(), ready: std::collections::BinaryHeap::new() });
@@ -1207,8 +1213,10 @@ fn worker() {
                 CV.wait(&mut q);
             }
         };
+        TAKEN.fetch_add(1, Ordering::Relaxed);
         if let Some(a) = fresh {
             classify(a);
+            FINISHED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         // (Jobs queued at the session's start make the store's binaries
@@ -1230,6 +1238,7 @@ fn worker() {
             Some((_, Job::Code(h))) => run_code(h),
             Some((r, Job::Gfx(i))) => run_gfx(i, r & STARTUP == 0),
         }
+        FINISHED.fetch_add(1, Ordering::Relaxed);
         lower();
     }
 }

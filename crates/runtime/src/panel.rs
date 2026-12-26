@@ -1166,28 +1166,9 @@ pub fn placed(x: u32, y: u32) {
     }
 }
 
-/// The panel's colours: PriSm5 OS's (crates/os/src/app.rs), so the two look like one system.
-#[cfg(unix)]
-mod look {
-    /// The card (the OS's dialogs) and its edge.
-    pub const BACK: [u8; 3] = [22, 26, 34];
-    pub const EDGE: [u8; 3] = [58, 66, 82];
-    /// A row not selected, the rules between parts, a button not lit.
-    pub const ROW: [u8; 3] = [32, 37, 48];
-    pub const LINE: [u8; 3] = [46, 52, 64];
-    pub const BUTTON: [u8; 3] = [48, 55, 70];
-    /// The selection (the OS's ACCENT).
-    pub const ACCENT: [u8; 3] = [0, 112, 209];
-    pub const INK: [u8; 3] = [255, 255, 255];
-    /// The OS's DIM: tabs not shown, notes.
-    pub const MUTED: [u8; 3] = [170, 176, 190];
-    pub const TEXT: [u8; 3] = [214, 219, 228];
-    pub const HINT: [u8; 3] = [150, 158, 174];
-    /// A change not applied yet, a warning; a done status.
-    pub const CHANGED: [u8; 3] = [255, 196, 92];
-    pub const GOOD: [u8; 3] = [130, 206, 160];
-    /// The rows' and buttons' rounded corners (points).
-    pub const RADIUS: f32 = 10.0;
+/// The panel's colours: the look's (`dsconfig::theme`, PriSm5 OS's too).
+pub(crate) mod look {
+    pub use dsconfig::theme::*;
 }
 
 /// The panel at scale `s`: top-down BGRA pixels (alpha 255), its size and layout.
@@ -1199,12 +1180,8 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     let (w, h) = ((W * s).round() as u32, (geo.height() * s).round() as u32);
     use look::*;
     let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale: s };
-    let hd = h as f32 / s;
-    // PriSm5 OS's look (crates/os): a dark card with a fine edge, the selection in its blue.
-    c.fill((0.0, 0.0, W, 1.0), EDGE);
-    c.fill((0.0, hd - 1.0, W, 1.0), EDGE);
-    c.fill((0.0, 0.0, 1.0, hd), EDGE);
-    c.fill((W - 1.0, 0.0, 1.0, hd), EDGE);
+    // PriSm5 OS's look (`dsconfig::theme`): a dark card (its corners rounded where it is placed,
+    // `overlay`), the selection in its blue.
     // The tabs: the one shown white and underlined.
     for (i, t) in TABS.iter().enumerate() {
         let r = tab_rect(i);
