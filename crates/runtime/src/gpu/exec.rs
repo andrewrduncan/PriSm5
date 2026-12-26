@@ -11507,10 +11507,11 @@ mod unseen_tests {
             let f = functions.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name} is gone"));
             assert!(lists(&f.1), "{name} does not list its range");
         }
-        // (`tap_cs`: a diagnosis's own buffer; `copy_depth_planes`: a staging buffer of ours.)
+        // (`tap_cs`: a diagnosis's own buffer; `feed_stencil`, `copy_depth_planes`: a staging buffer
+        // of ours.)
         let copy = concat!(".copy_image_", "to_buffer(");
         let from_images: Vec<&str> = functions.iter().filter(|f| f.1.contains(copy)).map(|f| f.0).collect();
-        assert_eq!(from_images, ["tap_cs", "linear_write_back", "copy_depth_planes"]);
+        assert_eq!(from_images, ["tap_cs", "linear_write_back", "feed_stencil", "copy_depth_planes"]);
     }
 
     /// A clamp is freed only when every kind its batch had is.
