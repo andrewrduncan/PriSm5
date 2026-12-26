@@ -3838,6 +3838,107 @@ fn used_again(age: u64, was: u64, now: u64) -> Option<usize> {
     (now > was).then_some((age >= 1000) as usize)
 }
 
+/// An image as `second_images` sees it: `end` of its guest range, `recent` use, `placed` in
+/// another image (`Images::placed`).
+#[derive(Clone, Copy)]
+struct SameMemory {
+    key: ImageKey,
+    end: u64,
+    bytes: u64,
+    written: bool,
+    recent: bool,
+    placed: bool,
+}
+
+/// What keeps two images over the same memory apart, easiest to make one first.
+const SAME_MEMORY: [&str; 6] = [
+    "a block view stored in its texture already",
+    "same size, formats of one class",
+    "a block view and its texture",
+    "same address, another shape",
+    "another address",
+    "of all these a texture beside a texture",
+];
+
+/// The images that lie over a larger one's guest memory, by class of `SAME_MEMORY` (the easiest of
+/// those that hold): [images, bytes, of them both used lately, their bytes]. The larger is not
+/// counted, and one image only once; the last class counts pairs the GPU wrote neither of, which
+/// the others hold too.
+fn second_images(mut v: Vec<SameMemory>) -> [[u64; 4]; SAME_MEMORY.len()] {
+    v.sort_unstable_by_key(|i| (std::cmp::Reverse(i.bytes), i.placed, i.key.base));
+    let mut out = [[0; 4]; SAME_MEMORY.len()];
+    // The images kept, which don't overlap: by the start of their range.
+    let mut kept: std::collections::BTreeMap<u64, SameMemory> = Default::default();
+    for i in v {
+        let before = kept.range(..i.key.base).next_back().filter(|(_, k)| k.end > i.key.base);
+        let first = before.into_iter().chain(kept.range(i.key.base..i.end)).map(|(_, k)| (what_parts(&k.key, &i), k)).min_by_key(|(c, _)| *c);
+        let Some((class, larger)) = first else {
+            kept.insert(i.key.base, i);
+            continue;
+        };
+        let both = (i.recent && larger.recent) as u64;
+        let mut add = |c: usize| {
+            for (o, n) in out[c].iter_mut().zip([1, i.bytes, both, both * i.bytes]) {
+                *o += n;
+            }
+        };
+        add(class);
+        if !i.written && !larger.written {
+            add(5);
+        }
+    }
+    out
+}
+
+/// The class of `SAME_MEMORY` of image `i` over the memory of the larger `k`.
+fn what_parts(k: &ImageKey, i: &SameMemory) -> usize {
+    let s = &i.key;
+    let same_place = k.base == s.base && k.ty3d == s.ty3d;
+    if i.placed {
+        0
+    } else if same_place && (k.width, k.height) == (s.width, s.height) && view_compatible(k.format, s.format) {
+        1
+    } else if same_place && is_compressed(k.format) && texel_bytes(k.format) == texel_bytes(s.format) && (k.width.div_ceil(4), k.height.div_ceil(4)) == (s.width, s.height) {
+        2
+    } else if k.base == s.base {
+        3
+    } else {
+        4
+    }
+}
+
+#[test]
+fn second_images_count_once_by_what_parts_them() {
+    use hal::Format as F;
+    let image = |base: u64, (width, height): (u32, u32), format: F, mib: u64| SameMemory {
+        key: ImageKey { base, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false },
+        end: base + (mib << 20),
+        bytes: mib << 20,
+        written: true,
+        recent: true,
+        placed: false,
+    };
+    let pool = image(0x100_0000, (4096, 4096), F::BC3_UNORM_BLOCK, 16);
+    let blocks = image(0x100_0000, (1024, 1024), F::R32G32B32A32_UINT, 16);
+    let sum = |v: Vec<SameMemory>| second_images(v).map(|c| (c[0], c[1] >> 20, c[2]));
+    let srgb = image(0x100_0000, (4096, 4096), F::BC3_SRGB_BLOCK, 16);
+    assert_eq!(sum(vec![pool, srgb])[1], (1, 16, 1), "one of the two");
+    let second = SameMemory { placed: true, ..blocks };
+    assert_eq!(sum(vec![second, pool])[0], (1, 16, 1), "the view, not its texture");
+    // (Of images as large as each other the one at the lower address, then the one listed first, is kept.)
+    let block_view = SameMemory { bytes: 15 << 20, ..blocks };
+    assert_eq!(sum(vec![block_view, pool])[2], (1, 15, 1));
+    let target = SameMemory { recent: false, ..image(0x100_0000, (1920, 1080), F::R8G8B8A8_UNORM, 8) };
+    assert_eq!(sum(vec![target, pool])[3], (1, 8, 0));
+    let inside = image(0x180_0000, (1920, 1080), F::R8G8B8A8_UNORM, 8);
+    assert_eq!(sum(vec![inside, pool])[4], (1, 8, 1));
+    let read = |i: SameMemory| SameMemory { written: false, ..i };
+    let two = sum(vec![read(inside), read(pool)]);
+    assert_eq!((two[4], two[5]), ((1, 8, 1), (1, 8, 1)));
+    let beside = image(0x200_0000, (4096, 4096), F::BC3_UNORM_BLOCK, 16);
+    assert_eq!(sum(vec![pool, beside]), [(0, 0, 0); 6], "next to it, not over it");
+}
+
 /// Status line: how the images' moves between video and system memory went.
 fn memory_order_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
@@ -17052,6 +17153,27 @@ impl Images {
         self.map.values().filter(|i| i.gpu_written).fold((0, 0), |(all, cold), i| (all + i.bytes, cold + if frame.saturating_sub(i.used.get()) >= age { i.bytes } else { 0 }))
     }
 
+    /// Status line: images over guest memory a larger image covers, by what keeps the two apart
+    /// (`second_images`).
+    fn second_images_line(&self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let v: Vec<SameMemory> = self
+            .map
+            .iter()
+            .map(|(k, i)| SameMemory {
+                key: *k,
+                end: k.base + if i.span > 0 { i.span } else { i.bytes.max(1) },
+                bytes: i.bytes,
+                written: i.gpu_written,
+                recent: frame.saturating_sub(i.used.get()) <= 2,
+                placed: self.placed.contains_key(k),
+            })
+            .collect();
+        let sums = second_images(v);
+        let parts: Vec<String> = SAME_MEMORY.iter().zip(&sums).map(|(name, c)| format!("{name} {} ({} MiB; both used within 2 flips {}, {} MiB)", c[0], c[1] >> 20, c[2], c[3] >> 20)).collect();
+        format!("    images over memory a larger one covers, by what keeps them apart: {}\n", parts.join(", "))
+    }
+
     /// Images the GPU wrote: (their count, the guest memory their spans cover together (an image
     /// never seen through a T# counted by its own size), the images whose span overlaps another's,
     /// those images' bytes). Many over little guest memory
@@ -21069,7 +21191,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &{
+        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &self.second_images_line() + &{
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
