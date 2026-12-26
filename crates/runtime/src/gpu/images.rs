@@ -2810,7 +2810,7 @@ mod held_singles_tests {
     /// chunk's.
     #[test]
     fn a_kept_pass_goes_with_a_later_write_of_its_stretch() {
-        let later = |b| SingleLater { key: key(b), base: b, bytes: 256, element: vec![0; 16] };
+        let later = |b| SingleLater { key: key(b), base: b, bytes: 256, element: vec![0; 16], since: 0 };
         let mut l = vec![later(1), later(2)];
         SingleLater::written_over(&mut l, &[key(2), key(3)]);
         assert_eq!(l, [later(1)]);
@@ -2905,13 +2905,15 @@ mod held_single_images_tests {
 }
 
 /// A recognised block-origin pass over image `key` (`verify::block_origin_fill`), kept for the
-/// reload its bytes ask for (`tune single_clears` 3): the range it stored into, its element.
+/// reload its bytes ask for (`tune single_clears` 3): the range it stored into, its element, and
+/// since when the CPU's stores into that range are followed (`precache::watch`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SingleLater {
     pub key: ImageKey,
     pub base: u64,
     pub bytes: u64,
     pub element: Vec<u8>,
+    pub since: u64,
 }
 
 impl SingleLater {
@@ -18240,24 +18242,28 @@ impl Images {
     }
 
     /// Keeps a recognised pass for its image's reload (`tune single_clears` 3): called once the
-    /// pass's own writes are noted, as any noted later takes it out again.
-    pub fn keep_single(&mut self, base: u64, bytes: u64, element: &[u8]) -> Result<hal::ClearColor, &'static str> {
+    /// pass's own writes are noted, as any noted later takes it out again. `since`: the moment the
+    /// pass was recorded (`precache::watch` over its range).
+    pub fn keep_single(&mut self, base: u64, bytes: u64, element: &[u8], since: u64) -> Result<hal::ClearColor, &'static str> {
         let (key, color) = self.single_colour(base, bytes, element)?;
         if !self.map.get(&key).is_some_and(|i| i.overwritten) {
             return Err("no reload pending for it");
         }
-        self.single_later.insert(key, SingleLater { key, base, bytes, element: element.to_vec() });
+        self.single_later.insert(key, SingleLater { key, base, bytes, element: element.to_vec(), since });
         Ok(color)
     }
 
     /// The clear that the reload of overwritten image `k` amounts to, if a kept pass was the last
-    /// to write there and its keys still say so (`keep_single`).
+    /// to write there and its keys still say so (`keep_single`). The marks on it are of GPU and CP
+    /// writes only, so the title's own stores since the pass are asked for here: the reload would
+    /// have brought them in. None for a reload the GPU gates (`marked_only`), which stays one.
     fn kept_single(&self, k: &ImageKey) -> Option<ImageClear> {
         if super::tune::single_clears() != 3 {
             return None;
         }
         let l = self.single_later.get(k)?;
-        let r = self.single_colour(l.base, l.bytes, &l.element).ok().filter(|(key, _)| key == k && !self.marked_only.contains_key(k));
+        let r = self.single_colour(l.base, l.bytes, &l.element).ok().filter(|(key, _)| key == k && !self.marked_only.contains_key(k))
+            .filter(|_| super::precache::unwritten_since(l.base, l.bytes, l.since));
         if r.is_none() {
             SINGLE_ROADS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -19812,9 +19818,10 @@ impl Images {
             }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
+            let image = img.image;
             note_mark_taken(k, "a reload in the command stream");
             self.single_later.remove(k);
-            if list.iter().any(|r| r.base == k.base && r.clear.is_some()) {
+            if list.iter().any(|r| r.image == image && r.clear.is_some()) {
                 SINGLE_ROADS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if super::exec::profiling() {
@@ -23367,7 +23374,14 @@ mod promote_tests {
         // (Its keys are 4 KiB then, the smallest fill kept as metadata: `fill_is_loose`.)
         const SIDE: u32 = 512;
         let n = (SIDE * SIDE) as usize;
-        let k = ImageKey { width: SIDE, height: SIDE, format: hal::Format::R8G8B8A8_UNORM, ..key(0x7900_0000, 1, 1, false) };
+        // (Guest memory the title could store to, its pages watched for that.)
+        crate::mem::reserve_guest_range().unwrap();
+        let at = crate::mem::MMAP_BASE + 0x9100_0000;
+        crate::mem::MEM.lock().map(at, n as u64 * 4, crate::mem::VmaKind::Flexible, crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE, 0, 0, "kept single").unwrap();
+        assert!(crate::mem::write_watched(), "no write watching: nothing tested");
+        #[cfg(unix)]
+        crate::platform::signals::ensure_installed().unwrap();
+        let k = ImageKey { width: SIDE, height: SIDE, format: hal::Format::R8G8B8A8_UNORM, ..key(at, 1, 1, false) };
         // (One texel, as the pass stores at each block's start: `single_texel`.)
         let element = vec![0x7f, 0x7f, 0x7f, 0xff];
         let (rows, _r, rows_at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
@@ -23390,10 +23404,11 @@ mod promote_tests {
             let meta = 0x7a00_0000;
             im.note_meta_fill(meta, size / 256, SINGLE_KEYS);
             im.single_meta.insert(k.base, (meta, k));
+            let watch = || super::super::precache::watch(k.base, size);
             // Not marked yet: nothing to keep.
-            assert_eq!(im.keep_single(k.base, size, &element).err(), Some("no reload pending for it"));
+            assert_eq!(im.keep_single(k.base, size, &element, watch()).err(), Some("no reload pending for it"));
             im.note_overwrites(&[(k.base, size)]);
-            assert!(im.keep_single(k.base, size, &element).is_ok());
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok());
             let c = im.kept_single(&k).expect("the pass was the last to write there");
             im.one_shot(|cmd| {
                 c.record(cmd);
@@ -23405,12 +23420,19 @@ mod promote_tests {
             // A write after the pass: its bytes count.
             im.note_overwrites(&[(k.base, size)]);
             assert!(im.kept_single(&k).is_none(), "written over since");
+            // The title's own store after the pass: the reload would bring it in, so no clear. One
+            // from before it is part of what the pass wrote over.
+            let store = |v: u32| unsafe { ((k.base + size / 2) as *mut u32).write_volatile(v) };
+            store(1);
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok() && im.kept_single(&k).is_some(), "stored to before the pass");
+            store(2);
+            assert!(im.kept_single(&k).is_none(), "stored to by the title since");
             // The same by a held stretch's commit.
-            assert!(im.keep_single(k.base, size, &element).is_ok() && im.kept_single(&k).is_some());
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok() && im.kept_single(&k).is_some());
             im.apply_held(&Default::default(), &[k].into_iter().collect());
             assert!(im.kept_single(&k).is_none(), "written over in a held stretch");
             // Keys that no longer say so.
-            assert!(im.keep_single(k.base, size, &element).is_ok());
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok());
             im.note_meta_fill(meta, size / 256, 0xFFFF_FFFF);
             assert!(im.kept_single(&k).is_none(), "its keys say its bytes are its texels");
             im.map_remove(&k);
