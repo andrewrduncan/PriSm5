@@ -434,9 +434,9 @@ fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
         Step::Black => (one, zero, code(nits_of(&BLACK, c.black)), code(30.0), code(15.0)),
     };
     let mut px = [back, back, back, 255].repeat((w * h) as usize);
-    // The square: a tenth of the picture's area, centred a little above the middle.
+    // The square: a tenth of the picture's area, centred a little below the middle, under the words.
     let side = (((w as f64 * h as f64) * 0.1).sqrt() as u32).min(h * 9 / 20);
-    let (sx, sy) = ((w - side) / 2, (h * 19 / 40).saturating_sub(side / 2));
+    let (sx, sy) = ((w - side) / 2, (h * 14 / 25).saturating_sub(side / 2));
     fill(&mut px, w, (sx, sy, side, side), square);
     sun(&mut px, w, (sx + side / 2, sy + side / 2), side, value);
     let (n, title) = match c.step {
@@ -446,7 +446,7 @@ fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
     };
     let lines: &[&str] = match c.step {
         Step::FullScreen => &[
-            "Turn on your TV's HGIG mode if it has one (on LG TVs, under Dynamic Tone Mapping), and adjust in the light you play in.",
+            "Turn on your TV's HGIG mode if it has one (LG: Dynamic Tone Mapping) and adjust in the light you play in.",
             "Press left and right to adjust the brightness until the symbol is barely visible.",
         ],
         _ => &["Press left and right to adjust the brightness until the symbol is barely visible."],
@@ -468,7 +468,7 @@ fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, sq: (u32, u32, u32), title: &str
     let (ink, line, back) = ([ink; 3], [line; 3], [back; 3]);
     c.label(title, (0.0, 70.0, dw, 70.0), 54.0, ink, Align::Center);
     c.label(step, (0.0, 140.0, dw, 40.0), 28.0, line, Align::Center);
-    let block = 1320.0f32.min(dw - 80.0);
+    let block = 1500.0f32.min(dw - 80.0);
     for (i, l) in lines.iter().enumerate() {
         c.label(l, ((dw - block) / 2.0, 200.0 + i as f32 * 40.0, block, 40.0), 26.0, ink, Align::Left);
     }
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(code(1000.0), (769.0f32 * 255.0 / 1023.0).round() as u8);
         let (w, h) = (640, 360);
         let side = ((w as f64 * h as f64 * 0.1).sqrt() as u32).min(h * 9 / 20);
-        let (sx, sy) = ((w - side) / 2, h * 19 / 40 - side / 2);
+        let (sx, sy) = ((w - side) / 2, h * 14 / 25 - side / 2);
         let at = |px: &[u8], x: u32, y: u32| px[((y * w + x) * 4) as usize];
         // (The ring's middle, right of the centre; the square's corner, inside the frame; a point
         // of the background beside the square, below the words.)
