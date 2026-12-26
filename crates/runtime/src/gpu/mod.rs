@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 296] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,9 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_293", env: "DS_RESERVED_293", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "level_views", env: "DS_LEVEL_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1088,6 +1091,18 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// A texture read from level b >= 1 of a chain whose level b is a card-written image at the
+    /// same base (GFX10 chains go from the smallest level up, so the chain one level down shares
+    /// those levels byte for byte) reads a view of that image instead of a texture uploaded from
+    /// guest memory, which holds none of what the card drew (`Images::level_view_tsharp`; Wolverine
+    /// samples its 1664x936 targets through T#s of 3328x1872 from level 1). 0: as before. Live.
+    #[inline]
+    pub fn level_views() -> bool {
+        get(LEVEL_VIEWS) != 0
+    }
+
+    const LEVEL_VIEWS: usize = 295;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1719,6 +1734,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[LEVEL_VIEWS].name, "level_views");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");

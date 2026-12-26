@@ -247,6 +247,81 @@ fn traced_image(base: u64) -> bool {
     w != 0 && w & 1 << 63 == 0 && base == w || TRACE_FIRST_OVERWRITTEN.load(std::sync::atomic::Ordering::Relaxed) == base && base != 0
 }
 
+/// `DS_TRACE_IMAGE`: each distinct T# read at the traced base (or of the traced width), once, at
+/// most `TRACED_TSHARPS` a session, decoded (`tsharp_trace_line`): which levels of which chain a
+/// read takes. Wolverine reads its 1664x936 targets through T#s of the chain twice that size, whose
+/// level 1 is the target byte for byte (chains go from the smallest level up).
+fn trace_tsharp(t: &Tsharp, storage: bool, frame: u64) {
+    static SEEN: parking_lot::Mutex<Vec<[u32; 8]>> = parking_lot::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock();
+    if seen.len() >= TRACED_TSHARPS || seen.contains(&t.raw) {
+        return;
+    }
+    seen.push(t.raw);
+    drop(seen);
+    crate::info!(
+        "images: trace {:#x}: T# read{} at frame {} by program {:#x}: {}",
+        t.base,
+        if storage { " (storage)" } else { "" },
+        frame,
+        BINDING_SHADER.with(|s| s.get()),
+        tsharp_trace_line(t)
+    );
+}
+
+/// At most this many T#s are logged by `trace_tsharp`.
+const TRACED_TSHARPS: usize = 64;
+
+/// A T#'s fields a trace names: size, format, type, swizzle mode, the levels it reads
+/// (BASE_LEVEL..LAST_LEVEL) of the resource's MAX_MIP + 1, MIN_LOD, base array, and its 8 dwords.
+fn tsharp_trace_line(t: &Tsharp) -> String {
+    let fmt = vk_format(t.format).map_or_else(|| format!("format {}", t.format), |f| format!("{f:?}"));
+    format!(
+        "{}x{} {fmt} type {} sw_mode {}, levels {}..={} of {} (MIN_LOD {}), base array {}; dwords [{}]",
+        t.width,
+        t.height,
+        t.ty,
+        t.sw_mode,
+        t.base_level,
+        t.last_level,
+        t.max_mip + 1,
+        t.min_lod,
+        t.base_array,
+        t.raw.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")
+    )
+}
+
+/// `tune level_views`' lookups: [taken, -, refused: a card-written image of that size there under
+/// another format, layers or level count, the image there is a texture, another swizzle mode].
+static LEVEL_VIEWS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// For the status: `LEVEL_VIEWS` (empty while none was looked at).
+fn level_views_part() -> String {
+    let v = LEVEL_VIEWS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if v.iter().all(|&c| c == 0) {
+        return String::new();
+    }
+    format!("; reads from level b >= 1 as views of the card-written image holding those levels (`tune level_views` {}): {} taken, refused {} (another format, layers or levels), {} (a texture there), {} (another swizzle mode)", super::tune::level_views() as u8, v[0], v[2], v[3], v[4])
+}
+
+/// A T# from BASE_LEVEL b >= 1 as the T# of the chain whose level 0 is its level b: (width >> b,
+/// height >> b) at least 1, MAX_MIP, BASE_LEVEL and LAST_LEVEL less b, MIN_LOD less b levels (4.8
+/// fixed point, at least 0). None for b = 0, or a T# whose levels end before b.
+fn level_view_of(t: &Tsharp) -> Option<Tsharp> {
+    let b = t.base_level;
+    if b == 0 || t.last_level < b || t.max_mip < b || t.ty == 10 {
+        return None;
+    }
+    let mut s = *t;
+    s.width = (t.width >> b).max(1);
+    s.height = (t.height >> b).max(1);
+    s.max_mip = t.max_mip - b;
+    s.base_level = 0;
+    s.last_level = t.last_level - b;
+    s.min_lod = t.min_lod.saturating_sub(b << 8);
+    Some(s)
+}
+
 /// `traced_image`, or an image of the traced width (`DS_TRACE_IMAGE=w<width>`).
 fn traced_key(base: u64, width: u32) -> bool {
     let w = trace_image_watch();
@@ -741,6 +816,44 @@ pub fn uniform_word(words: &[u32]) -> Option<u32> {
 
 #[cfg(test)]
 mod comeback_tests {
+    /// A read of a 3328x1872 chain from level 1 is the 1664x936 chain's from level 0: size, levels,
+    /// MIN_LOD shifted by one level; b = 0, levels ending before b and 3D are left alone.
+    #[test]
+    fn a_read_from_level_one_is_the_half_size_chain_from_level_zero() {
+        let mut t = super::Tsharp::decode(&[0; 8]);
+        (t.base, t.width, t.height, t.format, t.ty, t.sw_mode) = (0x112c7b0000, 3328, 1872, 7, 9, 27);
+        (t.base_level, t.last_level, t.max_mip, t.min_lod) = (1, 11, 11, 0x180);
+        let s = super::level_view_of(&t).unwrap();
+        assert_eq!((s.base, s.width, s.height, s.base_level, s.last_level, s.max_mip, s.min_lod, s.sw_mode), (0x112c7b0000, 1664, 936, 0, 10, 10, 0x80, 27));
+        // (An odd size rounds down, as the hardware's level sizes do: 1873 >> 1 = 936.)
+        t.height = 1873;
+        assert_eq!(super::level_view_of(&t).unwrap().height, 936);
+        t.base_level = 0;
+        assert!(super::level_view_of(&t).is_none());
+        (t.base_level, t.last_level) = (3, 2);
+        assert!(super::level_view_of(&t).is_none());
+        (t.last_level, t.ty) = (11, 10);
+        assert!(super::level_view_of(&t).is_none());
+    }
+
+    /// A trace names a T#'s levels: a 3328x1872 B10G11R11 chain of 12 levels read from level 1 on.
+    #[test]
+    fn a_traced_tsharp_names_the_levels_it_reads() {
+        let mut t = super::Tsharp::decode(&[0; 8]);
+        t.width = 3328;
+        t.height = 1872;
+        t.format = 7;
+        t.ty = 9;
+        t.sw_mode = 27;
+        t.base_level = 1;
+        t.last_level = 11;
+        t.max_mip = 11;
+        t.raw = [0x12c7b000, 1, 2, 3, 4, 5, 6, 7];
+        let l = super::tsharp_trace_line(&t);
+        assert!(l.starts_with("3328x1872 "), "{l}");
+        assert!(l.contains(" type 9 sw_mode 27, levels 1..=11 of 12 (MIN_LOD 0), base array 0; dwords [12c7b000 00000001 00000002 00000003 00000004 00000005 00000006 00000007]"), "{l}");
+    }
+
     /// Textures back within 10 s are named by kind, the most bytes first, at most 10.
     #[test]
     fn comebacks_are_listed_by_kind_the_most_bytes_first() {
@@ -15808,6 +15921,38 @@ impl Images {
         Some(ImageKey { base: t.base, format, width: t.width, height: t.height, layers, levels, ty3d, cube })
     }
 
+    /// `tune level_views`: a read-only T# from BASE_LEVEL b >= 1, as the T# of the card-written image
+    /// at its base that holds its levels b..: (width >> b, height >> b), MAX_MIP, BASE_LEVEL,
+    /// LAST_LEVEL less b, MIN_LOD less b levels (4.8 fixed point). Taken only when that T#'s key is a
+    /// living GPU-written image of the same swizzle mode (the same format, layers and type through
+    /// the key), so `image_for` finds that image with its own refresh, reload and replacement: asked
+    /// anew at each lookup, nothing kept. The T#'s levels below b are not in the view (they never
+    /// were: the view started at b), and size and level queries of a view count from its first
+    /// level, as before. Counted in `LEVEL_VIEWS`.
+    fn level_view_tsharp(&self, t: &Tsharp) -> Option<Tsharp> {
+        if t.base_level == 0 {
+            return None;
+        }
+        let at = self.by_base.get(&t.base)?;
+        let s = level_view_of(t)?;
+        let key = Self::key_of(&s)?;
+        let why = match at.iter().find(|k| **k == key).and_then(|k| self.map.get(k)) {
+            None => {
+                // (Something card-written of that size here, under another format, layers or levels.)
+                let near = at.iter().any(|k| k.width == key.width && k.height == key.height && self.map.get(k).is_some_and(|i| i.gpu_written));
+                if !near {
+                    return None;
+                }
+                2
+            }
+            Some(i) if !i.gpu_written => 3,
+            Some(i) if i.layout.is_some_and(|l| l.sw_mode != t.sw_mode) => 4,
+            Some(_) => 0,
+        };
+        LEVEL_VIEWS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (why == 0).then_some(s)
+    }
+
     /// The depth image at `base` (size, format family, mips) with the most
     /// layers, when it has fewer than `layers` and none has enough. Depth
     /// views name only their slice range (DB_DEPTH_VIEW), so a shadow array
@@ -21831,6 +21976,9 @@ impl Images {
     /// `view_as` whose view takes `format` (a storage view of the same texel size: the R64
     /// view 64-bit image atomics use on an R32G32 image) instead of the T#'s.
     pub fn view_as_format(&mut self, t: &Tsharp, storage: bool, frame: u64, want: Option<hal::ViewDim>, format: Option<hal::Format>) -> Result<(hal::ImageView, hal::Image), String> {
+        if traced_key(t.base, t.width) {
+            trace_tsharp(t, storage, frame);
+        }
         if format.is_some() {
             return self.view_full(t, storage, frame, want, format).map(|r| (r.0, r.1));
         }
@@ -21990,6 +22138,16 @@ impl Images {
                 }
             }
         }
+        // (`tune level_views`: a read from level b >= 1 of a chain whose level b is a card-written
+        // image here: that image's own T#, its levels b.. as 0.., `level_view_tsharp`.)
+        let shifted;
+        let t = match (!storage && super::tune::level_views()).then(|| self.level_view_tsharp(t)).flatten() {
+            Some(s) => {
+                shifted = s;
+                &shifted
+            }
+            None => t,
+        };
         let mut key = self.image_for(t, frame, storage, mode)?;
         // (A view of the top level alone of a texture made without it (`TOP_OUT`): made whole and
         // looked up again, as that level holds no memory and a least level of detail past a
@@ -22543,7 +22701,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
-            evicted_again_part(),
+            evicted_again_part() + &level_views_part(),
             AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,

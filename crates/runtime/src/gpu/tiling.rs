@@ -1003,6 +1003,34 @@ impl Layout {
 mod tests {
     use super::*;
 
+    /// Mip chains go from the smallest level up (level 0 last), so a full-size chain and the chain
+    /// one level down at the SAME base share every level byte for byte: level k+1 of the big one is
+    /// level k of the small one, at the same address, element for element. Wolverine samples its
+    /// 1664x936 B10G11R11 target (swizzle mode 27) through T#s of 3328x1872 with 12 levels, and so
+    /// for 2816/1408, 2560/1280, 2304/1152 (2026-12-26 diagnosis start).
+    #[test]
+    fn a_chain_and_the_chain_one_level_down_at_one_base_share_their_levels() {
+        for &(w, h) in &[(3328u32, 1872u32), (2816, 1584), (2560, 1440), (2304, 1296)] {
+            let n = 32 - (w.max(h)).leading_zeros();
+            for &(sw, el) in &[(27u32, 2u32), (27, 3), (24, 2), (9, 2)] {
+                let (Some(big), Some(small)) = (layout(sw, el, w, h, n, false), layout(sw, el, w / 2, h / 2, n - 1, false)) else { continue };
+                assert_eq!(big.mips.len(), small.mips.len() + 1, "{w}x{h} sw {sw}");
+                for k in 0..small.mips.len() {
+                    let (b, s) = (&big.mips[k + 1], &small.mips[k]);
+                    assert_eq!((b.width, b.height, b.pitch, b.padded_height, b.offset, b.tail), (s.width, s.height, s.pitch, s.padded_height, s.offset, s.tail), "{w}x{h} sw {sw} el {el} level {k}");
+                    let step = |n: u32| (n / 7).max(1);
+                    for y in (0..s.height).step_by(step(s.height) as usize).chain([s.height - 1]) {
+                        for x in (0..s.width).step_by(step(s.width) as usize).chain([s.width - 1]) {
+                            assert_eq!(big.offset(k + 1, 0, x, y), small.offset(k, 0, x, y), "{w}x{h} sw {sw} el {el} level {k} at {x},{y}");
+                        }
+                    }
+                }
+                // The big chain's level 0 is the only bytes past the small chain's end.
+                assert!(big.mips[0].offset >= small.slice_size, "{w}x{h} sw {sw}: level 0 at {} inside the small chain ({})", big.mips[0].offset, small.slice_size);
+            }
+        }
+    }
+
     #[test]
     fn dcc_single_sample_extent_matches_captured_fills() {
         let layout = |w, h, log2| dcc_r_x_2d_layout(w, h, log2, true, 4, 8).unwrap();
