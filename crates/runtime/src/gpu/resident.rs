@@ -2921,6 +2921,39 @@ impl FreePages {
 /// The mirror's blocks in system memory: [now, made in all] (`alloc_system_block`).
 static SYSTEM_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The mirror's memory outside the card while the card has had room for it for over
+/// `OUTSIDE_AFTER_MS` (`note_outside`): [ms in that state in all, most MiB].
+static OUTSIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const OUTSIDE_AFTER_MS: u64 = 10_000;
+
+/// How long the state has lasted after `dt` ms more, and how much of `dt` counts (what lies past
+/// the first `OUTSIDE_AFTER_MS`).
+fn outside_step(lasted: u64, dt: u64, on: bool) -> (u64, u64) {
+    if !on {
+        return (0, 0);
+    }
+    let now = lasted + dt;
+    (now, now.saturating_sub(OUTSIDE_AFTER_MS.max(lasted)))
+}
+
+/// Notes whether blocks of the mirror lie in the PC's memory that the card has room for, `dt_ms`
+/// after the last look (the unbinding thread, about once a second).
+#[cfg(gpu_vulkan)]
+fn note_outside(dt_ms: u64) {
+    static LASTED: AtomicU64 = AtomicU64::new(0);
+    let (held, limit) = (SYSTEM_BLOCKS[0].load(Ordering::Relaxed) * BLOCK, super::vk::limit::now());
+    let on = held > 0 && limit != 0 && super::vk::limit::has_room(limit, super::vk::limit::LEDGER.held(), held);
+    let (lasted, counted) = outside_step(LASTED.load(Ordering::Relaxed), dt_ms, on);
+    LASTED.store(lasted, Ordering::Relaxed);
+    if counted > 0 {
+        OUTSIDE[0].fetch_add(counted, Ordering::Relaxed);
+        OUTSIDE[1].fetch_max(held >> 20, Ordering::Relaxed);
+    }
+}
+
+#[cfg(gpu_metal)]
+fn note_outside(_dt_ms: u64) {}
+
 /// Placements that found no memory for a mirror page (a shader reads zeros there): [placements,
 /// their pages without memory] (`back_in`).
 static PAGES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3002,7 +3035,7 @@ pub fn fill_line() -> String {
 pub fn spare_line() -> String {
     let (taken, made, refused) = (SPARE_STATS[0].load(Ordering::Relaxed), SPARE_STATS[1].load(Ordering::Relaxed), SPARE_STATS[2].load(Ordering::Relaxed));
     let (sys, sys_all) = (SYSTEM_BLOCKS[0].load(Ordering::Relaxed), SYSTEM_BLOCKS[1].load(Ordering::Relaxed));
-    let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all\n", (sys * BLOCK) >> 20, (sys_all * BLOCK) >> 20) };
+    let system = if sys_all == 0 { String::new() } else { format!("    the mirror's blocks in system memory for want of video memory: {} MiB now, {} MiB made in all; outside the card while it had room for them for over {} s: {} s, at most {} MiB\n", (sys * BLOCK) >> 20, (sys_all * BLOCK) >> 20, OUTSIDE_AFTER_MS / 1000, OUTSIDE[0].load(Ordering::Relaxed) / 1000, OUTSIDE[1].load(Ordering::Relaxed)) };
     let short = match PAGES_REFUSED[0].load(Ordering::Relaxed) {
         0 => String::new(),
         n => format!("    mirror pages refused: {} pages in {n} placements, read as zeros until they are placed again\n", PAGES_REFUSED[1].load(Ordering::Relaxed)),
@@ -4117,6 +4150,7 @@ pub fn maybe_unback() {
                     rate = (f - last_flips) as f64 / dt;
                 }
                 (last_flips, last_at) = (f, at);
+                note_outside((dt * 1000.0) as u64);
                 // (With room to spare in video memory, 16 GiB or more past this process's use, cold
                 // words stay bound `ROOMY_COLD` times as long (Linux; elsewhere for good) unless `DS_MIRROR_COLD` is set: each one unbound and
                 // bound again later cost a 13-50 ms bind on a recording thread, 4.9 GB of them in a
@@ -6456,6 +6490,15 @@ mod tests {
             assert_eq!((range_of(None, || set), range_of(Some("63"), || set)), (set, set));
             assert_eq!((range_of(Some("84"), || set), range_of(Some("42"), || set), range_of(Some("off"), || set)), (Large, Small, Off));
         }
+    }
+
+    /// Memory outside the card counts once the card has had room for it for ten seconds on end.
+    #[test]
+    fn memory_outside_counts_after_ten_seconds() {
+        assert_eq!(outside_step(0, 9_000, true), (9_000, 0));
+        assert_eq!(outside_step(9_000, 3_000, true), (12_000, 2_000));
+        assert_eq!(outside_step(12_000, 1_000, true), (13_000, 1_000));
+        assert_eq!(outside_step(13_000, 1_000, false), (0, 0));
     }
 
     /// Pages of the mirror's blocks in system memory are taken after every free page in video
