@@ -326,7 +326,8 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
 /// chunk pins all its pages, `dmabuf::chunk_make`): they read zeros, and nothing but a hole
 /// lets go of them. Added to the ripe list at each turn of `give_back` (the walk of the file
 /// outside the state's lock; what was mapped meanwhile is in `dirty` by then, and a mapping after
-/// takes its range off the list, `in_use`). Demon's Souls: ~1 GB of them (census 2026-12-18).
+/// takes its range off the list, `in_use`). Demon's Souls: ~1 GB of them (census 2026-12-18). Not
+/// those made ahead of use: the title is about to map them (`ahead::MADE`).
 #[cfg(target_os = "linux")]
 fn untouched_to_ripe(fd: i32) {
     if fd < 0 {
@@ -350,6 +351,9 @@ fn untouched_to_ripe(fd: i32) {
     let Some(st) = g.as_mut() else { return };
     let mut m: BTreeMap<u64, u64> = data.into_iter().collect();
     for (&a, &e) in st.dirty[0].iter().chain(st.zero_next.iter()) {
+        rs_take(&mut m, a, e);
+    }
+    for (&a, &e) in ahead::MADE.lock().iter() {
         rs_take(&mut m, a, e);
     }
     st.untouched.clear();
@@ -923,9 +927,19 @@ pub mod ahead {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// [bytes made again after being given back, pieces left to their first use for want of memory].
     static AGAIN_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Direct memory the helper made: `untouched_to_ripe` doesn't take its pages for ones an import
+    /// left behind.
+    pub(super) static MADE: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+    /// The pages of direct memory [a, e), made ahead (listed before they exist).
+    fn make(fd: i32, a: u64, e: u64) -> std::io::Result<()> {
+        super::rs_add(&mut MADE.lock(), a, e);
+        make_pages(fd, a, e - a).inspect_err(|_| _ = super::rs_take(&mut MADE.lock(), a, e))
+    }
 
     /// `give_back` let go of direct memory [a, e).
     pub(super) fn given_back(a: u64, e: u64) {
+        super::rs_take(&mut MADE.lock(), a, e);
         if ON.load(Relaxed) {
             AGAIN.lock().given_back(a, e);
         }
@@ -967,7 +981,7 @@ pub mod ahead {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
+            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if cfg!(test) || meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
             if ahead > 0 && std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead, warn)).is_ok() {
                 ON.store(true, Relaxed);
             }
@@ -1029,7 +1043,7 @@ pub mod ahead {
                     AGAIN_MADE[1].fetch_add(1, Relaxed);
                     continue;
                 }
-                match make_pages(fd, a, e - a) {
+                match make(fd, a, e) {
                     Ok(()) => _ = AGAIN_MADE[0].fetch_add(e - a, Relaxed),
                     Err(err) => warn(&format!("mem: direct memory not made ahead again: {err}")),
                 }
@@ -1048,7 +1062,7 @@ pub mod ahead {
                 continue;
             }
             let n = STEP.min(size - done);
-            if let Err(e) = make_pages(fd, done, n) {
+            if let Err(e) = make(fd, done, done + n) {
                 warn(&format!("mem: direct memory not made ahead of use: {e}"));
                 return;
             }
@@ -1605,10 +1619,16 @@ mod tests {
             // Pages the title never mapped that an import made: given back; those it mapped stay.
             let fd = handle(Sec::Dmem).unwrap() as usize as i32 - 1;
             let far = 64 * k;
-            assert_eq!(unsafe { libc::fallocate(fd, 0, far as libc::off_t, k as libc::off_t) }, 0);
+            ahead::make_pages(fd, far, k).unwrap();
+            // (And pages made ahead of use: kept.)
+            let made = 72 * k;
+            ahead::MADE.lock().insert(made, made + k);
+            ahead::make_pages(fd, made, k).unwrap();
             give_back(u64::MAX, |_, _, _, _| Vec::new());
             let d = unsafe { libc::lseek(fd, far as libc::off_t, libc::SEEK_DATA) };
             assert!(d < 0 || d as u64 >= far + k, "never mapped, made by an import: a hole again");
+            assert_eq!(unsafe { libc::lseek(fd, made as libc::off_t, libc::SEEK_DATA) }, made as libc::off_t, "made ahead: kept");
+            ahead::MADE.lock().clear();
             assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 7, "mapped: kept");
         }
         unmap_view(at).unwrap();
