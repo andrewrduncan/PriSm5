@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 294] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,7 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_homes", env: "DS_FILL_HOMES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1088,6 +1089,17 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// A recognised fill of `exec::FILL_HOME_MIN` bytes or more, outside front end 2's mirror, is
+    /// made in a video-memory buffer that the rest of the batch binds in its place
+    /// (`Exec::fill_home`): what is filled, written once and read many times in one batch then
+    /// crosses the bus once, copied back into guest memory before anything outside the batch, or
+    /// a program that may reach it by address, can read it. 0 (the default): in guest memory.
+    #[inline]
+    pub fn fill_homes() -> bool {
+        get(FILL_HOMES) != 0
+    }
+    const FILL_HOMES: usize = 293;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1719,6 +1731,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[FILL_HOMES].name, "fill_homes");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
