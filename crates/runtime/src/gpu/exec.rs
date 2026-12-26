@@ -9953,7 +9953,7 @@ fn fill_home_use(h: (u64, u64), b: (u64, u64), sized: bool) -> HomeReach {
 /// reaches so are buffers whose V# stands whole in its user data (`user`: the words this dispatch
 /// gets, so nothing changes them later), each with its whole range outside. Not one that computes
 /// addresses, loads scalars through the page table, stores where no binding lists or takes a word of
-/// a V# from anywhere else.
+/// a V# from anywhere else; nor through a V# whose accesses its range doesn't hold (`range_held`).
 fn named_clear_of(found: &shaders::Found, addr: u64, user: &[u32], h: (u64, u64)) -> bool {
     let (spec, plan) = (&found.tr.spec, &found.tr.plan);
     if spec.gpu_res == 0 || spec.gpu_loads != 0 || found.tr.writes_unbound || reaches_computed(&found.tr.out) {
@@ -9963,8 +9963,32 @@ fn named_clear_of(found: &shaders::Found, addr: u64, user: &[u32], h: (u64, u64)
         let whole = plan.resources.get(r).is_some_and(|x| {
             x.dwords.len() >= 4 && x.dwords.iter().take(4).all(|d| matches!(d, rdna::analysis::Prov::User(n) if (*n as usize) < user.len()))
         });
-        whole && shaders::resource_vsharp(addr, plan, r, user).is_some_and(|v| matches!(fill_home_use(h, (v.base, v.extent()), true), HomeReach::Apart))
+        whole && shaders::resource_vsharp(addr, plan, r, user).is_some_and(|v| range_held(&v) && matches!(fill_home_use(h, (v.base, v.extent()), true), HomeReach::Apart))
     })
+}
+
+/// Whether every access through `v` at an address stays in its `extent()`. The translator holds each
+/// one's whole offset under that range (`rt_ref`, by `rt_vsharp`'s) in OOB_SELECT modes 0, 1 and 3;
+/// mode 2 checks nothing, and a range of 4 GiB or so is all it can hold. Swizzled V#s and those that
+/// add the thread's number aren't looked into: not held.
+fn range_held(v: &super::desc::Vsharp) -> bool {
+    v.oob_select != 2 && v.raw[1] >> 30 == 0 && !v.add_tid && v.extent() < u32::MAX as u64 - 15
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_v_sharp_whose_range_holds_its_accesses_spares_a_home() {
+    let v = |w1: u32, records: u32, w3: u32| super::desc::Vsharp::decode(&[0x1000, w1, records, w3]);
+    let stride = |n: u32| n << 16;
+    for mode in [0u32, 1, 3] {
+        assert!(range_held(&v(stride(16), 64, mode << 28)), "mode {mode}");
+    }
+    assert!(!range_held(&v(stride(16), 64, 2 << 28)), "no range check");
+    assert!(!range_held(&v(stride(16) | 1 << 31, 64, 0)), "swizzled");
+    assert!(!range_held(&v(stride(16) | 1 << 30, 64, 0)), "swizzled for the cache");
+    assert!(!range_held(&v(stride(16), 64, 1 << 23)), "adds the thread's number");
+    assert!(!range_held(&v(stride(16), 1 << 28, 0)), "4 GiB");
+    assert!(!range_held(&v(0, u32::MAX, 3 << 28)), "all a raw one can name");
 }
 
 /// Status line of `tune fill_homes`; empty while none was made or refused.
