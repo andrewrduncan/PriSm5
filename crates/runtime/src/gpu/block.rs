@@ -19,11 +19,14 @@ pub fn bytes() -> u64 {
 /// What a card maps by one entry where addresses and memory agree within it.
 const LARGE_PAGE: u64 = 2 << 20;
 
-/// Unbound address space behind the block's sparse buffer (MAIN 2026-12-26): a read that runs past
-/// the block's end reads zeros there, as an unbound page of a sparse buffer gives, instead of
-/// faulting in whatever lies behind it and losing the device. Two such faults in one day, 179 MiB
-/// and 4.0 GiB behind the page table, each took the card (and other programs' work) with it. Only
-/// address space: no memory is bound there, ever. `DS_BLOCK_GUARD=0`: none.
+/// Unbound address space behind the block's sparse buffer: a read that runs past the block's end
+/// reads zeros there, as an unbound page of a sparse buffer gives, instead of faulting in whatever
+/// lies behind it and losing the device. Two such faults on 2026-12-26, 179 MiB and 4.0 GiB behind
+/// the page table, each took the card (and other programs' work) with it. Where those reads come
+/// from is not known yet (open): the translator's own table lookups stay inside the table. Only
+/// address space: no memory is bound there, ever; left out where the device has no room for it
+/// (`resident::make_mirror_sized`). `DS_BLOCK_GUARD=0`: none, so that such a read faults and its
+/// report names it.
 pub const GUARD: u64 = 8 << 30;
 
 /// The guard band's size this session (`GUARD`, or 0 with `DS_BLOCK_GUARD=0`).
@@ -90,8 +93,8 @@ fn a_place_in_the_block_is_named_by_its_part() {
     let slot = 1u64 << resident::SLOT_SHIFT;
     let place = end.next_multiple_of(slot);
     assert_eq!(place_of(place + slot + 4, Some((place, 4)), place + 4 * slot, GUARD), "in slot 1 +0x4");
-    // Yōtei's fault of 2026-12-26 (offset from the mirror 0x15_1821_4000 in the 84 GiB block):
-    // past the end, inside the guard band, named with the entries it would have been read as.
+    // A fault of 2026-12-26 (0x15_1821_4000 from the mirror in the 84 GiB block): past the end,
+    // inside the guard band, named with the entries it would have been read as.
     let off = t + 0x1801_4000;
     let s = place_of(off, None, end, GUARD);
     assert!(s.starts_with(&format!("{:#x} past the block's end", off - end)) && s.contains("in its guard band") && s.contains("as the table's entry it is guest page"), "{s}");

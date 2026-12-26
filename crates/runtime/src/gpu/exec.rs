@@ -1544,7 +1544,7 @@ fn reap_dead_spans() {
         return;
     }
     for span in &free {
-        // (Nothing may lead into it now: MAIN 2026-12-26, GPUVM faults in freed imports.)
+        // (Nothing may lead into it now: GPUVM faults in freed imports, `DS_PT_FREE_CHECK`.)
         super::pagetable::check_at_free(span.start, span.end, hal::buffer_address(span.buffer), span.end - span.start);
         hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();

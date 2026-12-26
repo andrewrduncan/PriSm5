@@ -2540,6 +2540,8 @@ pub fn mirror_buffer() -> Option<(hal::Buffer, u64)> {
 
 /// The block's sparse buffer's size without its guard band (`block::GUARD`), 0 before it is made.
 static BLOCK_EXTENT: AtomicU64 = AtomicU64::new(0);
+/// Its guard band as made (0: none).
+static BLOCK_GUARD: AtomicU64 = AtomicU64::new(0);
 
 /// What lies at byte `off` of the mirror's sparse buffer, from the zero page on (`block::place_of`
 /// with this session's slots and sizes), for a device fault's report; None before it is made.
@@ -2550,7 +2552,7 @@ pub fn block_place(off: u64) -> Option<String> {
     }
     let place = SLOT_PLACE.load(Ordering::Relaxed);
     let slots = (place != u64::MAX).then(|| (place, SLOT_COUNT.load(Ordering::Relaxed)));
-    Some(super::block::place_of(off, slots, end, super::block::guard()))
+    Some(super::block::place_of(off, slots, end, BLOCK_GUARD.load(Ordering::Acquire)))
 }
 
 /// The mirror's device address (guest MIRROR_BASE's), 0 before it is made
@@ -3672,9 +3674,14 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let (size, slot_place) = with_slots(super::block::bytes(), slots);
     // (The device's own limit for all its sparse resources together, asked before the call: the
     // mirror and its written-bit maps, one or two, `make_sparse_marks`.)
-    // (And the guard band behind it all, address space alone: `block::GUARD`.)
-    let guard = super::block::guard();
-    let together = size + guard + MARK_BYTES * (1 + c.compute.is_some() as u64);
+    // (And the guard band behind it all, address space alone: `block::GUARD`; left out where the
+    // device's sparse address space has no room for it, or the buffer cannot be made with it.)
+    let marks = MARK_BYTES * (1 + c.compute.is_some() as u64);
+    let mut guard = super::block::guard();
+    if c.limits.sparse_address_space_size < size + guard + marks {
+        guard = 0;
+    }
+    let together = size + guard + marks;
     if c.limits.sparse_address_space_size < together {
         return Err(format!("the device's sparse address space of {} GiB is smaller than the mirror and its written-bit maps ({} GiB)", c.limits.sparse_address_space_size >> 30, together.div_ceil(1 << 30)));
     }
@@ -3691,7 +3698,16 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     // issue #7.)
     crate::info!("resident: making the mirror: a sparse buffer of {} GiB and a guard band of {} GiB behind it, at the address the driver gives", size >> 30, guard >> 30);
     note(&format!("mirror: creating a sparse buffer of {} MiB, usage {:#x}", size >> 20, c.addressable(usage).as_raw()));
-    let buf = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))?;
+    let buf = match unsafe { c.device.create_buffer(&bi, None) } {
+        Ok(b) => b,
+        Err(e) if guard > 0 => {
+            crate::info!("resident: the mirror's buffer with a guard band: {e}; made without one");
+            guard = 0;
+            bi = bi.size(size);
+            unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))?
+        }
+        Err(e) => return Err(format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30)),
+    };
     note("mirror: created; asking what memory it needs");
     let req = unsafe { c.device.get_buffer_memory_requirements(buf) };
     note(&format!("mirror: pages of {} KiB, memory types {:#x}; asking for its address", req.alignment >> 10, req.memory_type_bits));
@@ -3705,6 +3721,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     // `vk::describe_address`.)
     let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
     BLOCK_EXTENT.store(size, Ordering::Release);
+    BLOCK_GUARD.store(guard, Ordering::Release);
     crate::info!(
         "resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({}{} GiB and the zero page and page table behind it, sparse pages of {} KiB, memory type {mem_type} of type bits {:#x}; device sparse address space {} GiB; device address {va:#x})",
         if rdna::translate::block_packed() { "its two areas alone, " } else { "" },

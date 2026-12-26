@@ -1056,9 +1056,9 @@ mod tests {
     /// An import above the table's span (reached through the directory and a leaf) dropped as its
     /// pages change and imported again: a program that reads it at an address it computes reads
     /// the bytes now there after each drop, and at the free of each dropped import no entry leads
-    /// into it any more. Two GPUVM faults of 2026-12-26 read imports there freed seconds before
-    /// (MAIN: somebody keeps the address). First one page of the window changes (the rest kept in
-    /// pieces), then the whole window.
+    /// into it any more (`DS_PT_FREE_CHECK`). Two GPUVM faults of 2026-12-26 read imports there
+    /// freed seconds before. First one page of the window changes (the rest kept in pieces), then
+    /// the whole window.
     #[cfg(gpu_vulkan)]
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
@@ -1066,13 +1066,13 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a test run alone, before any thread of the runtime's.
         unsafe {
-            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1"), ("DS_PT_FREE_CHECK", "1")] {
                 std::env::set_var(k, v);
             }
         }
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
-        assert!(crate::gpu::exec::enabled(), "a GPU");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::pagetable::free_check_on(), "a GPU, the check on");
         const N: u32 = 64;
         let [table, index_at, out, data]: [u64; 4] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000];
         let d = super::Dispatch {
@@ -1113,7 +1113,7 @@ mod tests {
         let fill = |tag: u32| (0..N).for_each(|i| put(3, i as usize, tag << 16 | i));
         let want = |tag: u32| (0..N).map(|i| tag << 16 | i).collect::<Vec<u32>>();
         let run = || super::words(&d.send(&placed).unwrap().0[2]);
-        let stale = || crate::gpu::pagetable::STALE_AT_FREE[1].load(Relaxed);
+        let stale = || crate::gpu::pagetable::STALE_AT_FREE[0].load(Relaxed);
         fill(1);
         assert_eq!(run(), want(1), "before any drop");
         let window = crate::gpu::exec::window_of(at).expect("the data's page imported");
@@ -1133,6 +1133,7 @@ mod tests {
             }
             assert!(crate::gpu::exec::SPANS_FREED[0].load(Relaxed) > freed, "step {step}: the dropped import was freed");
             assert_eq!(stale(), 0, "step {step}: entries leading into a freed import{}", crate::gpu::pagetable::status());
+            eprintln!("step {step}: at the frees, queued {} and not yet run {}", crate::gpu::pagetable::STALE_AT_FREE[1].load(Relaxed), crate::gpu::pagetable::STALE_AT_FREE[2].load(Relaxed));
             let e = crate::gpu::pagetable::read_entry(at).expect("its entry");
             let now = crate::gpu::exec::window_of(at).map(|(s, _, va)| va + (at & !0xFFF) - s);
             assert!(e == 0 || Some(e) == now, "step {step}: entry {e:#x} of {at:#x}, its window now at {now:x?}");
