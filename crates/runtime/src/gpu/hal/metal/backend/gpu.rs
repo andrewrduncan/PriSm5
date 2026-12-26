@@ -2049,6 +2049,8 @@ impl GpuBackend for Metal {
         // (Unified memory: the device's budget is the host's.)
         Self::device_budget()
     }
+    // (`device_budget` leaves them out: they are the title's own pages.)
+    const HOST_BUDGET_COUNTS_IMPORTS: bool = false;
     fn calibrate() -> Option<(u64, i64)> {
         // A GPU tick and the platform counter (`QueryPerformanceCounter`: CLOCK_MONOTONIC in
         // nanoseconds on Unix) taken together: the counter read on both sides of the GPU sample,

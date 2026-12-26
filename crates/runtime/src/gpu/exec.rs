@@ -5081,6 +5081,20 @@ fn give_back_guest() {
     }
 }
 
+/// Whether imports are to be dropped for want of host memory: `used` within `room` of `budget`,
+/// and counting them (`counted`, `hal::host_budget_counts_imports`).
+fn imports_short(counted: bool, used: u64, room: u64, budget: u64) -> bool {
+    counted && used.saturating_add(room) > budget
+}
+
+#[test]
+fn imports_go_for_want_of_memory_only_where_that_frees_some() {
+    const G: u64 = 1 << 30;
+    assert!(imports_short(true, 15 * G, 2 * G, 16 * G) && !imports_short(true, 13 * G, 2 * G, 16 * G));
+    // (Over the budget by any amount: a drop would leave the use as it is.)
+    assert!(!imports_short(false, 15 * G, 2 * G, 16 * G) && !imports_short(false, 40 * G, 2 * G, 16 * G));
+}
+
 /// Every second while this process's use of the host heap is within `HOST_ROOM` of its budget: the
 /// listed imports unused for `EVICT_MIN_FLIPS` or more are dropped, the coldest first, until the
 /// use is `HOST_TARGET` below the budget, as a remap drops them (`revalidate_spans`, its guest
@@ -5122,7 +5136,11 @@ fn evict_cold_imports() {
     let listed = if cap != 0 { spans_read().iter().filter(|s| s.valid).count() } else { 0 };
     let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
     let (room, target, urgent) = host_margins(budget);
-    let short = used.saturating_add(room) > budget;
+    // (Only where the heap's use counts the imports: elsewhere no drop ever ends the shortage, and
+    // the windows went one after another each second, those programs read through the page table
+    // too, which no use stamps: a street in Resident Evil Requiem lost its walls for a frame a
+    // second on Metal, 2026-12-26.)
+    let short = imports_short(hal::host_budget_counts_imports(), used, room, budget);
     let trim = import_trim_flips();
     if trim != 0 {
         forget_unmapped_reads();
