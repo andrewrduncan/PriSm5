@@ -2946,7 +2946,7 @@ impl Exec {
     /// happened (frame captures).
     pub fn draw(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
         // (`DS_SNAP`: the window before and after an indexed draw whose indices lie in it.)
-        let snap = args.index.filter(|&(a, size)| Self::snap_hits(a, args.count as u64 * size as u64)).map(|(a, _)| format!("draw-i{a:x}-n{}", args.count));
+        let snap = args.index.filter(|&(a, size)| Self::snap_hits(a, args.count as u64 * size as u64, true)).map(|(a, _)| format!("draw-i{a:x}-n{}", args.count));
         if let Some(w) = &snap {
             self.snap(&format!("before-{w}"));
         }

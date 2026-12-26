@@ -9262,12 +9262,14 @@ impl Exec {
     }
 }
 
-/// `DS_SNAP=<hex address>:<hex window>:<flip>` (diagnosis): in that one flip, the first 64 KiB
-/// at the address as the GPU holds them (front end 2's mirror where it holds the range, else the
-/// imported guest memory) copied after every dispatch that binds a buffer overlapping
-/// [address, address + window) and before and after every indexed draw whose indices lie there;
-/// written 4 flips later as `snap-<order>-<queue>-b<batch>-<what>.bin` in the run directory,
-/// with a log line per snapshot.
+/// `DS_SNAP=<hex address>:<hex window>:<flip>` (diagnosis): in one flip, the first 64 KiB at the
+/// address after every dispatch that binds a buffer overlapping [address, address + window) and
+/// before and after every indexed draw whose indices lie there. The flip is the one after the
+/// first such draw from `<flip>` on (the frame counter alone says nothing of where a title is:
+/// loading runs fast). Nothing is recorded for it: the queue submits what it recorded and waits
+/// (`snap_bytes`), and the host reads guest memory, which the GPU writes in place there; where
+/// front end 2's mirror holds the range instead, nothing is read (logged). Written as
+/// `snap-<order>-<queue>-b<batch>-<what>.bin` in the run directory, a log line each.
 fn snap_spec() -> Option<(u64, u64, u64)> {
     static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
@@ -9278,17 +9280,11 @@ fn snap_spec() -> Option<(u64, u64, u64)> {
     })
 }
 
-/// `DS_SNAP`: the host buffer of 64 KiB slots, the snapshots not written yet (slot, name).
-struct SnapTap {
-    buf: hal::Buffer,
-    ptr: *mut u8,
-    next: u64,
-    pending: Vec<(u64, String)>,
-}
-unsafe impl Send for SnapTap {}
-static SNAP_TAP: Mutex<Option<SnapTap>> = Mutex::new(None);
-const SNAP_SLOT: u64 = 64 << 10;
-const SNAP_SLOTS: u64 = 512;
+/// `DS_SNAP`: the flip snapshots are taken in (0: none chosen yet), and how many were taken.
+static SNAP_AT: AtomicU64 = AtomicU64::new(0);
+static SNAP_N: AtomicU64 = AtomicU64::new(0);
+const SNAP_BYTES: u64 = 64 << 10;
+const SNAP_MAX: u64 = 512;
 
 /// The flip being recorded (as `csdump` names it).
 fn snap_flip() -> u64 {
@@ -9296,68 +9292,58 @@ fn snap_flip() -> u64 {
 }
 
 impl Exec {
-    /// `DS_SNAP`: whether [a, a + n) overlaps the window in the snapshot flip.
-    pub(super) fn snap_hits(a: u64, n: u64) -> bool {
-        snap_spec().is_some_and(|(s, w, f)| snap_flip() == f && a < s + w && s < a.saturating_add(n))
+    /// `DS_SNAP`: whether [a, a + n) overlaps the window in the snapshot flip; a draw's (`draw`)
+    /// from the armed flip on chooses the snapshot flip, the next one.
+    pub(super) fn snap_hits(a: u64, n: u64, draw: bool) -> bool {
+        let Some((s, w, f)) = snap_spec() else { return false };
+        if !(a < s + w && s < a.saturating_add(n)) {
+            return false;
+        }
+        let now = snap_flip();
+        if draw && now >= f && SNAP_AT.load(Ordering::Relaxed) == 0 {
+            SNAP_AT.store(now + 1, Ordering::Relaxed);
+            crate::info!("snap: armed by a draw at flip {now}: snapshots in flip {}", now + 1);
+        }
+        SNAP_AT.load(Ordering::Relaxed) == now
     }
 
-    /// `DS_SNAP`: records the copy of the window's first 64 KiB, named by `what`.
+    /// Guest [a, a + n) after all this queue recorded so far completed on the GPU: submitted and
+    /// waited for, then read by the host. None: a parallel worker or held executor (which
+    /// may not submit), front end 2's mirror holds the range (guest memory is not what the GPU
+    /// holds), or it can't be read.
+    pub(super) fn snap_bytes(&mut self, a: u64, n: u64) -> Result<Vec<u8>, &'static str> {
+        if self.deferred || self.held {
+            return Err("parallel worker or held executor");
+        }
+        if super::fe2::in_span(a, n) && super::resident::backed_now(a, n) {
+            return Err("the mirror holds it");
+        }
+        self.submit_for("snap");
+        self.wait_own();
+        if !super::cp::guest_readable(a, n) {
+            return Err("not readable");
+        }
+        Ok(unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) }.to_vec())
+    }
+
+    /// `DS_SNAP`: one snapshot of the window's first 64 KiB, named by `what`.
     pub(super) fn snap(&mut self, what: &str) {
         let Some((s, _, _)) = snap_spec() else { return };
-        self.begin();
-        if !self.recording {
+        let order = SNAP_N.fetch_add(1, Ordering::Relaxed);
+        if order >= SNAP_MAX {
             return;
         }
-        let mirror = super::fe2::in_span(s, SNAP_SLOT) && super::resident::backed_now(s, SNAP_SLOT);
-        let src = if mirror { super::resident::mirror_buffer().map(|(b, _)| (b, super::resident::mirror_at(s))) } else { span(s, SNAP_SLOT).map(|(b, st, _)| (b, st)) };
-        let Some((sb, so)) = src else {
-            crate::warn!("snap: {s:#x} has no GPU buffer ({what})");
-            return;
-        };
-        let mut g = SNAP_TAP.lock();
-        if g.is_none() {
-            match hal::host_buffer(SNAP_SLOT * SNAP_SLOTS, hal::BufUsage::TRANSFER_DST) {
-                Ok((b, _mem, ptr)) => *g = Some(SnapTap { buf: b, ptr, next: 0, pending: Vec::new() }),
-                Err(e) => {
-                    crate::warn!("snap: no host buffer ({e})");
-                    return;
+        let name = format!("snap-{order:03}-{}-b{}-{what}.bin", self.name, self.batch_count);
+        match self.snap_bytes(s, SNAP_BYTES) {
+            Ok(b) => {
+                if let Some(dir) = crate::run_dir() {
+                    let _ = std::fs::write(dir.join(&name), b);
                 }
+                crate::info!("snap: {name} (flip {})", snap_flip());
             }
+            Err(why) => crate::warn!("snap: {name} not taken: {why}"),
         }
-        let t = g.as_mut().unwrap();
-        if t.next >= SNAP_SLOTS {
-            return;
-        }
-        let slot = t.next;
-        t.next += 1;
-        self.end_rendering();
-        let cmd = self.cmd();
-        self.barrier();
-        hal::Cmd::raw(cmd).copy_buffer(sb, t.buf, &[hal::BufferCopy { src_offset: so, dst_offset: slot * SNAP_SLOT, size: SNAP_SLOT }]);
-        self.barrier();
-        let name = format!("snap-{slot:03}-{}-b{}-{what}.bin", self.name, self.batch_count);
-        crate::info!("snap: {name} ({}, flip {})", if mirror { "mirror" } else { "guest import" }, snap_flip());
-        t.pending.push((slot, name));
     }
-}
-
-/// `DS_SNAP`: writes the snapshots once 4 flips passed the snapshot flip.
-pub(super) fn snap_flush() {
-    let Some((_, _, f)) = snap_spec() else { return };
-    if snap_flip() < f + 4 {
-        return;
-    }
-    let mut g = SNAP_TAP.lock();
-    let Some(t) = g.as_mut() else { return };
-    if t.pending.is_empty() {
-        return;
-    }
-    let Some(dir) = crate::run_dir() else { return };
-    for (slot, name) in std::mem::take(&mut t.pending) {
-        let b = unsafe { std::slice::from_raw_parts(t.ptr.add((slot * SNAP_SLOT) as usize), SNAP_SLOT as usize) };
-        let _ = std::fs::write(dir.join(&name), b);
-    }
-    crate::info!("snap: written");
 }
 
 /// `DS_TAP_ARGS` (diagnosis): a host buffer of 16-byte slots the indirect dispatches' arguments are
@@ -13017,6 +13003,35 @@ mod span_lookup_tests {
         let words = unsafe { std::slice::from_raw_parts(meta as *const u32, len as usize / 4) };
         assert!(words.iter().all(|&w| w == u32::MAX), "every quad drawn");
         MEM.lock().unmap_range(meta, meta + size);
+    }
+
+    /// `DS_SNAP`'s read (`Exec::snap_bytes`): what the GPU work recorded before it left in guest
+    /// memory, and none of what is recorded after it; recording goes on after it as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_snapshot_holds_the_work_before_it_and_none_after() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let len = (64u64 << 10).next_multiple_of(PAGE);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let at = crate::mem::MMAP_BASE + 0x7400_0000;
+        MEM.lock().map(at, len, VmaKind::Direct, prot, phys, 0, "snap test").unwrap();
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xab, len as usize) };
+        let mut exec = super::Exec::new("snap").unwrap();
+        exec.begin();
+        assert!(exec.fill_in_place(at, len, 0x1111_1111).unwrap(), "the first fill is recorded");
+        let first = exec.snap_bytes(at, len).unwrap();
+        assert!(first.iter().all(|&b| b == 0x11), "the snapshot holds the fill recorded before it");
+        exec.begin();
+        assert!(exec.fill_in_place(at, len / 2, 0x2222_2222).unwrap(), "recording goes on after it");
+        assert!(first.iter().all(|&b| b == 0x11), "a snapshot taken is a copy");
+        let second = exec.snap_bytes(at, len).unwrap();
+        assert!(second[..len as usize / 2].iter().all(|&b| b == 0x22) && second[len as usize / 2..].iter().all(|&b| b == 0x11), "the second holds both fills, each where it went");
+        MEM.lock().unmap_range(at, at + len);
     }
 
     /// A table of 4 GiB and more that goes on past a hole in the guest's mappings is read through the
@@ -33491,8 +33506,7 @@ impl Exec {
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
             self.tap_args(p.addr, buf, off);
         }
-        snap_flush();
-        if snap_spec().is_some() && p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if Self::snap_hits(v.base, v.extent().max(1)))) {
+        if snap_spec().is_some() && p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if Self::snap_hits(v.base, v.extent().max(1), false))) {
             let kind = p.resources.first().and_then(|r| match r { Resolved::Buffer(v) if super::cp::guest_readable(v.base, 8) => Some(unsafe { std::ptr::read_unaligned((v.base + 4) as *const u32) }), _ => None });
             self.snap(&format!("after-cs-{:x}-r0w1-{}", p.addr, kind.map_or("x".to_string(), |k| k.to_string())));
         }
