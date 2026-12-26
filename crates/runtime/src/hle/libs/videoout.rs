@@ -255,6 +255,8 @@ fn vblank_thread() {
     let mut next = Instant::now() + period;
     // The last flip's own time: its tick's on a grid, its place on the limit's line off it.
     let mut last_flip = Instant::now();
+    // When the last frame was shown again (`shaderprog::standstill`).
+    let mut last_again = last_flip;
     let mut last_cap = u64::MAX;
     // On the display's grid: the display's vblank the thread ticks at next (0: at the start)
     // and the display's period as last measured (None: not on that grid).
@@ -383,6 +385,7 @@ fn vblank_thread() {
         }
         let mut show: Option<DisplayBuffer> = None;
         let mut flipped = None;
+        let current: Option<DisplayBuffer>;
         stage(2);
         {
             let mut g = PORT.lock();
@@ -485,6 +488,7 @@ fn vblank_thread() {
                 flipped = Some(p.flips());
                 FLIP_CV.notify_all();
             }
+            current = usize::try_from(p.current).ok().and_then(|i| p.buffers.get(i).copied().flatten());
             if tick {
                 VBLANK_CV.notify_all();
             }
@@ -495,6 +499,26 @@ fn vblank_thread() {
             // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
             // outside the display's lock, which the completion thread needs.)
             crate::gpu::upscale::free_retired();
+        }
+        // No new frame, because one waits for a shader: the last one again, a few times a second,
+        // for the shader progress over it (`shaderprog::standstill`). (Not while another thread has
+        // the images: this one must not wait for a compile. Not with frame generation, which would
+        // take it for a new frame.)
+        #[cfg(unix)]
+        let generating = crate::gpu::framegen::enabled();
+        #[cfg(windows)]
+        let generating = crate::gpu::upscale::framegen::active();
+        if tick
+            && show.is_none()
+            && crate::shaderprog::standstill(now.saturating_duration_since(last_flip))
+            && now.saturating_duration_since(last_again) >= Duration::from_millis(250)
+            && !generating
+            && let Some(b) = current
+            && crate::gpu::images::IMAGES.try_lock().is_some()
+        {
+            last_again = now;
+            stage(3);
+            present_buffer(&b);
         }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();

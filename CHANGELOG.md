@@ -28,6 +28,8 @@ finish: what it has prepared is kept for the next start.
 
 ### Every game
 
+- A small box in the corner shows when PriSm5 is preparing shaders and how far along it is, also while the picture waits
+  for one. **Shader progress** in the settings turns it off.
 - Later starts no longer prepare again what an earlier start had already prepared. In NBA 2K27 on Windows this could stop
   the picture for minutes in every start.
 - Uses video memory better. Astro Bot sometimes ran at half its speed because of this: in those starts it went from

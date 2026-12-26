@@ -42,7 +42,22 @@ const MISSING_FOR: Duration = Duration::from_secs(2);
 /// The queues are read this often.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// The picture's standstill is named once it lasts this many seconds.
+const STILL_FROM: u64 = 3;
+
 static OFF: AtomicBool = AtomicBool::new(false);
+/// Seconds since the title's last frame while a compile holds it up (0: it runs).
+static STILL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Asked by the vblank thread at each tick with the time since the title's last frame: whether to
+/// show that frame again for the box's sake. The overlays are drawn with a frame, and one that
+/// waits for its pipeline on the drawing thread can take minutes (NBA 2K27 on Windows, 2026-12-26):
+/// without this the box would be missing, or stand still, just then.
+pub fn standstill(since_frame: Duration) -> bool {
+    let still = since_frame >= SHOW_AFTER && !OFF.load(Relaxed) && crate::gpu::pcache::compiling() > 0;
+    STILL.store(if still { since_frame.as_secs() } else { 0 }, Relaxed);
+    still
+}
 
 /// The setting read again from advanced.txt (at the start, when the panel opens and every 2 s
 /// while it is open); true when it changed.
@@ -92,6 +107,8 @@ pub struct Shown {
     /// Seconds left, once estimated.
     pub left: Option<u64>,
     pub missing: bool,
+    /// Seconds the picture has stood still waiting for a compile (`standstill`), from `STILL_FROM`.
+    pub still: Option<u64>,
 }
 
 /// A spell of work: when it began and the jobs finished before it.
@@ -146,7 +163,7 @@ impl Tracker {
         }
         let done = s.done.saturating_sub(sp.done0);
         let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
-        Some(Shown { done, total: done + s.waiting, left, missing })
+        Some(Shown { done, total: done + s.waiting, left, missing, still: None })
     }
 }
 
@@ -162,7 +179,10 @@ fn shown() -> Option<Shown> {
     {
         return s.clone();
     }
-    let s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample());
+    let mut s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample());
+    if let Some(x) = &mut s {
+        x.still = Some(STILL.load(Relaxed)).filter(|&n| n >= STILL_FROM);
+    }
     let before = g.as_ref().and_then(|(_, s)| s.clone());
     match (&before, &s) {
         (None, Some(x)) => crate::info!("shaderprog: shown: {} of {} jobs", x.done, x.total),
@@ -176,6 +196,7 @@ fn shown() -> Option<Shown> {
 /// The box's lines: the title and the count, the time left, the missing graphics.
 pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
     let left = match s.left {
+        _ if s.still.is_some() => format!("The picture waits for a shader: {} s", s.still.unwrap_or(0)),
         None => "Calculating…".to_string(),
         Some(0..=1) => "Almost done".to_string(),
         Some(n @ 2..=89) => format!("About {n} s left"),
@@ -387,7 +408,7 @@ mod tests {
 
     #[test]
     fn time_left_reads_as_people_say_it() {
-        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false }).2;
+        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false, still: None }).2;
         assert_eq!((s(1), s(40), s(89), s(90), s(150)), ("Almost done".into(), "About 40 s left".into(), "About 89 s left".into(), "About 2 min left".into(), "About 3 min left".into()));
     }
 }
