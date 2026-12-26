@@ -27241,10 +27241,14 @@ impl Exec {
             }
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
-        if !reads.is_empty() && self.unlisted_open() {
-            super::unlisted::note(self.sync_readers[0], super::unlisted::BY_CPU, reads[0].0, reads[0].1);
-            if super::tune::unlisted_reads() == 3 {
-                // (That batch as a writer of what is read: waited for as any other.)
+        let exact = super::tune::unlisted_reads() == 3;
+        if (exact || !reads.is_empty()) && self.unlisted_open() {
+            if let Some(&(a, n)) = reads.first() {
+                super::unlisted::note(self.sync_readers[0], super::unlisted::BY_CPU, a, n);
+            }
+            if exact {
+                // (That batch as a writer of what is read: waited for as any other. With nothing to
+                // read here too: the stage's buffers are copied after this.)
                 let mut all = reads.to_vec();
                 all.push(super::unlisted::PLACE);
                 return self.sync_for_full(&all, why);
@@ -31885,7 +31889,7 @@ impl Exec {
         }
         // What the partial preparation read, synced as a preparation's reads.
         self.sync_readers = [j.proto.addr, 0];
-        let waited = !reads.is_empty() && self.sync_for_stage(&reads, SYNC_CS_READS);
+        let waited = (!reads.is_empty() || super::tune::unlisted_reads() == 3) && self.sync_for_stage(&reads, SYNC_CS_READS);
         self.join_reads = reads;
         if self.stopped {
             return Err(STOPPED.into());
