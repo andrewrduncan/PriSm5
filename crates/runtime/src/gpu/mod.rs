@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 276] = [
+    static ALL: [Tunable; 284] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -328,6 +328,14 @@ pub mod tune {
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_275", env: "DS_RESERVED_275", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_276", env: "DS_RESERVED_276", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_277", env: "DS_RESERVED_277", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_278", env: "DS_RESERVED_278", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
@@ -989,6 +997,8 @@ pub mod tune {
 
     const EMPTY_VIEWS: usize = 274;
 
+    // (275-282: numbers given to other branches, held by placeholders until they come in.)
+
     /// A depth image's stencil is fed from a GPU-written colour image at its stencil plane of
     /// its size, whose texels hold the samples' stencil bytes (`Exec::feed_stencil`): sample 0,
     /// which our single-sampled rendering stands for. 0: the stencil keeps what was drawn into it
@@ -998,7 +1008,7 @@ pub mod tune {
         get(STENCIL_FEED) != 0
     }
 
-    const STENCIL_FEED: usize = 275;
+    const STENCIL_FEED: usize = 283;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
