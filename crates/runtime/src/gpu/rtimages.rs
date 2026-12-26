@@ -394,6 +394,10 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
                     Some((slot, entry)) => {
                         write(h, l.class, slot, view);
                         put_entry(h.dir, entry, key, slot, l.class, generation);
+                        // (Known to `gone` at once: a T# resolved later in this pass may let it go.)
+                        if let Some(k) = KEPT.lock().as_mut() {
+                            k.images.insert(hal::AsRaw::as_raw(image));
+                        }
                         h.learned.push(Learned { view, image, entry, ..l });
                         h.slots.insert((key.0, key.1, l.class), slot);
                         made = true;
