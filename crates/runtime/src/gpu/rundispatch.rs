@@ -376,6 +376,7 @@ fn stored_images() -> Vec<(String, Result<(), String>)> {
             user: [&t[..], &v, &value].concat(),
             buffers: vec![(OUT, vec![0xEE; 16])],
             computes_addresses: false,
+            from: None,
         };
         Ok(words(&d.run()?[0]).try_into().unwrap())
     };
