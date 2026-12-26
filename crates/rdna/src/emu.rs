@@ -1670,6 +1670,14 @@ impl<'a, E: Env> Group<'a, E> {
                     let (a, b) = (fs(0)?, fs(1)?);
                     Self::fres(&v, if name == "v_fmac_f32" { a.mul_add(b, c) } else { ftz(v.ftz, a * b) + c })
                 }
+                // D.f32 = S0.f16[0] * S1.f16[0] + S0.f16[1] * S1.f16[1] + D.f32: the half products
+                // are exact; the sum is rounded once (in f64, exact but for far-apart exponents).
+                "v_dot2c_f32_f16" => {
+                    let c = ftz(v.ftz, f(self.waves[w].v[(v.dst & 255) as usize][l])) as f64;
+                    let (a, b) = (us(0)?, us(1)?);
+                    let h = |x: u32, hi: u32| half_to_f32((x >> (16 * hi)) as u16) as f64;
+                    Self::fres(&v, (h(a, 0) * h(b, 0) + h(a, 1) * h(b, 1) + c) as f32)
+                }
                 "v_mad_f32" | "v_fma_f32" => {
                     let (a, b, c) = (fs(0)?, fs(1)?, fs(2)?);
                     Self::fres(&v, if name == "v_fma_f32" { a.mul_add(b, c) } else { ftz(v.ftz, a * b) + c })
@@ -1834,10 +1842,16 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
                 // f16 arithmetic: exact in f64 (11-bit significands, exponents within 2^-24..2^16), one
                 // rounding to f16; the destination's other half is kept (the high half with op_sel[3]).
-                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" => {
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_min_f16" | "v_max_f16" | "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16" => {
                     let a = self.fsrc16(w, ins, &v, 0, l)? as f64;
-                    let b = if matches!(name, "v_exp_f16" | "v_rcp_f16") { 0.0 } else { self.fsrc16(w, ins, &v, 1, l)? as f64 };
+                    let b = if matches!(name, "v_exp_f16" | "v_rcp_f16" | "v_ldexp_f16") { 0.0 } else { self.fsrc16(w, ins, &v, 1, l)? as f64 };
                     let x = match name {
+                        // D.f16 = S0.f16 * 2^S1.i16 (the exponent's low half, signed); past +-80
+                        // every finite non-zero half is already infinite or zero.
+                        "v_ldexp_f16" => {
+                            let k = sext(self.src16(w, ins, &v, 1, l)?, 16) as i32;
+                            if a == 0.0 || !a.is_finite() { a } else { a * 2f64.powi(k.clamp(-80, 80)) }
+                        }
                         "v_exp_f16" => a.exp2(),
                         "v_rcp_f16" => a.recip(),
                         "v_add_f16" => a + b,

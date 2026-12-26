@@ -8402,6 +8402,18 @@ impl Cp {
         Some((if pr.cond == 1 { visible } else { !visible }, what))
     }
 
+    /// Whether a predicated draw or dispatch is skipped (`pred_value`), counted in `PRED_SEEN`.
+    fn pred_counted(&self) -> bool {
+        let v = self.pred_value();
+        let kind = match self.pred {
+            None => 0,
+            Some(p) => (p.op as usize).min(5),
+        };
+        let skip = matches!(v, Some((false, _)));
+        PRED_SEEN[kind][skip as usize].fetch_add(1, Ordering::Relaxed);
+        skip
+    }
+
     /// Index size in bytes (VGT_INDEX_TYPE), None for 8-bit indices.
     fn index_size(&self) -> Option<u32> {
         match self.reg(Space::Uc, guest_gpu::opcodes::REG_VGT_INDEX_TYPE) & 3 {
@@ -9227,7 +9239,7 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 self.note("multi-instanced draws are not rendered yet");
             }
-            Op::Draw(_) | Op::Dispatch(_) if node.predicated() && matches!(self.pred_value(), Some((false, _))) => {
+            Op::Draw(_) | Op::Dispatch(_) if node.predicated() && self.pred_counted() => {
                 // Predicated and the predicate says skip (SET_PREDICATION; occlusion results
                 // from `zpass_dump` always read visible, so only memory predicates skip).
                 PRED_SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -11231,6 +11243,21 @@ fn trace_set_base() -> bool {
 
 /// Draws and dispatches predication skipped.
 static PRED_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// Draws and dispatches with the predicate bit, by the SET_PREDICATION operation in force (0 none
+/// set, 1 zpass, 2 primitive counts, 3 bool64, 4 bool32, 5 another): [executed, skipped].
+static PRED_SEEN: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+
+/// Status line of `PRED_SEEN` (empty while no packet had the predicate bit).
+pub fn pred_line() -> String {
+    let v = PRED_SEEN.each_ref().map(|k| k.each_ref().map(|c| c.load(Ordering::Relaxed)));
+    if v.iter().flatten().sum::<u64>() == 0 {
+        return String::new();
+    }
+    let names = ["none set", "zpass", "primitive counts", "bool64", "bool32", "other"];
+    let parts: Vec<String> = v.iter().zip(names).filter(|(k, _)| k[0] + k[1] > 0).map(|(k, n)| format!("{n} {} run / {} skipped", k[0], k[1])).collect();
+    format!("    predicated draws and dispatches, by predication: {}\n", parts.join(", "))
+}
 
 /// The value of the next occlusion-counter dump (bit 63: valid). The samples drawn are not counted;
 /// the counter only grows, by a large step per dump, so every begin/end pair reads "visible":

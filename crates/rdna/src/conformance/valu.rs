@@ -408,10 +408,35 @@ fn family(name: &str, grid: &[u32], ops: &[Op], int: bool) -> Case {
     Case { name: format!("valu {name}"), wave64: true, waves: 1, lds: 0, code: a.words(), input, expect, slots }
 }
 
+/// v_dot2c_f32_f16: the dot product of two pairs of halves plus d, rounded once to f32 (the
+/// half products are exact; the f64 sum is exact for this grid) and flushed.
+fn dot2(a: u32, b: u32, c: u32) -> u32 {
+    use super::valu16::h2f;
+    let (x, y) = ([h2f(a & 0xFFFF), h2f(a >> 16)], [h2f(b & 0xFFFF), h2f(b >> 16)]);
+    fo((x[0] * y[0] + x[1] * y[1] + fi(c) as f64) as f32)
+}
+
+/// Pairs of halves (zeros, ones, a half, the largest, infinity, NaN, denormals) and f32
+/// accumulators (ones, 2^32, zeros, infinity, a denormal).
+fn dot_grid() -> Vec<u32> {
+    const H: [u32; 14] = [0x0000, 0x8000, 0x3C00, 0xBC00, 0x3800, 0x4248, 0x7BFF, 0x7C00, 0x7E00, 0x0001, 0x03FF, 0x5640, 0xC100, 0x1419];
+    let n = H.len();
+    let mut g: Vec<u32> = (0..n).map(|k| H[k] | H[(k * 5 + 3) % n] << 16).collect();
+    g.extend([0x3F80_0000, 0xBF80_0000, 0x4F80_0000, 0, 0x8000_0000, 0x7F80_0000, 0x0040_0000]);
+    g
+}
+
+/// The f16 dot products. The GPU path adds the products and then the accumulator, rounding
+/// twice where the hardware rounds once: within 1 ulp on this grid.
+fn dot_ops() -> Vec<Op> {
+    vec![approx("v_dot2c_f32_f16", Form::Acc, dot2)]
+}
+
 /// The generated VALU cases.
 pub fn cases() -> Vec<Case> {
     vec![
         family("f32", &f32_grid(), &f32_ops(), false),
+        family("f16 dot", &dot_grid(), &dot_ops(), false),
         family("f32 compares", &f32_cmp_grid(), &f32_cmp_ops(), true),
         family("integer", &int_grid(), &int_ops(), false),
         family("integer compares", &int_grid(), &int_cmp_ops(), true),

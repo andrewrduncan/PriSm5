@@ -14,7 +14,7 @@ use super::{Case, Slot};
 use crate::asm::{Asm, Mods, Src::*};
 
 /// An f16's value.
-fn h2f(h: u32) -> f64 {
+pub(super) fn h2f(h: u32) -> f64 {
     let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let (e, m) = ((h >> 10) & 31, (h & 0x3FF) as f64);
     s * match e {
@@ -92,6 +92,19 @@ fn sx(h: u32) -> i32 {
     h as u16 as i16 as i32
 }
 
+/// v_ldexp_f16: a * 2^b, b the half as a signed integer; zeros, infinities and NaN unchanged
+/// (a NaN quieted); one rounding to f16 (denormals kept, past the range infinity).
+fn hldexp(a: u32, b: u32) -> u32 {
+    let x = h2f(a);
+    if x.is_nan() {
+        return 0x7E00;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return a;
+    }
+    f2h(x * 2f64.powi(sx(b).clamp(-80, 80)))
+}
+
 /// A 16-bit operation on the selected halves.
 type Model = fn(u32, u32, u32) -> u32;
 
@@ -133,6 +146,7 @@ fn scalar_ops() -> Vec<(Op, usize)> {
         (f("v_min_f16", |a, b, _| hmin(a, b)), 2),
         (f("v_max_f16", |a, b, _| hmax(a, b)), 2),
         (f("v_fma_f16", |a, b, c| f2h(h2f(a) * h2f(b) + h2f(c))), 3),
+        (f("v_ldexp_f16", |a, b, _| hldexp(a, b)), 2),
         (f("v_min3_f16", |a, b, c| hmin(hmin(a, b), c)), 3),
         (f("v_max3_f16", |a, b, c| hmax(hmax(a, b), c)), 3),
         (f("v_med3_f16", hmed3), 3),
