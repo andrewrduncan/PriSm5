@@ -9881,7 +9881,7 @@ impl Spec {
             format!("{},{},{}", cs_local_size[0], cs_local_size[1], cs_local_size[2]),
             cs_rsrc2.to_string(),
             binding_base.to_string(),
-            opt(probe.map(|(a, b)| format!("{a},{b}"))),
+            opt(probe.map(|p| p.iter().map(|(a, b)| format!("{a},{b}")).collect::<Vec<_>>().join(","))),
             opt(dump.map(|(a, b)| format!("{a},{},{},{}", b[0], b[1], b[2]))),
             opt(base_instance_sgpr.map(|v| v.to_string())),
             opt(sgpr_pc.map(|v| v.to_string())),
@@ -9980,11 +9980,13 @@ impl Spec {
         let probe = match opt(t.next()?) {
             None => None,
             Some(v) => {
+                // (Three (pc, register), red, green and blue; one alone, grey, as written before.)
                 let n = nums(&v)?;
-                if n.len() != 2 {
-                    return None;
+                match n.len() {
+                    2 => Some([(n[0], n[1]); 3]),
+                    6 => Some([(n[0], n[1]), (n[2], n[3]), (n[4], n[5])]),
+                    _ => return None,
                 }
-                Some((n[0], n[1]))
             }
         };
         let dump = match opt(t.next()?) {
