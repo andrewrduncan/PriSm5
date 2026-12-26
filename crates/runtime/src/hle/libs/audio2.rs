@@ -1138,11 +1138,11 @@ sysv! {
     /// right and the second to the front (NBA's five: (-1, √3), (1, √3), (0, 2), (-√3, -1),
     /// (√3, -1), radius 2 = L and R at 30°, C, Ls and Rs at 120°); the gains are
     /// `spatial::encode5`'s (ACN, SN3D) at that azimuth (AmbiX: left positive), elevation 0;
-    /// the radius does not change them. Arguments logged for the first 24 calls.
+    /// the radius does not change them. Arguments logged for the first 5 calls (one per channel).
     fn ds_audio_out2_field_gains(desc: *const u8, out: *mut f32, a: f32, b: f32) -> i32 {
         if out.is_null() { return ERR_INVALID_PARAM; }
         static CALLS: AtomicU32 = AtomicU32::new(0);
-        if CALLS.fetch_add(1, Ordering::Relaxed) < 24 {
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 5 {
             let hex = if desc.is_null() { String::from("-") } else {
                 std::slice::from_raw_parts(desc, 64).chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect::<Vec<_>>().join(" ")
             };

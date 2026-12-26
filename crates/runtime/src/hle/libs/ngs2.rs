@@ -88,11 +88,10 @@ static GRAIN_MAX_NS: AtomicU64 = AtomicU64::new(0);
 static PITCHED_UP: AtomicU64 = AtomicU64::new(0);
 static LARGEST_STEP: AtomicU64 = AtomicU64::new(0);
 
-/// `DS_NGS2_MIX=0`: no mixing, every render buffer silent (as before the mixer): the other side
-/// of a speed pair.
+/// The mixer's switch (`tune ngs2_mix`, `DS_NGS2_MIX`; live): 0 = no mixing, every render buffer
+/// silent (as before the mixer), the other side of a frame-time pair.
 fn mixing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NGS2_MIX").as_deref() != Ok("0"))
+    crate::gpu::tune::ngs2_mix()
 }
 
 static PLAYING: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -114,7 +113,7 @@ pub fn status() -> String {
         PITCHED_UP.load(Ordering::Relaxed),
         f32::from_bits(LARGEST_STEP.load(Ordering::Relaxed) as u32),
         super::ngs2_mix::UNREADABLE.load(Ordering::Relaxed),
-        if mixing() { "" } else { " (DS_NGS2_MIX=0: not mixed, silent)" }
+        if mixing() { "" } else { " (ngs2_mix 0: not mixed, silent)" }
     )
 }
 
@@ -129,24 +128,27 @@ fn unknown(what: &str, id: u32, size: u32) {
     }
 }
 
-/// The raw words of the first 4 params of an id not handled here (to read their layout).
+/// The raw words of the first param of an id not handled here (to read its layout).
 unsafe fn raw_once(id: u32, p: *const u8, size: usize) {
-    static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-    let mut g = SEEN.lock();
-    let n = match g.iter_mut().find(|(i, _)| *i == id) {
-        Some((_, n)) => { *n += 1; *n }
-        None => { g.push((id, 1)); 1 }
-    };
-    drop(g);
-    if n <= 4 {
-        let words: Vec<String> = std::slice::from_raw_parts(p, size.clamp(8, 64)).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
-        crate::info!("ngs2: param {id:#010x} #{n} raw (u32 words): {}", words.join(" "));
-        // Its first 8-byte field read as a pointer: 64 bytes there, if mapped.
-        if size >= 16 {
-            let at = (p.add(8) as *const u64).read_unaligned() as usize;
-            if guest_readable(at, 64) {
-                let there: Vec<String> = std::slice::from_raw_parts(at as *const u8, 64).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
-                crate::info!("ngs2: param {id:#010x} #{n}: 64 bytes at {at:#x}: {}", there.join(" "));
+    // SAFETY: the param block is the title's, `size` bytes as its header says; the pointer read from it is checked as mapped before it is read.
+    unsafe {
+        static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+        let mut g = SEEN.lock();
+        let n = match g.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, n)) => { *n += 1; *n }
+            None => { g.push((id, 1)); 1 }
+        };
+        drop(g);
+        if n <= 1 {
+            let words: Vec<String> = std::slice::from_raw_parts(p, size.clamp(8, 64)).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+            crate::info!("ngs2: param {id:#010x} #{n} raw (u32 words): {}", words.join(" "));
+            // Its first 8-byte field read as a pointer: 64 bytes there, if mapped.
+            if size >= 16 {
+                let at = (p.add(8) as *const u64).read_unaligned() as usize;
+                if guest_readable(at, 64) {
+                    let there: Vec<String> = std::slice::from_raw_parts(at as *const u8, 64).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+                    crate::info!("ngs2: param {id:#010x} #{n}: 64 bytes at {at:#x}: {}", there.join(" "));
+                }
             }
         }
     }
@@ -182,57 +184,60 @@ fn guest_readable(a: usize, len: usize) -> bool {
 /// Applies one VoiceControl param to its voice; false where the id is not known or the param
 /// is smaller than its fields.
 unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
-    if param_size(id).is_none_or(|need| size < need) {
-        return false;
+    // SAFETY: the param is the title's, at least `param_size(id)` bytes (checked first); the pointers in it (levels, block lists) are the title's, valid for the call.
+    unsafe {
+        if param_size(id).is_none_or(|need| size < need) {
+            return false;
+        }
+        let u = |k: usize| (p.add(8 + 4 * k) as *const u32).read_unaligned();
+        let q = |k: usize| (p.add(8 + 8 * k) as *const u64).read_unaligned();
+        let ports = super::ngs2_mix::PORTS as u32;
+        match id {
+            0x0000_0001 => {
+                let (m, n, levels) = (u(0) as usize, u(1) as usize, q(1) as *const f32);
+                if m < v.matrices.len() && !levels.is_null() {
+                    v.matrices[m] = std::slice::from_raw_parts(levels, n.min(64)).iter().map(|&x| finite(x)).collect();
+                }
+            }
+            0x0000_0002 if u(0) < ports => v.ports[u(0) as usize].volume = finite(f32::from_bits(u(1))),
+            0x0000_0003 if u(0) < ports => v.ports[u(0) as usize].matrix = u(1) as i32,
+            0x0000_0004 => {}
+            0x0000_0005 if u(0) < ports => {
+                let d = q(1);
+                v.ports[u(0) as usize].dest = (d != 0).then_some(d);
+                v.ports[u(0) as usize].input = u(1);
+            }
+            0x0000_0006 => {
+                if !v.event(u(0)) {
+                    unknown("event", u(0), size);
+                }
+            }
+            0x1000_0000 if v.kind == Kind::Sampler => v.setup(Format { ty: u(0), channels: u(1), rate: u(2), config: u(3) }),
+            0x1000_0001 if v.kind == Kind::Sampler => {
+                let (data, flags, count, list) = (q(0) as usize, u(2), u(3) as usize, q(2) as *const u8);
+                let blocks: Vec<Block> = (0..count.min(64))
+                    .map(|k| {
+                        let b = list.add(k * 40);
+                        let w = |o: usize| (b.add(o) as *const u32).read_unaligned();
+                        Block { at: (b as *const u64).read_unaligned() as usize, size: (b.add(8) as *const u64).read_unaligned() as usize, repeats: w(16), skip: w(20), samples: w(24), user: (b.add(32) as *const u64).read_unaligned() }
+                    })
+                    .collect();
+                if !list.is_null() || count == 0 {
+                    v.add_blocks(data, flags, &blocks);
+                }
+            }
+            0x1000_0005 if v.kind == Kind::Sampler => {
+                let r = f32::from_bits(u(0));
+                if r > 0.0 && r < 16.0 {
+                    v.ratio = r;
+                }
+            }
+            0x2000_0000 | 0x3000_0000 if matches!(v.kind, Kind::Submixer | Kind::Mastering) => v.channels = u(0).clamp(1, 8),
+            0x3000_0005 if v.kind == Kind::Mastering => v.output_id = u(0),
+            _ => return false,
+        }
+        true
     }
-    let u = |k: usize| (p.add(8 + 4 * k) as *const u32).read_unaligned();
-    let q = |k: usize| (p.add(8 + 8 * k) as *const u64).read_unaligned();
-    let ports = super::ngs2_mix::PORTS as u32;
-    match id {
-        0x0000_0001 => {
-            let (m, n, levels) = (u(0) as usize, u(1) as usize, q(1) as *const f32);
-            if m < v.matrices.len() && !levels.is_null() {
-                v.matrices[m] = std::slice::from_raw_parts(levels, n.min(64)).iter().map(|&x| finite(x)).collect();
-            }
-        }
-        0x0000_0002 if u(0) < ports => v.ports[u(0) as usize].volume = finite(f32::from_bits(u(1))),
-        0x0000_0003 if u(0) < ports => v.ports[u(0) as usize].matrix = u(1) as i32,
-        0x0000_0004 => {}
-        0x0000_0005 if u(0) < ports => {
-            let d = q(1);
-            v.ports[u(0) as usize].dest = (d != 0).then_some(d);
-            v.ports[u(0) as usize].input = u(1);
-        }
-        0x0000_0006 => {
-            if !v.event(u(0)) {
-                unknown("event", u(0), size);
-            }
-        }
-        0x1000_0000 if v.kind == Kind::Sampler => v.setup(Format { ty: u(0), channels: u(1), rate: u(2), config: u(3) }),
-        0x1000_0001 if v.kind == Kind::Sampler => {
-            let (data, flags, count, list) = (q(0) as usize, u(2), u(3) as usize, q(2) as *const u8);
-            let blocks: Vec<Block> = (0..count.min(64))
-                .map(|k| {
-                    let b = list.add(k * 40);
-                    let w = |o: usize| (b.add(o) as *const u32).read_unaligned();
-                    Block { at: (b as *const u64).read_unaligned() as usize, size: (b.add(8) as *const u64).read_unaligned() as usize, repeats: w(16), skip: w(20), samples: w(24), user: (b.add(32) as *const u64).read_unaligned() }
-                })
-                .collect();
-            if !list.is_null() || count == 0 {
-                v.add_blocks(data, flags, &blocks);
-            }
-        }
-        0x1000_0005 if v.kind == Kind::Sampler => {
-            let r = f32::from_bits(u(0));
-            if r > 0.0 && r < 16.0 {
-                v.ratio = r;
-            }
-        }
-        0x2000_0000 | 0x3000_0000 if matches!(v.kind, Kind::Submixer | Kind::Mastering) => v.channels = u(0).clamp(1, 8),
-        0x3000_0005 if v.kind == Kind::Mastering => v.output_id = u(0),
-        _ => return false,
-    }
-    true
 }
 
 impl Objects {
@@ -274,115 +279,6 @@ impl Objects {
     }
 }
 
-/// `DS_NGS2_TRACE=1` (step 0 of NGS2's sound, #57): the arguments as the title passes them, raw:
-/// per call kind and first word a count, and the first `TRACE_EACH` of each as hex (no decoding:
-/// the layouts are read from these). `trace_line` gives the counts once a second at most.
-fn tracing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NGS2_TRACE").as_deref() == Ok("1"))
-}
-
-const TRACE_EACH: u64 = 6;
-
-static TRACE: Mutex<BTreeMap<(&'static str, u64), u64>> = Mutex::new(BTreeMap::new());
-
-/// Counts a call of `kind` keyed by `key`; logs `bytes` at `p` (and `extra`) for the first few.
-unsafe fn trace(kind: &'static str, key: u64, p: *const u8, bytes: usize, extra: std::fmt::Arguments) {
-    let n = {
-        let mut g = TRACE.lock();
-        let c = g.entry((kind, key)).or_insert(0);
-        *c += 1;
-        *c
-    };
-    if n <= TRACE_EACH {
-        let hex = if p.is_null() || bytes == 0 {
-            String::from("-")
-        } else {
-            // SAFETY: the title's own argument block, read as far as the call's own size says.
-            std::slice::from_raw_parts(p, bytes).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect::<Vec<_>>().join(" ")
-        };
-        crate::info!("ngs2 trace {kind} key {key:#x} #{n}: {extra}; bytes (u32 words, little end): {hex}");
-    }
-    trace_line();
-}
-
-/// The trace's counts, once a second at most.
-fn trace_line() {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut l = LAST.lock();
-    if l.is_some_and(|t| t.elapsed().as_secs() < 1) {
-        return;
-    }
-    *l = Some(std::time::Instant::now());
-    drop(l);
-    let g = TRACE.lock();
-    let list: Vec<String> = g.iter().map(|((k, key), n)| format!("{k} {key:#x}: {n}")).collect();
-    crate::info!("ngs2 trace counts: {}", list.join(", "));
-}
-
-/// `DS_NGS2_DUMP=<folder>` with the trace: the first block of each of the first two voices that
-/// add blocks, whole up to 8 KiB, as `<folder>/voice-<handle>-block-<n>.bin` (two blocks a
-/// voice), to tell a waveform type's codec from its bytes. The files stay on this machine.
-unsafe fn dump_block(voice: u64, at: *const u8, size: usize) {
-    static DUMPED: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
-    let Ok(dir) = std::env::var("DS_NGS2_DUMP") else { return };
-    let n = {
-        let mut g = DUMPED.lock();
-        let voices = g.len();
-        match g.iter_mut().find(|(v, _)| *v == voice) {
-            Some((_, n)) if *n < 2 => {
-                *n += 1;
-                *n
-            }
-            None if voices < 2 => {
-                g.push((voice, 1));
-                1
-            }
-            _ => return,
-        }
-    };
-    let len = size.min(8192);
-    // SAFETY: the title's waveform data, as long as its block says.
-    let bytes = std::slice::from_raw_parts(at, len);
-    let path = format!("{dir}/voice-{voice:x}-block-{n}.bin");
-    let r = std::fs::write(&path, bytes);
-    crate::info!("ngs2 dump {path}: {len} of {size} bytes ({r:?})");
-}
-
-/// The trace of one VoiceControl: its chain of params {u16 size, s16 next (bytes to the next
-/// param, 0 at the last), u32 id, payload}, each by id; a sampler setup (0x10000000) counted by
-/// its waveform type; a waveform block list (0x10000001: {data, u32 flags, u32 count, blocks})
-/// with its blocks (40 bytes each) and the first 64 bytes of the data at the first block.
-unsafe fn trace_params(voice: u64, params: *const u8) {
-    let mut p = params;
-    for _ in 0..16 {
-        let (size, next, id) = ((p as *const u16).read_unaligned(), (p.add(2) as *const i16).read_unaligned(), (p.add(4) as *const u32).read_unaligned());
-        let shown = (size as usize).clamp(8, 64);
-        trace("VoiceControl", id as u64, p, shown, format_args!("voice {voice:#x}, size {size}, next {next}"));
-        if id == 0x1000_0000 {
-            let ty = (p.add(8) as *const u32).read_unaligned();
-            trace("SamplerSetup type", ty as u64, p.add(8), 32, format_args!("voice {voice:#x}"));
-        }
-        if id == 0x1000_0001 && size >= 32 {
-            let data = (p.add(8) as *const u64).read_unaligned() as *const u8;
-            let count = (p.add(20) as *const u32).read_unaligned();
-            let blocks = (p.add(24) as *const u64).read_unaligned() as *const u8;
-            if !blocks.is_null() && count > 0 {
-                trace("WaveformBlocks list", count as u64, blocks, count.min(4) as usize * 40, format_args!("voice {voice:#x}, data {data:p} (40 bytes per block)"));
-                let off = (blocks as *const u64).read_unaligned() as usize;
-                if !data.is_null() {
-                    trace("WaveformBlocks data", count as u64, data.add(off), 64, format_args!("voice {voice:#x}, data {data:p} + first block's offset {off:#x}"));
-                    dump_block(voice, data.add(off), (blocks.add(8) as *const u64).read_unaligned() as usize);
-                }
-            }
-        }
-        if next <= 0 {
-            break;
-        }
-        p = p.offset(next as isize);
-    }
-}
-
 sysv! {
     fn sceNgs2SystemCreateWithAllocator(option: *const u8, allocator: *const u8, out: *mut u64) -> i32 {
         if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
@@ -397,7 +293,6 @@ sysv! {
         let mut mx = Mixer::new(rate);
         mx.readable = guest_readable;
         MIX.lock().systems.insert(*out, (mx, grain));
-        if tracing() { trace("SystemCreate option", 0, option, if option.is_null() { 0 } else { SYSTEM_OPTION_BYTES }, format_args!("allocator {allocator:p}, handle {:#x}", *out)); }
         0
     }
     fn sceNgs2SystemDestroy(system: u64, out: *mut u8) -> i32 {
@@ -418,7 +313,6 @@ sysv! {
         let h = *out;
         drop(g);
         MIX.lock().racks.insert(h, (system, Kind::of_rack(id)));
-        if tracing() { trace("RackCreate", id as u64, option, if option.is_null() { 0 } else { 128 }, format_args!("system {system:#x}, rack id {id:#x}, handle {h:#x} (option's first 128 bytes)")); }
         0
     }
     fn sceNgs2RackDestroy(rack: u64, out: *mut u8) -> i32 {
@@ -457,7 +351,6 @@ sysv! {
         0
     }
     fn sceNgs2VoiceControl(voice: u64, params: *const u8) -> i32 {
-        if tracing() && !params.is_null() { trace_params(voice, params); }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         if params.is_null() { return 0; }
         let mut m = MIX.lock();
@@ -475,7 +368,6 @@ sysv! {
         0
     }
     fn sceNgs2VoiceRunCommands(voice: u64, commands: *const u8, num: u32) -> i32 {
-        if tracing() && !commands.is_null() { trace("VoiceRunCommands", (commands as *const u32).read_unaligned() as u64, commands, (num as usize).clamp(1, 8) * 32, format_args!("voice {voice:#x}, num {num} (32 bytes per command shown, at most 8; key = the first word)")); }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         if commands.is_null() { return 0; }
         let mut m = MIX.lock();
@@ -499,7 +391,6 @@ sysv! {
     }
     /// A voice's state, `size` bytes of it: flags 0, neither in use nor playing.
     fn sceNgs2VoiceGetState(voice: u64, state: *mut u8, size: u64) -> i32 {
-        if tracing() { trace("VoiceGetState", size, std::ptr::null(), 0, format_args!("voice {voice:#x}, size {size}")); }
         if state.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         std::ptr::write_bytes(state, 0, size as usize);
@@ -549,7 +440,7 @@ sysv! {
         if params.is_null() { return ERR_INVALID_PAN_PARAM; }
         if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         static CALLS: AtomicU64 = AtomicU64::new(0);
-        if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 1 {
             crate::info!("ngs2: PanGetVolumeMatrix: {num} input(s), output format {format}, speakers {} (a zero matrix here: the panner is not implemented)", (*work).speakers);
         }
         let r = pan_check(&*work, num, format);
@@ -560,19 +451,17 @@ sysv! {
     }
     /// An output port's connection: none.
     fn sceNgs2VoiceGetPortInfo(voice: u64, port: u32, info: *mut u8, size: u64) -> i32 {
-        if tracing() { trace("VoiceGetPortInfo", port as u64, std::ptr::null(), 0, format_args!("voice {voice:#x}, port {port}, size {size}")); }
         if info.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         std::ptr::write_bytes(info, 0, size as usize);
         0
     }
     /// The part of a waveform's data that holds the samples asked for: the block is the title's
-    /// 0x20 bytes. Not worked out (nothing is decoded): an empty block at the data's start.
+    /// 0x20 bytes. Not worked out: an empty block at the data's start.
     fn sceNgs2CalcWaveformBlock(format: *const u8, pos: u32, num: u32, block: *mut u8) -> i32 {
-        if tracing() && !format.is_null() { trace("CalcWaveformBlock format", (format as *const u32).read_unaligned() as u64, format, 64, format_args!("pos {pos}, num {num} (the format's first 64 bytes; key = its first word)")); }
         if block.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         std::ptr::write_bytes(block, 0, 0x20);
-        stub_log("sceNgs2CalcWaveformBlock (an empty block: NGS2 is silent here)", 0);
+        stub_log("sceNgs2CalcWaveformBlock (not worked out here: an empty block)", 0);
         0
     }
     fn sceNgs2ReportRegisterHandler(kind: u32, handler: u64, user: u64, out: *mut u64) -> i32 {
@@ -597,7 +486,6 @@ sysv! {
     fn sceNgs2SystemRender(system: u64, infos: *const u64, num: u32) -> i32 {
         if !OBJECTS.lock().is_system(system) { return ERR_INVALID_SYSTEM_HANDLE; }
         if infos.is_null() && num != 0 { return ERR_INVALID_BUFFER_INFO; }
-        if tracing() { trace("SystemRender", num as u64, infos as *const u8, num as usize * 24, format_args!("system {system:#x}, num {num} (24 bytes per info)")); }
         let buffers: Vec<Buffer> = (0..num as usize).map(|i| {
             let w = *infos.add(i * 3 + 2);
             Buffer { at: *infos.add(i * 3) as usize, size: *infos.add(i * 3 + 1) as usize, ty: w as u32, channels: (w >> 32) as u32 }
