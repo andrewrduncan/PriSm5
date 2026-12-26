@@ -363,7 +363,7 @@ fn rows_now() -> Vec<Row> {
 /// The HDR rows: HDR, the display's peak and full-screen brightness and black level (advanced
 /// settings, `crate::hdr`, which PriSm5 OS lists too), then Calibrate HDR.
 fn hdr_rows() -> Vec<Row> {
-    const NEXT_START: &str = "Takes effect the next time you start the game, in games that ask for it.";
+    const NEXT_START: &str = "Used by games that ask for it: some at once, others the next time they start.";
     let tooltip = |id: &str| match id {
         "hdr" => "Automatic gives the game HDR while the screen is in HDR mode. Off always gives it a standard (SDR) picture.".to_string(),
         "hdr_peak" => format!("The brightest a small highlight gets on your screen. Calibrate HDR finds it. {NEXT_START}"),
@@ -481,7 +481,7 @@ pub fn nav(n: Nav, how: &str) -> bool {
         let status = match crate::hdr::nav(n) {
             crate::hdr::CalOutcome::Same => return true,
             crate::hdr::CalOutcome::Moved => None,
-            crate::hdr::CalOutcome::Done(peak, full, black) => Some(format!("HDR calibrated: peak {peak:.0}, full screen {full:.0}, black {black} nits. Takes effect the next time you start the game.")),
+            crate::hdr::CalOutcome::Done(peak, full, black) => Some(format!("HDR calibrated: peak {peak:.0}, full screen {full:.0}, black {black} nits. Games that ask for it use it at once or at their next start.")),
             crate::hdr::CalOutcome::Cancelled => Some("HDR calibration closed; nothing changed.".to_string()),
         };
         if let Some(status) = status

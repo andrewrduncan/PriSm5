@@ -7,9 +7,11 @@
 //! value changed in the app meanwhile shows), and written by the panel (`choose`). Readers get the
 //! cached values (`values`): the game's `sceSystemServiceGetHdrToneMapLuminance`
 //! (`hle::libs::app::tone_map_luminance`), the output status (`videoout::dynamic_range`) and the
-//! Vulkan presenter's HDR10 metadata (`metadata`). A game may read the luminances only at its
-//! start, and some never ask (none of the Galactic Racer or Demon's Souls logs show the call):
-//! the panel says a change takes effect at the next start. HDR Off takes effect within 2 s.
+//! Vulkan presenter's HDR10 metadata (`metadata`). Some games ask again as they run and take a
+//! change at once (Astro Bot: its highlights went from ~550 to ~10,000 nits within a second of
+//! the peak changing from 522 to 8845); others may ask only at their start, and some never ask
+//! (none of the Galactic Racer or Demon's Souls logs show the call): the panel says so. HDR Off
+//! takes effect within 2 s.
 //!
 //! **Calibration.** HGIG's three values in its order, on pages laid out as a PS5's Adjust HDR
 //! (title and page number, instruction, a framed square holding a sun symbol, the value and a bar
