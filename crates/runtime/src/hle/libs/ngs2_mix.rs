@@ -495,7 +495,7 @@ const HIST: usize = TAPS / 2 - 1;
 
 /// The resampler's kernel: per phase (0..=PHASES, fraction of a frame) its TAPS weights, a sinc cut
 /// off at 0.46 of the source rate under a Kaiser window (β 9), each phase summing to 1.
-fn kernel() -> &'static [[f32; TAPS]] {
+pub fn kernel() -> &'static [[f32; TAPS]] {
     static K: std::sync::OnceLock<Vec<[f32; TAPS]>> = std::sync::OnceLock::new();
     K.get_or_init(|| {
         let i0 = |x: f64| {
@@ -547,6 +547,10 @@ pub struct Mixer {
     pub voices: BTreeMap<u64, Voice>,
     pub rate: u32,
     pub readable: Readable,
+    /// At the last render: playing samplers read faster than the output rate (pitched up, the
+    /// resampler's kernel not narrowed), and the largest step among them.
+    pub pitched_up: u32,
+    pub largest_step: f32,
 }
 
 /// A render buffer: {address, size in bytes, waveform type (0x12 i16, 0x18 f32, …), channels}.
@@ -560,7 +564,7 @@ pub struct Buffer {
 
 impl Mixer {
     pub fn new(rate: u32) -> Mixer {
-        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true }
+        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true, pitched_up: 0, largest_step: 0.0 }
     }
 
     /// One grain: every buffer is zeroed, then every mastering voice writes its buffer.
@@ -604,6 +608,14 @@ impl Mixer {
         for h in lone {
             // SAFETY: the caller's.
             unsafe { self.render_voice(h, grain, &sends, 0) };
+        }
+        (self.pitched_up, self.largest_step) = (0, 0.0);
+        for v in self.voices.values().filter(|v| v.kind == Kind::Sampler && v.play == Play::Playing) {
+            let step = finite(v.ratio) * v.format.rate as f32 / self.rate.max(1) as f32;
+            if step > 1.0 {
+                self.pitched_up += 1;
+                self.largest_step = self.largest_step.max(step);
+            }
         }
         for v in self.voices.values_mut() {
             if v.play == Play::Stopped {
