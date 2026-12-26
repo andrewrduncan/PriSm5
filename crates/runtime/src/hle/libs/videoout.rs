@@ -1224,14 +1224,25 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         return;
     }
     let pending = pending.unwrap_or_else(PendingShot::new);
+    // (`shot <name> <address>`: the image rendered at that guest address instead of the display
+    // buffer, for looking at a frame's intermediate targets.)
+    let other = requested.as_mut().and_then(|n| {
+        let (name, at) = n.split_once('@')?;
+        let at = u64::from_str_radix(at.trim_start_matches("0x"), 16).ok()?;
+        *n = name.to_string();
+        Some(at)
+    });
     // The buffer is read back here (as flipped); its conversion, PNG encoding
     // and write run on other threads (`ShotWriters`): on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(crate::gpu::present::DisplayReadback, std::path::PathBuf, bool), String> {
-        let readback = crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b), display_red_high(b.set))?;
+        let readback = match other {
+            Some(at) => crate::gpu::present::read_guest_buffer(at, || None, None)?,
+            None => crate::gpu::present::read_guest_buffer(b.addr, || registered_size(b), display_red_high(b.set))?,
+        };
         let dir = crate::run_dir().ok_or("no run directory")?;
-        let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
+        let hdr = other.is_none() && PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
         let name = match &requested {
             Some(n) if !n.is_empty() => format!("{n}.png"),
             _ => format!("screenshot-{flip}.png"),

@@ -346,6 +346,18 @@ sysv! {
     fn sceSystemGestureUpdateTouchRecognizer(h: i32, rec: u64) -> i32 { 0 }
     fn sceSystemGestureGetTouchEventsCount(h: i32, rec: u64) -> i32 { 0 }
     fn sceSystemGestureGetTouchEventByIndex(h: i32, rec: u64, index: u32, ev: u64) -> i32 { 0x8080_0001u32 as i32 }
+    /// (RE Requiem, every frame.) A recognizer's events: none (no touch pad input here).
+    fn sceSystemGestureGetTouchEvents(h: i32, rec: u64, events: u64, capacity: u32, count: *mut u32) -> i32 {
+        if !count.is_null() { *count = 0; }
+        0
+    }
+    /// The raw touch points since the last update: none.
+    fn sceSystemGestureGetPrimitiveTouchEvents(data: u64, events: u64, capacity: u32, count: *mut u32) -> i32 {
+        if !count.is_null() { *count = 0; }
+        0
+    }
+    /// (RE Requiem.) The Razor CPU profiler's sync point: no profiler here.
+    fn sceRazorCpuSync() -> i32 { 0 }
 
     // ---- Share (screenshots/video sharing): accepted, nothing is captured.
     fn sceShareInitialize() -> i32 { stub_log("sceShareInitialize (sharing features inactive)", 0); 0 }
@@ -691,7 +703,9 @@ pub fn register(r: &mut Registry) {
         sceSystemGestureOpen, sceSystemGestureClose, sceSystemGestureCreateTouchRecognizer,
         sceSystemGestureUpdatePrimitiveTouchRecognizer, sceSystemGestureUpdateTouchRecognizer,
         sceSystemGestureGetTouchEventsCount, sceSystemGestureGetTouchEventByIndex,
+        sceSystemGestureGetTouchEvents, sceSystemGestureGetPrimitiveTouchEvents,
     ]);
+    reg!(r, "libSceRazorCpu", [sceRazorCpuSync]);
     reg!(r, "libSceShare", [sceShareInitialize, sceShareSetContentParam]);
     r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ::platform::guestspace::host(ds_share_register_callback as u64) as *const () as u64);
     r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ::platform::guestspace::host(ds_content_export_init as u64) as *const () as u64);

@@ -205,7 +205,11 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 crate::pcsettings::convar::set_for_test(name, value)
             }
             "shot" => {
-                let name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                // `shot <name> [<hex guest address>]`: the display buffer, or the image rendered there.
+                let mut name: String = parts.next().unwrap_or("x").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                if let Some(at) = parts.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                    name = format!("{name}@{at:x}");
+                }
                 *hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
                 Ok(())
             }

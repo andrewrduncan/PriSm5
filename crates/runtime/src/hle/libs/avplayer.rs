@@ -919,6 +919,41 @@ fn source_data(path: &str) -> Option<Data> {
     })
 }
 
+/// A source the game's files don't have, read whole through the title's file callbacks (it
+/// names a file inside its own archive: RE Requiem's title movie), on the title's thread; at
+/// most `TITLE_BYTES_MAX`.
+const TITLE_BYTES_MAX: u64 = 1 << 30;
+fn title_bytes(p: &Player, path: &str) -> Option<Data> {
+    if p.file[1..].contains(&0) {
+        return None;
+    }
+    let c = std::ffi::CString::new(path).ok()?;
+    let r = unsafe { crate::hle::call_guest(p.file[1], &[p.file[0], c.as_ptr() as u64]) } as i32;
+    if r < 0 {
+        return None;
+    }
+    let size = unsafe { crate::hle::call_guest(p.file[4], &[p.file[0]]) };
+    let mut v = Vec::new();
+    if size > 0 && size <= TITLE_BYTES_MAX {
+        v = vec![0u8; size as usize];
+        let mut n = 0usize;
+        while n < v.len() {
+            let len = (v.len() - n).min(1 << 20) as u64;
+            let r = unsafe { crate::hle::call_guest(p.file[3], &[p.file[0], v[n..].as_mut_ptr() as u64, n as u64, len]) } as i32;
+            if r <= 0 {
+                break;
+            }
+            n += (r as usize).min(len as usize);
+        }
+        v.truncate(n);
+    }
+    unsafe { crate::hle::call_guest(p.file[2], &[p.file[0]]) };
+    (v.len() as u64 == size && size > 0).then(|| {
+        crate::info!("avplayer: '{path}' read through the title's file callbacks ({size} bytes)");
+        Data::Bytes(Arc::new(v))
+    })
+}
+
 /// The guest paths a source may be at, in order.
 fn source_tries(path: &str) -> Vec<String> {
     // (A URL form of the same name: "file://../../../<project>/Content/Movies/...".)
@@ -1208,7 +1243,7 @@ sysv! {
             };
             crate::info!("avplayer: source '{s}': {:.3} s, {v}, {a} ({d})", media.duration_us as f64 / 1e6);
         }
-        let data = source_data(&s).map(|d| (s.clone(), d));
+        let data = source_data(&s).or_else(|| title_bytes(&p, &s)).map(|d| (s.clone(), d));
         if data.is_none() && media.video.as_ref().is_some_and(|v| v.avc.is_some()) {
             crate::warn!("avplayer: '{s}' not found among the game's files: its video plays black");
         }
@@ -1433,6 +1468,8 @@ pub fn register(r: &mut Registry) {
 pub enum Data {
     Host(std::path::PathBuf),
     Zar(Arc<dsconfig::zar::Archive>, u32),
+    /// Read whole through the title's file callbacks (a source inside the title's own archive).
+    Bytes(Arc<Vec<u8>>),
 }
 
 pub mod decode {
@@ -1542,6 +1579,11 @@ pub mod decode {
                 Ok(n) => Err(format!("read: {n} of {} bytes", buf.len())),
                 Err(e) => Err(format!("read: {e}")),
             },
+            Data::Bytes(b) => {
+                let at = usize::try_from(off).ok().filter(|&o| o.checked_add(buf.len()).is_some_and(|e| e <= b.len())).ok_or("read past the source's end")?;
+                buf.copy_from_slice(&b[at..at + buf.len()]);
+                Ok(())
+            }
         }
     }
 
