@@ -9,7 +9,7 @@
 //! window's flips, and the GPU-written pages front end 2 knows of in each
 //! mapping; `profile reset` starts a new window.
 
-use rdna::translate::{rel_clip, rel_meets};
+use rdna::translate::{rel_meets};
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -167,14 +167,13 @@ pub fn report() -> String {
     let mut rows: Vec<Row> = (0..w.maps.len().min(SLOTS))
         .map(|s| {
             let c = &COUNTS[s];
-            let (a, e) = rel_clip(w.maps[s].0, w.maps[s].1);
             Row {
                 s,
                 takes: std::array::from_fn(|k| c.takes[k].load(Ordering::Relaxed)),
                 epochs: c.epochs.load(Ordering::Relaxed),
                 pages: c.pages.load(Ordering::Relaxed),
                 written: c.written.load(Ordering::Relaxed),
-                gpu: super::fe2::gpu_pages(a, e),
+                gpu: super::fe2::gpu_pages(w.maps[s].0, w.maps[s].1),
             }
         })
         .collect();

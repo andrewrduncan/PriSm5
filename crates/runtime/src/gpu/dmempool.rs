@@ -84,7 +84,7 @@ fn run_end(a: u64, hi: u64) -> u64 {
         return a;
     }
     let b = bits();
-    let (mut p, end) = (rel(a) >> PT_PAGE_SHIFT, rel(hi).div_ceil(PAGE));
+    let (mut p, end) = (rel(a) >> PT_PAGE_SHIFT, (rel(hi - 1) + 1).div_ceil(PAGE));
     while p < end {
         let left = 64 - p % 64;
         let ones = (!(b[(p / 64) as usize].load(Ordering::Acquire) >> (p % 64))).trailing_zeros() as u64;
@@ -93,7 +93,7 @@ fn run_end(a: u64, hi: u64) -> u64 {
             break;
         }
     }
-    guest(p.min(end) << PT_PAGE_SHIFT).clamp(a, hi)
+    if p >= end { hi } else { guest(p << PT_PAGE_SHIFT).clamp(a, hi) }
 }
 
 /// Whether the table leads to guest [a, hi) already or does after its mappings are looked up:

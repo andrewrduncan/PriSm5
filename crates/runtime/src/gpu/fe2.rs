@@ -49,7 +49,7 @@
 //!   other batches once it is queued (`uploaded`): batches queued later run
 //!   after it; until then other batches upload such pages themselves.
 
-use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds};
+use rdna::translate::{guest, rel, REL_END, rel_holds, rel_pieces};
 use crate::gpu::hal;
 use crate::platform::guestvm as vm;
 use super::resident::{MIRROR_BASE, MIRROR_END};
@@ -1635,14 +1635,15 @@ pub fn note_cp_mirror() {
 /// Pages of [lo, hi) GPU work wrote (as far as front end 2 knows: its
 /// write marks' pages; `fe2census`).
 pub fn gpu_pages(lo: u64, hi: u64) -> u64 {
-    let (mut x, hi) = rel_clip(lo & !(PAGE - 1), hi);
     let mut n = 0;
-    while x < hi {
-        let e = word_end(x, hi);
-        if let Some(c) = chunk(x, false) {
-            n += (c.gpu[idx(x) / 64].load(Ordering::Relaxed) & word_mask(x, e)).count_ones() as u64;
+    for (mut x, hi) in rel_pieces(lo & !(PAGE - 1), hi) {
+        while x < hi {
+            let e = word_end(x, hi);
+            if let Some(c) = chunk(x, false) {
+                n += (c.gpu[idx(x) / 64].load(Ordering::Relaxed) & word_mask(x, e)).count_ones() as u64;
+            }
+            x = e;
         }
-        x = e;
     }
     n
 }
@@ -2772,21 +2773,22 @@ fn hole_snapshot(ta: u64, tb: u64) {
     HOLE_WORDS.with(|h| {
         let mut h = h.borrow_mut();
         h.clear();
-        let (mut x, hi) = rel_clip(ta, tb);
-        while x < hi {
-            let e = word_end(x, hi);
-            if let Some(c) = chunk(x, false) {
-                let w = idx(x) / 64;
-                let armed = c.armed[w].load(Ordering::Acquire) & word_mask(x, e);
-                if armed != 0 {
-                    let wa = x & !(64 * PAGE - 1);
-                    let now = armed & crate::hosted::armed_word(wa);
-                    if now != 0 {
-                        h.push((wa, c.varmed[w].load(Ordering::Acquire) & now, now));
+        for (mut x, hi) in rel_pieces(ta, tb) {
+            while x < hi {
+                let e = word_end(x, hi);
+                if let Some(c) = chunk(x, false) {
+                    let w = idx(x) / 64;
+                    let armed = c.armed[w].load(Ordering::Acquire) & word_mask(x, e);
+                    if armed != 0 {
+                        let wa = x & !(64 * PAGE - 1);
+                        let now = armed & crate::hosted::armed_word(wa);
+                        if now != 0 {
+                            h.push((wa, c.varmed[w].load(Ordering::Acquire) & now, now));
+                        }
                     }
                 }
+                x = e;
             }
-            x = e;
         }
     });
 }
@@ -4252,14 +4254,15 @@ fn behind_thread() {
 /// `arm_part` armed [x, y) on the armer's thread.
 fn behind_note_armed(x: u64, y: u64) {
     let m = behind_map();
-    let (lo, hi) = rel_clip(x, y);
-    let mut p = lo;
-    while p < hi {
-        let i = (rel(p) / PAGE) as usize;
-        m[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed);
-        p += PAGE;
+    for (lo, hi) in rel_pieces(x, y) {
+        let mut p = lo;
+        while p < hi {
+            let i = (rel(p) / PAGE) as usize;
+            m[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed);
+            p += PAGE;
+        }
+        BEHIND[AB_ARMED].fetch_add((hi - lo) / PAGE, Ordering::Relaxed);
     }
-    BEHIND[AB_ARMED].fetch_add(hi.saturating_sub(lo) / PAGE, Ordering::Relaxed);
 }
 
 /// Disarms the pages the armer armed that are still armed (front end 2's
@@ -7275,14 +7278,15 @@ fn c4_armed_map() -> &'static [AtomicU32] {
 /// `arm_part` armed [x, y) in C4's round (`C4_ARMING`).
 fn c4_note_armed(x: u64, y: u64) {
     let m = c4_armed_map();
-    let (lo, hi) = rel_clip(x, y);
-    let mut p = lo;
-    while p < hi {
-        let i = (rel(p) / PAGE) as usize;
-        m[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed);
-        p += PAGE;
+    for (lo, hi) in rel_pieces(x, y) {
+        let mut p = lo;
+        while p < hi {
+            let i = (rel(p) / PAGE) as usize;
+            m[i / 32].fetch_or(1 << (i % 32), Ordering::Relaxed);
+            p += PAGE;
+        }
+        C4X[X_ARM_DONE].fetch_add((hi - lo) / PAGE, Ordering::Relaxed);
     }
-    C4X[X_ARM_DONE].fetch_add(hi.saturating_sub(lo) / PAGE, Ordering::Relaxed);
 }
 
 /// Whether C4's rounds armed page `p` (`c4_note_armed`).
@@ -7339,21 +7343,19 @@ pub fn c4_any_held(lo: u64, hi: u64) -> bool {
         return false;
     }
     let Some(m) = HELD_MAP.get() else { return false };
-    let (lo, hi) = rel_clip(lo, hi);
-    if lo >= hi {
-        return false;
-    }
-    let (a, b) = ((rel(lo) / PAGE) as usize, (rel(hi).div_ceil(PAGE)) as usize);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
     let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
-    let mut i = a;
-    while i < b {
-        let n = (32 - i % 32).min(b - i);
-        let mask = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-        if words[i / 32].load(Ordering::Acquire) >> (i % 32) & mask != 0 {
-            return true;
+    for (lo, hi) in rel_pieces(lo, hi) {
+        let (a, b) = ((rel(lo) / PAGE) as usize, ((rel(hi - 1) + 1).div_ceil(PAGE)) as usize);
+        let mut i = a;
+        while i < b {
+            let n = (32 - i % 32).min(b - i);
+            let mask = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+            if words[i / 32].load(Ordering::Acquire) >> (i % 32) & mask != 0 {
+                return true;
+            }
+            i += n;
         }
-        i += n;
     }
     false
 }
@@ -7365,7 +7367,7 @@ pub fn c4_all_held(lo: u64, hi: u64) -> bool {
         return false;
     }
     let Some(m) = HELD_MAP.get() else { return false };
-    let (a, b) = ((rel(lo) / PAGE) as usize, (rel(hi).div_ceil(PAGE)) as usize);
+    let (a, b) = ((rel(lo) / PAGE) as usize, ((rel(hi - 1) + 1).div_ceil(PAGE)) as usize);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
     let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut i = a;
