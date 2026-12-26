@@ -85,20 +85,25 @@ pub const MIRROR_END: u64 = 0x78_0000_0000;
 /// Bytes of the device memory blocks the mirror's pages are bound from. A block goes back to the
 /// card only once none of its pages is bound: the smaller, the less memory lies in blocks that a
 /// few pages keep (`FreePages::empty_in_parts` counts it), for more allocations.
-/// `DS_MIRROR_BLOCK=<MiB>`, a power of two from 2 to 64, at the start; 64 otherwise.
+/// `DS_MIRROR_BLOCK=<MiB>`, a power of two from 2 to 64, at the start; `BLOCK_MIB` otherwise.
+/// (64 until 2026-12-26: 1.0-3.9 GiB of blocks lay with no page bound, 0.3-0.4 GiB with 8 in two
+/// of those scenes, for some 600 allocations instead of 90; no submission got slower.)
 pub(super) fn block_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| block_from(std::env::var("DS_MIRROR_BLOCK").ok().as_deref()))
 }
 
+const BLOCK_MIB: u64 = if cfg!(gpu_metal) { 64 } else { 8 };
+
 fn block_from(mib: Option<&str>) -> u64 {
     let n = mib.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| n.is_power_of_two() && (2..=64).contains(n));
-    n.unwrap_or(64) << 20
+    n.unwrap_or(BLOCK_MIB) << 20
 }
 
 #[test]
 fn a_mirror_blocks_size_is_a_power_of_two_or_the_default() {
-    assert_eq!([None, Some("8"), Some(" 64 "), Some("12"), Some("1"), Some("128"), Some("x")].map(|v| block_from(v) >> 20), [64, 8, 64, 64, 64, 64, 64]);
+    assert_eq!([Some("8"), Some(" 64 "), Some("2")].map(|v| block_from(v) >> 20), [8, 64, 2]);
+    assert_eq!([None, Some("12"), Some("1"), Some("128"), Some("x")].map(|v| block_from(v) >> 20), [BLOCK_MIB; 5]);
 }
 
 /// The mirror holds the page's current contents (no CPU write since).
@@ -3121,11 +3126,11 @@ pub fn fill_line() -> String {
     let there = |b: &usize| g.mems[*b] != PageMem::default() && g.free.used.get(*b).is_some_and(|&u| u > 0);
     let marks = g.mems.iter().filter(|x| **x != PageMem::default()).count() - (0..g.mems.len()).filter(there).count();
     let [v, s] = fill_of((0..g.mems.len()).filter(there).map(|b| (g.free.tier[b] == 1, g.free.used[b])), (block_bytes() / m.page) as u32);
-    let parts = g.free.empty_in_parts(block_bytes() / m.page, m.page, [2, 4, 8, 16, 32]).map(|b| (b >> 20).to_string()).join(" / ");
+    let parts = g.free.empty_in_parts(block_bytes() / m.page, m.page, [2, 4, 8]).map(|b| (b >> 20).to_string()).join(" / ");
     drop(g);
     let one = |t: (u64, u64, u64)| format!("{} blocks ({} MiB), {} MiB of them bound, {} under a quarter full", t.0, (t.0 * block_bytes()) >> 20, (t.1 * m.page) >> 20, t.2);
-    format!("    the mirror's blocks: in video memory {}; in system memory {}; {marks} more with no page of the mirror (its written-bit maps'); held with no page bound {} MiB, of them whole pieces of {} / {} / {} / {} / {} MiB: {parts} MiB\n",
-        one(v), one(s), ((v.0 + s.0) * block_bytes()).saturating_sub((v.1 + s.1) * m.page) >> 20, block_bytes() >> 21, block_bytes() >> 22, block_bytes() >> 23, block_bytes() >> 24, block_bytes() >> 25)
+    format!("    the mirror's blocks: in video memory {}; in system memory {}; {marks} more with no page of the mirror (its written-bit maps'); held with no page bound {} MiB, of them whole pieces of {} / {} / {} MiB: {parts} MiB\n",
+        one(v), one(s), ((v.0 + s.0) * block_bytes()).saturating_sub((v.1 + s.1) * m.page) >> 20, block_bytes() >> 21, block_bytes() >> 22, block_bytes() >> 23)
 }
 
 /// The spare block's status line (`SPARE_STATS`).
