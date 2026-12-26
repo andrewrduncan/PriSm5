@@ -13360,6 +13360,8 @@ mod span_lookup_tests {
         let mut exec = super::Exec::new("home-table").unwrap();
         exec.compute_cp = true;
         super::super::tune::set("fill_homes", 0);
+        // (Each page touched first: one the helper made ahead by `fallocate` is cleared at that touch.)
+        (0..len / 4096).for_each(|k| put(list + 4096 * k, 0));
         put(list, 0x4444);
         // Bound, the list and the table; then the table with its hole.
         let whole = [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, 0];
@@ -13402,7 +13404,7 @@ mod span_lookup_tests {
                 exec.wait_own();
                 let got = [0, 1, 2, 3].map(|k| get(out + 4 * k));
                 assert_eq!(got, [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, if lives { 0 } else { fill }], "round {round}: what the program read");
-                assert_eq!([get(list), get(list + len - 4)], [fill, fill], "round {round}: guest memory");
+                assert_eq!((0..len / 4096).filter(|k| get(list + 4096 * k + 4092) != fill).count(), 0, "round {round}, home lives {lives}: pages of guest memory without the fill");
             }
         }
         super::super::tune::set("fill_homes", 0);
