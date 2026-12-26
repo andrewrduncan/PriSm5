@@ -2869,7 +2869,16 @@ fn remaps_over_imports_line() -> String {
         n[1],
         n[2],
         if last.is_empty() { "none".to_string() } else { last.join("; ") }
-    )
+    ) + &protect_same_line()
+}
+
+/// `DS_PROTECT_SAME=1`: guest protection changes looked at, and those that changed nothing.
+fn protect_same_line() -> String {
+    if !::platform::guestmem::protect_same_on() {
+        return String::new();
+    }
+    let n = &::platform::guestmem::PROTECT_SAME;
+    format!("    guest protection changes (DS_PROTECT_SAME): {}, of them changing nothing (returned at once) {}\n", n[0].load(Ordering::Relaxed), n[1].load(Ordering::Relaxed))
 }
 
 /// Diagnosis: the valid import window over guest address `a` (start, end,

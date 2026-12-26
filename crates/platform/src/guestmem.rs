@@ -497,6 +497,29 @@ impl<O: VmObserver> Drop for ReadersOut<'_, O> {
 
 /// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
 /// holder (a decommit or protection change): [count, total us].
+/// `DS_PROTECT_SAME=1` (default off; MAPPING-COST.md design 2): a guest protection change over
+/// [start, end) that changes nothing (every mapping there has that protection already, and no
+/// mapping crosses start or end, so nothing would be split) returns at once: no split, no
+/// generation bump, no host protection call, no texture or watch marks. The guest sees the same:
+/// the same protections, the same mapping bounds (queries), the same result (Ok; protect never
+/// fails over a gap).
+pub fn protect_same_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PROTECT_SAME").as_deref() == Ok("1"))
+}
+
+/// Protection changes looked at with `DS_PROTECT_SAME=1`, and those that changed nothing (returned
+/// at once).
+pub static PROTECT_SAME: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether protecting [start, end) with `prot` changes nothing in `vmas`: no mapping crosses start
+/// or end (no split), and every mapping there other than a reserved window has protection `prot`.
+/// A gap changes nothing either (protect passes over it).
+pub fn protect_changes_nothing(vmas: &std::collections::BTreeMap<u64, Vma>, start: u64, end: u64, prot: u32) -> bool {
+    let crosses = |a: u64| vmas.range(..a).next_back().is_some_and(|(_, v)| a > v.start && a < v.end());
+    start < end && !crosses(start) && !crosses(end) && vmas.range(start..end).all(|(_, v)| v.kind == VmaKind::Reserved || v.prot == prot)
+}
+
 pub static GUEST_READER_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// `GUEST_READERS` shared, its wait counted and put on the timeline.
@@ -872,6 +895,14 @@ impl<H: GuestMemoryHooks> GuestMemory<H> {
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
         self.hooks.trace_map("protect", start, end, format_args!("prot {prot:#x}"));
+        // (`DS_PROTECT_SAME=1`: a protection change that changes nothing does nothing.)
+        if protect_same_on() {
+            PROTECT_SAME[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if protect_changes_nothing(&self.table.vmas, start, end, prot) {
+                PROTECT_SAME[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+        }
         if prot & 7 == 0 {
             self.hooks.note_unmap(&self.table, "protect none", start, end);
         }
@@ -1800,5 +1831,30 @@ mod section_span_tests {
         assert!(!spans.unique(0x290, 0x2a0, 0x5290));
         assert!(spans.unique(0x2c0, 0x300, 0x12c0));
         assert!(spans.unique(0x130, 0x140, 0x1130));
+    }
+}
+
+#[cfg(test)]
+mod protect_same_tests {
+    use super::{protect_changes_nothing, Vma, VmaKind};
+    use std::collections::BTreeMap;
+
+    fn vma(start: u64, size: u64, kind: VmaKind, prot: u32) -> (u64, Vma) {
+        (start, Vma { start, size, kind, prot, phys: 0, mtype: 0, name: String::new(), slots: 0, off: 0, born: 0 })
+    }
+
+    /// Design 2: only a change over whole mappings that all have the protection already is
+    /// nothing; a different protection, a cut through a mapping (it would split, and queries
+    /// would see new bounds), or an empty range is done as before.
+    #[test]
+    fn a_protection_change_is_nothing_only_over_whole_mappings_that_have_it() {
+        let m: BTreeMap<u64, Vma> = [vma(0x1000, 0x2000, VmaKind::Direct, 3), vma(0x3000, 0x1000, VmaKind::Flexible, 3), vma(0x6000, 0x1000, VmaKind::Direct, 1), vma(0x8000, 0x1000, VmaKind::Reserved, 0)].into_iter().collect();
+        assert!(protect_changes_nothing(&m, 0x1000, 0x4000, 3), "two whole mappings with it");
+        assert!(protect_changes_nothing(&m, 0x1000, 0x5000, 3), "and the gap behind them");
+        assert!(!protect_changes_nothing(&m, 0x1000, 0x4000, 1), "another protection");
+        assert!(!protect_changes_nothing(&m, 0x2000, 0x3000, 3), "a cut inside the first: it would split");
+        assert!(!protect_changes_nothing(&m, 0x1000, 0x7000, 3), "a mapping with another protection inside");
+        assert!(protect_changes_nothing(&m, 0x8000, 0x9000, 3), "a reserved window is passed over as before");
+        assert!(!protect_changes_nothing(&m, 0x3000, 0x3000, 3), "empty: as before");
     }
 }
