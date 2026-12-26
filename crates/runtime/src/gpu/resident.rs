@@ -2324,11 +2324,11 @@ fn give_slots(c0: usize, c1: usize, base: u64, end: u64) -> bool {
 #[track_caller]
 pub fn slots_written(base: u64, len: u64) {
     super::repass::written(base, len);
-    slots_out(base, len);
+    throw_slots_out(base, len);
 }
 
 /// `slots_written` for a whole batch's writes, each noted by itself before.
-pub fn slots_out(base: u64, len: u64) {
+pub fn throw_slots_out(base: u64, len: u64) {
     if len == 0 || SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX {
         return;
     }

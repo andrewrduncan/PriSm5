@@ -22036,7 +22036,7 @@ impl Exec {
         // (What the batch writes throws slots out, whoever noted it: chunk table step 3.)
         if super::resident::slots_on() {
             for (a, n) in writes.iter() {
-                super::resident::slots_out(a, n);
+                super::resident::throw_slots_out(a, n);
             }
         }
         crate::cullread::note_submitted(seq, &writes);
