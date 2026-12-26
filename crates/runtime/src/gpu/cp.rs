@@ -533,8 +533,6 @@ struct RunCost {
 /// program, those without].
 static BY_PROGRAM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// The costs a run begins with: each command's draws at what one of its program's costs in other
-/// runs (`known`, cycles), NaN for a program not measured yet.
 /// The program addresses of a run's commands (`plan_scan`'s `progs`: the low address words,
 /// SPI_SHADER_PGM_LO, pixel and vertex in a graphics run's, compute in a compute run's; `LARGE`
 /// marked), with the high words `hi` (PGM_HI: pixel, vertex, compute) as they stand: for
@@ -555,6 +553,8 @@ fn a_runs_programs_are_its_commands_pixel_and_vertex_or_compute() {
     assert_eq!(c, [0xff_0000_0400 << 8, 0]);
 }
 
+/// The costs a run begins with: each command's draws at what one of its program's costs in other
+/// runs (`known`, cycles), NaN for a program not measured yet.
 fn costs_by_program(known: &HashMap<u64, f32>, progs: &[u64], draws: Option<&[u32]>) -> Vec<f32> {
     let one = |i: usize| draws.and_then(|d| d.get(i)).map_or(1, |&d| d.max(1)) as f32;
     progs.iter().enumerate().map(|(i, p)| known.get(p).map_or(f32::NAN, |&c| c * one(i))).collect()
