@@ -2763,6 +2763,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let (a, b, d) = (flush_in(tr, a, Native::FlushFma)?, flush_in(tr, b, Native::FlushFma)?, flush_in(tr, d, Native::FlushFma)?);
                     fma(tr, f, a, b, d)?
                 }
+                "v_mac_f32" if tr.mads_fused => {
+                    let (a, b, d) = (flush_in(tr, a, Native::FlushFma)?, flush_in(tr, b, Native::FlushFma)?, flush_in(tr, d, Native::FlushFma)?);
+                    fma(tr, f, a, b, d)?
+                }
                 "v_mac_f32" => {
                     let m = e(tr.b.f_mul(f, None, a, b))?;
                     e(tr.b.f_add(f, None, m, d))?
@@ -2779,7 +2783,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let b = fsrc(tr, ins, &v, 1)?;
             let k = tr.f(f32::from_bits(v.lit.unwrap_or(0)));
             let (x, y, z) = if name.ends_with("mk_f32") { (a, k, b) } else { (a, b, k) };
-            let r = if name.starts_with("v_fma") {
+            let r = if name.starts_with("v_fma") || tr.mads_fused {
+                let (x, y, z) = if name.starts_with("v_fma") { (x, y, z) } else { (flush_in(tr, x, Native::FlushFma)?, flush_in(tr, y, Native::FlushFma)?, flush_in(tr, z, Native::FlushFma)?) };
                 fma(tr, f, x, y, z)?
             } else {
                 let m = e(tr.b.f_mul(f, None, x, y))?;
@@ -2792,6 +2797,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let b = fsrc(tr, ins, &v, 1)?;
             let c = fsrc(tr, ins, &v, 2)?;
             let r = match name {
+                "v_mad_f32" if tr.mads_fused => {
+                    let (a, b, c) = (flush_in(tr, a, Native::FlushFma)?, flush_in(tr, b, Native::FlushFma)?, flush_in(tr, c, Native::FlushFma)?);
+                    fma(tr, f, a, b, c)?
+                }
                 "v_mad_f32" => {
                     let m = e(tr.b.f_mul(f, None, a, b))?;
                     e(tr.b.f_add(f, None, m, c))?
