@@ -8798,6 +8798,9 @@ fn audit_thread() {
     let mut last_note = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
+        if super::resident::slot_check_rests() {
+            continue;
+        }
         AUDIT[3].fetch_add(1, Ordering::Relaxed);
         // Suspects from the last round first, then a sample of trusted
         // pages, round-robin over the mirror's chunks.

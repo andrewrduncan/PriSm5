@@ -2007,7 +2007,7 @@ static SKIPPED_MARKS: AtomicU64 = AtomicU64::new(0);
 /// slot_pages` 1 whether a page of it is.
 #[inline]
 fn mib_out(base: u64, end: u64) -> bool {
-    mibs_marked(base, end) && (super::tune::slot_pages() != 1 || pages_marked(base, end))
+    mibs_marked(base, end) && (!super::tune::slots_by_page() || pages_marked(base, end))
 }
 
 #[inline]
@@ -2152,7 +2152,7 @@ pub fn slot_range(base: u64, size: u64) -> bool {
     }
     if ks[0] != 0 && (c0 == c1 || ks[1] == ks[0] + 1) {
         let n = tally(SL_REUSED);
-        if slot_check_on() && (n % 16 == 0 || super::tune::slot_check_all()) {
+        if slot_check_on() && !slot_check_rests() && (n % 16 == 0 || super::tune::slot_check_all()) {
             slot_check_note(base, end);
         }
         return true;
@@ -2216,6 +2216,12 @@ pub fn slot_check_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SLOT_CHECK").ok().as_deref() == Some("1"))
 }
 
+/// The comparing rests: a start that marks pages asks for it by `tune slot_pages` 3, so that turns
+/// at 0 and 1 are timed without it.
+pub fn slot_check_rests() -> bool {
+    slot_check_on() && marks_pages() && super::tune::slot_pages() != 3
+}
+
 static SLOT_CHECK: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Writes into held chunks over MiB not out (`unmarked_write`): in all, and those logged by
@@ -2237,7 +2243,7 @@ pub fn unmarked_write(base: u64, len: u64, site: &std::panic::Location<'static>)
             continue;
         }
         let mask = mib_mask(cb, base, end);
-        if OUT_MIB[c].load(Ordering::Acquire) & mask == mask && (super::tune::slot_pages() != 1 || all_pages_marked(c, base, end)) {
+        if OUT_MIB[c].load(Ordering::Acquire) & mask == mask && (!super::tune::slots_by_page() || all_pages_marked(c, base, end)) {
             continue;
         }
         UNMARKED.fetch_add(1, Ordering::Relaxed);

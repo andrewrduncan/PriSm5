@@ -1014,11 +1014,16 @@ pub mod tune {
     /// (`resident::slots_written`): 0, the whole MiB, for the session; 1, the 4 KiB pages written
     /// (a title's 8-byte labels lie between its constants and vertices: 397 writes took 969 MiB
     /// out in one, and what it read there was copied by every batch); 2, as 0, the batch-start
-    /// copies 1 would spare counted ('slot pages:' on the status line). Pages are marked only in a
-    /// start begun with it above 0; live among 0, 1 and 2 there, without effect elsewhere.
+    /// copies 1 would spare counted ('slot pages:' on the status line); 3, as 1, with `DS_SLOT_CHECK`'s
+    /// comparing, which rests at the others. Pages are marked only in a start begun with it above 0:
+    /// live there, without effect elsewhere.
     #[inline]
     pub fn slot_pages() -> u64 {
         get(SLOT_PAGES)
+    }
+    #[inline]
+    pub fn slots_by_page() -> bool {
+        matches!(slot_pages(), 1 | 3)
     }
     const SLOT_PAGES: usize = 286;
     const SLOT_CHECK_ALL: usize = 261;
