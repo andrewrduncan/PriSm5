@@ -376,6 +376,9 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     let coord = if cube {
         // A cube instruction gives face coordinates from 1 to 2 and slice * 8 + face. Any other reads
         // the faces as an array's layers: coordinates from 0 to 1, slice * 6 + face.
+        // (Clamped to the face, as a clamping sampler does. One that wraps or mirrors would stay in the
+        // face too, at another place; its S# is not known here. Filters cross to the next face at an
+        // edge, where a layer ends. Gathers and image_get_lod take the same coordinates.)
         let layers = idim != ImageDim::Cube;
         let (one, half_way) = (tr.f(1.0), tr.f(0.5));
         let at = |k: usize| cs.get(k).copied();
