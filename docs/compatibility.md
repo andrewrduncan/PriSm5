@@ -50,7 +50,7 @@ The screenshots are captures of PriSm5's own game window.
 | [Gran Turismo 7](#gran-turismo-7) ‡ | PPSA01317 | 01.710.000 | **In game** | 2026-12-26 | RX 9070 XT | 25 to 34, driving in Music Rally (RX 9070 XT) |
 | [SILENT HILL: The Short Message](#silent-hill-the-short-message) † | PPSA10112 | 01.000.001 | **In game** | 2026-12-23 | RX 9070 XT, Radeon 8060S | About 39, first room, with a setting still being tested; about 14 without it (RX 9070 XT) |
 | [Marvel's Spider-Man 2](#marvels-spider-man-2) † | PPSA08338 | 01.005.001 | **In game** | 2026-12-23 | RX 9070 XT | About 18, street (RX 9070 XT) |
-| [Resident Evil Requiem](#resident-evil-requiem) ‡ | PPSA31246 | not noted | **In game** | 2026-12-26 | M4 Max | About 11, city street (M4 Max) |
+| [Resident Evil Requiem](#resident-evil-requiem) ‡ | PPSA31246 | 01.310.000 | **In game** | 2026-12-26 | M4 Max | About 11, city street (M4 Max) |
 | [Call of Duty: Modern Warfare 4](#call-of-duty-modern-warfare-4) ‡ | PPSA01649 | 01.113.000 | **In game** | 2026-12-26 | Radeon 8060S, RX 9070 XT | About 8, start of the first mission, with test options on (Radeon 8060S) |
 | [Ghost of Yōtei](#ghost-of-yōtei) ‡ | PPSA26344 | 02.002.000 | **Menus** | 2026-12-26 | RX 9070 XT, Radeon 8060S | About 14, opening scenes (RX 9070 XT) |
 | [SAROS](#saros) † | PPSA07631 | 01.005.002 | **Menus** | 2026-12-23 | RX 9070 XT | 60, language screen (RX 9070 XT) |
@@ -187,7 +187,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** on the Mac, the opening's city street, in play. It is new here and has only just started to draw correctly.
 - **Frame rate:** about 11 fps in that street on the M4 Max (2026-12-26).
 - **Known problems:** a few coloured specks in the picture, and the hair and the wet ground do not match a PS5 yet.
-- **Linux and Windows:** not run yet. The shared part of the work is in `main`, and the first starts on Linux come next.
+- **Linux and Windows:** the first start on Linux (Radeon 8060S, 2026-12-26) ran through the first setup screens, with garbled letters. Gameplay has not been reached there. Windows has not been tried.
 - **Build:** `c609a9f4`.
 
 ### Call of Duty: Modern Warfare 4
