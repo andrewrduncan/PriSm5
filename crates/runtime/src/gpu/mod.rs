@@ -350,7 +350,7 @@ pub mod tune {
         Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
-        Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1152,8 +1152,9 @@ pub mod tune {
     const TESS: usize = 296;
 
     /// Draws with a geometry stage run its program joined with the front half's
-    /// (`shaders::fused_back_addr`), as a mesh stage. 0: the front half alone, as before. Read
-    /// once: images made for layered drawing and translated programs depend on it.
+    /// (`shaders::fused_back_addr`), as a mesh stage. 0 (Metal, which has not run it): the front
+    /// half alone, as on a device without mesh shaders. Read once: images made for layered drawing
+    /// and translated programs depend on it.
     pub fn gs_mesh() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| get(GS_MESH) != 0)
@@ -1768,7 +1769,7 @@ pub mod tune {
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
         assert_eq!((ALL[TESS].name, ALL[GS_MESH].name), ("tess", "gs_mesh"));
-        assert_eq!((ALL[TESS].default, ALL[GS_MESH].default), (if cfg!(gpu_metal) { 0 } else { 1 }, 0));
+        assert_eq!((ALL[TESS].default, ALL[GS_MESH].default), if cfg!(gpu_metal) { (0, 0) } else { (1, 1) });
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");

@@ -5984,15 +5984,14 @@ fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
 }
 
 /// Whether draws with VGT_SHADER_STAGES_EN `stages` run a geometry stage that is joined with its
-/// front half (`link_fused`): GS_EN set, and `tune gs_mesh` (default 0 until pictures and speed
-/// with it are compared).
+/// front half (`link_fused`): GS_EN set, and [`gs_mesh_on`].
 pub fn geometry_stage(stages: u32) -> bool {
     stages & 1 << 5 != 0 && gs_mesh_on()
 }
 
 /// `tune gs_mesh`, on a card with mesh shaders.
 pub fn gs_mesh_on() -> bool {
-    super::tune::gs_mesh() && crate::gpu::hal::caps().mesh_shader
+    super::tune::gs_mesh() && crate::gpu::hal::ready() && crate::gpu::hal::caps().mesh_shader
 }
 
 /// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
