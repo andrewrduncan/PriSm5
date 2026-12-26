@@ -1220,6 +1220,32 @@ pub fn mads_fused() -> bool {
     tr_set_says(tr_set::MADS_FUSED).unwrap_or(false)
 }
 
+/// [`mads_fused`]'s translations: [multiply-adds made fused, programs with at least one].
+static MADS_FUSED_COUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The twice-rounded multiply-adds in `code` (the ones [`mads_fused`] makes fused).
+fn mads_in(code: &[Inst]) -> u64 {
+    code.iter().filter(|i| matches!(i.name(), Some("v_mad_f32" | "v_mac_f32" | "v_madak_f32" | "v_madmk_f32"))).count() as u64
+}
+
+/// A program translated with its multiply-adds fused: counted in [`MADS_FUSED_COUNT`].
+fn note_mads_fused(code: &[Inst]) {
+    let n = mads_in(code);
+    if n > 0 {
+        MADS_FUSED_COUNT[0].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        MADS_FUSED_COUNT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// For the status: '    multiply-adds fused: N in M programs' (empty while none was).
+pub fn mads_fused_part() -> String {
+    let [n, m] = MADS_FUSED_COUNT.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if m == 0 {
+        return String::new();
+    }
+    format!("    multiply-adds fused (tr_set {}, a test, not exact): {n} in {m} programs\n", tr_set::MADS_FUSED)
+}
+
 /// Whether a program of this stage may have its multiply-adds fused under [`mads_fused`].
 pub fn mads_fused_here(stage: Stage, code: &[Inst]) -> bool {
     mads_fused() && match stage {
@@ -5802,7 +5828,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         next_page: None,
         rt_vsharp: None,
         rt_span: None,
-        mads_fused: mads_fused_here(spec.stage, code),
+        mads_fused: mads_fused_here(spec.stage, code) && {
+            note_mads_fused(code);
+            true
+        },
         counts: HashMap::default(),
         consts64: HashMap::default(),
     };
@@ -11698,6 +11727,14 @@ pub(crate) mod tests {
             let depth = crate::decode_program(&[0xf800_1881, 0, 0xbf81_0000]).unwrap();
             let color = crate::decode_program(&[0xf800_180f, 0, 0xbf81_0000]).unwrap();
             assert!(mads_fused_here(Stage::Compute, &code));
+            // (Counted by the guest instructions: the two of `code`, in one program.)
+            assert_eq!(mads_in(&code), 2);
+            let before = MADS_FUSED_COUNT.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            note_mads_fused(&code);
+            note_mads_fused(&depth);
+            let after = MADS_FUSED_COUNT.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(after[0] >= before[0] + 2 && after[1] >= before[1] + 1, "{before:?} {after:?}");
+            assert!(mads_fused_part().contains(" programs"));
             assert!(mads_fused_here(Stage::Fragment, &color));
             assert!(!mads_fused_here(Stage::Fragment, &depth), "a depth-writing pixel program");
             assert!(!mads_fused_here(Stage::Vertex, &code), "a vertex program");

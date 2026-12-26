@@ -33832,6 +33832,7 @@ pub fn status() -> String {
                 d[0], d[1] >> 20, d[2], d[3] >> 20, d[4], d[5] >> 20
             )
         }
+        + &rdna::translate::mads_fused_part()
         + &format!(
             "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy{}\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
             super::images::RETIRED[0].load(Ordering::Relaxed),
