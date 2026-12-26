@@ -42,6 +42,13 @@ pub fn map_alias_in(va: u64, n: u64, sec: Sec, off: u64, slot: u8) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    /// The unit write watching reports in: the host's page (16 KiB on Apple silicon).
+    const WATCH_PAGE: u64 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 0x4000 } else { 0x1000 };
+    /// The watched page an offset is in.
+    fn watched(offset: u64) -> u64 {
+        offset & !(WATCH_PAGE - 1)
+    }
+
     use super::*;
     use crate::platform::os::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE};
     // (These tests are of the host's calls themselves, Win32's semantics as Windows and the
@@ -124,13 +131,8 @@ mod tests {
             let r = GetWriteWatch(WRITE_WATCH_FLAG_RESET, base as _, m as usize, addrs.as_mut_ptr(), &mut count, &mut gran);
             assert_eq!(r, 0, "query of the first part: error {}", GetLastError());
             let got: Vec<u64> = addrs[..count].iter().map(|&a| a as u64 - base).collect();
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
-            {
-                assert_eq!(gran, 0x4000);
-                assert_eq!(got, vec![0, 0x4000], "host pages written in the first part");
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native")))]
-            assert_eq!(got, vec![0x1000, 0x5000], "pages written in the first part");
+            assert_eq!(u64::from(gran), WATCH_PAGE);
+            assert_eq!(got, [0x1000, 0x5000].map(watched), "pages written in the first part");
             // The second part on its own.
             let (mut count, mut gran) = (addrs.len(), 0u32);
             let r = GetWriteWatch(WRITE_WATCH_FLAG_RESET, (base + m) as _, m as usize, addrs.as_mut_ptr(), &mut count, &mut gran);
@@ -179,13 +181,8 @@ mod tests {
             let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 8];
             let (mut count, mut gran) = (addrs.len(), 0u32);
             assert_eq!(GetWriteWatch(1, (base + k) as _, k as usize, addrs.as_mut_ptr(), &mut count, &mut gran), 0, "query: error {}", GetLastError());
-            #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native"))]
-            {
-                assert_eq!(u64::from(gran), k);
-                assert_eq!((count, addrs[0] as u64), (1, base + k));
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64", feature = "metal-native")))]
-            assert_eq!((count, addrs[0] as u64), (1, base + k + 0x2000));
+            assert_eq!(u64::from(gran), WATCH_PAGE);
+            assert_eq!((count, addrs[0] as u64), (1, base + k + watched(0x2000)));
             // Unmapped: back to a placeholder, coalesced with its neighbour.
             assert!(VirtualFree((base + k) as _, k as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "release to a placeholder: error {}", GetLastError());
             assert!(VirtualFree(base as _, (2 * k) as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0, "coalesce: error {}", GetLastError());
@@ -241,7 +238,7 @@ mod tests {
             assert_eq!((take(base), take(base + w)), (vec![], vec![]), "marks after committing");
             std::ptr::write_volatile(::platform::guestspace::host(((a + 0x1000)) as u64) as *mut u32, 1);
             std::ptr::write_volatile(::platform::guestspace::host(((a + 0x5000)) as u64) as *mut u32, 2);
-            assert_eq!((take(base), take(base + w)), (vec![w - 0x3000], vec![0x1000]), "pages written");
+            assert_eq!((take(base), take(base + w)), (vec![watched(w - 0x3000)], vec![watched(0x1000)]), "pages written");
             let decommit = VirtualFree(a as _, n, MEM_DECOMMIT) != 0;
             let decommit_err = if decommit { 0 } else { GetLastError() };
             eprintln!("windowed_private_allocations: across two allocations commit {commit} (error {commit_err}), protect {protect} (error {protect_err}), decommit {decommit} (error {decommit_err})");

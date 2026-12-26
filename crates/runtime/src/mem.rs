@@ -2481,10 +2481,22 @@ pub fn reserve_guest_range() -> Result<(), String> {
     // that map guest memory, often alone in a child process, start it here.)
     #[cfg(test)]
     crate::hle::kernel::time::init();
+    // (One at a time: a run reserves once, from its main thread, tests from several.)
+    #[cfg(test)]
+    static ONE: Mutex<()> = Mutex::new(());
+    #[cfg(test)]
+    let _one = ONE.lock();
     // (Tried again for up to a second at the first allocation: `reserve_guest_range_early`.)
     reserve_guest_range_early();
     if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
         sim_low_va();
+        // (A run enters what the host held once its log exists, linux_main.rs; tests here, before
+        // they look for a free range: macOS holds MMAP_BASE itself.)
+        #[cfg(test)]
+        {
+            static HOLES: std::sync::Once = std::sync::Once::new();
+            HOLES.call_once(note_host_holes);
+        }
     } else {
         let err = last_error();
         // Find what occupies the range for a useful diagnostic: each region's kind and, for a
@@ -3188,8 +3200,9 @@ mod tests {
         crate::hle::kernel::time::init();
         reserve_guest_range().unwrap();
         assert!(crate::sections::on());
-        let a = MMAP_BASE;
         let mut st = MEM.lock();
+        // (Room for the mapping below that is too large for its section, too.)
+        let a = st.find_free(MMAP_BASE, ANON_SIZE + PAGE, PAGE, TITLE_END).unwrap();
         let physical = st.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
         let seq = st.observer_sequence();
         RECORDED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
@@ -3256,7 +3269,7 @@ mod tests {
         assert!(!st.has_unique_section_backing(a, PAGE));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn section_backing_index_matches_full_scan_after_mapping_edits() {
         const CHILD: &str = "PRISM5_SECTION_INDEX_CHILD";
@@ -3302,9 +3315,9 @@ mod tests {
         reserve_guest_range().unwrap();
         assert!(crate::sections::on());
         const PAGES: u64 = 32;
-        let start = MMAP_BASE;
-        let end = start + PAGES * PAGE;
         let mut st = MEM.lock();
+        let start = st.find_free(MMAP_BASE, PAGES * PAGE, PAGE, TITLE_END).unwrap();
+        let end = start + PAGES * PAGE;
         let mut physical: [u64; 8] =
             std::array::from_fn(|_| st.dmem_allocate(0, DMEM_SIZE, 4 * PAGE, PAGE, 3).unwrap());
         let mut rng = 0x8e67_2d4c_a491_58b7u64;

@@ -25,8 +25,8 @@ mod tests {
         reserve_guest_range().unwrap();
         let mut m = MEM.lock();
         let physical = m.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
-        let a = MMAP_BASE;
-        let b = MMAP_BASE + 0x10_0000;
+        let a = m.find_free(MMAP_BASE, 0x20_0000, PAGE, TITLE_END).unwrap();
+        let b = a + 0x10_0000;
         m.map(a, 3 * PAGE, VmaKind::Direct, 3, physical, 0, "test-a")
             .unwrap();
         assert!(m.has_unique_section_backing(a + PAGE - 4, 8));
@@ -99,7 +99,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         reserve_guest_range().unwrap();
         crate::platform::signals::ensure_installed().unwrap();
-        let at = MMAP_BASE + 0x1000000;
+        let at = MEM.lock().find_free(MMAP_BASE, PAGE, PAGE, TITLE_END).unwrap();
         sec::map_view(at, PAGE, Sec::Dmem, 0, PAGE_READWRITE).unwrap();
         unsafe {
             std::ptr::write_volatile(at as *mut u64, 0x12345678);

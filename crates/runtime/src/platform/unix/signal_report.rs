@@ -305,6 +305,7 @@ mod tests {
         for s in [b"".as_slice(), b"bad", b"ffffffffff0ffffff-ff r-xp 0"] { assert!(super::mapping(s).is_none()); }
     }
     #[test]
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), ignore = "about NVIDIA's Linux driver: its library is recognized in /proc/self/maps, and the stub is x86 code")]
     fn attributed_compiler_fault_persists_only_its_note() {
         const CHILD: &str = "PRISM5_COMPILER_FAULT_TEST";
         if let Some(path) = std::env::var_os(CHILD) {

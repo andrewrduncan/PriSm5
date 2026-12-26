@@ -603,6 +603,9 @@ pub fn register(r: &mut Registry) {
 mod tests {
     use super::*;
 
+    /// The tests share the title's one store of values, and count what lives in it.
+    static ALONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     /// A guest object's storage (a Value's 32 bytes covers the 8-byte kinds too).
     fn obj() -> u64 {
         Box::leak(Box::new([0u64; 4])).as_mut_ptr() as u64
@@ -619,6 +622,7 @@ mod tests {
     /// referValue by index (null past the end or off an array), Object::size.
     #[test]
     fn typed_ctor_get_value_refer_by_index_object_size() {
+        let _alone = ALONE.lock();
         unsafe {
             let t = obj();
             json_value_ctor_type(t, ty::OBJECT);
@@ -648,6 +652,7 @@ mod tests {
 
     #[test]
     fn guest_api_end_to_end() {
+        let _alone = ALONE.lock();
         unsafe {
             let base = with(|s| s.tree.live());
             let v = obj();

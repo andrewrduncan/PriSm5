@@ -143,9 +143,10 @@ mod run_claim_tests {
     /// parts of the same run, until the page is written again.
     #[test]
     fn claims_hold_across_chunks_for_later_parts_of_the_run() {
-        // (An address both layouts of the mirror hold, the small one in its second area.)
-        let edge = 0x10_4000_0000;
-        assert!(super::super::resident::holds(edge - 2 * PAGE) && super::super::resident::holds(edge + 2 * PAGE));
+        // (The last chunk border inside what the mirror holds, wherever this host has its span: in
+        // the small layout that is in the second area.)
+        let held = |e: &u64| super::super::resident::holds(e - 2 * PAGE) && super::super::resident::holds(e + 2 * PAGE);
+        let edge = (MIRROR_BASE..MIRROR_END).step_by(1 << CHUNK_SHIFT).skip(1).filter(held).last().expect("a chunk border in the mirror");
         let (a, b) = (edge - 2 * PAGE, edge + 2 * PAGE);
         let claim = |run, part| {
             let mut out = Vec::new();

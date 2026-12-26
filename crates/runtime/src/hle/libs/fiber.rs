@@ -853,15 +853,21 @@ pub fn register(r: &mut Registry) {
 mod linux_tests {
     use super::*;
 
+    /// Whether runtime code a fiber calls starts on the fiber's own stack and moves off it (x86).
+    /// Native arm64 runs it on the host's stacks throughout (`ds_call_on_stack` there).
+    const ON_FIBER: bool = cfg!(target_arch = "x86_64");
+
     guest! {
     unsafe extern "sysv64" fn entry(initial: u64, arg: u64) {
         assert_eq!(initial, 17);
         assert_eq!(arg, 23);
-        let fiber = on_fiber_stack().expect("on guest fiber");
+        let fiber = CURRENT.with(|c| c.get());
+        assert_ne!(fiber, 0, "on guest fiber");
+        assert_eq!(on_fiber_stack(), ON_FIBER.then_some(fiber));
         let answer = unsafe { on_host_stack(fiber, || {
             assert!(on_fiber_stack().is_none());
             let v = unsafe { guest_callback(|| {
-                assert!(on_fiber_stack().is_some());
+                assert_eq!(on_fiber_stack().is_some(), ON_FIBER);
                 42
             }) };
             v + 1
@@ -876,7 +882,8 @@ mod linux_tests {
 
     #[test]
     fn fiber_host_callback_and_resume_keep_stack_bounds() {
-        crate::platform::tls::set(0, 0);
+        // (The slot a run takes at its start: on macOS a key that must be made first.)
+        crate::platform::tls::set(crate::tls::init_slot().unwrap(), 0);
         let bounds = teb_bounds();
         let context = crate::platform::vm::Reservation::new_at(0, 64 << 10).unwrap();
         context.protect(0, 64 << 10, crate::platform::vm::READ | crate::platform::vm::WRITE).unwrap();

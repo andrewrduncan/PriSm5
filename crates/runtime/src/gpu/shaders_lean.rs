@@ -2145,10 +2145,12 @@ mod tests {
 
     fn map_memory() -> u64 {
         crate::mem::reserve_guest_range().unwrap();
-        let a = crate::mem::GUEST_BASE + 0x0310_0000;
         let len = 4 * crate::mem::PAGE;
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
-        crate::mem::MEM.lock().map(a, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lean chains test").unwrap();
+        let mut m = crate::mem::MEM.lock();
+        let a = m.find_free(crate::mem::MMAP_BASE, len, crate::mem::PAGE, crate::mem::TITLE_END).unwrap();
+        m.map(a, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lean chains test").unwrap();
+        drop(m);
         unsafe {
             for i in 0..70u64 {
                 *(::platform::guestspace::host(((a + 8 * i)) as u64) as *mut u64) = a + 0x1000 + 16 * i;

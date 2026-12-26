@@ -420,9 +420,13 @@ mod tests {
     #[test]
     fn a_job_writes_nothing_behind_its_output() {
         crate::mem::reserve_guest_range().unwrap();
-        for (n, block) in [256usize, 1024].into_iter().enumerate() {
-            let at = crate::mem::GUEST_BASE + 0x7_3000_0000 + n as u64 * 0x10_0000;
-            crate::mem::MEM.lock().map(at, 0x10_0000, crate::mem::VmaKind::Internal, 3, 0, 0, "reverb output test").unwrap();
+        for block in [256usize, 1024] {
+            let at = {
+                let mut m = crate::mem::MEM.lock();
+                let at = m.find_free(crate::mem::MMAP_BASE, 0x10_0000, crate::mem::PAGE, crate::mem::TITLE_END).unwrap();
+                m.map(at, 0x10_0000, crate::mem::VmaKind::Internal, 3, 0, 0, "reverb output test").unwrap();
+                at
+            };
             let bytes = 4 * block as u64;
             // (The structures, then the buffers, each on a page of its own.)
             let (conv, irs, out, pair, lists) = (at, at + 0x100, at + 0x200, at + 0x300, at + 0x400);

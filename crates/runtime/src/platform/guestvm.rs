@@ -59,7 +59,9 @@ mod tests {
         unsafe { *(::platform::guestspace::host(((base + K + 0x3008)) as u64) as *mut u8) = 1 };
         let mut out = [0u64; 4];
         assert_eq!(written(base + K, K, true, &mut out), Ok(1));
-        assert_eq!(out[0], base + K + 0x3000);
+        // (Reported by the host's page: 16 KiB on Apple silicon.)
+        let page = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 0x4000 } else { 0x1000 };
+        assert_eq!(out[0], base + K + (0x3000 & !(page - 1)));
         assert_eq!(written(base + K, K, false, &mut out), Ok(0), "reset by the first query");
         decommit(base + K, K).expect("decommitting");
         assert_eq!(query(base + K).map(|r| r.state), Some(MEM_RESERVE));

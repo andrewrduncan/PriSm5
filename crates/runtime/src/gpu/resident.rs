@@ -6591,7 +6591,7 @@ mod tests {
         crate::platform::signals::ensure_installed().unwrap();
         let _stack = crate::platform::signals::SignalStack::new().unwrap();
         init_linux_faults();
-        let a = commit_at(MIRROR_END - (16 << 20), PAGE).unwrap();
+        let a = commit_at(16 << 20, PAGE);
         let take = || { let mut out = Vec::new(); take_written(a, PAGE, &mut out).unwrap(); out };
         assert_eq!(take(), vec![a]);
         for value in 1..=2 {
@@ -6617,19 +6617,25 @@ mod tests {
         unsafe { VirtualFree(a as _, PAGE as usize, MEM_DECOMMIT) };
     }
 
-    /// Commits [want, want+n) inside the mirror's span: in the guest range,
-    /// which the first heap allocation reserved (tests too), or reserved
-    /// here when it was not. None when that fails (the test is skipped).
-    fn commit_at(want: u64, n: u64) -> Option<u64> {
-        let mut a = unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT, PAGE_READWRITE) } as u64;
-        if a == 0 {
-            a = unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
+    /// Commits `n` bytes inside the mirror's span: in the guest range, which the first heap
+    /// allocation reserved (tests too), or reserved here when it was not. At `MIRROR_END - below`,
+    /// or where that is taken (macOS's allocator holds parts of the span, others in each process)
+    /// as far below a 64 MiB border further down: tests with other `below` never meet.
+    fn commit_at(below: u64, n: u64) -> u64 {
+        let mut want = MIRROR_END - below;
+        while want >= MIRROR_BASE {
+            // (Reserved first, with room behind it as in the guest range: what follows is
+            // uncommitted, not free. Refused when the range is reserved already, or taken.)
+            let a = unsafe { VirtualAlloc(want as _, n.next_multiple_of(0x1_0000) as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
+            if (a == 0 || a == want) && unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT, PAGE_READWRITE) } as u64 == want {
+                return want;
+            }
+            if a != 0 {
+                unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
+            }
+            want -= 64 << 20;
         }
-        if a != want {
-            eprintln!("{want:#x}+{n:#x} could not be committed: test skipped");
-            return None;
-        }
-        Some(a)
+        panic!("no free memory for {n:#x} bytes in the mirror's span");
     }
 
     /// Arming, a simulated write fault and disarming, without the handler.
@@ -6641,7 +6647,7 @@ mod tests {
         let a = unsafe { VirtualAlloc(std::ptr::null(), n as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
         // Linux mmap(NULL) normally lives above the guest tracking table's span.
         #[cfg(unix)]
-        let a = commit_at(MIRROR_END - (8 << 20), n).expect("test memory inside the tracked guest span");
+        let a = commit_at(8 << 20, n);
         assert_ne!(a, 0);
         assert_eq!(arm(a + 10, 2 * PAGE), 3);
         assert_eq!(state(a), ST_ARMED | ST_VALID);
@@ -6681,12 +6687,12 @@ mod tests {
     /// Takes report pages written since their last take once: new pages,
     /// a write fault (simulated), a remap, a file read; uncommitted pages
     /// are skipped until committed (inside the mirror's span: file reads
-    /// count there with residency on; skipped when that address is taken).
+    /// count there with residency on).
     #[test]
     fn takes_report_writes() {
         ON.store(true, Ordering::Release);
         let n = 16 * PAGE;
-        let Some(a) = commit_at(MIRROR_END - (4 << 20), 8 * PAGE) else { return };
+        let a = commit_at(4 << 20, 8 * PAGE);
         let pages = |v: &[u64]| v.iter().map(|i| a + i * PAGE).collect::<Vec<_>>();
         let take = || {
             let mut out = Vec::new();
@@ -6743,12 +6749,12 @@ mod tests {
     }
 
     /// Claims, submission, and a write that cannot fault, on pages inside
-    /// the mirror's span (skipped when that address is taken).
+    /// the mirror's span.
     #[test]
     fn claim_submit_host_write() {
         ON.store(true, Ordering::Release);
         let n = 8 * PAGE;
-        let Some(a) = commit_at(MIRROR_END - (1 << 20), n) else { return };
+        let a = commit_at(1 << 20, n);
         let pages: Vec<u64> = (0..4).map(|i| a + i * PAGE).collect();
         assert_eq!(page(a), Page::Upload);
         assert_eq!(claim_pages(&pages), 4);
