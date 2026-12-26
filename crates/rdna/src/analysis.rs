@@ -810,7 +810,7 @@ pub struct Plan {
     pub errors: Vec<String>,
     /// Images only read that this run left unresolved, each with its line in `errors`
     /// (`heap_images`, once every run was tried).
-    unresolved_images: Vec<(usize, String)>,
+    pub unresolved_images: Vec<(usize, String)>,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
     pub notes: Vec<String>,
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
