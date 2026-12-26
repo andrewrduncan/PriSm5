@@ -84,8 +84,14 @@ pub fn stored_count() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
-/// Translations waiting for the `trcache-write` thread: (file, encoded).
-static QUEUE: Mutex<Vec<(PathBuf, Vec<u8>)>> = Mutex::new(Vec::new());
+/// Work waiting for the `trcache-write` thread.
+enum Job {
+    /// A translation: its file and its encoding (deflated there).
+    Entry(PathBuf, Vec<u8>),
+    /// A line added to the end of a text file of the store (`append`).
+    Line(PathBuf, String),
+}
+static QUEUE: Mutex<Vec<Job>> = Mutex::new(Vec::new());
 static QUEUED: Condvar = Condvar::new();
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
@@ -115,10 +121,46 @@ struct Ready {
     votes: [u32; ORDER_FILES.len()],
     changes: u32,
     /// `tune store_ahead`: files being decoded for a run's programs (`want`), those a load waits
-    /// for, and those decoded so (to count the ones taken).
+    /// for, and those decoded so, with when and their size: a budget of their own
+    /// (`WANT_BYTES`, not the read-ahead's `bytes`), and dropped when nobody took them for
+    /// `WANT_KEEP` (a program has up to `WANT_FILES` files decoded, one or two are taken).
     flight: std::collections::HashSet<String>,
     waiting: std::collections::HashSet<String>,
-    wanted: std::collections::HashSet<String>,
+    wanted: std::collections::HashMap<String, (std::time::Instant, usize)>,
+    wanted_bytes: usize,
+}
+
+/// `tune store_ahead`: the room for files decoded for a run's programs, and how long one waits
+/// to be taken.
+const WANT_BYTES: usize = 64 << 20;
+const WANT_KEEP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The wanted files decoded `WANT_KEEP` or longer before `now`, oldest first.
+fn expired(wanted: &std::collections::HashMap<String, (std::time::Instant, usize)>, now: std::time::Instant) -> Vec<String> {
+    let mut v: Vec<(std::time::Instant, &String)> = wanted.iter().filter(|(_, (t, _))| now.duration_since(*t) >= WANT_KEEP).map(|(n, (t, _))| (*t, n)).collect();
+    v.sort_unstable();
+    v.into_iter().map(|(_, n)| n.clone()).collect()
+}
+
+#[test]
+fn wanted_files_nobody_took_for_twenty_seconds_go_oldest_first() {
+    let t0 = std::time::Instant::now();
+    let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+    let w: std::collections::HashMap<String, (std::time::Instant, usize)> = [("b", at(5)), ("a", at(0)), ("c", at(30))].into_iter().map(|(n, t)| (n.to_string(), (t, 1))).collect();
+    assert_eq!(expired(&w, at(19)), Vec::<String>::new());
+    assert_eq!(expired(&w, at(25)), ["a", "b"]);
+    assert_eq!(expired(&w, at(60)), ["a", "b", "c"]);
+}
+
+/// Drops the files decoded for runs that nobody took within `WANT_KEEP` (counted).
+fn expire_wanted(r: &mut Ready) {
+    for n in expired(&r.wanted, std::time::Instant::now()) {
+        if let Some((_, size)) = r.wanted.remove(&n) {
+            r.map.remove(&n);
+            r.wanted_bytes = r.wanted_bytes.saturating_sub(size);
+            WANT_STATS[6].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The lists of loads kept in a store's directory: the last run's, and those of up to two
@@ -413,6 +455,8 @@ fn take_ahead(name: &str) -> Option<Output> {
         r.changes += 1;
         r.map.clear();
         r.bytes = 0;
+        r.wanted.clear();
+        r.wanted_bytes = 0;
         DECODED[3].store(r.lists[best].0.len() as u64, Ordering::Relaxed);
         DECODED[4].fetch_add(1, Ordering::Relaxed);
         TAKEN.notify_all();
@@ -420,17 +464,21 @@ fn take_ahead(name: &str) -> Option<Output> {
         return None;
     }
     let out = r.map.remove(name)?;
-    r.bytes = r.bytes.saturating_sub(out.spirv.len() * 4);
-    if r.wanted.remove(name) {
+    if let Some((_, size)) = r.wanted.remove(name) {
+        r.wanted_bytes = r.wanted_bytes.saturating_sub(size);
         WANT_STATS[3].fetch_add(1, Ordering::Relaxed);
+    } else {
+        r.bytes = r.bytes.saturating_sub(out.spirv.len() * 4);
     }
     TAKEN.notify_all();
     Some(out)
 }
 
 /// `tune store_ahead`: [programs asked for, programs with files in the store, files decoded for
-/// them, of those taken by a load, loads that waited for one being decoded, their wait ns].
-pub static WANT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// them, of those taken by a load, loads that waited for one being decoded, their wait ns, files
+/// dropped untaken after `WANT_KEEP`, addresses asked again after a mapping change, of those
+/// with other code there].
+pub static WANT_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// [loads decoded on the thread that needed them, their ns, loads taken decoded (waits included),
 /// their ns, re-analyses after a load (`shaders::translate_now`), their ns, `note_shapes` ns
 /// before every translation] (always counted: what a program loaded from the store costs, and
@@ -438,10 +486,13 @@ pub static WANT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub static LOAD_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The programs a run's chunks will meet, asked for at its start (`tune store_ahead`), and
-/// those asked before (by address: once a session).
+/// those asked before, by address: `mem::MAP_GEN` when asked and the code hash found there (0
+/// until a thread has hashed it). An address is asked again once the mappings have changed
+/// since (a title streaming other code to the same address); its files are looked for again
+/// only if the hash there is another.
 struct Want {
     addrs: std::collections::VecDeque<u64>,
-    asked: std::collections::HashSet<u64>,
+    asked: std::collections::HashMap<u64, (u64, u64)>,
 }
 static WANT: Mutex<Option<Want>> = Mutex::new(None);
 static WANTED: Condvar = Condvar::new();
@@ -467,14 +518,22 @@ pub fn want(addrs: impl IntoIterator<Item = u64>) {
     let mut g = WANT.lock();
     let first = g.is_none();
     let w = g.get_or_insert_with(|| Want { addrs: Default::default(), asked: Default::default() });
-    let mut n = 0;
+    let moves = crate::mem::MAP_GEN.load(Ordering::Acquire);
+    let (mut n, mut queued) = (0, false);
     let mut last = 0;
     for a in addrs {
-        if a != 0 && a != last && w.asked.insert(a) {
+        let before = std::mem::replace(&mut last, a);
+        if a != 0 && a != before {
+            match ask(&mut w.asked, a, moves) {
+                Ask::First => n += 1,
+                Ask::Again => {
+                    WANT_STATS[7].fetch_add(1, Ordering::Relaxed);
+                }
+                Ask::No => continue,
+            }
             w.addrs.push_back(a);
-            n += 1;
+            queued = true;
         }
-        last = a;
     }
     drop(g);
     if first {
@@ -482,10 +541,55 @@ pub fn want(addrs: impl IntoIterator<Item = u64>) {
             let _ = std::thread::Builder::new().name(format!("trcache-want-{t}")).spawn(want_thread);
         }
     }
-    if n > 0 {
-        WANT_STATS[0].fetch_add(n, Ordering::Relaxed);
+    WANT_STATS[0].fetch_add(n, Ordering::Relaxed);
+    if queued {
         WANTED.notify_all();
     }
+}
+
+/// What `want` does with an address met again.
+#[derive(Debug, PartialEq)]
+enum Ask {
+    /// Never asked: asked.
+    First,
+    /// Asked under other mappings (`mem::MAP_GEN`): asked again, the hash found kept.
+    Again,
+    /// Asked under these mappings.
+    No,
+}
+
+fn ask(asked: &mut std::collections::HashMap<u64, (u64, u64)>, a: u64, moves: u64) -> Ask {
+    match asked.entry(a) {
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert((moves, 0));
+            Ask::First
+        }
+        std::collections::hash_map::Entry::Occupied(mut o) if o.get().0 != moves => {
+            o.get_mut().0 = moves;
+            Ask::Again
+        }
+        _ => Ask::No,
+    }
+}
+
+/// An address asked again: whether the code hash `h` found there now is new (its files are then
+/// looked for), kept for the next time.
+fn hashed(e: &mut (u64, u64), h: u64) -> bool {
+    std::mem::replace(&mut e.1, h) != h
+}
+
+#[test]
+fn an_address_is_asked_again_once_the_mappings_change_and_looked_up_only_for_other_code() {
+    let mut m = std::collections::HashMap::new();
+    assert_eq!(ask(&mut m, 0x1000, 7), Ask::First);
+    assert_eq!(ask(&mut m, 0x1000, 7), Ask::No);
+    assert!(hashed(m.get_mut(&0x1000).unwrap(), 0xaa));
+    // (A mapping changed: asked again; the same code there needs nothing, other code does.)
+    assert_eq!(ask(&mut m, 0x1000, 8), Ask::Again);
+    assert!(!hashed(m.get_mut(&0x1000).unwrap(), 0xaa));
+    assert_eq!(ask(&mut m, 0x1000, 9), Ask::Again);
+    assert!(hashed(m.get_mut(&0x1000).unwrap(), 0xbb));
+    assert_eq!(ask(&mut m, 0x1000, 9), Ask::No);
 }
 
 fn want_thread() {
@@ -499,7 +603,21 @@ fn want_thread() {
                 WANTED.wait(&mut g);
             }
         };
+        // (A copy of the words read by a call that fails instead of faulting: an address unmapped
+        // by now, or while it is read, gives an error here, `shaders::code_copy`.)
         let Ok(h) = super::shaders::program_hash_uncached(a) else { continue };
+        // (Asked again after a mapping change: the same code there needs nothing more.)
+        {
+            let mut g = WANT.lock();
+            let Some(e) = g.as_mut().and_then(|w| w.asked.get_mut(&a)) else { continue };
+            let again = e.1 != 0;
+            if !hashed(e, h) {
+                continue;
+            }
+            if again {
+                WANT_STATS[8].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let names = files_of(h);
         if !names.is_empty() {
             WANT_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -585,8 +703,8 @@ pub fn load_split_line() -> String {
         String::new()
     } else {
         format!(
-            "; asked at a run's start: {} programs, {} with files, {} files decoded, {} of them taken; {} loads waited for one ({:.0} us each)",
-            w[0], w[1], w[2], w[3], w[4], each(w[4], w[5])
+            "; asked at a run's start: {} programs, {} with files, {} files decoded, {} of them taken, {} dropped untaken; {} loads waited for one ({:.0} us each); asked again after a mapping change {}, other code there {}",
+            w[0], w[1], w[2], w[3], w[6], w[4], each(w[4], w[5]), w[7], w[8]
         )
     };
     format!(
@@ -600,8 +718,9 @@ fn decode_wanted(name: String) {
     {
         let mut g = READY.lock();
         let Some(r) = g.as_mut() else { return };
-        // (Room: decoded files wait to be taken, past the read-ahead's budget by 64 MiB at most.)
-        if r.bytes >= (preload_mb() + 64) << 20 || r.used.contains(&name) || r.map.contains_key(&name) || !r.flight.insert(name.clone()) {
+        // (Room of their own: those nobody took for a while give theirs up first.)
+        expire_wanted(r);
+        if r.wanted_bytes >= WANT_BYTES || r.used.contains(&name) || r.map.contains_key(&name) || !r.flight.insert(name.clone()) {
             return;
         }
     }
@@ -616,8 +735,9 @@ fn decode_wanted(name: String) {
     if let Some(out) = out {
         // (One loaded meanwhile is not kept, unless a load waits for it.)
         if !r.used.contains(&name) || r.waiting.contains(&name) {
-            r.bytes += out.spirv.len() * 4;
-            r.wanted.insert(name.clone());
+            let size = out.spirv.len() * 4;
+            r.wanted_bytes += size;
+            r.wanted.insert(name.clone(), (std::time::Instant::now(), size));
             r.map.insert(name, out);
             WANT_STATS[2].fetch_add(1, Ordering::Relaxed);
         }
@@ -984,14 +1104,24 @@ pub fn written(plan_key: u64, spec_hash: u64) -> Option<bool> {
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
     let Some(p) = path(plan_key, spec_hash) else { return };
+    let bytes = encode(out, plan_key, spec_hash);
+    note_stored(plan_key, spec_hash);
+    queue(Job::Entry(p, bytes));
+}
+
+/// Adds `line` (with its newline) to the end of the store's text file `p`, on the
+/// `trcache-write` thread: a disk that stalls holds up no thread that draws (`holes::note`).
+pub fn append(p: PathBuf, line: String) {
+    queue(Job::Line(p, line));
+}
+
+fn queue(job: Job) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("trcache-write".into()).spawn(writer);
     });
-    let bytes = encode(out, plan_key, spec_hash);
-    note_stored(plan_key, spec_hash);
     PENDING.fetch_add(1, Ordering::Release);
-    QUEUE.lock().push((p, bytes));
+    QUEUE.lock().push(job);
     QUEUED.notify_one();
 }
 
@@ -1004,12 +1134,37 @@ fn writer() {
             }
             std::mem::take(&mut *q)
         };
-        for (p, bytes) in items {
-            let _ = write_entry(&p, &bytes);
-            PENDING.fetch_sub(1, Ordering::Release);
-            super::shaders::release_written();
+        for job in items {
+            match job {
+                Job::Entry(p, bytes) => {
+                    let _ = write_entry(&p, &bytes);
+                    PENDING.fetch_sub(1, Ordering::Release);
+                    super::shaders::release_written();
+                }
+                Job::Line(p, line) => {
+                    use std::io::Write;
+                    let _ = std::fs::OpenOptions::new().append(true).open(&p).and_then(|mut f| f.write_all(line.as_bytes()));
+                    PENDING.fetch_sub(1, Ordering::Release);
+                }
+            }
         }
     }
+}
+
+/// Lines handed to `append` reach the end of the file in order, written by the writer thread.
+#[test]
+fn appended_lines_reach_the_file_in_order_from_the_writer_thread() {
+    let p = std::env::temp_dir().join(format!("prism5-append-test-{}.lst", std::process::id()));
+    std::fs::write(&p, "first\n").unwrap();
+    append(p.clone(), "00000000000000aa 1\n".into());
+    append(p.clone(), "00000000000000bb 6\n".into());
+    let t = std::time::Instant::now();
+    while std::fs::read_to_string(&p).unwrap().lines().count() < 3 && t.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let text = std::fs::read_to_string(&p).unwrap();
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(text, "first\n00000000000000aa 1\n00000000000000bb 6\n");
 }
 
 fn write_entry(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
