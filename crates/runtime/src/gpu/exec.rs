@@ -435,6 +435,28 @@ pub static BLOCK_COPIES: AtomicU64 = AtomicU64::new(0);
 pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
 pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Stencil feeds (`tune stencil_feed`): [stencils fed from a colour view of their plane, feeds
+/// dropped by a stencil clear, refused for a sample count other than the view's texel bytes,
+/// colour writes at a stencil base not taken (size or format), not recorded (not the graphics
+/// queue, no buffer or kernel)].
+pub static STENCIL_FEEDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The status line of `tune relay_waits` ("" before any).
+fn relay_line() -> String {
+    match super::cp::relayed() {
+        0 => String::new(),
+        n => format!("    queues without a command of their own (`tune relay_waits`): {n} waits passed on a promise by {} queues\n", super::cp::relays()),
+    }
+}
+
+/// The status line of `tune stencil_feed` ("" before any).
+fn stencil_feed_line() -> String {
+    let v: Vec<u64> = STENCIL_FEEDS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    stencils fed from colour views of their plane (`tune stencil_feed`): {} fed, {} dropped by a clear, {} refused (sample count), {} writes not taken (size, format), {} not recorded\n", v[0], v[1], v[2], v[3], v[4])
+}
 /// Storage images bound one view per mip level (image_store_mip /
 /// image_load_mip programs).
 pub static MIP_VIEW_BINDINGS: AtomicU64 = AtomicU64::new(0);
@@ -1236,6 +1258,13 @@ impl OpenGen {
             // (Seen by `no_batch_names_images` before the first lookup after it.)
             std::sync::atomic::fence(Ordering::SeqCst);
         }
+        self.mark();
+    }
+
+    /// This thread's `PUBLISHED` as the number stands now (the executor records on this thread).
+    fn mark(&self) {
+        let v = if self.shared.load(Ordering::Relaxed) == u64::MAX { 1 } else { 2 };
+        PUBLISHED.with(|c| c.set(v));
     }
 
     /// A draw or dispatch begins, before its first lookup: what `work_ends` takes back (one inside
@@ -1249,6 +1278,7 @@ impl OpenGen {
                 std::sync::atomic::fence(Ordering::SeqCst);
             }
         }
+        self.mark();
         outer
     }
 
@@ -1263,7 +1293,50 @@ impl OpenGen {
     /// No batch is left unsubmitted: only the work under way names anything.
     fn none_left(&self) {
         self.shared.store(self.work, Ordering::SeqCst);
+        self.mark();
     }
+}
+
+thread_local! {
+    /// The number of the executor recording on this thread (`OpenGen`): 0 none records here, 1
+    /// nothing published (an image looked up now can be destroyed before anything names it), 2
+    /// published.
+    static PUBLISHED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Views and images handed out for recording while this thread's executor had nothing published
+/// (`handed_out`): all, and by the first sites that did.
+static UNPUBLISHED: AtomicU64 = AtomicU64::new(0);
+static UNPUBLISHED_AT: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// A view or an image of the cache handed out for recording at `site`: counted when the executor
+/// recording on this thread has nothing published (`OpenGen`; must stay 0, any other count names
+/// a place that looks up before its number is out). Threads without an executor aren't counted.
+pub(crate) fn handed_out(site: &'static str) {
+    if PUBLISHED.with(|c| c.get()) != 1 {
+        return;
+    }
+    UNPUBLISHED.fetch_add(1, Ordering::Relaxed);
+    let mut g = UNPUBLISHED_AT.lock();
+    if let Some(e) = g.iter_mut().find(|e| e.0 == site) {
+        e.1 += 1;
+    } else if g.len() < 8 {
+        crate::info!("gpu: {site} handed out a view or image with nothing published (OpenGen): it could be destroyed before the batch names it");
+        g.push((site, 1));
+    }
+}
+
+/// The status line's count of `handed_out`.
+pub fn unpublished_line() -> String {
+    let n = UNPUBLISHED.load(Ordering::Relaxed);
+    let at = UNPUBLISHED_AT.lock().iter().map(|(s, n)| format!("{s} {n}")).collect::<Vec<_>>().join(", ");
+    format!("    handed out with nothing published: {n}{}\n", if at.is_empty() { String::new() } else { format!(" ({at})") })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called at the start of `resolve_pending_clears` (the test of its guard).
+    static CLEAR_PROBE: std::cell::Cell<Option<fn(&Exec)>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a pass over a grave judges its entries by, taken before the grave's lock: an entry may
@@ -4781,6 +4854,16 @@ fn an_image_moves_only_while_no_batch_can_name_it() {
     assert!(images_free(u64::MAX, true, 9, 9));
 }
 
+/// Runs `f` as if an executor had a batch open.
+#[cfg(test)]
+pub(crate) fn with_a_batch_open(f: impl FnOnce()) {
+    let open = std::sync::Arc::new(AtomicU64::new(0));
+    EXEC_GENS.lock().push(open.clone());
+    assert!(!no_batch_open());
+    f();
+    EXEC_GENS.lock().retain(|g| !std::sync::Arc::ptr_eq(g, &open));
+}
+
 /// SPAN_GEN when the oldest batch not yet submitted began, of every executor (u64::MAX: none).
 fn oldest_open_gen() -> u64 {
     EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX)
@@ -6450,28 +6533,31 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
 }
 
 /// What differs between a spec made ahead and the one of execution
-/// (`DS_COMPILE_TRACE`).
+/// (`DS_COMPILE_TRACE`, `translate stats`). Every field of `Spec` is named here: a field added
+/// to it fails to compile until it is (until 2026-12-25 a fixed list missed 21 fields, and a
+/// difference in any of them read "code_base only").
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
     let mut d: Vec<String> = Vec::new();
+    let rdna::translate::Spec { stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, resources, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh } = a;
     macro_rules! fields {
         ($($f:ident),*) => {
-            $(if a.$f != b.$f {
-                d.push(format!("{} {:?} -> {:?}", stringify!($f), a.$f, b.$f));
+            $(if *$f != b.$f {
+                d.push(format!("{} {:?} -> {:?}", stringify!($f), $f, b.$f));
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, wave64, wave_sg64, partial, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, reg_vars, lane_guards, mip_views, lod_stats, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, sg_waves, sg_appends, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, sgpr_ubo, bvh_hw);
-    if a.resources.len() != b.resources.len() {
-        d.push(format!("resources {:?} -> {:?}", a.resources, b.resources));
+    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh);
+    if resources.len() != b.resources.len() {
+        d.push(format!("resources {:?} -> {:?}", resources, b.resources));
     } else {
-        for (i, (x, y)) in a.resources.iter().zip(&b.resources).enumerate() {
+        for (i, (x, y)) in resources.iter().zip(&b.resources).enumerate() {
             if x != y {
                 d.push(format!("resource {i} {x:?} -> {y:?}"));
             }
         }
     }
     if d.is_empty() {
-        d.push(if a == b { "specs equal".to_string() } else { "code_base only".to_string() });
+        d.push("specs equal".to_string());
     }
     d.join(", ")
 }
@@ -8850,6 +8936,22 @@ pub fn reset_locked_binds() {
     }
 }
 
+/// `DS_IMAGE_HOLDS`: stages bound under the image cache's lock a flip by cause, and storage
+/// binds with their repeats (`images::STORE_BINDS`), on the status line.
+pub fn bind_census_line() -> String {
+    if !super::images::holds_on() {
+        return String::new();
+    }
+    let flips = super::FRAMES.load(Ordering::Relaxed).max(1) as f64;
+    let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed) as f64 / flips);
+    let st = super::images::STORE_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!(
+        "    stages bound under the image lock a flip (DS_IMAGE_HOLDS): sampled view {:.0}, null view {:.0}, sampler {:.0}, texture table {:.0}, storage image {:.0}, cube faces {:.0}, image array {:.0}, floor {:.0}; storage binds {} ({:.0} a flip), repeats of the last at their address {} ({:.0} %)\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        st[0], st[0] as f64 / flips, st[1], st[1] as f64 * 100.0 / st[0].max(1) as f64
+    )
+}
+
 /// The census of `LOCKED_BINDS`, for the status.
 pub fn locked_binds_line() -> String {
     let v = LOCKED_BINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -9855,6 +9957,19 @@ static DEPTH_COPY_BUF: std::sync::OnceLock<Option<(hal::Buffer, u64)>> = std::sy
 /// records them: parallel workers stop for them).
 fn depth_copy_buffer() -> Option<(hal::Buffer, u64)> {
     *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer_addressed(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE).ok().map(|(b, _, va)| (b, va)))
+}
+
+/// The pipeline of `rdna::kernels::stencil_pick` (`Exec::feed_stencil`).
+fn stencil_pick_pipe() -> Result<&'static super::images::DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<super::images::DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let layout = hal::create_pipeline_layout(None, &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::STENCIL_PICK_PC_WORDS }]).map_err(|e| format!("stencil pick {e}"))?;
+        let code = rdna::kernels::stencil_pick();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("stencil pick {e}"))?;
+        Ok(super::images::DetilePipe { pipeline, layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 /// The pipeline of `rdna::kernels::depth16_convert`.
@@ -11448,10 +11563,11 @@ mod unseen_tests {
             let f = functions.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("{name} is gone"));
             assert!(lists(&f.1), "{name} does not list its range");
         }
-        // (`tap_cs`: a diagnosis's own buffer; `copy_depth_planes`: a staging buffer of ours.)
+        // (`tap_cs`: a diagnosis's own buffer; `feed_stencil`, `copy_depth_planes`: a staging buffer
+        // of ours.)
         let copy = concat!(".copy_image_", "to_buffer(");
         let from_images: Vec<&str> = functions.iter().filter(|f| f.1.contains(copy)).map(|f| f.0).collect();
-        assert_eq!(from_images, ["tap_cs", "linear_write_back", "copy_depth_planes"]);
+        assert_eq!(from_images, ["tap_cs", "linear_write_back", "feed_stencil", "copy_depth_planes"]);
     }
 
     /// A clamp is freed only when every kind its batch had is.
@@ -12737,9 +12853,35 @@ mod float_modes_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, gpu_vulkan))]
 mod span_lookup_tests {
     use super::*;
+
+    /// A fast clear resolved outside any draw (`Cp::par_plan`) by an executor with no batch open
+    /// looks its images up with the executor's number published (`OpenGen`): an image buried
+    /// meanwhile is not destroyed before the pass that names it is submitted. Without the guard
+    /// in `resolve_fast_clears` nothing was published until `begin`. And the number is given
+    /// back after, with nothing recorded.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_fast_clear_resolved_outside_a_draw_looks_up_with_its_number_out() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        thread_local! {
+            static SEEN: std::cell::Cell<Option<(bool, u8)>> = const { std::cell::Cell::new(None) };
+        }
+        let mut exec = super::Exec::new("clear-guard").unwrap();
+        assert_eq!(exec.open_gen.shared.load(Ordering::SeqCst), u64::MAX, "a new executor has nothing open");
+        CLEAR_PROBE.with(|c| c.set(Some(|e: &Exec| SEEN.with(|s| s.set(Some((e.open_gen.shared.load(Ordering::SeqCst) != u64::MAX, PUBLISHED.with(|p| p.get()))))))));
+        exec.resolve_fast_clears(&[]);
+        CLEAR_PROBE.with(|c| c.set(None));
+        assert_eq!(SEEN.with(|s| s.get()), Some((true, 2)), "published when it looked up (and this thread's mark says so)");
+        assert_eq!(exec.open_gen.shared.load(Ordering::SeqCst), u64::MAX, "given back: nothing recorded, nothing open");
+        // (The net: a view handed out now, with nothing published, is counted.)
+        let before = UNPUBLISHED.load(Ordering::Relaxed);
+        handed_out("test");
+        assert_eq!(UNPUBLISHED.load(Ordering::Relaxed), before + 1);
+    }
 
     /// Two mappings side by side that go on in the direct memory are one piece of one import. A
     /// change of either drops that import, wherever in it the changed one lies: the card must not
@@ -12889,6 +13031,94 @@ mod span_lookup_tests {
         assert_ne!(super::super::holes::at(code), 0, "the hole was never noted");
         reads("through the page table");
         for a in [table, behind, code, out] {
+            MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
+    /// Two chunks of a parallel run read the same page: the first uploads it, the second leaves it to
+    /// that upload. The first is dropped at its turn: without `Exec::upload_dropped` the second reads
+    /// what the mirror held before; with it, the title's words. A page current by then is left as it is.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_page_left_to_a_dropped_chunk_is_uploaded_before_the_next() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        // (As a title's start does: front end 2 and its mirror with it.)
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, 3 * len, PAGE, 3).unwrap();
+        let at = crate::mem::MMAP_BASE + 0xD000_0000;
+        let (code, out, table) = (at, at + 0x1000_0000, at + 0x2000_0000);
+        for (k, a) in [code, out, table].into_iter().enumerate() {
+            MEM.lock().map(a, len, VmaKind::Direct, prot, phys + k as u64 * len, 0, "dropped chunk test").unwrap();
+        }
+        let (table_w, out_w) = (table as *mut u32, out as *mut u32);
+        // s_buffer_load_dword s8, s[0:3], 0; s_waitcnt 0; v_mov_b32 v1, s8;
+        // buffer_store_dword v1, off, s[4:7], 0; s_endpgm
+        for (k, w) in [0xF420_0200u32, 0xFA00_0000, 0xBF8C_0000, 0x7E02_0208, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+            unsafe { (code as *mut u32).add(k).write_volatile(w) };
+        }
+        let mut cp = super::super::cp::Cp::new("dropped-chunk", true);
+        let raw = |a: u64| [a as u32, (a >> 32) as u32, len as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        for (k, v) in raw(table).into_iter().chain(raw(out)).enumerate() {
+            cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+        }
+        let write = |v: u32| unsafe { table_w.write_volatile(v) };
+        let stored = || unsafe { out_w.read_volatile() };
+        let mut main = super::Exec::new("dropped-main").unwrap();
+        assert!(super::super::fe2::on() && super::super::resident::holds(table), "front end 2 off, or the page outside the mirror");
+        // Until the pipeline is made; the mirror holds this word then.
+        write(0x0D);
+        let t0 = std::time::Instant::now();
+        while stored() != 0x0D {
+            assert!(t0.elapsed().as_secs() < 20, "never stored: {:#x}", stored());
+            main.begin();
+            main.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+            main.submit_for("dropped chunk test");
+            main.wait_own();
+        }
+        let mut workers = ["dropped-w1", "dropped-w2"].map(|n| {
+            let mut e = super::Exec::new(n).unwrap();
+            e.set_deferred();
+            e.set_par_worker();
+            e
+        });
+        for (round, cured) in [false, true].into_iter().enumerate() {
+            let (old, new) = (stored(), 0xA0 + round as u32);
+            write(new);
+            super::super::precache::end_scope(1);
+            for (k, e) in workers.iter_mut().enumerate() {
+                e.fe2_run = (0x7_0000 + round as u64, k as u32 + 1);
+                e.begin();
+                e.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+                assert!(!e.stopped, "chunk {} stopped: {}", k + 1, e.stop_why);
+                e.close();
+                e.fe2_run = (0, 0);
+            }
+            let has = |e: &super::Exec| e.closed_uploads().iter().any(|&(a, b)| a <= table && table < b);
+            assert!(has(&workers[0]) && !has(&workers[1]), "the second chunk leaves the page to the first");
+            let up = workers[0].closed_uploads();
+            workers[0].discard_closed();
+            if cured {
+                assert!(main.upload_dropped(&up));
+                assert!(super::super::fe2::page_valid(table), "still lacking");
+                let n = super::DROPPED_UP[1].load(Ordering::Relaxed);
+                assert!(main.upload_dropped(&up));
+                assert_eq!(super::DROPPED_UP[1].load(Ordering::Relaxed), n, "a current page uploaded again");
+            }
+            assert!(workers[1].submit_closed().is_some());
+            workers[1].wait_own();
+            assert_eq!(stored(), if cured { new } else { old }, "round {round}");
+        }
+        for a in [code, out, table] {
             MEM.lock().unmap_range(a, a + len);
         }
     }
@@ -14919,8 +15149,13 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 }
 
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
-/// 80 -> 1110, C0 -> 1111, RGBA; 10 and 20 -> the CLEAR_WORD registers; FF:
-/// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c.
+/// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
+/// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c and ac_descriptors.h.
+/// 10 is not a register clear there: GFX9_DCC_CLEAR_SINGLE, each block's colour its first texel
+/// (radv_meta_clear.c `radv_clear_dcc_comp_to_single`; radeonsi never uses it on gfx10). It is
+/// still taken from the registers here, which radv also sets to that colour, until a target's
+/// case is known: `single_register_check` counts where a recognised pass's colour differs; for
+/// textures `tune single_clears` takes the pass's colour (`Images::single_colour`).
 fn dcc_clear_color(code: u32, format: hal::Format, words: [u32; 2]) -> Result<Option<hal::ClearColor>, String> {
     let f = |v: [f32; 4]| Some(hal::ClearColor::Float(v));
     match code {
@@ -15682,6 +15917,10 @@ pub struct HeldChunk {
     pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     pub over: HashSet<super::images::ImageKey>,
     pub fills: Vec<super::images::HeldFill>,
+    /// Its single-colour clears (`images::HeldSingles`).
+    pub singles: super::images::HeldSingles,
+    /// Its recognised single-colour passes nothing wrote over since (`tune single_clears` 3).
+    pub later: Vec<super::images::SingleLater>,
     /// The metadata its commands' textures and targets name.
     pub metas: HashSet<u64>,
     /// Front end 2: the ranges its checks placed, the pages its batches upload, the oldest
@@ -15713,6 +15952,9 @@ pub static PAST_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Stretches past label waits whose stale pages were uploaded before them (`Exec::past_repair`):
 /// [stretches, runs, pages].
 pub static PAST_REPAIRS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Chunks dropped at their turn (`Exec::upload_dropped`): [with uploads, with pages still lacking
+/// then, those pages].
+pub static DROPPED_UP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Hot pages of small bindings a stretch past a label wait uploaded as
 /// they are when it runs (`fe2::hot_pages`): [runs, pages].
 pub static PAST_HOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -15792,6 +16034,138 @@ pub(super) fn stamp_worth(work: Option<u64>, big: u64) -> bool {
 /// Zero fills stored into guest memory in part (`tune fill_partial`):
 /// [fills, bytes left out under GPU-written images, bytes stored].
 pub static FILL_PARTIAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A single-colour fast clear's pass seen (`verify::block_origin_fill`): the range it stores into,
+/// its element and the program.
+struct BlockPass {
+    base: u64,
+    bytes: u64,
+    element: Vec<u8>,
+    program: u64,
+}
+
+static BLOCK_PASSES: Mutex<Vec<BlockPass>> = Mutex::new(Vec::new());
+/// Their bases, looked at without the lock (0: none).
+static BLOCK_PASS_BASES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Whether a recognised pass stored at `base` (at most 16 loads; one before the first pass).
+fn block_pass_at(base: u64) -> bool {
+    BLOCK_PASS_BASES.iter().map(|b| b.load(Ordering::Relaxed)).take_while(|&b| b != 0).any(|b| b == base)
+}
+
+/// Notes a block-origin pass (diagnosis: once per program and range, logged).
+fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec<u8>) {
+    let mut g = BLOCK_PASSES.lock();
+    let at = g.iter().position(|b| b.base == base);
+    let new = match at {
+        Some(i) => {
+            let new = g[i].program != program || g[i].bytes != bytes;
+            g[i] = BlockPass { base, bytes, element: element.clone(), program };
+            new
+        }
+        None => {
+            // (Full: the longest there goes; its image's reload is then as before.)
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let i = NEXT.fetch_add(1, Ordering::Relaxed) as usize % BLOCK_PASS_BASES.len();
+            BLOCK_PASS_BASES[i].store(base, Ordering::Relaxed);
+            let b = BlockPass { base, bytes, element: element.clone(), program };
+            if i < g.len() {
+                g[i] = b;
+            } else {
+                g.push(b);
+            }
+            true
+        }
+    };
+    drop(g);
+    if new {
+        crate::info!("gpu[{name}]: block-origin pass cs {program:#x}: element {element:02x?} at the start of every {}-byte block of {base:#x}+{bytes:#x} (flip {})", verify::DCC_BLOCK_BYTES, super::FRAMES.load(Ordering::Relaxed));
+    }
+}
+
+/// Target clears by key 0x10 against a recognised pass's colour: [same, differ, no pass for the
+/// target] (`single_register_check`).
+static SINGLE_OTHER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Single-colour clears refused, by reason (`single_clear_pass`).
+static SINGLE_REFUSED: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// (base, metadata) of T#s looked at by `note_single_reads`, with the flip of the look.
+    static SINGLE_LOOKED: std::cell::RefCell<HashMap<(u64, u64), u64>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Learns the images read with DCC keys all of the single-colour code (`Images::learn_single`),
+/// once a flip per image and keys (`tune single_clears` 1 and 2).
+fn note_single_reads(textures: &[((u64, u64), super::desc::Tsharp)]) {
+    if super::tune::single_clears() == 0 {
+        return;
+    }
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    for (_, t) in textures {
+        // (Only where a pass stored: any other image's keys change nothing here.)
+        if !block_pass_at(t.base) {
+            continue;
+        }
+        let Some(meta) = t.metadata() else { continue };
+        let fresh = SINGLE_LOOKED.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= 4096 {
+                m.clear();
+            }
+            m.insert((t.base, meta), flip) != Some(flip)
+        });
+        if fresh {
+            super::images::with(|im| im.learn_single(t));
+        }
+    }
+}
+
+/// A target's fast clear by key 0x10 (its colour from the registers, `dcc_clear_color`) against
+/// the colour a recognised pass stored at its block origins, where one did: counted, and named
+/// once per image where they differ.
+fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
+    let element = BLOCK_PASSES.lock().iter().find(|b| b.base == k.base).map(|b| b.element.clone());
+    let Some(element) = element else {
+        SINGLE_OTHER[2].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let pass = super::images::single_texel(&element, super::images::texel_bytes(k.format)).and_then(|t| super::images::clear_word_color(k.format, t));
+    let regs = super::images::clear_word_color(k.format, words);
+    let same = format!("{pass:?}") == format!("{regs:?}");
+    SINGLE_OTHER[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    if !same {
+        static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut s = SEEN.lock();
+        if s.len() < 16 && !s.contains(&k.base) {
+            s.push(k.base);
+            drop(s);
+            crate::info!("gpu: target {:#x} {}x{} {:?} cleared by DCC key 0x10 to the registers' {regs:?}; its block origins hold {pass:?} (element {element:02x?})", k.base, k.width, k.height, k.format);
+        }
+    }
+}
+
+/// Counts a single-colour clear refused.
+fn note_single_refused(why: &'static str) {
+    super::images::SINGLE_ROADS[2].fetch_add(1, Ordering::Relaxed);
+    let mut g = SINGLE_REFUSED.lock();
+    match g.iter_mut().find(|x| x.0 == why) {
+        Some(x) => x.1 += 1,
+        None => g.push((why, 1)),
+    }
+}
+
+/// The status line of `tune single_clears` ("" before any).
+fn single_clears_line() -> String {
+    let r: Vec<u64> = super::images::SINGLE_ROADS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let o: Vec<u64> = SINGLE_OTHER.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if r.iter().chain(o.iter()).all(|&x| x == 0) {
+        return String::new();
+    }
+    format!(
+        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
+        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2]
+    )
+}
 
 /// The status line of `tune fill_partial` ("" before any).
 fn fill_partial_line() -> String {
@@ -15905,9 +16279,9 @@ fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
         (OP_MERGES, "shadow merges"),
         (OP_SHADOWS_IN, "shadow copies in"),
         (OP_TIMESTAMPS, "timestamps"),
+        (OP_FILLS, "buffer fills"),
         (OP_CP_WRITES_WAITED, "CP writes waited"),
         (OP_CP_WRITES, "CP writes"),
-        (OP_FILLS, "buffer fills"),
         (OP_FAST_CLEARS, "fast clears"),
         (OP_WRITE_BACK_BYTES, "home write-backs"),
         (OP_PASS_ENDS, "rendering ends"),
@@ -18815,6 +19189,11 @@ pub struct Exec {
     held_over: HashSet<super::images::ImageKey>,
     /// Its fills of blocks no image was known to have as metadata.
     held_fills: Vec<super::images::HeldFill>,
+    /// Images its stretch cleared whole by a single-colour clear (`images::HeldSingles`).
+    held_singles: super::images::HeldSingles,
+    /// The held stretch's recognised passes kept for their images' reloads (`tune single_clears`
+    /// 3), to be handed over at its commit; one written over in the stretch goes.
+    held_later: Vec<super::images::SingleLater>,
     /// The metadata its commands' textures and targets name (`metas_filled`).
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
@@ -20705,6 +21084,8 @@ impl Exec {
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
                 held_fills: Vec::new(),
+                held_singles: Default::default(),
+                held_later: Vec::new(),
                 held_metas: HashSet::new(),
                 clear_bufs: Vec::new(),
                 reload_bufs: Default::default(),
@@ -21609,6 +21990,8 @@ impl Exec {
         if let Some(w) = &self.par_writes {
             w.lock().extend(&self.pending);
         }
+        // (Texture uploads handed to the helpers are committed first: `images::handed_wait`.)
+        super::images::handed_wait();
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
         let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, native_handoff_tracks(&self.pending), move |seq| {
@@ -21647,6 +22030,9 @@ impl Exec {
         self.slots[i].seq = seq;
         // (Its blocks of the batch-start copies' supply go back once this batch is done.)
         super::copysupply::retire(self.slots[i].on_c, seq, &mut self.slots[i].pre_blocks);
+        // (Closed batches left would name images with no number out: none here, `held_commit`
+        // submits them in one go.)
+        debug_assert!(self.closed.is_empty(), "submit_for with closed batches left");
         self.open_gen.none_left();
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
@@ -21832,6 +22218,13 @@ impl Exec {
     /// recorded, else the batch keeps it).
     pub(super) fn home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(hal::Buffer, u64, u64, Option<std::sync::Arc<super::homes::HomeBuf>>)> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
+        // (What the mirror's pages it places are for: `resident::kinds_line`.)
+        let _kind = super::resident::PlaceKind::new(match kind {
+            HomeUse::Index => super::resident::place::INDEX,
+            _ if written => super::resident::place::WRITTEN,
+            HomeUse::Unbounded => super::resident::place::POINTER,
+            HomeUse::Sized => super::resident::place::SHADER_READ,
+        });
         if size == 0 {
             return None;
         }
@@ -22028,6 +22421,73 @@ impl Exec {
         });
     }
 
+    /// A recognised block-origin pass's writes (`verify::block_origin_fill`) over an image read with
+    /// single-colour keys: cleared to its element instead of reloaded (`tune single_clears`).
+    fn single_clear_pass(&mut self, base: u64, bytes: u64, element: &[u8]) {
+        let mode = super::tune::single_clears();
+        if mode == 0 {
+            return;
+        }
+        let r = if mode == 3 {
+            let since = super::precache::watch(base, bytes);
+            // (Its own writes are noted: what is noted from here on takes it out again.)
+            if self.held {
+                let fills = &self.held_fills;
+                super::images::with(|im| im.single_colour_held(base, bytes, element, fills)).map(|(key, c)| {
+                    self.held_later.retain(|l| l.key != key);
+                    self.held_later.push(super::images::SingleLater { key, base, bytes, element: element.to_vec(), since });
+                    format!("{c:?} (held, kept at its commit)")
+                })
+            } else {
+                super::images::with(|im| im.keep_single(base, bytes, element, since)).map(|c| format!("{c:?}"))
+            }
+        } else if self.held {
+            // (Recorded in the stretch, settled at its commit: `images::HeldSingles`. The keys'
+            // address goes into the stretch's metadata, so a chunk of a held run whose earlier
+            // sibling filled them is dropped: `chunk_missed_fill`.)
+            let fills = &self.held_fills;
+            let run: &[(u64, u64)] = self.held_run_fills.as_deref().unwrap_or(&[]);
+            match super::images::with(|im| im.single_held(base, bytes, element, fills, run)) {
+                Ok((k, i, c, meta)) => {
+                    self.held_metas.insert(meta);
+                    if mode == 1 {
+                        self.clear_images(&[ImageClear::colour(i, k.format, c)]);
+                        self.held_singles.cleared(k, i, &mut self.held_over);
+                        Ok(format!("{c:?} (held, settled at its commit)"))
+                    } else {
+                        super::images::SINGLE_ROADS[1].fetch_add(1, Ordering::Relaxed);
+                        Ok(format!("{c:?} (held)"))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else if mode == 1 {
+            super::images::with(|im| im.single_clear(base, bytes, element)).map(|(i, f, c)| {
+                self.clear_images(&[ImageClear::colour(i, f, c)]);
+                format!("{c:?}")
+            })
+        } else {
+            super::images::with(|im| im.single_colour(base, bytes, element)).map(|(_, c)| {
+                super::images::SINGLE_ROADS[1].fetch_add(1, Ordering::Relaxed);
+                format!("{c:?}")
+            })
+        };
+        static SEEN: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+        let line = match &r {
+            Ok(c) => format!("{} to {c}", ["cleared", "would be cleared (tune 2)", "to be cleared where its reload stands,"][mode.clamp(1, 3) as usize - 1]),
+            Err(why) => {
+                note_single_refused(why);
+                format!("not cleared: {why}")
+            }
+        };
+        let mut s = SEEN.lock();
+        if s.len() < 32 && !s.contains(&(base, line.clone())) {
+            s.push((base, line.clone()));
+            drop(s);
+            crate::info!("gpu[{}]: single-colour image {base:#x}: block origins stored {element:02x?}, {line} (flip {})", self.name, super::FRAMES.load(Ordering::Relaxed));
+        }
+    }
+
     /// Clears images in the batch being recorded (after the fill of
     /// their memory recorded just before: `Images::zero_filled`,
     /// `Images::plane_fills`), between barriers.
@@ -22045,9 +22505,16 @@ impl Exec {
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for c in clears {
                 if super::images::is_depth(c.format) {
+                    if c.range.aspects.contains(hal::Aspects::STENCIL) {
+                        super::images::with(|im| {
+                            for k in im.stencil_due_of_image(c.image) {
+                                im.stencil_cleared(&k, false);
+                            }
+                        });
+                    }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
                 } else {
-                    hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[c.range]);
+                    hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, c.color, &[c.range]);
                 }
             }
             let a = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
@@ -22333,6 +22800,13 @@ impl Exec {
         }
         res::served((hi - lo) / res::PAGE);
         Some((mbuf, res::mirror_at(base), hi - base))
+    }
+
+    /// `fe2_place` for a placement of `kind` (`resident::place`: what the mirror's pages it
+    /// places are for, `resident::kinds_line`).
+    fn fe2_place_as(&mut self, kind: u8, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        let _kind = super::resident::PlaceKind::new(kind);
+        self.fe2_place(base, size, written)
     }
 
     /// Mirror mode (`DS_RESIDENT=2`; RENDERER.md "Mirror mode"): binds the
@@ -23129,7 +23603,7 @@ impl Exec {
                     mine += 1;
                     continue;
                 }
-                if self.fe2_place(a, b - a, false).is_none() {
+                if self.fe2_place_as(super::resident::place::SHADER_READ, a, b - a, false).is_none() {
                     return Err(F3_PLACE);
                 }
                 if self.f3_placed.len() < F3_PLACED_MAX {
@@ -24194,7 +24668,27 @@ impl Exec {
     /// 0x81602ff00 on its scene's depth); with the clear's code left in it, that write read as a
     /// second clear and the scene drawn before it was lost (only sky and fog, 2026-12-23).
     pub(crate) fn expand_htile(&mut self, key: super::images::ImageKey) {
-        for (meta, len) in super::images::with(|im| im.htile_to_expand(&key)) {
+        // (Not under the lock for a target with none waiting, `tune lockfree_due`: one depth
+        // target cleared and not drawn keeps `htile_waits` up, and every depth draw asked here:
+        // 3.5 M waits, 92 s in hold131.)
+        let lf = super::tune::lockfree_due();
+        let waits = lf == 0 || {
+            use super::images::LOCKFREE_DUE as N;
+            N[3].fetch_add(1, Ordering::Relaxed);
+            let w = super::images::htile_waits_for(&key);
+            if !w {
+                N[4].fetch_add(1, Ordering::Relaxed);
+            }
+            w
+        };
+        if !waits && lf == 1 {
+            return;
+        }
+        let blocks = super::images::with(|im| im.htile_to_expand(&key));
+        if !waits && !blocks.is_empty() {
+            super::images::LOCKFREE_DUE[5].fetch_add(1, Ordering::Relaxed);
+        }
+        for (meta, len) in blocks {
             // (After the title's own fill of it, before whatever reads it: as `expand_cmasks`.)
             self.barrier_wanted = true;
             match self.fill_in_place(meta, len, super::images::HTILE_EXPANDED) {
@@ -24359,8 +24853,11 @@ impl Exec {
         } else if v == 0 && len >= FILL_SKIP_MIN {
             super::zk::note_plain();
         }
-        // (`DS_PROFILE_GPU_STAMPS=seg`: the guest and the mirror parts timed apart, as
-        // barrier-only segments by their sites.)
+        // (Counted before the barrier that ends its segment: that one bears the fill's name.)
+        self.ops[OP_FILLS] += 1;
+        self.ops[OP_FILL_BYTES] += len;
+        // (`DS_PROFILE_GPU_STAMPS=seg`: the guest and the mirror parts timed apart, the mirror's as
+        // a barrier-only segment by its site.)
         if seg_stamps() {
             self.barrier();
         }
@@ -24380,8 +24877,6 @@ impl Exec {
             e[0] += 1;
             e[1] = v as u64;
         }
-        self.ops[OP_FILLS] += 1;
-        self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
         self.note_copied(base, len);
         if !lazy_barriers() {
@@ -24467,15 +24962,34 @@ impl Exec {
     /// (e.g. zero-filling a HUD layer's DCC each frame); images here are
     /// never compressed, so the metadata is read back and the image cleared.
     /// Runs before a draw or dispatch reserves its slot (it flushes).
+    /// (Its own work, `OpenGen::work_begins`, as a draw's: `Cp::par_plan` resolves them outside
+    /// any draw, maybe with no batch open, and the views it looks up would be destroyable until
+    /// `begin` published the executor's number; MAIN's reading, 2026-12-25.)
     pub(crate) fn resolve_fast_clears(&mut self, keys: &[super::images::ImageKey]) {
-        // Before, for what is done here to follow another executor's fixes of them; after, as one
-        // noted since no longer shows as pending.
-        self.await_fixes(keys);
-        self.resolve_pending_clears(keys);
-        self.await_fixes(keys);
+        self.own_work(|e| {
+            // Before, for what is done here to follow another executor's fixes of them; after, as
+            // one noted since no longer shows as pending.
+            e.await_fixes(keys);
+            e.resolve_pending_clears(keys);
+            e.await_fixes(keys);
+        })
+    }
+
+    /// `f` as work of its own (`OpenGen::work_begins`): what it looks up stays named by this
+    /// executor's number until the batch it records into is submitted (one inside a draw keeps
+    /// the draw's).
+    fn own_work<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.open_gen.work_begins();
+        let r = f(self);
+        self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
+        r
     }
 
     fn resolve_pending_clears(&mut self, keys: &[super::images::ImageKey]) {
+        #[cfg(test)]
+        if let Some(p) = CLEAR_PROBE.with(|c| c.get()) {
+            p(self);
+        }
         // (Diagnosis, `DS_TRACE_CLEARS`: which path resolves; the draw's and the dispatch's set it.)
         if self.held && !keys.is_empty() {
             // Clears of the work before the stretch are not its to take; its
@@ -24625,7 +25139,7 @@ impl Exec {
             if g.counter.is_none() {
                 return no(3);
             }
-            match self.fe2_place(g.meta, n, false) {
+            match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, g.meta, n, false) {
                 Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
                 _ => return no(3),
             }
@@ -25001,7 +25515,12 @@ impl Exec {
                     return;
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
-                super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
+                super::images::with(|im| {
+                    im.htile_applied(k, c.meta, run.map(|r| r.1));
+                    if aspects.contains(hal::Aspects::STENCIL) {
+                        im.stencil_cleared(&k, true);
+                    }
+                });
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
                 // CMASK (`Surface::cmask`): code 0 is the clear colour (CB_COLOR_CLEAR_WORD),
@@ -25027,6 +25546,9 @@ impl Exec {
                     }
                     (false, x) => x,
                 };
+                if code == 0x10 {
+                    single_register_check(&k, c.clear);
+                }
                 match dcc_clear_color(code, k.format, c.clear) {
                     Ok(Some(color)) => {
                         self.begin();
@@ -25215,7 +25737,7 @@ impl Exec {
                     _ => return no(11),
                 }
             } else {
-                match self.fe2_place(r.base, r.size, false) {
+                match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, r.base, r.size, false) {
                     Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
                     _ => return no(4),
                 }
@@ -25261,10 +25783,11 @@ impl Exec {
             match r.record(self.cmd(), buf, at, bufs) {
                 // The next dispatch binds its own pipeline and pushes all its descriptors: these
                 // were pushed over the last one's.
-                Ok(pipe) => {
+                Ok(Some(pipe)) => {
                     self.dyncache.cs_pipeline = pipe;
                     self.dyncache.pushed[1] = PushedSet::default();
                 }
+                Ok(None) => {}
                 Err(_) => return no(6),
             }
         }
@@ -25390,9 +25913,12 @@ impl Exec {
     /// writers have completed. Runs before a draw or dispatch reserves its
     /// slot (it flushes).
     pub(crate) fn resolve_overwrites(&mut self, keys: &[super::images::ImageKey]) {
-        self.await_fixes(keys);
-        self.resolve_pending_overwrites(keys);
-        self.await_fixes(keys);
+        // (As `resolve_fast_clears`.)
+        self.own_work(|e| {
+            e.await_fixes(keys);
+            e.resolve_pending_overwrites(keys);
+            e.await_fixes(keys);
+        })
     }
 
     fn resolve_pending_overwrites(&mut self, keys: &[super::images::ImageKey]) {
@@ -25499,14 +26025,50 @@ impl Exec {
         if keys.is_empty() || !super::images::block_copies_possible(keys) {
             return;
         }
+        // (Nor where none is due, `tune lockfree_due`: a base GPU work once wrote stays in the set
+        // above for good, and the workers asked under the lock for every such command: 3.2 M
+        // waits, 97 s over all threads in hold131's 11 minutes.)
+        let lf = super::tune::lockfree_due();
+        let due = lf == 0 || {
+            use super::images::LOCKFREE_DUE as N;
+            N[0].fetch_add(1, Ordering::Relaxed);
+            let d = super::images::block_copies_due(keys);
+            if !d {
+                N[1].fetch_add(1, Ordering::Relaxed);
+            }
+            d
+        };
+        if !due && lf == 1 {
+            return;
+        }
+        let missed = |found: bool| {
+            if found && !due {
+                super::images::LOCKFREE_DUE[2].fetch_add(1, Ordering::Relaxed);
+            }
+        };
         if self.deferred {
             // The copies must precede every use in program order.
-            if super::images::with(|im| !im.block_copies(keys).is_empty()) {
+            let found = super::images::with(|im| {
+                let found = !im.block_copies(keys).is_empty();
+                if !found && lf != 0 {
+                    im.settle_block_due(keys);
+                }
+                found
+            });
+            missed(found);
+            if found {
                 self.stop("block copy");
             }
             return;
         }
-        let copies = super::images::with(|im| im.take_block_copies(keys));
+        let copies = super::images::with(|im| {
+            let copies = im.take_block_copies(keys);
+            if lf != 0 {
+                im.settle_block_due(keys);
+            }
+            copies
+        });
+        missed(!copies.is_empty());
         if !copies.is_empty() {
             self.xq_image_work();
         }
@@ -25619,6 +26181,131 @@ impl Exec {
             super::images::with(|im| im.depth_copied_back(&copy, &feed));
             self.copy_depth_planes(&[copy], true);
         }
+    }
+
+    /// `copies` copies of 32 MiB in a buffer of our own, one after another: work for the card that
+    /// touches nothing of the title's (tests: what happens while the card is busy).
+    #[cfg(all(test, gpu_vulkan))]
+    pub(crate) fn card_delay(&mut self, copies: u32) {
+        const COPY_BYTES: u64 = 32 << 20;
+        static BUF: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
+        let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let buf = BUF.get_or_init(|| hal::device_buffer(2 * COPY_BYTES, usage).ok().map(|b| b.0)).expect("a buffer to copy in");
+        self.begin();
+        self.end_rendering_then_barrier();
+        for i in 0..copies as u64 {
+            let (src_offset, dst_offset) = if i & 1 == 0 { (0, COPY_BYTES) } else { (COPY_BYTES, 0) };
+            hal::Cmd::raw(self.cmd()).copy_buffer(buf, buf, &[hal::BufferCopy { src_offset, dst_offset, size: COPY_BYTES }]);
+            self.barrier();
+        }
+    }
+
+    /// The colour images `p` (a dispatch) writes that lie at a depth image's stencil plane make
+    /// its stencil due to be fed (`Images::note_stencil_view_write`, `tune stencil_feed`).
+    fn note_stencil_views(&mut self, p: &Prepared) {
+        if !super::tune::stencil_feed() {
+            return;
+        }
+        // (The image cache's lock at most once, and only for an image at a stencil base seen:
+        // `maybe_stencil_base` looks without it.)
+        let mut keys: Vec<super::images::ImageKey> = Vec::new();
+        for (i, r) in p.resources.iter().enumerate() {
+            let Resolved::Image(t) = r else { continue };
+            if !super::images::maybe_stencil_base(t.base) || !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
+                continue;
+            }
+            keys.extend(super::images::Images::key_of(t));
+        }
+        if !keys.is_empty() {
+            super::images::with(|im| keys.iter().for_each(|k| im.note_stencil_view_write(k)));
+        }
+    }
+
+    /// Feeds the stencil of depth target `depth` (`samples` samples on the console) from the
+    /// colour view of its plane written since (`Images::take_stencil_feed`): byte 0 of each texel,
+    /// sample 0's stencil, which our single-sampled rendering stands for, packed by
+    /// `rdna::kernels::stencil_pick` through the depth-copy buffer into the STENCIL aspect, in
+    /// bands of rows (1-byte texels copied straight). Before the draw that tests or writes it:
+    /// a draw with the stencil test off leaves the feed due (`draw`). False: stopped (the copy must come
+    /// in program order: the immediate executor records it).
+    pub(crate) fn feed_stencil(&mut self, depth: &super::images::Target, samples: u32) -> bool {
+        // (Nothing due anywhere: no look under the image cache's lock.)
+        if !super::tune::stencil_feed() || super::images::STENCIL_DUE_N.load(Ordering::Relaxed) == 0 || !super::images::with(|im| im.stencil_feed_due(&depth.key)) {
+            return true;
+        }
+        if self.deferred || self.held {
+            self.stop("stencil feed");
+            return false;
+        }
+        let Some((src, tb)) = super::images::with(|im| im.take_stencil_feed(&depth.key, samples)) else { return true };
+        let (Some((buf, va)), Ok(pipe), true) = (depth_copy_buffer(), stencil_pick_pipe(), self.name == "gpu-gfx") else {
+            STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
+            self.report(format!("images: stencil of {:#x} not fed from its colour view on {} (no buffer, kernel or not the graphics queue)", depth.key.base, self.name));
+            return true;
+        };
+        if va == 0 {
+            STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.xq_image_work();
+        self.begin();
+        self.end_rendering_then_barrier();
+        let cmd = self.cmd();
+        // (Texels in the buffer's first three quarters, the packed bytes after them.)
+        const PACKED_AT: u64 = (DEPTH_COPY_BYTES / 4 * 3) & !255;
+        let (w, h) = (depth.width, depth.height);
+        let row = w as u64 * tb as u64;
+        // 1-byte texels are already the STENCIL aspect's buffer layout: copied straight through
+        // the whole buffer, no pick.
+        let straight = tb == 1;
+        let band = if straight {
+            ((DEPTH_COPY_BYTES / (w as u64).max(1)) as u32).clamp(1, h.max(1))
+        } else {
+            ((PACKED_AT / row.max(1)) as u32).min(((DEPTH_COPY_BYTES - PACKED_AT) / (w as u64).max(1)) as u32).clamp(1, h.max(1))
+        };
+        let mut y = 0;
+        while y < h {
+            let bh = band.min(h - y);
+            if y != 0 {
+                // The buffer's previous band is read out before it is overwritten.
+                self.barrier();
+            }
+            let region = |aspect, buffer_offset| hal::BufferImageCopy {
+                buffer_offset,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D { x: 0, y: y as i32, z: 0 },
+                image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
+            };
+            hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR, 0)]);
+            self.barrier();
+            if straight {
+                hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, 0)]);
+                y += bh;
+                continue;
+            }
+            let words = (w * bh).div_ceil(4);
+            let packed = va + PACKED_AT;
+            let pc = [va as u32, (va >> 32) as u32, packed as u32, (packed >> 32) as u32, words, tb];
+            let bytes: Vec<u8> = pc.iter().flat_map(|x| x.to_le_bytes()).collect();
+            hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+            hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &bytes);
+            hal::Cmd::raw(cmd).dispatch(words.div_ceil(rdna::kernels::STENCIL_PICK_LOCAL_SIZE), 1, 1);
+            // The next dispatch binds its own pipeline and pushes all its descriptors.
+            self.dyncache.cs_pipeline = pipe.pipeline;
+            self.dyncache.pushed[1] = PushedSet::default();
+            self.barrier();
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, PACKED_AT)]);
+            y += bh;
+        }
+        self.barrier();
+        STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
+        static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(HashSet::new).insert(depth.key.base) {
+            crate::info!("images: stencil of {:#x} {}x{} fed from its GPU-written colour view ({tb}-byte texels, {samples} samples: sample 0's byte; logged once, each write of the view)", depth.key.base, w, h);
+        }
+        true
     }
 
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
@@ -25827,7 +26514,7 @@ impl Exec {
     pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
         let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
-        let (_, off, _) = self.fe2_place(a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
+        let (_, off, _) = self.fe2_place_as(super::resident::place::INDIRECT, a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
         let src = super::resident::mirror_address() + off;
         let each = 4 * rdna::kernels::ARGS_RECORD as u64;
         let (buf, va) = match self.args_buf {
@@ -25951,7 +26638,7 @@ impl Exec {
             return false;
         }
         let from = if super::fe2::on() {
-            match self.fe2_place(src, bytes, false) {
+            match self.fe2_place_as(super::resident::place::CP, src, bytes, false) {
                 Some((b, at, n)) if n >= bytes && !self.stopped => (b, at),
                 _ => return false,
             }
@@ -26896,7 +27583,7 @@ impl Exec {
         self.note_since(a, n);
         self.own_gen += 1;
         self.clean_evict(std::iter::once((a, n)));
-        if verify::enabled() {
+        if verify::logs_writes() {
             self.pending_log.push((a, n));
         }
     }
@@ -27222,7 +27909,7 @@ impl Exec {
                 Some((b, st, end)) if end >= src + bytes => Some((b, src - st)),
                 _ => return false,
             },
-            CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
+            CpData::Copy(src) => match self.fe2_place_as(super::resident::place::CP, src, bytes, false) {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
             },
@@ -28490,6 +29177,36 @@ impl Exec {
     /// run's chunk collected after its stretch settled, its pages written since its checks
     /// copied before its batches run). False: not possible.
     pub fn repair_now(&mut self, runs: &[(u64, u64)]) -> bool {
+        let ok = self.upload_now(runs);
+        if ok {
+            PAST_REPAIRS[0].fetch_add(1, Ordering::Relaxed);
+            PAST_REPAIRS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+            PAST_REPAIRS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) / super::resident::PAGE).sum::<u64>(), Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// A chunk of a parallel run was dropped at its turn, the pages of `up` with it: chunks recorded
+    /// behind it may have left them to its claims (`fe2::run_claim`), and it need not ask for the
+    /// same ones when it is recorded again (dropped for what an earlier chunk wrote, its addresses
+    /// may differ). Those still lacking are uploaded now, before the next chunk's turn; the others
+    /// are current, what the GPU wrote of them among them, and stay as they are. False: not possible.
+    pub fn upload_dropped(&mut self, up: &[(u64, u64)]) -> bool {
+        DROPPED_UP[0].fetch_add(1, Ordering::Relaxed);
+        let want = self.fe2_want(super::precache::epoch() as u32);
+        let none = HashSet::new();
+        let Some(runs) = self.chunk_stale_for(up, &none, &none, want) else { return false };
+        if runs.is_empty() {
+            return true;
+        }
+        DROPPED_UP[1].fetch_add(1, Ordering::Relaxed);
+        DROPPED_UP[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) / super::resident::PAGE).sum::<u64>(), Ordering::Relaxed);
+        self.upload_now(&runs)
+    }
+
+    /// Uploads `runs` in a batch of their own, submitted now, whatever a run's chunks claimed.
+    /// False: not possible.
+    fn upload_now(&mut self, runs: &[(u64, u64)]) -> bool {
         let Some((mbuf, _)) = super::resident::mirror_buffer() else { return false };
         self.submit_for("par");
         // (Copies of its own: no claim decides them.)
@@ -28510,11 +29227,6 @@ impl Exec {
             self.submit_for("repair");
         }
         self.fe2_run = share;
-        if ok {
-            PAST_REPAIRS[0].fetch_add(1, Ordering::Relaxed);
-            PAST_REPAIRS[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-            PAST_REPAIRS[2].fetch_add(runs.iter().map(|r| (r.1 - r.0) / super::resident::PAGE).sum::<u64>(), Ordering::Relaxed);
-        }
         ok
     }
 
@@ -28608,6 +29320,13 @@ impl Exec {
         self.stopped = false;
         self.stop_why = "";
         self.stop_image = 0;
+        // (Single-colour clears settled before the overwrites: a write after one still reloads.)
+        // (Those whose image was replaced since go back into the overwrites.)
+        let singles = self.held_singles.take();
+        if !singles.is_empty() {
+            let back = super::images::with(|im| im.single_settled_held(&singles));
+            self.held_over.extend(back);
+        }
         if !self.held_clears.is_empty() || !self.held_over.is_empty() {
             let (c, o) = (std::mem::take(&mut self.held_clears), std::mem::take(&mut self.held_over));
             super::images::with(|im| im.apply_held(&c, &o));
@@ -28615,6 +29334,12 @@ impl Exec {
         if !self.held_fills.is_empty() {
             let f = std::mem::take(&mut self.held_fills);
             super::images::with(|im| im.apply_held_fills(&f, &self.held_keys));
+        }
+        // (After the stretch's overwrites, which hold the passes' own, and its fills of the keys.)
+        for l in std::mem::take(&mut self.held_later) {
+            if let Err(why) = super::images::with(|im| im.keep_single(l.base, l.bytes, &l.element, l.since)) {
+                note_single_refused(why);
+            }
         }
         // The open batch's label writes can be asked for now (`gpu_cp_write`).
         if self.recording && !self.pending_promises.is_empty() {
@@ -28662,6 +29387,8 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
+        let dropped = (self.held_singles.take().len() + std::mem::take(&mut self.held_later).len()) as u64;
+        super::images::SINGLE_ROADS[4].fetch_add(dropped, Ordering::Relaxed);
         self.held_metas.clear();
         self.held_promises.clear();
         self.held_reads.clear();
@@ -28684,6 +29411,8 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
+        self.held_singles.take();
+        self.held_later.clear();
         self.held_metas.clear();
         self.held_keys.clear();
         self.held_extra.clear();
@@ -28727,6 +29456,8 @@ impl Exec {
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
             fills: std::mem::take(&mut self.held_fills),
+            singles: std::mem::take(&mut self.held_singles),
+            later: std::mem::take(&mut self.held_later),
             metas: std::mem::take(&mut self.held_metas),
             ranges: std::mem::take(&mut self.past_ranges),
             up: std::mem::take(&mut self.past_up),
@@ -28759,6 +29490,9 @@ impl Exec {
             super::images::merge_pending(&mut self.held_clears, *k, e);
         }
         self.held_over.extend(h.over.iter().copied());
+        self.held_singles.merge(&h.singles);
+        super::images::SingleLater::written_over(&mut self.held_later, &h.over);
+        self.held_later.extend(h.later.iter().cloned());
         self.held_metas.extend(h.metas.iter().copied());
         for &f in &h.fills {
             super::images::HeldFill::add(&mut self.held_fills, f);
@@ -28883,6 +29617,7 @@ impl Exec {
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
+        super::images::SingleLater::written_over(&mut self.held_later, &over);
         self.held_over.extend(over);
     }
 
@@ -28902,6 +29637,7 @@ impl Exec {
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
+        super::images::SingleLater::written_over(&mut self.held_later, &over);
         self.held_over.extend(over);
         for k in zeroed.iter().map(|z| &z.0).chain(planes.iter().filter_map(|p| p.0.as_ref())) {
             self.held_over.remove(k);
@@ -28978,6 +29714,11 @@ impl Exec {
     /// before the run.
     pub fn closed_copies_over(&self, writes: &super::ranges::Ranges) -> bool {
         self.closed.iter().any(|b| b.copied.iter().any(|&(a, n)| writes.overlaps(a, n)))
+    }
+
+    /// The pages this deferred executor's closed batches upload.
+    pub fn closed_uploads(&self) -> Vec<(u64, u64)> {
+        self.closed.iter().flat_map(|b| b.fe2_up.iter().copied()).collect()
     }
 
     /// Whether a closed batch copies pages into the mirror that `writes` writes.
@@ -29078,6 +29819,7 @@ impl Exec {
             } else {
                 (b.xq.0, b.xq.1)
             };
+            super::images::handed_wait();
             let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
             let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
@@ -29542,7 +30284,7 @@ impl Exec {
                                 }
                             }
                             self.fe2_unsized = matches!(*res_i, Resolved::Global(_, None));
-                            let r = self.fe2_place(base, size, found.tr.plan.resources[i].written);
+                            let r = self.fe2_place_as(if found.tr.plan.resources[i].written { super::resident::place::WRITTEN } else { super::resident::place::SHADER_READ }, base, size, found.tr.plan.resources[i].written);
                             self.fe2_unsized = false;
                             r
                         } else if read_only && super::resident::enabled() {
@@ -30164,7 +30906,7 @@ impl Exec {
             }
             all && floored
         };
-        if !memo && profiling_on() {
+        if !memo && (profiling_on() || super::images::holds_on()) {
             LOCKED_BINDS[cause as usize].fetch_add(1, Ordering::Relaxed);
         }
         self.bind_note = Some((gens, memo));
@@ -30829,7 +31571,7 @@ impl Exec {
             }
             self.join_breads.push((base, size));
             self.fe2_unsized = false;
-            let placed = self.fe2_place(base, size, false);
+            let placed = self.fe2_place_as(super::resident::place::SHADER_READ, base, size, false);
             if self.stopped {
                 return Err(STOPPED.into());
             }
@@ -31816,6 +32558,7 @@ impl Exec {
         textures.clear();
         texture_ranges_into(&p, &mut textures);
         self.adopt_stored_textures(&p);
+        note_single_reads(&textures);
         self.sync_textures(&textures, SYNC_CS_TEXTURES);
         self.tex_scratch = textures;
         if self.stopped {
@@ -31877,6 +32620,7 @@ impl Exec {
         }
         if !self.stopped {
             self.sync_depth_feeds(&p);
+            self.note_stencil_views(&p);
         }
         self.keys_scratch = keys;
         if self.stopped {
@@ -31898,6 +32642,26 @@ impl Exec {
         if !plain && super::tune::fill_dma() && verify::fill_value(&p).is_some() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("gpu[{}]: fill kernel cs {:#x} stays a dispatch: indirect {}, COMPUTE_NUM_THREAD_X {:#x}, start {:?}", self.name, p.addr, indirect.is_some(), cp.reg(Space::Sh, 0x207), [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)]));
+        }
+        let block_pass = verify::block_origin_fill(&p, groups, local, threads_x);
+        if let Some((base, bytes, element)) = &block_pass {
+            note_block_pass(&self.name, p.addr, *base, *bytes, element.clone());
+        }
+        if let Some(why) = verify::fill_refused(&p) {
+            // Once per program and reason: a fill kernel whose value is not taken (so its
+            // writes reload what they cover).
+            static SEEN: Mutex<Vec<(u64, &'static str)>> = Mutex::new(Vec::new());
+            let mut g = SEEN.lock();
+            if g.len() < 64 && !g.contains(&(p.addr, why)) {
+                g.push((p.addr, why));
+                drop(g);
+                let d = super::desc::Vsharp::decode(&p.user[0..4]);
+                crate::info!(
+                    "gpu[{}]: fill kernel cs {:#x} not a fill: {why}; V# base {:#x} records {} stride {} format {} dst_sel {:#x} add_tid {} oob {} (raw {:08x?}); s4..s7 {:08x?}; groups {groups:?} local {local:?} threads x {threads_x} (initiator {initiator:#x}), indirect {}, start {:?} (flip {})",
+                    self.name, p.addr, d.base, d.num_records, d.stride, d.format, d.dst_sel, d.add_tid, d.oob_select, d.raw, &p.user[4..8], indirect.is_some(),
+                    [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)], super::FRAMES.load(Ordering::Relaxed)
+                );
+            }
         }
         if verify::is_pattern_fill(&p) {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -31978,7 +32742,13 @@ impl Exec {
                             im.zero_filled(base, len).into_iter().map(|(i, f)| ImageClear::zeros(i, f)).collect()
                         } else {
                             im.note_overwrites(&[(base, len)]);
-                            Vec::new()
+                            // (`tune fill_formats` 1: a colour image the fill covers whole is cleared to
+                            // the texel the word repeats, its overwrite mark taken again: no reload.)
+                            if v != 0 && super::tune::fill_formats() == 1 {
+                                im.word_filled(base, len, v).into_iter().map(|(i, f, c)| ImageClear::colour(i, f, c)).collect()
+                            } else {
+                                Vec::new()
+                            }
                         };
                         im.note_meta_fill(base, len, v);
                         for (k, c) in im.plane_fills(base, len, v) {
@@ -31999,8 +32769,10 @@ impl Exec {
                     }
                     EXECUTED.fetch_add(1, Ordering::Relaxed);
                     FILLS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
-                    // `DS_GPU_VERIFY=1` compares the result as for the kernel.
-                    if let Some(mut ch) = verify::check_for(&p, groups, local) {
+                    // `DS_GPU_VERIFY=1` compares the result as for the kernel. (Not a fill stored in
+                    // part, `tune fill_partial`: the bytes under GPU-written images keep what they
+                    // held, those images cleared instead; 326 false failures in one NBA start.)
+                    if let Some(mut ch) = verify::check_for(&p, groups, local).filter(|_| parts.is_none()) {
                         ch.writes_mark = self.pending_log.len();
                         self.checks.push(ch);
                     }
@@ -32119,6 +32891,9 @@ impl Exec {
                 }
                 None => im.note_writes(&writes_here, &sized_here, &marked_here),
             });
+        }
+        if let Some((base, bytes, element)) = &block_pass {
+            self.single_clear_pass(*base, *bytes, element);
         }
         lap.mark(9);
         if let Some(set) = set {
@@ -32346,7 +33121,7 @@ impl Exec {
                 SHADOW_ARGS.fetch_add(1, Ordering::Relaxed);
                 self.resident_args(a)
             }
-            Some(a) if super::fe2::on() && super::fe2::in_span(a, 12) => match self.fe2_place(a, 12, false) {
+            Some(a) if super::fe2::on() && super::fe2::in_span(a, 12) => match self.fe2_place_as(super::resident::place::INDIRECT, a, 12, false) {
                 Some((buffer, off, _)) => Some((buffer, off)),
                 None => return Err(format!("cs {:#x}: indirect arguments {a:#x} are not mapped GPU memory (dispatch skipped)", p.addr)),
             },
@@ -32729,7 +33504,7 @@ impl Exec {
                 self.pending.insert(b, n);
                 self.open_writes.add(b, n);
                 self.note_since(b, n);
-                if verify::enabled() {
+                if verify::logs_writes() {
                     self.pending_log.push((b, n));
                 }
             }
@@ -32990,7 +33765,12 @@ pub fn status() -> String {
         + &super::fe2::unimported_line()
         + &hal::memory_status_lines()[2]
         + &super::resident::spare_line()
+        + &super::resident::fill_line()
+        + &super::resident::kinds_line()
         + &fill_partial_line()
+        + &stencil_feed_line()
+        + &relay_line()
+        + &single_clears_line()
         + &super::track::status()
         + &crate::mem::remap_status()
         + &crate::mem::prot_census()
@@ -33101,7 +33881,7 @@ pub fn status() -> String {
             )
         }
         + &format!(
-            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy{}\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
             super::images::RETIRED[0].load(Ordering::Relaxed),
             super::images::RETIRED[1].load(Ordering::Relaxed) >> 20,
             super::images::NEW_ZEROS[0].load(Ordering::Relaxed),
@@ -33109,6 +33889,7 @@ pub fn status() -> String {
             super::images::PLACED[0].load(Ordering::Relaxed),
             super::images::PLACED[1].load(Ordering::Relaxed),
             super::images::PLACED[2].load(Ordering::Relaxed),
+            super::images::empty_views_part(),
             BLOCK_COPIES.load(Ordering::Relaxed),
             BLOCK_TAIL_COPIES.load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[0].load(Ordering::Relaxed),
@@ -33129,8 +33910,16 @@ pub fn status() -> String {
         + &super::defer::status()
         + &super::pcache::status()
         + &super::trcache::status()
+        + &unpublished_line()
         + &super::images::scrub_status()
         + &super::images::stream_status()
+        + &super::shaders::lean_memo_line()
+        + &super::images::tex_census_line()
+        + &super::images::helpers_status()
+        + &super::firsttex::status_line()
+        + &super::images::lockfree_due_line()
+        + &super::images::fill_index_line()
+        + &bind_census_line()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
         + &super::resident::slots_line()

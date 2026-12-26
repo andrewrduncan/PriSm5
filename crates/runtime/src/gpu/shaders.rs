@@ -3546,6 +3546,7 @@ thread_local! {
 
 #[path = "shaders_lean.rs"]
 mod lean;
+pub use lean::{memo_line as lean_memo_line, memo_window as lean_memo_window};
 
 /// `DS_LEAN_POS=1`: the positional lean census is on (`lean::pos_on`).
 pub(super) fn lean_pos_on() -> bool {
@@ -4469,6 +4470,19 @@ pub(crate) fn lds_in_device_memory(rsrc2: u32) -> bool {
     bytes > 0 && bytes + 1024 > super::hal::caps().max_workgroup_bytes
 }
 
+#[cfg(test)]
+#[test]
+fn a_spec_difference_is_named_by_its_field() {
+    let a = cs_spec(0x1000, 0, [64, 1, 1], false, 1, 0);
+    let mut b = a.clone();
+    assert_eq!(super::exec::spec_diff(&a, &b), "specs equal");
+    // (One of the fields the old list left out: it read "code_base only".)
+    b.gpu_loads ^= 4;
+    b.code_base = 0x2000;
+    let d = super::exec::spec_diff(&a, &b);
+    assert!(d.contains("gpu_loads") && d.contains("code_base 4096 -> 8192"), "{d}");
+}
+
 /// The specialization of compute program `addr` (code hash `code_hash`)
 /// for its registers, before its resources (`prepare` adds them).
 fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64, holes: u64) -> Spec {
@@ -5286,10 +5300,10 @@ fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 
 /// The pixel stage's registers its specialization depends on (`ps_spec`), in
 /// a fixed order (R2's template key): SPI_PS_IN_CONTROL, its inputs'
-/// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, the CB_COLORn_INFO formats,
+/// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, where its outputs go, the CB_COLORn_INFO formats,
 /// number types and component swaps, SPI_PS_INPUT_ADDR, `early_ok`'s depth and stencil state
 /// and whether target 0's blend reads source 1.
-const PS_KEY_MAX: usize = 52;
+const PS_KEY_MAX: usize = 56;
 
 fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     let in_control = cp.ctx(SPI_PS_IN_CONTROL);
@@ -5301,8 +5315,9 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     let mut n = 1 + ni;
     k[n] = cp.ctx(SPI_SHADER_COL_FORMAT);
     n += 1;
-    // (The targets its exports go to, not the mask itself: `MrtSpec::targets`.)
-    k[n] = MrtSpec::formats_by_target(k[n - 1], cp.ctx(CB_SHADER_MASK));
+    // (Not CB_SHADER_MASK itself: masks that move no output share a template.)
+    let to = MrtSpec::targets(cp.ctx(SPI_SHADER_COL_FORMAT), cp.ctx(CB_SHADER_MASK));
+    k[n] = targets_key(&to);
     n += 1;
     for m in 0..8u32 {
         // FORMAT, NUMBER_TYPE and COMP_SWAP: the class and the channel order of its exports
@@ -5324,14 +5339,38 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     // program first drawn with a plain blend otherwise served a source-1 draw its plain
     // template, MRT1 at location 1 (R3, 2026-12-23). The one bit, not the register, so blend
     // states that leave source 1 alone share a template.
-    k[n] = source1_key(cp.ctx(CB_BLEND0_CONTROL), dual_source_on());
+    k[n] = source1_key(cp.ctx(CB_BLEND0_CONTROL), dual_source_on() && to[0] == Some(0));
     n += 1;
+    // (`the_longest_pixel_key_fits`: a new word needs PS_KEY_MAX raised with it.)
+    debug_assert!(n <= PS_KEY_MAX);
     n
+}
+
+/// `ps_key`'s word for the targets the outputs go to: 0 where none is moved (`MrtSpec::targets`).
+fn targets_key(to: &[Option<u8>; 8]) -> u32 {
+    to.iter().enumerate().fold(0, |a, (n, t)| a | t.map_or(8, |t| t as u32 ^ n as u32) << (4 * n))
 }
 
 /// `ps_key`'s word for target 0's blend: 1 where it reads source 1 and that is translated.
 fn source1_key(cb_blend0_control: u32, on: bool) -> u32 {
     (on && MrtSpec::blend_reads_source1(cb_blend0_control)) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn the_longest_pixel_key_fits() {
+    // Every register all ones: 32 inputs, the most a program has.
+    struct Ones;
+    impl RegRead for Ones {
+        fn sh(&self, _: u32) -> u32 {
+            0
+        }
+        fn ctx(&self, _: u32) -> u32 {
+            !0
+        }
+    }
+    let n = ps_key(&Ones, &mut [0u32; PS_KEY_MAX]);
+    assert!(n > 32 && n <= PS_KEY_MAX, "{n} words");
 }
 
 #[cfg(test)]
@@ -5535,22 +5574,24 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0 && !custom, default: (off & 0x20 != 0).then_some(((c >> 8) & 3) as u8), custom });
     }
     let col = ctx(SPI_SHADER_COL_FORMAT);
-    let mut mrt = [MrtSpec::default(); 8];
+    // (Each output in the number type and channel order of the target it goes to.)
     let to = MrtSpec::targets(col, ctx(CB_SHADER_MASK));
+    let mut mrt = [MrtSpec::default(); 8];
     for (m, slot) in mrt.iter_mut().enumerate() {
-        let info = ctx(CB_COLOR0_INFO + 0x3C * to[m] as u32);
+        let info = ctx(CB_COLOR0_INFO + 0x3C * to[m].map_or(m as u32, |t| t as u32));
         let class = match (info >> 8) & 7 {
             4 => 2,
             5 => 1,
             _ => 0,
         };
         // (The target's channel order: COMP_SWAP and the host format's, `images::cb_layout`.)
-        *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swizzle: MrtSpec::pack_perm(super::images::cb_perm(info)) }.sent_to(m as u8, to[m]);
+        *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swizzle: MrtSpec::pack_perm(super::images::cb_perm(info)) }.with_target(m as u8, to[m]);
     }
     // Dual-source blending (target 0's blend reads source 1, the MRT1 export): see
     // `MrtSpec::apply_dual_source`. Target 1 is then not bound (`Output::mrt_mask`).
     // (Where `dual_source_on` is: on by default on Vulkan, off on Metal.)
-    if dual_source_on() {
+    // (Only while output 0 goes to target 0: otherwise its blend state is another draw's.)
+    if dual_source_on() && to[0] == Some(0) {
         MrtSpec::apply_dual_source(&mut mrt, ctx(CB_BLEND0_CONTROL));
     }
     // A batched draw's pixel stage takes its SGPR data offset at the
@@ -7994,6 +8035,8 @@ fn a_spec_fits_a_plan_only_resource_by_resource() {
 /// an older analysis, its resources shifted by one, fits no plan and fails as the 225 did.
 #[test]
 fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
+    // (The translation reads the clock: started here, not left to a test before it in the run.)
+    crate::hle::kernel::time::init();
     // image_sample_lz v7, [v12], s[16:23], s[24:27]; s_endpgm
     let code = [0xf09c_0108u32, 0x00c4_070c, 0xBF81_0000];
     let h = hash_words(&code);

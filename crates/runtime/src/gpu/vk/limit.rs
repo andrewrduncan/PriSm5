@@ -108,11 +108,17 @@ pub fn system_takes(class: Class, held: u64, size: u64, free: u64, most: u64, co
     held.saturating_add(size) <= system_cap(free, most, class) && commit.is_none_or(|c| c >= COMMIT_KEEPS.saturating_add(size))
 }
 
-/// Whether the mirror's blocks, `held` bytes of video memory, have their share of the limit, 30 %,
-/// so that `size` more come from the PC's memory where that is possible: what it takes past that,
+/// Whether the mirror's blocks, `held` bytes of video memory, have their share of the limit
+/// (`percent` of it, `tune mirror_share`), so that `size` more come from the PC's memory where that is possible: what it takes past that,
 /// the images lack, and one shader reads less through the mirror than from textures.
-pub fn mirror_full(limit: u64, held: u64, size: u64) -> bool {
-    limit != 0 && held.saturating_add(size) > limit / 100 * 30
+pub fn mirror_full(limit: u64, held: u64, size: u64, percent: u64) -> bool {
+    limit != 0 && held.saturating_add(size) > limit / 100 * percent
+}
+
+/// Whether `size` more bytes leave the card, `used` bytes in use, under the line where the image
+/// cache's clean-up starts (`marks`): memory nobody is short of.
+pub fn has_room(limit: u64, used: u64, size: u64) -> bool {
+    used.saturating_add(size) <= marks(limit).0
 }
 
 /// Where the image cache's clean-up starts and where it stops, for a limit (or a budget below it)
@@ -578,9 +584,14 @@ mod tests {
     #[test]
     fn the_mirror_has_a_share() {
         let block = m(64);
-        assert!(!mirror_full(m(8192), m(2368), block) && mirror_full(m(8192), m(2432), block));
-        assert!(!mirror_full(m(14_700), m(3_900), block), "what a large title takes on a 16 GB card");
-        assert!(!mirror_full(0, m(90_000), block), "no limit");
+        assert!(!mirror_full(m(8192), m(2368), block, 30) && mirror_full(m(8192), m(2432), block, 30));
+        assert!(!mirror_full(m(14_700), m(3_900), block, 30), "what a large title takes on a 16 GB card");
+        assert!(mirror_full(m(13_811), m(4_416), block, 30) && !mirror_full(m(13_811), m(7_104), block, 60), "a title that reads much of its memory directly");
+        assert!(!mirror_full(0, m(90_000), block, 30), "no limit");
+        // (A 16 GB card: 10.2 GiB in use is room, 12.7 is where images begin to be given back.)
+        assert!(has_room(m(13_811), m(10_244), block) && !has_room(m(13_811), m(12_700), block));
+        let (start, _) = marks(m(8192));
+        assert!(has_room(m(8192), start - block, block) && !has_room(m(8192), start - block + 1, block));
     }
 
     /// Every way past the limit is told by its cause.

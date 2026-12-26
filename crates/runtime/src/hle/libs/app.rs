@@ -316,8 +316,11 @@ sysv! {
     fn sceSystemServiceGetHdrToneMapLuminance(out: *mut f32) -> i32 {
         if out.is_null() { return 0x80A1_0002u32 as i32; }
         let l = tone_map_luminance(crate::hle::libs::videoout::dynamic_range());
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::info!("sceSystemServiceGetHdrToneMapLuminance -> {l:?} nits"));
+        // (Logged at the first call and whenever the values given change: the panel's.)
+        static LOGGED: parking_lot::Mutex<Option<[f32; 3]>> = parking_lot::Mutex::new(None);
+        if LOGGED.lock().replace(l) != Some(l) {
+            crate::info!("sceSystemServiceGetHdrToneMapLuminance -> {l:?} nits");
+        }
         for (i, v) in l.into_iter().enumerate() {
             *out.add(i) = v;
         }
@@ -512,9 +515,13 @@ fn safe_area_ratio() -> f32 {
     crate::platform::loader_hooks::safe_area().unwrap_or(1.0)
 }
 
-/// The tone-map luminances the system reports for an output dynamic range (1 SDR, 2 HDR): with
-/// an SDR output its 100-nit reference white for both maxima; with HDR the 1000-nit peak the
-/// HDR output's metadata declares (`gpu::vk::present`). The minimum is 0.
+/// The tone-map luminances the system reports for an output dynamic range (1 SDR, 2 HDR), as
+/// [max full-screen, max peak, min] in nits: with an SDR output its 100-nit reference white for
+/// both maxima and 0; with HDR the player's display values (`crate::hdr`: by default HGIG's for
+/// a display not identified, 600 and 1000, and a black of 0; 1000, 1000 and 0 were reported
+/// before them),
+/// which the HDR output's metadata declares too
+/// (`gpu::vk::present`).
 pub fn tone_map_luminance(range: u32) -> [f32; 3] {
     // `DS_HDR_TONEMAP=<max full-frame>,<max>,<min>` (nits) in HDR: diagnosis of a title's HDR
     // black level and peak.
@@ -526,7 +533,7 @@ pub fn tone_map_luminance(range: u32) -> [f32; 3] {
             }
         }
     }
-    if range == 2 { [1000.0, 1000.0, 0.0] } else { [100.0, 100.0, 0.0] }
+    if range == 2 { crate::hdr::values().tone_map() } else { [100.0, 100.0, 0.0] }
 }
 
 #[cfg(test)]
@@ -534,7 +541,7 @@ mod tone_map_tests {
     #[test]
     fn sdr_reports_reference_white() {
         assert_eq!(super::tone_map_luminance(1), [100.0, 100.0, 0.0]);
-        assert_eq!(super::tone_map_luminance(2), [1000.0, 1000.0, 0.0]);
+        assert_eq!(super::tone_map_luminance(2), [600.0, 1000.0, 0.0]);
     }
 }
 

@@ -466,6 +466,15 @@ sysv! {
         match super::fs::pread_fd(fd, buf, offset as u64) {
             Ok(_) => {
                 crate::warn!("mmap of fd {fd} at {a:#x}+{len:#x}: private copy (not shared)");
+                // (MAP_SHARED 0x1 with PROT_WRITE 0x2: the title's writes would reach the file on
+                // the console and never do here. Inside a save data transaction that write is lost:
+                // the transaction is not published, `savedata::note_failed_write`.)
+                if flags & 1 != 0 && prot & 2 != 0 {
+                    if let Some(path) = super::fs::fd_path(fd) {
+                        crate::warn!("mmap of '{path}' shared and writable: its writes do not reach the file");
+                        crate::hle::libs::savedata::note_failed_write(&path);
+                    }
+                }
                 a
             }
             Err(e) => { super::set_errno(e); MAP_FAILED }

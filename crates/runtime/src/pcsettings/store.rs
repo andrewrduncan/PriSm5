@@ -68,7 +68,8 @@ fn parse(kind: Kind, s: &str) -> Option<u32> {
 }
 
 /// Settings an older pcsettings.txt may still hold that are gone: read past without a warning.
-const RETIRED: &[&str] = &["Setting_PC_MouseSensitivity", "Setting_PC_InvertMouseY"];
+/// (HdrOutput: an advanced setting since 2026-12-25, `crate::hdr`, which carried its Off over.)
+const RETIRED: &[&str] = &["Setting_PC_MouseSensitivity", "Setting_PC_InvertMouseY", "Setting_PC_HdrOutput"];
 
 /// Loads the values (`name = value` lines; unknown names and bad values are logged and left
 /// out) for these definitions.

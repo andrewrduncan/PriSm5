@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod clocks;
+pub mod alive;
 pub mod defer;
 pub mod pushkeep;
 pub mod hostmem;
@@ -1567,6 +1568,8 @@ fn init_inner() -> Result<(), String> {
         let device = defer::install(device);
         // (Above it, the pushes and begins that unsettle pushed start values: `pushkeep`.)
         let device = pushkeep::install(device);
+        // (Outermost, off by default: whether all that a submitted command buffer names is still there.)
+        let device = alive::install(device);
         init_stage(4);
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
@@ -1759,6 +1762,7 @@ impl Ctx {
     /// vkCmdPushDescriptorSetKHR, into `cmd`'s list when this thread
     /// claimed it (`defer`).
     pub unsafe fn push_descriptors(&self, cmd: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, writes: &[vk::WriteDescriptorSet]) {
+        alive::pushed(cmd, writes);
         if !defer::push_descriptors(cmd, bp, layout, set, writes) {
             defer::direct(cmd);
             unsafe { self.push_desc.cmd_push_descriptor_set(cmd, bp, layout, set, writes) }
@@ -1827,9 +1831,10 @@ impl Ctx {
 
     /// The two heaps' usage by this process and budgets, bytes, as the driver reports them
     /// (VK_EXT_memory_budget): the largest device-local heap (its budget at most `vram_cap`,
-    /// `DS_SIM_VRAM_MIB` and the limit, `limit::now`) and the largest other one (`DS_SIM_HOST_MIB`); and the heaps' sizes.
+    /// `DS_SIM_VRAM_MIB` and the limit, `limit::now`) and the largest other one (`DS_SIM_HOST_MIB`); the heaps' sizes; and
+    /// the first one's budget with the limit left out: what the driver grants.
     /// Each reading of the first goes on the account of the video memory limit (`limit`).
-    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64)> {
+    fn heap_budgets(&self) -> Option<(Option<(u64, u64)>, Option<(u64, u64)>, u64, u64)> {
         let before = limit::LEDGER.before_reading();
         let (props, budget) = self.memory_budget_snapshot()?;
         let n = props.memory_heap_count as usize;
@@ -1844,14 +1849,16 @@ impl Ctx {
         }
         let most = vram_cap().min(sim_vram_limit().unwrap_or(u64::MAX)).min(match limit::now() { 0 => u64::MAX, l => l });
         let dev = d.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(most)));
+        // (Without the limit the two are one: `DS_SIM_VRAM_MIB` is a grant then, else the limit.)
+        let granted = d.map_or(0, |i| budget.heap_budget[i].min(if limit::now() == 0 { most } else { vram_cap() }));
         let host = h.map(|i| (budget.heap_usage[i], budget.heap_budget[i].min(sim_host_limit().unwrap_or(u64::MAX))));
         // (Linux: within what the card has free for every process, `kernel_free`.)
         #[cfg(target_os = "linux")]
-        let (dev, host) = match kernel_free(d.map_or(0, |i| props.memory_heaps[i].size)) {
-            Some((vf, gf)) => (dev.map(|(u, b)| (u, b.min(u + vf))), host.map(|(u, b)| (u, b.min(u + gf)))),
-            None => (dev, host),
+        let (dev, host, granted) = match kernel_free(d.map_or(0, |i| props.memory_heaps[i].size)) {
+            Some((vf, gf)) => (dev.map(|(u, b)| (u, b.min(u + vf))), host.map(|(u, b)| (u, b.min(u + gf))), granted.min(dev.map_or(0, |d| d.0) + vf)),
+            None => (dev, host, granted),
         };
-        Some((dev, host, sizes))
+        Some((dev, host, sizes, granted))
     }
 
     /// Linux: each heap's budget at most what the two heaps leave together, less a margin
@@ -1867,10 +1874,11 @@ impl Ctx {
     /// Each heap also keeps a floor of its own (`heap_floor`): the rooms' sum said 2.9 GiB while
     /// the GTT had 1.4 left, and the next 1.3 GiB the kernel moved out of video memory filled it
     /// (the same tester, 2026-12-18, after 19 minutes). Video memory is planned for up to its floor,
-    /// so that little is moved out; the GTT's is kept by those who place there
+    /// so that little is moved out (the floor of what the driver grants: the limit has its own
+    /// margins, `planned`); the GTT's is kept by those who place there
     /// (`exec::host_margins`, `system_alloc`, `gtt_short`).
     /// Elsewhere (Windows pages video memory itself; unified memory has one heap) as reported.
-    fn combined(&self, dev: Option<(u64, u64)>, host: Option<(u64, u64)>, sizes: u64) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    fn combined(&self, dev: Option<(u64, u64)>, host: Option<(u64, u64)>, sizes: u64, granted: u64) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
         if !cfg!(target_os = "linux") || combined_margin(sizes) == 0 {
             return (dev, host);
         }
@@ -1879,7 +1887,7 @@ impl Ctx {
         let margin = combined_margin(sizes);
         let room = free.saturating_sub(margin);
         note_combined(du, db, hu, hb, free, margin);
-        let planned = db.saturating_sub(heap_floor(db));
+        let planned = planned(db, granted);
         (Some((du, planned.min(du + room))), Some((hu, hb.min(hu + room))))
     }
 
@@ -1887,8 +1895,8 @@ impl Ctx {
     /// bytes (None without VK_EXT_memory_budget). Linux: at most what both heaps leave
     /// (`combined`).
     pub fn device_budget(&self) -> Option<(u64, u64)> {
-        let (dev, host, sizes) = self.heap_budgets()?;
-        self.combined(dev, host, sizes).0
+        let (dev, host, sizes, granted) = self.heap_budgets()?;
+        self.combined(dev, host, sizes, granted).0
     }
 
     /// This process's usage of the largest heap that is not device-local (imported guest memory
@@ -1896,8 +1904,8 @@ impl Ctx {
     /// `DS_SIM_HOST_MIB`, bytes (None without VK_EXT_memory_budget or such a heap). Linux: at
     /// most what both heaps leave (`combined`).
     pub fn host_budget(&self) -> Option<(u64, u64)> {
-        let (dev, host, sizes) = self.heap_budgets()?;
-        self.combined(dev, host, sizes).1
+        let (dev, host, sizes, granted) = self.heap_budgets()?;
+        self.combined(dev, host, sizes, granted).1
     }
 
     /// `DS_SIM_VRAM_MIB` (a test, `sim_vram_limit`): whether an allocation of `size` bytes in
@@ -2353,9 +2361,8 @@ pub fn mem_owners_line() -> String {
         let st: Vec<u64> = hostmem::dmabuf::CHUNK_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
         let gb = crate::sections::GIVEN_BACK.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
         let wait = crate::sections::giving_back();
-        let hl = hostmem::dmabuf::HOLE_STATS.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) >> 20);
         let sp: Vec<u64> = hostmem::dmabuf::SPARSE_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; pages never touched before made by imports {} MiB, {} of them in the window asked for; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], hl[0], hl[1], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2]) + &crate::sections::ahead::again_status()
+        format!("; dma-buf chunks live {c} ({} MiB, {w} windows in them); made {}, freed {}, windows bound into chunks {}, imported alone {}; released guest memory given back {} MiB direct ({} of it never mapped: pages imports made), {} anonymous, {} waiting for its age, {} for its imports (longest step {} us){}; sparse windows over chunks {} ({} binds, {} live, {} refused)", b >> 20, st[0], st[1], st[2], st[3], gb[0], crate::sections::UNTOUCHED_BACK.load(std::sync::atomic::Ordering::Relaxed) >> 20, gb[1], wait[0] >> 20, wait[1] >> 20, hostmem::dmabuf::GIVE_BACK_LONGEST_US.load(std::sync::atomic::Ordering::Relaxed), if crate::sections::want_back() { "" } else { ", kept: memory to spare" }, sp[0], sp[1], sp[3], sp[2]) + &crate::sections::ahead::again_status()
     };
     #[cfg(not(target_os = "linux"))]
     let chunks = String::new();
@@ -2453,6 +2460,28 @@ fn combined_margin(sizes: u64) -> u64 {
 /// 256 MiB to 1 GiB.
 fn heap_floor(budget: u64) -> u64 {
     (budget / 16).clamp(256 << 20, 1 << 30)
+}
+
+/// How far video memory is planned for (`Ctx::combined`): to its budget `budget`, and to the floor
+/// under what the driver grants, `granted`. Under the video memory limit the budget is the limit,
+/// which lies under the grant by a margin of its own and keeps a reserve besides (`limit::marks`):
+/// the floor taken off it once more left 0.9 GiB of a 16 GiB card empty while textures went.
+fn planned(budget: u64, granted: u64) -> u64 {
+    budget.min(granted.saturating_sub(heap_floor(granted)))
+}
+
+/// The floor comes off the grant, once.
+#[test]
+fn video_memory_is_planned_up_to_the_limit_or_the_floor_under_the_grant() {
+    let m = |n: u64| n << 20;
+    // Without a limit: the budget is the grant.
+    assert_eq!(planned(m(16000), m(16000)), m(15000));
+    // The limit of a 16 GiB card, 15,547 MiB granted: the floor's line, which is the lower one.
+    assert_eq!(planned(m(14732), m(15547)), m(15547) - heap_floor(m(15547)));
+    assert!(planned(m(14732), m(15547)) > m(14732) - heap_floor(m(14732)) + m(700));
+    // A chosen limit far under the grant holds as it is; one above the grant changes nothing.
+    assert_eq!(planned(m(8192), m(15547)), m(8192));
+    assert_eq!(planned(m(9000), m(8000)), m(7500));
 }
 
 /// The GTT's floor: twice `heap_floor`, for what the kernel moves there out of video memory comes
@@ -3410,11 +3439,11 @@ impl Ctx {
         // budget leaves out. The spare is asked of the heap itself; of `combined`'s rest only that
         // the allocation fits, which has a margin of its own: both taken off, an 8 GB card with
         // 8 GB of GTT got no fallback past 4 GB of GTT in use, and Demon's Souls no HUD for 70 s.)
-        if let Some((dev, host, sizes)) = if room { self.heap_budgets() } else { None } {
+        if let Some((dev, host, sizes, granted)) = if room { self.heap_budgets() } else { None } {
             if let Some((used, budget)) = host {
                 room = used + size + SYSTEM_SPARE.max(budget / 8) <= budget;
             }
-            if let Some((used, rest)) = self.combined(dev, host, sizes).1 {
+            if let Some((used, rest)) = self.combined(dev, host, sizes, granted).1 {
                 room = room && used + size <= rest;
             }
         }

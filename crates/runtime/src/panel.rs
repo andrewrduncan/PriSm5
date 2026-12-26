@@ -11,8 +11,10 @@
 //! (`dsconfig::panel_button`, `buttons`). While it is open the game gets neutral input (as while
 //! the system text box is open) and keeps running.
 //!
-//! Navigation: up and down choose a setting, left and right change its value, Cross / A (Enter)
-//! applies the changes, Circle / B (Esc) closes and drops changes not applied. The selected
+//! Navigation (as PriSm5 OS's): up and down choose a setting, left and right change its value,
+//! Cross / A selects (an action row such as Calibrate HDR, a Quit Game item), Square / X applies
+//! the changes, Circle / B closes and drops changes not applied. On the keyboard Enter selects
+//! on an action row and applies elsewhere, X applies, Esc closes. The selected
 //! setting's description (the catalog's tooltip) shows under the list.
 //!
 //! Tabs: Quit Game and Settings, L1 / R1 (LB / RB, Tab on the keyboard, or a click on the tab)
@@ -39,7 +41,15 @@ pub enum Values {
     Choice(Vec<String>),
     /// A number from `min` to `max` in steps of `step` (the value is its f32 bits).
     Slider { min: f32, max: f32, step: f32 },
+    /// No value: Cross / A (Enter) selects it: the row does something (its text, shown as the value).
+    Action(String),
 }
+
+/// A row's key for an HDR display value (`crate::hdr::SETTINGS`): kept in advanced.txt, not in
+/// pcsettings.txt.
+const HDR_KEY: &str = "hdr:";
+/// The row that opens the HDR calibration (`crate::hdr`).
+const CALIBRATE_KEY: &str = "action:hdr-calibrate";
 
 /// A row of the panel: a setting, its value in effect and the value shown (changed, not yet
 /// applied, when they differ).
@@ -60,6 +70,7 @@ impl Row {
         match &self.values {
             Values::Choice(o) => o.get(v as usize).cloned().unwrap_or_else(|| v.to_string()),
             Values::Slider { .. } => format!("{:.1}", f32::from_bits(v)),
+            Values::Action(t) => t.clone(),
         }
     }
 
@@ -73,6 +84,7 @@ impl Row {
                 let x = min + ((x - min) / step).round() * step;
                 x.clamp(*min, *max).to_bits()
             }
+            Values::Action(_) => v,
         }
     }
 
@@ -90,6 +102,7 @@ impl Row {
                 let x = f32::from_bits(v);
                 if x.is_finite() { x.clamp(*min, *max).to_bits() } else { min.to_bits() }
             }
+            Values::Action(_) => 0,
         }
     }
 }
@@ -101,6 +114,9 @@ pub enum Nav {
     Down,
     Left,
     Right,
+    /// Cross / A: an action row's action, a Quit Game item.
+    Select,
+    /// Square / X: the changes waiting applied.
     Apply,
     Close,
     /// L1 / LB: the tab to the left (the tabs wrap round).
@@ -171,6 +187,8 @@ pub enum Outcome {
     Close,
     /// Quit Game confirmed: the session ends.
     Quit,
+    /// Cross / A on an action row: its key.
+    Action(String),
 }
 
 /// The panel's state: the rows, the selected one and the first in view.
@@ -217,12 +235,12 @@ impl Panel {
                 self.quit_sel = (self.quit_sel + 1) % QUIT_ITEMS;
                 Outcome::Moved
             }
-            Nav::Apply if self.confirm => Outcome::Quit,
-            Nav::Apply if self.quit_sel == 0 => {
+            Nav::Select if self.confirm => Outcome::Quit,
+            Nav::Select if self.quit_sel == 0 => {
                 self.confirm = true;
                 Outcome::Moved
             }
-            Nav::Apply => Outcome::Close,
+            Nav::Select => Outcome::Close,
             _ => Outcome::Same,
         }
     }
@@ -274,6 +292,13 @@ impl Panel {
                     return Outcome::Same;
                 }
                 r.pending = v;
+                Outcome::Moved
+            }
+            Nav::Select if matches!(self.rows[self.sel].values, Values::Action(_)) => Outcome::Action(self.rows[self.sel].key.clone()),
+            // (Cross on a value: where it is changed and applied, said.)
+            Nav::Select => {
+                let apply = if crate::input::pad_is_playstation() { "Square" } else { "X" };
+                self.status = format!("Left and right change it; {apply} applies the changes.");
                 Outcome::Moved
             }
             Nav::Apply => Outcome::Apply(
@@ -342,7 +367,73 @@ fn rows_now() -> Vec<Row> {
             (row.value, row.pending) = (v, v);
             row
         })
+        .chain(hdr_rows())
         .collect()
+}
+
+/// The HDR rows: HDR, the display's peak and full-screen brightness and black level (advanced
+/// settings, `crate::hdr`, which PriSm5 OS lists too), then Calibrate HDR.
+fn hdr_rows() -> Vec<Row> {
+    const NEXT_START: &str = "Used by games that ask for it: some at once, others the next time they start.";
+    let tooltip = |id: &str| match id {
+        "hdr" => "Automatic gives the game HDR while the screen is in HDR mode. Off always gives it a standard (SDR) picture.".to_string(),
+        "hdr_range" => "The most the peak and full-screen brightness can be, and the calibration's brightest white. 2000 suits most TVs; the brightest reach about 5,400 nits.".to_string(),
+        "hdr_peak" => format!("The brightest a small highlight gets on your screen. Calibrate HDR finds it. {NEXT_START}"),
+        "hdr_full_screen" => format!("The brightest your whole screen gets at once, never above the peak. Calibrate HDR finds it. {NEXT_START}"),
+        _ => format!("The faintest grey your screen shows above black. Calibrate HDR finds it. {NEXT_START}"),
+    };
+    let label = |id: &str| match id {
+        "hdr" => "HDR",
+        "hdr_range" => "HDR Range Maximum",
+        "hdr_peak" => "HDR Peak Brightness",
+        "hdr_full_screen" => "HDR Full-Screen Brightness",
+        _ => "HDR Black Level",
+    };
+    let mut rows: Vec<Row> = crate::hdr::SETTINGS
+        .iter()
+        .map(|s| {
+            let v = crate::hdr::index(s);
+            Row { key: format!("{HDR_KEY}{}", s.id), label: label(s.id).into(), tooltip: tooltip(s.id), values: Values::Choice(crate::hdr::labels(s)), value: v, pending: v }
+        })
+        .collect();
+    rows.push(Row {
+        key: CALIBRATE_KEY.into(),
+        label: "Calibrate HDR".into(),
+        tooltip: "Finds the three values above on this screen, in three steps. Needs the game's picture in HDR.".into(),
+        values: Values::Action("Start".into()),
+        value: 0,
+        pending: 0,
+    });
+    rows
+}
+
+/// The HDR rows' lists of values made those that may be chosen now (`crate::hdr::labels`: the
+/// range maximum limits the peak and full screen); true when one changed.
+fn hdr_lists(p: &mut Panel) -> bool {
+    let mut changed = false;
+    for r in &mut p.rows {
+        let Some(id) = r.key.strip_prefix(HDR_KEY) else { continue };
+        let Some(s) = crate::hdr::SETTINGS.iter().find(|s| s.id == id) else { continue };
+        let now = Values::Choice(crate::hdr::labels(s));
+        if r.values != now {
+            r.values = now;
+            r.value = r.fit(r.value);
+            r.pending = r.fit(r.pending);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// A row's value in effect now: the PC settings' store, or an HDR value (`hdr_rows`).
+fn value_now(key: &str) -> Option<u32> {
+    if let Some(id) = key.strip_prefix(HDR_KEY) {
+        return crate::hdr::SETTINGS.iter().find(|s| s.id == id).map(|s| crate::hdr::index(s));
+    }
+    if key == CALIBRATE_KEY {
+        return None;
+    }
+    crate::pcsettings::store::value(key)
 }
 
 static PANEL: Mutex<Option<Panel>> = Mutex::new(None);
@@ -352,6 +443,8 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 static EDITS: AtomicU64 = AtomicU64::new(0);
 /// The store's change count the rows were last read at (`store::GENERATION`).
 static STORE_SEEN: AtomicU64 = AtomicU64::new(0);
+/// The HDR values' change count the rows were last read at (`hdr::GENERATION`).
+static HDR_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the panel is open (the game's input is held back meanwhile).
 pub fn active() -> bool {
@@ -370,6 +463,9 @@ pub fn open_on(tab: Tab, how: &str) {
         return;
     }
     STORE_SEEN.store(crate::pcsettings::store::GENERATION.load(Relaxed), Relaxed);
+    // (The HDR values again from advanced.txt: PriSm5 OS may have changed them.)
+    crate::hdr::reload();
+    HDR_SEEN.store(crate::hdr::GENERATION.load(Relaxed), Relaxed);
     let mut p = Panel::new(rows_now());
     p.show(tab);
     crate::info!("panel: open on {} ({how}): {}", tab.title(), p.rows.iter().map(|r| format!("{} {}", r.label, r.text(r.value))).collect::<Vec<_>>().join(", "));
@@ -380,6 +476,7 @@ pub fn open_on(tab: Tab, how: &str) {
 
 /// Closes the panel; changes not applied are dropped.
 pub fn close(how: &str) {
+    crate::hdr::cancel(how);
     let Some(p) = PANEL.lock().take() else { return };
     OPEN.store(false, Relaxed);
     EDITS.fetch_add(1, Relaxed);
@@ -411,6 +508,21 @@ pub fn toggle_settings(how: &str) {
 /// A navigation step (from the pad, the keys, the mouse or the control channel); false when
 /// the panel is not open.
 pub fn nav(n: Nav, how: &str) -> bool {
+    if crate::hdr::calibrating() && PANEL.lock().is_some() {
+        let status = match crate::hdr::nav(n) {
+            crate::hdr::CalOutcome::Same => return true,
+            crate::hdr::CalOutcome::Moved => None,
+            crate::hdr::CalOutcome::Done(peak, full, black) => Some(format!("HDR calibrated: peak {peak:.0}, full screen {full:.0}, black {black} nits. Games that ask for it use it at once or at their next start.")),
+            crate::hdr::CalOutcome::Cancelled => Some("HDR calibration closed; nothing changed.".to_string()),
+        };
+        if let Some(status) = status
+            && let Some(p) = PANEL.lock().as_mut()
+        {
+            p.status = status;
+        }
+        EDITS.fetch_add(1, Relaxed);
+        return true;
+    }
     let mut g = PANEL.lock();
     let Some(p) = g.as_mut() else { return false };
     match p.nav(n) {
@@ -427,6 +539,18 @@ pub fn nav(n: Nav, how: &str) -> bool {
             close(how);
             crate::info!("panel: Quit Game confirmed ({how}): the session ends");
             crate::quit::REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Outcome::Action(key) => {
+            if key == CALIBRATE_KEY {
+                match crate::hdr::start() {
+                    Ok(()) => crate::info!("panel: HDR calibration opened ({how})"),
+                    Err(why) => {
+                        crate::info!("panel: HDR calibration not opened: {why}");
+                        p.status = why.to_string();
+                    }
+                }
+                EDITS.fetch_add(1, Relaxed);
+            }
         }
         Outcome::Apply(changes) => {
             p.applied(&changes);
@@ -452,6 +576,13 @@ fn commit(changes: Vec<Change>) {
             for changes in rx {
                 for c in &changes {
                     crate::info!("panel: {} {} -> {}", c.label, c.from, c.to);
+                    if let Some(id) = c.key.strip_prefix(HDR_KEY) {
+                        let Some(s) = crate::hdr::SETTINGS.iter().find(|s| s.id == id) else { continue };
+                        if let Err(e) = crate::hdr::choose(s, c.bits as usize) {
+                            crate::warn!("panel: {} not kept: {e}", c.label);
+                        }
+                        continue;
+                    }
                     if !crate::pcsettings::store::set_value(&c.key, c.bits) {
                         crate::warn!("panel: {} not kept (no such setting)", c.key);
                     }
@@ -474,6 +605,7 @@ fn commit(changes: Vec<Change>) {
 pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     const A: u32 = 1 << 0;
     const B: u32 = 1 << 1;
+    const X: u32 = 1 << 2;
     const LB: u32 = 1 << 4;
     const RB: u32 = 1 << 5;
     const VIEW: u32 = 1 << 10;
@@ -538,6 +670,8 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     } else if pressed & RB != 0 {
         nav(Nav::NextTab, "pad");
     } else if pressed & A != 0 {
+        nav(Nav::Select, "pad");
+    } else if pressed & X != 0 {
         nav(Nav::Apply, "pad");
     } else if pressed & B != 0 {
         nav(Nav::Close, "pad");
@@ -619,7 +753,8 @@ pub const HOTKEY_VK: u8 = 0x71;
 
 /// A key pressed in the game's window (Windows' virtual-key code): true when the panel takes
 /// it (F2 always; every key while the panel is open). Up and Down (W, S) choose, Left and Right
-/// (A, D) change, Enter (Space, E) applies, Esc (Backspace) closes, Tab (Q, R) changes the tab.
+/// (A, D) change, Enter (Space, E) selects on an action row (Calibrate HDR, the Quit Game tab's
+/// items) and applies elsewhere, X applies, Esc (Backspace) closes, Tab (Q, R) changes the tab.
 pub fn key_down(vk: u8, repeat: bool) -> bool {
     if vk == HOTKEY_VK {
         if !repeat {
@@ -636,7 +771,8 @@ pub fn key_down(vk: u8, repeat: bool) -> bool {
         0x28 | 0x53 => Some(Nav::Down),
         0x25 | 0x41 => Some(Nav::Left),
         0x27 | 0x44 => Some(Nav::Right),
-        0x0D | 0x20 | 0x45 if !repeat => Some(Nav::Apply),
+        0x0D | 0x20 | 0x45 if !repeat => Some(if enter_selects() { Nav::Select } else { Nav::Apply }),
+        0x58 if !repeat => Some(Nav::Apply),
         0x1B | 0x08 if !repeat => Some(Nav::Close),
         0x09 | 0x52 if !repeat => Some(Nav::NextTab),
         0x51 if !repeat => Some(Nav::PrevTab),
@@ -646,6 +782,11 @@ pub fn key_down(vk: u8, repeat: bool) -> bool {
         nav(n, "keys");
     }
     true
+}
+
+/// Enter selects (on the Quit Game tab, on an action row) rather than applies.
+fn enter_selects() -> bool {
+    PANEL.lock().as_ref().is_some_and(|p| p.tab == Tab::Quit || p.rows.get(p.sel).is_some_and(|r| matches!(r.values, Values::Action(_))))
 }
 
 /// The mouse wheel over the window while the panel is open: `delta` in WM_MOUSEWHEEL's units
@@ -695,7 +836,7 @@ pub fn click(x: i32, y: i32, left: bool) {
             p.quit_sel = i;
             EDITS.fetch_add(1, Relaxed);
             drop(g);
-            nav(Nav::Apply, "click");
+            nav(Nav::Select, "click");
         }
         Some(Hit::Row(i, side)) => {
             let mut g = PANEL.lock();
@@ -726,13 +867,16 @@ pub fn click(x: i32, y: i32, left: bool) {
 }
 
 /// Control channel `panel ...` (tests without a controller): open, close, toggle, up, down,
-/// left, right, apply, back, prev-tab, next-tab, state.
+/// left, right, select, apply, back, prev-tab, next-tab, state.
 pub fn control(arg: &str) -> Result<(), String> {
     match arg {
         "open" => open("control"),
         "close" => close("control"),
         "toggle" => toggle("control"),
         "state" => {
+            if let Some(cal) = crate::hdr::describe() {
+                crate::info!("panel: {cal}");
+            }
             let g = PANEL.lock();
             match g.as_ref() {
                 None => crate::info!("panel: closed"),
@@ -754,11 +898,12 @@ pub fn control(arg: &str) -> Result<(), String> {
                 "down" => Nav::Down,
                 "left" => Nav::Left,
                 "right" => Nav::Right,
+                "select" => Nav::Select,
                 "apply" => Nav::Apply,
                 "back" => Nav::Close,
                 "prev-tab" => Nav::PrevTab,
                 "next-tab" => Nav::NextTab,
-                _ => return Err(format!("panel: '{arg}': open, close, toggle, up, down, left, right, apply, back, prev-tab, next-tab or state")),
+                _ => return Err(format!("panel: '{arg}': open, close, toggle, up, down, left, right, select, apply, back, prev-tab, next-tab or state")),
             };
             if !nav(n, "control") {
                 return Err("panel: not open".into());
@@ -895,13 +1040,13 @@ pub fn wrap(text: &str, max: f32, lines: usize, measure: impl Fn(&str) -> f32) -
 /// The panel's buttons and keys for what `p` shows, named as the controller in use shows them.
 fn hints(p: &Panel) -> [String; 2] {
     let ps = crate::input::pad_is_playstation();
-    let (ok, back) = if ps { ("Cross", "Circle") } else { ("A", "B") };
+    let (ok, back, x) = if ps { ("Cross", "Circle", "Square") } else { ("A", "B", "X") };
     let tabs = if ps { "L1/R1" } else { "LB/RB" };
     let menu = if cfg!(target_os = "macos") { "F2 or Cmd+," } else { "F2" };
     match (p.tab, p.confirm) {
         (Tab::Quit, true) => [format!("{ok} Quit    {back} Back"), "Keys: Enter quits, Esc goes back".into()],
         (Tab::Quit, false) => [format!("Up/Down Choose    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter selects, Esc closes, Tab changes tab; {menu} opens and closes")],
-        (Tab::Settings, _) => [format!("Up/Down Choose    Left/Right Change    {ok} Apply    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter applies, Esc closes, Tab changes tab; {menu} opens and closes")],
+        (Tab::Settings, _) => [format!("Up/Down Choose    Left/Right Change    {x} Apply    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter or X applies (Enter selects an action), Esc closes, Tab changes tab; {menu} opens and closes")],
     }
 }
 
@@ -927,18 +1072,31 @@ static DRAWN: Mutex<Option<((u64, u64), Arc<Vec<u8>>, u32, u32, Geometry, f32)>>
 /// The panel as a picture for a frame shown at `pw` x `ph` (None when it is closed); drawn
 /// again only when what it shows, the picture's size or HDR change. `hdr`: HDR10 values.
 pub fn picture(pw: u32, ph: u32, hdr: bool) -> Option<Picture> {
-    if !active() {
+    // (The HDR calibration covers the picture meanwhile: `crate::hdr::picture`.)
+    if !active() || crate::hdr::calibrating() {
         *PLACED.lock() = None;
         return None;
     }
+    // (The HDR values read again every 2 s while open: PriSm5 OS's changes show.)
+    static RELOADED: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut r = RELOADED.lock();
+        if r.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            *r = Some(Instant::now());
+            crate::hdr::reload();
+        }
+    }
     // (A value changed elsewhere since: shown.)
     let store = crate::pcsettings::store::GENERATION.load(Relaxed);
-    if STORE_SEEN.swap(store, Relaxed) != store {
+    let hdr_gen = crate::hdr::GENERATION.load(Relaxed);
+    if STORE_SEEN.swap(store, Relaxed) != store || HDR_SEEN.swap(hdr_gen, Relaxed) != hdr_gen {
         let mut g = PANEL.lock();
-        if let Some(p) = g.as_mut()
-            && p.refresh(|k| crate::pcsettings::store::value(k))
-        {
-            EDITS.fetch_add(1, Relaxed);
+        if let Some(p) = g.as_mut() {
+            // (The peak's and full screen's lists follow the range maximum.)
+            let lists = hdr_lists(p);
+            if p.refresh(value_now) || lists {
+                EDITS.fetch_add(1, Relaxed);
+            }
         }
     }
     let key = (EDITS.load(Relaxed), (pw as u64) << 32 | (ph as u64) << 1 | hdr as u64);
@@ -1063,8 +1221,8 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     }
     let pending = p.pending();
     let (status, scolor) = if pending > 0 {
-        let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
-        let what = if pending == 1 { "1 change not applied: {ok} or Enter applies it, {back} or Esc drops it.".to_string() } else { format!("{pending} changes not applied: {{ok}} or Enter applies them, {{back}} or Esc drops them.") };
+        let (ok, back) = if crate::input::pad_is_playstation() { ("Square", "Circle") } else { ("X", "B") };
+        let what = if pending == 1 { "1 change not applied: {ok} applies it, {back} or Esc drops it.".to_string() } else { format!("{pending} changes not applied: {{ok}} applies them, {{back}} or Esc drops them.") };
         (what.replace("{ok}", ok).replace("{back}", back), CHANGED)
     } else {
         (p.status.clone(), GOOD)
@@ -1213,6 +1371,30 @@ mod tests {
         ])
     }
 
+    /// The HDR rows are the HDR settings at their defaults (no file: HDR Automatic, 1000, 600,
+    /// 0 nits), then Calibrate HDR, whose Cross is its action when nothing waits to be applied.
+    #[test]
+    fn hdr_rows_and_the_calibrate_action() {
+        let rows = hdr_rows();
+        let text: Vec<String> = rows.iter().map(|r| r.text(r.value)).collect();
+        assert_eq!(text, ["Automatic", "2000 nits", "1000 nits", "600 nits", "0 nits", "Start"]);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["hdr:hdr", "hdr:hdr_range", "hdr:hdr_peak", "hdr:hdr_full_screen", "hdr:hdr_black", CALIBRATE_KEY]);
+        // (The peak's list ends at the range maximum.)
+        assert_eq!(rows[2].text(match &rows[2].values { Values::Choice(l) => l.len() as u32 - 1, _ => 0 }), "2000 nits");
+        let mut p = Panel::new(rows);
+        p.select(5);
+        assert!(!p.rows[5].can_step(1));
+        assert_eq!(p.nav(Nav::Select), Outcome::Action(CALIBRATE_KEY.into()));
+        // (A change waiting: Square applies it, as anywhere in the list; Cross on a value
+        // doesn't.)
+        p.select(2);
+        assert_eq!(p.nav(Nav::Right), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Select), Outcome::Moved);
+        assert_eq!(p.pending(), 1);
+        p.select(5);
+        assert!(matches!(p.nav(Nav::Apply), Outcome::Apply(c) if c.len() == 1 && c[0].to == "1037 nits"));
+    }
+
     #[test]
     fn up_and_down_move_and_wrap() {
         let mut p = sample();
@@ -1320,17 +1502,17 @@ mod tests {
         let mut p = sample();
         p.show(Tab::Quit);
         assert_eq!(p.nav(Nav::Left), Outcome::Same, "no values on the Quit Game tab");
-        assert_eq!(p.nav(Nav::Apply), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Select), Outcome::Moved);
         assert!(p.confirm);
         assert_eq!(p.nav(Nav::Down), Outcome::Same, "the question holds the selection");
         assert_eq!(p.nav(Nav::Close), Outcome::Moved, "Circle while asked: back, not closed");
         assert!(!p.confirm);
-        assert_eq!(p.nav(Nav::Apply), Outcome::Moved);
-        assert_eq!(p.nav(Nav::Apply), Outcome::Quit);
+        assert_eq!(p.nav(Nav::Select), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Select), Outcome::Quit);
         // A tab change drops the question.
         let mut p = sample();
         p.show(Tab::Quit);
-        p.nav(Nav::Apply);
+        p.nav(Nav::Select);
         p.nav(Nav::NextTab);
         p.nav(Nav::PrevTab);
         assert!(!p.confirm);
@@ -1343,7 +1525,7 @@ mod tests {
         p.show(Tab::Quit);
         assert_eq!(p.nav(Nav::Down), Outcome::Moved);
         assert_eq!(p.quit_sel, 1);
-        assert_eq!(p.nav(Nav::Apply), Outcome::Close);
+        assert_eq!(p.nav(Nav::Select), Outcome::Close);
         assert_eq!(p.nav(Nav::Up), Outcome::Moved);
         assert_eq!(p.quit_sel, 0);
     }
@@ -1425,7 +1607,7 @@ mod tests {
         let mut quit = sample();
         quit.show(Tab::Quit);
         let mut asked = quit.clone();
-        asked.nav(Nav::Apply);
+        asked.nav(Nav::Select);
         for (name, p) in [("settings", &p), ("quit", &quit), ("asked", &asked)] {
         for (pw, ph) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let s = scale_for(pw, ph);

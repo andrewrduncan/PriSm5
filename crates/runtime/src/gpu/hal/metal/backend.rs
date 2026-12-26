@@ -585,6 +585,8 @@ impl Backend for Metal {
             // (Metal's depth clip mode clamps or clips, not both.)
             viewport_clamp: false,
             cheap_batches: false,
+            // (Apple silicon: one memory pool, `Storage` above.)
+            shared_memory: true,
             import_align: import_align(),
         }
     }

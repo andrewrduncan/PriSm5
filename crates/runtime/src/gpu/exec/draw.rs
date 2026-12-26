@@ -1524,6 +1524,13 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     );
 }
 
+/// Whether a draw uses its depth target's stencil: tests or writes it (DB_DEPTH_CONTROL
+/// .STENCIL_ENABLE, bit 0) or clears it (DB_RENDER_CONTROL.STENCIL_CLEAR_ENABLE, bit 1). Only
+/// such a draw takes a stencil feed that is due; others leave it due.
+pub(crate) fn uses_stencil(dctl: u32, db_render: u32) -> bool {
+    dctl & 1 != 0 || db_render & 2 != 0
+}
+
 /// DS_ZTEST_ALWAYS_PS=<hex>[,..] (diagnosis): draws with those pixel programs pass the depth
 /// test always (do their fragments reach the depth test at all?); Some(true) with
 /// DS_ZTEST_ALWAYS_WRITE=1: they also write depth (what depth do they make?).
@@ -1968,7 +1975,7 @@ pub(crate) struct GfxRegs {
     /// DB_RENDER_OVERRIDE.
     db_override: u32,
     su_mode: u32,
-    /// SPI_SHADER_COL_FORMAT by target (`MrtSpec::formats_by_target`).
+    /// SPI_SHADER_COL_FORMAT by target (`target_formats`).
     col_format: u32,
     target_mask: u32,
     zinfo: u32,
@@ -1996,7 +2003,7 @@ impl GfxRegs {
             clip: ctx(0x28810),
             db_override: ctx(0x2800C),
             su_mode: ctx(0x28814),
-            col_format: rdna::translate::MrtSpec::formats_by_target(ctx(0x28714), ctx(0x2823C)),
+            col_format: target_formats(ctx(0x28714), ctx(0x2823C)),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
             sinfo: ctx(0x28044),
@@ -2794,6 +2801,42 @@ fn stages_share_no_binding() {
     assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
 }
 
+/// SPI_SHADER_COL_FORMAT with each output's format at its colour target's place
+/// (`MrtSpec::targets`): the register itself where no output is moved.
+fn target_formats(col_format: u32, shader_mask: u32) -> u32 {
+    let to = rdna::translate::MrtSpec::targets(col_format, shader_mask);
+    to.iter().enumerate().fold(0, |a, (n, t)| a | t.map_or(0, |t| (col_format >> (4 * n) & 0xF) << (4 * t as u32)))
+}
+
+/// Draws whose pixel outputs are packed over a gap in their targets [all; with more outputs than
+/// targets; with more targets than outputs]; and draws with a format missing between two outputs
+/// and other targets than outputs, whose outputs keep their own numbers (`MrtSpec::targets`).
+pub(crate) static PACKED_EXPORTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Counts a draw for `PACKED_EXPORTS`.
+fn note_packed_exports(col_format: u32, shader_mask: u32) {
+    let named = |r: u32| (0..8u32).filter(|n| r >> (4 * n) & 0xF != 0).fold(0u32, |a, n| a | 1 << n);
+    let (outputs, targets) = (named(col_format), named(shader_mask));
+    let moved = target_formats(col_format, shader_mask) != col_format;
+    let gap = outputs != targets && rdna::translate::MrtSpec::formats_gap(col_format);
+    let (o, t) = (outputs.count_ones(), targets.count_ones());
+    for (c, hit) in PACKED_EXPORTS.iter().zip([moved, moved && o > t, moved && t > o, gap]) {
+        if hit {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn formats_stand_at_their_targets() {
+    assert_eq!(target_formats(0x411774, 0x7001_13ff), 0x4001_1774);
+    assert_eq!(target_formats(0x477, 0x0300_03f0), 0x0400_0770);
+    for (col, mask) in [(0x1774, 0x13ff), (0x4, 0), (0, 0xf), (0x44, 0xf)] {
+        assert_eq!(target_formats(col, mask), col);
+    }
+}
+
 /// Whether a bound target's blend (CB_BLENDn_CONTROL, `blend`; `bound`: the target has a
 /// format) reads source 1 that no output writes. Only target 0 may blend with source 1, and only
 /// when the pixel stage was translated with one (`source1`: its MRT1 spec has
@@ -3041,6 +3084,9 @@ impl Exec {
             self.stop("the composite or output pass of an upscaled frame");
             return "stopped (parallel run)".into();
         }
+        // (Its own work from here: the upscaled frame's output and the UI layer below look images
+        // up before the draw does, and with no batch open they were destroyable until `begin`.)
+        let outer = self.open_gen.work_begins();
         if ps_now == super::super::upcomp::SCENE_COMPOSITE_PS {
             self.up_plan = super::super::upcomp::take_plan();
         } else if ps_now == super::super::uiscale::COMPOSITE_PS {
@@ -3061,7 +3107,6 @@ impl Exec {
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
         set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu.is_none() { Some((args.base_vertex.unwrap_or_else(|| indx_offset(cp)).max(0) as u64, args.count as u64)) } else { None });
-        let outer = self.open_gen.work_begins();
         let r = self.draw_inner(cp, &args, false);
         self.open_gen.work_ends(outer, !self.recording && self.closed.is_empty());
         set_snap_verts(None);
@@ -4204,6 +4249,7 @@ impl Exec {
             if let Some(p) = &ps {
                 super::texture_ranges_into(p, &mut textures);
             }
+            super::note_single_reads(&textures);
             let waited = self.sync_textures(&textures, SYNC_DRAW_TEXTURES);
             self.tex_scratch = textures;
             if waited && expect.is_some() {
@@ -4278,7 +4324,8 @@ impl Exec {
                 // Color targets: enabled in CB_TARGET_MASK and CB_SHADER_MASK,
                 // exported by the pixel shader with a non-zero export format.
                 let mrt_mask = ps.as_ref().map(|p| p.tr.out.mrt_mask).unwrap_or(0);
-                let col_format = rdna::translate::MrtSpec::formats_by_target(reg(0x28714), reg(0x2823C));
+                let col_format = target_formats(reg(0x28714), reg(0x2823C));
+                note_packed_exports(reg(0x28714), reg(0x2823C));
                 let target_mask = reg(0x28238) & reg(0x2823C);
                 let mut colors: [Option<Target>; MAX_RT] = [None; MAX_RT];
                 // Each colour target's metadata and clear words as bound now (`claim_meta`).
@@ -4645,7 +4692,15 @@ impl Exec {
                         Some(p) => super::image_hazards(&[&vs, p], &mut used),
                         None => super::image_hazards(&[&vs], &mut used),
                     };
-                let pending = self.held_hit(&used) || pending;
+                // A stencil feed due for the depth target counts only for a draw that uses its
+                // stencil (DB_DEPTH_CONTROL.STENCIL_ENABLE) or clears it; others leave it due.
+                let stencil_on = uses_stencil(reg(0x28800), reg(0x28000));
+                // (With the switch off nothing takes a feed noted before: it must not count.)
+                let feed_due = stencil_on
+                    && super::super::tune::stencil_feed()
+                    && images::STENCIL_DUE_N.load(Ordering::Relaxed) != 0
+                    && depth.as_ref().is_some_and(|d| images::with(|im| im.stencil_feed_due(&d.key)));
+                let pending = self.held_hit(&used) || pending || feed_due;
                 if pending && expect.is_some() {
                     delta_mismatch(2, vs.addr, ps_addr);
                 }
@@ -4659,6 +4714,18 @@ impl Exec {
                     self.resolve_overwrites(&used);
                     self.sync_block_textures(&used);
                     self.sync_depth_views(&used);
+                    if let Some(d) = depth.as_ref().filter(|d| stencil_on && images::has_stencil(d.key.format)) {
+                        if clear_s {
+                            // (A stencil clear by this draw comes after the view's write.)
+                            if images::STENCIL_DUE_N.load(Ordering::Relaxed) != 0 {
+                                images::with(|im| im.stencil_cleared(&d.key, false));
+                            }
+                        } else {
+                            // DB_Z_INFO.NUM_SAMPLES [3:2]: log2 of the surface's samples.
+                            let samples = 1u32 << ((reg(0x28040) >> 2) & 3);
+                            self.feed_stencil(d, samples);
+                        }
+                    }
                     if self.stopped {
                         return Err(super::STOPPED.into());
                     }
@@ -6657,5 +6724,17 @@ mod window_tests {
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
         assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
+    }
+}
+
+#[cfg(test)]
+mod stencil_use_tests {
+    #[test]
+    fn only_draws_that_test_write_or_clear_the_stencil_take_its_feed() {
+        // GR's and MW4's own registers: depth test and write on, stencil off.
+        assert!(!super::uses_stencil(0x0070_0766, 0));
+        assert!(!super::uses_stencil(0x0000_0076, 1)); // a depth clear only
+        assert!(super::uses_stencil(0x0000_0201, 0)); // stencil test EQUAL
+        assert!(super::uses_stencil(0, 2)); // a stencil clear
     }
 }

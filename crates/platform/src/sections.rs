@@ -246,37 +246,47 @@ pub fn giving_back() -> [u64; 2] {
     STATE.lock().as_ref().map_or([0; 2], |st| [bytes(&st.released), bytes(&st.ripe)])
 }
 
+/// What `give_back` may take next, looked at anew every `AGE`: what the title released by the last
+/// time, and the pages imports left behind (`untouched_to_ripe`). To be called with imports let in:
+/// that walk of the section's file grows with it (0.13 s at 5.5 GiB), and an import made meanwhile
+/// is in `pinned` when its pages' turn comes.
+#[cfg(target_os = "linux")]
+pub fn give_back_turn() {
+    const AGE: std::time::Duration = std::time::Duration::from_secs(10);
+    static TURNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut g = STATE.lock();
+    let Some(st) = g.as_mut() else { return };
+    let mut t = TURNED.lock();
+    if !cfg!(test) && t.is_some_and(|t| t.elapsed() < AGE) {
+        return;
+    }
+    *t = Some(std::time::Instant::now());
+    for i in 0..2 {
+        for (a, e) in std::mem::take(&mut st.released[i]) {
+            rs_add(&mut st.ripe[i], a, e);
+        }
+    }
+    let dmem = st.dmem as usize as i32 - 1;
+    drop((t, g));
+    untouched_to_ripe(dmem);
+}
+
 /// Gives the pages of free section ranges back to the system: what the title released or unmapped
-/// and did not take again for `AGE` (its memory stayed resident for the session: nothing but a
-/// hole in the section's file lets go of its pages). At most `most` bytes a call, in steps of
+/// and did not take again by the next `give_back_turn` (its memory stayed resident for the session:
+/// nothing but a hole in the section's file lets go of its pages). At most `most` bytes a call, in steps of
 /// `STEP`, each under the state's lock, which every new mapping takes first. `pinned(device,
 /// inode, a, e)`: the parts of [a, e) of that file GPU memory holds pages of. Those stay: the GPU
 /// would keep the old pages while the file gets new ones. Returns the bytes given back.
 #[cfg(target_os = "linux")]
 pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64)>) -> u64 {
-    const AGE: std::time::Duration = std::time::Duration::from_secs(10);
     const STEP: u64 = 16 << 20;
-    static TURNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut g = STATE.lock();
-    let Some(st) = g.as_mut() else { return 0 };
-    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
-    let turn = {
-        let mut t = TURNED.lock();
-        let turn = cfg!(test) || t.is_none_or(|t| t.elapsed() >= AGE);
-        if turn {
-            *t = Some(std::time::Instant::now());
-            for i in 0..2 {
-                for (a, e) in std::mem::take(&mut st.released[i]) {
-                    rs_add(&mut st.ripe[i], a, e);
-                }
-            }
-        }
-        turn
-    };
-    drop(g);
-    if turn {
-        untouched_to_ripe(files[0]);
+    if cfg!(test) {
+        give_back_turn();
     }
+    let g = STATE.lock();
+    let Some(st) = g.as_ref() else { return 0 };
+    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
+    drop(g);
     let mut done = 0;
     for (i, fd) in files.into_iter().enumerate() {
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
@@ -326,7 +336,8 @@ pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64
 /// chunk pins all its pages, `dmabuf::chunk_make`): they read zeros, and nothing but a hole
 /// lets go of them. Added to the ripe list at each turn of `give_back` (the walk of the file
 /// outside the state's lock; what was mapped meanwhile is in `dirty` by then, and a mapping after
-/// takes its range off the list, `in_use`). Demon's Souls: ~1 GB of them (census 2026-12-18).
+/// takes its range off the list, `in_use`). Demon's Souls: ~1 GB of them (census 2026-12-18). Not
+/// those made ahead of use: the title is about to map them (`ahead::MADE`).
 #[cfg(target_os = "linux")]
 fn untouched_to_ripe(fd: i32) {
     if fd < 0 {
@@ -350,6 +361,9 @@ fn untouched_to_ripe(fd: i32) {
     let Some(st) = g.as_mut() else { return };
     let mut m: BTreeMap<u64, u64> = data.into_iter().collect();
     for (&a, &e) in st.dirty[0].iter().chain(st.zero_next.iter()) {
+        rs_take(&mut m, a, e);
+    }
+    for (&a, &e) in ahead::MADE.lock().iter() {
         rs_take(&mut m, a, e);
     }
     st.untouched.clear();
@@ -923,9 +937,19 @@ pub mod ahead {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// [bytes made again after being given back, pieces left to their first use for want of memory].
     static AGAIN_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Direct memory the helper made: `untouched_to_ripe` doesn't take its pages for ones an import
+    /// left behind.
+    pub(super) static MADE: parking_lot::Mutex<std::collections::BTreeMap<u64, u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+    /// The pages of direct memory [a, e), made ahead (listed before they exist).
+    fn make(fd: i32, a: u64, e: u64) -> std::io::Result<()> {
+        super::rs_add(&mut MADE.lock(), a, e);
+        make_pages(fd, a, e - a).inspect_err(|_| _ = super::rs_take(&mut MADE.lock(), a, e))
+    }
 
     /// `give_back` let go of direct memory [a, e).
     pub(super) fn given_back(a: u64, e: u64) {
+        super::rs_take(&mut MADE.lock(), a, e);
         if ON.load(Relaxed) {
             AGAIN.lock().given_back(a, e);
         }
@@ -967,7 +991,7 @@ pub mod ahead {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
+            let ahead = std::env::var("DS_DMEM_AHEAD_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| if cfg!(test) || meminfo("MemTotal:") < SMALL_MACHINE { 0 } else { AHEAD }, |m| m << 20);
             if ahead > 0 && std::thread::Builder::new().name("dmem-ahead".into()).spawn(move || helper(ahead, warn)).is_ok() {
                 ON.store(true, Relaxed);
             }
@@ -991,6 +1015,31 @@ pub mod ahead {
         m.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
     }
 
+    /// Makes the pages of [off, off+len) of the section file `fd` that it doesn't have, cleared;
+    /// those that exist keep their bytes. Not by `fallocate`: its pages are cleared only when a
+    /// processor first touches them. A GPU import pins them as they are, and on some kernels (7.0;
+    /// not 7.3) that later clearing wipes what the GPU has written there since.
+    pub(super) fn make_pages(fd: i32, off: u64, len: u64) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        // (Before Linux 5.14 the call fails: nothing is made ahead there.)
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, off as libc::off_t) };
+        if at == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
+        }
+        let done = loop {
+            if unsafe { libc::madvise(at, len as usize, libc::MADV_POPULATE_WRITE) } == 0 {
+                break Ok(());
+            }
+            let e = Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(e);
+        };
+        unsafe { libc::munmap(at, len as usize) };
+        done
+    }
+
     fn helper(ahead: u64, warn: fn(&str)) {
         let Some(h) = super::handle(super::Sec::Dmem) else { return };
         let fd = h as usize as i32 - 1;
@@ -1004,19 +1053,9 @@ pub mod ahead {
                     AGAIN_MADE[1].fetch_add(1, Relaxed);
                     continue;
                 }
-                // (Pages that exist keep their bytes.)
-                let made = loop {
-                    if unsafe { libc::fallocate(fd, 0, a as libc::off_t, (e - a) as libc::off_t) } == 0 {
-                        break true;
-                    }
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        warn(&format!("mem: direct memory not made ahead again: {err}"));
-                        break false;
-                    }
-                };
-                if made {
-                    AGAIN_MADE[0].fetch_add(e - a, Relaxed);
+                match make(fd, a, e) {
+                    Ok(()) => _ = AGAIN_MADE[0].fetch_add(e - a, Relaxed),
+                    Err(err) => warn(&format!("mem: direct memory not made ahead again: {err}")),
                 }
                 continue;
             }
@@ -1032,13 +1071,8 @@ pub mod ahead {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
-            // (Pages that exist keep their bytes.)
             let n = STEP.min(size - done);
-            if unsafe { libc::fallocate(fd, 0, done as libc::off_t, n as libc::off_t) } != 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+            if let Err(e) = make(fd, done, done + n) {
                 warn(&format!("mem: direct memory not made ahead of use: {e}"));
                 return;
             }
@@ -1048,6 +1082,66 @@ pub mod ahead {
 
     #[cfg(test)]
     mod tests {
+        /// Pages made ahead are cleared when they are made: the kernel counts them as data. Those of
+        /// `fallocate` it counts as a hole until a processor touches them, and clears them then.
+        #[test]
+        fn pages_made_ahead_are_cleared_at_once_and_existing_ones_kept() {
+            let fd = unsafe { libc::memfd_create(c"ahead-test".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            let n = 8 * 4096u64;
+            assert_eq!(unsafe { libc::ftruncate(fd, n as libc::off_t) }, 0);
+            assert_eq!(unsafe { libc::pwrite(fd, [7u8; 4].as_ptr().cast(), 4, 3 * 4096) }, 4);
+            super::make_pages(fd, 4096, n - 4096).unwrap();
+            assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_DATA) }, 4096, "page 0 was not asked for");
+            assert_eq!(unsafe { libc::lseek(fd, 4096, libc::SEEK_HOLE) }, n as libc::off_t, "every page asked for is there");
+            let mut b = [1u8; 4];
+            for (page, want) in [(1, [0u8; 4]), (3, [7; 4]), (7, [0; 4])] {
+                assert_eq!(unsafe { libc::pread(fd, b.as_mut_ptr().cast(), 4, page * 4096) }, 4);
+                assert_eq!(b, want, "page {page}");
+            }
+            unsafe { libc::close(fd) };
+        }
+
+        /// What a device writes into pages made ahead stays when the processor reads them first
+        /// afterwards. (The dma-buf's own mapping stands for the device: it reaches the pages past
+        /// the section file, as an import does.)
+        #[test]
+        #[ignore = "requires /dev/udmabuf"]
+        fn a_devices_writes_to_pages_made_ahead_survive_the_first_read() {
+            #[repr(C)]
+            struct Create {
+                memfd: u32,
+                flags: u32,
+                offset: u64,
+                size: u64,
+            }
+            const UDMABUF_CREATE: u64 = 0x4018_7542;
+            let n = 2u64 << 20;
+            unsafe {
+                let fd = libc::memfd_create(c"ahead-test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+                assert!(fd >= 0 && libc::ftruncate(fd, n as libc::off_t) == 0);
+                assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
+                super::make_pages(fd, 0, n).unwrap();
+                let dev = libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                assert!(dev >= 0, "no /dev/udmabuf: {}", std::io::Error::last_os_error());
+                let buf = libc::ioctl(dev, UDMABUF_CREATE as _, &Create { memfd: fd as u32, flags: 1, offset: 0, size: n });
+                assert!(buf >= 0, "{}", std::io::Error::last_os_error());
+                let map = |f: i32| {
+                    let a = libc::mmap(std::ptr::null_mut(), n as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f, 0);
+                    assert_ne!(a, libc::MAP_FAILED);
+                    a as *mut u32
+                };
+                let device = map(buf);
+                (0..n as usize / 4096).for_each(|k| device.add(k * 1024).write_volatile(0x5555 + k as u32));
+                let cpu = map(fd);
+                let lost = (0..n as usize / 4096).filter(|&k| cpu.add(k * 1024).read_volatile() != 0x5555 + k as u32).count();
+                assert_eq!(lost, 0, "pages cleared at the processor's first read");
+                libc::munmap(device.cast(), n as usize);
+                libc::munmap(cpu.cast(), n as usize);
+                [buf, dev, fd].into_iter().for_each(|f| _ = libc::close(f));
+            }
+        }
+
         /// What was given back is made again once allocated again, only that part, in steps;
         /// what was never given back, or was allocated again already, is not.
         #[test]
@@ -1535,11 +1629,17 @@ mod tests {
             // Pages the title never mapped that an import made: given back; those it mapped stay.
             let fd = handle(Sec::Dmem).unwrap() as usize as i32 - 1;
             let far = 64 * k;
-            assert_eq!(unsafe { libc::fallocate(fd, 0, far as libc::off_t, k as libc::off_t) }, 0);
+            ahead::make_pages(fd, far, k).unwrap();
+            // (And pages made ahead of use: kept.)
+            let made = 72 * k;
+            ahead::MADE.lock().insert(made, made + k);
+            ahead::make_pages(fd, made, k).unwrap();
             give_back(u64::MAX, |_, _, _, _| Vec::new());
             let d = unsafe { libc::lseek(fd, far as libc::off_t, libc::SEEK_DATA) };
             assert!(d < 0 || d as u64 >= far + k, "never mapped, made by an import: a hole again");
-            assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host((at) as u64) as *const u32) }, 7, "mapped: kept");
+            assert_eq!(unsafe { libc::lseek(fd, made as libc::off_t, libc::SEEK_DATA) }, made as libc::off_t, "made ahead: kept");
+            ahead::MADE.lock().clear();
+            assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(at) as *const u32) }, 7, "mapped: kept");
         }
         unmap_view(at).unwrap();
         #[cfg(unix)]

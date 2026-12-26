@@ -211,13 +211,8 @@ pub fn graphics_items() -> Vec<Item> {
             tooltip: s("MetalFX inserts an interpolated frame between the game's frames: about twice the frames on screen for about a tenth of the game's frame rate. Controls respond at the game's own rate."),
             kind: ItemKind::Choice(vec![s("Off"), s("MetalFX 2x")], FG_DEFAULT),
         },
-        #[cfg(windows)]
-        Item {
-            id: s("HdrOutput"),
-            label: s("HDR"),
-            tooltip: s("HDR when Windows' HDR is on. Display Adjustment sets its brightness."),
-            kind: ItemKind::Choice(vec![s("Automatic"), s("Off")], 0),
-        },
+        // (HDR, Windows only until 2026-12-25, is an advanced setting now with the display's
+        // brightness values: `crate::hdr`, kept in advanced.txt, offered on every system.)
         Item {
             id: s("AspectRatio"),
             label: s("Aspect Ratio"),
@@ -589,10 +584,10 @@ pub fn aa_list() -> &'static [(u32, &'static str)] {
     })
 }
 
-/// HDR output allowed (the PC tab's HDR: Automatic): the title is told the output is HDR while
-/// Windows' HDR is on for the window's monitor.
+/// HDR output allowed (HDR: Automatic, `crate::hdr`): the title is told the output is HDR while
+/// the screen shows HDR.
 pub fn hdr_allowed() -> bool {
-    store::value("Setting_PC_HdrOutput").unwrap_or(0) == 0
+    crate::hdr::enabled()
 }
 
 /// The menu and HUD size factor (the PC tab's Menu & HUD Size; 1.0: the original's).
@@ -667,7 +662,7 @@ pub fn state_report() {
     let up = crate::gpu::upscale::choice();
     let lines = [
         format!("WindowMode {} (window in mode {})", v("WindowMode"), crate::gpu::window::window_mode()),
-        format!("HdrOutput {} (HDR allowed {}, output range {})", v("HdrOutput"), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
+        format!("HDR {:?} (HDR allowed {}, output range {})", crate::hdr::values(), hdr_allowed(), crate::hle::libs::videoout::dynamic_range()),
         format!("AspectRatio {} (output {:?})", v("AspectRatio"), crate::dispmode::output_size()),
         format!("RenderScale {} (scale {}%)", v("RenderScale"), crate::dispmode::SCALE_PCT.load(Relaxed)),
         format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, crate::gpu::upscale::active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
@@ -700,10 +695,12 @@ pub fn init(path: std::path::PathBuf, safe: bool) {
     }
     let mut defs: Vec<store::Def> = items().iter().map(Item::def).collect();
     defs.extend(graphics_items().iter().chain(game_items().iter()).map(Item::def));
+    // The HDR values (advanced.txt beside this file; safe mode: HDR off, an HDR swapchain being
+    // the display path most likely to differ between drivers). The PC settings' HDR Off of
+    // before is carried over from this file's text.
+    crate::hdr::init(path.with_file_name("advanced.txt"), safe, &std::fs::read_to_string(&path).unwrap_or_default());
     if safe {
-        // (HDR off besides the defaults: an HDR swapchain is the display path most likely to
-        // differ between drivers.)
-        store::init_session(defs, &[("Setting_PC_HdrOutput", 1)]);
+        store::init_session(defs, &[]);
     } else {
         store::init(path, defs);
     }

@@ -25,6 +25,7 @@ pub mod emucheck;
 pub mod drawring;
 pub mod frameprobe;
 pub mod slotcensus;
+pub mod firsttex;
 pub mod hitch;
 pub mod runprobe;
 pub mod smalltrack;
@@ -43,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 267] = [
+    static ALL: [Tunable; 293] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -319,6 +320,32 @@ pub mod tune {
         Tunable { name: "shared_parts", env: "DS_SHARED_PARTS", default: if cfg!(target_os = "macos") { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_large", env: "DS_TEX_LARGE", default: if cfg!(target_os = "macos") { 0 } else { 2 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "clear_outside", env: "DS_CLEAR_OUTSIDE", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lean_ways", env: "DS_LEAN_WAYS", default: 4, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_275", env: "DS_RESERVED_275", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_276", env: "DS_RESERVED_276", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_277", env: "DS_RESERVED_277", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_278", env: "DS_RESERVED_278", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
+        Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -591,6 +618,104 @@ pub mod tune {
     #[inline]
     pub fn clear_outside() -> u64 {
         get(CLEAR_OUTSIDE)
+    }
+
+    /// The lean lane's compiled plans per thread: the entries a plan's key may take in the 1,024
+    /// (`shaders_lean::Table`): 1 direct-mapped (a key's one slot, the old way), 2, 4 (default) or 8: sets of
+    /// that many, the least recently used given up. Live (a plan placed under another value is
+    /// compiled again at worst).
+    #[inline]
+    pub fn lean_ways() -> u64 {
+        get(LEAN_WAYS)
+    }
+
+    /// Helper threads for texture uploads left for after the image cache's lock
+    /// (`images::hand_over`): they read, hash, untile and commit them while the thread that bound
+    /// them records on; each batch's hand-over waits for those not committed yet
+    /// (`images::handed_wait`), a re-upload after a mapping change too (without them its draws
+    /// sample the image's old contents until it is done). 0: none, the binding thread runs them
+    /// itself. The count is taken at the first hand-over; 0 again later stops handing over.
+    #[inline]
+    pub fn tex_helpers() -> u64 {
+        get(TEX_HELPERS)
+    }
+
+    /// Texture uploads' census (`images::tex_census_line`): per step of an upload (as the hitch
+    /// lines name them) ms and minor page faults by thread class, fresh or reused staging; the
+    /// thread's own time in its deferred uploads and its waits for other threads'; the cache
+    /// lock's wait at their commit; draws sampling an image whose re-upload is with a background
+    /// worker. 0: off.
+    #[inline]
+    pub fn tex_census() -> bool {
+        get(TEX_CENSUS) != 0
+    }
+
+    /// Textures met for the first time: their steps under the image cache's lock and the waits
+    /// for that lock, per flip beside frames of 60 ms or more, per window and on the status line
+    /// (`firsttex`). 0: off.
+    #[inline]
+    pub fn first_tex() -> bool {
+        get(FIRST_TEX) != 0
+    }
+
+    /// The fill kernel (`verify::FILL`) through a buffer format that converts its value: 1, its
+    /// element as the formatted store packs it (`verify::stored_element`) is its value when
+    /// that element repeats one 32-bit word over the stride, so the dispatch becomes a buffer fill
+    /// in place and a GPU-written colour image it covers whole is cleared to that texel
+    /// (`Images::word_filled`) instead of reloaded; 0: such a fill stays a dispatch, its writes
+    /// reload what they cover, as before; 2: as 0, and each such dispatch's output is compared
+    /// with that element once it has run (`verify::fill`; differences warned).
+    #[inline]
+    pub fn fill_formats() -> u64 {
+        get(FILL_FORMATS)
+    }
+
+    /// Commands that ask the image cache whether block copies are due for their textures
+    /// (`Exec::sync_block_textures`) or HTILE blocks wait to be marked for their depth target
+    /// (`Exec::expand_htile`) answered without its lock when nothing is due there
+    /// (`images::block_copies_due`, `images::htile_waits_for`): 0 the lock each time (the old
+    /// way), 1 the lock only when something may be due, 2 compare: the lock each time, and the
+    /// answers the lock-free check would have given counted against it ('lock-free due:' on
+    /// the status line). Live.
+    #[inline]
+    pub fn lockfree_due() -> u64 {
+        get(LOCKFREE_DUE)
+    }
+
+    /// The images over a fill's range, for whether its stores can be left out or cut
+    /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
+    /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock;
+    /// and the shown image's (`Images::rendered_at`, each flip) from those at its address
+    /// (`by_base`): 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken,
+    /// the index's counted against it ('fill index:' on the status line). Live.
+    #[inline]
+    pub fn fill_index() -> u64 {
+        get(FILL_INDEX)
+    }
+
+    /// The write-watch scrubber's turns (`Images::scrub_regions`) over a set of every image kept
+    /// at insert and removal (`Images::scrub_set`), 64 textures a turn, instead of a list made by
+    /// a walk over every image under the cache's lock whenever any image came or went
+    /// (`LOOKUP_GEN`: nearly every turn; 0.9 ms a hold in NBA, 12 s in hold131); and a range's
+    /// write marks taken after the lock only if the tracker still holds that texture's region
+    /// over the same range, unmarked. 0: the old way. Live.
+    #[inline]
+    pub fn scrub_steps() -> bool {
+        get(SCRUB_STEPS) != 0
+    }
+
+    /// Images read compressed whose DCC keys all say "the block's colour is its first texel"
+    /// (GFX9-10.3 key 0x10, Mesa's GFX9_DCC_CLEAR_SINGLE) and whose block origins a recognised
+    /// pass stored one element into (`verify::block_origin_fill`): 1, such an image is cleared
+    /// to that element where the pass runs, its overwrite mark taken (no reload of the pass's
+    /// bytes, which show one texel a block: `Images::single_colour`); 0: the pass's writes reload
+    /// the image as before; 3: as 0, but that reload, where it stands, is the clear, which is
+    /// what the console shows (the pass's bytes alone hold one texel a block; nothing read over the bus; the recording stops and goes on as at 0) while the pass is still the last to
+    /// have written there; 2: as 0, each such pass logged with the clear it would be (once per
+    /// image and colour). The status line counts them and the refusals.
+    #[inline]
+    pub fn single_clears() -> u64 {
+        get(SINGLE_CLEARS)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -890,6 +1015,78 @@ pub mod tune {
     const SHARED_PARTS: usize = 264;
     const TEX_LARGE: usize = 265;
     const CLEAR_OUTSIDE: usize = 266;
+    const LEAN_WAYS: usize = 267;
+    const TEX_CENSUS: usize = 268;
+    const FIRST_TEX: usize = 269;
+    const TEX_HELPERS: usize = 270;
+    const LOCKFREE_DUE: usize = 271;
+    const FILL_INDEX: usize = 272;
+    const SCRUB_STEPS: usize = 273;
+
+    /// The own memory of a block view stored in its texture for `EMPTY_AFTER` flips is given back
+    /// (`Images::empty_placed`); made again when the two are parted.
+    #[inline]
+    pub fn empty_views() -> bool {
+        get(EMPTY_VIEWS) != 0
+    }
+
+    const EMPTY_VIEWS: usize = 274;
+
+    // (275-282: numbers given to other branches, held by placeholders until they come in.)
+
+    /// A depth image's stencil is fed from a GPU-written colour image at its stencil plane of
+    /// its size, whose texels hold the samples' stencil bytes (`Exec::feed_stencil`): sample 0,
+    /// which our single-sampled rendering stands for. 0 (the default): the stencil keeps what was
+    /// drawn into it. Off since 2026-12-26: with it a title's shaded ground came out nearly black
+    /// in most starts (which feed does it is open); a title whose lighting needs it sets it to 1.
+    #[inline]
+    pub fn stencil_feed() -> bool {
+        get(STENCIL_FEED) != 0
+    }
+
+    const STENCIL_FEED: usize = 283;
+    const FILL_FORMATS: usize = 287;
+    const SINGLE_CLEARS: usize = 288;
+
+    // (284 to 286: numbers given to other branches, held by placeholders until they come in.)
+
+    /// A compute queue that has given no command yet passes its label waits on promises as the
+    /// others do (`Cp::relay_ready`). 0: it stands until the value is in memory. Live.
+    #[inline]
+    pub fn relay_waits() -> bool {
+        get(RELAY_WAITS) != 0
+    }
+
+    const RELAY_WAITS: usize = 289;
+
+    /// How much of the video memory limit, percent, the mirror's blocks may take before the next
+    /// ones come from the PC's memory (`limit::mirror_full`), which the card reads over the bus.
+    /// Live: for the blocks made from then on.
+    #[inline]
+    pub fn mirror_share() -> u64 {
+        get(MIRROR_SHARE).min(100)
+    }
+
+    const MIRROR_SHARE: usize = 290;
+
+    /// Past its share (`mirror_share`) the mirror still takes video memory while the card has room
+    /// (`limit::has_room`). 0: not a block more, however much is free. Live.
+    #[inline]
+    pub fn mirror_room() -> bool {
+        get(MIRROR_ROOM) != 0
+    }
+
+    const MIRROR_ROOM: usize = 291;
+
+    /// NGS2's mixer (`hle::libs::ngs2`, #57) renders the title's sound. 0: every render buffer
+    /// silent, as before the mixer (the other side of a frame-time pair). Live: from the next
+    /// grain.
+    #[inline]
+    pub fn ngs2_mix() -> bool {
+        get(NGS2_MIX) != 0
+    }
+
+    const NGS2_MIX: usize = 292;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1513,6 +1710,21 @@ pub mod tune {
         assert_eq!(ALL[SHARED_PARTS].name, "shared_parts");
         assert_eq!(ALL[TEX_LARGE].name, "tex_large");
         assert_eq!(ALL[CLEAR_OUTSIDE].name, "clear_outside");
+        assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
+        assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
+        assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
+        assert_eq!(ALL[FIRST_TEX].name, "first_tex");
+        assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
+        assert_eq!(ALL[FILL_INDEX].name, "fill_index");
+        assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
+        assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
+        assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
+        assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
+        assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
+        assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
+        assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
+        assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
 
     #[cfg(test)]
@@ -4939,6 +5151,8 @@ pub fn status_ex(with_stacks: bool) -> String {
         )
     ));
     s.push_str(&cp::shared_line());
+    #[cfg(gpu_vulkan)]
+    s.push_str(&vk::alive::status());
     s.push_str(&format!(
         "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",
         cp::MDI_STOPS.each_ref().map(|c| c.load(Ordering::Relaxed))

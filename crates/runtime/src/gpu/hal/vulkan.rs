@@ -724,6 +724,8 @@ impl super::Backend for Vulkan {
             max_workgroup_bytes: c.limits.max_compute_shared_memory_size as u64,
             viewport_clamp: c.depth_clip_control,
             cheap_batches: true,
+            // (Off: unchanged for Vulkan. An integrated GPU could turn it on once measured.)
+            shared_memory: false,
             import_align: {
                 let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut host);
@@ -1144,6 +1146,13 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
             return Err(format!("bind image: {e}"));
         }
         // (Its parts: the image, the memory's allocation, the bind.)
+        if crate::gpu::firsttex::on() && crate::gpu::images::making_texture() {
+            use crate::gpu::firsttex::{step_ns, Step};
+            let ns = |d: std::time::Duration| d.as_nanos() as u64;
+            step_ns(Step::Create, ns(t1 - t0));
+            step_ns(if mem.slab().is_some() { Step::SlabMemory } else { Step::OwnMemory }, ns(t2 - t1));
+            step_ns(Step::Bind, ns(t2.elapsed()));
+        }
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t0, || {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
             format!("image creation {}x{} ({} MiB; create {:.1}, allocate {:.1}, bind {:.1} ms)", d.width, d.height, req.size >> 20, ms(t1 - t0), ms(t2 - t1), ms(t2.elapsed()))

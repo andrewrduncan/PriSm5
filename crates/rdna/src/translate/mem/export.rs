@@ -26,6 +26,8 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     match tgt {
         0..=7 => {
             let mrt = tr.spec.mrt[tgt as usize];
+            // (The outputs are packed; the target's number is the Location: `MrtSpec::targets`.)
+            let Some(loc) = mrt.target(tgt as u8).map(|t| t as u32) else { return Ok(()) };
             let comps: Vec<Word> = if ins.exp_compr() {
                 let mut c = Vec::new();
                 for &w in vals.iter().take(2) {
@@ -66,13 +68,13 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 Some(&x) => x,
                 None => {
                     let ty = mrt_type(tr, mrt);
-                    let v = if source1 { tr.output_indexed(ty, 0, 1) } else { tr.output(ty, None, Some(mrt.target(tgt))) };
+                    let v = if source1 { tr.output_indexed(ty, 0, 1) } else { tr.output(ty, None, Some(loc)) };
                     tr.out_mrt.insert(tgt, (ty, v));
                     (ty, v)
                 }
             };
             if !source1 {
-                tr.mrt_mask |= 1 << mrt.target(tgt);
+                tr.mrt_mask |= 1 << loc;
             }
             // Target 0's blend reads source 1, and no MRT1 export came first: zeros there until one
             // does (a program that exports none leaves the hardware's second source undefined; the

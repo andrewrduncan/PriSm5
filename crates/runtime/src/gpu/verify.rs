@@ -28,6 +28,12 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 static UNCHECKED: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the executors log their batches' writes for the checks (`Check::overwritten`): the
+/// self-checks, or `tune fill_formats` 2's checks of converted fills.
+pub fn logs_writes() -> bool {
+    enabled() || super::tune::fill_formats() == 2
+}
+
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_GPU_VERIFY").ok().as_deref() == Some("1"))
@@ -184,6 +190,25 @@ fn is_fill(p: &Prepared) -> bool {
     let movs_ok = (0..4).all(|k| p.insts[1 + k].src(0) == 4 + k as u16 && p.insts[1 + k].vdst() == k as u16);
     let st = &p.insts[5];
     movs_ok && st.buf_srsrc() == 0 && st.vdst() == 0 && st.buf_vaddr() == 4 && st.buf_idxen()
+}
+
+/// Why `fill_value` takes no word from a dispatch of the fill kernel (`FILL`, its operands
+/// included): None for another program or one it takes. Diagnosis (`Exec`'s dispatch logs it once
+/// per program and reason, with the V# and s4..s7).
+pub fn fill_refused(p: &Prepared) -> Option<&'static str> {
+    if p.user.len() < 8 || !is_fill(p) || fill_value(p).is_some() {
+        return None;
+    }
+    Some(fill_refusal(&p.user[4..8]))
+}
+
+/// The reason for `fill_refused` from the value s4..s7 of a fill `fill_value` did not take.
+fn fill_refusal(value: &[u32]) -> &'static str {
+    if value.iter().any(|&w| w != value[0]) {
+        "s4..s7 differ"
+    } else {
+        "one word, neither 0 nor all ones, through a format that does not store it unchanged"
+    }
 }
 
 /// The constant fill kernel: the element index (`v_lshl_add_u32`, as the fill kernel's), a
@@ -375,18 +400,99 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     if p.user.len() < 8 || !is_fill(p) {
         return None;
     }
+    let converted = || (super::tune::fill_formats() == 1).then(|| converted_fill(p)).flatten().map(|(d, w)| ((d.base, d.num_records as u64 * d.stride as u64), w));
     let v = p.user[4];
     if p.user[5..8].iter().any(|&w| w != v) {
-        return None;
+        return converted();
     }
     let d = Vsharp::decode(&p.user[0..4]);
     // Another word lands unchanged only through a format of 32-bit components that fill the
     // stride, unswizzled (Astro Bot clears HTILE to 0xfffffff0 and DCC to 0x20202020 or
     // 0x40404040 so: read back after a GPU drain, ~6 ms a frame, while not known).
     if !(v == 0 || v == u32::MAX) && !(d.dst_sel == 0xFAC && dword_components(d.format).is_some_and(|n| d.stride == 4 * n)) {
-        return None;
+        return converted();
     }
     Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), v))
+}
+
+/// The bytes `buffer_store_format_xyzw` writes for one element of the unified format `fmt` from the
+/// register values `vals`: the emulator runs that one store, and what it wrote is the answer (each
+/// pair once). None: a format the emulator does not store.
+fn stored_element(fmt: u16, vals: [u32; 4]) -> Option<Vec<u8>> {
+    struct Caught(Vec<u8>);
+    impl rdna::emu::Env for Caught {
+        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
+            out.fill(0);
+            false
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            let at = (addr - AT) as usize;
+            self.0.resize(self.0.len().max(at + data.len()), 0);
+            self.0[at..at + data.len()].copy_from_slice(data);
+        }
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+    const AT: u64 = 0x1000;
+    // v_mov_b32 v0..v3, s4..s7; buffer_store_format_xyzw v0, off, s[0:3], 0; s_endpgm
+    const STORE: [u32; 7] = [0x7E00_0204, 0x7E02_0205, 0x7E04_0206, 0x7E06_0207, 0xE01C_0000, 0x8000_0000, 0xBF81_0000];
+    type Known = std::collections::HashMap<(u16, [u32; 4]), Option<Vec<u8>>>;
+    static KNOWN: parking_lot::Mutex<Option<Known>> = parking_lot::Mutex::new(None);
+    let mut known = KNOWN.lock();
+    let known = known.get_or_insert_with(Default::default);
+    if let Some(e) = known.get(&(fmt, vals)) {
+        return e.clone();
+    }
+    let insts = rdna::decode_program(&STORE).ok()?;
+    let mut to = Caught(Vec::new());
+    // (No stride, bounds by "no records" only: the element itself is all that is asked.)
+    let mut user = vec![AT as u32, 0, 1, 0xFAC | (fmt as u32 & 0x7F) << 12 | 2 << 28];
+    user.extend(vals);
+    let launch = rdna::emu::Launch { wave64: false, local_size: [1; 3], rsrc2: 8 << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None };
+    let ran = rdna::emu::Group::new(&insts, &mut to, launch).run(100).is_ok();
+    let e = (ran && !to.0.is_empty()).then_some(to.0);
+    if known.len() >= 1 << 12 {
+        known.clear();
+    }
+    known.insert((fmt, vals), e.clone());
+    e
+}
+
+/// The element the fill kernel (`FILL`) stores through its V#: s4..s7 packed by the V#'s format
+/// as the formatted store packs them (`stored_element`); None when its V# swizzles
+/// (components, thread ids, addresses), when the element does not fill the stride (the bytes
+/// between would keep what they held), or for a format the store does not convert.
+fn fill_element(p: &Prepared) -> Option<(Vsharp, Vec<u8>)> {
+    if p.user.len() < 8 || !is_fill(p) {
+        return None;
+    }
+    let d = Vsharp::decode(&p.user[0..4]);
+    if d.dst_sel != 0xFAC || d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 {
+        return None;
+    }
+    let e = stored_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
+    (!e.is_empty() && e.len() == d.stride as usize).then_some((d, e))
+}
+
+/// The 32-bit word that repeats over memory filled with `element` side by side: the element
+/// itself repeated to 4 bytes (1 or 2 bytes), or its one word (4, 8, 12, 16 bytes of one word).
+fn repeated_word(element: &[u8]) -> Option<u32> {
+    let w = match element.len() {
+        1 | 2 => u32::from_le_bytes(std::array::from_fn(|i| element[i % element.len()])),
+        n if n % 4 == 0 => u32::from_le_bytes(element[..4].try_into().ok()?),
+        _ => return None,
+    };
+    let bytes = w.to_le_bytes();
+    element.iter().enumerate().all(|(i, &b)| b == bytes[i % 4]).then_some(w)
+}
+
+/// A fill kernel dispatch whose converted element (`fill_element`) repeats one word: its V# and
+/// that word (`tune fill_formats`).
+fn converted_fill(p: &Prepared) -> Option<(Vsharp, u32)> {
+    let (d, e) = fill_element(p)?;
+    Some((d, repeated_word(&e)?))
 }
 
 /// A dispatch of the fill kernel that stores one 32-bit word over all of
@@ -531,9 +637,12 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
 
 fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64, v: u32) -> Result<(u64, u64, u32), &'static str> {
     let d = Vsharp::decode(&p.user[0..4]);
-    let comps = dword_components(d.format).ok_or("format not of 32-bit components")?;
+    // (A converted element, `tune fill_formats` 1: `fill_element` checked the V#'s swizzles and
+    // that it fills the stride.)
+    let converted = super::tune::fill_formats() == 1 && is_fill(p) && converted_fill(p).is_some_and(|(_, w)| w == v);
+    let comps = if converted { d.stride / 4 } else { dword_components(d.format).ok_or("format not of 32-bit components")? };
     // (One component stored, X: only its select matters.)
-    if d.dst_sel != 0xFAC && !(comps == 1 && d.dst_sel & 7 == 4) {
+    if !converted && d.dst_sel != 0xFAC && !(comps == 1 && d.dst_sel & 7 == 4) {
         return Err("swizzled components");
     }
     if d.add_tid || d.raw[1] >> 30 != 0 {
@@ -542,9 +651,21 @@ fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u
     if d.oob_select > 1 {
         return Err("indices not checked against the records");
     }
-    if d.stride != 4 * comps {
+    if !converted && d.stride != 4 * comps {
         return Err("components do not fill the stride");
     }
+    flat_index(p, groups, local)?;
+    let n = threads_x.min(d.num_records as u64);
+    // (The buffer fill stores whole words: an element of 1 or 2 bytes fills whole words only.)
+    if converted && (n * d.stride as u64) % 4 != 0 {
+        return Err("a converted fill not of whole words");
+    }
+    Ok((d.base, n * d.stride as u64, v))
+}
+
+/// The fill kernels' element index: the flattened thread id of a one-dimensional dispatch
+/// (`v_lshl_add_u32 v, s[tgid_x], log2(local x), v0`, no modifiers), stored at with no offsets.
+fn flat_index(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Result<(), &'static str> {
     let lx = local[0].max(1);
     if groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
         return Err("not a one-dimensional dispatch of a power-of-two group size");
@@ -567,13 +688,38 @@ fn full_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u
     if st.buf_offset() != 0 || st.buf_offen() || !matches!(st.buf_soffset(), 128 | rdna::OP_NULL) {
         return Err("store offsets");
     }
+    Ok(())
+}
+
+/// The bytes of a DCC block a single-colour fast clear keeps its colour in the first texel of
+/// (GFX9-10.3 DCC key 0x10, Mesa's GFX9_DCC_CLEAR_SINGLE: `radv_clear_dcc_comp_to_single`).
+pub const DCC_BLOCK_BYTES: u32 = 256;
+
+/// The fill kernel (`FILL`) storing one element at the start of every DCC block of a range (its
+/// stride `DCC_BLOCK_BYTES`): the pass of a single-colour fast clear, which writes the clear
+/// colour into each block's first texel. (base, bytes the dispatch reaches, the element as the
+/// formatted store packs s4..s7 through the V#'s format, `stored_element`).
+pub fn block_origin_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, Vec<u8>)> {
+    // (The stride first: every dispatch comes by here, and next to none has it.)
+    if p.user.len() < 8 || p.user[1] >> 16 & 0x3FFF != DCC_BLOCK_BYTES || !is_fill(p) {
+        return None;
+    }
+    let d = Vsharp::decode(&p.user[0..4]);
+    if d.stride != DCC_BLOCK_BYTES || d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 {
+        return None;
+    }
+    let e = stored_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
+    if e.is_empty() || e.len() > d.stride as usize || flat_index(p, groups, local).is_err() {
+        return None;
+    }
     let n = threads_x.min(d.num_records as u64);
-    Ok((d.base, n * d.stride as u64, v))
+    Some((d.base, n * d.stride as u64, e))
 }
 
 /// A check for a dispatch of a recognized kernel.
 pub fn check_for(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Option<Check> {
-    if !enabled() {
+    // (`tune fill_formats` 2: the fill kernel's converted element checked against what it stored.)
+    if !enabled() && !(super::tune::fill_formats() == 2 && fill_element(p).is_some()) {
         return None;
     }
     let kind = if is_fill(p) {
@@ -726,7 +872,7 @@ fn shared(c: &Check) -> Result<String, String> {
 
 fn fill(c: &Check) -> Result<String, String> {
     let v = Vsharp::decode(&c.user[0..4]);
-    let comps = dword_components(v.format).ok_or_else(|| format!("unverifiable: format {}", v.format))?;
+    let Some(comps) = dword_components(v.format) else { return converted_fill_check(c, &v) };
     if v.stride == 0 || v.dst_sel != 0xFAC {
         return Err(format!("unverifiable: stride {} dst_sel {:#x}", v.stride, v.dst_sel));
     }
@@ -749,6 +895,36 @@ fn fill(c: &Check) -> Result<String, String> {
         return Err(format!("{bad} of {} sampled components differ ({n} elements, format {})", idx.len() as u64 * comps as u64, v.format));
     }
     Ok(format!("{} of {n} elements checked, all equal the fill value {:x?} (format {}, base {:#x})", idx.len(), &want[..comps as usize], v.format, v.base))
+}
+
+/// `fill`'s check of a fill through a converting format (`tune fill_formats` 2): sampled elements
+/// against the element `stored_element` packs from s4..s7, which is the value a
+/// converted fill takes (`fill_element`).
+fn converted_fill_check(c: &Check, v: &Vsharp) -> Result<String, String> {
+    let e = stored_element(v.format as u16, [c.user[4], c.user[5], c.user[6], c.user[7]]).ok_or_else(|| format!("unverifiable: format {}", v.format))?;
+    if v.stride as usize != e.len() || v.dst_sel != 0xFAC {
+        return Err(format!("unverifiable: stride {} dst_sel {:#x} for a {}-byte element", v.stride, v.dst_sel, e.len()));
+    }
+    let n = c.threads.min(v.num_records as u64);
+    let idx = samples(n);
+    let mut bad = 0u64;
+    for &i in &idx {
+        let a = v.base + i * v.stride as u64;
+        if !super::cp::guest_readable(a, e.len() as u64) {
+            return Err("unverifiable: unmapped".into());
+        }
+        let got = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a) as *const u8, e.len()) };
+        if got != &e[..] {
+            if bad == 0 {
+                crate::warn!("verify: converted fill element {i} at {a:#x} is {got:02x?}, expected {e:02x?} (format {}, s4..s7 {:08x?})", v.format, &c.user[4..8]);
+            }
+            bad += 1;
+        }
+    }
+    if bad > 0 {
+        return Err(format!("{bad} of {} sampled elements differ from the converted element ({n} elements, format {})", idx.len(), v.format));
+    }
+    Ok(format!("{} of {n} elements checked, all equal the converted element {e:02x?} (format {}, s4..s7 {:08x?}, base {:#x})", idx.len(), v.format, &c.user[4..8], v.base))
 }
 
 fn copy(c: &Check) -> Result<String, String> {
@@ -825,6 +1001,31 @@ mod tests {
         let mut code = REG_FILL_CODE;
         code[4] |= 1 << 16;
         assert_eq!(word(&code, &user), None);
+    }
+
+    #[test]
+    fn a_converted_fill_element_is_one_word_only_when_it_repeats_one() {
+        let f = |x: f32| x.to_bits();
+        // RGBA8 UNORM (unified format 56): opaque red packs to ff 00 00 ff, one word.
+        let red = stored_element(56, [f(1.0), f(0.0), f(0.0), f(1.0)]).unwrap();
+        assert_eq!(red, [0xff, 0, 0, 0xff]);
+        // (Asked again: the answer kept. No format: nothing stored.)
+        assert_eq!(stored_element(56, [f(1.0), f(0.0), f(0.0), f(1.0)]).as_ref(), Some(&red));
+        assert_eq!(stored_element(0, [0; 4]), None);
+        assert_eq!(repeated_word(&red), Some(0xff00_00ff));
+        // Four equal 32-bit floats (32_32_32_32_FLOAT, 77): one word; different ones: none.
+        assert_eq!(repeated_word(&stored_element(77, [f(0.5); 4]).unwrap()), Some(f(0.5)));
+        assert_eq!(repeated_word(&stored_element(77, [f(0.5), f(0.5), f(0.5), f(1.0)]).unwrap()), None);
+        // Elements of 1 or 2 bytes repeat themselves; 3 or 6 bytes never make one word.
+        assert_eq!(repeated_word(&[0x12, 0x34]), Some(0x3412_3412));
+        assert_eq!(repeated_word(&[7]), Some(0x0707_0707));
+        assert_eq!(repeated_word(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn a_refused_fill_says_whether_its_components_differ() {
+        assert_eq!(fill_refusal(&[0, 0, 0, 0x3f80_0000]), "s4..s7 differ");
+        assert!(fill_refusal(&[0x3f80_0000; 4]).starts_with("one word"));
     }
 
     #[test]

@@ -1133,10 +1133,24 @@ sysv! {
     /// The memory a speaker array (a layout of speakers the title's 3D audio pans over) takes:
     /// 1hdjgLpYoY0 (unnamed), as NBA 2K27 calls it: (a constant description, 36 floats out, two
     /// float arguments) for each of its five NGS2 channels: a direction's gains in the 5th-order
-    /// field. No sound comes from NGS2 here, so the gains are 0.
-    fn ds_audio_out2_field_gains(desc: *const u8, out: *mut f32) -> i32 {
+    /// field, the title's NGS2 channels panned into its 36 object ports with them.
+    /// The two floats (#57, ng209's trace): a speaker's place on the horizontal plane, x to the
+    /// right and the second to the front (NBA's five: (-1, √3), (1, √3), (0, 2), (-√3, -1),
+    /// (√3, -1), radius 2 = L and R at 30°, C, Ls and Rs at 120°); the gains are
+    /// `spatial::encode5`'s (ACN, SN3D) at that azimuth (AmbiX: left positive), elevation 0;
+    /// the radius does not change them. Arguments logged for the first 5 calls (one per channel).
+    fn ds_audio_out2_field_gains(desc: *const u8, out: *mut f32, a: f32, b: f32) -> i32 {
         if out.is_null() { return ERR_INVALID_PARAM; }
-        std::ptr::write_bytes(out, 0, 36);
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 5 {
+            let hex = if desc.is_null() { String::from("-") } else {
+                std::slice::from_raw_parts(desc, 64).chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect::<Vec<_>>().join(" ")
+            };
+            crate::info!("AudioOut2 field gains: a {a} b {b} (bits {:08x} {:08x}); description's first 64 bytes: {hex}", a.to_bits(), b.to_bits());
+        }
+        let (az, el) = (field_azimuth(a, b), 0.0f32);
+        let g = if az.is_finite() && el.is_finite() { crate::spatial::encode5(az, el) } else { [0.0; crate::spatial::ENCODE_CHANNELS] };
+        std::ptr::copy_nonoverlapping(g.as_ptr(), out, 36);
         0
     }
     /// GTA 6 asks for 8 speakers and allocates this much before `sceAudioOut2SpeakerArrayCreate`.
@@ -1179,6 +1193,12 @@ sysv! {
         std::ptr::write_bytes(st, 0, 64);
         0
     }
+}
+
+/// The azimuth (AmbiX: counterclockwise from the front, radians) of a place given as (x to the
+/// right, front); straight ahead where it is the centre itself.
+fn field_azimuth(right: f32, front: f32) -> f32 {
+    if right == 0.0 && front == 0.0 { 0.0 } else { (-right).atan2(front) }
 }
 
 pub fn register(r: &mut Registry) {
@@ -1303,5 +1323,26 @@ fn audio_thread_qos() {
         const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
         let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
         crate::info!("AudioOut2: thread {} pushes audio: user-interactive QoS ({r})", crate::log::thread_name());
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::field_azimuth;
+
+    /// NBA's five places (ng209's trace: x right, front; radius 2) are L/R at ±30°, C at 0°,
+    /// Ls/Rs at ±120°, left positive (AmbiX); the order-5 gains of L and R are mirror images.
+    #[test]
+    fn the_five_places_come_out_as_5_1() {
+        let s3 = 3f32.sqrt();
+        let deg = |a: f32, b: f32| field_azimuth(a, b).to_degrees();
+        assert!((deg(-1.0, s3) - 30.0).abs() < 1e-3, "L at 30° left");
+        assert!((deg(1.0, s3) + 30.0).abs() < 1e-3, "R at 30° right");
+        assert!(deg(0.0, 2.0).abs() < 1e-3, "C ahead");
+        assert!((deg(-s3, -1.0) - 120.0).abs() < 1e-3, "Ls at 120° left");
+        assert!((deg(s3, -1.0) + 120.0).abs() < 1e-3, "Rs at 120° right");
+        let (l, r) = (crate::spatial::encode5(field_azimuth(-1.0, s3), 0.0), crate::spatial::encode5(field_azimuth(1.0, s3), 0.0));
+        assert!((l[1] + r[1]).abs() < 1e-6 && l[1] > 0.4, "Y (left) opposite: {} {}", l[1], r[1]);
+        assert!((l[3] - r[3]).abs() < 1e-6 && (l[0] - r[0]).abs() < 1e-6, "X and W the same");
     }
 }

@@ -512,7 +512,7 @@ fn htile_bytes(width: u32, height: u32) -> u64 {
 /// The HTILE blocks [base, base + len), by depth image, whose clear was applied to the image and
 /// that were neither drawn over nor written since: they still hold the title's clear code.
 #[derive(Default)]
-struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>);
+struct ClearedHtile(super::fx::Map<ImageKey, Vec<(u64, u64)>>, [u32; HTILE_SLOTS]);
 
 /// Whether any block waits to be marked (`ClearedHtile`): a draw asks this without the lock.
 static HTILE_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -521,24 +521,105 @@ pub fn htile_waits() -> bool {
     HTILE_WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Depth images with HTILE blocks waiting (`ClearedHtile`) by `htile_slot` of their key: a draw
+/// to a target whose slot is 0 has none waiting (`htile_waits_for`, `tune lockfree_due`). Set under
+/// the image cache's lock before it is let go, after each change (`ClearedHtile::publish`).
+static HTILE_KEYS: [std::sync::atomic::AtomicU32; HTILE_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; HTILE_SLOTS];
+const HTILE_SLOTS: usize = 32;
+
+fn htile_slot(key: &ImageKey) -> usize {
+    ((key.base >> 12) ^ (key.base >> 24) ^ key.width as u64) as usize % HTILE_SLOTS
+}
+
+/// Whether HTILE blocks of depth target `key` may wait to be marked (false: `htile_to_expand`
+/// finds none), without the lock.
+pub fn htile_waits_for(key: &ImageKey) -> bool {
+    HTILE_KEYS[htile_slot(key)].load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// `tune lockfree_due`'s checks: [block copies asked, none due by the lock-free check, of those
+/// found due under the lock (compare mode: a miss), HTILE asked, none waiting by the lock-free
+/// check, of those found waiting under the lock].
+pub(crate) static LOCKFREE_DUE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `DS_IMAGE_HOLDS`: [storage binds, of them repeats of the last storage bind at that address
+/// (same image, mip, layers and program, no block copy taken there between): the binds a storage
+/// memo (STORAGE-MEMO.md) could answer without the lock, at most].
+pub(crate) static STORE_BINDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `tune fill_index` 2: [walks compared (fills' ranges, `rendered_at`), answers that differed from the index's].
+pub(crate) static FILL_INDEX: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// 'fill index:' on the status line while `tune fill_index` compares.
+pub fn fill_index_line() -> String {
+    if super::tune::fill_index() != 2 {
+        return String::new();
+    }
+    let n: Vec<u64> = FILL_INDEX.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!("    fill index (compare): walks {} (fills' ranges, the shown image's address), the index's answer different {}\n", n[0], n[1])
+}
+
+/// 'lock-free due:' on the status line while `tune lockfree_due` is on.
+pub fn lockfree_due_line() -> String {
+    let v = super::tune::lockfree_due();
+    if v == 0 {
+        return String::new();
+    }
+    let n: Vec<u64> = LOCKFREE_DUE.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let frames = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    let moves = BLOCK_DUE_GEN.load(std::sync::atomic::Ordering::Relaxed) - 1;
+    format!(
+        "    lock-free due ({}): block copies asked {} (none due {}, found due under the lock {}; bases due now {}, the set's memos dropped {} times, {:.1} a flip), HTILE asked {} (none waiting {}, found waiting {})\n",
+        if v == 2 { "compare" } else { "on" },
+        n[0], n[1], n[2], BLOCK_DUE_PUB.read().len(), moves, moves as f64 / frames as f64, n[3], n[4], n[5]
+    )
+}
+
 impl ClearedHtile {
     fn applied(&mut self, key: ImageKey, base: u64, len: u64) {
         let blocks = self.0.entry(key).or_default();
         blocks.retain(|b| b.0 != base);
         blocks.push((base, len));
+        self.publish();
+    }
+
+    /// `HTILE_KEYS` from the images held: each slot moved by its count's change since the last
+    /// time (`self.1`), so a slot that holds an image before and after never reads 0 between,
+    /// and the caches of tests running beside each other add up.
+    fn publish(&mut self) {
+        let mut n = [0u32; HTILE_SLOTS];
+        for k in self.0.keys() {
+            n[htile_slot(k)] += 1;
+        }
+        for ((slot, was), now) in HTILE_KEYS.iter().zip(&mut self.1).zip(n) {
+            if now > *was {
+                slot.fetch_add(now - *was, std::sync::atomic::Ordering::Release);
+            } else if now < *was {
+                slot.fetch_sub(*was - now, std::sync::atomic::Ordering::Release);
+            }
+            *was = now;
+        }
     }
 
     /// Other data in [base, base + len): a block that begins there holds what the title put there.
     fn written_over(&mut self, base: u64, len: u64) {
         let end = base.saturating_add(len);
+        let before = self.0.len();
         self.0.retain(|_, blocks| {
             blocks.retain(|b| !(b.0 >= base && b.0 < end));
             !blocks.is_empty()
         });
+        if self.0.len() != before {
+            self.publish();
+        }
     }
 
     fn take(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
-        self.0.remove(key).unwrap_or_default()
+        let blocks = self.0.remove(key).unwrap_or_default();
+        if !blocks.is_empty() {
+            self.publish();
+        }
+        blocks
     }
 }
 
@@ -560,6 +641,33 @@ fn a_cleared_htile_is_marked_once_after_its_clear() {
     assert_eq!(c.0.len(), 1);
     c.written_over(0x2000, 0x1001);
     assert!(c.0.is_empty());
+}
+
+/// The lock-free answer for a depth target (`htile_waits_for`, `tune lockfree_due`): waiting from
+/// its clear's application until its blocks are taken or written over, and never 0 for a target
+/// while it waits, whatever else comes and goes in its slot.
+#[test]
+fn a_targets_htile_wait_is_seen_without_the_lock() {
+    let key = |base: u64| ImageKey { base, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+    // (Slots apart from the other HTILE test's keys, whose caches run beside this one.)
+    let (a, b) = (key(0x7a51_3000), key(0x7a52_3000));
+    assert!(htile_slot(&a) != htile_slot(&key(1)) && htile_slot(&b) != htile_slot(&key(1)));
+    let count = |k: &ImageKey| HTILE_KEYS[htile_slot(k)].load(std::sync::atomic::Ordering::Acquire);
+    let (a0, b0) = (count(&a), count(&b));
+    let mut c = ClearedHtile::default();
+    c.applied(a, 0x7a51_0000, 0x100);
+    assert!(htile_waits_for(&a));
+    assert_eq!(count(&a), a0 + 1);
+    c.applied(a, 0x7a51_0100, 0x100);
+    assert_eq!(count(&a), a0 + 1, "one image, however many blocks");
+    c.applied(b, 0x7a52_0000, 0x100);
+    assert_eq!(count(&b), b0 + 1);
+    assert_eq!(c.take(&a).len(), 2);
+    assert_eq!(count(&a), a0, "taken");
+    assert!(c.take(&a).is_empty());
+    assert_eq!(count(&a), a0);
+    c.written_over(0x7a52_0000, 0x10);
+    assert_eq!(count(&b), b0, "written over by the title");
 }
 
 /// The layers of a layered surface (metadata at `meta`, `per` bytes a layer, `layers`) whose
@@ -629,6 +737,33 @@ pub fn uniform_htile(words: &[u32]) -> Option<u32> {
 pub fn uniform_word(words: &[u32]) -> Option<u32> {
     let first = *words.first()?;
     (first.to_le_bytes().iter().all(|&x| x == first as u8) && words.iter().all(|&w| w == first)).then_some(first)
+}
+
+#[cfg(test)]
+mod comeback_tests {
+    /// Textures back within 10 s are named by kind, the most bytes first, at most 10.
+    #[test]
+    fn comebacks_are_listed_by_kind_the_most_bytes_first() {
+        use super::hal::Format;
+        let mut m: super::HashMap<super::ComebackKey, [u64; 2]> = Default::default();
+        m.insert((Format::BC1_RGBA_SRGB_BLOCK, 2048, 2048, 1, 12, false), [3, 9 << 20]);
+        m.insert((Format::BC7_UNORM_BLOCK, 4096, 4096, 1, 13, false), [1, 21 << 20]);
+        m.insert((Format::R8G8B8A8_UNORM, 256, 256, 6, 1, true), [2, 3 << 20]);
+        for i in 0..12u32 {
+            m.insert((Format::R8_UNORM, 64 + i, 64, 1, 1, false), [1, 1 << 10]);
+        }
+        let t = super::comebacks_text(&m);
+        assert!(t.starts_with("15 kinds, 33 MiB; the top 10 33 MiB: 1 x BC7_UNORM_BLOCK 4096x4096 13 mips 21 MiB, 3 x BC1_RGBA_SRGB_BLOCK 2048x2048 12 mips 9 MiB, 2 x R8G8B8A8_UNORM 256x256x6 1 mips cube 3 MiB"), "{t}");
+        assert_eq!(t.matches(" mips").count(), 10, "{t}");
+    }
+
+    /// Images at one address: counted with all their bytes and those past the largest there; an
+    /// address with one image is not.
+    #[test]
+    fn images_sharing_an_address_are_counted_past_the_largest() {
+        let t = super::shared_of([(0x1000, 10, false), (0x1000, 4, true), (0x1000, 2, false), (0x2000, 7, false), (0x3000, 5, true), (0x3000, 5, false)].into_iter());
+        assert_eq!(t, [2, 5, 26, 11, 9]);
+    }
 }
 
 #[cfg(test)]
@@ -1066,6 +1201,9 @@ struct Tls {
     /// Of the published GPU-written bases (`GPU_BASES_GEN`, kept in `gpu_base_gen`).
     gpu_base: HashMap<u64, bool>,
     gpu_base_gen: u64,
+    /// Of the published bases where block copies may be due (`BLOCK_DUE_GEN`, in `due_base_gen`).
+    due_base: HashMap<u64, bool>,
+    due_base_gen: u64,
     depth_feed: HashMap<u64, bool>,
     views: HashMap<[u32; 8], ViewMemo>,
     samplers: HashMap<([u32; 4], bool, u32), hal::Sampler>,
@@ -1230,6 +1368,7 @@ fn reserved_image_handles(images: &[hal::Image]) -> bool {
 
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
+    super::exec::handed_out("view_hit");
     #[cfg(target_os = "linux")]
     debug_assert!(!super::vk::image_export::active(), "Vulkan image memo access during guarded native handoff");
     #[cfg(target_os = "linux")]
@@ -1607,9 +1746,19 @@ static GPU_BASES_PUB: std::sync::LazyLock<parking_lot::RwLock<super::fx::Set<u64
 /// Changes of `GPU_BASES_PUB` (starts at 1: a thread's memo starts at 0, empty either way).
 static GPU_BASES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// `Images::gpu_bases`: a set whose changes are published (`GPU_BASES_PUB`).
+/// Of the GPU-written bases, those where block copies may be due (`GpuBases::due`): GPU work
+/// wrote an image there, or an image came there, since a check under the lock found none due for
+/// any compressed texture there (`Images::settle_block_due`). Published, as `GPU_BASES_PUB`, under
+/// the image cache's lock before it is let go: a command that would have asked under the lock
+/// after the change sees it here too (`block_copies_due`).
+static BLOCK_DUE_PUB: std::sync::LazyLock<parking_lot::RwLock<super::fx::Set<u64>>> = std::sync::LazyLock::new(Default::default);
+/// Changes of `BLOCK_DUE_PUB` (starts at 1, as `GPU_BASES_GEN`).
+static BLOCK_DUE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `Images::gpu_bases`: a set whose changes are published (`GPU_BASES_PUB`), with its bases where
+/// block copies may be due (`BLOCK_DUE_PUB`).
 #[derive(Default)]
-struct GpuBases(super::fx::Set<u64>);
+struct GpuBases(super::fx::Set<u64>, super::fx::Set<u64>);
 
 impl GpuBases {
     fn insert(&mut self, b: u64) -> bool {
@@ -1618,6 +1767,7 @@ impl GpuBases {
             GPU_BASES_PUB.write().insert(b);
             GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        self.due(b);
         new
     }
 
@@ -1627,7 +1777,25 @@ impl GpuBases {
             GPU_BASES_PUB.write().remove(b);
             GPU_BASES_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        self.settle(*b);
         had
+    }
+
+    /// Block copies may be due at `b` (GPU work wrote an image there, or one came there).
+    fn due(&mut self, b: u64) {
+        if self.0.contains(&b) && self.1.insert(b) {
+            BLOCK_DUE_PUB.write().insert(b);
+            BLOCK_DUE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// None due at `b` (`Images::settle_block_due` found none for any texture there). Without a
+    /// move of `BLOCK_DUE_GEN`: a thread's memo that still says 'due' costs it the lock, no more,
+    /// and the memos are kept until the next base becomes due.
+    fn settle(&mut self, b: u64) {
+        if self.1.remove(&b) {
+            BLOCK_DUE_PUB.write().remove(&b);
+        }
     }
 
     fn contains(&self, b: &u64) -> bool {
@@ -1659,20 +1827,46 @@ fn gpu_bases_are_published_on_change_only() {
 /// Whether block copies may be pending for `keys` (`block_copies_possible`, from this thread's
 /// memo of GPU-written bases, or the published set: never under the image cache's lock).
 pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
+    published_any(keys, &GPU_BASES_PUB, &GPU_BASES_GEN, gpu_base_memo)
+}
+
+/// Whether block copies may be due for `keys` (`tune lockfree_due`): one of their compressed
+/// textures' bases is in `BLOCK_DUE_PUB`. False: `Images::block_copies` finds none for them.
+pub fn block_copies_due(keys: &[ImageKey]) -> bool {
+    published_any(keys, &BLOCK_DUE_PUB, &BLOCK_DUE_GEN, due_base_memo)
+}
+
+fn gpu_base_memo(t: &mut Tls) -> (&mut u64, &mut HashMap<u64, bool>) {
+    (&mut t.gpu_base_gen, &mut t.gpu_base)
+}
+
+fn due_base_memo(t: &mut Tls) -> (&mut u64, &mut HashMap<u64, bool>) {
+    (&mut t.due_base_gen, &mut t.due_base)
+}
+
+/// Whether the base of one of the compressed 2D textures among `keys` is in the published set
+/// `set` (changes counted in `moves`), from this thread's memo of it (`memo`) where it holds.
+fn published_any(
+    keys: &[ImageKey],
+    set: &parking_lot::RwLock<super::fx::Set<u64>>,
+    moves: &std::sync::atomic::AtomicU64,
+    memo: fn(&mut Tls) -> (&mut u64, &mut HashMap<u64, bool>),
+) -> bool {
     // (No list while the memo answers: nearly every textured draw asks.)
     let asked = || keys.iter().filter(|k: &&ImageKey| is_compressed(k.format) && !k.ty3d).map(|k| k.base);
     if asked().next().is_none() {
         return false;
     }
-    let g = GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let known: Option<bool> = tls(|m| {
-        if m.gpu_base_gen != g {
-            m.gpu_base_gen = g;
-            m.gpu_base.clear();
+    let g = moves.load(std::sync::atomic::Ordering::Acquire);
+    let known: Option<bool> = tls(|t| {
+        let (mg, m) = memo(t);
+        if *mg != g {
+            *mg = g;
+            m.clear();
         }
         let mut any = false;
         for b in asked() {
-            match m.gpu_base.get(&b) {
+            match m.get(&b) {
                 Some(&x) => any |= x,
                 None => return None,
             }
@@ -1684,14 +1878,15 @@ pub fn block_copies_possible(keys: &[ImageKey]) -> bool {
     }
     let cands: Vec<u64> = asked().collect();
     let flags: Vec<bool> = {
-        let s = GPU_BASES_PUB.read();
+        let s = set.read();
         cands.iter().map(|b| s.contains(b)).collect()
     };
-    tls(|m| {
+    tls(|t| {
+        let (mg, m) = memo(t);
         // (A change since `g` was read: the flags may be of the newer set; not kept.)
-        if m.gpu_base_gen == g && GPU_BASES_GEN.load(std::sync::atomic::Ordering::Acquire) == g {
+        if *mg == g && moves.load(std::sync::atomic::Ordering::Acquire) == g {
             for (b, f) in cands.iter().zip(&flags) {
-                m.gpu_base.insert(*b, *f);
+                m.insert(*b, *f);
             }
         }
     });
@@ -2325,6 +2520,37 @@ fn linear_stores_of_layers_and_levels() {
     assert_eq!((v.len(), v[0].layer, v[0].offset, v[0].always), (1, 0, 0, false));
 }
 
+/// Stencil plane bases seen (`stencil_of`'s keys, never taken out), for a look without the
+/// image cache's lock (`maybe_stencil_base`); past the slots, every look says maybe.
+static STENCIL_BASES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static STENCIL_BASES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Feeds due (`Images::stencil_due`'s length), for `Exec::feed_stencil`'s look without the lock.
+pub static STENCIL_DUE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes a stencil plane base (`STENCIL_BASES`).
+fn note_stencil_base(base: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for slot in &STENCIL_BASES {
+        match slot.compare_exchange(0, base, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(b) if b == base => return,
+            Err(_) => {}
+        }
+    }
+    STENCIL_BASES_FULL.store(true, Relaxed);
+}
+
+/// Whether `base` may be a stencil plane's (no lock: a stale base only costs a look under it).
+pub fn maybe_stencil_base(base: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    base != 0 && (STENCIL_BASES_FULL.load(Relaxed) || STENCIL_BASES.iter().any(|s| s.load(Relaxed) == base))
+}
+
+/// The order of colour writes at stencil planes and of noted fast clears
+/// (`Images::note_stencil_view_write`, `Images::stencil_cleared`).
+static STENCIL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Bytes per texel (per 4x4 block for compressed formats); 0 if unknown.
 pub fn texel_bytes(f: hal::Format) -> u32 {
     f.texel_bytes()
@@ -2545,6 +2771,236 @@ fn host_fields(f: hal::Format) -> Option<[(u32, u32); 4]> {
     })
 }
 
+/// A held stretch's single-colour clears (`Exec::single_clear_pass`): the images cleared whole in
+/// its batches. A clear takes the image out of the stretch's own overwrites (`over`: the pass's
+/// writes noted there, and any before it in the stretch); a write after it puts it back there.
+/// At the commit the images are settled (`Images::single_settled`) BEFORE the stretch's
+/// overwrites are applied, so a write after the clear still reloads; a dropped stretch leaves
+/// nothing behind, the image cache untouched.
+/// Each is recorded with the Vulkan image cleared: one replaced by the commit is not settled but
+/// marked overwritten (`Images::single_settled_held`).
+#[derive(Default, Debug)]
+pub struct HeldSingles(pub Vec<(ImageKey, hal::Image)>);
+
+impl HeldSingles {
+    /// A clear of `k` (Vulkan image `image`) recorded in the stretch.
+    pub fn cleared<S: std::hash::BuildHasher>(&mut self, k: ImageKey, image: hal::Image, over: &mut std::collections::HashSet<ImageKey, S>) {
+        over.remove(&k);
+        if !self.0.contains(&(k, image)) {
+            self.0.push((k, image));
+        }
+    }
+
+    /// Another chunk's clears (`Exec::merge_held_chunk`).
+    pub fn merge(&mut self, other: &HeldSingles) {
+        for &e in &other.0 {
+            if !self.0.contains(&e) {
+                self.0.push(e);
+            }
+        }
+    }
+
+    /// The images to settle at the commit, before the overwrites; empty after.
+    pub fn take(&mut self) -> Vec<(ImageKey, hal::Image)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[cfg(test)]
+mod held_singles_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn key(base: u64) -> ImageKey {
+        ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false }
+    }
+
+    fn img(raw: u64) -> hal::Image {
+        <hal::Image as hal::AsRaw>::from_raw(raw)
+    }
+
+    /// What a commit applies: (images settled, then images marked overwritten).
+    fn commit(s: &mut HeldSingles, over: &mut HashSet<ImageKey>) -> (Vec<(ImageKey, hal::Image)>, HashSet<ImageKey>) {
+        (s.take(), std::mem::take(over))
+    }
+
+    #[test]
+    fn a_held_clear_settles_at_the_commit_and_takes_the_pass_out_of_the_overwrites() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1)); // the pass's own writes, noted in the stretch
+        s.cleared(key(1), img(1), &mut over);
+        assert_eq!(commit(&mut s, &mut over), (vec![(key(1), img(1))], HashSet::new()));
+        assert!(s.0.is_empty());
+    }
+
+    /// Of a stretch's kept passes those written over later in it go, by its own notes or a
+    /// chunk's.
+    #[test]
+    fn a_kept_pass_goes_with_a_later_write_of_its_stretch() {
+        let later = |b| SingleLater { key: key(b), base: b, bytes: 256, element: vec![0; 16], since: 0 };
+        let mut l = vec![later(1), later(2)];
+        SingleLater::written_over(&mut l, &[key(2), key(3)]);
+        assert_eq!(l, [later(1)]);
+    }
+
+    #[test]
+    fn a_dropped_stretch_leaves_nothing_to_settle() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1));
+        s.cleared(key(1), img(1), &mut over);
+        // (`Exec::past_drop`: the stretch's notes are cleared, nothing reaches the image cache.)
+        s.take();
+        over.clear();
+        assert_eq!(commit(&mut s, &mut over), (vec![], HashSet::new()));
+    }
+
+    #[test]
+    fn two_clears_of_one_image_in_a_stretch_settle_it_once() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1));
+        s.cleared(key(1), img(1), &mut over);
+        over.insert(key(1));
+        s.cleared(key(1), img(1), &mut over);
+        s.cleared(key(2), img(2), &mut over);
+        assert_eq!(commit(&mut s, &mut over), (vec![(key(1), img(1)), (key(2), img(2))], HashSet::new()));
+    }
+
+    #[test]
+    fn a_write_after_the_clear_still_reloads_and_one_before_it_does_not() {
+        let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
+        over.insert(key(1));
+        s.cleared(key(1), img(1), &mut over);
+        s.cleared(key(2), img(2), &mut over);
+        over.insert(key(2));
+        let (settled, marked) = commit(&mut s, &mut over);
+        assert_eq!(settled, vec![(key(1), img(1)), (key(2), img(2))]);
+        assert_eq!(marked, HashSet::from([key(2)]));
+        let mut a = HeldSingles(vec![(key(1), img(1))]);
+        a.merge(&HeldSingles(vec![(key(1), img(1)), (key(3), img(3))]));
+        assert_eq!(a.0, vec![(key(1), img(1)), (key(3), img(3))]);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod held_single_images_tests {
+    use super::*;
+
+    fn add(im: &mut Images, base: u64, raw: u64, overwritten: bool) -> ImageKey {
+        let key = ImageKey { base, format: hal::Format::R8G8B8A8_UNORM, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, cube: false };
+        im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+            source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+            write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+            mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten,
+            writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(1) });
+        if overwritten {
+            im.overwritten_keys.insert(key);
+            im.pending_overwrites += 1;
+        }
+        key
+    }
+
+    /// Point 2: settled by key and image; an image replaced before the commit is given back to be
+    /// marked overwritten, and its mark is left as it was.
+    #[test]
+    fn a_held_clear_settles_only_the_image_it_cleared() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let a = add(&mut im, 0x1000_0000, 1, true);
+        let b = add(&mut im, 0x2000_0000, 2, true);
+        let cleared = [(a, im.image_of(&a).unwrap()), (b, <hal::Image as hal::AsRaw>::from_raw(9))];
+        let back = im.single_settled_held(&cleared);
+        assert_eq!(back, vec![b], "b holds another Vulkan image now");
+        assert!(!im.map[&a].overwritten && !im.overwritten_keys.contains(&a), "a: the reload of the pass's bytes is not needed");
+        assert!(im.map[&b].overwritten && im.overwritten_keys.contains(&b), "b untouched");
+        // An image gone altogether is given back too.
+        let c = add(&mut im, 0x3000_0000, 3, false);
+        let ci = im.image_of(&c).unwrap();
+        im.map.remove(&c);
+        assert_eq!(im.single_settled_held(&[(c, ci)]), vec![c]);
+    }
+
+    /// Point 1: a block view placed on another image, or copied into one, is refused on a held
+    /// stretch.
+    #[test]
+    fn a_held_clear_refuses_an_image_placed_on_another() {
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let a = add(&mut im, 0x1000_0000, 1, false);
+        let t = add(&mut im, 0x4000_0000, 4, false);
+        assert_eq!(im.single_held_refusal(&a), Ok(()));
+        im.placed.insert(a, (t, im.image_of(&t).unwrap()));
+        assert_eq!(im.single_held_refusal(&a), Err("placed on another image"));
+    }
+}
+
+/// A recognised block-origin pass over image `key` (`verify::block_origin_fill`), kept for the
+/// reload its bytes ask for (`tune single_clears` 3): the range it stored into, its element, and
+/// since when the CPU's stores into that range are followed (`precache::watch`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SingleLater {
+    pub key: ImageKey,
+    pub base: u64,
+    pub bytes: u64,
+    pub element: Vec<u8>,
+    pub since: u64,
+}
+
+impl SingleLater {
+    /// Of a held stretch's `later` those that `over`, writes recorded after them, leave standing.
+    pub fn written_over<'a>(later: &mut Vec<SingleLater>, over: impl IntoIterator<Item = &'a ImageKey>) {
+        for k in over {
+            later.retain(|l| l.key != *k);
+        }
+    }
+}
+
+/// DCC keys all of the single-colour code, as a fill stores them four at a word (GFX9-10.3 0x10:
+/// the block's colour is its first texel; Mesa ac_descriptors.h GFX9_DCC_CLEAR_SINGLE).
+pub const SINGLE_KEYS: u32 = 0x1010_1010;
+
+/// Single-colour clears (`tune single_clears`): [made (settled), logged only (2), refused, images
+/// learned with single-colour keys (`Images::learn_single`), recorded in a held stretch that was
+/// dropped, recorded in a held stretch whose image was replaced before its commit, cleared where
+/// the reload stood (3), reloaded all the same as the pass's colour no longer held there (3)].
+pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The texel words of `element` for an image of `bytes`-byte texels: only an element of exactly
+/// one texel (4 or 8 bytes) is one.
+pub fn single_texel(element: &[u8], bytes: u32) -> Option<[u32; 2]> {
+    let w = |i: usize| u32::from_le_bytes([element[i], element[i + 1], element[i + 2], element[i + 3]]);
+    match (element.len(), bytes) {
+        (4, 4) => Some([w(0), 0]),
+        (8, 8) => Some([w(0), w(4)]),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_block_origin_element_is_a_texel_only_of_its_own_size() {
+    // Opaque green as a 32_UINT store writes it, read by an RGBA8 image; an 8-byte texel.
+    assert_eq!(single_texel(&[0, 0xff, 0, 0xff], 4), Some([0xff00_ff00, 0]));
+    assert_eq!(clear_word_color(hal::Format::R8G8B8A8_UNORM, [0xff00_ff00, 0]), Some(hal::ClearColor::Float([0.0, 1.0, 0.0, 1.0])));
+    assert_eq!(single_texel(&[1, 2, 3, 4, 5, 6, 7, 8], 8), Some([0x0403_0201, 0x0807_0605]));
+    assert_eq!(single_texel(&[0, 0xff, 0, 0xff], 8), None, "half a texel");
+    assert_eq!(single_texel(&[1, 2, 3, 4, 5, 6, 7, 8], 4), None, "two texels");
+    assert_eq!(single_texel(&[1, 2], 2), None);
+}
+
+/// The texel (as `clear_word_color` takes it) of memory where the 32-bit `word` repeats, for a
+/// texel of `bytes` bytes: None when the word is not one texel repeated (a texel of 1 or 2 bytes
+/// must repeat within it) or a texel wider than 8 bytes.
+pub fn texel_of_word(bytes: u32, word: u32) -> Option<[u32; 2]> {
+    let b = word.to_le_bytes();
+    match bytes {
+        1 | 2 => (0..4).all(|i| b[i] == b[i % bytes as usize]).then_some([word, 0]),
+        4 => Some([word, 0]),
+        8 => Some([word, word]),
+        _ => None,
+    }
+}
+
+/// Colour images cleared because a fill of their memory repeated one texel (`Images::word_filled`).
+pub static WORD_FILL_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The colour a fast clear to the registers gives a target of `format`: CB_COLORn_CLEAR_WORD0/1
 /// hold one texel as it lies in memory (components in the target's COMP_SWAP order, sRGB ones
 /// encoded), which is the host texel (`cb_layout`). Clears take linear values, so sRGB
@@ -2585,6 +3041,20 @@ pub fn clear_word_color(format: hal::Format, words: [u32; 2]) -> Option<hal::Cle
 mod layout_tests {
     use super::*;
     use hal::Format as F;
+
+    #[test]
+    fn a_word_repeated_over_memory_is_a_texel_only_when_the_texel_repeats_in_it() {
+        assert_eq!(texel_of_word(4, 0xFF00_00FF), Some([0xFF00_00FF, 0]));
+        assert_eq!(texel_of_word(8, 0x3C00_3C00), Some([0x3C00_3C00, 0x3C00_3C00]));
+        assert_eq!(texel_of_word(2, 0x1234_1234), Some([0x1234_1234, 0]));
+        assert_eq!(texel_of_word(2, 0x1234_5678), None);
+        assert_eq!(texel_of_word(1, 0x7F7F_7F7F), Some([0x7F7F_7F7F, 0]));
+        assert_eq!(texel_of_word(1, 0x7F7F_7F00), None);
+        assert_eq!(texel_of_word(16, 0), None);
+        // The word an RGBA8 fill of opaque red repeats is that texel's colour.
+        let c = texel_of_word(texel_bytes(F::R8G8B8A8_UNORM), 0xFF00_00FF).and_then(|t| clear_word_color(F::R8G8B8A8_UNORM, t));
+        assert_eq!(c, Some(hal::ClearColor::Float([1.0, 0.0, 0.0, 1.0])));
+    }
 
     #[test]
     fn clear_words_are_a_texel() {
@@ -3275,6 +3745,66 @@ fn a_block_view_stays_tied_to_its_texture_across_a_move() {
 /// that needed no copy ([2]).
 pub static PLACED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// `tune empty_views`: [block views whose own memory was given back, its bytes, bytes without
+/// memory now, made again, the longest of those in us, refused, the most made again in one flip,
+/// the flip counted last, those made again in it].
+pub static EMPTY_VIEWS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// `EMPTY_VIEWS` for the status line.
+pub(super) fn empty_views_part() -> String {
+    let e = EMPTY_VIEWS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if e[0] + e[5] == 0 {
+        return String::new();
+    }
+    format!("; own memory given back (`tune empty_views`) {} times ({} MiB), {} MiB less now; made again {} times, the longest {:.1} ms, at most {} in one flip, refused {}", e[0], e[1] >> 20, e[2] >> 20, e[3], e[4] as f64 / 1e3, e[6], e[5])
+}
+
+/// Flips a block view has been stored in its texture before its own memory goes: a title fills its
+/// pools once more while it loads, which parts the two again.
+#[cfg(gpu_vulkan)]
+const EMPTY_AFTER: u64 = 300;
+/// The least bytes worth it.
+#[cfg(gpu_vulkan)]
+const EMPTY_FROM: u64 = 4 << 20;
+/// Block views the device makes no image without memory for.
+#[cfg(gpu_vulkan)]
+static NO_EMPTY: Mutex<Vec<ImageKey>> = Mutex::new(Vec::new());
+
+/// An image as `key` names it without memory, of the uses a block view has.
+#[cfg(gpu_vulkan)]
+fn create_empty(key: &ImageKey) -> Result<hal::Image, String> {
+    let c = ctx();
+    if key.ty3d || key.cube || key.levels != 1 || key.layers != 1 {
+        return Err("not one plain level".into());
+    }
+    let format = hal::vulkan::format(key.format);
+    let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
+    let fams = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
+    let ci = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::MUTABLE_FORMAT)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D { width: key.width, height: key.height, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
+    unsafe {
+        // (What a store or read without memory does is defined only so: nothing, zeros.)
+        if !super::vk::sparse_images() {
+            return Err("the device says nothing of reads without memory".into());
+        }
+        let sp = c.instance.get_physical_device_sparse_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::SampleCountFlags::TYPE_1, usage, vk::ImageTiling::OPTIMAL);
+        if !sp.iter().any(|p| p.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) {
+            return Err("no such image without memory".into());
+        }
+        c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage (without memory): {e}"))
+    }
+}
+
 /// `DS_BLOCK_VIEWS=0`: block views keep an image of their own, copied into the texture (before
 /// 2026-12-17).
 fn block_views_on() -> bool {
@@ -3360,6 +3890,50 @@ pub fn shader_order(format: u16, dst_sel: u16) -> u16 {
     }
 }
 
+/// A set whose members are visited in turn (`next`), each once a round, with members coming and
+/// going between turns (`Images::scrub_set`): a member's place is kept, so a removal is a swap.
+pub(super) struct TurnSet<K> {
+    v: Vec<K>,
+    at: HashMap<K, usize>,
+    next: usize,
+}
+
+impl<K> Default for TurnSet<K> {
+    fn default() -> Self {
+        Self { v: Vec::new(), at: HashMap::default(), next: 0 }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> TurnSet<K> {
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    pub fn insert(&mut self, k: K) {
+        if !self.at.contains_key(&k) {
+            self.at.insert(k, self.v.len());
+            self.v.push(k);
+        }
+    }
+
+    pub fn remove(&mut self, k: &K) {
+        let Some(i) = self.at.remove(k) else { return };
+        self.v.swap_remove(i);
+        if let Some(&moved) = self.v.get(i) {
+            self.at.insert(moved, i);
+        }
+    }
+
+    /// The next member in turn.
+    pub fn next(&mut self) -> Option<K> {
+        if self.v.is_empty() {
+            return None;
+        }
+        self.next = (self.next + 1) % self.v.len();
+        Some(self.v[self.next])
+    }
+}
+
 /// Things with a span of memory, by address and size (a map per power of two): those a write covers
 /// are found without looking at the others near it. (One map by address, searched from the largest
 /// span below each write, cost Galactic Racer's graphics command processor 11 us a dispatch.)
@@ -3399,6 +3973,25 @@ impl<K: Copy + PartialEq> SpanIndex<K> {
                 v.retain(|x| x.1 != *k);
                 if v.is_empty() {
                     m.remove(&base);
+                }
+            }
+        }
+    }
+
+    /// Every entry over [b, b+n) (one that begins before b+n and ends after b).
+    pub fn overlapping(&self, b: u64, n: u64, mut f: impl FnMut(K)) {
+        let end = b.saturating_add(n);
+        for (class, entries) in self.by_size.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            // (Spans here are under 2 << class.)
+            let start = b.saturating_sub((1u64 << class).saturating_mul(2));
+            for (&base, candidates) in entries.range(start..end) {
+                for &(span, key) in candidates {
+                    if b < base.saturating_add(span) {
+                        f(key);
+                    }
                 }
             }
         }
@@ -3505,7 +4098,87 @@ mod retire_tests {
 
 #[cfg(test)]
 mod span_index_tests {
-    use super::SpanIndex;
+    use super::{SpanIndex, TurnSet};
+
+    /// `TurnSet` (`tune scrub_steps`): with members coming and going, every member is visited
+    /// within a round of `len` turns, none that has gone, and none twice in a round when nothing
+    /// changed.
+    #[test]
+    fn a_turn_set_visits_each_member_once_a_round() {
+        let mut t = TurnSet::default();
+        for k in 0..100u32 {
+            t.insert(k);
+        }
+        t.insert(7);
+        assert_eq!(t.len(), 100);
+        let mut seen: Vec<u32> = (0..100).map(|_| t.next().unwrap()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..100).collect::<Vec<_>>());
+        for k in (0..100u32).step_by(3) {
+            t.remove(&k);
+        }
+        t.remove(&1000);
+        for k in 200..210u32 {
+            t.insert(k);
+        }
+        let want: Vec<u32> = (0..100u32).filter(|k| k % 3 != 0).chain(200..210).collect();
+        assert_eq!(t.len(), want.len());
+        let mut seen: Vec<u32> = (0..t.len()).map(|_| t.next().unwrap()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, want);
+        for k in want {
+            t.remove(&k);
+        }
+        assert_eq!(t.next(), None);
+    }
+
+    /// `overlapping` finds what a look at each entry finds (`tune fill_index`), spans changed and
+    /// entries removed on the way, a span of 1 for an unknown one as `Images::spans` keeps it.
+    #[test]
+    fn overlapping_as_by_a_look_at_each() {
+        let mut x = 11u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let mut index = SpanIndex::default();
+        let mut all: std::collections::BTreeMap<u32, (u64, u64)> = Default::default();
+        for k in 0..2000u32 {
+            let base = 0x1_0000_0000 + rnd(1 << 26) * 256;
+            let span = match rnd(4) {
+                0 => 1,
+                1 => 1 + rnd(1 << 12),
+                2 => 1 + rnd(1 << 20),
+                _ => 1 + rnd(1 << 27),
+            };
+            index.insert(base, span, k);
+            all.insert(k, (base, span));
+            if rnd(5) == 0 {
+                // (Its span learned later, or the image gone.)
+                let j = rnd(k as u64 + 1) as u32;
+                if let Some(&(b, _)) = all.get(&j) {
+                    if rnd(2) == 0 {
+                        let s = 1 + rnd(1 << 22);
+                        index.insert(b, s, j);
+                        all.insert(j, (b, s));
+                    } else {
+                        index.remove(b, &j);
+                        all.remove(&j);
+                    }
+                }
+            }
+        }
+        for _ in 0..3000 {
+            let b = 0x1_0000_0000 + rnd(1 << 34);
+            let e = 1 + rnd(28);
+            let n = 1 + rnd(1 << e);
+            let mut got: Vec<u32> = Vec::new();
+            index.overlapping(b, n, |k| got.push(k));
+            got.sort_unstable();
+            let want: Vec<u32> = all.iter().filter(|(_, (a, s))| *a < b + n && b < *a + *s).map(|(&k, _)| k).collect();
+            assert_eq!(got, want, "[{b:#x}, +{n:#x})");
+        }
+    }
 
     #[test]
     fn covered_as_by_a_look_at_each() {
@@ -3816,9 +4489,229 @@ static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 static EVICTED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; AGAIN_SECS.len()] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; AGAIN_SECS.len()];
 const AGAIN_SECS: [u64; 3] = [10, 30, 120];
 
+/// Textures `evict` let go and made again within `AGAIN_SECS[0]` (10 s), by kind (format, width,
+/// height, layers, levels, cube): [count, bytes] (`memory_line`'s top 10 by bytes).
+type ComebackKey = (hal::Format, u32, u32, u32, u32, bool);
+static COMEBACKS: Mutex<Option<HashMap<ComebackKey, [u64; 2]>>> = Mutex::new(None);
+
+fn note_comeback(k: &ImageKey, bytes: u64) {
+    let mut g = COMEBACKS.lock();
+    let e = g.get_or_insert_with(Default::default).entry((k.format, k.width, k.height, k.layers, k.levels, k.cube)).or_insert([0; 2]);
+    e[0] += 1;
+    e[1] += bytes;
+}
+
+/// The textures back within 10 s, the 10 kinds of the most bytes: "N x FORMAT WxH[xL] M mips
+/// (cube) X MiB", and their share of all such bytes.
+fn comebacks_text(m: &HashMap<ComebackKey, [u64; 2]>) -> String {
+    let mut v: Vec<(&ComebackKey, &[u64; 2])> = m.iter().collect();
+    v.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.1[0].cmp(&b.1[0])));
+    let all: u64 = m.values().map(|x| x[1]).sum();
+    let top: u64 = v.iter().take(10).map(|x| x.1[1]).sum();
+    let parts: Vec<String> = v
+        .iter()
+        .take(10)
+        .map(|((f, w, h, l, mips, cube), c)| format!("{} x {f:?} {w}x{h}{} {mips} mips{} {} MiB", c[0], if *l > 1 { format!("x{l}") } else { String::new() }, if *cube { " cube" } else { "" }, c[1] >> 20))
+        .collect();
+    format!("{} kinds, {} MiB; the top 10 {} MiB: {}", m.len(), all >> 20, top >> 20, parts.join(", "))
+}
+
+/// `Images::shared_bases` over (address, bytes, GPU-written) of each cached image.
+fn shared_of(images: impl Iterator<Item = (u64, u64, bool)>) -> [u64; 5] {
+    let mut by: HashMap<u64, (u64, u64, u64, u64)> = HashMap::default();
+    for (base, bytes, written) in images {
+        let e = by.entry(base).or_default();
+        e.0 += 1;
+        e.1 += bytes;
+        if bytes > e.2 {
+            e.2 = bytes;
+        }
+        e.3 += if written { bytes } else { 0 };
+    }
+
+    let mut t = [0u64; 5];
+    for (n, all, largest, written) in by.into_values().filter(|e| e.0 > 1) {
+        t[0] += 1;
+        t[1] += n;
+        t[2] += all;
+        t[3] += all - largest;
+        t[4] += written.min(all - largest);
+    }
+    t
+}
+
 /// Which of `AGAIN_SECS` a texture made again `secs` after its eviction counts in.
 fn again_class(secs: u64) -> Option<usize> {
     AGAIN_SECS.iter().position(|&s| secs < s)
+}
+
+/// Textures `evict` let go that were made again within a second: [count, bytes].
+static EVICTED_AT_ONCE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Images in system memory used in the last flip, looked at each `EVICT_CHECK_MS`: [looks, bytes
+/// of those the GPU wrote, of textures, the most of both at one look]. What a frame reads of them
+/// over the bus if it reads each once.
+static SYSTEM_USED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// GPU-written images moved to system memory (`MOVED_OUT`) and used again within 1 s, within
+/// 10 s of the move (seen at the next look): [count, bytes] each.
+static OUT_USED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+/// How long a move is watched for `OUT_USED_AGAIN`.
+const OUT_WATCH_MS: u64 = 10_000;
+
+/// What becomes of an image moved out `age` ms ago, its last use then `was` and now `now`:
+/// Some(class of `OUT_USED_AGAIN`) if it was used again, None if not.
+fn used_again(age: u64, was: u64, now: u64) -> Option<usize> {
+    (now > was).then_some((age >= 1000) as usize)
+}
+
+/// How near view format `v` is to image format `f`: 0 the same, 1 its sRGB or UNORM twin, 2 the same
+/// channels read as another type, both float or neither, 3 further.
+fn near_format(f: hal::Format, v: hal::Format) -> usize {
+    let (a, b) = (format!("{f:?}"), format!("{v:?}"));
+    // (R8G8B8A8_UNORM: its channels, then its type.)
+    let parts = |s: &str| s.split_once('_').map(|(c, t)| (c.to_string(), t.to_string())).unwrap_or_default();
+    let ((ca, ta), (cb, tb)) = (parts(&a), parts(&b));
+    let float = |t: &str| t.contains("FLOAT");
+    if f == v {
+        0
+    } else if ca != cb || float(&ta) != float(&tb) {
+        3
+    } else if [&ta, &tb].iter().all(|t| t.starts_with("SRGB") || t.starts_with("UNORM")) {
+        1
+    } else {
+        2
+    }
+}
+
+#[test]
+fn formats_are_near_by_their_channels() {
+    use hal::Format as F;
+    assert_eq!(near_format(F::R8G8B8A8_UNORM, F::R8G8B8A8_UNORM), 0);
+    assert_eq!(near_format(F::R8G8B8A8_SRGB, F::R8G8B8A8_UNORM), 1);
+    assert_eq!(near_format(F::R8G8B8A8_UNORM, F::R8G8B8A8_UINT), 2);
+    assert_eq!(near_format(F::R16G16B16A16_SFLOAT, F::R16G16B16A16_UNORM), 3);
+    assert_eq!(near_format(F::R8G8B8A8_UNORM, F::R32_UINT), 3);
+    assert_eq!(near_format(F::B8G8R8A8_UNORM, F::R8G8B8A8_UNORM), 3, "another order");
+}
+
+/// An image as `second_images` sees it: `end` of its guest range, `recent` use, `placed` in
+/// another image (`Images::placed`).
+#[derive(Clone, Copy)]
+struct SameMemory {
+    key: ImageKey,
+    end: u64,
+    bytes: u64,
+    written: bool,
+    recent: bool,
+    placed: bool,
+}
+
+/// What keeps two images over the same memory apart, easiest to make one first.
+const SAME_MEMORY: [&str; 6] = [
+    "a block view stored in its texture already",
+    "same size, formats of one class",
+    "a block view and its texture",
+    "same address, another shape",
+    "another address",
+    "of all these a texture beside a texture",
+];
+
+/// The images that lie over a larger one's guest memory, by class of `SAME_MEMORY` (the easiest of
+/// those that hold): [images, bytes, of them both used lately, their bytes]. The larger is not
+/// counted, and one image only once; the last class counts pairs the GPU wrote neither of, which
+/// the others hold too.
+fn second_images(mut v: Vec<SameMemory>) -> [[u64; 4]; SAME_MEMORY.len()] {
+    v.sort_unstable_by_key(|i| (std::cmp::Reverse(i.bytes), i.placed, i.key.base));
+    let mut out = [[0; 4]; SAME_MEMORY.len()];
+    // The images kept, which don't overlap: by the start of their range.
+    let mut kept: std::collections::BTreeMap<u64, SameMemory> = Default::default();
+    for i in v {
+        let before = kept.range(..i.key.base).next_back().filter(|(_, k)| k.end > i.key.base);
+        let first = before.into_iter().chain(kept.range(i.key.base..i.end)).map(|(_, k)| (what_parts(&k.key, k.placed && k.key.base == i.key.base, &i), k)).min_by_key(|(c, _)| *c);
+        let Some((class, larger)) = first else {
+            kept.insert(i.key.base, i);
+            continue;
+        };
+        let both = (i.recent && larger.recent) as u64;
+        let mut add = |c: usize| {
+            for (o, n) in out[c].iter_mut().zip([1, i.bytes, both, both * i.bytes]) {
+                *o += n;
+            }
+        };
+        add(class);
+        if !i.written && !larger.written {
+            add(5);
+        }
+    }
+    out
+}
+
+/// The class of `SAME_MEMORY` of image `i` over the memory of the larger `k`.
+fn what_parts(k: &ImageKey, placed: bool, i: &SameMemory) -> usize {
+    let s = &i.key;
+    let same_place = k.base == s.base && k.ty3d == s.ty3d;
+    // (Either may be the larger by its padding: which of the two is the block view is by format.)
+    let blocks = |c: &ImageKey, v: &ImageKey| is_compressed(c.format) && !is_compressed(v.format) && texel_bytes(c.format) == texel_bytes(v.format) && (c.width.div_ceil(4), c.height.div_ceil(4)) == (v.width, v.height);
+    if i.placed || placed {
+        0
+    } else if same_place && (k.width, k.height) == (s.width, s.height) && view_compatible(k.format, s.format) {
+        1
+    } else if same_place && (blocks(k, s) || blocks(s, k)) {
+        2
+    } else if k.base == s.base {
+        3
+    } else {
+        4
+    }
+}
+
+#[test]
+fn second_images_count_once_by_what_parts_them() {
+    use hal::Format as F;
+    let image = |base: u64, (width, height): (u32, u32), format: F, mib: u64| SameMemory {
+        key: ImageKey { base, format, width, height, layers: 1, levels: 1, ty3d: false, cube: false },
+        end: base + (mib << 20),
+        bytes: mib << 20,
+        written: true,
+        recent: true,
+        placed: false,
+    };
+    let pool = image(0x100_0000, (4096, 4096), F::BC3_UNORM_BLOCK, 16);
+    let blocks = image(0x100_0000, (1024, 1024), F::R32G32B32A32_UINT, 16);
+    let sum = |v: Vec<SameMemory>| second_images(v).map(|c| (c[0], c[1] >> 20, c[2]));
+    let srgb = image(0x100_0000, (4096, 4096), F::BC3_SRGB_BLOCK, 16);
+    assert_eq!(sum(vec![pool, srgb])[1], (1, 16, 1), "one of the two");
+    let second = SameMemory { placed: true, ..blocks };
+    assert_eq!(sum(vec![second, pool])[0], (1, 16, 1), "the view, not its texture");
+    // (Of images as large as each other the one at the lower address, then the one listed first, is kept.)
+    let padded = SameMemory { bytes: 17 << 20, ..blocks };
+    assert_eq!((sum(vec![padded, pool])[2], sum(vec![SameMemory { placed: true, ..padded }, pool])[0]), ((1, 16, 1), (1, 16, 1)), "the view the larger");
+    let block_view = SameMemory { bytes: 15 << 20, ..blocks };
+    assert_eq!(sum(vec![block_view, pool])[2], (1, 15, 1));
+    let target = SameMemory { recent: false, ..image(0x100_0000, (1920, 1080), F::R8G8B8A8_UNORM, 8) };
+    assert_eq!(sum(vec![target, pool])[3], (1, 8, 0));
+    let inside = image(0x180_0000, (1920, 1080), F::R8G8B8A8_UNORM, 8);
+    assert_eq!(sum(vec![inside, pool])[4], (1, 8, 1));
+    let read = |i: SameMemory| SameMemory { written: false, ..i };
+    let two = sum(vec![read(inside), read(pool)]);
+    assert_eq!((two[4], two[5]), ((1, 8, 1), (1, 8, 1)));
+    let beside = image(0x200_0000, (4096, 4096), F::BC3_UNORM_BLOCK, 16);
+    assert_eq!(sum(vec![pool, beside]), [(0, 0, 0); 6], "next to it, not over it");
+}
+
+/// Status line: how the images' moves between video and system memory went.
+fn memory_order_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = [0, 1, 2, 3].map(|k| SYSTEM_USED[k].load(Relaxed));
+    if s[3] == 0 && MOVED_OUT[0].load(Relaxed) == 0 {
+        return String::new();
+    }
+    let (n, o) = (s[0].max(1), |c: usize, k: usize| OUT_USED_AGAIN[c][k].load(Relaxed));
+    format!(
+        "    memory order: images in system memory used in a flip, {} looks: mean GPU-written {} MiB, textures {} MiB, most {} MiB; moved out and used again within 1 s {} ({} MiB), 10 s {} ({} MiB); textures evicted and made again within 1 s {} ({} MiB)\n",
+        s[0], (s[1] / n) >> 20, (s[2] / n) >> 20, s[3] >> 20,
+        o(0, 0), o(0, 1) >> 20, o(1, 0), o(1, 1) >> 20,
+        EVICTED_AT_ONCE[0].load(Relaxed), EVICTED_AT_ONCE[1].load(Relaxed) >> 20
+    )
 }
 
 /// `EVICTED_AGAIN` for the status line.
@@ -4716,6 +5609,13 @@ fn move_out_pick<K: Copy + Eq + std::hash::Hash>(c: impl Iterator<Item = (K, boo
 mod move_out_tests {
     use super::*;
 
+    #[test]
+    fn a_move_out_counts_as_wrong_only_once_the_image_is_used_after_it() {
+        assert_eq!(used_again(400, 70, 70), None);
+        assert_eq!(used_again(400, 70, 71), Some(0));
+        assert_eq!(used_again(1000, 70, 900), Some(1));
+    }
+
     /// A lent (or otherwise unmovable) oldest image is passed over, and one
     /// refused this round doesn't keep the others behind it from their turn.
     #[test]
@@ -5176,7 +6076,7 @@ pub static BINDINGS_FALLBACK: [std::sync::atomic::AtomicU64; 2] = [const { std::
 
 /// The status line of video-memory pressure (`PRESSURE_SPELLS`).
 pub fn pressure_line() -> String {
-    let split = video_memory_line() + "    " + &hal::memory_status_lines()[3] + "\n";
+    let split = video_memory_line() + &memory_order_line() + "    " + &hal::memory_status_lines()[3] + "\n";
     #[cfg(target_os = "linux")]
     let split = split + &super::vk::image_export::status_line();
     let n = PRESSURE_SPELLS.load(std::sync::atomic::Ordering::Relaxed);
@@ -5548,6 +6448,11 @@ pub fn maybe_evict() {
         }
     }
     st.mark(2);
+    if let Some(im) = IMAGES.try_lock().as_mut().and_then(|g| g.as_mut()) {
+        im.look_at_order(frame);
+        #[cfg(gpu_vulkan)]
+        im.empty_placed(frame);
+    }
     let Some((raw_used, budget)) = hal::device_budget() else { return };
     // (The memory kept of freed images: what is over the mark given back when the card is nearly
     // full, for what else asks for some, the mirror's blocks above all; all of it under pressure.
@@ -6209,6 +7114,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
     let own = |buf, mem, ptr, cap| Staging { of: StageMem { buf, mem, range: None }, ptr, cap };
     let Some(k) = staging_class(size) else {
         STAGING_STATS[2].fetch_add(1, Relaxed);
+        FRESH_STAGING.with(|c| c.set(true));
         let (buf, mem, ptr) = hal::host_buffer(size.max(4), hal::BufUsage::TRANSFER_SRC)?;
         return Ok(own(buf, mem, ptr, size.max(4)));
     };
@@ -6227,6 +7133,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
         return Ok(own(buf, mem, ::platform::guestspace::host(ptr as u64) as *mut u8, 64 << 10 << c));
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
+    FRESH_STAGING.with(|c| c.set(true));
     let (buf, mem, ptr) = hal::host_buffer(64 << 10 << k, hal::BufUsage::TRANSFER_SRC)?;
     if let Some(p) = STAGING_POOL.lock().as_mut() {
         p.owned.insert(buf, (k, ptr as usize));
@@ -6613,8 +7520,9 @@ static UPLOAD_TABLE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// compared with the CPU's detiling (`DS_GPU_DETILE_CHECK=1`), of them
 /// differing, of them whose guest bytes changed during the upload, video-
 /// memory buffers made, uploads whose transfer ran on the copy queue, 3D volumes (their chunks
-/// counted as uploads)].
-static GPU_DETILE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// counted as uploads), uploads that read their tiled bytes in place (shared memory,
+/// `DetilePlan::read_in_place`; none of their bytes counted as copied)].
+static GPU_DETILE: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 /// Re-uploads after the lock by cause (`ZERO_CENSUS`'s numbers): [all, that copied nothing, ns].
 static REFRESH_CAUSE: [[std::sync::atomic::AtomicU64; 3]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 7];
@@ -6664,11 +7572,13 @@ thread_local! {
 struct Steps {
     last: std::time::Instant,
     longest: (std::time::Duration, &'static str),
+    /// This thread's minor page faults when the step began (`tune tex_census`; else 0).
+    faults: u64,
 }
 
 impl Steps {
     fn new(now: std::time::Instant) -> Steps {
-        Steps { last: now, longest: (std::time::Duration::ZERO, "") }
+        Steps { last: now, longest: (std::time::Duration::ZERO, ""), faults: if super::tune::tex_census() { thread_minor_faults() } else { 0 } }
     }
 
     /// The step `name` ended now; the next begins.
@@ -6678,6 +7588,11 @@ impl Steps {
             self.longest = (d, name);
         }
         self.last = now;
+        if super::tune::tex_census() {
+            let f = thread_minor_faults();
+            tex_census_note(name, d.as_nanos() as u64, f.saturating_sub(self.faults));
+            self.faults = f;
+        }
     }
 
     /// ", 44 ms of it in ..." for one of a millisecond or more.
@@ -6694,10 +7609,151 @@ thread_local! {
 }
 
 fn steps_begin(now: std::time::Instant) {
+    FRESH_STAGING.with(|c| c.set(false));
     UPLOAD_STEPS.with(|s| s.set(Some(Steps::new(now))));
 }
 
+thread_local! {
+    /// The upload in progress on this thread took staging made for it, not reused (`staging_take`).
+    static FRESH_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's minor page faults so far (Linux: `getrusage(RUSAGE_THREAD)`; elsewhere 0).
+fn thread_minor_faults() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) } == 0 {
+            return u.ru_minflt as u64;
+        }
+    }
+    0
+}
+
+/// `tune tex_census`: by (step, thread class, fresh staging): [steps, ns, minor faults]; the
+/// window's (`frametimes`) and since the start.
+type TexSteps = HashMap<(&'static str, u8, bool), [u64; 3]>;
+static TEX_STEPS: Mutex<[Option<TexSteps>; 2]> = Mutex::new([None, None]);
+/// `tune tex_census`, by thread class: [calls of `finish_refreshes`, its own uploads, ns in them,
+/// waits for other threads' uploads, ns in those, commits, ns waited for the cache's lock at a
+/// commit, jobs handed to the helpers (`tune tex_helpers`), batches whose hand-over waited for a
+/// helper (`handed_wait`), ns of those waits]; the window's and since the start.
+static TEX_OWN: [[[std::sync::atomic::AtomicU64; 10]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 10] }; 4] }; 2];
+
+fn tex_census_note(step: &'static str, ns: u64, faults: u64) {
+    let key = (step, hold_class() as u8, FRESH_STAGING.with(|c| c.get()));
+    let mut g = TEX_STEPS.lock();
+    for m in g.iter_mut() {
+        let e = m.get_or_insert_with(HashMap::default).entry(key).or_insert([0; 3]);
+        e[0] += 1;
+        e[1] += ns;
+        e[2] += faults;
+    }
+}
+
+fn tex_own(i: usize, v: u64) {
+    let c = hold_class();
+    for w in &TEX_OWN {
+        w[c][i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `tune tex_census`: draws that sampled an image while its re-upload was with a background worker
+/// (`remap_background`, the image's old contents): per image, [binds, first frame, last frame,
+/// frames].
+static OLD_SAMPLES: Mutex<Option<HashMap<ImageKey, [u64; 4]>>> = Mutex::new(None);
+
+fn note_old_sample(key: &ImageKey, frame: u64) {
+    if !super::tune::tex_census() {
+        return;
+    }
+    old_sample_into(OLD_SAMPLES.lock().get_or_insert_with(HashMap::default), key, frame);
+}
+
+fn old_sample_into(m: &mut HashMap<ImageKey, [u64; 4]>, key: &ImageKey, frame: u64) {
+    if m.len() >= 4096 && !m.contains_key(key) {
+        return;
+    }
+    let e = m.entry(*key).or_insert([0, frame, frame, 1]);
+    e[0] += 1;
+    if frame != e[2] {
+        e[2] = frame;
+        e[3] += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn old_samples_count_binds_and_frames_apart() {
+    let mut m = HashMap::default();
+    let k = ImageKey { base: 0x1000, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false };
+    for f in [5, 5, 5, 6, 9] {
+        old_sample_into(&mut m, &k, f);
+    }
+    assert_eq!(m[&k], [5, 5, 9, 3]);
+}
+
+/// The census's text: steps by ms, own time, old samples (`window`: since the last `frametimes`,
+/// then reset; else since the start).
+fn tex_census_text(window: bool) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    const CLASSES: [&str; 4] = ["graphics", "its workers", "compute", "other"];
+    let w = !window as usize;
+    let steps = {
+        let mut g = TEX_STEPS.lock();
+        if window { g[0].take() } else { g[1].clone() }
+    };
+    let mut v: Vec<((&'static str, u8, bool), [u64; 3])> = steps.unwrap_or_default().into_iter().collect();
+    v.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+    let steps: Vec<String> = v.iter().take(16).map(|((n, c, f), x)| format!("{n} on {}{} {:.1} ms ({}, {} faults)", CLASSES[*c as usize % 4], if *f { " with fresh staging" } else { "" }, x[1] as f64 / 1e6, x[0], x[2])).collect();
+    let own: Vec<String> = (0..4)
+        .filter_map(|c| {
+            let x: Vec<u64> = TEX_OWN[w][c].iter().map(|a| if window { a.swap(0, Relaxed) } else { a.load(Relaxed) }).collect();
+            (x[0] + x[5] + x[8] > 0).then(|| format!("{}: {} own uploads {:.1} ms, {} waits for others' {:.1} ms, {} commits waited {:.1} ms for the lock, {} handed to the helpers, {} batches waited for them {:.1} ms", CLASSES[c], x[1], x[2] as f64 / 1e6, x[3], x[4] as f64 / 1e6, x[5], x[6] as f64 / 1e6, x[7], x[8], x[9] as f64 / 1e6))
+        })
+        .collect();
+    let old = if window {
+        String::new()
+    } else {
+        let g = OLD_SAMPLES.lock();
+        let mut o: Vec<(&ImageKey, &[u64; 4])> = g.iter().flat_map(|m| m.iter()).collect();
+        o.sort_by(|a, b| b.1[3].cmp(&a.1[3]));
+        let n: u64 = o.iter().map(|x| x.1[0]).sum();
+        if n == 0 {
+            String::new()
+        } else {
+            format!("; draws sampling an image whose re-upload was with a background worker (its old contents): {n} binds of {} images, most frames: {}", o.len(), o.iter().take(6).map(|(k, x)| format!("{:#x} {}x{} {:?}: {} frames ({}..{}), {} binds", k.base, k.width, k.height, k.format, x[3], x[1], x[2], x[0])).collect::<Vec<_>>().join("; "))
+        }
+    };
+    if steps.is_empty() && own.is_empty() && old.is_empty() {
+        return String::new();
+    }
+    // (The window's: the difference since the last window's figures.)
+    static STAGING_SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let st: Vec<u64> = STAGING_STATS.iter().zip(&STAGING_SEEN).map(|(a, seen)| {
+        let v = a.load(Relaxed);
+        if window { v - seen.swap(v, Relaxed).min(v) } else { v }
+    }).collect();
+    format!("texture uploads (`tune tex_census`): steps {}; own {}; staging reused {}, made {}, oversized {}{old}", steps.join(", "), if own.is_empty() { "none".into() } else { own.join("; ") }, st[0], st[1], st[2])
+}
+
+/// The census's status line ("" when off and empty).
+pub fn tex_census_line() -> String {
+    let t = tex_census_text(false);
+    if t.is_empty() { t } else { format!("    {t}\n") }
+}
+
+/// The census's `frametimes` clause since the last ("" when off and empty).
+pub fn tex_census_window() -> String {
+    if !super::tune::tex_census() {
+        return String::new();
+    }
+    let t = tex_census_text(true);
+    if t.is_empty() { t } else { format!("; {t}") }
+}
+
 fn step_ends(now: std::time::Instant, name: &'static str) {
+    helper_at(name);
     UPLOAD_STEPS.with(|c| {
         if let Some(mut s) = c.get() {
             s.end(now, name);
@@ -6957,9 +8013,14 @@ pub struct Images {
     aged: HashMap<ImageKey, u64>,
     /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
     evicted_at: HashMap<ImageKey, std::time::Instant>,
+    /// GPU-written images moved to system memory in the last `OUT_WATCH_MS`: when
+    /// (`pressure_clock_ms`) and the flip of their last use then (`OUT_USED_AGAIN`).
+    moved_out_at: HashMap<ImageKey, (u64, u64)>,
     /// Block views (uncompressed images over a block-compressed texture's memory, a texel a block)
     /// that are views of that texture (`block_viewable`): its key and image (`place_of`).
     placed: HashMap<ImageKey, (ImageKey, hal::Image)>,
+    /// The flip each block view of `placed` was tied to its texture at (`empty_placed`).
+    placed_at: HashMap<ImageKey, u64>,
     /// Block views that may become so at their next store.
     copied: HashMap<ImageKey, Copied>,
     /// Block views something draws to: they keep images of their own.
@@ -6970,6 +8031,9 @@ pub struct Images {
     // translated image use does not pay for a second span index.
     #[cfg(target_os = "linux")]
     native_buffer_spans: Option<SpanIndex<ImageKey>>,
+    /// Every image by its guest base and span (at least 1, as the walks over `map` take it):
+    /// those over a range found without looking at the others (`tune fill_index`).
+    spans: SpanIndex<ImageKey>,
     /// Addresses with a GPU-written image (render targets, storage images,
     /// stencil planes).
     gpu_bases: GpuBases,
@@ -7088,6 +8152,12 @@ pub struct Images {
     scrub_keys: Vec<ImageKey>,
     scrub_gen: u64,
     scrub_at: usize,
+    /// Every image, for the scrubber's turns (`tune scrub_steps`): kept at insert and removal
+    /// (a `TurnSet`), so no walk over all images makes a list of them.
+    scrub_set: TurnSet<ImageKey>,
+    /// `DS_IMAGE_HOLDS`: the last storage bind at each address (key, mip, first layer, layers,
+    /// program), to count repeats (`STORE_BINDS`); a block copy taken there ends it.
+    last_store: HashMap<u64, (ImageKey, u32, u32, u32, u64)>,
     /// GPU-owned images reloaded from guest memory after buffer writes
     /// covered them: cleared (all zero) / uploaded.
     pub overwrite_clears: u64,
@@ -7099,6 +8169,12 @@ pub struct Images {
     /// Bases of R32 float / R16 unorm images bound as storage: compute
     /// views of a depth plane (`depth_copies`).
     depth_feeds: super::fx::Set<u64>,
+    /// Depth images whose stencil plane a colour view wrote since its stencil was last fed or
+    /// cleared, with that view (`note_stencil_view_write`, `take_stencil_feed`).
+    stencil_due: HashMap<ImageKey, (ImageKey, u64)>,
+    /// When a fast clear of a depth image with a stencil was noted (`STENCIL_EPOCH`), for
+    /// `stencil_cleared`: one noted after the colour view's write drops the feed.
+    clear_noted: HashMap<ImageKey, u64>,
     /// CMASK metadata addresses (`Surface::cmask`) and those set to "every quad drawn" since
     /// their last fast clear (`Exec::expand_cmasks`).
     cmask_meta: super::fx::Set<u64>,
@@ -7118,6 +8194,12 @@ pub struct Images {
     rewritten: HashMap<ImageKey, Rewrites>,
     /// Cold uploaded textures out of the cache, their memory purgeable (`DS_PURGEABLE`).
     parked: HashMap<ImageKey, Parked>,
+    /// Images read through a T# whose DCC keys a fill set to the single-colour code
+    /// (`learn_single`): base -> (the keys' address, the image).
+    single_meta: HashMap<u64, (u64, ImageKey)>,
+    /// Overwritten images whose last covering write was a recognised single-colour pass (`tune
+    /// single_clears` 3): any later one takes its entry out.
+    single_later: HashMap<ImageKey, SingleLater>,
 }
 
 unsafe impl Send for Images {}
@@ -9817,6 +10899,7 @@ fn complete_native_storage(im: &mut Images, storage: &[SampledLease], backings: 
             mark_native_written(im, storage.key, backing.id, true)?;
             im.write_seq += 1;
             let generation = im.write_seq;
+            im.gpu_bases.due(storage.key.base);
             let img = im.map.get_mut(&storage.key).unwrap();
             img.write_gen = generation;
             img.mip_gens.resize(1, 0);
@@ -10076,6 +11159,10 @@ static SCRUB_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SCRUB_TAKE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRUB_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The scrubber's lists of textures made (a walk over every image under the lock each).
+static SCRUB_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Ranges left after the lock: their region let go, moved or marked meanwhile (`tune scrub_steps`).
+static SCRUB_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn scrubber() {
     super::profile_this_thread("scrub");
@@ -10093,7 +11180,14 @@ fn scrubber() {
             // during a take).
             let work = with(|im| im.scrub_regions(64));
             let mut pages = Vec::new();
-            for (b, n) in work {
+            let steps = super::tune::scrub_steps();
+            for (region, b, n) in work {
+                // (`tune scrub_steps`: the decision looked at again after the lock: the region
+                // let go, moved or marked meanwhile has no marks of this texture's to take.)
+                if steps && (super::track::range(region) != Some((b, n)) || super::track::is_dirty(region)) {
+                    SCRUB_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 let mut a = b;
                 while a < b + n {
                     let len = (b + n - a).min(16 << 20);
@@ -10129,10 +11223,12 @@ pub fn scrub_status() -> String {
     let takes = SCRUB_TAKES.load(std::sync::atomic::Ordering::Relaxed);
     if takes > 0 {
         return format!(
-            "    texture scrubbing by write-watch marks: {takes} takes over {} pages, {} found CPU writes ({} only on a first or last page)\n",
+            "    texture scrubbing by write-watch marks: {takes} takes over {} pages, {} found CPU writes ({} only on a first or last page); lists made {}, ranges left as stale after the lock {}\n",
             SCRUB_TAKE_PAGES.load(std::sync::atomic::Ordering::Relaxed),
             SCRUB_DIRTY.load(std::sync::atomic::Ordering::Relaxed),
-            SCRUB_EDGE.load(std::sync::atomic::Ordering::Relaxed)
+            SCRUB_EDGE.load(std::sync::atomic::Ordering::Relaxed),
+            SCRUB_LISTS.load(std::sync::atomic::Ordering::Relaxed),
+            SCRUB_STALE.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     let n = SCRUB_CHECKS.load(std::sync::atomic::Ordering::Relaxed);
@@ -10254,7 +11350,7 @@ fn holds_floor() -> u64 {
     *FLOOR.get_or_init(|| std::env::var("DS_HOLDS_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(200) * 1000)
 }
 
-fn holds_on() -> bool {
+pub(crate) fn holds_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("DS_IMAGE_HOLDS").ok().as_deref(), Some("1" | "2")))
 }
@@ -11173,6 +12269,37 @@ pub(super) struct DetilePlan {
 }
 
 impl DetilePlan {
+    /// Points the detiling at its tiled bytes where they already are, in the one source that holds
+    /// them all (an import window over guest memory or the staging they were copied into,
+    /// `Source`), instead of a packed copy in video memory: each dispatch's source offset becomes
+    /// its bytes' place from the bound offset (the first byte's, rounded down to the binding
+    /// alignment), its bound the range's length. Returns (buffer, bound offset, length, the
+    /// source), or None with the plan unchanged: no one source holds them all, or the range is
+    /// past 4 GiB (the push constants' 32 bits) or not whole words.
+    /// `align`: storage buffer binding offsets' alignment.
+    fn read_in_place(&mut self, sources: &[Source], align: u64) -> Option<(hal::Buffer, u64, u64, Source)> {
+        let lo = self.tiled.iter().map(|&(g, _, _)| g).min()?;
+        let hi = self.tiled.iter().map(|&(g, n, _)| g + n).max()?;
+        let s = *sources.iter().find(|s| s.from <= lo && hi <= s.to)?;
+        let align = align.max(4);
+        let bound = (s.at + (lo - s.from)) / align * align;
+        let len = s.at + (hi - s.from) - bound;
+        if len > u32::MAX as u64 || len % 4 != 0 {
+            return None;
+        }
+        let mut moved = Vec::with_capacity(self.dispatches.len());
+        for (pc, _, _) in &self.dispatches {
+            let off = u32::from_le_bytes(pc[0..4].try_into().ok()?) as u64;
+            let &(g, _, at) = self.tiled.iter().find(|&&(_, n, at)| at <= off && off < at + n.max(1))?;
+            moved.push((s.at + (g + (off - at) - s.from) - bound) as u32);
+        }
+        for ((pc, _, _), off) in self.dispatches.iter_mut().zip(moved) {
+            pc[0..4].copy_from_slice(&off.to_le_bytes());
+            pc[40..44].copy_from_slice(&(len as u32).to_le_bytes());
+        }
+        Some((s.buf, bound, len, s))
+    }
+
     /// The bytes from `base` on that the detiling reads, when its packed tiled bytes lie just as
     /// they do from `base` on in guest memory (whole textures' do): it can read them in place.
     fn in_place(&self, base: u64) -> Option<u64> {
@@ -11294,6 +12421,68 @@ fn detile_plan(lay: &tiling::Layout, base: u64, block: bool, parts: &[(usize, u3
     Ok(DetilePlan { tiled, t_total, l_total, l_at, zero: (zero_at, zero_len), regions, dispatches, detiled })
 }
 
+#[cfg(test)]
+mod read_in_place_tests {
+    use super::{DetilePlan, Source};
+    use crate::gpu::hal;
+
+    fn pc(src_off: u32) -> (Vec<u8>, u32, u32) {
+        let mut w = [0u32; rdna::kernels::DETILE_PC_WORDS];
+        w[0] = src_off;
+        w[10] = 0x400;
+        (w.iter().flat_map(|w| w.to_le_bytes()).collect(), 1, 1)
+    }
+
+    fn word(d: &(Vec<u8>, u32, u32), i: usize) -> u32 {
+        u32::from_le_bytes(d.0[4 * i..4 * i + 4].try_into().unwrap())
+    }
+
+    fn plan() -> DetilePlan {
+        const G: u64 = 0x7000_0000;
+        // Two tiled ranges packed at 0 and 0x300; the third dispatch reads 0x40 into the second.
+        DetilePlan {
+            tiled: vec![(G + 0x1000, 0x300, 0), (G + 0x5000, 0x100, 0x300)],
+            t_total: 0x400,
+            l_total: 0,
+            l_at: vec![],
+            zero: (0, 0),
+            regions: vec![],
+            dispatches: vec![pc(0), pc(0x300), pc(0x340)],
+            detiled: 0,
+        }
+    }
+
+    /// Each dispatch reads the same guest bytes in place as it did in the packed copy: in a
+    /// staging source at an offset, the bound offset rounded down to the alignment.
+    #[test]
+    fn dispatches_read_their_bytes_where_they_are() {
+        let mut p = plan();
+        let s = Source { from: 0x7000_0000, to: 0x7001_0000, buf: hal::Buffer::default(), at: 0x80 };
+        let (_, bound, len, _) = p.read_in_place(&[s], 256).unwrap();
+        assert_eq!((bound, len), (0x1000, 0x4180));
+        // Guest G+0x1000 is at 0x1080 in the buffer, 0x80 from the bound; G+0x5000 at 0x5080.
+        assert_eq!(p.dispatches.iter().map(|d| word(d, 0)).collect::<Vec<_>>(), [0x80, 0x4080, 0x40c0]);
+        assert!(p.dispatches.iter().all(|d| word(d, 10) == 0x4180));
+    }
+
+    /// No one source over all the bytes: the plan stays as it was (the copy's offsets).
+    #[test]
+    fn bytes_in_two_sources_are_copied() {
+        let mut p = plan();
+        let a = Source { from: 0x7000_0000, to: 0x7000_4000, buf: hal::Buffer::default(), at: 0 };
+        let b = Source { from: 0x7000_4000, to: 0x7001_0000, buf: hal::Buffer::default(), at: 0 };
+        assert!(p.read_in_place(&[a, b], 256).is_none());
+        assert_eq!(p.dispatches.iter().map(|d| (word(d, 0), word(d, 10))).collect::<Vec<_>>(), [(0, 0x400), (0x300, 0x400), (0x340, 0x400)]);
+    }
+}
+
+/// `DS_DETILE_IN_PLACE=0`: with shared memory too, an upload detiled on the GPU copies its tiled
+/// bytes into video memory first (`DetilePlan::read_in_place`).
+fn detile_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_DETILE_IN_PLACE").ok().as_deref() != Some("0"))
+}
+
 /// `DS_RELOAD_IN_PLACE=0`: a reload in the command stream copies the tiled bytes before it detiles
 /// them, as before 2026-12-17.
 fn reload_in_place() -> bool {
@@ -11346,6 +12535,8 @@ pub(super) struct GpuReload {
     store: Option<RowsStore>,
     /// How often writes had covered it when it was listed (`RELOAD_RACES`).
     notes: u64,
+    /// Its bytes stand for one colour: cleared to it, nothing read (`Images::kept_single`).
+    clear: Option<ImageClear>,
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -11449,8 +12640,17 @@ impl GpuReload {
     /// Records the reload: the image's tiled bytes from `src` (`at`: where `base` lies in it),
     /// detiled through `tb` and `lb`, `gb` being the gate's (`gate_size`). The caller ordered it
     /// after the writers (and their write-back, `wants_write_back`); all later work follows it.
-    /// Returns the pipeline it leaves bound.
-    pub fn record(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, [tb, lb, gb]: [hal::Buffer; 3]) -> Result<hal::Pipeline, String> {
+    /// Returns the pipeline it leaves bound, if it bound one.
+    pub fn record(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, bufs: [hal::Buffer; 3]) -> Result<Option<hal::Pipeline>, String> {
+        if let Some(c) = &self.clear {
+            c.record(cmd);
+            return Ok(None);
+        }
+        self.record_detiled(cmd, src, at, bufs).map(Some)
+    }
+
+    /// `record` of the bytes themselves.
+    fn record_detiled(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, [tb, lb, gb]: [hal::Buffer; 3]) -> Result<hal::Pipeline, String> {
         let pipe = detile_pipe()?;
         hal::checkpoint(cmd, hal::mark::UPLOAD, self.base);
         // (Read where they are: a gate left closed then reads nothing either.)
@@ -11916,6 +13116,186 @@ fn note_awaited(refreshing: &HashMap<ImageKey, std::sync::Arc<RefreshWait>>, key
     }
 }
 
+/// `tune tex_helpers` (N > 0): uploads left for after the lock go to N helper threads, which read,
+/// hash, untile and commit them (`run_refresh`, as the remap workers do); the thread that bound
+/// them goes on recording. Their copies land in the shared upload buffer (`record_batched`) that
+/// rides ahead of the next main-queue batch, and every batch's hand-over to the submitter first
+/// waits until all jobs handed so far are committed (`handed_wait`): the card never runs a batch
+/// before the uploads of the textures it binds, and no draw samples an image's old contents. A
+/// later binding of a texture not committed yet waits for THAT job (`refreshing`, `waits_for`).
+/// The jobs handed and not yet committed.
+static HANDED: Mutex<Vec<std::sync::Arc<RefreshWait>>> = Mutex::new(Vec::new());
+/// [jobs handed, run, failed, ns run].
+static HELPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn helper_sender() -> Option<&'static std::sync::mpsc::Sender<RefreshJob>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<RefreshJob>>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        // (The count as first asked for; the switch itself stays live: 0 hands nothing over.)
+        let n = super::tune::tex_helpers().clamp(1, 16);
+        let (tx, rx) = std::sync::mpsc::channel::<RefreshJob>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for i in 0..n {
+            let rx = rx.clone();
+            // (A guest signal stack: untiling and hashing read guest memory.)
+            let r = crate::thread::spawn_host(&format!("gpu-tex-help{i}"), 8 << 20, Box::new(move || loop {
+                HELPER_NO.with(|c| c.set(i as u8));
+                helper_at("idle");
+                let job = match rx.lock().recv() {
+                    Ok(j) => j,
+                    Err(_) => return,
+                };
+                helper_at("starting a job");
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_micros(HELPER_DELAY_US.load(Relaxed)));
+                let wait = job.wait.clone();
+                let t0 = std::time::Instant::now();
+                let r = run_refresh(job);
+                HELPED[if r.is_ok() { 1 } else { 2 }].fetch_add(1, Relaxed);
+                HELPED[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                if let Err(e) = r {
+                    crate::warn!("images: a texture upload on a helper thread failed: {e}");
+                }
+                // (`run_refresh` marks it done on every road; once more for a panic-free
+                // early return that did not.)
+                *wait.done.lock() = true;
+                wait.cv.notify_all();
+            }));
+            if let Err(e) = r {
+                crate::warn!("images: texture helper thread {i} not started ({e}); uploads stay on the thread that binds them");
+                return None;
+            }
+        }
+        Some(tx)
+    })
+    .as_ref()
+}
+
+thread_local! {
+    /// This thread's number among the texture helpers (255: not one).
+    static HELPER_NO: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
+}
+/// Each helper's last step ended ("idle" between jobs), for a batch's long wait (`handed_wait`).
+static HELPER_NOW: Mutex<[&'static str; 16]> = Mutex::new(["idle"; 16]);
+/// [hand-overs that waited 50 ms or more, their ns, the longest ns].
+static HANDED_LONG: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// (Tests: each helper job starts this many us late.)
+#[cfg(test)]
+static HELPER_DELAY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn helper_at(step: &'static str) {
+    let i = HELPER_NO.with(|c| c.get());
+    if i != 255 {
+        HELPER_NOW.lock()[i as usize % 16] = step;
+    }
+}
+
+/// The jobs this thread runs itself: all of them with `tune tex_helpers` 0, else none (the rest
+/// are handed to the helpers, `HANDED`).
+fn hand_over(jobs: Vec<RefreshJob>) -> Vec<RefreshJob> {
+    if jobs.is_empty() || super::tune::tex_helpers() == 0 {
+        return jobs;
+    }
+    let Some(tx) = helper_sender() else { return jobs };
+    let mut own = Vec::new();
+    let mut g = HANDED.lock();
+    for job in jobs {
+        let w = job.wait.clone();
+        match tx.send(job) {
+            Ok(()) => {
+                g.push(w);
+                HELPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if super::tune::tex_census() {
+                    tex_own(7, 1);
+                }
+            }
+            Err(std::sync::mpsc::SendError(job)) => own.push(job),
+        }
+    }
+    own
+}
+
+/// Before a batch goes to the submitter: every upload handed to the helpers so far is committed
+/// (its copy recorded in the upload buffer that rides ahead of the batch). The jobs not done yet
+/// are waited for, one by one; none is passed over (a 5 s warning, then on, as `finish_refreshes`).
+pub fn handed_wait() {
+    if HANDED.lock().is_empty() {
+        return;
+    }
+    let pending: Vec<std::sync::Arc<RefreshWait>> = HANDED.lock().iter().filter(|w| !*w.done.lock()).cloned().collect();
+    if !pending.is_empty() {
+        let t0 = std::time::Instant::now();
+        for w in &pending {
+            let mut g = w.done.lock();
+            while !*g {
+                if w.cv.wait_for(&mut g, std::time::Duration::from_secs(5)).timed_out() && !*g {
+                    crate::warn!("images: a batch waited 5 s for a texture upload on a helper thread; going on");
+                    break;
+                }
+            }
+        }
+        let ns = t0.elapsed().as_nanos() as u64;
+        if super::tune::tex_census() {
+            tex_own(8, 1);
+            tex_own(9, ns);
+        }
+        if ns >= 50_000_000 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let n = HANDED_LONG[0].fetch_add(1, Relaxed);
+            HANDED_LONG[1].fetch_add(ns, Relaxed);
+            HANDED_LONG[2].fetch_max(ns, Relaxed);
+            if n < 20 {
+                let at = *HELPER_NOW.lock();
+                let k = (super::tune::tex_helpers().clamp(1, 16)) as usize;
+                crate::info!("images: a batch's hand-over waited {} ms for {} texture uploads on helper threads; the helpers' last steps: {}", ns / 1_000_000, pending.len(), at[..k].join("; "));
+            }
+        }
+        super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("waiting for {} texture uploads on helper threads", pending.len()));
+    }
+    // (Only those done go: one handed meanwhile is waited for by the next batch.)
+    HANDED.lock().retain(|w| !*w.done.lock());
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_hand_over_waits_for_every_upload_handed_and_keeps_none_done() {
+    use std::sync::Arc;
+    crate::hle::kernel::time::init();
+    let (slow, quick) = (Arc::new(RefreshWait::default()), Arc::new(RefreshWait::default()));
+    *quick.done.lock() = true;
+    HANDED.lock().extend([slow.clone(), quick.clone()]);
+    let s2 = slow.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        *s2.done.lock() = true;
+        s2.cv.notify_all();
+    });
+    let t0 = std::time::Instant::now();
+    handed_wait();
+    // (The one not done was waited for, never passed over.)
+    assert!(*slow.done.lock() && t0.elapsed() >= std::time::Duration::from_millis(25));
+    assert!(!HANDED.lock().iter().any(|w| Arc::ptr_eq(w, &slow) || Arc::ptr_eq(w, &quick)));
+    t.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn no_upload_wakes_no_helper() {
+    assert!(hand_over(Vec::new()).is_empty());
+}
+
+/// The helpers' status part ("" before any job).
+pub fn helpers_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: Vec<u64> = HELPED.iter().map(|a| a.load(Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    let l: Vec<u64> = HANDED_LONG.iter().map(|a| a.load(Relaxed)).collect();
+    format!("    texture helpers (`tune tex_helpers`): {} uploads handed, {} run, {} failed, {:.0} ms on the helpers; hand-overs that waited 50 ms or more {} ({:.0} ms, longest {:.0} ms)\n", v[0], v[1], v[2], v[3] as f64 / 1e6, l[0], l[1] as f64 / 1e6, l[2] as f64 / 1e6)
+}
+
 /// After the lock: this thread's deferred re-uploads (chosen and detiled
 /// outside it, recorded under it), then its waits for those of other
 /// threads whose textures it bound meanwhile; its own come first, so no two
@@ -11925,13 +13305,24 @@ pub fn finish_refreshes() -> Result<(), String> {
     REFRESH_DEFER.with(|d| d.set(false));
     REFRESH_KEEPS.with(|d| d.set(false));
     let jobs = REFRESH_JOBS.with(|j| std::mem::take(&mut *j.borrow_mut()));
+    let census = super::tune::tex_census();
+    let t_jobs = std::time::Instant::now();
+    let n_jobs = jobs.len() as u64;
     let mut err = None;
+    let jobs = hand_over(jobs);
     for job in jobs {
         if let Err(e) = run_refresh(job) {
             err.get_or_insert(e);
         }
     }
     let waits = REFRESH_WAITS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+    if census {
+        tex_own(0, 1);
+        tex_own(1, n_jobs);
+        tex_own(2, t_jobs.elapsed().as_nanos() as u64);
+        tex_own(3, waits.len() as u64);
+    }
+    let t_waits = std::time::Instant::now();
     for w in waits {
         let t0 = std::time::Instant::now();
         let mut g = w.done.lock();
@@ -11942,6 +13333,9 @@ pub fn finish_refreshes() -> Result<(), String> {
             }
         }
         REFRESH_OUT[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+    if census {
+        tex_own(4, t_waits.elapsed().as_nanos() as u64);
     }
     match err {
         Some(e) => Err(e),
@@ -12098,7 +13492,12 @@ fn run_refresh(mut job: RefreshJob) -> Result<(), String> {
         }
     }
     stream_census(job.first, job.range.0, job.range.1, t0.elapsed().as_nanos() as u64);
+    let t_lock = std::time::Instant::now();
     let r = with(|im| {
+        if super::tune::tex_census() {
+            tex_own(5, 1);
+            tex_own(6, t_lock.elapsed().as_nanos() as u64);
+        }
         let r = im.commit_refresh(&job, prepared, hashes, t0);
         if coalesced && r.is_err() {
             super::track::force_dirty(job.region);
@@ -12437,6 +13836,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         }
     });
     let asked = holds_on().then(std::time::Instant::now);
+    let ft_asked = super::firsttex::start();
     let requested = super::timeline::mark();
     let mut g = if holder_trace() {
         match IMAGES.try_lock_for(std::time::Duration::from_millis(1)) {
@@ -12450,6 +13850,9 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
         super::lockstat::IMAGE_CACHE.lock(&IMAGES)
     };
     let timing = CacheTiming::acquired(requested);
+    if let Some(a) = ft_asked {
+        super::firsttex::lock_wait(a.elapsed().as_nanos() as u64, hold_class());
+    }
     if holder_trace() {
         let l = std::panic::Location::caller();
         *HOLDER_AT.lock() = (crate::log::thread_name(), l.file(), l.line());
@@ -12519,7 +13922,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -12564,9 +13967,16 @@ impl Images {
             }
         }
         if let (Ok((_, _, bytes)), Some(at)) = (&r, self.evicted_at.remove(&key)) {
+            if at.elapsed().as_secs() == 0 {
+                EVICTED_AT_ONCE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                EVICTED_AT_ONCE[1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(c) = again_class(at.elapsed().as_secs()) {
                 EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 EVICTED_AGAIN[c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+                if c == 0 {
+                    note_comeback(&key, *bytes);
+                }
             }
         }
         r
@@ -12854,6 +14264,9 @@ impl Images {
                 UPLOAD_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let t0 = std::time::Instant::now();
                 let r = hal::wait_fence_done(fence, 10_000_000_000);
+                if super::firsttex::on() {
+                    super::firsttex::step_ns(super::firsttex::Step::ReapWait, t0.elapsed().as_nanos() as u64);
+                }
                 super::hitch::note_since(super::hitch::Kind::GpuWait, t0, || format!("earlier texture uploads ({} in flight, {} MiB)", self.inflight.len(), bytes >> 20));
                 if let Err(e) = r {
                     if super::exec::lose_device() {
@@ -13528,11 +14941,20 @@ impl Images {
         use std::sync::atomic::Ordering::Relaxed;
         let t0 = std::time::Instant::now();
         let pipe = detile_pipe()?;
-        let plan = detile_plan(lay, t.base, block, parts, zeroed, range)?;
+        let mut plan = detile_plan(lay, t.base, block, parts, zeroed, range)?;
+        // Shared memory (`hal::Caps::shared_memory`, decided with the device): the detiling reads
+        // the tiled bytes where they are, through the import window or in the staging, with no
+        // copy into video memory first and no buffer for one. (`DS_DETILE_IN_PLACE=0`: copied, as
+        // for a discrete GPU, where one copy over the bus beats the detiling's scattered reads.)
+        let direct = if hal::caps().shared_memory && detile_in_place() { plan.read_in_place(sources, hal::caps().min_storage_align) } else { None };
+        if direct.is_some() {
+            GPU_DETILE[12].fetch_add(1, Relaxed);
+        }
+        let plan = plan;
         let (tiled, l_at, t_total, l_total, detiled) = (&plan.tiled, &plan.l_at, plan.t_total, plan.l_total, plan.detiled);
         // Their copies from the import windows (or the staging), split at their boundaries.
         let mut copies: Vec<(hal::Buffer, hal::BufferCopy)> = Vec::new();
-        for &(g, n, at) in tiled {
+        for &(g, n, at) in tiled.iter().filter(|_| direct.is_none()) {
             let end = g + n;
             let mut x = g;
             while x < end {
@@ -13542,21 +14964,31 @@ impl Images {
                 x = e;
             }
         }
-        let tbuf = self.detile_take(t_total.max(256))?;
+        let tbuf = if direct.is_some() { None } else { Some(self.detile_take(t_total.max(256))?) };
         let lbuf = match self.detile_take(l_total.max(16)) {
             Ok(b) => b,
             Err(e) => {
-                self.release_detile(vec![tbuf]);
+                self.release_detile(tbuf.into_iter().collect());
                 return Err(e);
             }
         };
-        let (tb, lb) = (tbuf.0, lbuf.0);
+        let lb = lbuf.0;
+        // The tiled bytes the detiling reads: in place (buffer, bound offset, length), or the
+        // copy's buffer; and where a tiled range (guest address, offset in the copy) is in it.
+        let (tb, t_off, t_len) = match (direct, &tbuf) {
+            (Some((buf, at, len, _)), _) => (buf, at, len),
+            (None, Some(b)) => (b.0, 0, hal::WHOLE_SIZE),
+            (None, None) => unreachable!("a tiled buffer is taken unless read in place"),
+        };
+        let in_tb = |g: u64, at: u64| direct.map_or(at, |(_, _, _, s)| s.at + (g - s.from));
+        let mut dev: Vec<(hal::Buffer, hal::Memory, u64)> = tbuf.into_iter().collect();
+        dev.push(lbuf);
         // (Rows, then the tiled bytes.)
         let readback = if gpu_detile_check() {
             match hal::host_buffer(l_total.max(16) + t_total.max(256), hal::BufUsage::TRANSFER_DST) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    self.release_detile(vec![tbuf, lbuf]);
+                    self.release_detile(dev);
                     return Err(e);
                 }
             }
@@ -13569,8 +15001,8 @@ impl Images {
         // The transfer from guest memory on the copy queue (beside the
         // frames' work on the main queue), the rest on the main queue once
         // it is done (checked runs wait for that part); all on the main queue
-        // without a copy queue.
-        let on_copy = self.copy_parts();
+        // without a copy queue. (Read in place: nothing to transfer.)
+        let on_copy = if direct.is_some() { None } else { self.copy_parts() };
         let record_copies = |cmd: hal::CmdBuffer| {
             let mut k = 0;
             while k < copies.len() {
@@ -13589,10 +15021,11 @@ impl Images {
             if on_copy.is_none() {
                 record_copies(cmd);
             }
-            plan.record(cmd, pipe, hal::buffer_range(tb, 0, hal::WHOLE_SIZE), lb, image, None, |cmd| {
+            plan.record(cmd, pipe, hal::buffer_range(tb, t_off, t_len), lb, image, None, |cmd| {
                 if let Some(rb) = rb {
                     hal::Cmd::raw(cmd).copy_buffer(lb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: 0, size: l_total.max(16) }]);
-                    hal::Cmd::raw(cmd).copy_buffer(tb, rb, &[hal::BufferCopy { src_offset: 0, dst_offset: rows_bytes, size: t_total.max(256) }]);
+                    let back: Vec<hal::BufferCopy> = tiled.iter().map(|&(g, n, at)| hal::BufferCopy { src_offset: in_tb(g, at), dst_offset: rows_bytes + at, size: n }).collect();
+                    hal::Cmd::raw(cmd).copy_buffer(tb, rb, &back);
                     let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
                     hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
                 }
@@ -13603,12 +15036,12 @@ impl Images {
         // order it against the image's other uses), unless checked.
         if readback.is_some() && on_copy.is_none() {
             self.one_shot(record);
-            self.release_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage });
+            self.release_held(Held { dev, copy_cmd: None, stage });
         } else if let Some((pool, sem)) = on_copy {
             match self.submit_copy_part(pool, sem, record_copies) {
                 Some((x, v)) => {
                     GPU_DETILE[10].fetch_add(1, Relaxed);
-                    let held = Held { dev: vec![tbuf, lbuf], copy_cmd: Some(x), stage };
+                    let held = Held { dev, copy_cmd: Some(x), stage };
                     if readback.is_some() {
                         self.one_shot_after(Some((sem, v)), record);
                         self.release_held(held);
@@ -13617,12 +15050,12 @@ impl Images {
                     }
                 }
                 None => {
-                    self.release_detile(vec![tbuf, lbuf]);
+                    self.release_detile(dev);
                     return Err("the copy queue refused the transfer".into());
                 }
             }
         } else {
-            self.submit_held(Held { dev: vec![tbuf, lbuf], copy_cmd: None, stage }, DETILE_INFLIGHT, None, record);
+            self.submit_held(Held { dev, copy_cmd: None, stage }, DETILE_INFLIGHT, None, record);
         }
         // DS_GPU_DETILE_CHECK=1: each part against the CPU's detiling of the
         // tiled bytes the GPU copied (laid out at their texture offsets).
@@ -13670,7 +15103,9 @@ impl Images {
         }
         GPU_DETILE[0].fetch_add(1, Relaxed);
         GPU_DETILE[1].fetch_add(parts.len() as u64, Relaxed);
-        GPU_DETILE[2].fetch_add(tiled.iter().map(|x| x.1).sum::<u64>(), Relaxed);
+        if direct.is_none() {
+            GPU_DETILE[2].fetch_add(tiled.iter().map(|x| x.1).sum::<u64>(), Relaxed);
+        }
         GPU_DETILE[3].fetch_add(detiled, Relaxed);
         GPU_DETILE[5].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         Ok(detiled)
@@ -14853,6 +16288,7 @@ impl Images {
             return count(3);
         }
         merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);
+        self.note_clear_epoch(key);
         if doubted {
             merge_clear(&mut self.pending_clears, key, meta, None, 0);
             CLEARED_READS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14963,10 +16399,34 @@ impl Images {
         !self.gpu_bases.is_empty() && keys.iter().any(|k| is_compressed(k.format) && !k.ty3d && self.gpu_bases.contains(&k.base))
     }
 
+    /// After a check under the lock (`tune lockfree_due`): the bases of the compressed textures
+    /// among `keys` where no texture at all has a block copy due leave `BLOCK_DUE_PUB`, so the
+    /// commands that sample them stop asking under the lock until GPU work writes there again.
+    pub fn settle_block_due(&mut self, keys: &[ImageKey]) {
+        for k in keys {
+            if !is_compressed(k.format) || k.ty3d || !self.gpu_bases.1.contains(&k.base) {
+                continue;
+            }
+            let there: Vec<ImageKey> = self.by_base.get(&k.base).into_iter().flatten().copied().filter(|kk| is_compressed(kk.format) && !kk.ty3d).collect();
+            // (A texture held for another's use answers nothing now, not "none due".)
+            #[cfg(target_os = "linux")]
+            if reserved_image_access(&there) {
+                continue;
+            }
+            if self.block_copies(&there).is_empty() {
+                self.gpu_bases.settle(k.base);
+            }
+        }
+    }
+
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
         let out = self.block_copies(keys);
+        // (A copy took the source's sequence number: the next store there is no repeat.)
+        for c in &out {
+            self.last_store.remove(&c.key.base);
+        }
         #[cfg(target_os = "linux")]
         if out.iter().any(|c| reserved_image_handles(&[c.src, c.dst]) || c.tail.as_ref().is_some_and(|(image, _)| reserved_image_handles(&[*image]))) { return Vec::new(); }
         // (GPU work writes a texture without its top level (`TOP_OUT`) there: these copies go to
@@ -15054,6 +16514,7 @@ impl Images {
         if reserved_image_handles(&[p.1]) { return None; }
         self.copied.remove(k);
         self.placed.insert(*k, p);
+        self.placed_at.insert(*k, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         self.place_changed(k);
         if PLACED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
             crate::info!("images: {:#x} {}x{} {:?}: its blocks are stored in the {}x{} {:?} texture itself from now on", k.base, k.width, k.height, k.format, p.0.width, p.0.height, p.0.format);
@@ -15083,6 +16544,11 @@ impl Images {
         if PLACED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
             crate::info!("images: {:#x} {}x{} {:?}: an image of its own again ({why})", k.base, k.width, k.height, k.format);
         }
+        #[cfg(gpu_vulkan)]
+        if let Err(e) = self.fill_empty(k) {
+            // (Its next bind tries again: `fill_empty` there.)
+            crate::error!("images: {:#x} {}x{} {:?}: no memory of its own again, its blocks so far are lost to it: {e}", k.base, k.width, k.height, k.format);
+        }
         let Some(img) = self.map.get_mut(k).filter(|_| keep) else { return };
         img.written_otherwise();
         let dst = img.image;
@@ -15097,6 +16563,90 @@ impl Images {
             cmd.copy_image(src, hal::Layout::General, dst, hal::Layout::General, &[region]);
             cmd.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, any)], &[]);
         });
+    }
+
+    /// `tune empty_views`: gives back the own memory of one block view that has been stored in its
+    /// texture for `EMPTY_AFTER` flips. Its image is stale from the first of those stores on and
+    /// only `unplace` needs one again (`fill_empty`). In its place stands an image as large without
+    /// memory, so that whatever still named it would read zeros and store nothing, never touch
+    /// what lies there next. The old one goes once no batch may name it (`exec::bury_images`): an
+    /// open one may, and does no harm, as nothing reads that image again. (`move_image` has to wait
+    /// for a moment without one; in play there was none for a minute.)
+    #[cfg(gpu_vulkan)]
+    fn empty_placed(&mut self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let placed = &self.placed;
+        self.placed_at.retain(|k, _| placed.contains_key(k));
+        if !super::tune::empty_views() {
+            return;
+        }
+        let old_enough = |k: &ImageKey| self.placed_at.get(k).is_some_and(|at| frame.saturating_sub(*at) >= EMPTY_AFTER);
+        let own = |k: &ImageKey| self.map.get(k).is_some_and(|i| !i.mem.is_nothing() && i.bytes >= EMPTY_FROM);
+        let Some(key) = self.placed.keys().find(|k| own(k) && old_enough(k) && !self.shown.contains(k) && !self.refreshing.contains_key(k) && !NO_EMPTY.lock().contains(k)).copied() else { return };
+        #[cfg(target_os = "linux")]
+        if self.map.get(&key).is_some_and(|i| key_range_reserved(&key, i.span)) {
+            return;
+        }
+        let image = match create_empty(&key) {
+            Ok(i) => i,
+            Err(e) => {
+                crate::info!("images: {:#x} {}x{} {:?}: keeps memory of its own beside its texture's: {e}", key.base, key.width, key.height, key.format);
+                NO_EMPTY.lock().push(key);
+                return;
+            }
+        };
+        self.to_general(image, key.format);
+        if let Some(bytes) = self.change_image(&key, image, hal::ImageMemory::nothing(), 0) {
+            EMPTY_VIEWS[0].fetch_add(1, Relaxed);
+            EMPTY_VIEWS[1].fetch_add(bytes, Relaxed);
+            EMPTY_VIEWS[2].fetch_add(bytes, Relaxed);
+            crate::info!("images: {:#x} {}x{} {:?}: its own {} MiB given back, its blocks are its texture's", key.base, key.width, key.height, key.format, bytes >> 20);
+        }
+    }
+
+    /// Memory of its own again, zeros, for block view `k` (`empty_placed`); nothing if it has some.
+    #[cfg(gpu_vulkan)]
+    fn fill_empty(&mut self, k: &ImageKey) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.map.get(k).is_some_and(|i| i.mem.is_nothing()) {
+            return Ok(());
+        }
+        let t = std::time::Instant::now();
+        let (image, mem, bytes) = self.create_in(*k, big_on_small_card(k)).inspect_err(|_| {
+            EMPTY_VIEWS[5].fetch_add(1, Relaxed);
+        })?;
+        self.to_general(image, k.format);
+        self.change_image(k, image, mem, bytes);
+        EMPTY_VIEWS[2].fetch_sub(bytes.min(EMPTY_VIEWS[2].load(Relaxed)), Relaxed);
+        EMPTY_VIEWS[3].fetch_add(1, Relaxed);
+        EMPTY_VIEWS[4].fetch_max(t.elapsed().as_micros() as u64, Relaxed);
+        // (With the image cache locked: no other thread counts beside.)
+        let flip = super::FRAMES.load(Relaxed);
+        let n = if EMPTY_VIEWS[7].swap(flip, Relaxed) == flip { EMPTY_VIEWS[8].load(Relaxed) + 1 } else { 1 };
+        EMPTY_VIEWS[8].store(n, Relaxed);
+        EMPTY_VIEWS[6].fetch_max(n, Relaxed);
+        Ok(())
+    }
+
+    /// Puts `image` in the place of cached image `k`'s, whose contents nothing needs; all else known
+    /// of it stays. The bytes of the old one, which goes once no batch may name it.
+    #[cfg(gpu_vulkan)]
+    fn change_image(&mut self, k: &ImageKey, image: hal::Image, mem: hal::ImageMemory, bytes: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(i) = self.map.get_mut(k) else {
+            super::exec::bury_images(vec![Evicted { image, mem, views: Vec::new(), bytes }]);
+            return None;
+        };
+        let views = std::mem::take(&mut i.views).into_values().collect();
+        let gone = Evicted { image: std::mem::replace(&mut i.image, image), mem: std::mem::replace(&mut i.mem, mem), views, bytes: std::mem::replace(&mut i.bytes, bytes) };
+        let was = gone.bytes;
+        IMAGE_BYTES.fetch_add(bytes, Relaxed);
+        IMAGE_BYTES.fetch_sub(was, Relaxed);
+        base_gen(k.base).fetch_add(1, std::sync::atomic::Ordering::Release);
+        LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        gpu_images_changed(3);
+        super::exec::bury_images(vec![gone]);
+        Some(was)
     }
 
     /// The block views placed in texture `into` get images of their own before its guest bytes are
@@ -15123,6 +16673,89 @@ impl Images {
             want.extend(regs.iter().map(|r| (r.0, 0)));
         }
         want
+    }
+
+    /// A GPU write of colour image `written` (a storage image of a dispatch, `tune stencil_feed`):
+    /// at the base of a depth image's stencil plane, of the depth image's size, with texels of 1,
+    /// 2, 4 or 8 bytes: an 8-bit stencil with that many samples, each pixel's samples in its
+    /// texel's bytes (addrlib: SW_64K_Z_X with n fragments puts the sample in the low address
+    /// bits, as a texel of n bytes puts its bytes). The depth image's stencil is due to be fed
+    /// from it before its next use (`take_stencil_feed`); whether the sample counts agree is
+    /// checked there, where the depth surface's registers are.
+    pub fn note_stencil_view_write(&mut self, written: &ImageKey) {
+        if self.stencil_of.is_empty() || is_depth(written.format) || written.ty3d {
+            return;
+        }
+        let Some(depth) = self.stencil_of.get(&written.base).copied() else { return };
+        let tb = texel_bytes(written.format);
+        if !matches!(tb, 1 | 2 | 4 | 8) || depth.width != written.width || depth.height != written.height || !self.map.contains_key(&depth) {
+            super::exec::STENCIL_FEEDS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.stencil_due.insert(depth, (*written, at));
+        STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A fast clear of `key` was noted (`merge_clear`): its epoch, for `stencil_cleared` (kept
+    /// whether a feed is due or not: a write may come between the noting and the clear's use).
+    fn note_clear_epoch(&mut self, key: ImageKey) {
+        if has_stencil(key.format) && super::tune::stencil_feed() {
+            let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            self.clear_noted.insert(key, at);
+        }
+    }
+
+    /// The stencil of `depth` was cleared now, by a fast clear (`resolve_fast_clears`) or a
+    /// clear in program order (`noted`: false): a feed due from a write before that clear is
+    /// dropped (the clear came last); one from a write after it stays (the feed, recorded after
+    /// the clear, comes last as well). A fast clear with no epoch was noted before any write
+    /// (or with the switch off): older.
+    pub fn stencil_cleared(&mut self, depth: &ImageKey, noted: bool) {
+        let at = if noted { self.clear_noted.remove(depth) } else { None };
+        if let Some(&(_, w)) = self.stencil_due.get(depth) {
+            if !noted || at.is_some_and(|c| c > w) {
+                self.drop_stencil_feed(depth);
+            }
+        }
+    }
+
+    /// The depth keys of image `image` with a feed due (`clear_images` knows images only).
+    pub fn stencil_due_of_image(&self, image: hal::Image) -> Vec<ImageKey> {
+        if self.stencil_due.is_empty() {
+            return Vec::new();
+        }
+        self.stencil_due.keys().filter(|k| self.map.get(k).is_some_and(|i| i.image == image)).copied().collect()
+    }
+
+    /// Whether a feed is due for `depth` (quick: nothing due, nothing looked at).
+    pub fn stencil_feed_due(&self, depth: &ImageKey) -> bool {
+        !self.stencil_due.is_empty() && self.stencil_due.contains_key(depth)
+    }
+
+    /// The stencil of `depth` was cleared: a feed due from before is not wanted.
+    pub fn drop_stencil_feed(&mut self, depth: &ImageKey) {
+        if self.stencil_due.remove(depth).is_some() {
+            STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
+            super::exec::STENCIL_FEEDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The feed due for `depth`, taken: (the colour view's image, its texel bytes), when the
+    /// depth surface has as many samples (`samples`) as the view's texels have bytes.
+    pub fn take_stencil_feed(&mut self, depth: &ImageKey, samples: u32) -> Option<(hal::Image, u32)> {
+        if self.stencil_due.is_empty() {
+            return None;
+        }
+        let (src, _) = self.stencil_due.remove(depth)?;
+        STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
+        let tb = texel_bytes(src.format);
+        let Some(img) = self.map.get(&src).filter(|i| i.gpu_written) else { return None };
+        if tb != samples {
+            super::exec::STENCIL_FEEDS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some((img.image, tb))
     }
 
     /// Whether `depth_copies` may find something for `keys` (depth
@@ -15483,6 +17116,7 @@ impl Images {
                 }
                 // (A fill's value it replaces is kept for the use: `merge_clear`.)
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                self.note_clear_epoch(key);
                 self.pending_change += 1;
                 if trace_clears() {
                     crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: write {b:#x}+{n:#x} covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -15514,6 +17148,7 @@ impl Images {
                     continue;
                 }
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                self.note_clear_epoch(key);
                 self.pending_change += 1;
                 if trace_clears() {
                     crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: write {b:#x}+{n:#x} beside a fill covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -15576,8 +17211,12 @@ impl Images {
                 out.push((k, img.image, k.format));
             }
         });
-        for (k, _, _) in &out {
+        for (k, image, _) in &mut out {
             self.unplace(k, true, "cleared by a fill");
+            // (Made again at that, if its memory had been given back.)
+            if let Some(i) = self.map.get(k) {
+                *image = i.image;
+            }
         }
         out
     }
@@ -15594,6 +17233,7 @@ impl Images {
         }
         for k in over {
             self.marked_only.remove(k);
+            self.single_later.remove(k);
             let Some(img) = self.map.get_mut(k) else { continue };
             if !img.overwritten {
                 img.overwritten = true;
@@ -15674,6 +17314,7 @@ impl Images {
     /// The fast clear of image `k` with metadata at `meta` (`take_clears`'s
     /// entry for a clear a held executor noted itself).
     pub fn fast_clear_of(&self, k: ImageKey, meta: u64, known: Option<u32>, kept: Option<u32>, layers: u128) -> Option<FastClear> {
+        super::exec::handed_out("fast_clear_of");
         let (Some(img), Some(&(_, clear))) = (self.map.get(&k), self.meta_of.get(&meta)) else { return None };
         Some(FastClear { key: k, image: img.image, meta, clear, known, kept, layers })
     }
@@ -15721,6 +17362,12 @@ impl Images {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// The word and bytes of a fill of no known image's metadata at `meta` (`note_loose_fill`;
+    /// diagnosis).
+    pub fn loose_fill_at(&self, meta: u64) -> Option<(u32, u64)> {
+        self.loose_fills.get(&meta).map(|f| (f.word, f.len))
     }
 
     /// Whether a fill of [base, base+len) may be of metadata no image is known to have.
@@ -15901,6 +17548,7 @@ impl Images {
     /// its command stream; None: not all of them can be (layers or levels of their own, writes
     /// that mark no stores). They stay pending (`gated_done`).
     pub fn gated_clears(&mut self, keys: &[ImageKey]) -> Option<Vec<GatedClear>> {
+        super::exec::handed_out("gated_clears");
         let mut out: Vec<GatedClear> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let Some(&(meta, None, kept, layers)) = self.pending_clears.get(k) else { continue };
@@ -15961,6 +17609,7 @@ impl Images {
 
     /// Takes the pending fast clears of `keys`.
     pub fn take_clears(&mut self, keys: &[ImageKey]) -> Vec<FastClear> {
+        super::exec::handed_out("take_clears");
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
         let mut out = Vec::new();
@@ -16100,6 +17749,8 @@ impl Images {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
+            } else if wait.is_some_and(|w| w.background) {
+                note_old_sample(&k, frame);
             }
             if how == "exact" {
                 self.note_layout(k, t);
@@ -16118,6 +17769,7 @@ impl Images {
         }
         let ts = timed();
         let t_first = std::time::Instant::now();
+        let _first = super::firsttex::on().then(super::firsttex::First::new);
         let (image, mem, bytes) = self.create_texture(key, storage)?;
         let t_created = std::time::Instant::now();
         if storage && self.only_gpu_zeros(&key, t) {
@@ -16161,7 +17813,9 @@ impl Images {
         let t_up = std::time::Instant::now();
         let uploaded = {
             UPLOAD_STORAGE.with(|c| c.set(storage));
+            let ft = super::firsttex::start();
             let r = self.upload(image, key, t);
+            super::firsttex::end(super::firsttex::Step::Upload, ft);
             UPLOAD_STORAGE.with(|c| c.set(false));
             note_step(3, ts);
             r
@@ -16189,14 +17843,18 @@ impl Images {
         let _ = frame;
         // CPU writes to the source re-upload it (write tracking).
         let ts = timed();
+        let ft = super::firsttex::start();
         let region = source.and_then(|(b, n)| super::track::watch(b, n));
+        super::firsttex::end(super::firsttex::Step::Watch, ft);
         note_step(4, ts);
         if source.is_some() && region.is_none() {
             self.report(format!("texture {:#x} is not write-tracked (read-only or unmapped pages): later CPU updates are not seen", t.base));
         }
         let ts = timed();
         let t_watched = std::time::Instant::now();
+        let ft = super::firsttex::start();
         let hashes = source.map(|(b, n)| all_hashes(b, n)).unwrap_or([0; SLICES]);
+        super::firsttex::end(super::firsttex::Step::Hash, ft);
         note_step(5, ts);
         // First uploads of 30 ms or more: where their time went (diagnosis; the upload's own
         // line, `images: GPU-detiled upload of` or `images: upload of`, splits its part).
@@ -16279,6 +17937,7 @@ impl Images {
         if let Some(lay) = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, is_block(t.format)) {
             img.span = lay.size(k.layers);
             img.layout = Some(*t);
+            self.spans.insert(k.base, img.span.max(1), k);
             #[cfg(target_os = "linux")]
             if let Some(index) = self.native_buffer_spans.as_mut() {
                 index.insert(k.base, img.native_overlap_span(), k);
@@ -16355,6 +18014,7 @@ impl Images {
             for &k in &keys {
                 let Some(img) = self.map.get_mut(&k).filter(|i| i.gpu_written) else { continue };
                 let span = img.span;
+                self.single_later.remove(&k);
                 if traced_key(k.base, k.width) {
                     trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
                 }
@@ -16402,15 +18062,44 @@ impl Images {
     pub fn gpu_written_spans(&self, base: u64, len: u64) -> Vec<(u64, u64)> {
         #[cfg(target_os = "linux")]
         if native_image_buffer_writes_conflict(&[(base, len)]) { return Vec::new(); }
+        if len == 0 || self.owned.is_empty() {
+            return Vec::new();
+        }
+        self.by_range(base, len, |it| Self::gpu_written_spans_of(it, base, len))
+    }
+
+    /// The images over [base, base+len) given to `f`: every image looked at, as before, or those
+    /// the index finds (`tune fill_index` 1: a walk over all 32,000 of NBA's held the lock 0.4 ms
+    /// a fill, 16 s in hold131's 11 minutes), or both, the answers compared (2: the walk's taken).
+    fn by_range<'a, R: PartialEq>(&'a self, base: u64, len: u64, f: impl Fn(&mut dyn Iterator<Item = (&'a ImageKey, &'a Image)>) -> R) -> R {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mode = super::tune::fill_index();
+        let indexed = || {
+            let mut keys: Vec<ImageKey> = Vec::new();
+            self.spans.overlapping(base, len, |k| keys.push(k));
+            f(&mut keys.iter().filter_map(|k| self.map.get_key_value(k)))
+        };
+        match mode {
+            0 => f(&mut self.map.iter()),
+            1 => indexed(),
+            _ => {
+                let walked = f(&mut self.map.iter());
+                FILL_INDEX[0].fetch_add(1, Relaxed);
+                if indexed() != walked {
+                    FILL_INDEX[1].fetch_add(1, Relaxed);
+                }
+                walked
+            }
+        }
+    }
+
+    fn gpu_written_spans_of<'a>(images: &mut dyn Iterator<Item = (&'a ImageKey, &'a Image)>, base: u64, len: u64) -> Vec<(u64, u64)> {
         const FILL_FRESH: u64 = 8;
         let mut plus: Vec<(u64, u64)> = Vec::new();
         let mut minus: Vec<(u64, u64)> = Vec::new();
-        if len == 0 || self.owned.is_empty() {
-            return plus;
-        }
         let end = base.saturating_add(len);
         let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        for (k, img) in self.map.iter() {
+        for (k, img) in images {
             if k.base >= end || k.base.saturating_add(img.span.max(1)) <= base {
                 continue;
             }
@@ -16501,6 +18190,219 @@ impl Images {
         out
     }
 
+    /// The GPU-written colour images a fill of [base, base+len) with the word `word` covers whole
+    /// (`tune fill_formats`): each with the colour of the texel the word repeats
+    /// (`texel_of_word`, `clear_word_color`), to clear it to; their marks of an overwrite are taken
+    /// again, as `zero_filled`'s, so none is reloaded. An image whose texel is not that word
+    /// repeated, compressed, of depth, or without a clear colour keeps its mark (reloaded).
+    pub fn word_filled(&mut self, base: u64, len: u64, word: u32) -> Vec<(hal::Image, hal::Format, hal::ClearColor)> {
+        let mut out = Vec::new();
+        if len == 0 || self.owned.is_empty() {
+            return out;
+        }
+        let mut keys = Vec::new();
+        self.owned.covered(base, len, |k| keys.push(k));
+        for k in keys {
+            if !self.map.get(&k).is_some_and(|i| i.gpu_written) || is_compressed(k.format) || is_depth(k.format) || self.planes.has_depth(&k) {
+                continue;
+            }
+            let Some(color) = texel_of_word(texel_bytes(k.format), word).and_then(|t| clear_word_color(k.format, t)) else { continue };
+            self.unplace(&k, false, "cleared by a fill");
+            self.note_filled(&k);
+            let Some(img) = self.map.get_mut(&k) else { continue };
+            img.written_otherwise();
+            if img.overwritten {
+                img.overwritten = false;
+                note_mark_taken(&k, "a fill of its memory");
+                self.overwritten_keys.remove(&k);
+                self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+            }
+            self.marked_only.remove(&k);
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.overwrite_clears += 1;
+            WORD_FILL_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if trace_clears() {
+                crate::info!("trace clears: {:#x} ({:?} {}x{}) cleared to {color:?} by a fill of {word:#x} over {base:#x}+{len:#x}", k.base, k.format, k.width, k.height);
+            }
+            out.push((img.image, k.format, color));
+        }
+        out
+    }
+
+    /// Notes T# `t` read with DCC keys a recent fill set all to the single-colour code
+    /// (`SINGLE_KEYS`): its image is its blocks' first texels (`single_colour`). Whether it was.
+    pub fn learn_single(&mut self, t: &Tsharp) -> bool {
+        let Some(meta) = t.metadata() else { return false };
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if self.clear_known(meta, now).map(|x| x.0) != Some(SINGLE_KEYS) {
+            return false;
+        }
+        let Some(key) = Self::key_of(t).and_then(|k| self.lookup(&k, false)).map(|(k, _)| k) else { return false };
+        if self.single_meta.len() >= 64 {
+            self.single_meta.clear();
+        }
+        if self.single_meta.insert(t.base, (meta, key)) != Some((meta, key)) {
+            SINGLE_ROADS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// The clear a pass storing `element` at the start of every DCC block of [base, base+bytes)
+    /// (`verify::block_origin_fill`) amounts to, for an image read with all its keys the
+    /// single-colour code (`learn_single`): that element all over the image, the hardware taking
+    /// a block's colour from its first texel (GFX9-10.3 DCC key 0x10; Mesa ac_descriptors.h
+    /// GFX9_DCC_CLEAR_SINGLE, radv_meta_clear.c `radv_clear_dcc_comp_to_single`). Refused, with
+    /// why: an image of more than one level, layer or plane, a block-compressed or depth one,
+    /// a pass not over all of it or of another texel size, keys not all that code any more.
+    pub fn single_colour(&self, base: u64, bytes: u64, element: &[u8]) -> Result<(ImageKey, hal::ClearColor), &'static str> {
+        self.single_colour_held(base, bytes, element, &[])
+    }
+
+    /// `single_colour` for a held executor: the keys' fill may be one of its own `held` fills
+    /// (recorded in its stretch, not yet the image cache's), the last of them first.
+    pub fn single_colour_held(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill]) -> Result<(ImageKey, hal::ClearColor), &'static str> {
+        self.single_colour_in(base, bytes, element, held, &[]).map(|(k, c, _)| (k, c))
+    }
+
+    /// `single_colour_held`, also given the blocks the held work before a held run filled (`run`:
+    /// their words are not known to its chunks, so keys among them refuse), and the keys' address.
+    fn single_colour_in(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill], run: &[(u64, u64)]) -> Result<(ImageKey, hal::ClearColor, u64), &'static str> {
+        let &(meta, k) = self.single_meta.get(&base).ok_or("no image read with single-colour keys there")?;
+        let img = self.map.get(&k).ok_or("its image is gone")?;
+        if !img.gpu_written {
+            return Err("not a GPU-owned image");
+        }
+        if k.base != base || k.levels != 1 || k.layers != 1 || k.ty3d || is_compressed(k.format) || is_depth(k.format) || self.planes.has_depth(&k) {
+            return Err("more than one level or layer, or a compressed or depth image");
+        }
+        if bytes < img.span {
+            return Err("the pass does not reach every block");
+        }
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let own = held.iter().rev().find(|f| f.base == meta).map(|f| (f.word, f.len, f.doubted));
+        if own.is_none() && run.iter().any(|&(a, n)| meta >= a && meta < a.saturating_add(n)) {
+            return Err("the keys filled by the held work before its run");
+        }
+        let keys = own.or_else(|| self.loose_fills.get(&meta).filter(|f| f.recent(now)).map(|f| (f.word, f.len, f.doubted)));
+        match keys {
+            Some((SINGLE_KEYS, len, false)) if len >= img.span.div_ceil(super::verify::DCC_BLOCK_BYTES as u64) => {}
+            Some((SINGLE_KEYS, _, false)) => return Err("the keys' fill does not cover every block"),
+            _ => return Err("the keys are not all the single-colour code now"),
+        }
+        let color = single_texel(element, texel_bytes(k.format)).and_then(|t| clear_word_color(k.format, t)).ok_or("the element is not one texel of the image's format")?;
+        Ok((k, color, meta))
+    }
+
+    /// A single-colour clear on a held stretch (`Exec::single_clear_pass`): `single_colour_in`,
+    /// refused for an image that is a block view of another image or copied into one (`placed`,
+    /// `copied`: readers in the stretch look at the other image, which the clear does not reach;
+    /// the image cache unplaces it only at the commit). Gives the key, the Vulkan image cleared
+    /// (`single_settled_held` settles only that one), the colour and the keys' address.
+    pub fn single_held(&self, base: u64, bytes: u64, element: &[u8], held: &[HeldFill], run: &[(u64, u64)]) -> Result<(ImageKey, hal::Image, hal::ClearColor, u64), &'static str> {
+        let (k, c, meta) = self.single_colour_in(base, bytes, element, held, run)?;
+        self.single_held_refusal(&k)?;
+        Ok((k, self.image_of(&k).ok_or("its image is gone")?, c, meta))
+    }
+
+    /// Why a held stretch may not clear `k` by itself: a block view placed on another image or
+    /// copied into one.
+    fn single_held_refusal(&self, k: &ImageKey) -> Result<(), &'static str> {
+        if self.placed.contains_key(k) || self.copied.contains_key(k) {
+            return Err("placed on another image");
+        }
+        Ok(())
+    }
+
+    /// A held stretch's single-colour clears at its commit (`HeldSingles`): each image still the
+    /// one cleared is settled (`single_settled`); the keys of those replaced since (another
+    /// Vulkan image now, or none) are given back, to be marked overwritten like the stretch's
+    /// other writes (the clear reached an image that is gone).
+    pub fn single_settled_held(&mut self, cleared: &[(ImageKey, hal::Image)]) -> Vec<ImageKey> {
+        let (same, gone): (Vec<_>, Vec<_>) = cleared.iter().partition(|(k, i)| self.image_of(k) == Some(*i));
+        let same: Vec<ImageKey> = same.into_iter().map(|(k, _)| k).collect();
+        self.single_settled(&same);
+        if !gone.is_empty() {
+            SINGLE_ROADS[5].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        gone.into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// The Vulkan image of cached image `k`, if it is cached.
+    pub fn image_of(&self, k: &ImageKey) -> Option<hal::Image> {
+        self.map.get(k).map(|i| i.image)
+    }
+
+    /// `single_colour`, the image then taken as cleared whole (`tune single_clears` 1, an
+    /// executor not held): `single_settled`.
+    pub fn single_clear(&mut self, base: u64, bytes: u64, element: &[u8]) -> Result<(hal::Image, hal::Format, hal::ClearColor), &'static str> {
+        let (k, color) = self.single_colour(base, bytes, element)?;
+        let image = self.map.get(&k).ok_or("its image is gone")?.image;
+        self.single_settled(&[k]);
+        if trace_clears() {
+            crate::info!("trace clears: {:#x} ({:?} {}x{}) cleared to {color:?}: its keys single-colour, its block origins stored {element:02x?}", k.base, k.format, k.width, k.height);
+        }
+        Ok((image, k.format, color))
+    }
+
+    /// Keeps a recognised pass for its image's reload (`tune single_clears` 3): called once the
+    /// pass's own writes are noted, as any noted later takes it out again. `since`: the moment the
+    /// pass was recorded (`precache::watch` over its range).
+    pub fn keep_single(&mut self, base: u64, bytes: u64, element: &[u8], since: u64) -> Result<hal::ClearColor, &'static str> {
+        let (key, color) = self.single_colour(base, bytes, element)?;
+        if !self.map.get(&key).is_some_and(|i| i.overwritten) {
+            return Err("no reload pending for it");
+        }
+        self.single_later.insert(key, SingleLater { key, base, bytes, element: element.to_vec(), since });
+        Ok(color)
+    }
+
+    /// The clear that the reload of overwritten image `k` amounts to, if a kept pass was the last
+    /// to write there and its keys still say so (`keep_single`). The marks on it are of GPU and CP
+    /// writes only, so the title's own stores since the pass are asked for here: the reload would
+    /// have brought them in. None for a reload the GPU gates (`marked_only`), which stays one.
+    fn kept_single(&self, k: &ImageKey) -> Option<ImageClear> {
+        if super::tune::single_clears() != 3 {
+            return None;
+        }
+        let l = self.single_later.get(k)?;
+        let r = self.single_colour(l.base, l.bytes, &l.element).ok().filter(|(key, _)| key == k && !self.marked_only.contains_key(k))
+            .filter(|_| super::precache::unwritten_since(l.base, l.bytes, l.since));
+        if r.is_none() {
+            SINGLE_ROADS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(ImageClear::colour(self.image_of(k)?, k.format, r?.1))
+    }
+
+    /// Images a single-colour clear covered whole, now or as a held stretch settles
+    /// (`HeldSingles`): each one's overwrite mark (the reload of the pass's bytes) goes, as for a
+    /// fill (`word_filled`), and it is no longer placed or partly written.
+    pub fn single_settled(&mut self, keys: &[ImageKey]) {
+        let why = "a single-colour fast clear";
+        for k in keys {
+            if !self.map.contains_key(k) {
+                continue;
+            }
+            self.unplace(k, false, why);
+            self.note_filled(k);
+            let Some(img) = self.map.get_mut(k) else { continue };
+            img.written_otherwise();
+            if img.overwritten {
+                img.overwritten = false;
+                note_mark_taken(k, why);
+                self.overwritten_keys.remove(k);
+                self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
+            }
+            self.marked_only.remove(k);
+            self.pending_change += 1;
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.overwrite_clears += 1;
+            SINGLE_ROADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The depth and stencil planes a fill of [base, base+len) with `v` covers, to clear to the
     /// value it stores in the batch that records the fill (`Planes::fills`); with each, the
     /// image if all its depth is replaced (an overwrite noted before needs no reload).
@@ -16538,6 +18440,57 @@ impl Images {
     /// or more] (the over-budget warning: what moving cold ones to system memory could free).
     fn gpu_written_census(&self, frame: u64, age: u64) -> (u64, u64) {
         self.map.values().filter(|i| i.gpu_written).fold((0, 0), |(all, cold), i| (all + i.bytes, cold + if frame.saturating_sub(i.used.get()) >= age { i.bytes } else { 0 }))
+    }
+
+    /// Status line: the formats the cached colour images of 512 x 512 on are viewed in now, by how
+    /// near they are to the image's own (`near_format`), and those a render pass draws to of them:
+    /// what a format list could hold (older cards compress a mutable image only with a list of
+    /// near formats).
+    fn view_formats_line(&self) -> String {
+        let mut n = [[0u64; 4]; 4];
+        let mut far: std::collections::BTreeMap<String, u64> = Default::default();
+        for (k, i) in &self.map {
+            if is_depth(k.format) || is_compressed(k.format) || (k.width as u64 * k.height as u64) <= 512 * 512 {
+                continue;
+            }
+            let class = i.views.keys().map(|v| near_format(k.format, v.0)).max().unwrap_or(0);
+            let target = i.views.keys().any(|v| v.7 == 2) as u64;
+            for (o, x) in n[class].iter_mut().zip([1, i.bytes, target, target * i.bytes]) {
+                *o += x;
+            }
+            if class == 3 && target == 1 {
+                for v in i.views.keys().filter(|v| near_format(k.format, v.0) == 3) {
+                    *far.entry(format!("{:?} as {:?}", k.format, v.0)).or_default() += 1;
+                }
+            }
+        }
+        let names = ["their own format only", "its sRGB or UNORM twin too", "others with the same channels", "others"];
+        let parts: Vec<String> = names.iter().zip(&n).map(|(name, c)| format!("{name} {} ({} MiB; targets {}, {} MiB)", c[0], c[1] >> 20, c[2], c[3] >> 20)).collect();
+        let mut far: Vec<(String, u64)> = far.into_iter().collect();
+        far.sort_by_key(|f| std::cmp::Reverse(f.1));
+        let far: Vec<String> = far.iter().take(8).map(|(f, n)| format!("{f} {n}")).collect();
+        format!("    views of large colour images by format: {}; targets' others: {}\n", parts.join(", "), far.join(", "))
+    }
+
+    /// Status line: images over guest memory a larger image covers, by what keeps the two apart
+    /// (`second_images`).
+    fn second_images_line(&self) -> String {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let v: Vec<SameMemory> = self
+            .map
+            .iter()
+            .map(|(k, i)| SameMemory {
+                key: *k,
+                end: k.base + if i.span > 0 { i.span } else { i.bytes.max(1) },
+                bytes: i.bytes,
+                written: i.gpu_written,
+                recent: frame.saturating_sub(i.used.get()) <= 2,
+                placed: self.placed.contains_key(k),
+            })
+            .collect();
+        let sums = second_images(v);
+        let parts: Vec<String> = SAME_MEMORY.iter().zip(&sums).map(|(name, c)| format!("{name} {} ({} MiB; both used within 2 flips {}, {} MiB)", c[0], c[1] >> 20, c[2], c[3] >> 20)).collect();
+        format!("    images over memory a larger one covers, by what keeps them apart: {}\n", parts.join(", "))
     }
 
     /// Images the GPU wrote: (their count, the guest memory their spans cover together (an image
@@ -16947,6 +18900,30 @@ impl Images {
         )
     }
 
+    /// The counts of `memory_order_line`, at each check of the clean-up.
+    fn look_at_order(&mut self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut written, mut textures) = (0, 0);
+        if hal::memory_stats().system_bytes > 0 {
+            for i in self.map.values().filter(|i| frame.saturating_sub(i.used.get()) <= 1 && <hal::B as hal::Backend>::in_system(&i.mem)) {
+                *if i.gpu_written { &mut written } else { &mut textures } += i.bytes;
+            }
+        }
+        for (c, n) in SYSTEM_USED.iter().zip([1, written, textures]) {
+            c.fetch_add(n, Relaxed);
+        }
+        SYSTEM_USED[3].fetch_max(written + textures, Relaxed);
+        let (map, now) = (&self.map, pressure_clock_ms());
+        self.moved_out_at.retain(|k, (at, was)| {
+            let age = now.saturating_sub(*at);
+            let Some(i) = map.get(k).filter(|_| age < OUT_WATCH_MS) else { return false };
+            let Some(c) = used_again(age, *was, i.used.get()) else { return true };
+            OUT_USED_AGAIN[c][0].fetch_add(1, Relaxed);
+            OUT_USED_AGAIN[c][1].fetch_add(i.bytes, Relaxed);
+            false
+        });
+    }
+
     /// The images in system memory, largest first, with what decides whether they move back.
     fn system_census(&self, frame: u64, n: usize) -> String {
         let mut v: Vec<(&ImageKey, &Image)> = self.map.iter().filter(|(_, i)| <hal::B as hal::Backend>::in_system(&i.mem)).collect();
@@ -17023,6 +19000,7 @@ impl Images {
         made?;
         let Some(i) = self.map.get_mut(&key) else { return Ok(false) };
         (i.span, i.volume_guest_span, i.layout, i.mip_gens, i.block_gen, i.overwritten, i.writer) = (span, volume, layout, mip_gens, block_gen, overwritten, writer);
+        self.spans.insert(key.base, span.max(1), key);
         (i.gpu_parts, i.part_gens, i.layer_gens) = (parts, part_gens, layer_gens);
         // (When draws last wrote it says what is newer than what; and on the way out its age stays,
         // or it would look used now.)
@@ -17043,6 +19021,7 @@ impl Images {
             if moved {
                 MOVED_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 MOVED_OUT[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                self.moved_out_at.insert(key, (pressure_clock_ms(), used));
             } else {
                 MOVE_OUT_NEXT_MS.store(pressure_clock_ms() + 10_000, std::sync::atomic::Ordering::Relaxed);
             }
@@ -17392,6 +19371,25 @@ impl Images {
 
     /// The image cache's long-lived maps by size: one that only grows over a session is a cost
     /// every lookup or walk pays more of (a title's timer events, a846a3843). A status line.
+    /// Images at an address another image holds (other format, size, levels or layers): by
+    /// address with two or more, [addresses, images, bytes of all of them, bytes past the largest
+    /// at each address (what one image an address would hold), of those GPU-written].
+    fn shared_bases(&self) -> [u64; 5] {
+        shared_of(self.map.iter().map(|(k, i)| (k.base, i.bytes, i.gpu_written)))
+    }
+    /// The memory census's line (`tune` none; always): textures back within 10 s by kind (top 10
+    /// by bytes) and the images sharing an address.
+    fn memory_line(&self) -> String {
+        let back = COMEBACKS.lock().as_ref().map_or_else(|| "none".to_string(), comebacks_text);
+        let [a, n, all, past, written] = self.shared_bases();
+        format!(
+            "    textures back within 10 s of their eviction, by format, size, layers and levels: {back}; images at an address another image holds: {n} images at {a} addresses, {} MiB, {} MiB past the largest at each (of them GPU-written at most {} MiB)\n",
+            all >> 20,
+            past >> 20,
+            written >> 20
+        )
+    }
+
     fn maps_line(&self) -> String {
         let n = [
             ("images", self.map.len()),
@@ -17751,9 +19749,13 @@ impl Images {
         if len == 0 || self.owned.is_empty() {
             return false;
         }
+        self.by_range(base, len, |it| Self::fill_covered_of(it, base, len))
+    }
+
+    fn fill_covered_of<'a>(images: &mut dyn Iterator<Item = (&'a ImageKey, &'a Image)>, base: u64, len: u64) -> bool {
         let end = base.saturating_add(len);
         let mut spans: Vec<(u64, u64)> = Vec::new();
-        for (k, img) in self.map.iter() {
+        for (k, img) in images {
             let (a, b) = (k.base, k.base.saturating_add(img.span.max(1)));
             if b <= base || a >= end {
                 continue;
@@ -17872,7 +19874,8 @@ impl Images {
             let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
             let m = &lay.mips[0];
             let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, notes: over_notes(k.base) });
+            let clear = self.kept_single(k);
+            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, notes: over_notes(k.base), clear });
         }
         Some(out)
     }
@@ -17939,7 +19942,12 @@ impl Images {
             }
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
+            let image = img.image;
             note_mark_taken(k, "a reload in the command stream");
+            self.single_later.remove(k);
+            if list.iter().any(|r| r.image == image && r.clear.is_some()) {
+                SINGLE_ROADS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
                 let mut by = RELOADS_BY.lock();
@@ -18005,8 +20013,9 @@ impl Images {
                 self.overwrite_unwritten += 1;
                 continue;
             }
-            let (image, span, layout) = (img.image, img.span, img.layout);
+            let (span, layout) = (img.span, img.layout);
             self.unplace(k, false, "overwritten");
+            let Some(image) = self.map.get(k).map(|i| i.image) else { continue };
             if !super::cp::guest_readable(k.base, span) {
                 self.report(format!("image {:#x} overwritten through a buffer: guest memory not readable", k.base));
                 continue;
@@ -18080,6 +20089,8 @@ impl Images {
                 REFRESH_OUT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let w = w.clone();
                 REFRESH_WAITS.with(|v| v.borrow_mut().push(w));
+            } else if w.background {
+                note_old_sample(&key, frame);
             }
             return Ok(());
         }
@@ -18211,8 +20222,10 @@ impl Images {
                     super::track::Why::Remap(rb, rl, op) => Some((rb, rl, op)),
                     _ => None,
                 };
-                // (A large one in order, as under the lock: no draw samples the image as it was.)
-                let background = !large && remap.is_some() && remap_background(n);
+                // (A large one in order, as under the lock: no draw samples the image as it was.
+                // With the texture helpers (`tune tex_helpers`) none goes to the remap workers
+                // either: the helpers run it and every batch waits for it, as for the rest.)
+                let background = !large && remap.is_some() && remap_background(n) && super::tune::tex_helpers() == 0;
                 let wait = std::sync::Arc::new(RefreshWait { background, ..Default::default() });
                 self.refreshing.insert(key, wait.clone());
                 REFRESH_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -18331,13 +20344,17 @@ impl Images {
         Ok(())
     }
 
-    /// The guest ranges of the next `max` uploaded textures not marked
+    /// The tracking regions and guest ranges of the next `max` uploaded textures not marked
     /// written yet (write-watch scrubbing).
-    fn scrub_regions(&mut self, max: usize) -> Vec<(u64, u64)> {
+    fn scrub_regions(&mut self, max: usize) -> Vec<(u32, u64, u64)> {
+        if super::tune::scrub_steps() {
+            return self.scrub_set_regions(max);
+        }
         let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if self.scrub_gen != g || self.scrub_keys.is_empty() {
             self.scrub_keys = self.map.iter().filter(|(_, i)| !i.gpu_written && i.source.is_some()).map(|(k, _)| *k).collect();
             self.scrub_gen = g;
+            SCRUB_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let n = self.scrub_keys.len();
         let mut out = Vec::new();
@@ -18349,8 +20366,32 @@ impl Images {
             if super::track::is_dirty(region) {
                 continue;
             }
-            if let Some(r) = super::track::range(region) {
-                out.push(r);
+            if let Some((b, n)) = super::track::range(region) {
+                out.push((region, b, n));
+            }
+        }
+        out
+    }
+
+    /// `scrub_regions` from the set of every image (`tune scrub_steps`): the next images in turn
+    /// until `max` uploaded textures not marked written are found, at most 8 x `max` looked at.
+    fn scrub_set_regions(&mut self, max: usize) -> Vec<(u32, u64, u64)> {
+        let mut out = Vec::new();
+        for _ in 0..self.scrub_set.len().min(8 * max) {
+            if out.len() >= max {
+                break;
+            }
+            let Some(k) = self.scrub_set.next() else { break };
+            let Some(img) = self.map.get(&k) else { continue };
+            if pinned_image(&img.key) {
+                continue;
+            }
+            let (false, Some(region)) = (img.gpu_written, img.source) else { continue };
+            if super::track::is_dirty(region) {
+                continue;
+            }
+            if let Some((b, len)) = super::track::range(region) {
+                out.push((region, b, len));
             }
         }
         out
@@ -18433,6 +20474,8 @@ impl Images {
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.insert(key.base, img.native_overlap_span(), key);
         }
+        self.spans.insert(key.base, img.span.max(1), key);
+        self.scrub_set.insert(key);
         match self.map.insert(key, img) {
             None => self.by_base.entry(key.base).or_default().push(key),
             Some(old) => {
@@ -18447,6 +20490,8 @@ impl Images {
             }
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        // (A texture there may take blocks GPU work stored before it came: `block_copies_due`.)
+        self.gpu_bases.due(key.base);
         // (A new image at the key: its guest bytes' baseline is taken anew, now, if the GPU's.)
         self.card_bytes.remove(&key);
         if card {
@@ -18465,6 +20510,8 @@ impl Images {
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.remove(key.base, key);
         }
+        self.spans.remove(key.base, key);
+        self.scrub_set.remove(key);
         self.placed.remove(key);
         self.copied.remove(key);
         self.rewritten.remove(key);
@@ -18563,6 +20610,7 @@ impl Images {
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
             let old = self.stencil_of.insert(s.stencil_base, k);
+            note_stencil_base(s.stencil_base);
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed(7);
@@ -18715,6 +20763,7 @@ impl Images {
     /// A storage view of image `k`'s first level and layer that stores its texels' bits
     /// (`RowsStore`). None: the image cannot be stored to, or not so.
     fn bits_view(&mut self, k: &ImageKey, elem_log2: u32) -> Option<hal::ImageView> {
+        super::exec::handed_out("bits_view");
         use hal::Backend;
         let format = bits_format(elem_log2)?;
         let stores = |f| hal::B::format_caps(f).contains(hal::FormatCaps::STORAGE);
@@ -18741,6 +20790,7 @@ impl Images {
 
     /// The attachment view of one mip level and layer of image `k` as `format`.
     fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
+        super::exec::handed_out("attachment_view");
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
         img.written_otherwise();
@@ -19037,9 +21087,26 @@ impl Images {
             super::exec::lose_device();
             return None;
         }
-        let at = || self.map.values().filter(|i| i.key.base == base && i.gpu_written && !is_depth(i.key.format));
+        let shown = |i: &&Image| i.key.base == base && i.gpu_written && !is_depth(i.key.format);
         let area = |i: &&Image| i.key.width as u64 * i.key.height as u64;
-        let i = size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?;
+        // (The images at the address from `by_base`, `tune fill_index`: a walk over all of them each
+        // flip under the lock, 0.3 ms with NBA's 32,000; 2 compares the two lists.)
+        let mode = super::tune::fill_index();
+        let at_base = || self.by_base.get(&base).into_iter().flatten().filter_map(|k| self.map.get(k)).filter(shown);
+        if mode == 2 {
+            let walked: std::collections::HashSet<ImageKey> = self.map.values().filter(shown).map(|i| i.key).collect();
+            let indexed: std::collections::HashSet<ImageKey> = at_base().map(|i| i.key).collect();
+            FILL_INDEX[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if walked != indexed {
+                FILL_INDEX[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let i = if mode == 1 {
+            size.and_then(|(w, h)| at_base().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at_base().max_by_key(area))?
+        } else {
+            let at = || self.map.values().filter(shown);
+            size.and_then(|(w, h)| at().filter(|i| (i.key.width, i.key.height) == (w, h)).max_by_key(area)).or_else(|| at().max_by_key(area))?
+        };
         #[cfg(target_os = "linux")]
         if key_range_reserved(&i.key, i.span) {
             crate::error!("presentation reached an externally owned image");
@@ -19778,6 +21845,7 @@ impl Images {
     }
 
     pub fn view(&mut self, t: &Tsharp, storage: bool, frame: u64) -> Result<(hal::ImageView, hal::Image), String> {
+        super::exec::handed_out("view");
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ImageLookup);
         self.view_as(t, storage, frame, None)
     }
@@ -20036,6 +22104,10 @@ impl Images {
         }
         let seq = self.write_seq;
         let place = if self.placed.is_empty() && self.copied.is_empty() { None } else { self.place_of(&key, storage) };
+        #[cfg(gpu_vulkan)]
+        if place.is_none() {
+            self.fill_empty(&key)?;
+        }
         if mark_storage && self.newer_depth(&key).is_some() {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
@@ -20044,6 +22116,17 @@ impl Images {
             // A possible compute view of a depth plane: memos of
             // `depth_copies_possible` see it from now on.
             LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        if mark_storage {
+            // (Its blocks may be due in a compressed texture there: `block_copies_due`.)
+            self.gpu_bases.due(key.base);
+            if holds_on() {
+                let now = (key, t.base_level, base_layer, layer_count, BINDING_SHADER.with(|s| s.get()));
+                STORE_BINDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.last_store.insert(key.base, now) == Some(now) {
+                    STORE_BINDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
@@ -20147,7 +22230,12 @@ impl Images {
         };
         let v = {
             use hal::Backend;
-            hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"))?
+            {
+                let ft = super::firsttex::start();
+                let v = hal::B::create_view(img.image, &d).map_err(|e| format!("{e} ({vkey:?})"));
+                super::firsttex::end(super::firsttex::Step::View, ft);
+                v?
+            }
         };
         img.views.insert(vkey, v);
         if (no_top || min_lod != 0) && !hal::caps().view_min_lod {
@@ -20464,7 +22552,7 @@ impl Images {
         let g: Vec<u64> = GPU_DETILE.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if g[0] + g[4] > 0 {
             let checked = if gpu_detile_check() { format!(", {} (mip, layer)s compared with the CPU's detiling of the bytes copied, {} differing, {} tiled ranges changed in guest memory during their upload", g[6], g[7], g[8]) } else { String::new() };
-            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {} ({} us in all, the longest {} us, the last of {} MiB; {} freed at once), given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_MADE[0].load(Relaxed) / 1000, DETILE_MADE[1].load(Relaxed) / 1000, DETILE_MADE[2].load(Relaxed) >> 20, DETILE_MADE[3].load(Relaxed), DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[4])
+            format!("; detiled on the GPU: {} uploads ({} (mip, layer)s, {} MiB copied, {} MiB detiled, {} ms recording and submitting them; video-memory buffers made {} ({} us in all, the longest {} us, the last of {} MiB; {} freed at once), given back unused {}, kept now {} MiB; transfers on the copy queue {}; 3D volumes {}; read in place, shared memory: {}), {} left to the CPU{checked}", g[0], g[1], g[2] >> 20, g[3] >> 20, g[5] / 1_000_000, g[9], DETILE_MADE[0].load(Relaxed) / 1000, DETILE_MADE[1].load(Relaxed) / 1000, DETILE_MADE[2].load(Relaxed) >> 20, DETILE_MADE[3].load(Relaxed), DETILE_AGED.load(Relaxed), DETILE_HELD.load(Relaxed) >> 20, g[10], g[11], g[12], g[4])
         } else {
             String::new()
         };
@@ -20476,7 +22564,7 @@ impl Images {
             gpu
         };
         format!(
-            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
+            "    images: {} cached ({} MiB; GPU-written {} ({} MiB), kept for the session; {} textures evicted, {} MiB, in {} rounds{}; [dropped unused, bytes, dropped from system memory for the GTT, bytes, of both made again, bytes] {:?}), {} uploads ({} re-uploads; {} MiB, {} ms detiling and copying: 2D {} MiB, {} ms detiling ({} ms choosing (mapping queries, hashes); CPU-detiled: staging buffers taken {} ms ({} from the pool, {} made for it, {} outside it: over 64 MiB), detiling into them {} ms, first uploads' hashes {} ms), {} ms staging, {} ms transfers; waits for uploads in flight {}; batched (`tune upload_batch`) {} in {} command buffers ({} first in a batch's submission, `DS_UPLOAD_RIDE`), {} waits; pages checked in the mapping table {} ({} of them while other mappings changed), again with the operating system {}); partial re-uploads {} ({} (mip, layer)s uploaded, {} left out, {} of them unchanged written ones, {} MiB){check}; write-watch takes (all) {} ({:.1} us each, {} pages, {} found clean by a probe); GPU-owned images overwritten through buffers: {} cleared ({} right after a zero fill, no wait; {} after a fill of one texel, `tune fill_formats`), {} uploaded, {} kept (marked writes stored none of their pages; {} reloaded untold); re-uploads after mapping changes: {}{query_savings}{supersede}{gpu}{ages}; {}\n",
             self.map.len(),
             IMAGE_BYTES.load(Relaxed) >> 20,
             self.map.values().filter(|i| i.gpu_written).count(),
@@ -20520,16 +22608,17 @@ impl Images {
             crate::mem::PROBE_CLEAN.load(Relaxed),
             self.overwrite_clears,
             ZERO_FILL_CLEARS.load(std::sync::atomic::Ordering::Relaxed),
+            WORD_FILL_CLEARS.load(std::sync::atomic::Ordering::Relaxed),
             self.overwrite_uploads,
             self.overwrite_unwritten,
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &{
+        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &self.second_images_line() + &self.view_formats_line() + &{
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &windows_made_line() + &large_later_line() + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &windows_made_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 
@@ -20737,6 +22826,232 @@ mod promote_tests {
         assert!(Uploads::settled().cover(dropped), "batch 2 ends after it: with that the image goes");
     }
 
+    /// A block view stored in its texture: its own memory goes, what still names its image reads
+    /// zeros and stores nothing, and parted again it has the texture's blocks, or zeros if the
+    /// caller replaces all of it.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_placed_views_own_memory_goes_and_comes_back() {
+        const N: u32 = 512;
+        // (Before anything reads it: this test has the process to itself.)
+        unsafe { std::env::set_var("DS_EMPTY_VIEWS", "1") };
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let size = (N * N * 16) as u64;
+        let (buf, _m, at) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, size as usize / 4) };
+        let view = ImageKey { base: 0x7500_0000, format: hal::Format::R32G32B32A32_UINT, width: N, height: N, layers: 1, levels: 1, ty3d: false, cube: false };
+        let pool = ImageKey { format: hal::Format::BC3_UNORM_BLOCK, width: N * 4, height: N * 4, ..view };
+        assert!(block_viewable(&pool));
+        let (blocks, stale) = (|i: usize| (i as u32).wrapping_mul(0x9e37_79b1) | 1, |i: usize| !(i as u32));
+        let copy = |k: ImageKey| hal::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D::default(),
+            image_extent: hal::Extent3D { width: k.width, height: k.height, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        with(|im| {
+            let mut store = |im: &mut Images, k: ImageKey, f: &dyn Fn(usize) -> u32| {
+                bytes.iter_mut().enumerate().for_each(|(i, b)| *b = f(i));
+                let to = im.map[&k].image;
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_buffer_to_image(buf, to, hal::Layout::General, &[copy(k)]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+            };
+            let read = |im: &mut Images, k: ImageKey| -> Vec<u32> {
+                let from = im.map[&k].image;
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0xa5, size as usize) };
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_image_to_buffer(from, hal::Layout::General, buf, &[copy(k)]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+                unsafe { std::slice::from_raw_parts(at as *const u32, size as usize / 4) }.to_vec()
+            };
+            let same = |v: Vec<u32>, f: &dyn Fn(usize) -> u32| v.iter().enumerate().all(|(i, x)| *x == f(i));
+            for k in [view, pool] {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                im.to_general(image, k.format);
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: size, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            }
+            let texture = im.map[&pool].image;
+            let tie = |im: &mut Images| {
+                im.placed.insert(view, (pool, texture));
+                im.placed_at.insert(view, 10);
+            };
+            store(im, pool, &blocks);
+            store(im, view, &stale);
+            tie(im);
+            let own = im.map[&view].image;
+            im.empty_placed(10 + EMPTY_AFTER - 1);
+            assert_eq!(im.map[&view].image, own, "not before its time");
+            // (With a batch open, as in play always.)
+            super::super::exec::with_a_batch_open(|| im.empty_placed(10 + EMPTY_AFTER));
+            assert!(im.map[&view].mem.is_nothing() && im.map[&view].bytes == 0 && im.map[&view].image != own);
+            assert!(EMPTY_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed) >= size);
+            assert!(same(read(im, view), &|_| 0), "without memory it reads zeros");
+            store(im, view, &stale);
+            assert!(same(read(im, view), &|_| 0), "and stores nothing");
+            assert!(same(read(im, pool), &blocks), "the texture has its blocks");
+            im.unplace(&view, true, "test");
+            assert!(!im.map[&view].mem.is_nothing() && im.map[&view].bytes >= size);
+            assert!(same(read(im, view), &blocks), "parted: the texture's blocks");
+            tie(im);
+            im.empty_placed(10 + EMPTY_AFTER);
+            assert!(im.map[&view].mem.is_nothing(), "again");
+            im.unplace(&view, false, "test");
+            assert!(same(read(im, view), &|_| 0), "all of it to be replaced: zeros");
+            store(im, view, &stale);
+            assert!(same(read(im, view), &stale), "and it stores");
+            assert_eq!(EMPTY_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), 0, "none without memory now");
+        });
+    }
+
+    /// A depth image's stencil fed from the colour image a compute pass stored over its stencil
+    /// plane (`tune stencil_feed`; MW4: an R32_UINT of the depth image's size over the 8-bit
+    /// stencil of a 4-sample surface, one texel = a pixel's four samples): the words 0x00000080 and
+    /// 0x82828080 give stencil 0x80 (sample 0) everywhere. A later write followed by a stencil
+    /// clear in program order is dropped (the clear came last); one after a noted fast clear is
+    /// fed; one whose texels do not match the surface's sample count is refused.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_stencil_is_fed_from_the_colour_image_over_its_plane() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const W: u32 = 952;
+        const H: u32 = 544;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let n = (W * H) as usize;
+        let (buf, _m, at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, n) };
+        let dk = ImageKey { base: 0x7500_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+        let rk = ImageKey { base: 0x7600_0000, format: hal::Format::R32_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+        let whole = |aspect| hal::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D::default(),
+            image_extent: hal::Extent3D { width: W, height: H, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let target = with(|im| {
+            for k in [dk, rk] {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                im.to_general(image, k.format);
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: n as u64 * 4, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            }
+            im.stencil_of.insert(rk.base, dk);
+            let view = im.attachment_view(dk, dk.format, 0, 0).unwrap();
+            Target { key: dk, image: im.map[&dk].image, view, used: UseStamp::new(0), format: dk.format, width: W, height: H }
+        });
+        // The colour image's words: a pixel's four stencil samples, byte 0 = sample 0.
+        let mut store = |words: &dyn Fn(usize) -> u32| {
+            for (i, w) in host.iter_mut().enumerate() {
+                *w = words(i);
+            }
+            with(|im| {
+                let r = im.map[&rk].image;
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_buffer_to_image(buf, r, hal::Layout::General, &[whole(hal::Aspects::COLOR)]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+            });
+        };
+        let stencil = || -> Vec<u8> {
+            with(|im| {
+                let d = im.map[&dk].image;
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_image_to_buffer(d, hal::Layout::General, buf, &[whole(hal::Aspects::STENCIL)]);
+                    let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
+                });
+            });
+            unsafe { std::slice::from_raw_parts(at as *const u8, n) }.to_vec()
+        };
+        let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
+        let mut feed = |samples: u32| {
+            assert!(exec.feed_stencil(&target, samples));
+            exec.submit_for("stencil feed test");
+            exec.wait_own();
+        };
+        let fed = |k: usize| super::super::exec::STENCIL_FEEDS[k].load(Relaxed);
+        // MW4's mask: the geometry's pixels 0x82828080, the rest 0x00000080.
+        store(&|i| if (i % W as usize) < 300 { 0x8282_8080 } else { 0x0000_0080 });
+        with(|im| im.note_stencil_view_write(&rk));
+        let f0 = fed(0);
+        feed(4);
+        assert_eq!(fed(0), f0 + 1, "fed");
+        let s = stencil();
+        assert!(s.iter().all(|&x| x == 0x80), "sample 0's stencil 0x80 everywhere: {:?}", s.iter().find(|&&x| x != 0x80));
+        // Nothing written since: nothing fed.
+        feed(4);
+        assert_eq!(fed(0), f0 + 1, "no feed without a write since the last");
+        // A write, then a stencil clear in program order: dropped; the stencil keeps 0x80.
+        store(&|_| 0x0000_0040);
+        let d1 = fed(1);
+        with(|im| {
+            im.note_stencil_view_write(&rk);
+            im.stencil_cleared(&dk, false);
+        });
+        assert_eq!(fed(1), d1 + 1, "dropped by the clear");
+        feed(4);
+        assert!(stencil().iter().all(|&x| x == 0x80), "a feed dropped by a later clear is not recorded");
+        // A fast clear noted before the write, applied when the draw comes: the write is fed.
+        with(|im| {
+            im.note_clear_epoch(dk);
+            im.note_stencil_view_write(&rk);
+            im.stencil_cleared(&dk, true);
+        });
+        feed(4);
+        assert!(stencil().iter().all(|&x| x == 0x40), "a write after the noted clear is fed");
+        // 4-byte texels on a 2-sample surface: refused, counted.
+        store(&|_| 0x0000_0011);
+        let r0 = fed(2);
+        with(|im| im.note_stencil_view_write(&rk));
+        feed(2);
+        assert_eq!(fed(2), r0 + 1, "refused: sample count");
+        assert!(stencil().iter().all(|&x| x == 0x40), "a refused feed changes nothing");
+        // 1-byte texels (one sample, GR's 4K stencil): copied straight, every byte as it is.
+        let r8 = ImageKey { base: 0x7700_0000, format: hal::Format::R8_UINT, ..rk };
+        with(|im| {
+            let (image, mem, bytes) = im.create_in(r8, false).unwrap();
+            im.to_general(image, r8.format);
+            im.map_insert(r8, Image { image, key: r8, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: n as u64, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.stencil_of.insert(r8.base, dk);
+        });
+        let want: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        unsafe { std::slice::from_raw_parts_mut(at as *mut u8, n) }.copy_from_slice(&want);
+        with(|im| {
+            let r = im.map[&r8].image;
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_buffer_to_image(buf, r, hal::Layout::General, &[whole(hal::Aspects::COLOR)]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            });
+            im.note_stencil_view_write(&r8);
+        });
+        let f1 = fed(0);
+        feed(1);
+        assert_eq!(fed(0), f1 + 1, "fed from 1-byte texels");
+        let s = stencil();
+        assert!(s == want, "1-byte texels copied straight: first difference at {:?}", s.iter().zip(&want).position(|(a, b)| a != b));
+    }
+
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
     /// in part, in system memory: moved, they read as before, the colour one through a blit, which
     /// samples it; a fast clear of the title's not applied yet goes along; and a pass that keeps
@@ -20818,6 +23133,61 @@ mod promote_tests {
                 im.pending_clears.remove(&k);
             });
         }
+    }
+
+    /// Block copies due for a compressed texture without the lock (`block_copies_due`, `tune
+    /// lockfree_due`): none before GPU work stores into its blocks' view; due after each store,
+    /// before the store's lock is let go; none again once the copy was taken under the lock, and
+    /// none after a check that found nothing (`settle_block_due`). (A settle moves no generation:
+    /// the thread that asked keeps 'due' in its memo, which costs it the lock only; a thread
+    /// without the memo reads the published set.)
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn block_copies_due_are_seen_without_the_lock() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let base = crate::mem::GUEST_BASE + 0x0a40_0000;
+        let mut view = Tsharp::decode(&[0; 8]);
+        (view.base, view.format, view.ty, view.width, view.height, view.depth, view.sw_mode, view.dst_sel) = (base, 75, 9, 32, 32, 0, 9, 0xfac);
+        let tex = Tsharp { format: 173, width: 128, height: 128, ..view };
+        let k = Images::key_of(&tex).unwrap();
+        assert!(is_compressed(k.format));
+        let len = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "block due test").unwrap();
+        with(|im| {
+            im.view_as(&tex, false, 1, None).unwrap();
+        });
+        assert!(!block_copies_due(&[k]), "nothing stored there");
+        let store = || {
+            with(|im| {
+                im.view_as(&view, true, 1, None).unwrap();
+            })
+        };
+        store();
+        assert!(block_copies_possible(&[k]) && block_copies_due(&[k]), "stored");
+        let taken = with(|im| {
+            let c = im.take_block_copies(&[k]);
+            im.settle_block_due(&[k]);
+            c
+        });
+        assert_eq!(taken.len(), 1);
+        let fresh = move || std::thread::spawn(move || block_copies_due(&[k])).join().unwrap();
+        assert!(!fresh(), "copied");
+        assert!(block_copies_due(&[k]), "this thread's memo: the lock, no more");
+        assert!(with(|im| im.block_copies(&[k]).is_empty()));
+        store();
+        assert!(block_copies_due(&[k]), "stored again");
+        // (A check that finds the copy due leaves it due; the copy taken, settled again.)
+        with(|im| im.settle_block_due(&[k]));
+        assert!(block_copies_due(&[k]));
+        with(|im| {
+            im.take_block_copies(&[k]);
+            im.settle_block_due(&[k]);
+        });
+        assert!(!fresh());
     }
 
     /// An array of blocks stored a layer at a time, each through a view that names one layer more,
@@ -20933,6 +23303,56 @@ mod promote_tests {
             store(1, 2, 301);
             assert_eq!(read(), [100, 301, 200, 103, 104, 305, 106, 107, 208]);
         }
+    }
+
+    /// A texture's first upload handed to a helper that starts it late (`HELPER_DELAY_US`): the
+    /// batch's hand-over waits for it, and the image holds guest memory's bytes, not what it held
+    /// before (`tune tex_helpers`, `handed_wait`).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_slow_helper_upload_is_in_the_image_before_the_batch() {
+        const N: usize = 32 * 32;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        crate::mem::reserve_guest_range().unwrap();
+        let helpers = super::super::tune::tex_helpers();
+        assert!(super::super::tune::set("tex_helpers", 1));
+        HELPER_DELAY_US.store(40_000, std::sync::atomic::Ordering::Relaxed);
+        let base = crate::mem::GUEST_BASE + 0x0400_0000;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.ty, t.width, t.height, t.depth, t.sw_mode, t.dst_sel) = (base, 75, 9, 32, 32, 1, 9, 0xfac);
+        let len = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "helper test").unwrap();
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, len as usize) };
+        let k = Images::key_of(&t).unwrap();
+        assert!(reupload_on_cpu(&k, &t), "a texture whose upload is left for after the lock");
+        defer_refreshes(false);
+        let image = with(|im| im.view_as(&t, false, 1, None).unwrap().1);
+        let t0 = std::time::Instant::now();
+        finish_refreshes().unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(30), "handed over, not run here");
+        assert!(!HANDED.lock().is_empty(), "one job with the helper");
+        handed_wait();
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(40), "the hand-over waited for the slow job");
+        flush_uploads();
+        let (dst, _m, at) = hal::host_buffer((N * 16) as u64, hal::BufUsage::TRANSFER_DST).unwrap();
+        with(|im| {
+            im.one_shot(|cmd| {
+                let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
+                let sub = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                let all = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: 32, height: 32, depth: 1 } };
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[all]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+            });
+        });
+        let got = unsafe { std::slice::from_raw_parts(at as *const u32, N * 4) };
+        assert!(got.iter().all(|&x| x == 0x5a5a_5a5a), "the image holds guest memory's bytes");
+        HELPER_DELAY_US.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::super::tune::set("tex_helpers", helpers));
     }
 
     /// An array and a volume with mips, the GPU's in system memory: neither moves while a batch is
@@ -21068,6 +23488,84 @@ mod promote_tests {
             flush_uploads();
             assert_eq!(super::super::exec::reap_images_now(), buried, "it is done: both went");
         });
+    }
+
+    /// An overwritten image's reload where a recognised pass was the last to write there: the image
+    /// is the pass's colour all over, whatever its bytes; with a write after the pass, or keys
+    /// filled anew, it is its bytes as ever.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_kept_single_colour_is_cleared_where_its_reload_stands() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        // (Its keys are 4 KiB then, the smallest fill kept as metadata: `fill_is_loose`.)
+        const SIDE: u32 = 512;
+        let n = (SIDE * SIDE) as usize;
+        // (Guest memory the title could store to, its pages watched for that.)
+        crate::mem::reserve_guest_range().unwrap();
+        let at = crate::mem::MMAP_BASE + 0x9100_0000;
+        crate::mem::MEM.lock().map(at, n as u64 * 4, crate::mem::VmaKind::Flexible, crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE, 0, 0, "kept single").unwrap();
+        assert!(crate::mem::write_watched(), "no write watching: nothing tested");
+        #[cfg(unix)]
+        crate::platform::signals::ensure_installed().unwrap();
+        let k = ImageKey { width: SIDE, height: SIDE, format: hal::Format::R8G8B8A8_UNORM, ..key(at, 1, 1, false) };
+        // (One texel, as the pass stores at each block's start: `single_texel`.)
+        let element = vec![0x7f, 0x7f, 0x7f, 0xff];
+        let (rows, _r, rows_at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let (dst, _d, dst_at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST).unwrap();
+        let [rows_at, dst_at] = [rows_at, dst_at].map(|p| unsafe { std::slice::from_raw_parts_mut(p as *mut u32, n) });
+        // The bytes such a pass leaves: its element at the start of each block, zeros elsewhere.
+        for (i, x) in rows_at.iter_mut().enumerate() {
+            *x = if i % 64 == 0 { 0xff7f_7f7f } else { 0 };
+        }
+        assert!(super::super::tune::set("single_clears", 3));
+        with(|im| {
+            let (image, mem, bytes) = im.create_in(k, false).unwrap();
+            im.to_general(image, k.format);
+            let region = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: whole_copy(&k)[0].src_subresource, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: SIDE, height: SIDE, depth: 1 } };
+            im.one_shot(|cmd| hal::Cmd::raw(cmd).copy_buffer_to_image(rows, image, hal::Layout::General, &[region]));
+            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1, write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: bytes, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(1) });
+            let size = n as u64 * 4;
+            im.map.get_mut(&k).unwrap().span = size;
+            im.owned.insert(k.base, size, k);
+            let meta = 0x7a00_0000;
+            im.note_meta_fill(meta, size / 256, SINGLE_KEYS);
+            im.single_meta.insert(k.base, (meta, k));
+            let watch = || super::super::precache::watch(k.base, size);
+            // Not marked yet: nothing to keep.
+            assert_eq!(im.keep_single(k.base, size, &element, watch()).err(), Some("no reload pending for it"));
+            im.note_overwrites(&[(k.base, size)]);
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok());
+            let c = im.kept_single(&k).expect("the pass was the last to write there");
+            im.one_shot(|cmd| {
+                c.record(cmd);
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[region]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+            });
+            assert!(dst_at.iter().all(|&x| x == 0xff7f_7f7f), "one colour all over, not one texel in 64");
+            // A write after the pass: its bytes count.
+            im.note_overwrites(&[(k.base, size)]);
+            assert!(im.kept_single(&k).is_none(), "written over since");
+            // The title's own store after the pass: the reload would bring it in, so no clear. One
+            // from before it is part of what the pass wrote over.
+            let store = |v: u32| unsafe { ((k.base + size / 2) as *mut u32).write_volatile(v) };
+            store(1);
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok() && im.kept_single(&k).is_some(), "stored to before the pass");
+            store(2);
+            assert!(im.kept_single(&k).is_none(), "stored to by the title since");
+            // The same by a held stretch's commit.
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok() && im.kept_single(&k).is_some());
+            im.apply_held(&Default::default(), &[k].into_iter().collect());
+            assert!(im.kept_single(&k).is_none(), "written over in a held stretch");
+            // Keys that no longer say so.
+            assert!(im.keep_single(k.base, size, &element, watch()).is_ok());
+            im.note_meta_fill(meta, size / 256, 0xFFFF_FFFF);
+            assert!(im.kept_single(&k).is_none(), "its keys say its bytes are its texels");
+            im.map_remove(&k);
+        });
+        assert!(super::super::tune::set("single_clears", 0));
     }
 
     /// A block view whose stores go into its texture (`placed`) is moved out of video memory and
