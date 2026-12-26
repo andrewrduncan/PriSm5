@@ -17610,7 +17610,9 @@ impl Images {
                 return Vec::new();
             }
             let part = (k.base.max(base), k.base.saturating_add(img.span).min(end));
-            if !img.gpu_written || is_compressed(k.format) {
+            // (An image a buffer write covered since (`note_overwrites`) holds older bytes than
+            // guest memory: its claim is gone.)
+            if !img.gpu_written || img.overwritten || is_compressed(k.format) {
                 minus.push(part);
             } else if frame.saturating_sub(img.used.get()) <= FILL_FRESH {
                 plus.push(part);

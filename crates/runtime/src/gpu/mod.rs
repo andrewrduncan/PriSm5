@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 275] = [
+    static ALL: [Tunable; 276] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -328,6 +328,7 @@ pub mod tune {
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_owed", env: "DS_FILL_OWED", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -987,6 +988,16 @@ pub mod tune {
     }
 
     const EMPTY_VIEWS: usize = 274;
+    const FILL_OWED: usize = 275;
+
+    /// The bytes a zero fill leaves out of guest memory under GPU-written images (`tune
+    /// fill_partial`, `tune fill_skip`) are owed to it and stored before a buffer binding or copy
+    /// reads or writes them (`owed`). 0: they are left out for good (the old behaviour: a title
+    /// reading that memory as a buffer reads its old bytes). Live; default 1.
+    #[inline]
+    pub fn fill_owed() -> bool {
+        get(FILL_OWED) != 0
+    }
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1614,6 +1625,7 @@ pub mod tune {
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
+        assert_eq!(ALL[FILL_OWED].name, "fill_owed");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
@@ -3608,6 +3620,7 @@ pub mod fe2;
 pub mod block;
 pub mod mirror_probe;
 pub mod zk;
+pub mod owed;
 pub mod kco;
 pub mod fe2census;
 pub mod precompile;
