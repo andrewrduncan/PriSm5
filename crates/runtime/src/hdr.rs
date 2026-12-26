@@ -59,8 +59,15 @@ pub fn init(file: PathBuf, safe: bool, pcsettings: &str) {
         *FILE.lock() = Some(file);
         reload();
     }
+    crate::shaderprog::reload();
     let v = values();
     crate::info!("hdr: {}, range to {} nits, peak {} nits, full screen {} nits, black {} nits{}", if v.on { "Automatic" } else { "Off" }, v.range, v.peak, v.full_screen, v.black, if safe { " (safe mode: Off)" } else { "" });
+}
+
+/// The advanced settings file (advanced.txt), the HDR values' and the other advanced settings
+/// the game reads as it runs (`crate::shaderprog`); None in safe mode.
+pub fn advanced_file() -> Option<PathBuf> {
+    FILE.lock().clone()
 }
 
 /// The values read again from advanced.txt (a change made in PriSm5 OS); true when they changed.

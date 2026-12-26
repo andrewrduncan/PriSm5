@@ -1,0 +1,393 @@
+//! The shader progress (the advanced setting Shader progress, `dsconfig::advanced::SHADER_PROGRESS`):
+//! a small box in the picture's bottom-right corner while the game's shaders are being prepared,
+//! so that the stutters (a draw waiting for its pipeline) and missing graphics (draws left out
+//! while theirs is made in the background, `async_gfx`) of those seconds have a reason shown,
+//! with how far along it is and about how long is left.
+//!
+//! The work is what the port's compile queues hold and have done (each queue's `work`): the
+//! compile workers' (`gpu::compile`), the precompile's (`gpu::precompile`, which makes the
+//! pipelines learned in earlier sessions from the start: then the total is known), the background
+//! graphics workers' (`gpu::exec::draw::async_gfx_work`) and the particle programs'
+//! (`gpu::exec::async_particles_work`), and the compiles from source running now on any thread
+//! (`gpu::pcache::compiling`: one on the command processor is a stall). Sampled four times a
+//! second from the overlays (`sample`, `Tracker`):
+//! - a spell of work begins when something is queued or compiling, and the box shows once it
+//!   has lasted `SHOW_AFTER` (a compile or two shows nothing); it ends `HIDE_AFTER` after the
+//!   queues emptied and no draw was left out;
+//! - progress is the spell's finished jobs of those and the ones still waiting (new work
+//!   arriving can move it back: it is what is known);
+//! - the time left is the jobs waiting over the rate they finish at (averaged over the last
+//!   seconds), shown once the spell has run `ESTIMATE_AFTER`;
+//! - "Some graphics may be missing" while draws or dispatches were left out in the last
+//!   `MISSING_FOR`.
+//!
+//! The box is a card of the look (`dsconfig::theme`) with round corners, drawn like the
+//! performance overlay (Windows: GDI; elsewhere `platform::text`), at 203 nits in an HDR10
+//! frame, above that overlay when it shows. Off (the setting, or
+//! `DS_SHADER_PROGRESS=0`) costs an atomic load a frame.
+
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// A spell of work shows once it has lasted this long.
+const SHOW_AFTER: Duration = Duration::from_millis(750);
+/// The box goes this long after the work ended.
+const HIDE_AFTER: Duration = Duration::from_secs(3);
+/// The time left shows once the spell has run this long (the rate means something then).
+const ESTIMATE_AFTER: Duration = Duration::from_secs(3);
+/// "Some graphics may be missing" this long after a draw was last left out.
+const MISSING_FOR: Duration = Duration::from_secs(2);
+/// The queues are read this often.
+const EVERY: Duration = Duration::from_millis(250);
+
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// The setting read again from advanced.txt (at the start, when the panel opens and every 2 s
+/// while it is open); true when it changed.
+pub fn reload() -> bool {
+    let env = std::env::var("DS_SHADER_PROGRESS").ok();
+    let chosen = crate::hdr::advanced_file().and_then(|f| dsconfig::advanced::SHADER_PROGRESS.chosen_in(&f).map(str::to_string));
+    let off = match env.as_deref().map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => chosen.as_deref() == Some("off"),
+    };
+    let changed = OFF.swap(off, Relaxed) != off;
+    if changed {
+        crate::info!("shaderprog: {}", if off { "off" } else { "on" });
+    }
+    changed
+}
+
+/// The queues' work at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sample {
+    /// Jobs queued or being done.
+    pub waiting: u64,
+    /// Jobs finished, ever.
+    pub done: u64,
+    /// Draws and dispatches left out while their pipeline is made, ever.
+    pub left_out: u64,
+}
+
+/// The queues now.
+fn sample() -> Sample {
+    let (cq, crun, cd) = crate::gpu::compile::work();
+    let (pq, pd) = crate::gpu::precompile::work();
+    let (gq, gd, gl) = crate::gpu::exec::draw::async_gfx_work();
+    let (aq, ad, al) = crate::gpu::exec::async_particles_work();
+    // (A compile worker's job compiles from source as a rule: the larger of the two.)
+    let busy = (crun as u64).max(crate::gpu::pcache::compiling());
+    Sample { waiting: (cq + pq + gq + aq) as u64 + busy, done: cd + pd + gd + ad, left_out: gl + al }
+}
+
+/// What the box says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    /// The spell's jobs finished, and finished and waiting.
+    pub done: u64,
+    pub total: u64,
+    /// Seconds left, once estimated.
+    pub left: Option<u64>,
+    pub missing: bool,
+}
+
+/// A spell of work: when it began and the jobs finished before it.
+#[derive(Clone, Copy, Debug)]
+struct Spell {
+    start: Instant,
+    done0: u64,
+    /// When the queues were last busy or a draw left out.
+    last_busy: Instant,
+}
+
+/// The spells, from the samples.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    spell: Option<Spell>,
+    last: Option<(Instant, Sample)>,
+    /// Jobs finished a second, averaged.
+    rate: f64,
+    last_missing: Option<Instant>,
+}
+
+impl Tracker {
+    /// The sample `s` at `now`: what the box says, None while it doesn't show.
+    pub fn step(&mut self, now: Instant, s: Sample) -> Option<Shown> {
+        if let Some((t, before)) = self.last {
+            let dt = (now - t).as_secs_f64();
+            if dt > 0.0 {
+                let r = s.done.saturating_sub(before.done) as f64 / dt;
+                // (About the last 3 seconds.)
+                let k = (dt / 3.0).min(1.0);
+                self.rate += (r - self.rate) * k;
+            }
+            if s.left_out > before.left_out {
+                self.last_missing = Some(now);
+            }
+        }
+        self.last = Some((now, s));
+        let missing = self.last_missing.is_some_and(|t| now - t < MISSING_FOR);
+        let busy = s.waiting > 0 || missing;
+        match &mut self.spell {
+            None if busy => {
+                self.spell = Some(Spell { start: now, done0: s.done, last_busy: now });
+                self.rate = 0.0;
+            }
+            Some(sp) if busy => sp.last_busy = now,
+            Some(sp) if now - sp.last_busy >= HIDE_AFTER => self.spell = None,
+            _ => {}
+        }
+        let sp = self.spell?;
+        if now - sp.start < SHOW_AFTER {
+            return None;
+        }
+        let done = s.done.saturating_sub(sp.done0);
+        let left = (now - sp.start >= ESTIMATE_AFTER && s.waiting > 0 && self.rate > 0.05).then(|| (s.waiting as f64 / self.rate).ceil() as u64);
+        Some(Shown { done, total: done + s.waiting, left, missing })
+    }
+}
+
+static TRACKER: Mutex<Option<(Instant, Option<Shown>)>> = Mutex::new(None);
+static STATE: Mutex<Option<Tracker>> = Mutex::new(None);
+
+/// What the box says now (None: not shown), the queues read at most every `EVERY`.
+fn shown() -> Option<Shown> {
+    let now = Instant::now();
+    let mut g = TRACKER.lock();
+    if let Some((t, s)) = g.as_ref()
+        && now - *t < EVERY
+    {
+        return s.clone();
+    }
+    let s = STATE.lock().get_or_insert_with(Tracker::default).step(now, sample());
+    let before = g.as_ref().and_then(|(_, s)| s.clone());
+    match (&before, &s) {
+        (None, Some(x)) => crate::info!("shaderprog: shown: {} of {} jobs", x.done, x.total),
+        (Some(x), None) => crate::info!("shaderprog: hidden after {} jobs", x.total),
+        _ => {}
+    }
+    *g = Some((now, s.clone()));
+    s
+}
+
+/// The box's lines: the title and the count, the time left, the missing graphics.
+pub fn lines(s: &Shown) -> (String, String, String, Option<String>) {
+    let left = match s.left {
+        None => "Calculating…".to_string(),
+        Some(0..=1) => "Almost done".to_string(),
+        Some(n @ 2..=89) => format!("About {n} s left"),
+        Some(n) => format!("About {} min left", n.div_ceil(60)),
+    };
+    let missing = s.missing.then(|| "Some graphics may be missing until then".to_string());
+    ("Preparing shaders".into(), format!("{} / {}", s.done, s.total), left, missing)
+}
+
+/// The box's picture.
+pub struct Picture {
+    pub key: (u64, u64),
+    pub w: u32,
+    pub h: u32,
+    pub px: Arc<Vec<u8>>,
+    /// Its corners' radius in pixels (`overlay::Layer::corner`).
+    pub corner: u32,
+}
+
+static DRAWN: Mutex<Option<(Shown, u32, bool, Arc<Picture>)>> = Mutex::new(None);
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The box for a frame `frame_h` lines high (HDR10 values when `hdr`), None while it doesn't
+/// show.
+pub fn picture(frame_h: u32, hdr: bool) -> Option<Arc<Picture>> {
+    if OFF.load(Relaxed) {
+        return None;
+    }
+    let s = shown()?;
+    let mut d = DRAWN.lock();
+    if let Some((was, h, r, p)) = d.as_ref()
+        && *was == s
+        && *h == frame_h
+        && *r == hdr
+    {
+        return Some(p.clone());
+    }
+    let (mut px, w, h) = render(&s, frame_h);
+    if hdr {
+        crate::textbox::to_pq(&mut px, 203.0);
+    }
+    let g = GENERATION.fetch_add(1, Relaxed) + 1;
+    let corner = (dsconfig::theme::RADIUS * (frame_h as f32 / 1080.0).max(0.6)).round() as u32;
+    let p = Arc::new(Picture { key: (g, frame_h as u64), w, h, px: Arc::new(px), corner });
+    *d = Some((s, frame_h, hdr, p.clone()));
+    Some(p)
+}
+
+/// The box's colours: the look's (`dsconfig::theme`): a card, the bar in the accent on a rule's
+/// grey, a warning in the changed amber.
+use dsconfig::theme::{ACCENT as BAR, BACK, CHANGED as WARN, HINT as DIM, INK as TEXT, LINE as TRACK};
+/// Its size at 1080 lines: width, and height without and with the missing line.
+const W: f32 = 360.0;
+const H: f32 = 84.0;
+const H_MISSING: f32 = 108.0;
+
+/// The box as top-down BGRA pixels for a frame `frame_h` lines high (designed at 1080).
+#[cfg(unix)]
+fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
+    use crate::platform::text::{Align, Canvas};
+    let (title, count, left, missing) = lines(s);
+    let scale = (frame_h as f32 / 1080.0).max(0.6);
+    let dh = if missing.is_some() { H_MISSING } else { H };
+    let (w, h) = ((W * scale).round() as u32, (dh * scale).round() as u32);
+    let mut c = Canvas { pixels: [BACK[2], BACK[1], BACK[0], 255].repeat((w * h) as usize), w: w as usize, h: h as usize, scale };
+    c.label(&title, (14.0, 8.0, W - 130.0, 26.0), 19.0, TEXT, Align::Left);
+    c.label(&count, (W - 124.0, 8.0, 110.0, 26.0), 19.0, DIM, Align::Right);
+    let bar = (14.0, 40.0, W - 28.0, 6.0);
+    c.fill_round(bar, 3.0, TRACK);
+    let f = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
+    c.fill_round((bar.0, bar.1, (bar.2 * f.clamp(0.0, 1.0)).max(6.0), bar.3), 3.0, BAR);
+    c.label(&left, (14.0, 52.0, W - 28.0, 24.0), 17.0, DIM, Align::Left);
+    if let Some(m) = &missing {
+        c.label(m, (14.0, 76.0, W - 28.0, 24.0), 17.0, WARN, Align::Left);
+    }
+    (c.pixels, w, h)
+}
+
+/// The box as top-down BGRA pixels (GDI, as the performance overlay's).
+#[cfg(windows)]
+fn render(s: &Shown, frame_h: u32) -> (Vec<u8>, u32, u32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let (title, count, left, missing) = lines(s);
+    let scale = (frame_h as f32 / 1080.0).max(0.6);
+    let px = |v: f32| (v * scale).round() as i32;
+    let rgb = |c: [u8; 3]| c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16;
+    let dh = if missing.is_some() { H_MISSING } else { H };
+    let (w, h) = (px(W).max(1) as u32, px(dh).max(1) as u32);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return (out, w, h);
+        }
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w as i32;
+        bmi.bmiHeader.biHeight = -(h as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return (out, w, h);
+        }
+        let old_bmp = SelectObject(dc, bmp as _);
+        let fill = |r: RECT, c: [u8; 3]| {
+            let b = CreateSolidBrush(rgb(c));
+            FillRect(dc, &r, b);
+            DeleteObject(b as _);
+        };
+        fill(RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, BACK);
+        let f = if s.total > 0 { (s.done as f32 / s.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let (bx, by, bw, bh) = (px(14.0), px(40.0), px(W - 28.0), px(6.0).max(2));
+        fill(RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, TRACK);
+        fill(RECT { left: bx, top: by, right: bx + ((bw as f32 * f) as i32).max(2), bottom: by + bh }, BAR);
+        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
+        let font = |size: f32, weight: i32| CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, OUT_TT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (VARIABLE_PITCH as u32 | FF_SWISS as u32) as _, face.as_ptr());
+        SetBkMode(dc, TRANSPARENT as _);
+        let text = |t: &str, r: RECT, c: [u8; 3], flags: u32| {
+            let mut v: Vec<u16> = t.encode_utf16().collect();
+            let mut r = r;
+            SetTextColor(dc, rgb(c));
+            DrawTextW(dc, v.as_mut_ptr(), v.len() as i32, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        };
+        let big = font(19.0, 600);
+        let old_font = SelectObject(dc, big as _);
+        text(&title, RECT { left: px(14.0), top: px(8.0), right: px(W - 116.0), bottom: px(34.0) }, TEXT, DT_LEFT);
+        text(&count, RECT { left: px(W - 124.0), top: px(8.0), right: px(W - 14.0), bottom: px(34.0) }, DIM, DT_RIGHT);
+        let small = font(17.0, 400);
+        SelectObject(dc, small as _);
+        text(&left, RECT { left: px(14.0), top: px(52.0), right: px(W - 14.0), bottom: px(76.0) }, DIM, DT_LEFT);
+        if let Some(m) = &missing {
+            text(m, RECT { left: px(14.0), top: px(76.0), right: px(W - 14.0), bottom: px(100.0) }, WARN, DT_LEFT);
+        }
+        GdiFlush();
+        std::ptr::copy_nonoverlapping(bits as *const u8, out.as_mut_ptr(), out.len());
+        for p in out.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        SelectObject(dc, old_font);
+        DeleteObject(big as _);
+        DeleteObject(small as _);
+        SelectObject(dc, old_bmp);
+        DeleteObject(bmp as _);
+        DeleteDC(dc);
+    }
+    (out, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    /// A spell shows after `SHOW_AFTER`, counts the jobs finished and waiting, estimates once it
+    /// has run `ESTIMATE_AFTER`, and goes `HIDE_AFTER` after the queues emptied.
+    #[test]
+    fn a_spell_shows_counts_estimates_and_hides() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        let s = |waiting, done| Sample { waiting, done, left_out: 0 };
+        assert_eq!(t.step(t0, s(0, 100)), None, "idle");
+        assert_eq!(t.step(at(t0, 250), s(40, 100)), None, "too soon");
+        let shown = t.step(at(t0, 1000), s(36, 104)).expect("shown after SHOW_AFTER");
+        assert_eq!((shown.done, shown.total, shown.left), (4, 40, None));
+        // Four jobs a second: 20 left take about 5 s.
+        let mut done = 104;
+        let mut waiting = 36;
+        let mut last = None;
+        for i in 1..=16 {
+            done += 1;
+            waiting -= 1;
+            last = t.step(at(t0, 1000 + i * 250), s(waiting, done));
+        }
+        let last = last.unwrap();
+        assert_eq!((last.done, last.total), (20, 40));
+        let left = last.left.expect("estimated after ESTIMATE_AFTER");
+        assert!((4..=7).contains(&left), "{left}");
+        // Empty (busy last at 5 s): still shown until HIDE_AFTER has passed since.
+        assert!(t.step(at(t0, 6000), s(0, 140)).is_some());
+        assert!(t.step(at(t0, 7750), s(0, 140)).is_some());
+        assert_eq!(t.step(at(t0, 8100), s(0, 140)), None);
+    }
+
+    /// A compile or two shows nothing; a draw left out says graphics may be missing.
+    #[test]
+    fn short_work_hides_and_missing_shows() {
+        let t0 = Instant::now();
+        let mut t = Tracker::default();
+        assert_eq!(t.step(t0, Sample { waiting: 2, done: 0, left_out: 0 }), None);
+        assert_eq!(t.step(at(t0, 250), Sample { waiting: 0, done: 2, left_out: 0 }), None);
+        let mut t = Tracker::default();
+        t.step(t0, Sample { waiting: 5, done: 0, left_out: 0 });
+        let s = t.step(at(t0, 1000), Sample { waiting: 4, done: 1, left_out: 3 }).unwrap();
+        assert!(s.missing);
+        let (_, count, left, missing) = lines(&s);
+        assert_eq!((count.as_str(), left.as_str()), ("1 / 5", "Calculating…"));
+        assert_eq!(missing.as_deref(), Some("Some graphics may be missing until then"));
+        let s = t.step(at(t0, 3500), Sample { waiting: 3, done: 2, left_out: 3 }).unwrap();
+        assert!(!s.missing, "no draw left out for MISSING_FOR");
+    }
+
+    #[test]
+    fn time_left_reads_as_people_say_it() {
+        let s = |left| lines(&Shown { done: 1, total: 2, left: Some(left), missing: false }).2;
+        assert_eq!((s(1), s(40), s(89), s(90), s(150)), ("Almost done".into(), "About 40 s left".into(), "About 89 s left".into(), "About 2 min left".into(), "About 3 min left".into()));
+    }
+}
