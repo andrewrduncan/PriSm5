@@ -630,6 +630,10 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         UNRESTORED.load(Ordering::Relaxed)
     );
     let orig = ab.as_ref().and_then(|(n, _, _)| super::tune::value(n));
+    // (`map_dose`: its side thread makes the changes while the switch is on.)
+    if ab.as_ref().is_some_and(|(n, _, _)| n == "map_dose") {
+        crate::hle::kernel::memory::map_dose_start();
+    }
     FORCED.lock().clear();
     CPU_PASSED.lock().clear();
     *RESTORED.lock() = Some(before.iter().flat_map(|(a, b)| (*a & !7..*a + b.len() as u64).step_by(8)).collect());
@@ -657,12 +661,14 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         if digest_enabled() {
             super::replay_guest::begin();
         }
+        let (b0, f0, fb0) = (super::exec::next_seq(), super::exec::FILL_SKIPS[0].load(Ordering::Relaxed), super::exec::FILL_SKIPS[1].load(Ordering::Relaxed));
         let s0 = sample();
         for (q, bufs, _) in &frame {
             super::enqueue(*q, bufs.clone(), None);
         }
         let done = quiesce(Duration::from_secs(60));
         let s1 = sample();
+        let (b1, f1, fb1) = (super::exec::next_seq(), super::exec::FILL_SKIPS[0].load(Ordering::Relaxed), super::exec::FILL_SKIPS[1].load(Ordering::Relaxed));
         if digest_enabled() {
             super::replay_guest::end(i + 1, done, i + 1 == iterations);
         }
@@ -688,7 +694,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         let r = Run { value, wall_ms: (s1.at - s0.at).as_secs_f64() * 1000.0, cpu, commands: draws + dispatches, gpu_ms: gpu as f64 / 1e6 };
         let kinds: Vec<String> = threadcpu::KINDS.iter().zip(&r.cpu).map(|(k, c)| format!("{k} {c:.1}")).collect();
         crate::info!(
-            "replay {}/{iterations}{}: {:.1} ms; thread CPU ms {} (all {:.1}; {:.2} us per command); {draws} draws, {dispatches} dispatches, {} packets{}{}",
+            "replay {}/{iterations}{}: {:.1} ms; thread CPU ms {} (all {:.1}; {:.2} us per command); {draws} draws, {dispatches} dispatches, {} packets{}{}{}",
             i + 1,
             value.map(|v| format!(" ({}={v})", ab.as_ref().unwrap().0)).unwrap_or_default(),
             r.wall_ms,
@@ -697,7 +703,8 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             r.us_per_command(),
             s1.packets - s0.packets,
             if gpu > 0 { format!("; GPU in batches {:.1} ms", gpu as f64 / 1e6) } else { String::new() },
-            format!("; waits passed on CPU-written labels {}, forced {}, passed as forced before {}", s1.cpu_passed - s0.cpu_passed, s1.forced - s0.forced, s1.passed - s0.passed)
+            format!("; waits passed on CPU-written labels {}, forced {}, passed as forced before {}", s1.cpu_passed - s0.cpu_passed, s1.forced - s0.forced, s1.passed - s0.passed),
+            format!("; batches {}, zero fills left out {} ({} KiB)", b1 - b0, f1 - f0, (fb1 - fb0) >> 10),
         );
         runs.push(r);
     }
@@ -709,6 +716,9 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     wait_idle(QUIET);
     if let (Some((name, _, _)), Some(v)) = (&ab, orig) {
         super::tune::set(name, v);
+    }
+    if ab.as_ref().is_some_and(|(n, _, _)| n == "map_dose") {
+        crate::info!("replay: {}", crate::hle::kernel::memory::map_dose_status());
     }
     for (at, what) in FORCED.lock().iter() {
         crate::info!("replay: forced wait at packet {at:#x}: {what}");
