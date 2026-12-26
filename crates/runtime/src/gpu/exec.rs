@@ -6679,6 +6679,9 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
         crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words, key {key:#x}, program {:#x}) took {ms} ms", addr, tr.spirv_len(), tr.program_hash);
+        if let Ok(h) = super::shaders::program_hash(addr) {
+            super::ctimes::note_compute(h, ms);
+        }
     }
     if let Some(first) = temporary.get() {
         let ticket = fastpipe::made();

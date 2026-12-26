@@ -3698,6 +3698,7 @@ pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod holes;
+pub mod ctimes;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;
@@ -5227,6 +5228,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
+    s.push_str(&ctimes::line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());

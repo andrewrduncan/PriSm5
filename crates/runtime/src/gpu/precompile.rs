@@ -228,6 +228,10 @@ pub fn set_store(path: std::path::PathBuf) {
         let _ = std::fs::create_dir_all(dir);
     }
     super::pipeuse::set_path(&path);
+    // (Compile times beside the learned specs: they outlive translator versions as these do.)
+    if let Some(dir) = path.parent() {
+        super::ctimes::open(dir);
+    }
     let _ = STORE.set(path);
 }
 
@@ -1461,6 +1465,11 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
             .collect()
     });
     (compute, gfx)
+}
+
+/// Learned graphics recipe `i`'s vertex and pixel code hashes (pixel 0: none).
+pub(crate) fn recipe_codes(i: usize) -> (u64, u64) {
+    gfx_learned(|g| g.recipes.get(i).map_or((0, 0), |(_, r)| (r.vs, r.ps)))
 }
 
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
