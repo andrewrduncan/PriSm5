@@ -152,6 +152,15 @@ pub(super) fn digest_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_HAL_DIGEST").ok().as_deref() == Some("1"))
 }
 
+/// `DS_REPLAY_PICTURE=1` (diagnosis): after each iteration the display buffer shown last (the
+/// frame's own, which the iteration renders again) is read back and hashed; each new hash's
+/// picture is written as `replay-<iteration>.png` (8 at most). Equal hashes over all iterations:
+/// the GPU work of the frame repeats itself; different ones: something in it does not.
+fn picture_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_REPLAY_PICTURE").ok().as_deref() == Some("1"))
+}
+
 /// Start register snapshots, keyed by queue ID. Save(0) is queued before the
 /// recorded title submissions; all snapshots have arrived by quiesce().
 static INPUT_REGS: Mutex<std::collections::BTreeMap<u32, u64>> =
@@ -634,6 +643,16 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     CPU_PASSED.lock().clear();
     *RESTORED.lock() = Some(before.iter().flat_map(|(a, b)| (*a & !7..*a + b.len() as u64).step_by(8)).collect());
     let mut runs: Vec<Run> = Vec::new();
+    let mut pictures: Vec<u64> = Vec::new();
+    if picture_enabled() {
+        match crate::hle::libs::videoout::shown_picture(Some("replay-0")) {
+            Ok((h, w, hh)) => {
+                crate::info!("replay picture 0 (as recorded): {h:016x} ({w}x{hh})");
+                pictures.push(h);
+            }
+            Err(e) => crate::warn!("replay picture 0: {e}"),
+        }
+    }
     super::shaders::prep_memo_clear();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
@@ -700,6 +719,25 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             format!("; waits passed on CPU-written labels {}, forced {}, passed as forced before {}", s1.cpu_passed - s0.cpu_passed, s1.forced - s0.forced, s1.passed - s0.passed)
         );
         runs.push(r);
+        if picture_enabled() {
+            let name = format!("replay-{}", i + 1);
+            match crate::hle::libs::videoout::shown_picture(None) {
+                Ok((h, w, hh)) => {
+                    let new = !pictures.contains(&h);
+                    if new && pictures.len() < 8 {
+                        let _ = crate::hle::libs::videoout::shown_picture(Some(&name));
+                    }
+                    crate::info!("replay picture {}: {h:016x} ({w}x{hh}){}", i + 1, if new { " NEW" } else { "" });
+                    if new {
+                        pictures.push(h);
+                    }
+                }
+                Err(e) => crate::warn!("replay picture {}: {e}", i + 1),
+            }
+        }
+    }
+    if picture_enabled() {
+        crate::info!("replay pictures: {} distinct over {} iterations and the recorded frame", pictures.len(), runs.len());
     }
     REPLAYING.store(false, Ordering::SeqCst);
     // The title's view as at the hold.
