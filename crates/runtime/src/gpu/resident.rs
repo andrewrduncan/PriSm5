@@ -4681,10 +4681,9 @@ pub fn init() {
     if !wanted() || MIRROR.get().is_some() {
         return;
     }
-    match make_mirror(&|_| {}) {
-        Ok(m) => {
-            let _ = MIRROR.set(m);
-        }
+    // (The one maker, as front end 2 and the block's first user: `make_mirror_once`.)
+    match mirror_once(&|_| {}) {
+        Ok(_) => {}
         Err(e) => {
             crate::error!("resident: DS_RESIDENT=1 but no mirror: {e}");
             return;
