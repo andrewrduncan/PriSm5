@@ -221,7 +221,12 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let known = tr.u64c(PT_KNOWN);
     let known = e(tr.b.bitwise_and(u64t, None, found, known))?;
     let rare = e(tr.b.i_equal(b, None, known, z64))?;
-    let entries = either(tr, rare, &vec![u64t; n], &mut |tr| rare_entry(tr, pt, a, rel, inside, &first, direct), &mut |_| Ok(first.clone()))?;
+    let entries = if crate::translate::plain_vertex_reads(tr.spec.stage) {
+        // (What is not known counts as not mapped.)
+        first.iter().map(|&x| e(tr.b.select(u64t, None, rare, z64, x))).collect::<R<Vec<_>>>()?
+    } else {
+        either(tr, rare, &vec![u64t; n], &mut |tr| rare_entry(tr, pt, a, rel, inside, &first, direct), &mut |_| Ok(first.clone()))?
+    };
     let entry = entries[0];
     if let Some(&next) = entries.get(1) {
         tr.next_page = Some(follows(tr, entry, next)?);
@@ -600,7 +605,7 @@ pub(super) fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<crate::translate::Rt
 /// chunk's first words, used as an atomic's address, lost the device on
 /// 2026-11-18); reads outside the span read zeros, uncounted.
 pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> R<()> {
-    if tr.spec.pt_linear {
+    if tr.spec.pt_linear || crate::translate::plain_vertex_reads(tr.spec.stage) {
         return Ok(());
     }
     let (u, u64t) = (tr.t.u32, tr.t.u64);
@@ -655,7 +660,7 @@ pub(in crate::translate) fn report_miss(tr: &mut T, miss: Word, guest: Word) -> 
 /// buffer's first byte says nothing of a table of megabytes or a V# over a whole heap.) `act`:
 /// whether the lane runs.
 pub(super) fn check_rt_at(tr: &mut T, v: crate::translate::RtVsharp, off: Word, act: Option<Word>) -> R<()> {
-    if tr.spec.pt_linear {
+    if tr.spec.pt_linear || crate::translate::plain_vertex_reads(tr.spec.stage) {
         return Ok(());
     }
     let (u64t, b) = (tr.t.u64, tr.t.bool_);

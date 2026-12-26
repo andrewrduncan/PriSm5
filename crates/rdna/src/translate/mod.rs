@@ -1086,6 +1086,18 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// Experiment, a ceiling and never a default ([`super::plain_vertex_reads`]). (4096 is another
+    /// branch's.)
+    pub const PLAIN_VERTEX_READS: u32 = 8192;
+}
+
+/// Whether a vertex program reads through the guest page table without telling the runtime
+/// anything (`tr_set` [`tr_set::PLAIN_VERTEX_READS`]): no report of a page that is missing, none of a
+/// region first read, no look into the directory. It then writes no memory. For measuring what
+/// those cost: a page whose region the runtime has not been told of reads as 0 for good.
+pub fn plain_vertex_reads(stage: Stage) -> bool {
+    let set = tr_set_now();
+    stage == Stage::Vertex && set & tr_set::GIVEN != 0 && set & tr_set::PLAIN_VERTEX_READS != 0
 }
 
 thread_local! {
@@ -11523,6 +11535,38 @@ pub(crate) mod tests {
             assert_eq!(out.warnings.iter().any(|w| w.contains("over a whole heap")), window, "named");
             assert_eq!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::Buffer(_) | BindingKind::Address(_))), !window, "{:?}", out.bindings);
         }
+    }
+
+    /// With [`tr_set::PLAIN_VERTEX_READS`] a vertex program that reads a whole heap writes no memory
+    /// (no store, no atomic) and is shorter; a compute program is the same with it and without.
+    #[test]
+    fn plain_vertex_reads_store_nothing() {
+        let words = [0xbe840300, 0x8705ff01, 0xffff, 0x8805ff05, 0x10000, 0xbe8603ff, u32::MAX, 0xbe8703ff, 0x30005004, 0xe0301000, 0x80010100, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let make = |stage: Stage, set: u32| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.stage = stage;
+            spec.user_sgprs = 2;
+            spec.tr_set = set;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            translate(&code, &plan, &spec).unwrap().spirv
+        };
+        // (An instruction's first word: its length above, its opcode below.)
+        let writes = |m: &[u32]| {
+            let (mut at, mut n) = (5, 0);
+            while at < m.len() {
+                n += [spirv::Op::AtomicIAdd as u32, spirv::Op::AtomicOr as u32].contains(&(m[at] & 0xFFFF)) as u32;
+                at += (m[at] >> 16) as usize;
+            }
+            n
+        };
+        let on = tr_set::GIVEN | tr_set::PLAIN_VERTEX_READS;
+        let (with, without) = (make(Stage::Vertex, tr_set::GIVEN), make(Stage::Vertex, on));
+        assert!(writes(&with) > 0);
+        assert_eq!(writes(&without), 0);
+        assert!(without.len() < with.len(), "{} against {}", without.len(), with.len());
+        assert_eq!(make(Stage::Compute, tr_set::GIVEN), make(Stage::Compute, on));
     }
 
     /// A buffer whose V# comes from an array of structures (a light probe picked by a

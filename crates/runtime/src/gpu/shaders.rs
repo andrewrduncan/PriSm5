@@ -5065,6 +5065,9 @@ fn tr_set_in_force() -> u32 {
         } else {
             "the default native float parts"
         };
+        if set & bit::PLAIN_VERTEX_READS != 0 {
+            crate::warn!("translation set: plain vertex reads: vertex programs report no missing page (a measurement: geometry may be missing)");
+        }
         crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
     set
