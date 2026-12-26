@@ -22617,6 +22617,7 @@ impl Exec {
                             for k in im.stencil_due_of_image(c.image) {
                                 im.stencil_cleared(&k, false);
                             }
+                            im.stencil_written_by_image(c.image);
                         });
                     }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
@@ -25628,6 +25629,7 @@ impl Exec {
                     im.htile_applied(k, c.meta, run.map(|r| r.1));
                     if aspects.contains(hal::Aspects::STENCIL) {
                         im.stencil_cleared(&k, true);
+                        im.stencil_written(&k);
                     }
                 });
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })

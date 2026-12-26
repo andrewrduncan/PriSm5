@@ -4483,9 +4483,9 @@ pub struct Stamps {
     /// `WRITE_ORDER` at its last write noted here (a draw, a storage binding, a clear or whole
     /// copy; 0: never): which of two images was written last within one frame (`order`).
     order: std::sync::atomic::AtomicU64,
-    /// Of a depth image with stencil: `WRITE_ORDER` at the last write of its stencil (a draw that
-    /// writes or clears the stencil, `stamp_stencil`; a clear or whole copy). Depth-only draws
-    /// leave it (`stencil_written_last`).
+    /// Of a depth image with stencil: `WRITE_ORDER` at the last write of its stencil
+    /// (`stamp_stencil`: a draw that writes or clears the stencil, a clear or copy with the
+    /// stencil aspect). Depth-only draws, clears and copies leave it (`stencil_written_last`).
     stencil_order: std::sync::atomic::AtomicU64,
 }
 
@@ -4539,8 +4539,6 @@ impl UseStamp {
     /// `frame`: a clear, a copy of the whole. True as `stamp_drawn`'s.
     fn stamp_filled(&self, frame: u64) -> bool {
         self.note_order();
-        // (A clear or whole copy of a depth image with stencil: of its stencil too.)
-        self.0.stencil_order.store(self.order(), std::sync::atomic::Ordering::Relaxed);
         let last = self.last_written();
         self.0.filled.fetch_max(frame + 1, std::sync::atomic::Ordering::Relaxed);
         last.is_none_or(|l| frame > l + 1)
@@ -4551,14 +4549,15 @@ impl UseStamp {
         self.0.order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A draw writes or clears the stencil of this depth image (after `stamp_drawn`): its
-    /// stencil's place in the order of writes (`stencil_written_last`).
+    /// A draw writes or clears the stencil of this depth image (after `stamp_drawn`), or a clear
+    /// or copy with the stencil aspect: its stencil's place in the order of writes
+    /// (`stencil_written_last`).
     #[inline]
     pub fn stamp_stencil(&self) {
         self.0.stencil_order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The order of this depth image's last stencil write (`stamp_stencil`, `stamp_filled`; 0: none).
+    /// The order of this depth image's last stencil write (`stamp_stencil`; 0: none).
     fn stencil_order(&self) -> u64 {
         self.0.stencil_order.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -16171,6 +16170,9 @@ impl Images {
             i.layer_gens = gens;
             if let Some(f) = prev.used.last_written() {
                 i.used.stamp_filled(f);
+                if prev.used.stencil_order() != 0 && has_stencil(i.key.format) {
+                    i.used.stamp_stencil();
+                }
             }
         }
         self.gpu_bases.insert(into.base);
@@ -16983,6 +16985,21 @@ impl Images {
         if has_stencil(key.format) && super::tune::stencil_feed() {
             let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             self.clear_noted.insert(key, at);
+        }
+    }
+
+    /// A clear or copy with the stencil aspect into depth image `k` is recorded: its stencil's
+    /// order (`UseStamp::stamp_stencil`, `stencil_written_last`).
+    pub fn stencil_written(&self, k: &ImageKey) {
+        if let Some(i) = self.map.get(k) {
+            i.used.stamp_stencil();
+        }
+    }
+
+    /// `stencil_written` of every depth key with stencil of `image` (`clear_images` knows images only).
+    pub fn stencil_written_by_image(&self, image: hal::Image) {
+        for i in self.map.values().filter(|i| i.image == image && has_stencil(i.key.format)) {
+            i.used.stamp_stencil();
         }
     }
 
@@ -18009,6 +18026,12 @@ impl Images {
         }
         for c in &out {
             self.note_filled(&c.key);
+            // (The stencil too, as `resolve_fast_clears` clears it: `stencil_written_last`.)
+            if c.clear[1] >> 31 == 0 && is_depth(c.key.format) && has_stencil(c.key.format)
+                && let Some(i) = self.map.get(&c.key)
+            {
+                i.used.stamp_stencil();
+            }
         }
         out
     }
@@ -23152,11 +23175,13 @@ mod dry_lookup_tests {
         assert_eq!(im.lookup(&view, false), Some((view, "exact")));
         assert!(im.stencil_copy_back(&view).is_none());
         // A depth-only draw after the store (z_write, no s_write: `stamp_drawn` without
-        // `stamp_stencil`) leaves the view the newer side; a clear of the depth image does not.
+        // `stamp_stencil`), or a clear or copy of the depth aspect alone (`stamp_filled`), leaves
+        // the view the newer side; a clear with the stencil aspect does not.
         depth_drawn.stamp_drawn(15);
+        depth_drawn.stamp_filled(15);
         assert_eq!(im.lookup(&view, false), Some((view, "exact")));
         assert!(im.stencil_copy_back(&view).is_none());
-        depth_drawn.stamp_filled(16);
+        im.stencil_written_by_image(<hal::Image as hal::AsRaw>::from_raw(1));
         assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
         // A view of another size, or not R8 uint, is not the stencil's.
         let other = ImageKey { width: 32, ..view };
