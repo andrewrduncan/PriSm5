@@ -191,6 +191,13 @@ fn plan() -> Vec<Vec<(String, u64)>> {
 /// A jump: at least this many coarse blocks changed by more than `JUMP_LUMA` (of 576).
 const JUMP_BLOCKS: usize = 8;
 const JUMP_LUMA: u8 = 24;
+/// An all-dark picture: the coarse blocks' mean luma below this (counted apart from jumps
+/// in giant pieces: a jump into or out of a dark picture is not one).
+const DARK_LUMA: u64 = 10;
+
+fn sig_mean(sig: &[u8]) -> u64 {
+    sig.iter().map(|&v| v as u64).sum::<u64>() / sig.len().max(1) as u64
+}
 
 /// Start register snapshots, keyed by queue ID. Save(0) is queued before the
 /// recorded title submissions; all snapshots have arrived by quiesce().
@@ -680,6 +687,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     let per_block = iterations;
     let iterations = per_block * blocks.len() as u32;
     let mut block_jumps = vec![0u32; blocks.len()];
+    let mut block_dark = vec![0u32; blocks.len()];
     let mut jump_pictures = 0u32;
     let mut put_back: Vec<(String, u64)> = Vec::new();
     if picture_enabled() {
@@ -778,18 +786,25 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
                 Ok((h, w, hh, sig)) => {
                     let new = !pictures.contains(&h);
                     let changed = last_sig.as_ref().map_or(0, |l| l.iter().zip(&sig).filter(|(a, b)| a.abs_diff(**b) > JUMP_LUMA).count());
-                    let jump = changed >= JUMP_BLOCKS && i % per_block >= 10;
+                    let mean = sig_mean(&sig);
+                    let dark = mean < DARK_LUMA;
+                    let was_dark = last_sig.as_ref().is_some_and(|l| sig_mean(l) < DARK_LUMA);
+                    let counted = i % per_block >= 10;
+                    let jump = changed >= JUMP_BLOCKS && counted && !dark && !was_dark;
                     if jump {
                         block_jumps[block] += 1;
                     }
-                    if jump && jump_pictures < 16 {
+                    if dark && counted {
+                        block_dark[block] += 1;
+                    }
+                    if (jump || (dark && !was_dark && counted)) && jump_pictures < 16 {
                         jump_pictures += 1;
                         let _ = crate::hle::libs::videoout::shown_picture(Some(&format!("jump-{}", i + 1)));
                     } else if blocks.len() == 1 && new && (pictures.len() < 8 || i + 10 >= iterations) {
                         let _ = crate::hle::libs::videoout::shown_picture(Some(&name));
                     }
                     last_sig = Some(sig);
-                    crate::info!("replay picture {}: {h:016x} ({w}x{hh}){}; {changed} coarse blocks changed{}", i + 1, if new { " NEW" } else { "" }, if jump { " JUMP" } else { "" });
+                    crate::info!("replay picture {}: {h:016x} ({w}x{hh}){}; mean luma {mean}, {changed} coarse blocks changed{}{}", i + 1, if new { " NEW" } else { "" }, if jump { " JUMP" } else { "" }, if dark { " DARK" } else { "" });
                     if new {
                         pictures.push(h);
                     }
@@ -804,7 +819,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     if picture_enabled() {
         for (b, set) in blocks.iter().enumerate() {
             let s: Vec<String> = set.iter().map(|(n, v)| format!("{n}={v}")).collect();
-            crate::info!("replay plan block {}: {}: {} jumps in iterations 11-{per_block} of the block", b + 1, if s.is_empty() { "as is".to_string() } else { s.join(" + ") }, block_jumps[b]);
+            crate::info!("replay plan block {}: {}: {} jumps in giant pieces, {} all-dark pictures in iterations 11-{per_block} of the block", b + 1, if s.is_empty() { "as is".to_string() } else { s.join(" + ") }, block_jumps[b], block_dark[b]);
         }
         crate::info!("replay pictures: {} distinct over {} iterations and the recorded frame", pictures.len(), runs.len());
     }
