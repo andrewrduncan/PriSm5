@@ -70,6 +70,25 @@ pub fn compiling() -> u64 {
     SOURCE_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Pipelines being compiled from source now on quiet threads (`quiet_thread`), which
+/// [`compiling`] leaves out.
+pub fn compiling_quiet() -> u64 {
+    SOURCE_QUIET.load(Ordering::Relaxed)
+}
+
+static SOURCE_QUIET: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread's compiles from source count apart (`compiling_quiet`): background work
+/// for later starts (`precompile::hole_rebuild`), which neither shows the shader progress box
+/// (`crate::shaderprog`) nor pauses for itself.
+pub fn quiet_thread() {
+    QUIET.with(|q| q.set(true));
+}
+
 /// Pipelines made from stored binaries and binaries captured (new) so far: the self-play's
 /// per-step yield (`prepplay`).
 pub fn binary_counts() -> (u64, u64) {
@@ -1499,13 +1518,14 @@ fn create_pipeline_now(
                 _ => None,
             }
         } else { None };
-        struct Active(bool);
+        struct Active(Option<&'static AtomicU64>);
         impl Drop for Active {
-            fn drop(&mut self) { if self.0 { SOURCE_ACTIVE.fetch_sub(1, Ordering::SeqCst); } }
+            fn drop(&mut self) { if let Some(c) = self.0 { c.fetch_sub(1, Ordering::SeqCst); } }
         }
-        let active = Active(source);
+        let counter: &'static AtomicU64 = if QUIET.with(|q| q.get()) { &SOURCE_QUIET } else { &SOURCE_ACTIVE };
+        let active = Active(source.then_some(counter));
         if source {
-            SOURCE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+            counter.fetch_add(1, Ordering::SeqCst);
             SOURCE_STARTED.fetch_add(1, Ordering::SeqCst);
         }
         let result = create(via);

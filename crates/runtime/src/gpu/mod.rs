@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 294] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,7 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1088,6 +1089,15 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// Workers of the background rebuild of the pairs a plan with grown hole bits is a stage of
+    /// (`precompile::hole_rebuild`), at most 2; 0: none (queued jobs wait). Live.
+    #[inline]
+    pub fn hole_rebuild() -> u64 {
+        get(HOLE_REBUILD).min(2)
+    }
+
+    const HOLE_REBUILD: usize = 293;
+
     /// NGS2 submixers' UserFx (param 0x20000004): the title's own handler is called on the bus
     /// each grain after its inputs are mixed (`hle::libs::ngs2_mix`). 0: not called (the
     /// handler set is kept, as before it was handled). Live: from the next grain.
@@ -1738,6 +1748,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[HOLE_REBUILD].name, "hole_rebuild");
         assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");
         assert_eq!(ALL[NGS2_RAMP].name, "ngs2_ramp");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
@@ -5250,6 +5261,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
     s.push_str(&ctimes::line());
+    s.push_str(&precompile::hole_rebuild_line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());

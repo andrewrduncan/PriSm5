@@ -30365,7 +30365,7 @@ impl Exec {
                                     super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
                                     // (And for the next starts, by plan: no address, `holes::keep`.)
                                     let ts = &found.tr.spec;
-                                    super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, i);
+                                    super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, p.code_hash, i);
                                 }
                                 if end > base {
                                     size = end - base;

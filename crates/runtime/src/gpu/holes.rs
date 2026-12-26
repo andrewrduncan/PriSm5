@@ -218,7 +218,8 @@ pub fn guest_mapped_behind(run_end: u64, end: u64, generation: (u64, u64)) -> bo
 /// translator version) holds a plan key (code hash, user-data layout, plan mode: no address)
 /// and its bits; a preparation takes the bits every earlier start noted from its first one on
 /// (`shaders::stored_holes`), the precompiler too, so the masks settle after one start. Loaded
-/// once: what this start notes reaches the next start, not this one (its own notes do, `bits`).
+/// once: what this start notes reaches the next start, not this one (its own notes do, `bits`),
+/// but for the background rebuild of the pairs a grown plan is a stage of (`with_kept`).
 static STORED: std::sync::OnceLock<HashMap<u64, u64>> = std::sync::OnceLock::new();
 /// The file, and everything to write to it (the loaded bits and this start's).
 static STORE: std::sync::OnceLock<(std::path::PathBuf, Mutex<(HashMap<u64, u64>, bool)>, parking_lot::Condvar)> = std::sync::OnceLock::new();
@@ -284,6 +285,7 @@ pub fn open_store(dir: &std::path::Path) {
     let carried_over = from.is_some() && !m.is_empty();
     if STORE.set((path, Mutex::new((m, carried_over)), parking_lot::Condvar::new())).is_ok() {
         let _ = std::thread::Builder::new().name("holes-store".into()).spawn(store_writer);
+        super::precompile::hole_rebuild_start();
     }
 }
 
@@ -327,24 +329,80 @@ fn store_writer() {
     }
 }
 
-/// Bits earlier starts noted for the plan `plan_key` (the file as loaded).
+/// Bits earlier starts noted for the plan `plan_key` (the file as loaded); on a thread inside
+/// [`with_kept`], this start's kept bits too: the masks the next start will prepare.
 pub fn stored(plan_key: u64) -> u64 {
+    let file = from_file(plan_key);
+    if !WITH_KEPT.with(|w| w.get()) {
+        return file;
+    }
+    // (Only the rebuild's threads come here, never a drawing thread; the lock is held for one
+    // lookup, never during a translation or compile.)
+    file | STORE.get().map_or(0, |(_, m, _)| m.lock().0.get(&plan_key).copied().unwrap_or(0))
+}
+
+/// Bits earlier starts noted for the plan `plan_key`, the file as loaded alone.
+pub fn from_file(plan_key: u64) -> u64 {
     STORED.get().and_then(|m| m.get(&plan_key).copied()).unwrap_or(0)
 }
 
-/// Keeps resource `r` of plan `plan_key` for the next starts.
-pub fn keep(plan_key: u64, r: usize) {
+thread_local! {
+    /// [`stored`] gives this start's kept bits too (`with_kept`).
+    static WITH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`stored`] giving the bits of the file and this start's together: the
+/// background rebuild (`precompile::hole_rebuild`) makes the masks the next start prepares from
+/// its first draw on, while this start's own preparations keep theirs (`bits`, by address).
+pub fn with_kept<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WITH_KEPT.with(|w| w.set(self.0));
+        }
+    }
+    let _back = Back(WITH_KEPT.with(|w| w.replace(true)));
+    f()
+}
+
+/// Code hashes of plans whose kept bits grew this start, not yet taken (`take_grown`), and
+/// how many times a plan's bits grew.
+static GROWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+pub static GROWTHS: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps resource `r` of plan `plan_key` (of the code `code_hash`) for the next starts. A bit
+/// neither the file nor this start had yet is a mask the next start prepares and no pipeline
+/// of this start was made with for the other pairs of that program: its code is handed to the
+/// rebuild (`take_grown`).
+pub fn keep(plan_key: u64, code_hash: u64, r: usize) {
     let Some((_, m, cv)) = STORE.get() else { return };
     if r >= 64 {
         return;
     }
     let mut g = m.lock();
-    let b = g.0.entry(plan_key).or_insert(0);
-    if *b & 1 << r == 0 {
-        *b |= 1 << r;
+    if add_bit(&mut g.0, plan_key, r) {
         g.1 = true;
         cv.notify_one();
+        drop(g);
+        GROWTHS.fetch_add(1, Ordering::Relaxed);
+        GROWN.lock().push(code_hash);
     }
+}
+
+/// Adds resource `r` to plan `plan_key`'s bits in `m`: whether it is new there.
+fn add_bit(m: &mut HashMap<u64, u64>, plan_key: u64, r: usize) -> bool {
+    let b = m.entry(plan_key).or_insert(0);
+    let new = *b & 1 << r == 0;
+    *b |= 1 << r;
+    new
+}
+
+/// The code hashes [`keep`] handed over since the last call, each once.
+pub fn take_grown() -> Vec<u64> {
+    let mut v = std::mem::take(&mut *GROWN.lock());
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// A preparation of plan `plan_key` took `bits` from the file that it didn't have otherwise.
@@ -388,6 +446,28 @@ mod tests {
         std::fs::remove_file(older.join("holes.txt")).unwrap();
         assert!(carried(&new).is_none(), "a torn newest file carries nothing");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What the rebuild makes a start's grown plans with (the loaded file and this start's
+    /// kept bits, `with_kept`) is what the next start loads and prepares from its first draw on:
+    /// the same bits, so the same translation keys. Only a bit new to both is a growth.
+    #[test]
+    fn the_rebuilds_bits_are_the_next_starts_bits() {
+        let file = parse_store(&encode_store(&HashMap::from([(7u64, 0b1u64), (9, 0b10)])));
+        let mut kept = file.clone();
+        let grew: Vec<bool> = [(7u64, 0usize), (7, 51), (8, 3), (7, 51)].iter().map(|&(k, r)| add_bit(&mut kept, k, r)).collect();
+        assert_eq!(grew, [false, true, true, false], "a bit of the file or kept already is no growth");
+        let rebuild = |k: u64| file.get(&k).copied().unwrap_or(0) | kept.get(&k).copied().unwrap_or(0);
+        let next = parse_store(&encode_store(&kept));
+        for k in [7, 8, 9, 10] {
+            assert_eq!(rebuild(k), next.get(&k).copied().unwrap_or(0), "plan {k}");
+        }
+        // Outside `with_kept` a thread sees the file alone; inside, the flag is set, and it is
+        // back after (a panic inside too).
+        assert!(!WITH_KEPT.with(|w| w.get()));
+        assert!(with_kept(|| WITH_KEPT.with(|w| w.get())));
+        assert!(std::panic::catch_unwind(|| with_kept(|| panic!("inside"))).is_err());
+        assert!(!WITH_KEPT.with(|w| w.get()));
     }
 
     /// The file: what was written is read back; torn, old or foreign text is none, never an
