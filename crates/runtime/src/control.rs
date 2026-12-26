@@ -690,6 +690,24 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     None => Err("usage: skipcsl <hex cs>[,...] | none".into()),
                 }
             }
+            "skipcount" => {
+                // Diagnosis: `skipcount <n>[,<n>...]` leaves out the draws of those index counts
+                // (one mesh under every program that draws it) in place of the list before;
+                // `skipcount none` runs them all again.
+                match parts.next() {
+                    Some("none") | None => {
+                        gpu::exec::set_skip_counts(Vec::new());
+                        info!("control: no index count left out");
+                        Ok(())
+                    }
+                    Some(l) => {
+                        let v = gpu::exec::parse_counts(l);
+                        info!("control: draws of index counts {v:?} left out");
+                        gpu::exec::set_skip_counts(v);
+                        Ok(())
+                    }
+                }
+            }
             "skipps" => {
                 // Diagnosis: `skipps <hex ps>[,<hex ps>...]` leaves out the draws of those pixel
                 // programs (the addresses a capture gives) in place of the list before;

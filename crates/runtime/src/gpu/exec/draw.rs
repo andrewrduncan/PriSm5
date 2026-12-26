@@ -1327,10 +1327,10 @@ fn ps_dump(p: &Prepared) {
     crate::info!("psdump: ps {:#x}, flip {flip}, {left} draws left: {}", p.addr, names.join(", "));
 }
 
-/// Whether `skipvs`, `skipps`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are
+/// Whether `skipvs`, `skipps`, `skipcount`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are
 /// then left out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
-    SKIP_VS_ANY.load(Ordering::Relaxed) || SKIP_PS_AT_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
+    SKIP_VS_ANY.load(Ordering::Relaxed) || SKIP_PS_AT_ANY.load(Ordering::Relaxed) || SKIP_COUNT_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
 }
 
 pub fn toggle_skip_vs(addr: u64) -> bool {
@@ -3163,6 +3163,13 @@ impl Exec {
         if skip_progs_on() && skip_by_program(cp) {
             DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return "skipped (`DS_SKIP_NGG` / `DS_SKIP_PS`)".into();
+        }
+        // Diagnosis (`skipcount` / `DS_SKIP_COUNT`): draws of these index counts left out, whatever
+        // their programs' addresses (a mesh drawn by two pixel programs in one frame, which an
+        // address list misses).
+        if skip_count_on() && skip_count(args.count) {
+            DRAW_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return "skipped (`skipcount`)".into();
         }
         if let Some(t) = imm_check() {
             if shaders::ngg_addr(cp) == t {
@@ -6654,6 +6661,64 @@ fn parse_ps_dump(v: &str) -> Option<(u64, u32)> {
     let (a, n) = v.trim().split_once(':').map_or((v.trim(), Some(1)), |(a, n)| (a, n.trim().parse().ok()));
     let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok().filter(|&a| a != 0)?;
     Some((a, n?))
+}
+
+/// Draws left out by their index count (`skipcount <n>[,<n>...]`, live; `DS_SKIP_COUNT` at start):
+/// one mesh in every pass that draws it, under whichever programs.
+static SKIP_COUNT: parking_lot::RwLock<Vec<u32>> = parking_lot::RwLock::new(Vec::new());
+static SKIP_COUNT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The control's `skipcount`: the index counts whose draws are left out from now on, in place of
+/// the list before (empty: none).
+pub fn set_skip_counts(v: Vec<u32>) {
+    let mut g = SKIP_COUNT.write();
+    SKIP_COUNT_ANY.store(!v.is_empty(), Ordering::Relaxed);
+    *g = v;
+}
+
+/// Decimal counts separated by commas or semicolons; zeros and entries that do not parse are dropped.
+pub fn parse_counts(v: &str) -> Vec<u32> {
+    v.split([',', ';']).filter_map(|e| e.trim().parse().ok()).filter(|&n| n != 0).collect()
+}
+
+fn skip_count_on() -> bool {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let v = parse_counts(&std::env::var("DS_SKIP_COUNT").unwrap_or_default());
+        if !v.is_empty() {
+            crate::info!("gpu: draws left out by index count (`DS_SKIP_COUNT` {v:?})");
+            set_skip_counts(v);
+        }
+    });
+    SKIP_COUNT_ANY.load(Ordering::Relaxed)
+}
+
+/// Whether draws of `count` indices are left out; the first of each count is logged once.
+fn skip_count(count: u32) -> bool {
+    static LOGGED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+    if !SKIP_COUNT.read().contains(&count) {
+        return false;
+    }
+    let mut l = LOGGED.lock();
+    if !l.contains(&count) {
+        l.push(count);
+        crate::info!("gpu: draws of {count} indices left out (`skipcount`)");
+    }
+    true
+}
+
+#[cfg(test)]
+mod skip_count_tests {
+    use super::*;
+
+    #[test]
+    fn index_counts_are_left_out_while_listed() {
+        assert_eq!(parse_counts("17844, 0;x;6534"), vec![17844, 6534]);
+        set_skip_counts(parse_counts("17844"));
+        assert!(skip_count_on() && skip_count(17844) && !skip_count(17845));
+        set_skip_counts(Vec::new());
+        assert!(!skip_count_on() && !skip_count(17844));
+    }
 }
 
 fn skip_progs_on() -> bool {
