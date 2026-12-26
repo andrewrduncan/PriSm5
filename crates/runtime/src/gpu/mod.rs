@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 271] = [
+    static ALL: [Tunable; 274] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -324,6 +324,9 @@ pub mod tune {
         Tunable { name: "tex_census", env: "DS_TEX_CENSUS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "first_tex", env: "DS_FIRST_TEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tex_helpers", env: "DS_TEX_HELPERS", default: if cfg!(target_os = "macos") { 0 } else { 4 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lockfree_due", env: "DS_LOCKFREE_DUE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -636,6 +639,40 @@ pub mod tune {
         get(FIRST_TEX) != 0
     }
 
+    /// Commands that ask the image cache whether block copies are due for their textures
+    /// (`Exec::sync_block_textures`) or HTILE blocks wait to be marked for their depth target
+    /// (`Exec::expand_htile`) answered without its lock when nothing is due there
+    /// (`images::block_copies_due`, `images::htile_waits_for`): 0 the lock each time (the old
+    /// way), 1 the lock only when something may be due, 2 compare: the lock each time, and the
+    /// answers the lock-free check would have given counted against it ('lock-free due:' on
+    /// the status line). Live.
+    #[inline]
+    pub fn lockfree_due() -> u64 {
+        get(LOCKFREE_DUE)
+    }
+
+    /// The images over a fill's range, for whether its stores can be left out or cut
+    /// (`Images::fill_covered`, `Images::gpu_written_spans`), found by an index of every image's
+    /// span (`Images::spans`) instead of a walk over all of them under the image cache's lock;
+    /// and the shown image's (`Images::rendered_at`, each flip) from those at its address
+    /// (`by_base`): 0 the walk (the old way), 1 the index, 2 compare: the walk's answer taken,
+    /// the index's counted against it ('fill index:' on the status line). Live.
+    #[inline]
+    pub fn fill_index() -> u64 {
+        get(FILL_INDEX)
+    }
+
+    /// The write-watch scrubber's turns (`Images::scrub_regions`) over a set of every image kept
+    /// at insert and removal (`Images::scrub_set`), 64 textures a turn, instead of a list made by
+    /// a walk over every image under the cache's lock whenever any image came or went
+    /// (`LOOKUP_GEN`: nearly every turn; 0.9 ms a hold in NBA, 12 s in hold131); and a range's
+    /// write marks taken after the lock only if the tracker still holds that texture's region
+    /// over the same range, unmarked. 0: the old way. Live.
+    #[inline]
+    pub fn scrub_steps() -> bool {
+        get(SCRUB_STEPS) != 0
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -937,6 +974,9 @@ pub mod tune {
     const TEX_CENSUS: usize = 268;
     const FIRST_TEX: usize = 269;
     const TEX_HELPERS: usize = 270;
+    const LOCKFREE_DUE: usize = 271;
+    const FILL_INDEX: usize = 272;
+    const SCRUB_STEPS: usize = 273;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1564,6 +1604,9 @@ pub mod tune {
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
+        assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
+        assert_eq!(ALL[FILL_INDEX].name, "fill_index");
+        assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
     }
 
     #[cfg(test)]
