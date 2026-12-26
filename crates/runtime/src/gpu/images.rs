@@ -303,12 +303,18 @@ pub fn set_table_lookup(on: bool) {
     TABLE_LOOKUP.with(|c| c.set(on));
 }
 
-/// Textures made from guest memory, [from bound T#s, from image tables' entries][no card-written
-/// image at the base, one there and the guest bytes all zeros, one there and some bytes non-zero,
-/// all][count, host bytes]. Guest memory doesn't hold a card-written image's bytes (no write-back), so
+/// Textures made from guest memory (`note_texture_made`), [from bound T#s, from image tables'
+/// entries][no card-written image at the base, one there and the guest bytes all zeros, one there
+/// and some bytes non-zero, all, one there and not scanned (no guest span from its T#)][count, host
+/// bytes]. Guest memory doesn't hold a card-written image's bytes (no write-back), so
 /// an upload over one is zeros or older bytes: zeros are what a null image reads too, non-zero ones
 /// may be a real texture in a range the title's pool gave again (the card's image the stale one).
-static UPLOADED_FROM: [[[std::sync::atomic::AtomicU64; 2]; 4]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4] }; 2];
+static UPLOADED_FROM: [[[std::sync::atomic::AtomicU64; 2]; 5]; 2] = [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5] }; 2];
+
+/// Textures made for an image table's entry, once gone (`map_remove`): [looked up again in a frame
+/// after the one that made them, never][count, host bytes]. (A sign of use, not of sampling: a
+/// table's entry is bound whether or not the program samples it.)
+static TABLE_MADE_GONE: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
 
 /// The zero scans' (`guest_all_zero`) [count, microseconds, MiB read].
 static ZERO_SCANS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -341,13 +347,28 @@ fn all_zero(b: &[u8]) -> bool {
     first_non_zero(b).is_none()
 }
 
+/// `v`'s [start, end) ranges sorted and joined where they overlap or touch.
+fn merged_ranges(v: &mut Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for &(a, e) in v.iter() {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(e),
+            _ => out.push((a, e)),
+        }
+    }
+    out
+}
+
 /// For the status: `UPLOADED_FROM`.
 fn uploaded_from_part() -> String {
+    let gone = |i: usize| format!("{} ({} MiB)", TABLE_MADE_GONE[i][0].load(std::sync::atomic::Ordering::Relaxed), TABLE_MADE_GONE[i][1].load(std::sync::atomic::Ordering::Relaxed) >> 20);
     let g = |t: usize, i: usize| format!("{} ({} MiB)", UPLOADED_FROM[t][i][0].load(std::sync::atomic::Ordering::Relaxed), UPLOADED_FROM[t][i][1].load(std::sync::atomic::Ordering::Relaxed) >> 20);
     format!(
-        "; textures made from guest memory: bound T#s {}, image tables' entries {}; over a card-written image at their base, zeros only: bound {}, tables {}; non-zero: bound {}, tables {}; zero scans {} ({} ms, {} MiB read)",
-        g(0, 3), g(1, 3), g(0, 1), g(1, 1), g(0, 2), g(1, 2),
-        ZERO_SCANS[0].load(std::sync::atomic::Ordering::Relaxed), ZERO_SCANS[1].load(std::sync::atomic::Ordering::Relaxed) / 1000, ZERO_SCANS[2].load(std::sync::atomic::Ordering::Relaxed)
+        "; textures made from guest memory: bound T#s {}, image tables' entries {}; over a card-written image at their base, zeros only: bound {}, tables {}; non-zero: bound {}, tables {}; not scanned (no guest span): bound {}, tables {}; zero scans {} ({} ms, {} MiB read); made for a table's entry and gone: looked up again after their first frame {}, never {}",
+        g(0, 3), g(1, 3), g(0, 1), g(1, 1), g(0, 2), g(1, 2), g(0, 4), g(1, 4),
+        ZERO_SCANS[0].load(std::sync::atomic::Ordering::Relaxed), ZERO_SCANS[1].load(std::sync::atomic::Ordering::Relaxed) / 1000, ZERO_SCANS[2].load(std::sync::atomic::Ordering::Relaxed),
+        gone(0), gone(1)
     )
 }
 
@@ -853,7 +874,9 @@ mod comeback_tests {
         std::thread::spawn(|| assert!(!super::TABLE_LOOKUP.with(|c| c.get()))).join().unwrap();
         super::set_table_lookup(false);
         let l = super::uploaded_from_part();
-        assert!(l.contains("textures made from guest memory: bound T#s ") && l.contains("image tables' entries ") && l.contains("zeros only: bound ") && l.contains("non-zero: bound "), "{l}");
+        assert!(l.contains("textures made from guest memory: bound T#s ") && l.contains("image tables' entries ") && l.contains("zeros only: bound ") && l.contains("non-zero: bound ") && l.contains("not scanned (no guest span): bound ") && l.contains("looked up again after their first frame "), "{l}");
+        // (Overlapping ranges count once.)
+        assert_eq!(super::merged_ranges(&mut vec![(10, 20), (0, 5), (15, 30), (30, 31), (40, 50)]), [(0, 5), (10, 31), (40, 50)]);
         // (Zeros tell apart at any alignment and length.)
         let mut b = vec![0u8; 4099];
         assert!(super::all_zero(&b[1..]) && super::all_zero(&b[..3]) && super::all_zero(&[]));
@@ -8141,6 +8164,8 @@ pub struct Images {
     map: HashMap<ImageKey, Image>,
     /// Textures `drop_textures` let go, by the frame they went (`AGED`'s made again).
     aged: HashMap<ImageKey, u64>,
+    /// Textures made for an image table's entry, by the frame that made them (`TABLE_MADE_GONE`).
+    table_made: HashMap<ImageKey, u64>,
     /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
     evicted_at: HashMap<ImageKey, std::time::Instant>,
     /// GPU-written images moved to system memory in the last `OUT_WATCH_MS`: when
@@ -14052,7 +14077,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), table_made: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -15949,6 +15974,49 @@ impl Images {
             _ => 1,
         };
         Some(ImageKey { base: t.base, format, width: t.width, height: t.height, layers, levels, ty3d, cube })
+    }
+
+    /// A texture made from guest memory at `key` for `t` (`image_for`, before `map_insert`): counted
+    /// in `UPLOADED_FROM` by where its lookup came from (a table's entry or a bound T#) and, when a
+    /// card-written image lives at its base, by its guest bytes over `t`'s own span (`guest_size`,
+    /// the layout the upload reads): zeros only, non-zero, or not scanned. `zeros`: known to be zeros
+    /// already (begun as zeros, not uploaded). A table's texture is remembered for `TABLE_MADE_GONE`.
+    fn note_texture_made(&mut self, key: &ImageKey, t: &Tsharp, bytes: u64, frame: u64, zeros: bool) {
+        let table = TABLE_LOOKUP.with(|c| c.get()) as usize;
+        let over_card = self.by_base.get(&key.base).is_some_and(|at| at.iter().any(|k| k != key && self.map.get(k).is_some_and(|i| i.gpu_written)));
+        let class = match (over_card, zeros, guest_size(t)) {
+            (false, _, _) => 0,
+            (true, true, _) => 1,
+            (true, false, None) => 4,
+            (true, false, Some(n)) => if guest_all_zero(t.base, n) { 1 } else { 2 },
+        };
+        let classes: &[usize] = if class == 4 { &[3, 4] } else { &[3, class] };
+        for &i in classes {
+            UPLOADED_FROM[table][i][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            UPLOADED_FROM[table][i][1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        if table == 1 {
+            self.table_made.insert(*key, frame);
+        }
+    }
+
+    /// For the status: the mirror's bound pages under the guest ranges of living images used within
+    /// the last 60 flips, card-written ones and textures apart (each class's ranges merged first, so
+    /// overlapping images count once). Such a page is held twice: as the image and as mirror.
+    /// A range is a texture's watched guest range, else its T#'s guest span (`guest_size`), else
+    /// the image's own bytes.
+    fn mirror_under_images_part(&self) -> String {
+        let now = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut ranges: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
+        for (k, i) in &self.map {
+            if now.saturating_sub(i.used.get()) <= 60 {
+                // (A texture's watched guest range where it has one, else its T#'s span, else its bytes.)
+                let (a, n) = i.source.and_then(super::track::range).unwrap_or_else(|| (k.base, i.layout.as_ref().and_then(guest_size).unwrap_or(i.bytes)));
+                ranges[!i.gpu_written as usize].push((a, a + n));
+            }
+        }
+        let [card, tex] = ranges.map(|mut v| merged_ranges(&mut v).iter().map(|&(a, e)| super::resident::bound_bytes_in(a, e - a)).sum::<u64>() >> 20);
+        format!("; mirror pages under images used within 60 flips: card-written {card} MiB, textures {tex} MiB")
     }
 
     /// The depth image at `base` (size, format family, mips) with the most
@@ -17895,6 +17963,7 @@ impl Images {
             self.to_general(image, key.format);
             NEW_ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             NEW_ZEROS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            self.note_texture_made(&key, t, bytes, frame, true);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
@@ -17924,6 +17993,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new(), large }));
+            self.note_texture_made(&key, t, bytes, frame, false);
             self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
@@ -17995,6 +18065,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
+        self.note_texture_made(&key, t, bytes, frame, false);
         self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
@@ -20554,25 +20625,6 @@ impl Images {
 
     /// Adds an image (keeps the by-address index).
     fn map_insert(&mut self, key: ImageKey, img: Image) {
-        if !img.gpu_written && img.source.is_some() {
-            // (A texture from guest memory: from an image table's entry or a bound T#, and whether
-            // a card-written image lives at its base, whose bytes guest memory doesn't hold.)
-            let table = TABLE_LOOKUP.with(|c| c.get()) as usize;
-            let over_card = self.by_base.get(&key.base).is_some_and(|at| at.iter().any(|k| *k != key && self.map.get(k).is_some_and(|i| i.gpu_written)));
-            // (Over a card-written image: are the guest bytes all zeros? Only those uploads equal a
-            // null image; non-zero bytes may be a real texture in a range the pool gave again.)
-            let class = if !over_card {
-                0
-            } else if img.layout.as_ref().and_then(guest_size).is_some_and(|n| guest_all_zero(key.base, n)) {
-                1
-            } else {
-                2
-            };
-            for i in [3, class] {
-                UPLOADED_FROM[table][i][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                UPLOADED_FROM[table][i][1].fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
         #[cfg(target_os = "linux")]
         if lease::key_reserved(&key) {
             crate::error!("Vulkan attempted to replace an externally owned image");
@@ -20639,6 +20691,11 @@ impl Images {
             return None;
         }
         let img = self.map.remove(key)?;
+        if let Some(made) = self.table_made.remove(key) {
+            let again = (img.used.get() <= made) as usize;
+            TABLE_MADE_GONE[again][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TABLE_MADE_GONE[again][1].fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(target_os = "linux")]
         if let Some(index) = self.native_buffer_spans.as_mut() {
             index.remove(key.base, key);
@@ -22708,7 +22765,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
-            evicted_again_part() + &uploaded_from_part(),
+            evicted_again_part() + &uploaded_from_part() + &self.mirror_under_images_part(),
             AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,
