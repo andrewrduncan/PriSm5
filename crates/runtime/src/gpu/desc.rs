@@ -121,6 +121,13 @@ impl Tsharp {
         rdna::translate::ImageDim::from_type(self.ty, if self.ty == 11 { self.cube_faces().1 } else { self.depth })
     }
 
+    /// Whether the T# has an address an image can be at: not zero, and below the end of guest
+    /// memory. Nothing is ever mapped past it, so such a T# (stale words read as one) reads 0 as a
+    /// null one does, instead of getting an image that takes gigabytes or can't be made.
+    pub fn has_address(&self) -> bool {
+        self.base != 0 && self.base < crate::mem::GUEST_END
+    }
+
     /// Whether this is a multisampled target's sample map (FORMAT 156 to 168, the FMASK8 to
     /// FMASK64 formats), which says for each sample of a pixel which stored colour it has.
     /// Targets are rendered with one sample here and have no such map in guest memory: read as
@@ -140,6 +147,15 @@ impl Tsharp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_texture_past_guest_memory_has_no_address() {
+        let at = |base: u64| Tsharp::decode(&[(base >> 8) as u32, (base >> 40) as u32 & 0xFF | 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        for (base, has) in [(0, false), (0x100, true), (crate::mem::GUEST_END, false), (crate::mem::GUEST_END - 0x100, true), (crate::mem::GUEST_END + 0x100, false)] {
+            assert_eq!(at(base).base, base);
+            assert_eq!(at(base).has_address(), has, "{base:#x}");
+        }
+    }
+
     /// A cube view starts at the T#'s first layer, and view and shader agree on cube or cube array.
     #[test]
     fn a_cube_starts_at_its_base_array() {

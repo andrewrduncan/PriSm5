@@ -8890,7 +8890,7 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
             (None, Some((_, f))) => num_class(t.format) == num_class(f),
             (None, None) => true,
         };
-        let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
+        let image = ok && t.has_address() && super::images::vk_format(t.format).is_some() && dim.is_some();
         let usable = image && fits && class_fits;
         if !usable && stop && !(mixed && image) {
             break;
@@ -9297,7 +9297,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // dimension. So is any entry picked from a table that the program does not reach
                 // (a material without this texture), whatever its words. Written images still
                 // need a real one.
-                let null = t.base == 0 || t.dim().is_none();
+                let null = !t.has_address() || t.dim().is_none();
                 // A multisampled target's sample map also reads 0 (`Tsharp::is_fmask`).
                 if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
@@ -9400,7 +9400,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let mut d = [0u32; 8];
                     rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
                 };
-                let t0 = load(lead).filter(|t| t.base != 0 && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
+                let t0 = load(lead).filter(|t| t.has_address() && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
                 let dim = t0.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
                 let named = at.len();
                 let mut entries = Vec::with_capacity(at.len());
