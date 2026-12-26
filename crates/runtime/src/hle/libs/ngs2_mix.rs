@@ -1,0 +1,592 @@
+//! NGS2's mixer (#57, stage 1): sampler voices read their waveform blocks, sources send through
+//! their ports (volume × matrix) into the voices they are patched to, submixers sum, a mastering
+//! voice converts its channels into its render buffer. Generic for every title; the layouts are
+//! the library's (see ngs2.rs). Reverb is dry for now: a reverb voice gives no output.
+//!
+//! The engine is plain data: voices by handle, rendered one grain at a time, each voice pulling
+//! from the voices patched into it (a source is rendered before the voice that reads it). Samples
+//! are planar f32, channel `c` at `[c * grain ..][.. grain]`.
+
+use std::collections::{BTreeMap, VecDeque};
+
+/// What a voice's rack makes of it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Sampler,
+    Submixer,
+    Reverb,
+    Mastering,
+    /// A custom or unknown rack: no output.
+    Other,
+}
+
+impl Kind {
+    pub fn of_rack(id: u32) -> Kind {
+        match id {
+            0x1000 => Kind::Sampler,
+            0x2000 => Kind::Submixer,
+            0x2001 => Kind::Reverb,
+            0x3000 => Kind::Mastering,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// The play state; a voice's state flags are its value (a PLAY reads as 1 until the next render).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Play {
+    Empty = 0,
+    Playing = 3,
+    Paused = 5,
+    Stopped = 0xb,
+}
+
+/// The most ports and matrices a voice has here.
+pub const PORTS: usize = 8;
+pub const MATRICES: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Port {
+    pub dest: Option<u64>,
+    pub input: u32,
+    pub volume: f32,
+    pub matrix: i32,
+}
+
+impl Default for Port {
+    fn default() -> Port {
+        Port { dest: None, input: 0, volume: 1.0, matrix: -1 }
+    }
+}
+
+/// A waveform's format: {type, channels, sample rate, codec config, frame margin, frame offset}.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Format {
+    pub ty: u32,
+    pub channels: u32,
+    pub rate: u32,
+    pub config: u32,
+}
+
+/// One waveform block, its data at `base + offset` of the address the title added it with.
+#[derive(Clone, Copy, Debug)]
+pub struct Block {
+    pub at: usize,
+    pub size: usize,
+    pub repeats: u32,
+    pub skip: u32,
+    pub samples: u32,
+    pub user: u64,
+}
+
+/// Bytes per sample of the PCM waveform types 0x10..0x1b (8, 16, 24, 32-bit integer, 32/64-bit
+/// float, each little and big endian); 0 for other types.
+pub fn pcm_bytes(ty: u32) -> usize {
+    const BYTES: [usize; 12] = [1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 8, 8];
+    ty.checked_sub(0x10).and_then(|k| BYTES.get(k as usize)).copied().unwrap_or(0)
+}
+
+/// One PCM sample of type `ty` at `p` as f32 in [-1, 1).
+///
+/// # Safety
+/// `p` must be readable for `pcm_bytes(ty)` bytes.
+unsafe fn pcm_sample(ty: u32, p: *const u8) -> f32 {
+    let n = pcm_bytes(ty);
+    let mut b = [0u8; 8];
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), n) };
+    if ty & 1 == 1 {
+        b[..n].reverse();
+    }
+    match ty & !1 {
+        0x10 => (b[0] as i8) as f32 / 128.0,
+        0x12 => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0,
+        0x14 => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
+        0x16 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
+        0x18 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        0x1a => f64::from_le_bytes(b) as f32,
+        _ => 0.0,
+    }
+}
+
+#[derive(Debug)]
+pub struct Voice {
+    pub kind: Kind,
+    pub play: Play,
+    /// A PLAY since the last render: the flags read 1.
+    pub play_pending: bool,
+    /// Submixer and mastering: their channels (setup); a sampler: its waveform's.
+    pub channels: u32,
+    pub format: Format,
+    pub blocks: VecDeque<Block>,
+    /// Frames of the front block already read, and its plays left after this one.
+    pub block_frame: u32,
+    pub block_plays_done: u32,
+    /// Pitch ratio (1.0 = the waveform's rate).
+    pub ratio: f32,
+    /// Fractional read position into `fifo` (frames).
+    pub phase: f64,
+    /// Decoded frames not yet read, interleaved.
+    pub fifo: Vec<f32>,
+    pub ports: [Port; PORTS],
+    pub matrices: Vec<Vec<f32>>,
+    pub output_id: u32,
+    pub decoded_samples: u64,
+    pub decoded_bytes: u64,
+    pub current_user: u64,
+    pub waveform_data: u64,
+    /// This grain's output, planar; empty when silent.
+    pub out: Vec<f32>,
+    pub rendered: bool,
+}
+
+impl Voice {
+    pub fn new(kind: Kind) -> Voice {
+        Voice {
+            kind,
+            play: Play::Empty,
+            play_pending: false,
+            channels: match kind {
+                Kind::Submixer | Kind::Reverb => 2,
+                Kind::Mastering => 2,
+                _ => 0,
+            },
+            format: Format::default(),
+            blocks: VecDeque::new(),
+            block_frame: 0,
+            block_plays_done: 0,
+            ratio: 1.0,
+            phase: 0.0,
+            fifo: Vec::new(),
+            ports: [Port::default(); PORTS],
+            matrices: vec![Vec::new(); MATRICES],
+            output_id: 0,
+            decoded_samples: 0,
+            decoded_bytes: 0,
+            current_user: 0,
+            waveform_data: 0,
+            out: Vec::new(),
+            rendered: false,
+        }
+    }
+
+    /// The state flags the title reads.
+    pub fn state_flags(&self) -> u32 {
+        if self.play_pending { 1 } else { self.play as u32 }
+    }
+
+    /// Events: 1 play, 2 stop, 4 and 8 kill, 16 pause, 32 resume. False for another id.
+    pub fn event(&mut self, id: u32) -> bool {
+        match id {
+            1 => {
+                if matches!(self.play, Play::Empty | Play::Stopped) {
+                    self.play = Play::Playing;
+                }
+                self.play_pending = true;
+                self.phase = 0.0;
+                self.fifo.clear();
+            }
+            2 => {
+                if matches!(self.play, Play::Playing | Play::Paused) {
+                    self.play = Play::Stopped;
+                }
+            }
+            4 | 8 => self.play = Play::Empty,
+            16 => {
+                if self.play == Play::Playing {
+                    self.play = Play::Paused;
+                }
+            }
+            32 => {
+                if self.play == Play::Paused {
+                    self.play = Play::Playing;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A sampler's setup: its format; the blocks and the position start over.
+    pub fn setup(&mut self, f: Format) {
+        self.format = f;
+        self.channels = f.channels;
+        self.blocks.clear();
+        self.block_frame = 0;
+        self.block_plays_done = 0;
+        self.fifo.clear();
+        self.phase = 0.0;
+        self.decoded_samples = 0;
+        self.decoded_bytes = 0;
+    }
+
+    /// Adds blocks (flags: 4 clear the list first, 8 keep only the front block).
+    pub fn add_blocks(&mut self, data: usize, flags: u32, list: &[Block]) {
+        if flags & 4 != 0 {
+            self.blocks.clear();
+            self.block_frame = 0;
+            self.block_plays_done = 0;
+        } else if flags & 8 != 0 {
+            self.blocks.truncate(1);
+        }
+        self.waveform_data = data as u64;
+        self.blocks.extend(list.iter().map(|b| Block { at: data + b.at, ..*b }));
+    }
+
+    /// Bytes of one frame of PCM, 0 when the type is not PCM.
+    fn frame_bytes(&self) -> usize {
+        pcm_bytes(self.format.ty) * self.format.channels as usize
+    }
+
+    /// Decodes up to `frames` more frames into the fifo from the blocks, in order; a block
+    /// ends after its plays (1 + repeats; u32::MAX repeats = for ever). A type that is not
+    /// decoded here still takes its frames, silent, so the title's blocks finish in time.
+    ///
+    /// # Safety
+    /// Every block's data must be readable as far as its size says.
+    unsafe fn fill(&mut self, frames: usize) {
+        let ch = self.format.channels.max(1) as usize;
+        let fb = self.frame_bytes();
+        let mut want = frames;
+        while want > 0 {
+            let Some(b) = self.blocks.front().copied() else { break };
+            let total = if b.samples != 0 {
+                b.samples
+            } else if fb != 0 {
+                (b.size / fb) as u32
+            } else {
+                0
+            };
+            let start = b.skip;
+            let left = total.saturating_sub(self.block_frame) as usize;
+            if left == 0 {
+                // The block's play is over: again, or the next block.
+                if b.repeats == u32::MAX || self.block_plays_done < b.repeats {
+                    self.block_plays_done += 1;
+                    self.block_frame = 0;
+                    if total == 0 {
+                        self.blocks.pop_front();
+                    }
+                    continue;
+                }
+                self.blocks.pop_front();
+                self.block_frame = 0;
+                self.block_plays_done = 0;
+                continue;
+            }
+            self.current_user = b.user;
+            let n = left.min(want);
+            for k in 0..n {
+                let frame = (start + self.block_frame) as usize + k;
+                for c in 0..ch {
+                    let s = if fb != 0 && (frame + 1) * fb <= b.size {
+                        // SAFETY: within the block, as the caller promises.
+                        unsafe { pcm_sample(self.format.ty, (b.at as *const u8).add(frame * fb + c * pcm_bytes(self.format.ty))) }
+                    } else {
+                        0.0
+                    };
+                    self.fifo.push(s);
+                }
+            }
+            self.block_frame += n as u32;
+            self.decoded_samples += n as u64;
+            self.decoded_bytes += (n * fb) as u64;
+            want -= n;
+        }
+    }
+
+    /// A sampler's grain: `grain` frames at 48 kHz from its waveform at its rate and pitch,
+    /// linear between frames. The voice stops when its blocks run out.
+    ///
+    /// # Safety
+    /// As `fill`.
+    unsafe fn render_sampler(&mut self, grain: usize, out_rate: u32) {
+        let ch = self.format.channels.max(1) as usize;
+        let step = self.ratio as f64 * self.format.rate.max(1) as f64 / out_rate.max(1) as f64;
+        let need = ((self.phase + step * grain as f64).floor() as usize) + 2;
+        let have = self.fifo.len() / ch;
+        if need > have {
+            // SAFETY: the caller's.
+            unsafe { self.fill(need - have) };
+        }
+        let have = self.fifo.len() / ch;
+        self.out.clear();
+        self.out.resize(ch * grain, 0.0);
+        for i in 0..grain {
+            let p = self.phase + step * i as f64;
+            let k = p.floor() as usize;
+            let t = (p - k as f64) as f32;
+            for c in 0..ch {
+                let a = if k < have { self.fifo[k * ch + c] } else { 0.0 };
+                let b = if k + 1 < have { self.fifo[(k + 1) * ch + c] } else { a };
+                self.out[c * grain + i] = a + (b - a) * t;
+            }
+        }
+        let used = ((self.phase + step * grain as f64).floor() as usize).min(have);
+        self.phase = self.phase + step * grain as f64 - used as f64;
+        self.fifo.drain(..used * ch);
+        if self.blocks.is_empty() && self.fifo.len() / ch <= 1 {
+            self.play = Play::Stopped;
+        }
+    }
+}
+
+/// Kyty's and the library's default level from source channel `src` of `sc` to `dst` of `dc`
+/// when a port has no matrix: mono and stereo meet at √½, mono into more than two channels goes
+/// to the centre (channel 2), otherwise channel to the same channel.
+pub fn default_level(sc: u32, src: u32, dc: u32, dst: u32) -> f32 {
+    if (sc == 1 && dc == 2) || (sc == 2 && dc == 1) {
+        return std::f32::consts::FRAC_1_SQRT_2;
+    }
+    if sc == 1 && dc > 2 {
+        return if dst == 2 { 1.0 } else { 0.0 };
+    }
+    if src == dst { 1.0 } else { 0.0 }
+}
+
+/// A system's voices by handle, and its output rate.
+pub struct Mixer {
+    pub voices: BTreeMap<u64, Voice>,
+    pub rate: u32,
+}
+
+/// A render buffer: {address, size in bytes, waveform type (0x12 i16, 0x18 f32, …), channels}.
+#[derive(Clone, Copy, Debug)]
+pub struct Buffer {
+    pub at: usize,
+    pub size: usize,
+    pub ty: u32,
+    pub channels: u32,
+}
+
+impl Mixer {
+    pub fn new(rate: u32) -> Mixer {
+        Mixer { voices: BTreeMap::new(), rate }
+    }
+
+    /// One grain: every buffer is zeroed, then every mastering voice writes its buffer.
+    ///
+    /// # Safety
+    /// Every buffer must be writable for its size, every block readable for its size.
+    pub unsafe fn render(&mut self, grain: usize, buffers: &[Buffer]) {
+        for b in buffers {
+            if b.at != 0 {
+                // SAFETY: the caller's.
+                unsafe { std::ptr::write_bytes(b.at as *mut u8, 0, b.size) };
+            }
+        }
+        for v in self.voices.values_mut() {
+            v.rendered = false;
+            v.out.clear();
+        }
+        // Who sends into whom: (dest, source, port).
+        let mut sends: BTreeMap<u64, Vec<(u64, usize)>> = BTreeMap::new();
+        for (&h, v) in &self.voices {
+            for (k, p) in v.ports.iter().enumerate() {
+                if let Some(d) = p.dest {
+                    sends.entry(d).or_default().push((h, k));
+                }
+            }
+        }
+        let masters: Vec<u64> = self.voices.iter().filter(|(_, v)| v.kind == Kind::Mastering).map(|(&h, _)| h).collect();
+        for m in masters {
+            // SAFETY: the caller's.
+            unsafe { self.render_voice(m, grain, &sends, 0) };
+            let v = &self.voices[&m];
+            if v.play == Play::Playing && !v.out.is_empty() {
+                if let Some(b) = buffers.get(v.output_id as usize) {
+                    // SAFETY: the caller's.
+                    unsafe { write_buffer(b, &v.out, v.channels as usize, grain) };
+                }
+            }
+        }
+        // Samplers nobody reads still play on (their blocks finish in time).
+        let lone: Vec<u64> = self.voices.iter().filter(|(_, v)| v.kind == Kind::Sampler && !v.rendered && v.play == Play::Playing).map(|(&h, _)| h).collect();
+        for h in lone {
+            // SAFETY: the caller's.
+            unsafe { self.render_voice(h, grain, &sends, 0) };
+        }
+        for v in self.voices.values_mut() {
+            if v.play == Play::Stopped {
+                v.play = Play::Empty;
+            }
+            v.play_pending = false;
+        }
+    }
+
+    /// Renders voice `h` (once a grain): its sources first, summed through their ports.
+    unsafe fn render_voice(&mut self, h: u64, grain: usize, sends: &BTreeMap<u64, Vec<(u64, usize)>>, depth: u32) {
+        let Some(v) = self.voices.get_mut(&h) else { return };
+        if v.rendered || depth > 16 {
+            return;
+        }
+        v.rendered = true;
+        if v.play != Play::Playing {
+            return;
+        }
+        if v.kind == Kind::Sampler {
+            let rate = self.rate;
+            // SAFETY: the caller's.
+            unsafe { v.render_sampler(grain, rate) };
+            return;
+        }
+        let dc = v.channels.max(1);
+        let mut acc = vec![0.0f32; dc as usize * grain];
+        let mut any = false;
+        for &(s, k) in sends.get(&h).map(|x| x.as_slice()).unwrap_or(&[]) {
+            // SAFETY: the caller's.
+            unsafe { self.render_voice(s, grain, sends, depth + 1) };
+            let src = &self.voices[&s];
+            if src.out.is_empty() {
+                continue;
+            }
+            let port = src.ports[k];
+            if port.volume == 0.0 {
+                continue;
+            }
+            let sc = (src.out.len() / grain) as u32;
+            let m = usize::try_from(port.matrix).ok().and_then(|i| src.matrices.get(i)).filter(|m| !m.is_empty());
+            let outs = m.map_or(dc, |m| dc.min((m.len() / sc.max(1) as usize) as u32));
+            for d in 0..outs {
+                for c in 0..sc {
+                    let level = port.volume * m.map_or_else(|| default_level(sc, c, dc, d), |m| m[(d * sc + c) as usize]);
+                    if level == 0.0 {
+                        continue;
+                    }
+                    let (o, i) = (d as usize * grain, c as usize * grain);
+                    for n in 0..grain {
+                        acc[o + n] += src.out[i + n] * level;
+                    }
+                    any = true;
+                }
+            }
+        }
+        let v = self.voices.get_mut(&h).expect("rendered above");
+        // Reverb is dry for now: what goes into it gives nothing out.
+        if any && v.kind != Kind::Reverb {
+            v.out = acc;
+        }
+    }
+}
+
+/// A mastering voice's grain into its buffer: its channels, at most the buffer's, the rest of
+/// the buffer zero; i16 clamped, f32 as it is. One channel out of more: their mean.
+unsafe fn write_buffer(b: &Buffer, out: &[f32], ch: usize, grain: usize) {
+    let bc = b.channels.max(1) as usize;
+    let bytes = pcm_bytes(b.ty);
+    if b.at == 0 || bytes == 0 || b.size < bc * bytes * grain {
+        return;
+    }
+    for n in 0..grain {
+        for d in 0..bc {
+            let s = if bc == 1 && ch > 1 {
+                (0..ch).map(|c| out[c * grain + n]).sum::<f32>() / ch as f32
+            } else if d < ch {
+                out[d * grain + n]
+            } else {
+                0.0
+            };
+            let p = (b.at as *mut u8).wrapping_add((n * bc + d) * bytes);
+            // SAFETY: within the buffer's size (checked above).
+            unsafe {
+                match b.ty {
+                    0x12 => (p as *mut i16).write_unaligned((s.clamp(-1.0, 1.0) * 32767.0).round() as i16),
+                    0x18 => (p as *mut f32).write_unaligned(s),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stereo PCM16 sampler → submixer → mastering (2 ch) → an f32 buffer: the samples come out
+    /// as they went in (volume 1, default matrix), and the voice is Empty after its last block.
+    #[test]
+    fn pcm16_through_submix_and_mastering_comes_out_unchanged_and_the_voice_ends() {
+        let pcm: Vec<i16> = (0..16).map(|k| (k * 1000) as i16).collect();
+        let mut m = Mixer::new(48_000);
+        let mut s = Voice::new(Kind::Sampler);
+        s.setup(Format { ty: 0x12, channels: 2, rate: 48_000, config: 0 });
+        s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 32, repeats: 0, skip: 0, samples: 8, user: 7 }]);
+        s.ports[0].dest = Some(2);
+        let mut sub = Voice::new(Kind::Submixer);
+        sub.ports[0].dest = Some(3);
+        let mut ma = Voice::new(Kind::Mastering);
+        ma.channels = 2;
+        for v in [&mut s, &mut sub, &mut ma] {
+            assert!(v.event(1));
+        }
+        assert_eq!(s.state_flags(), 1, "a PLAY reads as 1 until the render");
+        m.voices.insert(1, s);
+        m.voices.insert(2, sub);
+        m.voices.insert(3, ma);
+        let mut out = [9.0f32; 2 * 4];
+        let b = [Buffer { at: out.as_mut_ptr() as usize, size: 32, ty: 0x18, channels: 2 }];
+        unsafe { m.render(4, &b) };
+        let want: Vec<f32> = pcm[..8].iter().map(|&x| x as f32 / 32768.0).collect();
+        assert_eq!(out.to_vec(), want, "frames 0..4, interleaved");
+        assert_eq!(m.voices[&1].state_flags(), 3, "playing after the render");
+        assert_eq!(m.voices[&1].current_user, 7);
+        unsafe { m.render(4, &b) };
+        assert_eq!(out.to_vec(), pcm[8..16].iter().map(|&x| x as f32 / 32768.0).collect::<Vec<_>>());
+        unsafe { m.render(4, &b) };
+        assert_eq!(m.voices[&1].state_flags(), 0, "Empty once its blocks ran out");
+        assert_eq!(m.voices[&1].decoded_samples, 8);
+    }
+
+    /// A mono i16 buffer from a stereo master takes the mean; a matrix and a port volume apply;
+    /// i16 clamps.
+    #[test]
+    fn matrix_volume_and_i16_clamp() {
+        let pcm: [i16; 4] = [16384, -16384, 16384, -16384];
+        let mut m = Mixer::new(48_000);
+        let mut s = Voice::new(Kind::Sampler);
+        s.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+        s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 8, repeats: 0, skip: 0, samples: 4, user: 0 }]);
+        s.ports[0] = Port { dest: Some(3), input: 0, volume: 4.0, matrix: 0 };
+        s.matrices[0] = vec![1.0, 0.0];
+        let mut ma = Voice::new(Kind::Mastering);
+        ma.channels = 2;
+        s.event(1);
+        ma.event(1);
+        m.voices.insert(1, s);
+        m.voices.insert(3, ma);
+        let mut out = [0i16; 2];
+        let b = [Buffer { at: out.as_mut_ptr() as usize, size: 4, ty: 0x12, channels: 1 }];
+        unsafe { m.render(2, &b) };
+        // left = ±0.5 × 4 = ±2.0, right 0: the mean ±1.0 → ±32767.
+        assert_eq!(out, [32767, -32767]);
+    }
+
+    /// Repeats play a block again; a type not decoded here still takes its frames (silence).
+    #[test]
+    fn repeats_and_undecoded_types_keep_time() {
+        let pcm: [i16; 2] = [100, 200];
+        let mut v = Voice::new(Kind::Sampler);
+        v.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+        v.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 4, repeats: 1, skip: 0, samples: 2, user: 0 }]);
+        unsafe { v.fill(5) };
+        assert_eq!(v.fifo, [100.0 / 32768.0, 200.0 / 32768.0, 100.0 / 32768.0, 200.0 / 32768.0]);
+        let mut w = Voice::new(Kind::Sampler);
+        w.setup(Format { ty: 0x43, channels: 2, rate: 48_000, config: 0 });
+        w.add_blocks(0x1000, 4, &[Block { at: 0, size: 512, repeats: 0, skip: 0, samples: 960, user: 0 }]);
+        unsafe { w.fill(1000) };
+        assert_eq!((w.fifo.len(), w.decoded_samples, w.blocks.len()), (2 * 960, 960, 0));
+        assert!(w.fifo.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn events_follow_the_library() {
+        let mut v = Voice::new(Kind::Sampler);
+        assert!(v.event(1) && v.play == Play::Playing);
+        assert!(v.event(16) && v.play == Play::Paused);
+        assert!(v.event(32) && v.play == Play::Playing);
+        assert!(v.event(2) && v.play == Play::Stopped);
+        assert!(v.event(8) && v.play == Play::Empty);
+        assert!(!v.event(3));
+    }
+}
