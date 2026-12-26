@@ -8087,9 +8087,11 @@ pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(
 /// The translation of the program at `addr` for `key_spec` (a key spec as
 /// `compute_spec`, `vertex_spec` or `pixel_spec` make it; `gpu::precompile`),
 /// kept where `prepare` looks for it.
-pub(crate) fn translate_for_spec(addr: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+pub(crate) fn translate_for_spec(addr: u64, mut key_spec: Spec) -> Result<Arc<Translated>, String> {
     let (insts, plan, code_hash) = stage_plan(addr, key_spec.user_sgprs, key_spec.user_base)?;
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56 ^ crate::gpu::shaders::plan_mode(code_hash);
+    // (The masks a draw will prepare: else the precompiler makes the old one ahead again.)
+    stored_holes(&mut key_spec, plan_key, &plan);
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -8101,6 +8103,53 @@ pub(crate) fn translate_for_spec(addr: u64, key_spec: Spec) -> Result<Arc<Transl
     let mut spec = key_spec.clone();
     spec.code_base = addr;
     translate_kept(addr, &insts, &plan, plan_key, spec_hash, &spec, key_spec)
+}
+
+/// Adds to `spec` the hole bits earlier starts noted for its plan (`holes::stored`) that fit it
+/// (buffers it reads and doesn't write): a start then prepares from its first draw on the masks
+/// the last ones ended with, whatever order it meets the holes in, and their pipelines are
+/// stored. A bit where this start has no hole costs page-table reads of a buffer that the
+/// binding would serve (the status line counts them).
+fn stored_holes(spec: &mut Spec, plan_key: u64, plan: &Plan) {
+    let add = stored_holes_bits(spec.gpu_res, super::holes::stored(plan_key), plan, super::pagetable::address() != 0);
+    if add != 0 {
+        spec.gpu_res |= add;
+        spec.pt_linear = false;
+        super::holes::note_stored(plan_key, add);
+    }
+}
+
+/// [`stored_holes`]'s bits: those of `stored` that fit the plan and `gpu_res` lacks, none
+/// without the page table.
+fn stored_holes_bits(gpu_res: u64, stored: u64, plan: &Plan, table: bool) -> u64 {
+    if !table {
+        return 0;
+    }
+    stored & super::holes::fitting(plan.resources.iter().map(|r| r.kind == ResKind::Buffer && !r.written && !r.runtime)) & !gpu_res
+}
+
+#[test]
+fn stored_hole_bits_are_taken_only_where_they_fit_the_plan() {
+    let res = |kind, written, runtime| rdna::analysis::Resource {
+        kind,
+        dwords: Vec::new(),
+        written,
+        read: true,
+        formatted: false,
+        atomic: false,
+        table: None,
+        extent: None,
+        layout: rdna::analysis::TableLayout { start: 0, stride: 0, add: 0, count: None },
+        dim: 0,
+        runtime,
+        open: false,
+        picked: false,
+    };
+    let plan = Plan { resources: vec![res(ResKind::Buffer, false, false), res(ResKind::Buffer, true, false), res(ResKind::Image, false, false), res(ResKind::Buffer, false, true), res(ResKind::Buffer, false, false)], ..Plan::default() };
+    assert_eq!(stored_holes_bits(0, 0b11111 | 1 << 51, &plan, true), 0b10001, "a written buffer, an image, a run-time buffer or one the plan hasn't: read as bound");
+    assert_eq!(stored_holes_bits(0b1, 0b10001, &plan, true), 0b10000, "only what the mask lacks");
+    assert_eq!(stored_holes_bits(0, 0b10001, &plan, false), 0, "no page table: none");
+    assert_eq!(stored_holes_bits(0, 0, &plan, true), 0);
 }
 
 /// `translate_for_spec` while the program at `addr` is still the one with `code_hash`.
@@ -9051,6 +9100,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         spec.gpu_res &= !misfit;
         super::holes::misfit(addr, misfit);
     }
+    stored_holes(spec, plan_key, &plan);
     if !plan.flats.is_empty() && VERTEX_WORDS_OF.with(|c| c.get()) != plan_key {
         return Err(VERTEX_WORDS_MISSING.into());
     }

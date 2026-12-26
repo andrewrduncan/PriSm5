@@ -2,7 +2,8 @@
 //! params and commands into the mixer (ngs2_mix.rs: samplers → submixers → mastering → the render
 //! buffers), and voices report their states from it. PCM samplers sound; other waveform types keep
 //! their time in silence until their decoders come. Reverb is dry; filters, envelopes and custom
-//! racks' modules are not implemented (unknown params and commands are logged once each).
+//! racks' modules are not implemented (unknown params and commands are logged once each). A
+//! submixer's UserFx (param 0x20000004) calls the title's own handler on the bus every grain.
 
 use crate::hle::{Registry, stub_log};
 use crate::{reg, sysv};
@@ -73,11 +74,33 @@ static OBJECTS: Mutex<Objects> = Mutex::new(Objects::new());
 /// title's audio and game threads only (never by the graphics threads).
 struct Mix {
     systems: BTreeMap<u64, (Mixer, usize)>,
+    /// Systems with a render under way (it gives NGS2's lock up around UserFx handlers: another
+    /// render of the same system waits until it ends).
+    rendering: std::collections::BTreeSet<u64>,
     racks: BTreeMap<u64, (u64, Kind)>,
     voices: BTreeMap<u64, u64>,
 }
 
-static MIX: Mutex<Mix> = Mutex::new(Mix { systems: BTreeMap::new(), racks: BTreeMap::new(), voices: BTreeMap::new() });
+static MIX: Mutex<Mix> = Mutex::new(Mix { systems: BTreeMap::new(), rendering: std::collections::BTreeSet::new(), racks: BTreeMap::new(), voices: BTreeMap::new() });
+
+thread_local! {
+    /// The system whose render this thread is in a UserFx handler of (0: none).
+    static IN_USER_FX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Renders of a system asked for from inside one of its own UserFx handlers (refused: the
+/// render under way has the system, and waiting for it would hang the thread).
+static REENTERED: AtomicU64 = AtomicU64::new(0);
+
+/// Calls the title's UserFx handler with its context (`ngs2_mix::UserFxCall`): NGS2's lock is
+/// not held (`sceNgs2SystemRender`), so the handler may call NGS2 and take its own locks.
+unsafe fn call_user_fx(handler: u64, ctx: *mut super::ngs2_mix::UserFxContext) -> i32 {
+    // SAFETY: the handler is the title's, set by its param; the context lives through the call.
+    unsafe { crate::hle::support::call_guest(handler, &[ctx as u64]) as i32 }
+}
+
+/// UserFx settings made (a new handler or data; logged for the first ones: which submixer, which handler).
+static USER_FX_SET: AtomicU64 = AtomicU64::new(0);
 
 /// Grains rendered, the time they took (ns), and the longest one.
 static GRAINS: AtomicU64 = AtomicU64::new(0);
@@ -102,8 +125,9 @@ pub fn status() -> String {
     if n == 0 {
         return String::new();
     }
+    let fx: Vec<u64> = super::ngs2_mix::USER_FX_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     format!(
-        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; playing at the last: {} sampler, {} submixer, {} mastering voice(s), {} sampler(s) pitched up (largest step {:.3}); {} block read(s) not mapped{}\n",
+        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; playing at the last: {} sampler, {} submixer, {} mastering voice(s), {} sampler(s) pitched up (largest step {:.3}); {} block read(s) not mapped; UserFx: {} set, {} calls ({:.3} ms each on average, {:.3} ms the longest, {} returned nonzero, {} renders of their own system from inside refused){}\n",
         n,
         GRAIN_NS.load(Ordering::Relaxed) as f64 / n as f64 / 1e6,
         GRAIN_MAX_NS.load(Ordering::Relaxed) as f64 / 1e6,
@@ -113,6 +137,12 @@ pub fn status() -> String {
         PITCHED_UP.load(Ordering::Relaxed),
         f32::from_bits(LARGEST_STEP.load(Ordering::Relaxed) as u32),
         super::ngs2_mix::UNREADABLE.load(Ordering::Relaxed),
+        USER_FX_SET.load(Ordering::Relaxed),
+        fx[0],
+        fx[1] as f64 / fx[0].max(1) as f64 / 1e6,
+        fx[2] as f64 / 1e6,
+        fx[3],
+        REENTERED.load(Ordering::Relaxed),
         if mixing() { "" } else { " (ngs2_mix 0: not mixed, silent)" }
     )
 }
@@ -170,6 +200,7 @@ fn param_size(id: u32) -> Option<u32> {
         0x0000_0006 | 0x1000_0005 | 0x3000_0005 => 12,
         0x1000_0000 => 24,
         0x1000_0001 => 32,
+        0x2000_0004 => 40,
         _ => return None,
     })
 }
@@ -203,8 +234,13 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
             0x0000_0003 if u(0) < ports => v.ports[u(0) as usize].matrix = u(1) as i32,
             0x0000_0004 => {}
             0x0000_0005 if u(0) < ports => {
-                let d = q(1);
-                v.ports[u(0) as usize].dest = (d != 0).then_some(d);
+                let d = (q(1) != 0).then_some(q(1));
+                let port = &mut v.ports[u(0) as usize];
+                if port.dest != d {
+                    // Another destination: no ramp from the volume heard at the last one.
+                    port.heard = f32::NAN;
+                }
+                port.dest = d;
                 v.ports[u(0) as usize].input = u(1);
             }
             0x0000_0006 => {
@@ -234,6 +270,18 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
             }
             0x2000_0000 | 0x3000_0000 if matches!(v.kind, Kind::Submixer | Kind::Mastering) => v.channels = u(0).clamp(1, 8),
             0x3000_0005 if v.kind == Kind::Mastering => v.output_id = u(0),
+            0x2000_0004 if v.kind == Kind::Submixer => {
+                let (handler, data) = (q(0), [q(1), q(2), q(3)]);
+                // The same handler and data set again (a title may set them every frame) stay the
+                // same setting: not first again, and a call under way keeps its result.
+                if !v.user_fx.is_some_and(|f| f.handler == handler && f.data == data) {
+                    let serial = super::ngs2_mix::USER_FX_SERIAL.fetch_add(1, Ordering::Relaxed);
+                    v.user_fx = (handler != 0).then_some(super::ngs2_mix::UserFx { handler, data, first: true, serial });
+                    if USER_FX_SET.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::info!("ngs2: submixer {:#x}: UserFx handler {handler:#x}, data {:#x} {:#x} {:#x}", v.handle, data[0], data[1], data[2]);
+                    }
+                }
+            }
             _ => return false,
         }
         true
@@ -490,17 +538,51 @@ sysv! {
             let w = *infos.add(i * 3 + 2);
             Buffer { at: *infos.add(i * 3) as usize, size: *infos.add(i * 3 + 1) as usize, ty: w as u32, channels: (w >> 32) as u32 }
         }).collect();
+        if IN_USER_FX.with(|f| f.get()) == system {
+            if REENTERED.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("ngs2: system {system:#x} rendered from inside one of its own UserFx handlers: refused");
+            }
+            return ERR_INVALID_SYSTEM_HANDLE;
+        }
         let t = std::time::Instant::now();
-        let mut m = MIX.lock();
+        // The system's render mark: another render of it ends first.
+        let mut m = loop {
+            let mut m = MIX.lock();
+            if !m.systems.contains_key(&system) { return ERR_INVALID_SYSTEM_HANDLE; }
+            if m.rendering.insert(system) { break m; }
+            drop(m);
+            std::thread::yield_now();
+        };
         let Some((mx, grain)) = m.systems.get_mut(&system) else { return ERR_INVALID_SYSTEM_HANDLE };
         let grain = *grain;
         if mixing() {
-            mx.render(grain, &buffers);
+            // UserFx handlers are called with NGS2's lock given up: the title's handler may take a
+            // lock of its own that another thread holds while it waits in an NGS2 call (the
+            // console gives its lock up there too). Their voices are looked up again afterwards.
+            mx.ramp = crate::gpu::tune::ngs2_ramp();
+            mx.user_fx = crate::gpu::tune::ngs2_user_fx().then(|| mx.user_fx.unwrap_or(call_user_fx as super::ngs2_mix::UserFxCall));
+            let mut r = mx.begin(grain, &buffers);
+            loop {
+                let Some((mx, _)) = m.systems.get_mut(&system) else { break };
+                let super::ngs2_mix::Step::UserFx(mut due) = mx.step(&mut r) else { break };
+                let call = mx.user_fx;
+                drop(m);
+                if let Some(call) = call {
+                    IN_USER_FX.with(|f| f.set(system));
+                    super::ngs2_mix::run_user_fx(call, &mut due, r.rate);
+                    IN_USER_FX.with(|f| f.set(0));
+                }
+                m = MIX.lock();
+                if let Some((mx, _)) = m.systems.get_mut(&system) { mx.user_fx_done(due) }
+            }
+            if let Some((mx, _)) = m.systems.get_mut(&system) { mx.finish(&r, &buffers) }
         } else {
             for b in &buffers {
                 if b.at != 0 { std::ptr::write_bytes(b.at as *mut u8, 0, b.size); }
             }
         }
+        m.rendering.remove(&system);
+        let Some((mx, _)) = m.systems.get_mut(&system) else { return 0 };
         PITCHED_UP.store(mx.pitched_up as u64, Ordering::Relaxed);
         LARGEST_STEP.store(mx.largest_step.to_bits() as u64, Ordering::Relaxed);
         for (k, kind) in [Kind::Sampler, Kind::Submixer, Kind::Mastering].into_iter().enumerate() {
@@ -662,6 +744,84 @@ mod tests {
             assert_eq!(sceNgs2VoiceGetStateFlags(sv, &mut flags), 0);
             assert_eq!(flags, 0, "Empty once its block has played");
             assert_eq!(sceNgs2SystemDestroy(sys, std::ptr::null_mut()), 0);
+        }
+    }
+
+    /// A UserFx handler runs with NGS2's lock given up: one that waits for another thread's NGS2
+    /// call (the title's lock held while that thread is in NGS2) finishes, and the render with it;
+    /// the handler gets its user data and the submixer's channels.
+    #[test]
+    fn a_user_fx_handler_may_wait_for_another_threads_ngs2_call() {
+        use std::sync::atomic::AtomicU64;
+        static VOICE: AtomicU64 = AtomicU64::new(0);
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        static DATA: AtomicU64 = AtomicU64::new(0);
+        unsafe fn waits(_: u64, ctx: *mut super::super::ngs2_mix::UserFxContext) -> i32 {
+            let c = unsafe { &*ctx };
+            DATA.store(c.data[0] ^ u64::from(c.num_channels) << 56, Ordering::Relaxed);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let v = VOICE.load(Ordering::Relaxed);
+            std::thread::spawn(move || {
+                let mut flags = 0u32;
+                let r = unsafe { sceNgs2VoiceGetStateFlags(v, &mut flags) };
+                let _ = tx.send((r, flags));
+            });
+            if let Ok((0, _)) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                DONE.fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        }
+        let (mut sys, mut xr, mut mr, mut xv, mut mv) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        unsafe {
+            assert_eq!(sceNgs2SystemCreateWithAllocator(std::ptr::null(), std::ptr::null(), &mut sys), 0);
+            // (Whatever its default.)
+            assert!(crate::gpu::tune::set("ngs2_user_fx", 1));
+            MIX.lock().systems.get_mut(&sys).unwrap().0.user_fx = Some(waits);
+            assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x2000, std::ptr::null(), std::ptr::null(), &mut xr), 0);
+            assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x3000, std::ptr::null(), std::ptr::null(), &mut mr), 0);
+            assert_eq!(sceNgs2RackGetVoiceHandle(xr, 0, &mut xv), 0);
+            assert_eq!(sceNgs2RackGetVoiceHandle(mr, 0, &mut mv), 0);
+            let mut m = param(0x3000_0000, &[2, 0], false);
+            m.extend(param(0x0000_0006, &[1], true));
+            assert_eq!(sceNgs2VoiceControl(mv, m.as_ptr()), 0);
+            let mut x = param(0x2000_0000, &[2, 0], false);
+            x.extend(param(0x2000_0004, &[1, 0, 0x5678, 0x1234, 0, 0, 0, 0], false));
+            x.extend(param(0x0000_0005, &[0, 0, lo(mv), hi(mv)], false));
+            x.extend(param(0x0000_0006, &[1], true));
+            assert_eq!(sceNgs2VoiceControl(xv, x.as_ptr()), 0);
+            VOICE.store(xv, Ordering::Relaxed);
+            let mut b = vec![1.0f32; 2 * 256];
+            let infos = [b.as_mut_ptr() as u64, (b.len() * 4) as u64, 0x18 | 2 << 32];
+            assert_eq!(sceNgs2SystemRender(sys, infos.as_ptr(), 1), 0);
+            assert_eq!(DONE.load(Ordering::Relaxed), 1, "the other thread's call came back while the handler waited");
+            assert_eq!(DATA.load(Ordering::Relaxed), 0x1234_0000_5678 ^ 2 << 56, "user data 0 and two channels");
+            assert!(b.iter().all(|&x| x == 0.0), "a silent bus stays silent");
+            assert_eq!(sceNgs2SystemDestroy(sys, std::ptr::null_mut()), 0);
+        }
+    }
+
+    /// The same UserFx set again is the same setting (not first again, its number kept); other
+    /// data make a new one. A port's new destination forgets the volume heard.
+    #[test]
+    fn a_user_fx_set_again_stays_and_a_new_destination_forgets_the_volume() {
+        let mut v = super::super::ngs2_mix::Voice::new(Kind::Submixer);
+        let fx = |d: u32| param(0x2000_0004, &[1, 0, d, 0, 0, 0, 0, 0], true);
+        unsafe {
+            assert!(apply_param(&mut v, 0x2000_0004, fx(7).as_ptr(), 40));
+            let first = v.user_fx.unwrap();
+            assert!(first.first);
+            v.user_fx.as_mut().unwrap().first = false;
+            assert!(apply_param(&mut v, 0x2000_0004, fx(7).as_ptr(), 40));
+            assert_eq!(v.user_fx.map(|f| (f.first, f.serial)), Some((false, first.serial)), "the same setting");
+            assert!(apply_param(&mut v, 0x2000_0004, fx(8).as_ptr(), 40));
+            assert!(v.user_fx.is_some_and(|f| f.first && f.serial != first.serial), "other data: a new setting");
+            v.ports[0].heard = 0.4;
+            v.ports[0].dest = Some(5);
+            let to = |d: u32| param(0x0000_0005, &[0, 0, d, 0], true);
+            assert!(apply_param(&mut v, 0x0000_0005, to(5).as_ptr(), 24));
+            assert_eq!(v.ports[0].heard, 0.4, "the same destination keeps it");
+            assert!(apply_param(&mut v, 0x0000_0005, to(6).as_ptr(), 24));
+            assert!(v.ports[0].heard.is_nan(), "another destination forgets it");
         }
     }
 

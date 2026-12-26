@@ -64,6 +64,12 @@ const SHARED_BY_HASH: u64 = u64::MAX - 1;
 /// making the pipelines, destroying the binary objects].
 static PB: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+/// Pipelines being compiled from source now, on any thread (`crate::shaderprog`: a compile
+/// on the command processor, which the game waits for, counts too).
+pub fn compiling() -> u64 {
+    SOURCE_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Pipelines made from stored binaries and binaries captured (new) so far: the self-play's
 /// per-step yield (`prepplay`).
 pub fn binary_counts() -> (u64, u64) {

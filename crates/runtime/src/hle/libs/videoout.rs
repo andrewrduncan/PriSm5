@@ -255,6 +255,8 @@ fn vblank_thread() {
     let mut next = Instant::now() + period;
     // The last flip's own time: its tick's on a grid, its place on the limit's line off it.
     let mut last_flip = Instant::now();
+    // When the last frame was shown again (`shaderprog::standstill`).
+    let mut last_again = last_flip;
     let mut last_cap = u64::MAX;
     // On the display's grid: the display's vblank the thread ticks at next (0: at the start)
     // and the display's period as last measured (None: not on that grid).
@@ -383,6 +385,7 @@ fn vblank_thread() {
         }
         let mut show: Option<DisplayBuffer> = None;
         let mut flipped = None;
+        let current: Option<DisplayBuffer>;
         stage(2);
         {
             let mut g = PORT.lock();
@@ -485,6 +488,7 @@ fn vblank_thread() {
                 flipped = Some(p.flips());
                 FLIP_CV.notify_all();
             }
+            current = usize::try_from(p.current).ok().and_then(|i| p.buffers.get(i).copied().flatten());
             if tick {
                 VBLANK_CV.notify_all();
             }
@@ -495,6 +499,26 @@ fn vblank_thread() {
             // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
             // outside the display's lock, which the completion thread needs.)
             crate::gpu::upscale::free_retired();
+        }
+        // No new frame, because one waits for a shader: the last one again, a few times a second,
+        // for the shader progress over it (`shaderprog::standstill`). (Not while another thread has
+        // the images: this one must not wait for a compile. Not with frame generation, which would
+        // take it for a new frame.)
+        #[cfg(unix)]
+        let generating = crate::gpu::framegen::enabled();
+        #[cfg(windows)]
+        let generating = crate::gpu::upscale::framegen::active();
+        if tick
+            && show.is_none()
+            && crate::shaderprog::standstill(now.saturating_duration_since(last_flip))
+            && now.saturating_duration_since(last_again) >= Duration::from_millis(250)
+            && !generating
+            && let Some(b) = current
+            && crate::gpu::images::IMAGES.try_lock().is_some()
+        {
+            last_again = now;
+            stage(3);
+            present_buffer(&b);
         }
         if let Some(b) = show {
             let present_mark = crate::gpu::timeline::mark();
@@ -727,6 +751,18 @@ sysv! {
     /// status into the title's block (Ghost of Yotei reads words up to 0x36 and takes "2" at 4
     /// and bit 4 at 0x10 as variable refresh in use). Presentation runs at a fixed rate: all
     /// zero, no variable refresh.
+    /// libSceVideoOutVrrStatus export LibwuIonIBw (name not known): a setter, called as
+    /// (object, value, 0) in a row of such calls on one object made by the title just after
+    /// opening the port, its result not read. Presentation is at
+    /// a fixed rate here, so there is nothing to set: 0 (what the console returns isn't known), and the first call is logged with its
+    /// arguments so that a title that does read the result shows what it asked for.
+    fn videoout_vrr_status_set(obj: u64, value: u64, extra: u64) -> i32 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("videoout: VrrStatus LibwuIonIBw({obj:#x}, {value:#x}, {extra:#x}) accepted: fixed-rate presentation, nothing to set (logged once)");
+        }
+        0
+    }
     fn videoout_vrr_status_get(h: i32, st: *mut u8) -> i32 {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
@@ -879,6 +915,7 @@ unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64
 pub fn register(r: &mut Registry) {
     r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
     r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
+    r.func_nid("libSceVideoOutVrrStatus", "LibwuIonIBw", "VideoOutVrrStatus LibwuIonIBw", videoout_vrr_status_set as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
         sceVideoOutSetGlobalBlendSpace,
         sceVideoOutAllowOutputResolutionWqhdDetection,
@@ -1417,5 +1454,16 @@ mod output_call_tests {
         super::register(&mut r);
         assert!(r.lookup("libSceVideoOut", "w7Ipp9Xl7hg").is_some());
         assert!(r.lookup("libSceVideoOutVrrStatus", "gWT7X8H0bYs").is_some());
+    }
+
+    /// The variable-refresh setter is served (a title exits at its first frame without it) and
+    /// accepts any value: presentation is at a fixed rate.
+    #[test]
+    fn vrr_status_setter_is_served_and_accepts() {
+        let mut r = crate::hle::Registry::default();
+        super::register(&mut r);
+        assert!(r.lookup("libSceVideoOutVrrStatus", "LibwuIonIBw").is_some());
+        assert_eq!(unsafe { super::videoout_vrr_status_set(0x1000, 1, 0) }, 0);
+        assert_eq!(unsafe { super::videoout_vrr_status_set(0x1000, 0, 0) }, 0);
     }
 }

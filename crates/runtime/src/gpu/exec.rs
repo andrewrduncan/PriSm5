@@ -6212,6 +6212,13 @@ static ASYNC_QUEUED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_FAILED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_WORKERS: AtomicU64 = AtomicU64::new(0);
 pub static ASYNC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The particle programs' background compiles for the shader progress (`crate::shaderprog`):
+/// (jobs queued, pipelines made or failed, dispatches left out meanwhile).
+pub fn async_particles_work() -> (usize, u64, u64) {
+    let s = |i: usize| ASYNC_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    (ASYNC_JOBS.lock().len(), s(1) + s(3), s(0))
+}
+
 /// The error of a dispatch left out while its pipeline compiles.
 pub(super) const ASYNC_PENDING: &str = "a program's pipeline compiles in the background (its dispatches are left out until then)";
 
@@ -13243,6 +13250,9 @@ mod span_lookup_tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_table_over_4_gib_with_a_hole_is_read() {
         use crate::mem::{MEM, PAGE, VmaKind};
+        // (Pages the card's work reads are write-protected: the program's handler takes the test's stores.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
@@ -13411,6 +13421,9 @@ mod span_lookup_tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_buffer_past_a_hole_is_in_place_for_the_first_command_after_a_remap() {
         use crate::mem::{MEM, PAGE, VmaKind};
+        // (Pages the card's work reads are write-protected: the program's handler takes the test's stores.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
@@ -30687,6 +30700,7 @@ impl Exec {
                                 // program reads it through the page table from its next
                                 // preparation on, `holes`.)
                                 if read_only && end > base && i < 64 && !super::holes::known(p.addr, p.code_hash, i)
+                                    && found.tr.spec.gpu_res & (1 << i) == 0
                                     && matches!(res_i, Resolved::Buffer(_))
                                     && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
                                     && super::pagetable::address() != 0
@@ -30696,6 +30710,9 @@ impl Exec {
                                     // translation then loads the table's address itself. Keeping
                                     // those bound up to the hole left people missing, joint-n2.)
                                     super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
+                                    // (And for the next starts, by plan: no address, `holes::keep`.)
+                                    let ts = &found.tr.spec;
+                                    super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, i);
                                 }
                                 if end > base {
                                     size = end - base;
