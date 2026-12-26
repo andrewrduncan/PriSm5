@@ -19,6 +19,86 @@ pub fn bytes() -> u64 {
 /// What a card maps by one entry where addresses and memory agree within it.
 const LARGE_PAGE: u64 = 2 << 20;
 
+/// Unbound address space behind the block's sparse buffer (MAIN 2026-12-26): a read that runs past
+/// the block's end reads zeros there, as an unbound page of a sparse buffer gives, instead of
+/// faulting in whatever lies behind it and losing the device. Two such faults in one day, 179 MiB
+/// and 4.0 GiB behind the page table, each took the card (and other programs' work) with it. Only
+/// address space: no memory is bound there, ever. `DS_BLOCK_GUARD=0`: none.
+pub const GUARD: u64 = 8 << 30;
+
+/// The guard band's size this session (`GUARD`, or 0 with `DS_BLOCK_GUARD=0`).
+pub fn guard() -> u64 {
+    static G: OnceLock<u64> = OnceLock::new();
+    *G.get_or_init(|| if std::env::var("DS_BLOCK_GUARD").ok().as_deref() == Some("0") { 0 } else { GUARD })
+}
+
+/// What lies at byte `off` of the block, `block_zero()` and up (behind the mirror), for a device
+/// fault's report: the zero page, the table's entry and the guest page it is for, the feedback
+/// words, the directory's entry and its guest block, the session's slots (`slots`: first place
+/// and count), and past the block's end (`end`, its sparse buffer's size without the guard band)
+/// how far, in the guard band (`guard` bytes) or past it, with the guest addresses an entry
+/// read there would have been for: an offset computed for the table that ran past it.
+pub fn place_of(off: u64, slots: Option<(u64, u32)>, end: u64, guard: u64) -> String {
+    use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_FEEDBACK, PT_PAGE_SHIFT};
+    let (zero, table) = (block_zero(), block_table());
+    // (Taken as an entry of the table, and of the directory.)
+    let as_entry = |o: u64| {
+        let t = o.wrapping_sub(table);
+        format!("as the table's entry it is guest page {:#x}, as the directory's guest block {:#x}", PT_BASE.wrapping_add((t / 8) << PT_PAGE_SHIFT), (t.wrapping_sub(PT_DIR) / 8) << PT_DIR_SHIFT)
+    };
+    if off < zero {
+        return format!("in the mirror +{off:#x}");
+    }
+    if off < table {
+        return format!("in the zero page's place +{:#x}", off - zero);
+    }
+    let t = off - table;
+    if t < PT_FEEDBACK {
+        return format!("in the guest page table: the entry of guest page {:#x}", PT_BASE + ((t / 8) << PT_PAGE_SHIFT));
+    }
+    if t < PT_DIR {
+        return format!("in the guest page table's feedback words +{:#x}", t - PT_FEEDBACK);
+    }
+    if t < TABLE_BYTES {
+        return format!("in the guest page table's directory: the entry of guest block {:#x}", ((t - PT_DIR) / 8) << PT_DIR_SHIFT);
+    }
+    if let Some((place, n)) = slots {
+        let slot = 1u64 << resident::SLOT_SHIFT;
+        if off >= place && off < place + n as u64 * slot {
+            return format!("in slot {} +{:#x}", (off - place) / slot, (off - place) % slot);
+        }
+    }
+    if off < end {
+        return format!("behind the guest page table, +{:#x} past its end, before the block's end", t - TABLE_BYTES);
+    }
+    let past = off - end;
+    let band = if past < guard { "in its guard band" } else { "PAST its guard band" };
+    format!("{past:#x} past the block's end ({:#x} past the guest page table's), {band}; {}", t - TABLE_BYTES, as_entry(off))
+}
+
+#[cfg(test)]
+#[test]
+fn a_place_in_the_block_is_named_by_its_part() {
+    use rdna::translate::{PT_BASE, PT_DIR, PT_FEEDBACK};
+    let (z, t) = (block_zero(), block_table());
+    let end = bytes();
+    assert_eq!(place_of(0x1000, None, end, GUARD), "in the mirror +0x1000");
+    assert_eq!(place_of(z + 8, None, end, GUARD), "in the zero page's place +0x8");
+    assert_eq!(place_of(t + 3 * 8, None, end, GUARD), format!("in the guest page table: the entry of guest page {:#x}", PT_BASE + 0x3000));
+    assert_eq!(place_of(t + PT_FEEDBACK + 16, None, end, GUARD), "in the guest page table's feedback words +0x10");
+    assert_eq!(place_of(t + PT_DIR + 2 * 8, None, end, GUARD), "in the guest page table's directory: the entry of guest block 0x400000");
+    let slot = 1u64 << resident::SLOT_SHIFT;
+    let place = end.next_multiple_of(slot);
+    assert_eq!(place_of(place + slot + 4, Some((place, 4)), place + 4 * slot, GUARD), "in slot 1 +0x4");
+    // Yōtei's fault of 2026-12-26 (offset from the mirror 0x15_1821_4000 in the 84 GiB block):
+    // past the end, inside the guard band, named with the entries it would have been read as.
+    let off = t + 0x1801_4000;
+    let s = place_of(off, None, end, GUARD);
+    assert!(s.starts_with(&format!("{:#x} past the block's end", off - end)) && s.contains("in its guard band") && s.contains("as the table's entry it is guest page"), "{s}");
+    assert!(place_of(end + GUARD, None, end, GUARD).contains("PAST its guard band"));
+    assert!(place_of(end, None, end, 0).contains("PAST its guard band"), "no guard band");
+}
+
 /// Where the zero page and the table are.
 pub struct Tail {
     pub buf: hal::Buffer,

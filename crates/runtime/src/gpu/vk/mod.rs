@@ -3266,25 +3266,33 @@ pub fn note_gpu_freed(buf: vk::Buffer) {
 fn describe_address(a: u64) -> String {
     let g = GPU_RANGES.lock();
     let now = crate::log::elapsed_ms();
-    let mut hits: Vec<String> = g
+    // (The owners of the address, newest first: the driver gives freed addresses out again, and
+    // the last owner is the one a stale address most likely came from. Two faults of 2026-12-26
+    // listed twelve owners each, oldest first, the newest freed 4 s before the report.)
+    let mut owners: Vec<(u8, f64, String)> = g
         .iter()
         .filter(|r| r.va <= a && a < r.va + r.size)
         .map(|r| {
-            let state = match (r.dropped_ms, r.freed_ms) {
-                (_, Some(f)) => format!("FREED {:.0} ms before the report", now - f),
-                (Some(d), None) => format!("dropped {:.0} ms before the report, not freed", now - d),
-                (None, None) => "live".into(),
+            let (rank, age, state) = match (r.dropped_ms, r.freed_ms) {
+                (_, Some(f)) => (2, now - f, format!("FREED {:.0} ms before the report", now - f)),
+                (Some(d), None) => (1, now - d, format!("dropped {:.0} ms before the report, not freed", now - d)),
+                (None, None) => (0, 0.0, "live".into()),
             };
-            format!("{} +{:#x} ({state})", r.what, a - r.va)
+            (rank, age, format!("{} +{:#x} ({state})", r.what, a - r.va))
         })
         .collect();
+    owners.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+    let many = owners.len() > 1;
+    let mut hits: Vec<String> = owners.into_iter().enumerate().map(|(i, (_, _, s))| if i == 0 && many { format!("the newest: {s}") } else { s }).collect();
     // Front end 2's mirror (a sparse buffer over the guest span; GPU-resolved reads go there at
-    // guest offsets): the guest address it stands for.
+    // guest offsets): the guest address it stands for. Behind it the zero page, the table, the
+    // slots and the guard band, each named (`block::place_of`), also an address past them all
+    // (within 64 GiB: a table offset that ran past the table).
     let m = crate::gpu::resident::mirror_address();
     if m != 0 && m <= a && a < m + rdna::translate::block_zero() {
         hits.push(format!("in front end 2's mirror at guest {:#x}", crate::gpu::resident::guest_at(a - m)));
-    } else if m != 0 && m <= a && a < m + crate::gpu::block::bytes() {
-        hits.push(format!("behind the mirror, in the {}", if a - m < rdna::translate::block_table() { "zero page's place" } else { "guest page table" }));
+    } else if m != 0 && m <= a && a - m < crate::gpu::block::bytes() + crate::gpu::block::GUARD + (64 << 30) {
+        hits.push(crate::gpu::resident::block_place(a - m).map_or_else(|| "behind the mirror".into(), |p| format!("behind the mirror (block +{:#x}): {p}", a - m)));
     }
     if hits.is_empty() {
         // The nearest noted ranges below and above.

@@ -271,6 +271,7 @@ impl Leaves {
     /// (their direct memory; other memory there is met again when it is imported anew).
     fn room(&mut self) -> bool {
         let (size, usage) = (POOL_LEAVES * LEAF * 8 + PAST, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC);
+        let had = self.pools.len();
         let made = self.grow(std::time::Instant::now(), |host| {
             if host {
                 hal::host_buffer(size, usage).map(|(b, _mem, _)| (b, hal::buffer_address(b)))
@@ -278,6 +279,10 @@ impl Leaves {
                 hal::device_buffer_addressed(size, usage).map(|(b, _mem, va)| (b, va))
             }
         });
+        // (Named in a device fault's report, `vk::describe_address`.)
+        for (k, &(b, va)) in self.pools.iter().enumerate().skip(had) {
+            hal::note_gpu_range(b, va, size, || format!("guest page table leaves, pool {k}"));
+        }
         if made && !self.short.is_empty() {
             let list: Vec<(u64, u64)> = std::mem::take(&mut self.short).into_iter().map(|b| (b << PT_DIR_SHIFT, (b + 1) << PT_DIR_SHIFT)).collect();
             super::dmempool::late(&list);
@@ -617,6 +622,79 @@ const KNOWN_ON: u64 = 3;
 /// submitter alone; address space for the whole table, memory for the pages mapped).
 static ENTRIES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// The leaves' entries as of the last update recorded, by `Run::buf` (the leaves' buffer k + 1): the
+/// CPU's copy, for `leading_into` (the GPU's own copy is read only by `audit_outside`).
+static LEAF_COPY: Mutex<std::collections::BTreeMap<u32, Vec<u64>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Entries found at an import's free still leading into it ([frees with such entries, entries]):
+/// a card that reads one afterwards loses the device (a GPUVM fault in freed memory, MAIN
+/// 2026-12-26, two such in one day, 16 s after the free).
+pub static STALE_AT_FREE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The pages of guest [guest, end) whose entries, as last recorded for the GPU, lead into device
+/// range [va, va + len), and no update queued since gives them another: (page, entry), the first 8,
+/// and how many. For an import's free: nothing may lead there once no batch can use it. (A page
+/// whose window is listed at that address keeps it: a piece of the same memory, `window_of`.)
+pub fn leading_into(guest: u64, end: u64, va: u64, len: u64) -> (Vec<(u64, u64)>, u64) {
+    let (mut first, mut n) = (Vec::new(), 0u64);
+    if !made() || va == 0 || len == 0 {
+        return (first, n);
+    }
+    // (Candidates first, under the copies' locks; the queue only asked about them: it may hold
+    // millions of runs while a title loads.)
+    let mut cand: Vec<(u64, u64, u32, u64)> = Vec::new();
+    let entries = ENTRIES.lock();
+    let (of, copy) = (LEAVES.lock().of.clone(), LEAF_COPY.lock());
+    let mut a = guest & !(PAGE - 1);
+    while a < end {
+        let (e, buf, at) = if (PT_BASE..PT_END).contains(&a) {
+            let k = (a - PT_BASE) >> PT_PAGE_SHIFT;
+            (entries.get(k as usize).copied().unwrap_or(0) & !PT_FLAGS, 0, k)
+        } else if let Some(&leaf) = of.get(&(a >> PT_DIR_SHIFT)) {
+            let (buf, k) = ((leaf / POOL_LEAVES) as u32 + 1, leaf % POOL_LEAVES * LEAF + (a >> PT_PAGE_SHIFT) % LEAF);
+            (copy.get(&buf).and_then(|v| v.get(k as usize)).copied().unwrap_or(0), buf, k)
+        } else {
+            (0, 0, 0)
+        };
+        if e >= va && e < va + len {
+            cand.push((a, e, buf, at));
+        }
+        a += PAGE;
+    }
+    drop((entries, copy));
+    if cand.is_empty() {
+        return (first, n);
+    }
+    // (The import list asked before the queue's lock: elsewhere the list's lock is taken first.)
+    cand.retain(|&(a, e, _, _)| !super::exec::window_of(a).is_some_and(|(s, _, w)| w + (a - s) == e));
+    let queued = PENDING.lock();
+    for (a, e, buf, at) in cand {
+        if queued.iter().any(|r| r.buf == buf && (r.first..r.first + r.n).contains(&at)) {
+            continue;
+        }
+        n += 1;
+        if first.len() < 8 {
+            first.push((a, e));
+        }
+    }
+    (first, n)
+}
+
+/// `leading_into` at the free of the import of guest [guest, end) at device [va, va + len):
+/// counted, and the first ones said.
+pub fn check_at_free(guest: u64, end: u64, va: u64, len: u64) {
+    let (first, n) = leading_into(guest, end, va, len);
+    if n == 0 {
+        return;
+    }
+    let frees = STALE_AT_FREE[0].fetch_add(1, Ordering::Relaxed);
+    STALE_AT_FREE[1].fetch_add(n, Ordering::Relaxed);
+    if frees < 20 {
+        let list: Vec<String> = first.iter().map(|(a, e)| format!("{a:#x} -> {e:#x}")).collect();
+        crate::warn!("gpu: guest page table: at the free of import {guest:#x}..{end:#x} (device {va:#x}+{len:#x}) {n} entries still lead into it: {}", list.join(", "));
+    }
+}
+
 /// Applies one queued update to `entries`, those of the pages from `first` on.
 fn apply(entries: &mut [u64], first: u64, dev: u64) {
     for (k, x) in entries.iter_mut().enumerate() {
@@ -908,10 +986,23 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
             whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: t.at + a * 8, size: (b - a) * 8 });
             at += b - a;
         }
+        let mut copy = LEAF_COPY.lock();
         for &Run { buf, first, n, dev } in &others {
-            // (The directory, or a leaf: no flags, so no copy of them is kept.)
+            // (The directory, or a leaf: no flags. The leaves' entries are kept on the CPU too,
+            // `LEAF_COPY`, for the check at an import's free.)
+            let mut kept = (buf > 0).then(|| {
+                let v = copy.entry(buf).or_default();
+                if v.len() < (first + n) as usize {
+                    v.resize((POOL_LEAVES * LEAF) as usize, 0);
+                }
+                v
+            });
             for k in 0..n {
-                words.add((at + k) as usize).write(if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS });
+                let e = if dev == 0 { 0 } else { (dev + k * PAGE) & !PT_FLAGS };
+                words.add((at + k) as usize).write(e);
+                if let Some(v) = kept.as_mut() {
+                    v[(first + k) as usize] = e;
+                }
             }
             regions.push((buf, hal::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 }));
             at += n;
@@ -1353,7 +1444,11 @@ pub fn status() -> String {
     } else {
         String::new()
     };
-    format!(
+    let stale = match STALE_AT_FREE[0].load(Ordering::Relaxed) {
+        0 => String::new(),
+        f => format!("; AT AN IMPORT'S FREE STILL LEADING INTO IT: {} entries at {f} frees", STALE_AT_FREE[1].load(Ordering::Relaxed)),
+    };
+    let line = format!(
         "    guest page table: {} pages mapped, {} cleared, {} update submissions ({} KiB; {} staging buffers made), windows imported again right after a drop {} ({} ms), kept in pieces {} ({} MiB kept, {} MiB of changed pages imported again; pieces joined again once settled {}, {} MiB), left to their next use for being cold {}; imports dropped for being cold while the host heap ran short {} ({} MiB, {} passes), for being unused (DS_IMPORT_TRIM) {} ({} MiB, {} passes); shader reads through unmapped pages {n} (last {last:#x}{why}), {paged} MiB imported for them; reads of an entry left alive past their wait {left}; programs read {} regions of 256 KiB; entries into the mirror: {} updates ({} more found nothing changed), {} runs, {} pages, {} ms; checks first: {} takes, {} pages, {} ms (by thread: {}; pages valid {}, placed for GPU writes {}, GPU-written {}, neither {}; found written by the CPU {} in {} takes; left to another thread's check {} pages, all of them in {} calls, {} ms waiting for it)\n",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
@@ -1393,7 +1488,8 @@ pub fn status() -> String {
         super::fe2::SHARED_CHECKS[0].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[1].load(Ordering::Relaxed),
         super::fe2::SHARED_CHECKS[2].load(Ordering::Relaxed) / 1000
-    )
+    );
+    line + &stale
 }
 
 #[cfg(test)]
