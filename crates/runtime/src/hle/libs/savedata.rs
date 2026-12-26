@@ -127,13 +127,52 @@ fn is_mounted(mounts: &[Option<Mounted>; 16], path: &Path) -> bool {
     mounts.iter().flatten().any(|m| m.dir == path)
 }
 
-/// Unmounts slot `i`, discarding uncommitted writes.
-fn unmount_slot(mounts: &mut [Option<Mounted>; 16], i: usize, mp: &str) -> bool {
+/// Staging copies (`sceSaveDataPrepare`) a write into failed: never published.
+static FAILED_STAGING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A write or truncation of guest file `path` failed: where it lies in a mount's staging copy, that
+/// transaction keeps its old save (`unmount_slot`).
+pub fn note_failed_write(path: &str) {
+    let Some(rest) = path.strip_prefix("/savedata") else { return };
+    let Some(i) = rest.split('/').next().and_then(|n| n.parse::<usize>().ok()) else { return };
+    let mounts = MOUNTS.lock();
+    if let Some(Some(Mounted { staging: Some((staging, resource)), dir, .. })) = mounts.get(i) {
+        crate::warn!("savedata: a write to '{path}' failed: the transaction of '{}' (resource {resource}) will not be published", dir_label(dir));
+        FAILED_STAGING.lock().push(staging.clone());
+    }
+}
+
+/// sceSaveDataUmount2's modes: the save backed up as it is unmounted (BACKUP, BACKUP_FORCE), or a
+/// prepared transaction's writes dropped (INVALIDATE).
+const UMOUNT_BACKUP: u32 = 1 << 16;
+const UMOUNT_BACKUP_FORCE: u32 = 1;
+const UMOUNT_INVALIDATE: u32 = 2;
+
+/// Unmounts slot `i`. A prepared transaction (`sceSaveDataPrepare`) still open there is published
+/// as a commit would (`publish`: an unmount without INVALIDATE: titles finish a transaction so,
+/// Mount3 + Prepare + writes + Umount2 with no Commit call), else its writes are dropped. One never
+/// unmounted (a crash, a quit mid-write) never lands (`recover`).
+fn unmount_slot(mounts: &mut [Option<Mounted>; 16], i: usize, mp: &str, publish: bool) -> bool {
     let Some(m) = mounts[i].take() else { return false };
     crate::hle::kernel::fs::unmount(mp);
     if let Some((staging, resource)) = m.staging {
-        let _ = std::fs::remove_dir_all(&staging);
-        crate::info!("savedata: {mp} unmounted without commit: staged writes of '{}' (resource {resource}) discarded", dir_label(&m.dir));
+        let failed = {
+            let mut f = FAILED_STAGING.lock();
+            let had = f.contains(&staging);
+            f.retain(|p| p != &staging);
+            had
+        };
+        if failed {
+            let _ = std::fs::remove_dir_all(&staging);
+            crate::warn!("savedata: {mp} unmounted: staged writes of '{}' (resource {resource}) dropped, one of them failed; the old save stays", dir_label(&m.dir));
+        } else if !publish {
+            let _ = std::fs::remove_dir_all(&staging);
+            crate::info!("savedata: {mp} unmounted with INVALIDATE: staged writes of '{}' (resource {resource}) dropped", dir_label(&m.dir));
+        } else if let Err(e) = commit_dir(&staging, &m.dir) {
+            crate::error!("savedata: {mp} unmounted: publishing the staged writes of '{}' (resource {resource}) failed: {e}", dir_label(&m.dir));
+        } else {
+            crate::info!("savedata: {mp} unmounted: staged writes of '{}' (resource {resource}) published", dir_label(&m.dir));
+        }
     }
     true
 }
@@ -629,7 +668,7 @@ sysv! {
     }
     fn sceSaveDataUmount(mp: *const u8) -> i32 {
         let Some(i) = mount_point_index(mp) else { return ERR_PARAMETER };
-        if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp)) { return ERR_NOT_MOUNTED; }
+        if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp), true) { return ERR_NOT_MOUNTED; }
         0
     }
     fn sceSaveDataDirNameSearch(cond: *const u8, result: *mut u8) -> i32 {
@@ -905,10 +944,13 @@ sysv! {
         if mp.is_null() { return ERR_PARAMETER; }
         let Some(i) = mount_point_index(mp) else { return ERR_NOT_FOUND };
         let dir = MOUNTS.lock()[i].as_ref().map(|m| m.dir.clone());
-        if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp)) { return ERR_NOT_FOUND; }
+        if mode & !(UMOUNT_BACKUP | UMOUNT_BACKUP_FORCE | UMOUNT_INVALIDATE) != 0 {
+            crate::warn!("sceSaveDataUmount2 {}: unknown mode bits {mode:#x} (unmounted as without them)", cstr(mp));
+        }
+        if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp), mode & UMOUNT_INVALIDATE == 0) { return ERR_NOT_FOUND; }
         crate::debug!("sceSaveDataUmount2 {} mode {mode:#x}", cstr(mp));
-        // UMOUNT_MODE_BACKUP (1 << 16): the save backed up as it is unmounted, an event at the end.
-        if mode & (1 << 16) != 0 {
+        // BACKUP / BACKUP_FORCE: the save backed up as it is unmounted, an event at the end.
+        if mode & (UMOUNT_BACKUP | UMOUNT_BACKUP_FORCE) != 0 {
             let r = dir.map_or(ERR_INTERNAL, |d| system_backup(&d));
             queue_event(EVENT_UMOUNT_BACKUP_END, r, 0, std::ptr::null(), std::ptr::null());
         }
@@ -1737,6 +1779,43 @@ mod tests {
         recover(&dir);
         assert_eq!(std::fs::read_to_string(dir.join("USR-DATA")).unwrap(), "newer");
         assert!(!staging.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A prepared transaction lands when its mount is unmounted without INVALIDATE and not with it.
+    #[test]
+    fn unmount_publishes_a_prepared_transaction_unless_invalidated() {
+        let base = std::env::temp_dir().join(format!("dsport-savedata-umount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("save");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("progress"), "old").unwrap();
+        for (publish, want) in [(true, "new"), (false, "new")] {
+            let staging = staging_path(&dir);
+            copy_dir(&dir, &staging).unwrap();
+            std::fs::write(staging.join("progress"), if publish { "new" } else { "dropped" }).unwrap();
+            let mut mounts: [Option<Mounted>; 16] = Default::default();
+            mounts[3] = Some(Mounted { dir: dir.clone(), writable: false, staging: Some((staging.clone(), 5)) });
+            assert!(unmount_slot(&mut mounts, 3, "/savedata3", publish));
+            assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), want, "publish {publish}");
+            assert!(!staging.exists() && mounts[3].is_none());
+        }
+        // One of its writes failed: the old save stays.
+        let staging = staging_path(&dir);
+        copy_dir(&dir, &staging).unwrap();
+        std::fs::write(staging.join("progress"), "half").unwrap();
+        FAILED_STAGING.lock().push(staging.clone());
+        let mut mounts: [Option<Mounted>; 16] = Default::default();
+        mounts[2] = Some(Mounted { dir: dir.clone(), writable: false, staging: Some((staging.clone(), 6)) });
+        assert!(unmount_slot(&mut mounts, 2, "/savedata2", true));
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "new");
+        assert!(!staging.exists() && FAILED_STAGING.lock().is_empty());
+        // Without a transaction an unmount changes nothing.
+        let mut mounts: [Option<Mounted>; 16] = Default::default();
+        mounts[0] = Some(Mounted { dir: dir.clone(), writable: true, staging: None });
+        assert!(unmount_slot(&mut mounts, 0, "/savedata0", true));
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "new");
+        assert!(!unmount_slot(&mut mounts, 0, "/savedata0", true), "nothing mounted there any more");
         let _ = std::fs::remove_dir_all(&base);
     }
 
