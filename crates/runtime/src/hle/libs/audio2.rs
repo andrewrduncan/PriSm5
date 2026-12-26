@@ -614,7 +614,8 @@ unsafe fn add_field(p: &Port, n: usize, field: &mut [Vec<f32>]) {
 /// Headphones: an 8-channel bed port's speakers (the title's L R C LFE Ls Rs Lb Rb) added to
 /// the context's field as plane waves from their places in the 7.1 layout the title mixes for
 /// (L and R at +-30 degrees, C ahead, the sides at +-90, the backs at +-150; LFE left out, as in
-/// the stereo fold-down), so the head model renders them as virtual speakers: each reaches both
+/// the stereo fold-down, or ahead like C with `tune lfe_fold`), so the head model renders them as
+/// virtual speakers: each reaches both
 /// ears with the head's level, shadow and delay (a console renders its bed so for headphones).
 /// The stereo fold-down put the surrounds hard into one ear each. Returns whether it did.
 unsafe fn add_bed_field(p: &Port, n: usize, field: &mut [Vec<f32>]) -> bool {
@@ -637,8 +638,12 @@ unsafe fn add_bed_field(p: &Port, n: usize, field: &mut [Vec<f32>]) -> bool {
             f.resize(n, 0.0);
         }
     }
+    let lfe = crate::gpu::tune::lfe_fold();
     for i in 0..n {
-        for c in [0usize, 1, 2, 4, 5, 6, 7] {
+        for c in [0usize, 1, 2, 3, 4, 5, 6, 7] {
+            if c == 3 && !lfe {
+                continue;
+            }
             let x = unsafe { if float { *((p.latched as *const f32).add(i * ch + c)) } else { *((p.latched as *const i16).add(i * ch + c)) as f32 / 32768.0 } } * p.gains[c];
             if x == 0.0 {
                 continue;
@@ -811,15 +816,16 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
             }
             _ => {
                 // Front left/right; in stereo the other channels (center, surrounds) fold down
-                // (LFE left out).
+                // (LFE left out, or at -3 dB into both like the centre with `tune lfe_fold`).
                 let mut l = sample(base) * p.gains[0];
                 let mut r = sample(base + 1) * p.gains[1];
                 if ch >= 8 {
                     let c = sample(base + 2) * p.gains[2] * 0.7071;
                     let (sl, sr) = (sample(base + 4) * p.gains[4], sample(base + 5) * p.gains[5]);
                     let (bl, br) = (sample(base + 6) * p.gains[6], sample(base + 7) * p.gains[7]);
-                    l += c + 0.7071 * (sl + bl);
-                    r += c + 0.7071 * (sr + br);
+                    let lfe = if crate::gpu::tune::lfe_fold() { sample(base + 3) * p.gains[3] * 0.7071 } else { 0.0 };
+                    l += c + lfe + 0.7071 * (sl + bl);
+                    r += c + lfe + 0.7071 * (sr + br);
                 }
                 o[0] += l;
                 o[1] += r;
@@ -1249,6 +1255,32 @@ mod port_tests {
         assert_eq!(p.latched, 0);
         assert_eq!(port(0x881, 256).grain_bytes(), 256 * 8 * 2);
         assert_eq!(port(0x880, 512).grain_bytes(), 512 * 8 * 4);
+    }
+
+    /// An 8-channel bed holding only LFE (#57): silent in stereo by default, at -3 dB into both
+    /// sides with `tune lfe_fold`; 5.1 has it in its LFE channel either way.
+    #[test]
+    fn a_beds_lfe_reaches_stereo_only_with_the_fold() {
+        let n = 4;
+        let mut bed = vec![0f32; n * 8];
+        for i in 0..n {
+            bed[i * 8 + 3] = 0.5;
+        }
+        let mut p = port(0x800, n);
+        p.latched = bed.as_ptr() as u64;
+        let mix = |och: usize| {
+            let mut out = vec![0f32; n * och];
+            unsafe { mix_port_body(&p, n, &mut out, och) };
+            out
+        };
+        assert!(crate::gpu::tune::set("lfe_fold", 0));
+        assert!(mix(2).iter().all(|&v| v == 0.0), "LFE in stereo without the fold");
+        assert_eq!(mix(6)[3], 0.5);
+        assert!(crate::gpu::tune::set("lfe_fold", 1));
+        let s = mix(2);
+        assert!((s[0] - 0.5 * 0.7071).abs() < 1e-6 && (s[1] - 0.5 * 0.7071).abs() < 1e-6, "{s:?}");
+        assert_eq!(mix(6)[3], 0.5);
+        assert!(crate::gpu::tune::set("lfe_fold", 0));
     }
 }
 

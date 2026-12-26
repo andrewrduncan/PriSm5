@@ -337,7 +337,7 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lfe_fold", env: "DS_LFE_FOLD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fuse_in_place", env: "DS_FUSE_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
@@ -1053,7 +1053,16 @@ pub mod tune {
         get(FUSE_IN_PLACE) != 0
     }
 
+    /// `DS_LFE_FOLD=1` (live, default 0): an 8-channel bed port's LFE channel reaches stereo
+    /// speakers and headphones at -3 dB into both sides, like the centre (`audio2`); 0 leaves it
+    /// out there, as before. A title that puts its low effects on the bed alone (#57) otherwise
+    /// loses them in stereo. 5.1 and 7.1 have the LFE channel either way.
+    pub fn lfe_fold() -> bool {
+        get(LFE_FOLD) != 0
+    }
+
     const STENCIL_FEED: usize = 283;
+    const LFE_FOLD: usize = 284;
     const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
@@ -1751,6 +1760,7 @@ pub mod tune {
         assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");
         assert_eq!(ALL[NGS2_RAMP].name, "ngs2_ramp");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
+        assert_eq!(ALL[LFE_FOLD].name, "lfe_fold");
         assert_eq!(ALL[FUSE_IN_PLACE].name, "fuse_in_place");
         assert_eq!(ALL[FUSE_IN_PLACE].default, 1);
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
