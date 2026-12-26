@@ -4480,11 +4480,17 @@ pub struct Stamps {
     drawn: std::sync::atomic::AtomicU64,
     /// One past the last frame it was cleared or copied into whole (0: never).
     filled: std::sync::atomic::AtomicU64,
+    /// `WRITE_ORDER` at its last write noted here (a draw, a storage binding, a clear or whole
+    /// copy; 0: never): which of two images was written last within one frame (`order`).
+    order: std::sync::atomic::AtomicU64,
 }
+
+/// The order of the writes `UseStamp` notes, across all images: one more at each.
+static WRITE_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl UseStamp {
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), filled: std::sync::atomic::AtomicU64::new(0), order: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -4504,6 +4510,7 @@ impl UseStamp {
     /// True when it was not drawn in this frame or the one before (`drawn_again`).
     #[inline]
     pub fn stamp_drawn(&self, frame: u64) -> bool {
+        self.note_order();
         let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
         let last = v >> 16;
         if last == frame && v & 1 != 0 {
@@ -4527,9 +4534,21 @@ impl UseStamp {
     /// Notes GPU work other than draws and storage stores that gives the image its contents in
     /// `frame`: a clear, a copy of the whole. True as `stamp_drawn`'s.
     fn stamp_filled(&self, frame: u64) -> bool {
+        self.note_order();
         let last = self.last_written();
         self.0.filled.fetch_max(frame + 1, std::sync::atomic::Ordering::Relaxed);
         last.is_none_or(|l| frame > l + 1)
+    }
+
+    #[inline]
+    fn note_order(&self) {
+        self.0.order.store(WRITE_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Where the last write noted lies in the order of all images' writes (`WRITE_ORDER`; 0:
+    /// never written): finer than frames.
+    fn order(&self) -> u64 {
+        self.0.order.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The last frame GPU work is known to have written the image: `last_drawn`, or a clear or
@@ -16597,7 +16616,18 @@ impl Images {
             return None;
         }
         let d = self.depth_alias(key)?;
-        self.written_last(&d, key, key).then_some(d)
+        self.stencil_written_last(&d, key).then_some(d)
+    }
+
+    /// Whether depth image `d` was written after stencil view `view`, by the order of writes, not
+    /// by frames: an engine clears the stencil plane through a buffer at a frame's start (a known
+    /// fill: the view is cleared), the G-buffer draws then write the stencil in the same frame. By
+    /// frames that tied and the view won, so the class pass read the cleared view, never the
+    /// drawn stencil (Ghost of Yōtei's hand unlit at the names, 2026-12-26).
+    fn stencil_written_last(&self, d: &ImageKey, view: &ImageKey) -> bool {
+        let at = |k: &ImageKey| self.map.get(k).map_or(0, |i| i.used.order());
+        let depth = at(d);
+        depth != 0 && depth > at(view)
     }
 
     /// Block copies pending for the block-compressed textures among `keys`:
@@ -17087,7 +17117,7 @@ impl Images {
         let d = self.map.get(&dk)?;
         let pending = self.pending_clears.get(&dk);
         let known = pending.is_some_and(|p| p.1.is_some());
-        if !self.written_last(&dk, feed, feed) && !known {
+        if !self.stencil_written_last(&dk, feed) && !known {
             return None;
         }
         let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
@@ -23044,8 +23074,9 @@ mod dry_lookup_tests {
     /// A stencil plane's R8 uint view a dispatch stores to (a deferred renderer's class pass):
     /// reads take the depth image's stencil while the depth image was written after the view's
     /// last stores, the view itself after them; a store binding first takes the stencil into the
-    /// view (`stencil_copy_back`: STENCIL aspect, 1-byte texels), not when the view is newer. Before,
-    /// every read of the stored view was 'exact': the lighting never saw the drawn stencil.
+    /// view (`stencil_copy_back`: STENCIL aspect, 1-byte texels), not when the view is newer, by
+    /// the order of the writes within a frame. Before, every read of the stored view was 'exact':
+    /// the lighting never saw the drawn stencil.
     #[test]
     fn a_stored_stencil_view_reads_the_newer_side() {
         const DEPTH: u64 = 0x5_0028_7000;
@@ -23087,6 +23118,17 @@ mod dry_lookup_tests {
         // Drawn again in a later frame: the stencil once more.
         depth_drawn.stamp_drawn(11);
         assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        // One frame by the order of its writes: the plane cleared through a buffer (the view
+        // filled), then the G-buffer draws write the stencil: reads and the class pass's binding
+        // take the stencil (by frames this tied and the cleared view won); its store then wins.
+        view_stored.stamp_filled(14);
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        depth_drawn.stamp_drawn(14);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        assert!(im.stencil_copy_back(&view).is_some());
+        view_stored.stamp_drawn(14);
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        assert!(im.stencil_copy_back(&view).is_none());
         // A view of another size, or not R8 uint, is not the stencil's.
         let other = ImageKey { width: 32, ..view };
         add(&mut im, other, 3);
