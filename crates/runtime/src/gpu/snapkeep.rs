@@ -86,7 +86,7 @@ fn alloc(n: u64) -> Option<Kept> {
                 if a.chunks.len() >= MAX_CHUNKS {
                     return None;
                 }
-                let (buf, mem, ptr) = hal::upload_buffer(CHUNK, hal::BufUsage::STORAGE | hal::BufUsage::INDEX).ok()?;
+                let (buf, mem, ptr) = hal::upload_buffer(CHUNK, hal::BufUsage::STORAGE | hal::BufUsage::INDEX | super::replay_hash::src_usage()).ok()?;
                 a.chunks.push(Chunk { buf, mem, ptr: ptr as usize });
                 STATS[4].fetch_add(1, Ordering::Relaxed);
                 off = 0;

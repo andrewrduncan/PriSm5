@@ -25150,6 +25150,9 @@ impl Exec {
         }
         b.bufs.clear();
         b.imgs.clear();
+        // (The hashes' ranges too: a recycled binding kept the earlier commands' ranges, and the
+        // jump catcher copied and counted them again with every draw, m172.)
+        b.hash_ranges.clear();
         b.img_arrays.clear();
         b.writes.clear();
         b.reads.clear();

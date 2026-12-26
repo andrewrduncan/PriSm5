@@ -30,12 +30,12 @@ static USES: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 
 static FILL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn ring_use() -> hal::BufUsage {
-    hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT
+    hal::BufUsage::STORAGE | hal::BufUsage::UNIFORM | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDIRECT | super::replay_hash::src_usage()
 }
 
 fn make(kind: usize) -> Result<Seg, String> {
     let (b, m, p) = if kind == SNAPS {
-        hal::upload_buffer(SEGS[kind], hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?
+        hal::upload_buffer(SEGS[kind], hal::BufUsage::STORAGE | hal::BufUsage::INDEX | super::replay_hash::src_usage())?
     } else {
         hal::host_buffer(SEGS[kind], ring_use())?
     };
@@ -272,7 +272,7 @@ pub(super) fn take_big(size: u64) -> Result<(hal::Buffer, hal::Memory, *mut u8),
         return Ok((b, m, ::platform::guestspace::host(p as u64) as *mut u8));
     }
     let t = std::time::Instant::now();
-    let made = hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?;
+    let made = hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX | super::replay_hash::src_usage())?;
     let ns = t.elapsed().as_nanos() as u64;
     BIG_USES[1].fetch_add(1, Ordering::Relaxed);
     BIG_USES[2].fetch_add(ns, Ordering::Relaxed);

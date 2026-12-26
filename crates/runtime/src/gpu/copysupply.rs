@@ -73,7 +73,7 @@ pub(super) fn top_up() {
             return;
         }
     }
-    match hal::device_buffer(PIECE, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX) {
+    match hal::device_buffer(PIECE, hal::BufUsage::STORAGE | hal::BufUsage::TRANSFER_DST | hal::BufUsage::INDEX | super::replay_hash::src_usage()) {
         Ok((buf, mem)) => {
             let mut g = PIECES.lock();
             g.push(Piece { buf, mem, room: Room::stepped(PIECE, STEP) });

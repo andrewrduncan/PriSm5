@@ -784,7 +784,7 @@ impl Cache {
         let idle = |s: &Slot| s.cap == CHUNK && Arc::strong_count(&s.chunk) == 1;
         let k = match self.chunks.iter().position(idle) {
             Some(k) => k,
-            None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max => match crate::gpu::hal::device_buffer(CHUNK, crate::gpu::hal::BufUsage::STORAGE | crate::gpu::hal::BufUsage::TRANSFER_DST | crate::gpu::hal::BufUsage::INDEX) {
+            None if self.chunks.iter().filter(|s| s.cap == CHUNK).count() < max => match crate::gpu::hal::device_buffer(CHUNK, crate::gpu::hal::BufUsage::STORAGE | crate::gpu::hal::BufUsage::TRANSFER_DST | crate::gpu::hal::BufUsage::INDEX | crate::gpu::replay_hash::src_usage()) {
                 Ok((buf, mem)) => {
                     self.chunks.push(Slot { chunk: Arc::new(Chunk { buf, _mem: mem }), filled: 0, used: 0, keys: Vec::new(), live: 0, cap: CHUNK });
                     HELD.store(self.chunks.len() as u64, Ordering::Relaxed);

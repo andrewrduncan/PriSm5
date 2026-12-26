@@ -59,6 +59,13 @@ pub fn draw_max() -> u64 {
     *B.get_or_init(|| std::env::var("DS_REPLAY_HASH_DRAW_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(64, |k| k.clamp(1, 4096)) << 10)
 }
 
+/// TRANSFER_SRC for the buffers vertex inputs are read from that are made without it (the batch's
+/// copy supply, snapshot chunks and segments) when `DS_REPLAY_HASH=1`, so the catcher may copy
+/// them; empty otherwise (no change of usage outside the diagnosis).
+pub fn src_usage() -> super::hal::BufUsage {
+    if enabled() { super::hal::BufUsage::TRANSFER_SRC } else { super::hal::BufUsage::empty() }
+}
+
 /// `tune hash_draws` inside a hashed replay iteration (0 outside one): 1 every draw through the
 /// full path, 2 also the jump catcher's copies.
 pub fn draws() -> u64 {
@@ -440,6 +447,9 @@ pub fn picture(i: u32, jump: bool) {
     }
     EMPTY_RUN.store(0, Ordering::Relaxed);
     if !jump {
+        if i % 50 == 0 {
+            crate::info!("replay catch: iteration {i}: {here} draws copied, {} keyed so far", d.len());
+        }
         if i >= 2 {
             for e in d.values_mut().filter(|e| e.it == i) {
                 e.settle_good();
