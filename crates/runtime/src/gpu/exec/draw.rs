@@ -1319,6 +1319,22 @@ fn trace_depth_attachment(vs: u64, ps: u64, depth: &Option<Target>, z_write: boo
     }
 }
 
+/// `DS_TAP_Z=<hex depth base>` (diagnosis): every draw on that depth surface in the tap window
+/// (`tap_window`) logged with its stencil state, clears, clear values and surface registers
+/// ("tap z" lines): who writes the stencil plane.
+fn tap_z_base() -> Option<u64> {
+    static B: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_TAP_Z").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()))
+}
+
+/// The flips `DS_TAP_FROM` and the one after it (the window of `DS_TAP_Z` and `DS_TAP_ZCS`).
+pub(crate) fn tap_window() -> bool {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("DS_TAP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    flip >= from && flip <= from + 1
+}
+
 /// `DS_TAP_PS=<hex ps>[;<hex ps>...]` (diagnosis): right after each draw of those pixel programs
 /// (once a flip per program, from flip `DS_TAP_FROM` on), a 4x4 grid of texels of each colour
 /// and the depth target is copied to host memory, and logged three flips later as raw words
@@ -1336,7 +1352,7 @@ struct TapPs {
     ptr: *mut u8,
     next: u64,
     seen: std::collections::HashMap<u64, u64>,
-    pending: Vec<(u64, u64, String, Vec<(String, u64)>)>,
+    pending: Vec<(u64, u64, u64, String, Vec<(String, u64)>)>,
 }
 unsafe impl Send for TapPs {}
 static TAP_PS: parking_lot::Mutex<Option<TapPs>> = parking_lot::Mutex::new(None);
@@ -1365,7 +1381,7 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
     // Taps three flips old are done: logged.
     let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut t.pending).into_iter().partition(|e| e.1 + 3 <= flip);
     t.pending = keep;
-    for (slot, f, head, targets) in done {
+    for (slot, f, tapped, head, targets) in done {
         let mut at = slot * TAP_PS_SLOT;
         let parts: Vec<String> = targets.iter().map(|(name, tb)| {
             let words: Vec<String> = (0..16u64).map(|k| {
@@ -1376,7 +1392,7 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
             at += 16 * 8;
             format!("{name} [{}]", words.join(" "))
         }).collect();
-        crate::info!("tap ps {ps:#x} for flip {f}: {head}: {}", parts.join("; "));
+        crate::info!("tap ps {tapped:#x} for flip {f}: {head}: {}", parts.join("; "));
     }
     if t.seen.get(&ps) == Some(&flip) {
         return;
@@ -1414,7 +1430,7 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
     let regs = [0x28800, 0x2880c, 0x28808, 0x28780, 0x28784, 0x28238, 0x2823c, 0x28814, 0x28810, 0x28000, 0x2842c, 0x28430, 0x28434, 0x28040, 0x28044];
     let rv: Vec<String> = regs.iter().map(|&r| format!("{r:x}={:08x}", ctx_reg(cp, r))).collect();
     let head = format!("{queue} vs {vs:#x} count {} instances {} indexed {} indirect {}, regs {}", a.count, a.instances, a.index.is_some(), a.gpu.is_some(), rv.join(" "));
-    t.pending.push((slot, flip, head, targets));
+    t.pending.push((slot, flip, ps, head, targets));
 }
 
 /// `DS_TRACE_PS`: the traced draw's attachments (key base and image handle).
@@ -4439,6 +4455,14 @@ impl Exec {
                 }
                 let clear_z = has_z && db_render & 1 != 0;
                 let clear_s = has_s && db_render & 2 != 0;
+                // (`DS_TAP_Z`, diagnosis: every draw on that depth surface in the tap window.)
+                if let Some(s) = dsurf.as_ref().filter(|s| tap_z_base() == Some(s.base)) {
+                    if tap_window() {
+                        let regs = [0x28000u32, 0x2800c, 0x28014, 0x28028, 0x2802c, 0x28040, 0x28044, 0x28048, 0x2804c, 0x28050, 0x28054, 0x28068, 0x2880c, 0x28abc];
+                        let rv: Vec<String> = regs.iter().map(|&r| format!("{r:x}={:08x}", reg(r))).collect();
+                        crate::info!("tap z {:#x} flip {}: {} vs {:#x} ps {:#x} stencil base {:#x} has_s {has_s} s_test {s_test} s_write {s_write} clear_s {clear_s} dctl {dctl:08x} sctl {sctl:08x} refm {refm:08x} refm_bf {refm_bf:08x} regs {}", s.base, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, vs.addr, ps.as_ref().map_or(0, |p| p.addr), s.stencil_base, rv.join(" "));
+                    }
+                }
                 if z_test || s_test || clear_z || clear_s {
                     // A view of a later slice than the depth image has: grow it
                     // (after the work that used it) instead of a separate image.
