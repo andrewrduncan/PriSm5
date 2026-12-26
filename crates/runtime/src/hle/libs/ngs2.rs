@@ -105,10 +105,57 @@ impl Objects {
     }
 }
 
+/// `DS_NGS2_TRACE=1` (step 0 of NGS2's sound, #57): the arguments as the title passes them, raw:
+/// per call kind and first word a count, and the first `TRACE_EACH` of each as hex (no decoding:
+/// the layouts are read from these). `trace_line` gives the counts once a second at most.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NGS2_TRACE").as_deref() == Ok("1"))
+}
+
+const TRACE_EACH: u64 = 6;
+
+static TRACE: Mutex<BTreeMap<(&'static str, u64), u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts a call of `kind` keyed by `key`; logs `bytes` at `p` (and `extra`) for the first few.
+unsafe fn trace(kind: &'static str, key: u64, p: *const u8, bytes: usize, extra: std::fmt::Arguments) {
+    let n = {
+        let mut g = TRACE.lock();
+        let c = g.entry((kind, key)).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n <= TRACE_EACH {
+        let hex = if p.is_null() || bytes == 0 {
+            String::from("-")
+        } else {
+            // SAFETY: the title's own argument block, read as far as the call's own size says.
+            std::slice::from_raw_parts(p, bytes).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect::<Vec<_>>().join(" ")
+        };
+        crate::info!("ngs2 trace {kind} key {key:#x} #{n}: {extra}; bytes (u32 words, little end): {hex}");
+    }
+    trace_line();
+}
+
+/// The trace's counts, once a second at most.
+fn trace_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut l = LAST.lock();
+    if l.is_some_and(|t| t.elapsed().as_secs() < 1) {
+        return;
+    }
+    *l = Some(std::time::Instant::now());
+    drop(l);
+    let g = TRACE.lock();
+    let list: Vec<String> = g.iter().map(|((k, key), n)| format!("{k} {key:#x}: {n}")).collect();
+    crate::info!("ngs2 trace counts: {}", list.join(", "));
+}
+
 sysv! {
     fn sceNgs2SystemCreateWithAllocator(option: *const u8, allocator: *const u8, out: *mut u64) -> i32 {
         if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         *out = OBJECTS.lock().add(Obj::System);
+        if tracing() { trace("SystemCreate option", 0, option, if option.is_null() { 0 } else { SYSTEM_OPTION_BYTES }, format_args!("allocator {allocator:p}, handle {:#x}", *out)); }
         stub_log("sceNgs2SystemCreateWithAllocator (NGS2 is silent here: no synthesis)", 0);
         0
     }
@@ -123,6 +170,9 @@ sysv! {
         let mut g = OBJECTS.lock();
         if !g.is_system(system) { return ERR_INVALID_SYSTEM_HANDLE; }
         *out = g.add(Obj::Rack(system));
+        let h = *out;
+        drop(g);
+        if tracing() { trace("RackCreate", id as u64, option, if option.is_null() { 0 } else { 128 }, format_args!("system {system:#x}, rack id {id:#x}, handle {h:#x} (option's first 128 bytes)")); }
         0
     }
     fn sceNgs2RackDestroy(rack: u64, out: *mut u8) -> i32 {
@@ -139,13 +189,16 @@ sysv! {
         0
     }
     fn sceNgs2VoiceControl(voice: u64, params: *const u8) -> i32 {
+        if tracing() && !params.is_null() { trace("VoiceControl", (params as *const u32).add(1).read_unaligned() as u64, params, 64, format_args!("voice {voice:#x} (the params' first 64 bytes; key = their second word)")); }
         if OBJECTS.lock().is_voice(voice) { 0 } else { ERR_INVALID_VOICE_HANDLE }
     }
     fn sceNgs2VoiceRunCommands(voice: u64, commands: *const u8, num: u32) -> i32 {
+        if tracing() && !commands.is_null() { trace("VoiceRunCommands", (commands as *const u32).read_unaligned() as u64, commands, (num as usize).clamp(1, 8) * 32, format_args!("voice {voice:#x}, num {num} (32 bytes per command shown, at most 8; key = the first word)")); }
         if OBJECTS.lock().is_voice(voice) { 0 } else { ERR_INVALID_VOICE_HANDLE }
     }
     /// A voice's state, `size` bytes of it: flags 0, neither in use nor playing.
     fn sceNgs2VoiceGetState(voice: u64, state: *mut u8, size: u64) -> i32 {
+        if tracing() { trace("VoiceGetState", size, std::ptr::null(), 0, format_args!("voice {voice:#x}, size {size}")); }
         if state.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         std::ptr::write_bytes(state, 0, size as usize);
@@ -190,6 +243,7 @@ sysv! {
     }
     /// An output port's connection: none.
     fn sceNgs2VoiceGetPortInfo(voice: u64, port: u32, info: *mut u8, size: u64) -> i32 {
+        if tracing() { trace("VoiceGetPortInfo", port as u64, std::ptr::null(), 0, format_args!("voice {voice:#x}, port {port}, size {size}")); }
         if info.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         std::ptr::write_bytes(info, 0, size as usize);
@@ -198,6 +252,7 @@ sysv! {
     /// The part of a waveform's data that holds the samples asked for: the block is the title's
     /// 0x20 bytes. Not worked out (nothing is decoded): an empty block at the data's start.
     fn sceNgs2CalcWaveformBlock(format: *const u8, pos: u32, num: u32, block: *mut u8) -> i32 {
+        if tracing() && !format.is_null() { trace("CalcWaveformBlock format", (format as *const u32).read_unaligned() as u64, format, 64, format_args!("pos {pos}, num {num} (the format's first 64 bytes; key = its first word)")); }
         if block.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         std::ptr::write_bytes(block, 0, 0x20);
         stub_log("sceNgs2CalcWaveformBlock (an empty block: NGS2 is silent here)", 0);
@@ -211,6 +266,7 @@ sysv! {
     fn sceNgs2SystemRender(system: u64, infos: *const u64, num: u32) -> i32 {
         if !OBJECTS.lock().is_system(system) { return ERR_INVALID_SYSTEM_HANDLE; }
         if infos.is_null() && num != 0 { return ERR_INVALID_BUFFER_INFO; }
+        if tracing() { trace("SystemRender", num as u64, infos as *const u8, num as usize * 24, format_args!("system {system:#x}, num {num} (24 bytes per info)")); }
         for i in 0..num as usize {
             let (buffer, size) = (*infos.add(i * 3) as *mut u8, *infos.add(i * 3 + 1) as usize);
             if !buffer.is_null() { std::ptr::write_bytes(buffer, 0, size); }
