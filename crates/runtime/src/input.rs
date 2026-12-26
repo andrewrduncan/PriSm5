@@ -328,14 +328,63 @@ fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
     Some((s.stroke, along(s.from.0, s.to.0), along(s.from.1, s.to.1)))
 }
 
-/// The finger on the touch pad now (stroke, x, y), without a click.
+/// The finger on the touch pad now (stroke, x, y), without a click: a control channel swipe's
+/// while one is drawn, else a real controller's first finger (`pad_finger`).
 pub fn finger() -> Option<(u32, u16, u16)> {
-    let mut g = SWIPE.lock();
-    let f = finger_at(g.as_ref()?, std::time::Instant::now());
-    if f.is_none() {
-        *g = None;
+    {
+        let mut g = SWIPE.lock();
+        if let Some(s) = g.as_ref() {
+            match finger_at(s, std::time::Instant::now()) {
+                Some(f) => return Some(f),
+                None => *g = None,
+            }
+        }
     }
-    f
+    pad_finger()
+}
+
+/// A real controller's first finger on its touch pad (contact, x, y in `TOUCH_SIZE` units), as
+/// SDL reports it (`pad_touch`); on Windows the HID reader's (`pspad::finger`).
+static PAD_FINGER: parking_lot::Mutex<Option<(u32, u16, u16)>> = parking_lot::Mutex::new(None);
+
+/// Contacts of real fingers are numbered from here, apart from the swipes' strokes: a new number
+/// is a new contact for the game (`devices::touch_of`).
+const PAD_CONTACTS: u32 = 1 << 31;
+
+/// A point SDL gives (0..1 across, 0..1 down) in the touch surface's units.
+fn touch_units(x: f32, y: f32) -> (u16, u16) {
+    let at = |v: f32, n: u16| ((v.clamp(0.0, 1.0) * n as f32) as u16).min(n - 1);
+    (at(x, TOUCH_SIZE.0), at(y, TOUCH_SIZE.1))
+}
+
+/// A real controller's touch pad (SDL's gamepad touchpad events, Linux and macOS): finger 0 of
+/// touch pad 0 put down (`down`, a new contact), moved, or lifted (`None`). The game reads it as
+/// it reads a swipe: Ghost of Yōtei has the player write names by moving a finger on the pad.
+pub fn pad_touch(down: bool, at: Option<(f32, f32)>) {
+    static CONTACTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut g = PAD_FINGER.lock();
+    *g = match at {
+        None => None,
+        Some((x, y)) => {
+            let (x, y) = touch_units(x, y);
+            let contact = match *g {
+                Some((c, _, _)) if !down => c,
+                _ => PAD_CONTACTS | (CONTACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & !PAD_CONTACTS),
+            };
+            Some((contact, x, y))
+        }
+    };
+    if g.is_some() {
+        note_device(DEVICE_PAD);
+    }
+}
+
+fn pad_finger() -> Option<(u32, u16, u16)> {
+    #[cfg(windows)]
+    if let Some((id, x, y)) = crate::pspad::finger() {
+        return Some((PAD_CONTACTS | id as u32, x.min(TOUCH_SIZE.0 - 1), y.min(TOUCH_SIZE.1 - 1)));
+    }
+    *PAD_FINGER.lock()
 }
 
 /// The scripted presses and sticks into `st`.
@@ -1322,6 +1371,26 @@ pub fn pad_state() -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real controller's finger: down is a new contact, a move keeps it, up lifts it; its
+    /// place in the touch surface's units, the far edges inside.
+    #[test]
+    fn a_real_pads_finger_reaches_the_touch_pad_as_a_contact_of_its_own() {
+        assert_eq!(touch_units(0.5, 0.5), (960, 540));
+        assert_eq!(touch_units(1.0, 1.0), (1919, 1079));
+        assert_eq!(touch_units(-0.2, 2.0), (0, 1079));
+        pad_touch(true, Some((0.25, 0.5)));
+        let a = PAD_FINGER.lock().unwrap();
+        assert!(a.0 & PAD_CONTACTS != 0 && (a.1, a.2) == (480, 540));
+        pad_touch(false, Some((0.75, 0.25)));
+        let b = PAD_FINGER.lock().unwrap();
+        assert_eq!(b, (a.0, 1440, 270), "a move keeps its contact");
+        pad_touch(false, None);
+        assert_eq!(*PAD_FINGER.lock(), None);
+        pad_touch(true, Some((0.5, 0.5)));
+        assert_ne!(PAD_FINGER.lock().unwrap().0, a.0, "a new touch is a new contact");
+        pad_touch(false, None);
+    }
 
     /// A swipe's finger goes from one end to the other and lifts.
     #[test]
