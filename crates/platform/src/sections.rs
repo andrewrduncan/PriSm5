@@ -1058,8 +1058,6 @@ pub mod ahead {
 
     #[cfg(test)]
     mod tests {
-        /// What was given back is made again once allocated again, only that part, in steps;
-        /// what was never given back, or was allocated again already, is not.
         /// Pages made ahead are cleared when they are made: the kernel counts them as data. Those of
         /// `fallocate` it counts as a hole until a processor touches them, and clears them then.
         #[test]
@@ -1120,6 +1118,8 @@ pub mod ahead {
             }
         }
 
+        /// What was given back is made again once allocated again, only that part, in steps;
+        /// what was never given back, or was allocated again already, is not.
         #[test]
         fn given_back_memory_is_made_again_once_allocated_again() {
             use super::{Again, STEP};
