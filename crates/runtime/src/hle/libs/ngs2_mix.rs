@@ -7,7 +7,12 @@
 //! from the voices patched into it (a source is rendered before the voice that reads it). Samples
 //! are planar f32, channel `c` at `[c * grain ..][.. grain]`.
 
+use super::ajm::OpusStream;
 use std::collections::{BTreeMap, VecDeque};
+
+/// Waveform type 0x43: Opus, as a chain of {u16 little-endian length, packet} (seen in a title's
+/// music: TOC 0xfc, 20 ms CELT frames; the block's skip is the stream's pre-skip, 312).
+pub const OPUS_PACKETS: u32 = 0x43;
 
 /// What a voice's rack makes of it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -109,7 +114,19 @@ unsafe fn pcm_sample(ty: u32, p: *const u8) -> f32 {
     }
 }
 
-#[derive(Debug)]
+/// Whether `len` bytes at an address can be read now. Sample data is read at render time, long
+/// after the call that named it: the title may have unmapped it since.
+pub type Readable = fn(usize, usize) -> bool;
+
+/// Reads that found their block's data unmapped (silence instead, time goes on).
+pub static UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A level, volume or ratio from the title: not finite reads as 0, so one NaN cannot silence
+/// or burst a whole submix.
+pub fn finite(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
 pub struct Voice {
     pub kind: Kind,
     pub play: Play,
@@ -122,6 +139,12 @@ pub struct Voice {
     /// Frames of the front block already read, and its plays left after this one.
     pub block_frame: u32,
     pub block_plays_done: u32,
+    /// Opus: the byte of the front block's next packet, the frames of its pre-skip dropped, the
+    /// stream's decoder (one stream across joined blocks) and a scratch buffer.
+    pub block_byte: usize,
+    pub block_skipped: u32,
+    pub opus: Option<OpusStream>,
+    scratch: Vec<f32>,
     /// Pitch ratio (1.0 = the waveform's rate).
     pub ratio: f32,
     /// Fractional read position into `fifo` (frames).
@@ -155,6 +178,10 @@ impl Voice {
             blocks: VecDeque::new(),
             block_frame: 0,
             block_plays_done: 0,
+            block_byte: 0,
+            block_skipped: 0,
+            opus: None,
+            scratch: Vec::new(),
             ratio: 1.0,
             phase: 0.0,
             fifo: Vec::new(),
@@ -178,6 +205,9 @@ impl Voice {
     /// Events: 1 play, 2 stop, 4 and 8 kill, 16 pause, 32 resume. False for another id.
     pub fn event(&mut self, id: u32) -> bool {
         match id {
+            // PLAY (as Kyty's NGS2): only an Empty or Stopped voice starts playing, a Paused one
+            // stays paused; every PLAY reads as 1 until the next render and restarts the
+            // resampler (its read-ahead here) but not the block position.
             1 => {
                 if matches!(self.play, Play::Empty | Play::Stopped) {
                     self.play = Play::Playing;
@@ -209,6 +239,8 @@ impl Voice {
 
     /// A sampler's setup: its format; the blocks and the position start over.
     pub fn setup(&mut self, f: Format) {
+        // The title's numbers unchecked would make the read-ahead giant: 1 Hz..768 kHz, 1..8 channels.
+        let f = Format { rate: f.rate.clamp(1, 768_000), channels: f.channels.clamp(1, 8), ..f };
         self.format = f;
         self.channels = f.channels;
         self.blocks.clear();
@@ -218,6 +250,9 @@ impl Voice {
         self.phase = 0.0;
         self.decoded_samples = 0;
         self.decoded_bytes = 0;
+        self.block_byte = 0;
+        self.block_skipped = 0;
+        self.opus = None;
     }
 
     /// Adds blocks (flags: 4 clear the list first, 8 keep only the front block).
@@ -226,11 +261,25 @@ impl Voice {
             self.blocks.clear();
             self.block_frame = 0;
             self.block_plays_done = 0;
+            self.block_byte = 0;
+            self.block_skipped = 0;
+            if let Some(o) = &mut self.opus {
+                o.reset();
+            }
         } else if flags & 8 != 0 {
             self.blocks.truncate(1);
         }
         self.waveform_data = data as u64;
         self.blocks.extend(list.iter().map(|b| Block { at: data + b.at, ..*b }));
+    }
+
+    /// The front block leaves: the next one starts at its first frame and first play.
+    fn pop_block(&mut self) {
+        self.blocks.pop_front();
+        self.block_frame = 0;
+        self.block_plays_done = 0;
+        self.block_byte = 0;
+        self.block_skipped = 0;
     }
 
     /// Bytes of one frame of PCM, 0 when the type is not PCM.
@@ -244,7 +293,17 @@ impl Voice {
     ///
     /// # Safety
     /// Every block's data must be readable as far as its size says.
-    unsafe fn fill(&mut self, frames: usize) {
+    unsafe fn fill(&mut self, frames: usize, readable: Readable) {
+        if self.format.ty == OPUS_PACKETS && matches!(self.format.channels, 1 | 2) {
+            if self.opus.as_ref().is_none_or(|o| o.channels() != self.format.channels as usize) {
+                self.opus = OpusStream::new(self.format.channels);
+            }
+            if self.opus.is_some() {
+                // SAFETY: the caller's.
+                unsafe { self.fill_opus(frames, readable) };
+                return;
+            }
+        }
         let ch = self.format.channels.max(1) as usize;
         let fb = self.frame_bytes();
         let mut want = frames;
@@ -261,21 +320,27 @@ impl Voice {
             let left = total.saturating_sub(self.block_frame) as usize;
             if left == 0 {
                 // The block's play is over: again, or the next block.
-                if b.repeats == u32::MAX || self.block_plays_done < b.repeats {
+                // (A block of no frames has nothing to play again: it leaves at once.)
+                if total != 0 && (b.repeats == u32::MAX || self.block_plays_done < b.repeats) {
                     self.block_plays_done += 1;
                     self.block_frame = 0;
-                    if total == 0 {
-                        self.blocks.pop_front();
-                    }
                     continue;
                 }
-                self.blocks.pop_front();
-                self.block_frame = 0;
-                self.block_plays_done = 0;
+                self.pop_block();
                 continue;
             }
             self.current_user = b.user;
             let n = left.min(want);
+            // The frames this read takes, checked as mapped once per block and grain.
+            let first = (start + self.block_frame) as usize;
+            let ok = fb == 0 || {
+                let (lo, hi) = (first * fb, ((first + n) * fb).min(b.size));
+                hi <= lo || readable(b.at + lo, hi - lo)
+            };
+            if !ok && UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                crate::warn!("ngs2: a waveform block's data at {:#x} (+{:#x}) is not mapped at render time: silence (logged once)", b.at, b.size);
+            }
+            let fb = if ok { fb } else { 0 };
             for k in 0..n {
                 let frame = (start + self.block_frame) as usize + k;
                 for c in 0..ch {
@@ -295,19 +360,77 @@ impl Voice {
         }
     }
 
+    /// `fill` for Opus packets: decodes packets of the front block until `frames` more frames
+    /// are in the fifo; the block's skip drops its first frames (the pre-skip), its samples (when
+    /// not 0) end it, as does its last packet. A packet not mapped, or running past its block,
+    /// ends the block (logged once); a damaged packet gives nothing and the next one follows.
+    ///
+    /// # Safety
+    /// As `fill`.
+    unsafe fn fill_opus(&mut self, frames: usize, readable: Readable) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ch = self.format.channels as usize;
+        let mut pcm = std::mem::take(&mut self.scratch);
+        let mut got = 0;
+        while got < frames {
+            let Some(b) = self.blocks.front().copied() else { break };
+            let over = (b.samples != 0 && self.block_frame >= b.samples) || self.block_byte + 2 > b.size;
+            if over {
+                if self.block_byte != 0 && (b.repeats == u32::MAX || self.block_plays_done < b.repeats) {
+                    self.block_plays_done += 1;
+                    (self.block_frame, self.block_byte, self.block_skipped) = (0, 0, 0);
+                    if let Some(o) = &mut self.opus {
+                        o.reset();
+                    }
+                    continue;
+                }
+                self.pop_block();
+                continue;
+            }
+            let p = b.at + self.block_byte;
+            // SAFETY: checked readable first.
+            let len = if readable(p, 2) { (unsafe { (p as *const u16).read_unaligned() }) as usize } else { usize::MAX };
+            if len == usize::MAX || self.block_byte + 2 + len > b.size || !readable(p + 2, len) {
+                if UNREADABLE.fetch_add(1, Relaxed) == 0 {
+                    crate::warn!("ngs2: an Opus packet at {p:#x} is not mapped or runs past its block (+{:#x} of {:#x}): the block ends (logged once)", self.block_byte, b.size);
+                }
+                self.pop_block();
+                continue;
+            }
+            // SAFETY: mapped, within the block (checked above).
+            let packet = unsafe { std::slice::from_raw_parts((p + 2) as *const u8, len) };
+            pcm.clear();
+            let n = self.opus.as_mut().and_then(|o| o.decode(packet, &mut pcm)).unwrap_or(0);
+            self.block_byte += 2 + len;
+            self.decoded_bytes += 2 + len as u64;
+            let drop = (b.skip - self.block_skipped.min(b.skip)).min(n as u32) as usize;
+            self.block_skipped += drop as u32;
+            let mut take = n - drop;
+            if b.samples != 0 {
+                take = take.min((b.samples - self.block_frame) as usize);
+            }
+            self.fifo.extend_from_slice(&pcm[drop * ch..(drop + take) * ch]);
+            self.block_frame += take as u32;
+            self.decoded_samples += take as u64;
+            self.current_user = b.user;
+            got += take;
+        }
+        self.scratch = pcm;
+    }
+
     /// A sampler's grain: `grain` frames at 48 kHz from its waveform at its rate and pitch,
     /// linear between frames. The voice stops when its blocks run out.
     ///
     /// # Safety
     /// As `fill`.
-    unsafe fn render_sampler(&mut self, grain: usize, out_rate: u32) {
+    unsafe fn render_sampler(&mut self, grain: usize, out_rate: u32, readable: Readable) {
         let ch = self.format.channels.max(1) as usize;
         let step = self.ratio as f64 * self.format.rate.max(1) as f64 / out_rate.max(1) as f64;
         let need = ((self.phase + step * grain as f64).floor() as usize) + 2;
         let have = self.fifo.len() / ch;
         if need > have {
             // SAFETY: the caller's.
-            unsafe { self.fill(need - have) };
+            unsafe { self.fill(need - have, readable) };
         }
         let have = self.fifo.len() / ch;
         self.out.clear();
@@ -348,6 +471,7 @@ pub fn default_level(sc: u32, src: u32, dc: u32, dst: u32) -> f32 {
 pub struct Mixer {
     pub voices: BTreeMap<u64, Voice>,
     pub rate: u32,
+    pub readable: Readable,
 }
 
 /// A render buffer: {address, size in bytes, waveform type (0x12 i16, 0x18 f32, …), channels}.
@@ -361,7 +485,7 @@ pub struct Buffer {
 
 impl Mixer {
     pub fn new(rate: u32) -> Mixer {
-        Mixer { voices: BTreeMap::new(), rate }
+        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true }
     }
 
     /// One grain: every buffer is zeroed, then every mastering voice writes its buffer.
@@ -425,9 +549,9 @@ impl Mixer {
             return;
         }
         if v.kind == Kind::Sampler {
-            let rate = self.rate;
+            let (rate, readable) = (self.rate, self.readable);
             // SAFETY: the caller's.
-            unsafe { v.render_sampler(grain, rate) };
+            unsafe { v.render_sampler(grain, rate, readable) };
             return;
         }
         let dc = v.channels.max(1);
@@ -441,6 +565,10 @@ impl Mixer {
                 continue;
             }
             let port = src.ports[k];
+            if port.input != 0 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("ngs2: a patch into input {} of a voice: inputs other than 0 (a custom rack's buffers) are summed as input 0 (logged once)", port.input));
+            }
             if port.volume == 0.0 {
                 continue;
             }
@@ -569,14 +697,57 @@ mod tests {
         let mut v = Voice::new(Kind::Sampler);
         v.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
         v.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 4, repeats: 1, skip: 0, samples: 2, user: 0 }]);
-        unsafe { v.fill(5) };
+        unsafe { v.fill(5, |_, _| true) };
         assert_eq!(v.fifo, [100.0 / 32768.0, 200.0 / 32768.0, 100.0 / 32768.0, 200.0 / 32768.0]);
         let mut w = Voice::new(Kind::Sampler);
-        w.setup(Format { ty: 0x43, channels: 2, rate: 48_000, config: 0 });
+        w.setup(Format { ty: 0x44, channels: 2, rate: 48_000, config: 0 });
         w.add_blocks(0x1000, 4, &[Block { at: 0, size: 512, repeats: 0, skip: 0, samples: 960, user: 0 }]);
-        unsafe { w.fill(1000) };
+        unsafe { w.fill(1000, |_, _| true) };
         assert_eq!((w.fifo.len(), w.decoded_samples, w.blocks.len()), (2 * 960, 960, 0));
         assert!(w.fifo.iter().all(|&x| x == 0.0));
+    }
+
+    /// A block whose data is not mapped at render time gives silence and keeps time; a block of
+    /// no frames with repeats leaves no plays behind for the next block; garbage rates clamp.
+    #[test]
+    fn unmapped_data_is_silence_empty_blocks_leave_no_plays_and_rates_clamp() {
+        let pcm: [i16; 2] = [1000, 2000];
+        let mut v = Voice::new(Kind::Sampler);
+        v.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+        v.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 4, repeats: 0, skip: 0, samples: 2, user: 0 }]);
+        unsafe { v.fill(2, |_, _| false) };
+        assert_eq!((v.fifo.as_slice(), v.decoded_samples), ([0.0f32, 0.0].as_slice(), 2));
+        let mut w = Voice::new(Kind::Sampler);
+        w.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+        let empty = Block { at: 0, size: 0, repeats: 3, skip: 0, samples: 0, user: 0 };
+        let once = Block { at: 0, size: 4, repeats: 1, skip: 0, samples: 2, user: 0 };
+        w.add_blocks(pcm.as_ptr() as usize, 4, &[empty, once]);
+        unsafe { w.fill(8, |_, _| true) };
+        assert_eq!(w.fifo.len(), 4, "the second block plays twice (1 + 1 repeat), the empty one not at all");
+        let mut g = Voice::new(Kind::Sampler);
+        g.setup(Format { ty: 0x12, channels: 99, rate: u32::MAX, config: 0 });
+        assert_eq!((g.format.channels, g.format.rate), (8, 768_000));
+        assert_eq!((finite(f32::NAN), finite(f32::INFINITY), finite(0.5)), (0.0, 0.0, 0.5));
+    }
+
+    /// Opus packets: a chain of {u16 length, packet}; 1-byte packets (TOC 0xfc, a 20 ms stereo
+    /// CELT frame with no data) decode to 960 frames each; the skip drops the first frames and
+    /// the samples end the block; a packet running past the block ends it.
+    #[test]
+    fn opus_packets_decode_with_pre_skip_and_length() {
+        let chain: Vec<u8> = [1u8, 0, 0xfc].repeat(4);
+        let mut v = Voice::new(Kind::Sampler);
+        v.setup(Format { ty: OPUS_PACKETS, channels: 2, rate: 48_000, config: 0 });
+        v.add_blocks(chain.as_ptr() as usize, 4, &[Block { at: 0, size: chain.len(), repeats: 0, skip: 312, samples: 2000, user: 5 }]);
+        unsafe { v.fill(10_000, |_, _| true) };
+        assert_eq!((v.decoded_samples, v.fifo.len(), v.blocks.len()), (2000, 4000, 0), "960 × 3 − 312 > 2000: the samples end it");
+        assert_eq!(v.decoded_bytes, 9, "three packets were needed");
+        let mut w = Voice::new(Kind::Sampler);
+        w.setup(Format { ty: OPUS_PACKETS, channels: 2, rate: 48_000, config: 0 });
+        let bad = [1u8, 0, 0xfc, 200, 0, 0xfc];
+        w.add_blocks(bad.as_ptr() as usize, 4, &[Block { at: 0, size: bad.len(), repeats: 0, skip: 0, samples: 0, user: 0 }]);
+        unsafe { w.fill(10_000, |_, _| true) };
+        assert_eq!((w.decoded_samples, w.blocks.len()), (960, 0), "the second packet runs past the block: it ends");
     }
 
     #[test]
