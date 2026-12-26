@@ -444,7 +444,8 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "swipe" => {
-                // `swipe <x> <y> <x2> <y2> [ms]`: a finger across the touch pad, no click.
+                // `swipe <x> <y> <x2> <y2> [ms]`: a finger across the touch pad, no click (in
+                // `input::TOUCH_SIZE` units: 0..1919 across, 0..942 down).
                 let v: Vec<u64> = parts.by_ref().map_while(|v| v.parse().ok()).collect();
                 match v[..] {
                     [x, y, x2, y2, ref ms @ ..] if ms.len() < 2 => {

@@ -236,7 +236,7 @@ fn note_pad_buffer(data: *mut PadData, how: &str) {
 /// The touch data of a touch pad click (ScePadTouchData: touchNum, 3 reserved bytes, a reserved
 /// word, then two ScePadTouch of x: u16, y: u16, id: u8 and 3 reserved bytes): a finger in the
 /// middle of the half the click is on (`input::TOUCH_LEFT` / `TOUCH_RIGHT`; the touch surface is
-/// 1920x1080, each half 960 wide), both halves two fingers, each contact's id new with each press
+/// `input::TOUCH_SIZE`, each half 960 wide), both halves two fingers, each contact's id new with each press
 /// as the DualSense numbers them (0-127, wrapping). The game tells a click's half by the finger's
 /// place: with no finger reported the click did nothing (the Tool Belt, a Discord report on 0.1.7,
 /// 2026-11-25). With no click, `finger` (contact number, x, y): one drawn across the pad
@@ -280,7 +280,7 @@ fn touch_of(buttons: u32, finger: Option<(u32, u16, u16)>) -> [u8; 24] {
         }
         let o = 8 + n * 8;
         t[o..o + 2].copy_from_slice(&x.to_le_bytes());
-        t[o + 2..o + 4].copy_from_slice(&540u16.to_le_bytes());
+        t[o + 2..o + 4].copy_from_slice(&(crate::input::TOUCH_SIZE.1 / 2).to_le_bytes());
         t[o + 4] = IDS[i].load(Relaxed);
         n += 1;
     }
@@ -438,8 +438,8 @@ sysv! {
         if info.is_null() { return 0x80920001u32 as i32; }
         std::ptr::write_bytes(info, 0, 28);
         *(::platform::guestspace::host(info as u64) as *mut f32) = 44.86;
-        *(info.add(4) as *mut u16) = 1920;
-        *(info.add(6) as *mut u16) = 943;
+        *(info.add(4) as *mut u16) = crate::input::TOUCH_SIZE.0;
+        *(info.add(6) as *mut u16) = crate::input::TOUCH_SIZE.1;
         *info.add(8) = 13;
         *info.add(9) = 13;
         *info.add(10) = 0; // local connection
