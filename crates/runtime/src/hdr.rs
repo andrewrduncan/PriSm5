@@ -12,7 +12,8 @@
 //! the panel says a change takes effect at the next start. HDR Off takes effect within 2 s.
 //!
 //! **Calibration.** HGIG's three values in its order, on pages laid out as a PS5's Adjust HDR
-//! (title and page number, instruction, a framed square holding a sun symbol, a Next button; the
+//! (title and page number, instruction, a framed square holding a sun symbol, the value and a bar
+//! of its place in the range under it, a Next button, a tick at each step; the
 //! first page also gives the advice: the TV's HGIG mode, the room's light). Each is adjusted
 //! until the symbol is barely visible: the full-screen brightness (the whole picture at 10,000
 //! nits, the symbol at the value), the peak (a square of a tenth of the picture at 10,000 nits on
@@ -298,6 +299,8 @@ pub fn nav(n: crate::panel::Nav) -> CalOutcome {
         // (Up and down too, as on a PS5: up brighter.)
         Nav::Left | Nav::Right | Nav::Up | Nav::Down => {
             if c.step_value(if matches!(n, Nav::Left | Nav::Down) { -1 } else { 1 }) {
+                // (A tick for each step, so that a change too small to see is still heard.)
+                crate::audio::ui_tick();
                 CalOutcome::Moved
             } else {
                 CalOutcome::Same
@@ -452,7 +455,16 @@ fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
         _ => &["Press left and right to adjust the brightness until the symbol is barely visible."],
     };
     let button = if c.step == Step::Black { "Done" } else { "Next" };
-    draw_words(&mut px, w, h, (sx, sy, side), &format!("Adjust HDR    {n}/3"), title, lines, button, (ink, line, back));
+    // The value in nits and where it sits in its range, under the square.
+    let (s, at) = match c.step {
+        Step::FullScreen => (&FULL_SCREEN, c.full),
+        Step::Peak => (&PEAK, c.peak),
+        Step::Black => (&BLACK, c.black),
+    };
+    let v = nits_of(s, at);
+    let label = if v < 1.0 { format!("{v} nits") } else { format!("{v:.0} nits") };
+    let meter = (label.as_str(), at as f32 / (s.choices.len() - 1).max(1) as f32);
+    draw_words(&mut px, w, h, (sx, sy, side), &format!("Adjust HDR    {n}/3"), title, lines, button, meter, (ink, line, back));
     px
 }
 
@@ -460,7 +472,7 @@ fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
 /// a frame round the square (`sq`: x, y, side) and the button, in `ink` and `line` on `back`.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, sq: (u32, u32, u32), title: &str, step: &str, lines: &[&str], button: &str, (ink, line, back): (u8, u8, u8)) {
+fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, sq: (u32, u32, u32), title: &str, step: &str, lines: &[&str], button: &str, (value, frac): (&str, f32), (ink, line, back): (u8, u8, u8)) {
     use crate::platform::text::{Align, Canvas};
     let s = h as f32 / 1080.0;
     let dw = w as f32 / s;
@@ -477,6 +489,13 @@ fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, sq: (u32, u32, u32), title: &str
     for r in [(x - 4.0, y - 4.0, side + 8.0, 2.0), (x - 4.0, y + side + 2.0, side + 8.0, 2.0), (x - 4.0, y - 4.0, 2.0, side + 8.0), (x + side + 2.0, y - 4.0, 2.0, side + 8.0)] {
         c.fill(r, line);
     }
+    // The meter under the square: a bar filled to the value's place in its range, the value
+    // beside it.
+    let bar = (x, y + side + 22.0, side * 0.72, 10.0);
+    c.fill_round(bar, 5.0, line);
+    c.fill_round((bar.0 + 2.0, bar.1 + 2.0, bar.2 - 4.0, bar.3 - 4.0), 3.0, back);
+    c.fill_round((bar.0, bar.1, (bar.2 * frac.clamp(0.0, 1.0)).max(bar.3), bar.3), 5.0, ink);
+    c.label(value, (x + side * 0.76, bar.1 - 15.0, side * 0.24, 40.0), 26.0, ink, Align::Right);
     // The button: an outlined pill.
     let b = ((dw - 520.0) / 2.0, 940.0, 520.0, 72.0);
     c.fill_round(b, 36.0, line);
@@ -488,7 +507,7 @@ fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, sq: (u32, u32, u32), title: &str
 /// Windows: the words in the system box at the bottom (`textbox`, GDI), dim.
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
-fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, _sq: (u32, u32, u32), title: &str, step: &str, lines: &[&str], button: &str, _colours: (u8, u8, u8)) {
+fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, _sq: (u32, u32, u32), title: &str, step: &str, lines: &[&str], button: &str, (value, _): (&str, f32), _colours: (u8, u8, u8)) {
     let content = crate::textbox::Content {
         title: title.into(),
         text: String::new(),
@@ -497,7 +516,7 @@ fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, _sq: (u32, u32, u32), title: &st
         caret: false,
         hint: format!("{}\n{button}", lines.join(" ")),
         keys: None,
-        list: Some(crate::textbox::List { rows: vec![(step.to_string(), String::new(), String::new())], selected: usize::MAX, above: false, below: false, position: String::new() }),
+        list: Some(crate::textbox::List { rows: vec![(step.to_string(), value.to_string(), String::new())], selected: usize::MAX, above: false, below: false, position: String::new() }),
     };
     let (bw, bh) = crate::textbox::size_for(h, &content);
     if bw > w || bh > h {
