@@ -2612,8 +2612,9 @@ pub(crate) struct T<'a> {
     pub rt_span: Option<(mem::Span, Word, u32)>,
     /// While a buffer access through a page-table V# is translated with [`one_walk`]: its
     /// lookup's page (the guest address with the low bits cleared, u64), the device address of
-    /// that page's first byte (u64), and whether the table maps it (`mem::check_rt_at`).
-    pub fetch_page: Option<(Word, Word, Word)>,
+    /// that page's first byte (u64), whether the table maps it (`mem::check_rt_at`), the offset
+    /// the lookup was made for (u32) and its device address (u64).
+    pub fetch_page: Option<(Word, Word, Word, Word, Word)>,
     /// `DS_TR_COUNTS=1`: per mnemonic, the guest instructions translated and the SPIR-V
     /// instructions they made ([`spirv_counts`]).
     pub counts: HashMap<String, (u32, u32)>,
@@ -11632,8 +11633,11 @@ pub(crate) mod tests {
             let mut spec = cs_spec([64, 1, 1]);
             spec.user_sgprs = 2;
             spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
-            let out = with_tr_set(set, || translate(&code, &plan, &spec)).unwrap();
-            assert!(out.guest_reads);
+            // (Read through the page table as NBA's vertex V#s are: built from user data alone the
+            // CPU resolves it, and neither check_rt_at nor rt_ref runs.)
+            spec.gpu_res = 1;
+            spec.tr_set = set;
+            let out = translate(&code, &plan, &spec).unwrap();
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
             let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);

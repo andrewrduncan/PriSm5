@@ -784,14 +784,20 @@ mod tests {
         let mut a = Asm::new();
         a.vop2("v_lshlrev_b32", 1, I(2), 0);
         a.mubuf("buffer_load_dword", 2, 1, 0, I(0), 0, true, false);
+        // v4 = the input's dword 64 (0), s16 = v4: the V#'s base is s8 + s16, which the CPU's
+        // analysis cannot know (a vector load), so the V# is read through the page table as
+        // NBA's are; built from user data alone it was resolved on the CPU and the page-table
+        // path never ran (and the host's binding of NUM_RECORDS -1 read zeros).
+        a.mubuf("buffer_load_dword", 4, 0, 0, I(0), 256, false, false);
         a.sopp("s_waitcnt", 0);
-        a.raw(&[0xbe8c0308, 0x870dff09, 0xffff, 0x880dff0d, 0x10000, 0xbe8e03ff, u32::MAX, 0xbe8f03ff, 0x30005004]);
+        // v_readfirstlane_b32 s16, v4; s_add_u32 s12, s8, s16
+        a.raw(&[0x7e200504, 0x800c1008, 0x870dff09, 0xffff, 0x880dff0d, 0x10000, 0xbe8e03ff, u32::MAX, 0xbe8f03ff, 0x30005004]);
         a.mubuf("buffer_load_dword", 3, 2, 12, I(0), 0, true, false);
         a.sopp("s_waitcnt", 0);
         a.mubuf("buffer_store_dword", 3, 1, 4, I(0), 0, true, false);
         a.sopp("s_endpgm", 0);
         let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-        let mut user = c::raw_buffer(c::INPUT_BASE, 256).to_vec();
+        let mut user = c::raw_buffer(c::INPUT_BASE, 260).to_vec();
         user.extend(c::raw_buffer(c::OUTPUT_BASE, 256));
         user.extend([DATA as u32, (DATA >> 32) as u32]);
         let run = |set: u32| {
@@ -807,7 +813,7 @@ mod tests {
                 code_orig: 0,
                 code: a.words(),
                 user: user.clone(),
-                buffers: vec![(c::INPUT_BASE, bytes(&offs)), (c::OUTPUT_BASE, bytes(&[c::UNWRITTEN; 64])), (DATA, data.clone())],
+                buffers: vec![(c::INPUT_BASE, bytes(&[offs.as_slice(), &[0]].concat())), (c::OUTPUT_BASE, bytes(&[c::UNWRITTEN; 64])), (DATA, data.clone())],
                 computes_addresses: true,
                 from: None,
             };
