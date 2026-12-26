@@ -17,6 +17,9 @@ before="$(restarts)"
 status=0
 # (backend-metal: another backend's crate, not in the game's build.)
 cargo test --locked --workspace --exclude backend-metal --no-fail-fast "$@" || status=$?
+# Again with all guest memory relocated (platform::guestspace), which finds code and tests that take
+# a guest address for the host's.
+DS_RELOCATE_ALL=1 cargo test --locked -p prism5 --no-fail-fast "$@" || status=$?
 after="$(restarts)"
 if [ "$after" -ne "$before" ]; then
   echo "test-mac.sh: the GPU was restarted $((after - before)) time(s) during the tests (reports: /Library/Logs/DiagnosticReports/gpuEvent-*)." >&2

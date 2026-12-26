@@ -48,7 +48,8 @@ host, not from one PC. Where systems reach the same end differently, share the c
 setup. Only what a system does not have is left out there, with the reason:
 `#[cfg_attr(target_os = "macos", ignore = "<why>")]`. A test never skips itself silently.
 
-**On the Mac**: `scripts/test-mac.sh` runs every crate's tests, the Metal backend's on the GPU, and
+**On the Mac**: `scripts/test-mac.sh` runs every crate's tests, the Metal backend's on the GPU,
+the game's a second time with all guest memory relocated (`DS_RELOCATE_ALL=1`), and
 also fails when the GPU was restarted meanwhile (a fault hits other tests than the one that caused
 it). `release.yml` runs it on the self-hosted Mac before it packages.
 

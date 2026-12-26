@@ -682,10 +682,13 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     if crate::platform::sys::is_access_fault(signal) && !info.is_null() && !context.is_null() {
         let uc = unsafe { &*(context as *const libc::ucontext_t) };
         let error = unsafe { crate::platform::sys::page_error(uc) };
+        // (The page states are by guest address: a relocated window's fault is at its host one.)
+        let at = unsafe { (*info).si_addr() } as u64;
+        let at = ::platform::guestspace::guest_of(at).unwrap_or(at);
         // An armed page (`hosted`, Linux page arming): a data access (an armed page never
         // touched yet faults as not present, so the present bit is not asked for).
         if error & (16 | 32 | 64) == 0
-            && crate::hosted::linux_fault(unsafe { (*info).si_addr() } as u64, error & 2 != 0, unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64)
+            && crate::hosted::linux_fault(at, error & 2 != 0, unsafe { crate::platform::sys::gregs(uc)[crate::platform::sys::REG_RIP] } as u64)
         {
             unsafe {
                 *errno = saved_errno;
@@ -693,7 +696,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             return;
         }
         if error & (2 | 16 | 32 | 64) == 2
-            && crate::gpu::resident::linux_write_fault(unsafe { (*info).si_addr() } as u64)
+            && crate::gpu::resident::linux_write_fault(at)
         {
             DIRECT.fetch_add(1, Ordering::Relaxed);
             RECOVERED.fetch_add(1, Ordering::Relaxed);

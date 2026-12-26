@@ -105,12 +105,12 @@ mod tests {
         use crate::platform::os::Win32::System::Memory::GetWriteWatch;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         const WRITE_WATCH_FLAG_RESET: u32 = 1;
-        let base = 0x6100_0000_0000u64;
         let m = 4u64 << 20;
         unsafe {
             // Three placeholders: [private][private][view].
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (3 * m) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (3 * m) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             assert!(VirtualFree(base as _, m as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "split 1: error {}", GetLastError());
             assert!(VirtualFree((base + m) as _, m as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "split 2: error {}", GetLastError());
             for k in 0..2 {
@@ -164,11 +164,11 @@ mod tests {
     fn write_watch_at_16k() {
         use crate::platform::os::Win32::System::Memory::GetWriteWatch;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let base = 0x6200_0000_0000u64;
         let k = 16u64 << 10;
         unsafe {
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (4 * k) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (4 * k) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             for i in 0..3 {
                 assert!(VirtualFree((base + i * k) as _, k as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "split at {i}: error {}", GetLastError());
             }
@@ -203,11 +203,11 @@ mod tests {
     fn windowed_private_allocations() {
         use crate::platform::os::Win32::System::Memory::{GetWriteWatch, MEM_DECOMMIT, PAGE_READONLY};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let base = 0x6300_0000_0000u64;
         let w = 1u64 << 20;
         unsafe {
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             for k in 0..2 {
                 isolate(base + k * w, w).expect("isolating a window");
                 let q = VirtualAlloc2(std::ptr::null_mut(), (base + k * w) as _, w as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_NOACCESS, std::ptr::null_mut(), 0);
