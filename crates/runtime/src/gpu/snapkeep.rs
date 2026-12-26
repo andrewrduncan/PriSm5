@@ -152,9 +152,9 @@ pub fn take(al: u64, n: u64) -> Option<Arc<Kept>> {
     };
     // SAFETY: the guest range is readable (the caller checked) and the copy's block is the
     // arena's, n bytes, never written after its copy was made.
-    let src = unsafe { std::slice::from_raw_parts(al as *const u8, n as usize) };
+    let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(al as u64) as *const u8, n as usize) };
     if let Some(k) = kept {
-        if unsafe { std::slice::from_raw_parts(k.ptr as *const u8, n as usize) } == src {
+        if unsafe { std::slice::from_raw_parts(::platform::guestspace::host(k.ptr as u64) as *const u8, n as usize) } == src {
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[2].fetch_add(n, Ordering::Relaxed);
             return Some(k);
@@ -164,7 +164,7 @@ pub fn take(al: u64, n: u64) -> Option<Arc<Kept>> {
         STATS[5].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), k.ptr as *mut u8, n as usize) };
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ::platform::guestspace::host(k.ptr as u64) as *mut u8, n as usize) };
     STATS[1].fetch_add(1, Ordering::Relaxed);
     let k = Arc::new(k);
     let old = shard(key).lock().get_or_insert_with(Shard::default).at(frame).now.insert(key, k.clone());

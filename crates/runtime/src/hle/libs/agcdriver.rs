@@ -127,7 +127,7 @@ sysv! {
     fn sceAgcDriverSubmitDcb(packet: *const u64) -> i32 {
         if packet.is_null() { return ERR_EINVAL; }
         let addr = *packet;
-        let size = *(packet as *const u32).add(2);
+        let size = *(::platform::guestspace::host(packet as u64) as *const u32).add(2);
         crate::platform::graphics::submit(crate::platform::graphics::GFX, vec![(addr, size)]);
         0
     }
@@ -158,7 +158,7 @@ sysv! {
     fn sceAgcDriverSubmitAcb(queue: u32, packet: *const u64) -> i32 {
         if packet.is_null() { return ERR_EINVAL; }
         let addr = *packet;
-        let size = *(packet as *const u32).add(2);
+        let size = *(::platform::guestspace::host(packet as u64) as *const u32).add(2);
         crate::platform::graphics::submit(queue, vec![(addr, size)]);
         0
     }
@@ -190,12 +190,12 @@ sysv! {
     fn sceAgcDriverGetEqEventType(ev: *const u8) -> i32 {
         if ev.is_null() { return 0; }
         let filter = *(ev.add(8) as *const i16);
-        if filter == crate::hle::kernel::equeue::EVFILT_GRAPHICS { *(ev as *const u64) as i32 } else { *(ev.add(16) as *const u64) as i32 }
+        if filter == crate::hle::kernel::equeue::EVFILT_GRAPHICS { *(::platform::guestspace::host(ev as u64) as *const u64) as i32 } else { *(ev.add(16) as *const u64) as i32 }
     }
     fn sceAgcDriverGetEqContextId(ev: *const u8) -> u32 {
         if ev.is_null() { return 0; }
         let filter = *(ev.add(8) as *const i16);
-        if filter == crate::hle::kernel::equeue::EVFILT_GRAPHICS { *(ev.add(16) as *const u64) as u32 } else { *(ev as *const u64) as u32 }
+        if filter == crate::hle::kernel::equeue::EVFILT_GRAPHICS { *(ev.add(16) as *const u64) as u32 } else { *(::platform::guestspace::host(ev as u64) as *const u64) as u32 }
     }
 
     // ---- workload streams (GPU profiling of the title's workloads): accepted.

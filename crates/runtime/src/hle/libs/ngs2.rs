@@ -176,7 +176,7 @@ unsafe fn raw_once(id: u32, p: *const u8, size: usize) {
             if size >= 16 {
                 let at = (p.add(8) as *const u64).read_unaligned() as usize;
                 if guest_readable(at, 64) {
-                    let there: Vec<String> = std::slice::from_raw_parts(at as *const u8, 64).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+                    let there: Vec<String> = std::slice::from_raw_parts(::platform::guestspace::host(at as u64) as *const u8, 64).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
                     crate::info!("ngs2: param {id:#010x} #{n}: 64 bytes at {at:#x}: {}", there.join(" "));
                 }
             }
@@ -225,7 +225,7 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
         let ports = super::ngs2_mix::PORTS as u32;
         match id {
             0x0000_0001 => {
-                let (m, n, levels) = (u(0) as usize, u(1) as usize, q(1) as *const f32);
+                let (m, n, levels) = (u(0) as usize, u(1) as usize, ::platform::guestspace::host(q(1)) as *const f32);
                 if m < v.matrices.len() && !levels.is_null() {
                     v.matrices[m] = std::slice::from_raw_parts(levels, n.min(64)).iter().map(|&x| finite(x)).collect();
                 }
@@ -250,7 +250,7 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
             }
             0x1000_0000 if v.kind == Kind::Sampler => v.setup(Format { ty: u(0), channels: u(1), rate: u(2), config: u(3) }),
             0x1000_0001 if v.kind == Kind::Sampler => {
-                let (data, flags, count, list) = (q(0) as usize, u(2), u(3) as usize, q(2) as *const u8);
+                let (data, flags, count, list) = (q(0) as usize, u(2), u(3) as usize, ::platform::guestspace::host(q(2)) as *const u8);
                 let blocks: Vec<Block> = (0..count.min(64))
                     .map(|k| {
                         let b = list.add(k * 40);
@@ -429,7 +429,7 @@ sysv! {
             let (value, index) = ((c.add(8) as *const u64).read_unaligned(), (id >> 24) as usize);
             match id & 0xff_ffff {
                 2 => { if !v.event(value as u32) { unknown("event", value as u32, 16); } }
-                5 if index < v.matrices.len() && value != 0 => v.matrices[index] = std::slice::from_raw_parts(value as *const f32, count.min(64)).iter().map(|&x| finite(x)).collect(),
+                5 if index < v.matrices.len() && value != 0 => v.matrices[index] = std::slice::from_raw_parts(::platform::guestspace::host(value) as *const f32, count.min(64)).iter().map(|&x| finite(x)).collect(),
                 6 if index < v.ports.len() => v.ports[index].volume = finite(f32::from_bits(value as u32)),
                 7 if index < v.ports.len() => v.ports[index].matrix = value as u32 as i32,
                 _ => unknown("command", id, 16),
@@ -467,7 +467,7 @@ sysv! {
     fn sceNgs2SystemResetOption(option: *mut u8) -> i32 {
         if option.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         std::ptr::write_bytes(option, 0, SYSTEM_OPTION_BYTES);
-        (option as *mut u64).write_unaligned(SYSTEM_OPTION_BYTES as u64);
+        (::platform::guestspace::host(option as u64) as *mut u64).write_unaligned(SYSTEM_OPTION_BYTES as u64);
         let words = option.add(8 + 64 + 32 + 4) as *mut u32;
         for (k, v) in [512u32, 256, 48_000, 8].into_iter().enumerate() {
             words.add(k).write_unaligned(v);
@@ -578,7 +578,7 @@ sysv! {
             if let Some((mx, _)) = m.systems.get_mut(&system) { mx.finish(&r, &buffers) }
         } else {
             for b in &buffers {
-                if b.at != 0 { std::ptr::write_bytes(b.at as *mut u8, 0, b.size); }
+                if b.at != 0 { std::ptr::write_bytes(::platform::guestspace::host(b.at as u64) as *mut u8, 0, b.size); }
             }
         }
         m.rendering.remove(&system);

@@ -398,7 +398,7 @@ fn render(lines: &[Line], frame_h: u32) -> (Vec<u8>, u32, u32) {
             }
         }
         GdiFlush();
-        out.copy_from_slice(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize));
+        out.copy_from_slice(std::slice::from_raw_parts(::platform::guestspace::host(bits as u64) as *const u8, (w * h * 4) as usize));
         for p in out.chunks_exact_mut(4) {
             p[3] = 255;
         }

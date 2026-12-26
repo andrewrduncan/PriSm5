@@ -960,7 +960,7 @@ mod tests {
     fn live_filter_is_exact_in_the_span_and_forgets_dropped_regions() {
         let mut t = Tracker::default();
         // (An address no other test uses: the counts are global.)
-        let base = 0x17_8000_0000;
+        let base = LIVE_HI - 0x8000_0000;
         assert!(!may_have_region(base, 0x1000));
         t.add(base + 0x2_0000, 0x1_0000);
         assert!(may_have_region(base + 0x2_0000, 4));

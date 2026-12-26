@@ -94,7 +94,7 @@ fn ok_out(a: u64, n: u64) -> bool {
 
 /// The block at `a`, or None for an address that holds none.
 unsafe fn read<T: Copy>(a: u64) -> Option<T> {
-    ok(a, size_of::<T>() as u64).then(|| std::ptr::read_unaligned(a as *const T))
+    ok(a, size_of::<T>() as u64).then(|| std::ptr::read_unaligned(::platform::guestspace::host(a) as *const T))
 }
 
 /// The work memory a decoder of these parameters asks for.
@@ -263,13 +263,13 @@ sysv! {
         if size < need { return INVALID_SIZE; }
         if !ok_out(handle, 8) || !ok_out(work, need as u64) { return INVALID_ADDR; }
         let at = work.next_multiple_of(32);
-        std::ptr::write(at as *mut Context, Context { this: at, max_width: p.max_width.next_multiple_of(32) });
-        std::ptr::write_unaligned(handle as *mut u64, at);
+        std::ptr::write(::platform::guestspace::host(at) as *mut Context, Context { this: at, max_width: p.max_width.next_multiple_of(32) });
+        std::ptr::write_unaligned(::platform::guestspace::host(handle) as *mut u64, at);
         0
     }
     fn sceJpegDecDelete(handle: u64) -> i32 {
         if context(handle).is_none() { return INVALID_HANDLE; }
-        std::ptr::write(handle as *mut Context, Context { this: 0, max_width: 0 });
+        std::ptr::write(::platform::guestspace::host(handle) as *mut Context, Context { this: 0, max_width: 0 });
         0
     }
     fn sceJpegDecParseHeader(param: u64, info: u64) -> i32 {
@@ -278,9 +278,9 @@ sysv! {
         if p.jpeg_size == 0 { return INVALID_SIZE; }
         if !scale_ok(p.mode, p.down_scale) { return INVALID_PARAM; }
         if !ok_out(info, size_of::<ImageInfo>() as u64) || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
-        let b = &std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize).to_vec()[..];
+        let b = &std::slice::from_raw_parts(::platform::guestspace::host(p.jpeg) as *const u8, p.jpeg_size as usize).to_vec()[..];
         let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
-        std::ptr::write_unaligned(info as *mut ImageInfo, i);
+        std::ptr::write_unaligned(::platform::guestspace::host(info) as *mut ImageInfo, i);
         0
     }
     /// Returns the image's width and height as 16 bits each. `info` may be null.
@@ -295,16 +295,16 @@ sysv! {
             return INVALID_PARAM;
         };
         if p.image % texel as u64 != 0 || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
-        let b = &std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize).to_vec()[..];
+        let b = &std::slice::from_raw_parts(::platform::guestspace::host(p.jpeg) as *const u8, p.jpeg_size as usize).to_vec()[..];
         let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
         let pitch = match fit(&i, &p, texel, c.max_width) { Ok(n) => n, Err(e) => return e };
         if !ok_out(p.image, pitch * i.out_height as u64) { return INVALID_ADDR; }
         let px = match decode(b, &i, p.down_scale as u32, p.format, p.alpha as u8) { Ok(px) => px, Err(e) => return e };
         for (y, row) in px.chunks_exact((i.out_width * texel) as usize).enumerate() {
-            std::ptr::copy_nonoverlapping(row.as_ptr(), (p.image + y as u64 * pitch) as *mut u8, row.len());
+            std::ptr::copy_nonoverlapping(row.as_ptr(), ::platform::guestspace::host(p.image + y as u64 * pitch) as *mut u8, row.len());
         }
         if ok_out(info, size_of::<ImageInfo>() as u64) {
-            std::ptr::write_unaligned(info as *mut ImageInfo, i);
+            std::ptr::write_unaligned(::platform::guestspace::host(info) as *mut ImageInfo, i);
         }
         if i.out_width > 32767 || i.out_height > 32767 { 0 } else { (i.out_width << 16 | i.out_height) as i32 }
     }

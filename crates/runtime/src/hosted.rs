@@ -250,7 +250,7 @@ pub fn init() {
             crate::error!("hosted: cannot map {name}: error {}", GetLastError());
             return;
         }
-        let s = v.Value as *mut Shared;
+        let s = ::platform::guestspace::host(v.Value as u64) as *mut Shared;
         if (*s).magic != MAGIC {
             crate::error!("hosted: {name} is not the host's mapping");
             return;
@@ -987,7 +987,7 @@ pub fn run_host() -> ! {
             eprintln!("prism5 --host: MapViewOfFile: error {}", GetLastError());
             std::process::exit(2);
         }
-        let s = v.Value as *mut Shared;
+        let s = ::platform::guestspace::host(v.Value as u64) as *mut Shared;
         (*s).magic = MAGIC;
         &*s
     };
@@ -1512,7 +1512,7 @@ fn self_test() -> Result<String, String> {
     for i in 0..N {
         let a = base + (i % 256) * PAGE;
         arm(a, PAGE)?;
-        if unsafe { probe(a as *mut u32) } != 0 {
+        if unsafe { probe(::platform::guestspace::host(a as u64) as *mut u32) } != 0 {
             changed += 1;
         }
     }
@@ -1554,10 +1554,10 @@ fn held_test() -> Result<String, String> {
     let page = move |k: u64| a + k * PAGE;
     let fill = move |k: u64, v: u32| {
         for w in 0..PAGE / 4 {
-            unsafe { std::ptr::write_volatile((page(k) + 4 * w) as *mut u32, v + k as u32) };
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(((page(k) + 4 * w)) as u64) as *mut u32, v + k as u32) };
         }
     };
-    let word = move |k: u64, w: u64| unsafe { std::ptr::read_volatile((page(k) + 4 * w) as *const u32) };
+    let word = move |k: u64, w: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((page(k) + 4 * w)) as u64) as *const u32) };
     // (The protection as the system has it: `mem::os_readable` reads armed
     // pages as readable.)
     let noaccess = |p: u64| {
@@ -1756,14 +1756,14 @@ fn tracking_test() -> Result<String, String> {
     if !all_armed(a, PAGES * PAGE) {
         return Err("taken pages not armed through the host".into());
     }
-    if unsafe { probe((a + 3 * PAGE) as *mut u32) } != 0 {
+    if unsafe { probe(::platform::guestspace::host(((a + 3 * PAGE)) as u64) as *mut u32) } != 0 {
         return Err("a write fault on a taken page changed the values below the stack pointer".into());
     }
     take("page 3 written", &[3])?;
     take("nothing written since", &[])?;
     unsafe {
-        std::ptr::write_volatile((a + 5 * PAGE) as *mut u32, 7);
-        std::ptr::write_volatile((a + 9 * PAGE + 100) as *mut u32, 7);
+        std::ptr::write_volatile(::platform::guestspace::host(((a + 5 * PAGE)) as u64) as *mut u32, 7);
+        std::ptr::write_volatile(::platform::guestspace::host(((a + 9 * PAGE + 100)) as u64) as *mut u32, 7);
     }
     take("pages 5 and 9 written", &[5, 9])?;
     take("nothing written since", &[])?;
@@ -1824,7 +1824,7 @@ fn claim_in_child(s: &Shared, process: HANDLE) {
     let parts = [(GUEST_BASE, GUEST_END - GUEST_BASE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER), (CUDA_LO, CUDA_HI - CUDA_LO, MEM_RESERVE)];
     for (i, &(at, size, kind)) in parts.iter().enumerate() {
         // SAFETY: a reservation in the child's address space, nothing of the host's touched.
-        let p = unsafe { VirtualAlloc2(process, at as *const _, size as usize, kind, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+        let p = unsafe { VirtualAlloc2(process, ::platform::guestspace::host(at as u64) as *const _, size as usize, kind, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
         if p as u64 == at {
             s.claim[i].store(1, Ordering::Release);
         } else {

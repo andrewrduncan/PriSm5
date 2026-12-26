@@ -141,16 +141,16 @@ impl BitReader<'_> {
 // Guest memory helpers
 
 unsafe fn rd32(a: u64) -> u32 {
-    unsafe { std::ptr::read_volatile(a as *const u32) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) }
 }
 unsafe fn wr32(a: u64, v: u32) {
-    unsafe { std::ptr::write_volatile(a as *mut u32, v) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u32, v) }
 }
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { std::ptr::read_volatile(a as *const u64) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { std::ptr::write_volatile(a as *mut u64, v) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, v) }
 }
 
 /// Appends a record to the command buffer at `cb` (space-checked).
@@ -169,7 +169,7 @@ fn append(cb: u64, rec: &[u8]) -> i32 {
             crate::warn!("ampr: command buffer {cb:#x} full ({off:#x}+{:#x} > {size:#x})", rec.len());
             return sce(EBUSY);
         }
-        std::ptr::copy_nonoverlapping(rec.as_ptr(), (data + off) as *mut u8, rec.len());
+        std::ptr::copy_nonoverlapping(rec.as_ptr(), ::platform::guestspace::host(((data + off)) as u64) as *mut u8, rec.len());
         wr32(cb + OFF_OFFSET, (off + rec.len() as u64) as u32);
         wr32(cb + OFF_NUM, rd32(cb + OFF_NUM) + 1);
     }
@@ -438,7 +438,7 @@ fn submit(cb: u64, prio: u32, result: u64) -> Result<u32, i32> {
         return Err(EINVAL);
     }
     // Snapshot: the title may reset and refill the buffer once submitted.
-    let records = unsafe { std::slice::from_raw_parts(data as *const u8, len).to_vec() };
+    let records = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(data as u64) as *const u8, len).to_vec() };
     let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     if id == 0 {
         id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +556,7 @@ fn commit_staged(staged: pipeline::Staged) -> Result<(), i32> {
         // within kernel_io, with the same memory protection protocol.
         #[cfg(target_os = "linux")]
         {
-            let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, bytes.len()) };
+            let buf = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(dest as u64) as *mut u8, bytes.len()) };
             let what_at = |done| format!("apr: staged read {} [{:#x}] into {:#x}", file.path, offset + done, dest + done);
             crate::mem::kernel_read_at(&what_at, buf, offset, |out, at| {
                 let source = &bytes[(at - offset) as usize..][..out.len()];
@@ -570,7 +570,7 @@ fn commit_staged(staged: pipeline::Staged) -> Result<(), i32> {
         return Err(EIO);
     } else {
         let result = crate::mem::kernel_io(&what, dest, size, true, || {
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ::platform::guestspace::host(dest as u64) as *mut u8, bytes.len()) };
             Ok(bytes.len())
         });
         crate::platform::file_hooks::note_kernel_read(dest, size, offset, &result, &what);
@@ -598,7 +598,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         let what = || format!("apr: read {} [{offset:#x}] into {dest:#x} (memory)", f.path);
         let src = &d[offset as usize..(offset + size) as usize];
         let result = crate::mem::kernel_io(&what, dest, size, true, || {
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dest as *mut u8, src.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ::platform::guestspace::host(dest as u64) as *mut u8, src.len()) };
             Ok(src.len())
         });
         crate::platform::file_hooks::note_kernel_read(dest, size, offset, &result, &what);
@@ -611,7 +611,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         if crate::hle::iostat::note("apr", &f.path, crate::hle::iostat::What::Read, size) {
             crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x} (archive)", f.path);
         }
-        let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
+        let buf = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(dest as u64) as *mut u8, size as usize) };
         match crate::hle::kernel::fs::read_archive_into_apr(&f.path, a, *node, buf, offset, true) {
             Ok(n) if n as u64 == size => {}
             _ => return Err(EIO),
@@ -627,7 +627,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
     // The kernel writes the buffer: write-tracked pages cannot fault.
     let _w = crate::platform::file_hooks::host_write(dest, size);
     crate::platform::file_hooks::trace_writes(|| format!("apr read of {} [{offset:#x}]", f.path), dest, size);
-    let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
+    let buf = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(dest as u64) as *mut u8, size as usize) };
     let what = |done| format!("apr: read {} [{:#x}] into {:#x}", f.path, offset + done, dest + done);
     match crate::mem::file_read_at(&what, buf, offset, |buf, at| h.seek_read(buf, at)) {
         Ok(n) if n == buf.len() => {}
@@ -1608,7 +1608,7 @@ fn amm_submit(data: u64, bytes: u32, prio: u32, result: u64) -> Result<u32, i32>
     if prio > 2 {
         return Err(EINVAL);
     }
-    let records = unsafe { std::slice::from_raw_parts(data as *const u8, bytes as usize).to_vec() };
+    let records = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(data as u64) as *const u8, bytes as usize).to_vec() };
     let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     if id == 0 {
         id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1622,7 +1622,7 @@ fn amm_submit(data: u64, bytes: u32, prio: u32, result: u64) -> Result<u32, i32>
 sysv! {
     // ---- object lifetime / buffer management
     fn sceAmprCommandBufferConstructor(cb: u64) -> i32 {
-        if cb != 0 { std::ptr::write_bytes(cb as *mut u8, 0, HEADER_SIZE as usize); }
+        if cb != 0 { std::ptr::write_bytes(::platform::guestspace::host(cb as u64) as *mut u8, 0, HEADER_SIZE as usize); }
         0
     }
     fn sceAmprCommandBufferDestructor(cb: u64) -> i32 { 0 }
@@ -1801,7 +1801,7 @@ sysv! {
         if out.is_null() { return sce(EINVAL); }
         std::ptr::write_bytes(out, 0, 0x18);
         let a = AMM.lock();
-        *(out as *mut u64) = a.owned.values().map(|o| o.1).sum();
+        *(::platform::guestspace::host(out as u64) as *mut u64) = a.owned.values().map(|o| o.1).sum();
         *(out.add(0x10) as *mut u32) = 0x7;
         0
     }
@@ -2234,7 +2234,7 @@ mod io_tests {
             let mut submission = Submission { id: 1, cb: 0, records, result: 0, at: std::time::Instant::now(), file: true, crosses: false, prepared: Default::default() };
             assert_eq!(execute(&mut submission, false), (0, 0));
             assert_eq!(marker, 1);
-            assert_eq!(std::slice::from_raw_parts(destination as *const u8, bytes.len()), bytes);
+            assert_eq!(std::slice::from_raw_parts(::platform::guestspace::host(destination as u64) as *const u8, bytes.len()), bytes);
             // Metadata still advertises the original length; the actual file ends early.
             // APR must fail the read and leave the following completion marker untouched.
             marker = 0;

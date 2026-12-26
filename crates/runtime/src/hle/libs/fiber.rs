@@ -351,7 +351,7 @@ unsafe fn call_on_stack<R, F: FnOnce() -> R>(top: u64, limit: u64, f: F) -> R {
         r: Option<R>,
     }
     unsafe extern "C" fn tramp<R, F: FnOnce() -> R>(p: *mut u8) {
-        let c = unsafe { &mut *(p as *mut Call<F, R>) };
+        let c = unsafe { &mut *(::platform::guestspace::host(p as u64) as *mut Call<F, R>) };
         c.r = Some((c.f.take().unwrap())());
     }
     let mut c = Call { f: Some(f), r: None };
@@ -387,7 +387,7 @@ const ALT_SIZE: u64 = 1 << 20;
 const CALL_GAP: u64 = 0x400;
 
 fn field(fiber: u64, off: u64) -> *mut u64 {
-    (fiber + off) as *mut u64
+    ::platform::guestspace::host(((fiber + off)) as u64) as *mut u64
 }
 
 /// The stack pointer of the HLE call running on this thread's fiber's host stack (where its
@@ -446,7 +446,7 @@ pub fn guest_stack_words(n: usize) -> Option<Vec<u64>> {
     }
     let hi = STACK_HI.with(|c| c.get());
     let n = n.min(((hi - g) / 8) as usize);
-    Some((0..n).map(|i| unsafe { *((g + 8 * i as u64) as *const u64) }).collect())
+    Some((0..n).map(|i| unsafe { *(::platform::guestspace::host(((g + 8 * i as u64)) as u64) as *const u64) }).collect())
 }
 
 /// Runs a guest function called by HLE code. On a fiber's host stack it
@@ -475,7 +475,7 @@ pub unsafe fn guest_callback<R, F: FnOnce() -> R>(f: F) -> R {
 }
 
 fn busy(fiber: u64) -> &'static std::sync::atomic::AtomicU64 {
-    unsafe { &*((fiber + OBJ_BUSY) as *const std::sync::atomic::AtomicU64) }
+    unsafe { &*(::platform::guestspace::host(((fiber + OBJ_BUSY)) as u64) as *const std::sync::atomic::AtomicU64) }
 }
 
 /// Claims a fiber the bookkeeping just marked running: waits until its last
@@ -491,7 +491,7 @@ fn claim(fiber: u64) -> u64 {
             crate::warn!("fiber {fiber:#x}: still waiting for its context ({spins} spins)");
         }
     }
-    unsafe { *((fiber + OBJ_RSP) as *const u64) }
+    unsafe { *(::platform::guestspace::host(((fiber + OBJ_RSP)) as u64) as *const u64) }
 }
 
 /// Pattern in the lowest bytes of each context (contexts of at least
@@ -506,7 +506,7 @@ fn guard_damage(f: &Fiber) -> Option<(u64, u64)> {
     if f.ctx_size < GUARD_MIN_CONTEXT {
         return None;
     }
-    let words = (0..GUARD_WORDS).filter(|i| unsafe { *((f.ctx + i * 8) as *const u64) } != GUARD_WORD);
+    let words = (0..GUARD_WORDS).filter(|i| unsafe { *(::platform::guestspace::host(((f.ctx + i * 8)) as u64) as *const u64) } != GUARD_WORD);
     let (mut hi, mut n) = (0, 0);
     for i in words {
         hi = i * 8 + 8;
@@ -639,7 +639,7 @@ fn with<R>(f: impl FnOnce(&mut HashMap<u64, Fiber>) -> R) -> R {
 }
 
 fn valid(fiber: u64) -> bool {
-    fiber != 0 && unsafe { *(fiber as *const u64) } == FIBER_MAGIC && with(|m| m.contains_key(&fiber))
+    fiber != 0 && unsafe { *(::platform::guestspace::host(fiber as u64) as *const u64) } == FIBER_MAGIC && with(|m| m.contains_key(&fiber))
 }
 
 /// Prepares the initial stack of a fiber: ds_fiber_switch "returns" into
@@ -651,7 +651,7 @@ unsafe fn prepare_stack(_fiber: u64, f: &Fiber) -> u64 {
     let top = (f.ctx + f.ctx_size) & !15;
     let x = top - 8; // return slot; rsp == top (16-aligned) after `ret`
     unsafe {
-        let w = |a: u64, v: u64| std::ptr::write(a as *mut u64, v);
+        let w = |a: u64, v: u64| std::ptr::write(::platform::guestspace::host(a as u64) as *mut u64, v);
         w(x, ds_fiber_start as *const () as u64);
         w(x - 8, 0); // rbp
         w(x - 16, 0); // rbx
@@ -677,7 +677,7 @@ unsafe fn prepare_stack(fiber: u64, f: &Fiber) -> u64 {
         }
         *field(fiber, OBJ_ALT_BASE) = base;
         let sp = base + ALT_SIZE - 176;
-        let w = |o: u64, v: u64| std::ptr::write((sp + o) as *mut u64, v);
+        let w = |o: u64, v: u64| std::ptr::write(::platform::guestspace::host(((sp + o)) as u64) as *mut u64, v);
         for o in (0..176).step_by(8) {
             w(o, 0);
         }
@@ -700,11 +700,11 @@ const ARG_SLOT: u64 = 16; // x21
 unsafe fn deliver(fiber: u64, f: &mut Fiber, arg: u64) {
     unsafe {
         if !f.started {
-            let rsp = *((fiber + OBJ_RSP) as *const u64);
-            std::ptr::write((rsp + ARG_SLOT) as *mut u64, arg);
+            let rsp = *(::platform::guestspace::host(((fiber + OBJ_RSP)) as u64) as *const u64);
+            std::ptr::write(::platform::guestspace::host(((rsp + ARG_SLOT)) as u64) as *mut u64, arg);
             f.started = true;
         } else if f.arg_on_run_ptr != 0 {
-            std::ptr::write(f.arg_on_run_ptr as *mut u64, arg);
+            std::ptr::write(::platform::guestspace::host(f.arg_on_run_ptr as u64) as *mut u64, arg);
         }
     }
 }
@@ -725,15 +725,15 @@ sysv! {
         };
         if ctx_size >= GUARD_MIN_CONTEXT {
             for i in 0..GUARD_WORDS {
-                *((ctx + i * 8) as *mut u64) = GUARD_WORD;
+                *(::platform::guestspace::host(((ctx + i * 8)) as u64) as *mut u64) = GUARD_WORD;
             }
         }
-        std::ptr::write_bytes(fiber as *mut u8, 0, 0x100);
-        *(fiber as *mut u64) = FIBER_MAGIC;
+        std::ptr::write_bytes(::platform::guestspace::host(fiber as u64) as *mut u8, 0, 0x100);
+        *(::platform::guestspace::host(fiber as u64) as *mut u64) = FIBER_MAGIC;
         // (After the object is cleared: it keeps the host stack's base, `OBJ_ALT_BASE`, which
         // `sceFiberFinalize` frees.)
         let rsp = prepare_stack(fiber, &f);
-        *((fiber + OBJ_RSP) as *mut u64) = rsp;
+        *(::platform::guestspace::host(((fiber + OBJ_RSP)) as u64) as *mut u64) = rsp;
         crate::info!("fiber {fiber:#x} '{}' entry {} ctx {ctx:#x}+{ctx_size:#x}", f.name, crate::loader::describe_addr(entry));
         with(|m| m.insert(fiber, f));
         0
@@ -748,7 +748,7 @@ sysv! {
             crate::platform::stack::free(alt, ALT_SIZE as usize);
             *field(fiber, OBJ_ALT_BASE) = 0;
         }
-        *(fiber as *mut u64) = 0;
+        *(::platform::guestspace::host(fiber as u64) as *mut u64) = 0;
         0
     }
     fn sceFiberRun(fiber: u64, arg: u64, ret_out: *mut u64) -> i32 {
@@ -793,14 +793,14 @@ sysv! {
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
         let rsp = claim(fiber);
-        ds_fiber_switch((cur + OBJ_RSP) as *mut u64, rsp, (cur + OBJ_BUSY) as *mut u64);
+        ds_fiber_switch(::platform::guestspace::host(((cur + OBJ_RSP)) as u64) as *mut u64, rsp, ::platform::guestspace::host(((cur + OBJ_BUSY)) as u64) as *mut u64);
         0
     }
     fn sceFiberReturnToThread(ret: u64, arg_on_run: *mut u64) -> i32 {
         let cur = CURRENT.with(|c| c.get());
         if cur == 0 { return ERR_PERMISSION; }
         let p = RUN_RESULT_PTR.with(|c| c.get());
-        if p != 0 { *(p as *mut u64) = ret; }
+        if p != 0 { *(::platform::guestspace::host(p as u64) as *mut u64) = ret; }
         let report = with(|m| {
             let c = m.get_mut(&cur).unwrap();
             c.running = false;
@@ -810,7 +810,7 @@ sysv! {
         if let Some(r) = report { crate::error!("{r}"); }
         CURRENT.with(|c| c.set(0));
         set_stack(0, 0);
-        ds_fiber_switch((cur + OBJ_RSP) as *mut u64, RUN_RSP.with(|c| c.get()), (cur + OBJ_BUSY) as *mut u64);
+        ds_fiber_switch(::platform::guestspace::host(((cur + OBJ_RSP)) as u64) as *mut u64, RUN_RSP.with(|c| c.get()), ::platform::guestspace::host(((cur + OBJ_BUSY)) as u64) as *mut u64);
         0
     }
     fn sceFiberGetSelf(out: *mut u64) -> i32 {
@@ -853,15 +853,21 @@ pub fn register(r: &mut Registry) {
 mod linux_tests {
     use super::*;
 
+    /// Whether runtime code a fiber calls starts on the fiber's own stack and moves off it (x86).
+    /// Native arm64 runs it on the host's stacks throughout (`ds_call_on_stack` there).
+    const ON_FIBER: bool = cfg!(target_arch = "x86_64");
+
     guest! {
     unsafe extern "sysv64" fn entry(initial: u64, arg: u64) {
         assert_eq!(initial, 17);
         assert_eq!(arg, 23);
-        let fiber = on_fiber_stack().expect("on guest fiber");
+        let fiber = CURRENT.with(|c| c.get());
+        assert_ne!(fiber, 0, "on guest fiber");
+        assert_eq!(on_fiber_stack(), ON_FIBER.then_some(fiber));
         let answer = unsafe { on_host_stack(fiber, || {
             assert!(on_fiber_stack().is_none());
             let v = unsafe { guest_callback(|| {
-                assert!(on_fiber_stack().is_some());
+                assert_eq!(on_fiber_stack().is_some(), ON_FIBER);
                 42
             }) };
             v + 1
@@ -876,7 +882,8 @@ mod linux_tests {
 
     #[test]
     fn fiber_host_callback_and_resume_keep_stack_bounds() {
-        crate::platform::tls::set(0, 0);
+        // (The slot a run takes at its start: on macOS a key that must be made first.)
+        crate::platform::tls::set(crate::tls::init_slot().unwrap(), 0);
         let bounds = teb_bounds();
         let context = crate::platform::vm::Reservation::new_at(0, 64 << 10).unwrap();
         context.protect(0, 64 << 10, crate::platform::vm::READ | crate::platform::vm::WRITE).unwrap();

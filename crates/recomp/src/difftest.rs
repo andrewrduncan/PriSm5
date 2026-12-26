@@ -182,7 +182,10 @@ fn testable(i: &Instruction) -> Result<(), &'static str> {
     if matches!(i.mnemonic(), Mnemonic::Insertq | Mnemonic::Extrq) {
         return Err("SSE4a (not in Rosetta)");
     }
-    if matches!(i.mnemonic(), Mnemonic::Cpuid | Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Xgetbv | Mnemonic::Syscall | Mnemonic::Hlt) {
+    if i.mnemonic() == Mnemonic::Adcx {
+        return Err("ADX (not in Rosetta)");
+    }
+    if matches!(i.mnemonic(), Mnemonic::Monitorx | Mnemonic::Mwaitx | Mnemonic::Cpuid | Mnemonic::Rdtsc | Mnemonic::Rdtscp | Mnemonic::Ud2 | Mnemonic::Int3 | Mnemonic::Xgetbv | Mnemonic::Syscall | Mnemonic::Hlt) {
         return Err("system");
     }
     if (i.op_count() > 0 && i.op_kind(0) == OpKind::Register && i.op_register(0) == Register::RSP) || (i.op_count() > 1 && i.mnemonic() == Mnemonic::Xchg && i.op_register(1) == Register::RSP) {

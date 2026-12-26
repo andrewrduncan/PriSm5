@@ -38,9 +38,9 @@ unsafe fn to_stereo(p: &Port, ptr: *const u8) -> Vec<f32> {
     let float = matches!(p.format & 0xFF, 3 | 4 | 5 | 7);
     let sample = |i: usize| -> f32 {
         if float {
-            unsafe { *(ptr as *const f32).add(i) }
+            unsafe { *(::platform::guestspace::host(ptr as u64) as *const f32).add(i) }
         } else {
-            (unsafe { *(ptr as *const i16).add(i) }) as f32 / 32768.0
+            (unsafe { *(::platform::guestspace::host(ptr as u64) as *const i16).add(i) }) as f32 / 32768.0
         }
     };
     let vol = |c: usize| p.volume[c.min(7)] as f32 / 32768.0;
@@ -82,9 +82,9 @@ pub extern "sysv64" fn rad_speaker_hook(regs: *const u64, _arg: u32) {
     if voice == 0 || matrix == 0 {
         return;
     }
-    let ch = unsafe { std::ptr::read_unaligned((voice + 0x38) as *const u32) };
+    let ch = unsafe { std::ptr::read_unaligned(::platform::guestspace::host(((voice + 0x38)) as u64) as *const u32) };
     let n = (count.min(8) * ch.clamp(1, 8)) as usize;
-    let at = |i: usize| (matrix + 4 * i as u64) as *mut f32;
+    let at = |i: usize| ::platform::guestspace::host(((matrix + 4 * i as u64)) as u64) as *mut f32;
     let mut fixed = false;
     if ch == 2 && count >= 2 {
         let g0 = unsafe { std::ptr::read_unaligned(at(0)) };
@@ -141,7 +141,7 @@ unsafe fn raw_add(h: i32, p: &Port, ptr: *const u8) {
     let float = matches!(p.format & 0xFF, 3 | 4 | 5 | 7);
     let e = rc.ports.entry(h).or_insert_with(|| (ch, Vec::new()));
     for i in 0..p.len as usize * ch {
-        e.1.push(if float { unsafe { *(ptr as *const f32).add(i) } } else { (unsafe { *(ptr as *const i16).add(i) }) as f32 / 32768.0 });
+        e.1.push(if float { unsafe { *(::platform::guestspace::host(ptr as u64) as *const f32).add(i) } } else { (unsafe { *(::platform::guestspace::host(ptr as u64) as *const i16).add(i) }) as f32 / 32768.0 });
     }
     if rc.ports.values().all(|(c, v)| v.len() / c < rc.frames) {
         return;
@@ -371,7 +371,7 @@ sysv! {
         let ports = PORTS.lock();
         let Some(Some(p)) = ports.get((h - 1) as usize) else { return 0x8026_0004u32 as i32 };
         std::ptr::write_bytes(st, 0, 32);
-        *(st as *mut u16) = 1; // connected primary
+        *(::platform::guestspace::host(st as u64) as *mut u16) = 1; // connected primary
         *st.add(2) = port_channels(p.format).min(8) as u8;
         *(st.add(4) as *mut i16) = 127;
         0
@@ -437,7 +437,7 @@ sysv! {
     fn scePadGetControllerInformation(h: i32, info: *mut u8) -> i32 {
         if info.is_null() { return 0x80920001u32 as i32; }
         std::ptr::write_bytes(info, 0, 28);
-        *(info as *mut f32) = 44.86;
+        *(::platform::guestspace::host(info as u64) as *mut f32) = 44.86;
         *(info.add(4) as *mut u16) = 1920;
         *(info.add(6) as *mut u16) = 943;
         *info.add(8) = 13;

@@ -143,9 +143,10 @@ mod run_claim_tests {
     /// parts of the same run, until the page is written again.
     #[test]
     fn claims_hold_across_chunks_for_later_parts_of_the_run() {
-        // (An address both layouts of the mirror hold, the small one in its second area.)
-        let edge = 0x10_4000_0000;
-        assert!(super::super::resident::holds(edge - 2 * PAGE) && super::super::resident::holds(edge + 2 * PAGE));
+        // (The last chunk border inside what the mirror holds, wherever this host has its span: in
+        // the small layout that is in the second area.)
+        let held = |e: &u64| super::super::resident::holds(e - 2 * PAGE) && super::super::resident::holds(e + 2 * PAGE);
+        let edge = (MIRROR_BASE..MIRROR_END).step_by(1 << CHUNK_SHIFT).skip(1).filter(held).last().expect("a chunk border in the mirror");
         let (a, b) = (edge - 2 * PAGE, edge + 2 * PAGE);
         let claim = |run, part| {
             let mut out = Vec::new();
@@ -5146,7 +5147,7 @@ fn make_scatter(marks: hal::Buffer, marks_c: Option<hal::Buffer>) -> Result<Scat
             Some(m) => make_set(m)?,
             None => hal::DescSet::default(),
         };
-        Ok(Scatter { pipeline, layout, set, set_c, counters: cptr as *mut u32, host: cbuf, dev })
+        Ok(Scatter { pipeline, layout, set, set_c, counters: ::platform::guestspace::host(cptr as u64) as *mut u32, host: cbuf, dev })
     }
 }
 
@@ -5365,7 +5366,7 @@ fn held_mark(page: u64, on: bool) -> bool {
     }
     let i = ((page - MIRROR_BASE) / PAGE) as usize;
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
-    let w = unsafe { &*(m.words as *const AtomicU32).add(i / 32) };
+    let w = unsafe { &*(::platform::guestspace::host(m.words as u64) as *const AtomicU32).add(i / 32) };
     let bit = 1u32 << (i % 32);
     let old = if on { w.fetch_or(bit, Ordering::AcqRel) } else { w.fetch_and(!bit, Ordering::AcqRel) };
     old & bit != 0
@@ -5466,7 +5467,7 @@ fn hold_thread() {
         for i in 0..HELD_MAP_WORDS {
             let mut cur = 0u32;
             for k in 0..maps.len() {
-                cur |= unsafe { std::ptr::read_volatile((hptr as *const u32).add(k * HELD_MAP_WORDS + i)) };
+                cur |= unsafe { std::ptr::read_volatile((::platform::guestspace::host(hptr as u64) as *const u32).add(k * HELD_MAP_WORDS + i)) };
             }
             let v = cur | prev[i];
             recent[i].store(v, Ordering::Relaxed);
@@ -5581,7 +5582,7 @@ fn hold_tick(last_reconcile: &mut std::time::Instant) {
     *last_reconcile = std::time::Instant::now();
     let Some(m) = HELD_MAP.get() else { return };
     // SAFETY: as `held_mark`.
-    let words = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+    let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut ended = 0u64;
     for (i, w) in words.iter().enumerate() {
         let mut bits = w.load(Ordering::Acquire);
@@ -5815,7 +5816,7 @@ pub fn wb_buckets_line() -> String {
         });
         if r.is_ok() {
             for (i, g) in gpu.iter_mut().enumerate() {
-                *g += unsafe { std::ptr::read_volatile((hptr as *const u32).add(i)) } as u64;
+                *g += unsafe { std::ptr::read_volatile((::platform::guestspace::host(hptr as u64) as *const u32).add(i)) } as u64;
             }
         }
         hal::free_buffer(hbuf, hmem);
@@ -5952,7 +5953,7 @@ fn written() -> Option<&'static Written> {
                         return None;
                     }
                     crate::info!("fe2: record of pages written back on ({} MiB; DS_WB_WRITTEN=0 off)", bytes >> 20);
-                    Some(Written { buf, words: ptr as *const AtomicU32, addr })
+                    Some(Written { buf, words: ::platform::guestspace::host(ptr as u64) as *const AtomicU32, addr })
                 }
                 Err(e) => {
                     crate::warn!("fe2: no record of pages written back: {e}");
@@ -6411,7 +6412,7 @@ fn protection_test() -> String {
             continue;
         }
         let r = (|| -> Result<String, String> {
-            let words = h as *mut u32;
+            let words = ::platform::guestspace::host(h as u64) as *mut u32;
             for i in 0..1024u32 {
                 unsafe { words.add(i as usize).write_volatile(0x1111_0000 + i) };
             }
@@ -6443,8 +6444,8 @@ fn protection_test() -> String {
             });
             let ms = t.elapsed().as_secs_f64() * 1e3;
             unsafe { VirtualProtect(h as _, PAGE as usize, PAGE_READWRITE, &mut old) };
-            let read_ok = (0..1024u32).all(|i| unsafe { std::ptr::read_volatile((rbp as *const u32).add(i as usize)) } == 0x1111_0000 + i);
-            let read_zero = (0..1024u32).all(|i| unsafe { std::ptr::read_volatile((rbp as *const u32).add(i as usize)) } == 0);
+            let read_ok = (0..1024u32).all(|i| unsafe { std::ptr::read_volatile((::platform::guestspace::host(rbp as u64) as *const u32).add(i as usize)) } == 0x1111_0000 + i);
+            let read_zero = (0..1024u32).all(|i| unsafe { std::ptr::read_volatile((::platform::guestspace::host(rbp as u64) as *const u32).add(i as usize)) } == 0);
             let filled = (0..512u32).filter(|&i| unsafe { words.add(i as usize).read_volatile() } == 0xDEAD_BEEF).count();
             let kept = (512..1024u32).filter(|&i| unsafe { words.add(i as usize).read_volatile() } == 0x1111_0000 + i).count();
             hal::free_buffer(rb, rbm);
@@ -6477,7 +6478,7 @@ fn self_test() -> Result<String, String> {
         return Err("VirtualAlloc".into());
     }
     let r = (|| {
-        let words = h as *mut u32;
+        let words = ::platform::guestspace::host(h as u64) as *mut u32;
         for i in 0..1024 {
             unsafe { words.add(i).write_volatile(0xAAAA_AAAA) };
         }
@@ -6510,7 +6511,7 @@ fn self_test() -> Result<String, String> {
             hal::Cmd::raw(cmd).update_buffer(table, table_at + page * 8, &0u64.to_le_bytes());
         });
         let after = counters();
-        let left: Vec<u32> = (0..35).map(|k| unsafe { std::ptr::read_volatile((rbp as *const u32).add(k)) }).collect();
+        let left: Vec<u32> = (0..35).map(|k| unsafe { std::ptr::read_volatile((::platform::guestspace::host(rbp as u64) as *const u32).add(k)) }).collect();
         hal::free_buffer(rb, rbm);
         hal::free_buffer(hb, hm);
         r?;
@@ -7126,7 +7127,7 @@ fn c5_record_clearing(cmd: hal::CmdBuffer, pages: Option<&[u64]>, clear: bool) -
     }
     let off = C5_OFF.load(Ordering::Acquire);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
-    let host = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+    let host = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut words = 0u64;
     for (a, e) in runs {
         // (vkCmdUpdateBuffer takes at most 65,536 bytes a call.)
@@ -7301,7 +7302,7 @@ pub fn c4_arm_control(what: &str) -> Result<String, String> {
             C4_ARM_OFF.store(true, Ordering::Release);
             let Some(m) = HELD_MAP.get() else { return Ok("the rounds' arming off".into()) };
             // SAFETY: as `held_mark`.
-            let held = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+            let held = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
             let a = c4_armed_map();
             let mut runs: Vec<(u64, u64)> = Vec::new();
             for i in 0..HELD_MAP_WORDS {
@@ -7343,7 +7344,7 @@ pub fn c4_any_held(lo: u64, hi: u64) -> bool {
     }
     let (a, b) = (((lo - MIRROR_BASE) / PAGE) as usize, ((hi - MIRROR_BASE).div_ceil(PAGE)) as usize);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
-    let words = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+    let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut i = a;
     while i < b {
         let n = (32 - i % 32).min(b - i);
@@ -7365,7 +7366,7 @@ pub fn c4_all_held(lo: u64, hi: u64) -> bool {
     let Some(m) = HELD_MAP.get() else { return false };
     let (a, b) = (((lo - MIRROR_BASE) / PAGE) as usize, ((hi - MIRROR_BASE).div_ceil(PAGE)) as usize);
     // SAFETY: HELD_MAP_WORDS host-memory words, mapped for the process's life.
-    let words = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+    let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let mut i = a;
     while i < b {
         let n = (32 - i % 32).min(b - i);
@@ -7709,7 +7710,7 @@ fn c4_round() {
     let Some(recent) = WB_RECENT.get() else { return };
     let Some(m) = HELD_MAP.get() else { return };
     // SAFETY: as `held_mark`.
-    let held = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+    let held = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
     let targets = c4_targets();
     let nh = no_hold();
     let frame = super::FRAMES.load(Ordering::Relaxed);
@@ -7943,7 +7944,7 @@ fn c4_release_thread() {
         if all {
             if let Some(m) = HELD_MAP.get() {
                 // SAFETY: as `held_mark`.
-                let held = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
+                let held = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m.words as u64) as *const AtomicU32, HELD_MAP_WORDS) };
                 for (i, w) in held.iter().enumerate() {
                     let mut v = w.load(Ordering::Acquire);
                     while v != 0 {
@@ -8160,7 +8161,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             for (j, &i) in cpu.iter().enumerate() {
                 let p = pages[i];
                 let _ = vm::protect(p, PAGE, PAGE_READWRITE);
-                std::ptr::copy_nonoverlapping(sptr.add(j * PAGE as usize), p as *mut u8, PAGE as usize);
+                std::ptr::copy_nonoverlapping(sptr.add(j * PAGE as usize), ::platform::guestspace::host(p as u64) as *mut u8, PAGE as usize);
                 crate::hosted::released_bits(p, PAGE);
                 unarm(i, p);
             }
@@ -8543,7 +8544,7 @@ fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>
             let mut mm = mw;
             while mm != 0 {
                 let d = w * 32 + mm.trailing_zeros() as usize;
-                unsafe { std::ptr::write_volatile((p + 4 * d as u64) as *mut u32, std::ptr::read_volatile(src.add(d))) };
+                unsafe { std::ptr::write_volatile(::platform::guestspace::host(((p + 4 * d as u64)) as u64) as *mut u32, std::ptr::read_volatile(src.add(d))) };
                 n_dw += 1;
                 mm &= mm - 1;
             }

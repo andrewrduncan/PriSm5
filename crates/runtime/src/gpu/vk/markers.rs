@@ -60,7 +60,7 @@ impl Markers {
     /// `cb` is being recorded.
     pub unsafe fn record(&self, cb: vk::CommandBuffer, m: u64) {
         match self {
-            Markers::Nv(d) => unsafe { d.cmd_set_checkpoint(cb, m as *const std::ffi::c_void) },
+            Markers::Nv(d) => unsafe { d.cmd_set_checkpoint(cb, ::platform::guestspace::host(m as u64) as *const std::ffi::c_void) },
             Markers::Amd(d, ring) => {
                 let Some(r) = ring.get_or_init(Ring::new) else { return };
                 let n = r.next.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +83,7 @@ impl Markers {
             },
             Markers::Amd(_, ring) => {
                 let Some(Some(r)) = ring.get() else { return Vec::new() };
-                let word = |i: usize| unsafe { ((r.at + 4 * i) as *const u32).read_volatile() };
+                let word = |i: usize| unsafe { (::platform::guestspace::host(((r.at + 4 * i)) as u64) as *const u32).read_volatile() };
                 let names = r.names.lock().clone();
                 running(names, |n| (word(2 * (n as usize % SLOTS)) == n, word(2 * (n as usize % SLOTS) + 1) == n)).into_iter().take(48).map(|x| (format!("#{} running", x.n), x.what)).collect()
             }

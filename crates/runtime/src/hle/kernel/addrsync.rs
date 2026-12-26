@@ -44,10 +44,10 @@ fn first_call(key: &'static str, text: impl FnOnce() -> String) {
 unsafe fn load(addr: u64, size: u32) -> u64 {
     unsafe {
         match size {
-            1 => std::ptr::read_volatile(addr as *const u8) as u64,
-            2 => std::ptr::read_volatile(addr as *const u16) as u64,
-            4 => std::ptr::read_volatile(addr as *const u32) as u64,
-            _ => std::ptr::read_volatile(addr as *const u64),
+            1 => std::ptr::read_volatile(::platform::guestspace::host(addr as u64) as *const u8) as u64,
+            2 => std::ptr::read_volatile(::platform::guestspace::host(addr as u64) as *const u16) as u64,
+            4 => std::ptr::read_volatile(::platform::guestspace::host(addr as u64) as *const u32) as u64,
+            _ => std::ptr::read_volatile(::platform::guestspace::host(addr as u64) as *const u64),
         }
     }
 }

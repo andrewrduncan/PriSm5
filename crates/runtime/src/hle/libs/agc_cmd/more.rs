@@ -61,7 +61,7 @@ unsafe fn set_semaphore_memory(slot: &mut (u64, u64), memory: u64, bytes: u64, a
     if memory == 0 || memory.checked_add(bytes).is_none() {
         return ERR_INVALID;
     }
-    unsafe { std::ptr::write_bytes(memory as *mut u8, 0, bytes as usize) };
+    unsafe { std::ptr::write_bytes(::platform::guestspace::host(memory as u64) as *mut u8, 0, bytes as usize) };
     *slot = (memory, bytes);
     OK
 }
@@ -367,7 +367,7 @@ mod tests {
             assert_eq!(slot.1, 0);
             assert_eq!(semaphore_label(slot, 0), Err(ERR_UNREGISTERED));
             assert_eq!(set_semaphore_memory(&mut slot, base, 16 << 10, false), OK);
-            assert!(std::slice::from_raw_parts(base as *const u8, 16 << 10).iter().all(|&b| b == 0));
+            assert!(std::slice::from_raw_parts(::platform::guestspace::host(base as u64) as *const u8, 16 << 10).iter().all(|&b| b == 0));
             assert_eq!(set_semaphore_memory(&mut slot, base, 16 << 10, true), ERR_REGISTERED);
         }
         assert_eq!(semaphore_label(slot, 3), Ok(base + 96));

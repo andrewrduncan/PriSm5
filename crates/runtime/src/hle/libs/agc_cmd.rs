@@ -66,7 +66,7 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
     }
     let p = alloc_dw(cb, dw.len() as u32);
     if p != 0 {
-        unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), ::platform::guestspace::host(p as u64) as *mut u32, dw.len()) };
     }
     p
 }
@@ -145,7 +145,7 @@ fn marker(cb: u64, compute: bool, operation: u32, s: *const u8, color: u32) -> u
     if text == "BinkGPU" && std::env::var("DS_TRACE_SUBMIT").ok().as_deref() == Some("1") {
         // The cursor relative to the buffer start: the title resets it just
         // before pushing this marker.
-        let rd = |o: u64| unsafe { std::ptr::read_volatile((cb + o) as *const u64) };
+        let rd = |o: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((cb + o)) as u64) as *const u64) };
         let (bottom, top, up, down) = (rd(0), rd(8), rd(0x10), rd(0x18));
         crate::info!(
             "bink build: cb {cb:#x} (start {bottom:#x}, cursor +{} dw, top-down {} dw) by {}",
@@ -439,7 +439,7 @@ unsafe fn set_reg_range(cb: u64, compute: bool, opcode: u32, offset: u32, values
 
 /// Patch helpers receive the packet address returned by a writer.
 unsafe fn dw(cmd: u64, i: u64) -> *mut u32 {
-    (cmd + 4 * i) as *mut u32
+    ::platform::guestspace::host(((cmd + 4 * i)) as u64) as *mut u32
 }
 
 fn payload_dwords(header: u32) -> u64 {
@@ -951,7 +951,7 @@ fn trace_zero_dispatch(x: u32, y: u32, z: u32) {
     #[cfg(target_os = "linux")]
     let got = unsafe {
         let local = libc::iovec { iov_base: words.as_mut_ptr() as *mut libc::c_void, iov_len: words.len() * 8 };
-        let remote = libc::iovec { iov_base: rsp as *mut libc::c_void, iov_len: words.len() * 8 };
+        let remote = libc::iovec { iov_base: ::platform::guestspace::host(rsp as u64) as *mut libc::c_void, iov_len: words.len() * 8 };
         libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0).max(0) as usize / 8
     };
     #[cfg(not(target_os = "linux"))]

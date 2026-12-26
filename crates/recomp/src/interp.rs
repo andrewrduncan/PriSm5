@@ -29,7 +29,7 @@ pub fn supports(i: &Instruction) -> bool {
 /// Returns 0, or [`DIVIDE_ERROR`] for x86's #DE (the caller traps).
 pub unsafe extern "C" fn entry(cpu: *mut Cpu, rip: u64) -> u64 {
     let cpu = unsafe { &mut *cpu };
-    let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, 15) };
+    let bytes = unsafe { std::slice::from_raw_parts(platform::guestspace::host(rip) as *const u8, 15) };
     let mut d = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
     let i = d.decode();
     cpu.rip = rip + i.len() as u64;
@@ -105,10 +105,10 @@ pub fn ea(cpu: &Cpu, i: &Instruction) -> u64 {
 }
 
 fn rd<const N: usize>(a: u64) -> [u8; N] {
-    unsafe { std::ptr::read_unaligned(a as *const [u8; N]) }
+    unsafe { std::ptr::read_unaligned(platform::guestspace::host(a) as *const [u8; N]) }
 }
 fn wr(a: u64, b: &[u8]) {
-    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), a as *mut u8, b.len()) }
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), platform::guestspace::host(a) as *mut u8, b.len()) }
 }
 
 /// The x87 state, unpacked from the `Cpu`'s fxsave image.

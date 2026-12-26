@@ -329,7 +329,14 @@ fn run_draw(vs: &Slot, ps: Option<&Slot>, g: &super::exec::GfxRegs) {
     };
     // (As `draw_inner`: only point lists take a mesh stage. A rect list's pipeline was asked for
     // with one, which is not supported, and its draw then made the pipeline itself.)
-    let v = if g.points() { vertex() } else { shaders::without_mesh(vertex) };
+    // (Or triangles, of a program that culls them.)
+    let v = if g.triangles() && shaders::culls_primitives(shaders::ngg_addr_of(vs.regs())) {
+        shaders::with_triangles(vertex)
+    } else if g.points() {
+        vertex()
+    } else {
+        shaders::without_mesh(vertex)
+    };
     let Some(v) = v else {
         GFX[7].fetch_add(1, Ordering::Relaxed);
         return;

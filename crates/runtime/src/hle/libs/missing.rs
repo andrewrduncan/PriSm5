@@ -85,7 +85,7 @@ sysv! {
     fn sceVideoOutGetEventId(ev: *const u8) -> i32 {
         if ev.is_null() { return 0x8029_0001u32 as i32; } // SCE_VIDEO_OUT_ERROR_INVALID_VALUE
         if *(ev.add(8) as *const i16) != EVFILT_VIDEO_OUT { return 0x8029_0007u32 as i32; } // INVALID_EVENT
-        *(ev as *const u64) as i32
+        *(::platform::guestspace::host(ev as u64) as *const u64) as i32
     }
     /// A video-out event's data (the flip or vblank count).
     fn sceVideoOutGetEventData(ev: *const u8, data: *mut i64) -> i32 {
@@ -102,6 +102,10 @@ sysv! {
         let mut g = FLIP_QUEUES.lock();
         g.retain(|x| x.0 != eq);
         g.push((eq, udata));
+        0
+    }
+    fn sceVideoOutDeleteOutputModeEvent(eq: u64, _handle: i32) -> i32 {
+        if let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) { q.remove(VIDEO_OUT_EVENT_OUTPUT_MODE, EVFILT_VIDEO_OUT); }
         0
     }
     /// Share Play's connection: none (status and mode 0; the names after them are not written).
@@ -460,7 +464,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutAddOutputModeEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
+    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData, sceVideoOutAddOutputModeEvent, sceVideoOutDeleteOutputModeEvent]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
     reg!(r, "libkernel", [
         scePthreadCondSignalto, _nanosleep, sceKernelDirectMemoryQuery, sceKernelInternalMemoryGetModuleSegmentInfo,

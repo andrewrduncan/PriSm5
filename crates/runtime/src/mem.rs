@@ -43,12 +43,16 @@ pub const MODULE_BASE: u64 = 0x8_0000_0000; // eboot image base (matches referen
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const MODULE_END: u64 = 0x10_0000_0000;
 /// (Native arm64 macOS: the host holds about [6, 448) GiB and the allocator two ~12 GiB ranges
-/// above that, so the modules go at 1 TiB. Their code runs translated, which works at any
-/// address: `recomp`.)
+/// above that (to some 506 GiB), so the modules go high: at 960 GiB, below 1008 GiB, where PS5
+/// libc's address checks end. Its mspace create (`sceLibcMspaceCreate`) refuses a base outside
+/// [4 MiB, 1008 GiB) and [8, 15) TiB, and a title's malloc replacement makes its first mspace in
+/// a static buffer of its own image at libc's start: at 1 TiB, Resident Evil Requiem's came back
+/// null and libc raised 0xa0020014. Their code runs translated, which works at any address:
+/// `recomp`.)
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const MODULE_BASE: u64 = 0x100_0000_0000;
+pub const MODULE_BASE: u64 = 0xF0_0000_0000;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const MODULE_END: u64 = 0x108_0000_0000;
+pub const MODULE_END: u64 = 0xF8_0000_0000;
 /// The application area: where a title's fixed and hinted mappings go (from here up).
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
 /// Mappings without an address go first in the system-managed area below the executable, as
@@ -138,7 +142,7 @@ fn park(va: u64, phys: u64, size: u64) {
     let mut g = PARKED.lock();
     let mut off = 0;
     while off < size {
-        let page = unsafe { std::slice::from_raw_parts((va + off) as *const u64, (PARK_PAGE / 8) as usize) };
+        let page = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va + off) as *const u64, (PARK_PAGE / 8) as usize) };
         let key = phys + off;
         if page.iter().all(|&w| w == 0) {
             if g.remove(&key).is_some() {
@@ -148,7 +152,7 @@ fn park(va: u64, phys: u64, size: u64) {
         } else if PARK_STATS[4].load(Relaxed) + PARK_PAGE > PARK_CAP && !g.contains_key(&key) {
             PARK_STATS[5].fetch_add(1, Relaxed);
         } else {
-            let bytes = unsafe { std::slice::from_raw_parts((va + off) as *const u8, PARK_PAGE as usize) };
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va + off) as *const u8, PARK_PAGE as usize) };
             if g.insert(key, bytes.into()).is_none() {
                 PARK_STATS[4].fetch_add(PARK_PAGE, Relaxed);
             }
@@ -175,7 +179,7 @@ fn unpark(va: u64, phys: u64, size: u64, prot: u32) {
     }
     for k in keys {
         if let Some(b) = g.remove(&k) {
-            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (va + (k - phys)) as *mut u8, PARK_PAGE as usize) };
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), ::platform::guestspace::host(va + (k - phys)) as *mut u8, PARK_PAGE as usize) };
             PARK_STATS[4].fetch_sub(PARK_PAGE, Relaxed);
             PARK_STATS[2].fetch_add(1, Relaxed);
         }
@@ -366,7 +370,7 @@ use ::platform::guestmem::CHANGES_KEEP;
 use ::platform::guestmem::revalidate;
 
 #[cfg(test)]
-fn bump_gen(start: u64, end: u64) {
+pub(crate) fn bump_gen(start: u64, end: u64) {
     ::platform::guestmem::bump_with_observer(&VM_OBSERVER, start, end);
 }
 
@@ -824,6 +828,10 @@ pub fn reserve_guest_range_early() {
         reserve_guest_range_once();
         if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
             cuda_guard_start();
+            // (After the guest range and what goes with it (sections' alias slots): the view
+            // goes where none of that is.)
+            relocation_start();
+            relocate_all_for_test();
             return;
         }
     }
@@ -1031,6 +1039,121 @@ fn starters_claim(which: usize, at: u64, size: u64) -> bool {
 pub fn claim_taken() -> (bool, bool) {
     use std::sync::atomic::Ordering::Relaxed;
     (CLAIM_TAKEN[0].load(Relaxed), CLAIM_TAKEN[1].load(Relaxed))
+}
+
+/// Guest address relocation (`platform::guestspace`) turned on, or why not: native Apple
+/// silicon macOS, unless `DS_RELOCATE=0`. Once, right after the guest range is reserved (before
+/// anything is mapped in it).
+static RELOCATION: std::sync::OnceLock<Result<::platform::guestspace::Layout, &'static str>> = std::sync::OnceLock::new();
+
+fn relocation_start() {
+    RELOCATION.get_or_init(|| {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err("guest addresses are the host's here");
+        }
+        if env_is("DS_RELOCATE", "0") {
+            return Err("off (DS_RELOCATE=0)");
+        }
+        #[cfg(unix)]
+        return ::platform::guestspace::init(GUEST_BASE, GUEST_END);
+        #[cfg(not(unix))]
+        Err("not on this host")
+    });
+}
+
+/// `DS_RELOCATE_ALL=1`, a test of relocation with titles that need none: every window of the
+/// guest range is relocated before the title maps anything, so all its memory is served from
+/// the base view and every access translated code makes there is patched. (The windows keep
+/// their identity reservation, inaccessible; the memory layer's records stay as they were.)
+fn relocate_all_for_test() {
+    #[cfg(unix)]
+    {
+        crate::info!("mem: {}", relocation_status());
+        if !env_is("DS_RELOCATE_ALL", "1") || !relocation_on() {
+            return;
+        }
+        let win = mixed_window();
+        let _g = MIXED_LOCK.lock();
+        let mut n = 0u64;
+        // (The title's own memory: from `DS_RELOCATE_ALL_START` to below the modules
+        // (`DS_RELOCATE_ALL_END`, hex, else 960 GiB);
+        // the runtime's areas above, whose objects host code uses at their addresses, stay.)
+        let end = env_hex("DS_RELOCATE_ALL_END").unwrap_or(0xf0_0000_0000).min(GUEST_END);
+        let start = (env_hex("DS_RELOCATE_ALL_START").unwrap_or(GUEST_BASE).max(GUEST_BASE) - GUEST_BASE) / win * win + GUEST_BASE;
+        for w in (start..end).step_by(win as usize) {
+            if mixed_hole(w) || ::platform::guestspace::relocated(w) {
+                continue;
+            }
+            if !::platform::guestspace::relocate(w, win) {
+                crate::warn!("mem: DS_RELOCATE_ALL: the window {w:#x} could not be relocated");
+                continue;
+            }
+            // (Its identity held inaccessible too: no host allocation may land there, where
+            // `guestspace::host` would send it to the base view.)
+            let h = ::platform::guestspace::host(w);
+            let none = |at: u64| unsafe { libc::mmap(::platform::guestspace::host(at as u64) as *mut libc::c_void, win as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0) } as u64 == at;
+            // (An identity something holds already, the start's reservation, stays as it is. Its
+            // base view is left free: the memory layer makes the window there when the title
+            // first maps in it, as for any window.)
+            let _ = (none(w), h);
+            n += 1;
+        }
+        crate::info!("mem: DS_RELOCATE_ALL: {n} windows of {} MiB relocated (test); {}", win >> 20, relocation_status());
+    }
+}
+
+/// Whether guest address relocation is on (`relocation_start`).
+pub fn relocation_on() -> bool {
+    RELOCATION.get().is_some_and(|r| r.is_ok())
+}
+
+/// One line for the log: relocation's layout, or why it is off.
+pub fn relocation_status() -> String {
+    match RELOCATION.get() {
+        Some(Ok(l)) => format!("guest relocation: on, base {:#x} (view {:#x}..{:#x}), {} window(s) of {} MiB relocated", l.base, l.view.0, l.view.1, ::platform::guestspace::relocated_windows(), ::platform::guestspace::WINDOW >> 20),
+        Some(Err(e)) => format!("guest relocation: {e}"),
+        None => "guest relocation: not started".into(),
+    }
+}
+
+/// A fixed mapping over windows the host held at the start (`MIXED_HOLES`): each such window
+/// of [a, a+n) relocated (`platform::guestspace`), reserved again in the base view and no longer
+/// left out, so the mapping goes on as anywhere else. The title keeps its addresses; its memory
+/// lives at the base view's. False, nothing changed: relocation is off, or the range also
+/// covers windows that are the host's own addresses (a mapping is relocated whole or not at
+/// all).
+pub fn relocate_held(a: u64, n: u64) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if !relocation_on() || n == 0 || a < GUEST_BASE || a + n > GUEST_END {
+        return false;
+    }
+    let win = mixed_window();
+    let (s, e) = (a & !(win - 1), (a + n).next_multiple_of(win));
+    let _g = MIXED_LOCK.lock();
+    if (s..e).step_by(win as usize).any(|w| !mixed_hole(w) && !::platform::guestspace::relocated(w)) {
+        return false;
+    }
+    for w in (s..e).step_by(win as usize) {
+        if !mixed_hole(w) {
+            continue;
+        }
+        #[cfg(unix)]
+        if !::platform::guestspace::relocate(w, win) {
+            return false;
+        }
+        let r = if mixed() { vm::reserve_placeholder(w, win) } else { vm::reserve(w, win).map(|_| ()) };
+        if let Err(err) = r {
+            crate::warn!("mem: relocating the window {w:#x}: its base view at {:#x} could not be reserved (error {err})", ::platform::guestspace::host(w));
+            return false;
+        }
+        let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
+        MIXED_HOLES[i / 64].fetch_and(!(1 << (i % 64)), AcqRel);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Relaxed) < 8 {
+            crate::info!("mem: the window {w:#x}+{win:#x}, held by the host, is relocated to {:#x} (the title's fixed mapping {a:#x}+{n:#x})", ::platform::guestspace::host(w));
+        }
+    }
+    true
 }
 
 /// One attempt at the whole range (`reserve_guest_range_early`).
@@ -1900,7 +2023,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         let _arm = VM_OBSERVER.changing(w, win);
         // (Readable first: the guest's protection may forbid our reads.)
         let _ = vm::protect(w, win, PAGE_READONLY);
-        unsafe { std::ptr::copy_nonoverlapping(w as *const u8, copy.as_mut_ptr(), win as usize) };
+        unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(w as u64) as *const u8, copy.as_mut_ptr(), win as usize) };
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
@@ -1915,7 +2038,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         let _arm = VM_OBSERVER.changing(w, win);
         let committed = vm::commit(w, win, PAGE_READWRITE).is_ok();
         if committed {
-            unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), w as *mut u8, win as usize) };
+            unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), ::platform::guestspace::host(w as u64) as *mut u8, win as usize) };
             let _ = vm::protect(w, win, win_prot(prot));
         }
         VM_OBSERVER.settled(w, win);
@@ -2375,10 +2498,22 @@ pub fn reserve_guest_range() -> Result<(), String> {
     // that map guest memory, often alone in a child process, start it here.)
     #[cfg(test)]
     crate::hle::kernel::time::init();
+    // (One at a time: a run reserves once, from its main thread, tests from several.)
+    #[cfg(test)]
+    static ONE: Mutex<()> = Mutex::new(());
+    #[cfg(test)]
+    let _one = ONE.lock();
     // (Tried again for up to a second at the first allocation: `reserve_guest_range_early`.)
     reserve_guest_range_early();
     if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
         sim_low_va();
+        // (A run enters what the host held once its log exists, linux_main.rs; tests here, before
+        // they look for a free range: macOS holds MMAP_BASE itself.)
+        #[cfg(test)]
+        {
+            static HOLES: std::sync::Once = std::sync::Once::new();
+            HOLES.call_once(note_host_holes);
+        }
     } else {
         let err = last_error();
         // Find what occupies the range for a useful diagnostic: each region's kind and, for a
@@ -3031,8 +3166,8 @@ pub fn arena_alloc(size: u64, align: u64) -> u64 {
 pub fn arena_cstr(s: &str) -> u64 {
     let p = arena_alloc(s.len() as u64 + 1, 1);
     unsafe {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), p as *mut u8, s.len());
-        *((p + s.len() as u64) as *mut u8) = 0;
+        std::ptr::copy_nonoverlapping(s.as_ptr(), ::platform::guestspace::host(p as u64) as *mut u8, s.len());
+        *(::platform::guestspace::host(((p + s.len() as u64)) as u64) as *mut u8) = 0;
     }
     p
 }
@@ -3082,8 +3217,9 @@ mod tests {
         crate::hle::kernel::time::init();
         reserve_guest_range().unwrap();
         assert!(crate::sections::on());
-        let a = MMAP_BASE;
         let mut st = MEM.lock();
+        // (Room for the mapping below that is too large for its section, too.)
+        let a = st.find_free(MMAP_BASE, ANON_SIZE + PAGE, PAGE, TITLE_END).unwrap();
         let physical = st.dmem_allocate(0, DMEM_SIZE, 3 * PAGE, PAGE, 3).unwrap();
         let seq = st.observer_sequence();
         RECORDED_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
@@ -3150,7 +3286,7 @@ mod tests {
         assert!(!st.has_unique_section_backing(a, PAGE));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn section_backing_index_matches_full_scan_after_mapping_edits() {
         const CHILD: &str = "PRISM5_SECTION_INDEX_CHILD";
@@ -3196,9 +3332,9 @@ mod tests {
         reserve_guest_range().unwrap();
         assert!(crate::sections::on());
         const PAGES: u64 = 32;
-        let start = MMAP_BASE;
-        let end = start + PAGES * PAGE;
         let mut st = MEM.lock();
+        let start = st.find_free(MMAP_BASE, PAGES * PAGE, PAGE, TITLE_END).unwrap();
+        let end = start + PAGES * PAGE;
         let mut physical: [u64; 8] =
             std::array::from_fn(|_| st.dmem_allocate(0, DMEM_SIZE, 4 * PAGE, PAGE, 3).unwrap());
         let mut rng = 0x8e67_2d4c_a491_58b7u64;
@@ -3342,14 +3478,14 @@ mod tests {
             let page = PAGE as usize;
             let p = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
             assert_ne!(p, libc::MAP_FAILED);
-            let out = std::slice::from_raw_parts_mut(p as *mut u8, 2 * page);
+            let out = std::slice::from_raw_parts_mut(::platform::guestspace::host(p as u64) as *mut u8, 2 * page);
             let r = file_read_at(&|_| "unmapped read test".into(), out, 0, |buf, _| {
-                assert_eq!(libc::mprotect((p as *mut u8).add(page).cast(), page, libc::PROT_NONE), 0);
+                assert_eq!(libc::mprotect((::platform::guestspace::host(p as u64) as *mut u8).add(page).cast(), page, libc::PROT_NONE), 0);
                 buf.fill(0x5a);
                 Ok(buf.len())
             });
             assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EFAULT));
-            assert_eq!(*(p as *const u8), 0x5a, "what was there got its bytes");
+            assert_eq!(*(::platform::guestspace::host(p as u64) as *const u8), 0x5a, "what was there got its bytes");
             assert_eq!(libc::munmap(p, 2 * page), 0);
         }
     }

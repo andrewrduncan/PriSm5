@@ -306,6 +306,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "the sampler needs another thread's CPU clock and a signal sent to one thread by id; macOS has neither (register() declines there)")]
     fn slow_chunk_samples_live_wait_once_and_discards_late_signal() {
         const TEST: &str = "platform::hang::slow_chunk::tests::slow_chunk_samples_live_wait_once_and_discards_late_signal";
         if std::env::var_os("PRISM5_CHUNK_TEST").is_none() {

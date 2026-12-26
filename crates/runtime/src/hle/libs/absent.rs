@@ -174,7 +174,9 @@ mod tests {
         for (ready, name) in [(false, false), (false, true), (true, false), (true, true)] { assert_ne!(launch_app(ready, name), 0); }
     }
 
-    /// A dialog's state read before it was opened is not "finished".
+    /// A dialog's state read before it was opened is not "finished". (x86_64 only: it calls the
+    /// registered entry points with the guest's calling convention, which an arm64 host lacks.)
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_dialog_is_finished_only_once_opened() {
         let call = |nid: &str, lib: &str| {

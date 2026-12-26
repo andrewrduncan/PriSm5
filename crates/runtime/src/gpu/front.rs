@@ -176,7 +176,7 @@ impl Host for Guest {
             word
         }
         #[cfg(not(all(target_os = "macos", feature = "metal-native")))]
-        unsafe { std::ptr::read_volatile(at as *const u32) }
+        unsafe { std::ptr::read_volatile(::platform::guestspace::host(at as u64) as *const u32) }
     }
     #[cfg(all(target_os = "macos", feature = "metal-native"))]
     fn words(&self, at: u64, n: u64, to: &mut Vec<u32>) {
@@ -262,6 +262,9 @@ impl Host for Guest {
     }
     fn start_instance_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32> {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&View(state))).map(|s| 0x8C + s)
+    }
+    fn base_vertex_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32> {
+        crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&View(state))).map(|s| 0x8C + s)
     }
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
@@ -426,7 +429,7 @@ fn command_snapshot_handles_revoked_mapping() {
     crate::hle::kernel::time::init();
     let page = crate::mem::PAGE;
     let base = crate::mem::arena_alloc(page, page);
-    let ptr = base as *mut libc::c_void;
+    let ptr = ::platform::guestspace::host(base as u64) as *mut libc::c_void;
     unsafe { ptr.cast::<[u32; 2]>().write([19, 23]) };
     let mut words = [0; 2];
     Guest::read_command_words(base, &mut words);

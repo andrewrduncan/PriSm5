@@ -88,7 +88,7 @@ fn eval_expr(e: &Expr, regs: &[u64]) -> Option<u64> {
                 if !readable_cached(v & !7, 8) {
                     return None;
                 }
-                v = unsafe { *((v & !7) as *const u64) };
+                v = unsafe { *(::platform::guestspace::host(((v & !7)) as u64) as *const u64) };
             }
         }
     }

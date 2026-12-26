@@ -133,7 +133,7 @@ pub fn root_value(root: Root, user: &[u32]) -> u64 {
                 return 0;
             }
             // SAFETY: readable guest memory (checked above).
-            unsafe { std::ptr::read_unaligned(a as *const u64) & 0xFFFF_FFFF_FFFF }
+            unsafe { std::ptr::read_unaligned(::platform::guestspace::host(a as u64) as *const u64) & 0xFFFF_FFFF_FFFF }
         }
     }
 }
@@ -360,7 +360,7 @@ pub fn census_stable(a: u64, n: u64, arena: bool) {
     if len == 0 || !crate::mem::readable(a, len as u64) {
         return;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, len) };
+    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, len) };
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
         h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);

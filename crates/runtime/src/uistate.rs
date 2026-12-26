@@ -28,7 +28,7 @@ fn rd64(a: u64) -> Option<u64> {
     if a < 0x1000 || !crate::mem::readable(a, 8) {
         return None;
     }
-    Some(unsafe { std::ptr::read_volatile(a as *const u64) })
+    Some(unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) })
 }
 
 /// The layout holds for this executable (its code bytes as read).
@@ -40,7 +40,7 @@ fn checked() -> Option<u64> {
             return None;
         }
         let b = base()?;
-        let same = |at: u64, code: &[u8]| crate::mem::readable(b + at, code.len() as u64) && unsafe { std::slice::from_raw_parts((b + at) as *const u8, code.len()) } == code;
+        let same = |at: u64, code: &[u8]| crate::mem::readable(b + at, code.len() as u64) && unsafe { std::slice::from_raw_parts(::platform::guestspace::host(((b + at)) as u64) as *const u8, code.len()) } == code;
         if same(STACK_CODE_AT, &STACK_CODE) && same(HUD_CODE_AT, &HUD_CODE) {
             Some(b)
         } else {
@@ -121,7 +121,7 @@ fn dump_by_vtable(dir: &std::path::Path, name: &str, vtable: u64, words_n: u64) 
     let mut out = String::new();
     let mut n = 0;
     sweep(vt, words_n * 4, |a, _| {
-        let words: Vec<u32> = (0..words_n).map(|i| unsafe { std::ptr::read_volatile((a + i * 4) as *const u32) }).collect();
+        let words: Vec<u32> = (0..words_n).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + i * 4)) as u64) as *const u32) }).collect();
         out += &format!("{a:#x}");
         for w in &words {
             out += &format!(" {w:08x}");
@@ -302,7 +302,7 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
                         continue;
                     }
                 }
-                if unsafe { std::ptr::read_volatile(a as *const u64) } == word {
+                if unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) } == word {
                     f(a, (lo, hi));
                 }
                 a += 8;
@@ -413,17 +413,17 @@ pub fn guarded<R>(t: &Tree, f: impl FnOnce() -> R) -> Option<R> {
 }
 
 fn rdf(a: u64) -> f32 {
-    unsafe { std::ptr::read_volatile(a as *const f32) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const f32) }
 }
 
 /// A node's parent (0: none). Read only for nodes in the index's checked ranges (`Tree::holds`)
 /// under `guarded`.
 pub fn parent(n: u64) -> u64 {
-    unsafe { std::ptr::read_volatile((n + 0x2C8) as *const u64) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(((n + 0x2C8)) as u64) as *const u64) }
 }
 
 pub fn flags(n: u64) -> u32 {
-    unsafe { std::ptr::read_volatile((n + 0x2DC) as *const u32) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(((n + 0x2DC)) as u64) as *const u32) }
 }
 
 /// A list's selected item.
@@ -438,7 +438,7 @@ pub const NOT_SHOWN: u32 = 0x6;
 /// A node's definition (its UIElement) and the definition's design width and height. Under
 /// `guarded` (its page asked of the operating system: the table's lock is not taken there).
 pub fn definition_size(n: u64) -> Option<(f32, f32)> {
-    let d = unsafe { std::ptr::read_volatile((n + 0x110) as *const u64) };
+    let d = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((n + 0x110)) as u64) as *const u64) };
     if d < 0x1000 || !crate::mem::os_readable(d + 0xB0, 8) {
         return None;
     }

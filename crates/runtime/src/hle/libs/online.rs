@@ -90,13 +90,13 @@ sysv! {
         0
     }
     fn sceNpTrophyGetGameInfo(ctx: i32, h: i32, details: *mut u8, data: *mut u8) -> i32 {
-        if !details.is_null() { let size = *(details as *const u64); std::ptr::write_bytes(details.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
-        if !data.is_null() { let size = *(data as *const u64); std::ptr::write_bytes(data.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
+        if !details.is_null() { let size = *(::platform::guestspace::host(details as u64) as *const u64); std::ptr::write_bytes(details.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
+        if !data.is_null() { let size = *(::platform::guestspace::host(data as u64) as *const u64); std::ptr::write_bytes(data.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
         0
     }
     fn sceNpTrophyGetTrophyInfo(ctx: i32, h: i32, trophy: i32, details: *mut u8, data: *mut u8) -> i32 {
-        if !details.is_null() { let size = *(details as *const u64); std::ptr::write_bytes(details.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
-        if !data.is_null() { let size = *(data as *const u64); std::ptr::write_bytes(data.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
+        if !details.is_null() { let size = *(::platform::guestspace::host(details as u64) as *const u64); std::ptr::write_bytes(details.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
+        if !data.is_null() { let size = *(::platform::guestspace::host(data as u64) as *const u64); std::ptr::write_bytes(data.add(8), 0, (size as usize).saturating_sub(8).min(0x1000)); }
         0
     }
 
@@ -117,7 +117,7 @@ sysv! {
         let c: Vec<(u32, u32)> = ['P', 'G', 'S', 'B'].iter().map(|&g| crate::achievements::count(g)).collect();
         let (unlocked, all) = c.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         if !details.is_null() {
-            std::ptr::write_bytes(details as *mut u8, 0, 24 + 128);
+            std::ptr::write_bytes(::platform::guestspace::host(details as u64) as *mut u8, 0, 24 + 128);
             *details.add(1) = all;
             for (k, v) in c.iter().enumerate() { *details.add(2 + k) = v.1; }
         }
@@ -380,13 +380,13 @@ sysv! {
     fn sceMsgDialogOpen(param: *const u8) -> i32 {
         if !param.is_null() {
             let mode = *(param.add(0x38) as *const i32);
-            let user = *(param.add(0x40) as *const u64);
+            let user = ::platform::guestspace::host(*(param.add(0x40) as *const u64));
             let sys = *(param.add(0x50) as *const u64);
             if mode == 1 && user != 0 {
-                let msg = *((user + 8) as *const u64) as *const u8;
+                let msg = ::platform::guestspace::host(*((user + 8) as *const u64)) as *const u8;
                 crate::info!("MsgDialog (user message): {}", cstr(msg));
             } else if mode == 3 && sys != 0 {
-                crate::info!("MsgDialog (system message type {})", *(sys as *const i32));
+                crate::info!("MsgDialog (system message type {})", *(::platform::guestspace::host(sys as u64) as *const i32));
             } else {
                 crate::info!("MsgDialog mode {mode}");
             }

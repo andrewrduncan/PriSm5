@@ -101,6 +101,10 @@ thread_local! {
     /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
     /// for point-list draws).
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Vertex stages prepared inside `with_triangles`: a mesh stage of triangle subgroups.
+    static TRI_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `culls_primitives` by program: its code's hash and the answer.
+    static CULLS: std::cell::RefCell<HashMap<u64, (u64, bool)>> = std::cell::RefCell::new(HashMap::new());
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -200,6 +204,38 @@ pub fn without_mesh<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     NO_MESH.with(|c| c.set(false));
     r
+}
+
+/// Runs `f` with the primitive shaders it prepares made mesh stages of triangle subgroups
+/// (`rdna::translate::mesh::NGG_TRI_THREADS`): a triangle draw of a program that culls.
+pub fn with_triangles<T>(f: impl FnOnce() -> T) -> T {
+    TRI_MESH.with(|c| c.set(true));
+    let r = f();
+    TRI_MESH.with(|c| c.set(false));
+    r
+}
+
+/// Whether triangle draws of the primitive shader at `addr` run as mesh stages: it culls its
+/// draw's primitives through LDS, which a vertex stage can't (one vertex at a time, it has no
+/// primitive, no other lane and no LDS). On Metal; elsewhere with `DS_NGG_TRIS=1` (`=0`: off).
+pub fn culls_primitives(addr: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("DS_NGG_TRIS").map_or(cfg!(gpu_metal), |v| v != "0"));
+    if !on || !crate::gpu::hal::caps().mesh_shader {
+        return false;
+    }
+    let Ok((insts, hash)) = program_local(addr) else { return false };
+    CULLS.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(&addr) {
+            Some(&(h, v)) if h == hash => v,
+            _ => {
+                let v = rdna::translate::mesh::culls_primitives(&insts);
+                c.insert(addr, (hash, v));
+                v
+            }
+        }
+    })
 }
 
 /// Runs `f` with the vertex stages it prepares taking user-data word `slot`
@@ -583,7 +619,7 @@ fn unregistered_code_size(addr: u64) -> usize {
     const LIMIT: usize = guest_gpu::shader_metadata::MAX_SCANNED_SHADER_CODE_BYTES;
     static SIZES: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
     let readable = |n: usize| super::cp::guest_readable(addr + n as u64, 4);
-    let words = |n: usize| unsafe { std::slice::from_raw_parts(addr as *const u32, n / 4) };
+    let words = |n: usize| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, n / 4) };
     if let Some(&(n, h)) = SIZES.lock().as_ref().and_then(|m| m.get(&addr)) {
         if super::cp::guest_readable(addr, n as u64) && hash_words(words(n)) == h {
             return n;
@@ -592,7 +628,7 @@ fn unregistered_code_size(addr: u64) -> usize {
     let mut n = 0usize;
     loop {
         while n < LIMIT && readable(n) {
-            let w = unsafe { std::ptr::read_volatile((addr + n as u64) as *const u32) };
+            let w = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + n as u64)) as u64) as *const u32) };
             n += 4;
             if w == 0xBF81_0000 {
                 break;
@@ -632,7 +668,7 @@ fn copy_words(addr: u64, words: &[u32]) -> Option<Vec<u32>> {
     use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut v = vec![0u32; words.len()];
     let (len, mut n) = (v.len() * 4, 0usize);
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), ::platform::guestspace::host(addr as u64) as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
     (ok && n == len).then_some(v)
 }
 
@@ -646,7 +682,7 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     if size < 4 || !super::cp::guest_readable(addr, size as u64) {
         return None;
     }
-    Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
+    Some(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size / 4) })
 }
 
 /// Whether the program at `addr` uses ds_ordered_count (diagnostics: `DS_EMU_CHECK=ordered`).
@@ -1256,7 +1292,7 @@ impl<'a> Reader<'a> {
     #[inline(always)]
     fn peek(&mut self, addr: u64) -> u32 {
         // A copy recorded earlier leaves other words there (`gpu::forward`).
-        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
+        let mem = unsafe { std::ptr::read_volatile(::platform::guestspace::host(addr as u64) as *const u32) };
         if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) }
     }
 
@@ -1276,7 +1312,7 @@ impl<'a> Reader<'a> {
             _ => self.reads.push((addr, n)),
         }
         for (k, o) in out.iter_mut().enumerate() {
-            *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
+            *o = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + 4 * k as u64)) as u64) as *const u32) };
         }
         if super::tune::fast_read() != 0 {
             super::forward::overlay_memo(&mut self.fwd, addr, out);
@@ -1773,7 +1809,7 @@ fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
         let (want, after) = rest.split_at_checked((n / 4) as usize)?;
         for (j, &w) in want.iter().enumerate() {
             // SAFETY: readable, as the caller checked.
-            if unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) } != w {
+            if unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) } != w {
                 return None;
             }
         }
@@ -2989,7 +3025,7 @@ impl DrawPayload {
                 offset += n;
                 words.iter().enumerate().all(|(i, &want)| {
                     // The cache checks the mapping generation before calling.
-                    unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) == want }
+                    unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + 4 * i as u64)) as u64) as *const u32) == want }
                 })
             })
         }) {
@@ -3064,7 +3100,7 @@ fn compare_words(p: &Prepared, forward: bool) -> bool {
             #[cfg(not(gpu_metal))]
             let now = storage.as_mut_slice();
             for (j, o) in now.iter_mut().enumerate() {
-                *o = unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) };
+                *o = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) };
             }
             super::forward::overlay(a, now);
             if now != want {
@@ -3074,7 +3110,7 @@ fn compare_words(p: &Prepared, forward: bool) -> bool {
             continue;
         }
         for (j, &w) in want.iter().enumerate() {
-            if unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) } != w {
+            if unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) } != w {
                 return false;
             }
         }
@@ -5877,7 +5913,8 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
     prep_lap(0);
     // (Bit 1: prepared `without_mesh`, a different specialization.)
-    let wave = (stages >> 22) & 1 | (NO_MESH.with(|c| c.get()) as u32) << 1;
+    // (Bit 2: `with_triangles`, another.)
+    let wave = (stages >> 22) & 1 | (NO_MESH.with(|c| c.get()) as u32) << 1 | (TRI_MESH.with(|c| c.get()) as u32) << 2;
     let base_instance = BASE_INSTANCE.with(|c| c.get());
     let batched = batched_draw_now();
     let tune_gen = super::tune::generation();
@@ -6094,6 +6131,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
+        if TRI_MESH.with(|c| c.get()) {
+            spec.cs_local_size = [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1];
+        }
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
         // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
@@ -6421,21 +6461,21 @@ pub fn describe_read_owners(p: &Prepared) -> String {
 fn table_kind(p: &Prepared, i: usize) -> String {
     let plan = &p.tr.plan;
     let by_branch = plan.resources[i].table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch());
-    let offsets = |at: u32| -> Vec<String> { p.sgpr_data.get(at as usize..).unwrap_or(&[]).iter().take(translate::IMAGE_TABLE_LEN as usize).take_while(|&&o| o != u32::MAX).map(|o| format!("{o:#x}")).collect() };
+    let offsets = |at: u32, len: u32| -> Vec<String> { p.sgpr_data.get(at as usize..).unwrap_or(&[]).iter().take(len as usize).take_while(|&&o| o != u32::MAX).map(|o| format!("{o:#x}")).collect() };
     // (The learning a list was written for: by the data's length, `learn_dwords`.)
     let base = translate::sgpr_data_dwords(plan) as usize;
-    let learn = [translate::Learn::Tables, translate::Learn::Pools].into_iter().find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
-    if let Some(at) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| translate::learn_info_offset(plan, i, l)) {
-        let number = p.sgpr_data.get((at + translate::IMAGE_TABLE_LEN) as usize).copied().unwrap_or(0);
+    let learn = (0..=translate::Learn::MOST).flat_map(|g| [translate::Learn::Tables(g), translate::Learn::Pools(g)]).find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
+    if let Some((at, len)) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| Some((translate::learn_info_offset(plan, i, l)?, l.len()))) {
+        let number = p.sgpr_data.get((at + len) as usize).copied().unwrap_or(0);
         let kind = match number {
             _ if by_branch && super::tablelearn::is_watched(number) => "picked by bounded records and a base",
             0 => "listed whole",
             _ => "learned",
         };
-        return format!("{kind} (exact) at [{}]", offsets(at).join(" "));
+        return format!("{kind} (exact) at [{}]", offsets(at, len).join(" "));
     }
     match translate::pick_info_offset(plan, i).filter(|_| plan.resources[i].table.is_some_and(|pc| plan.table_picks.contains_key(&pc))) {
-        Some(at) => format!("picked by records at [{}]", offsets(at).join(" ")),
+        Some(at) => format!("picked by records at [{}]", offsets(at, translate::IMAGE_TABLE_LEN).join(" ")),
         None if by_branch => "bounded records not picked (tune pick_base 0, or learning off): in order".to_string(),
         None => "in order".to_string(),
     }
@@ -6641,7 +6681,7 @@ fn note_repeat(stage: Stage, key: u64, reads: &[(u64, u64)]) -> u64 {
         }
         let mut k = 0;
         while k + 4 <= n {
-            h.write_u32(unsafe { std::ptr::read_volatile((a + k) as *const u32) });
+            h.write_u32(unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + k)) as u64) as *const u32) });
             k += 4;
         }
     }
@@ -9158,6 +9198,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // Tables with more entries than are bound: the offsets learned (`tablelearn`) and the table's
     // number; and the offsets of those bound whole, which `Spec::learn` lists too.
     let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
+    // How often its learned tables have grown (`Learn::growth`).
+    let mut growth = 0;
     let mut bound_whole: Vec<usize> = Vec::new();
     spec.learn = translate::Learn::No;
     let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
@@ -9421,7 +9463,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let pool = !by_branch
                     && !whole
                     && super::tune::learn_tables() > 1
-                    && translate::learned_table(&plan, i, translate::Learn::Pools)
+                    && translate::learned_table(&plan, i, translate::Learn::Pools(0))
                     && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
                 let read_from = rd.reads.len();
                 let picked = pick.filter(|_| !pool).map(|l| match whole {
@@ -9446,20 +9488,21 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 };
                 // (Its list is a learned one's: an offset not in it reads the empty last entry.)
                 if by_branch && picked.is_some() && spec.learn == translate::Learn::No {
-                    spec.learn = translate::Learn::Tables;
+                    spec.learn = translate::Learn::Tables(0);
                 }
-                let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
+                let learn = translate::learned_table(&plan, i, translate::Learn::Tables(0));
                 let mut number = 0;
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
                         let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset));
+                        let (k, p, g) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset), super::tablelearn::most_growth(&plan));
                         number = k;
+                        growth = growth.max(g);
                         if pool {
-                            spec.learn = translate::Learn::Pools;
+                            spec.learn = translate::Learn::Pools(0);
                         } else if spec.learn == translate::Learn::No {
-                            spec.learn = translate::Learn::Tables;
+                            spec.learn = translate::Learn::Tables(0);
                         }
                         Some(p)
                     }
@@ -9506,6 +9549,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
+    // (One length for all of a program's: that of its longest.)
+    spec.learn = spec.learn.grown(growth);
     if spec.learn != translate::Learn::No {
         for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(&plan, *i, spec.learn)) {
             learned.push((*i, p.clone(), 0));
@@ -9717,10 +9762,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
         for (r, p, number) in &learned {
             let Some(at) = translate::learn_info_offset(&tr.plan, *r, spec.learn) else { continue };
-            let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize + 1];
+            let len = spec.learn.len() as usize;
+            let list = &mut sgpr_data[at as usize..][..len + 1];
             list.fill(u32::MAX);
             list[..p.len()].copy_from_slice(p);
-            list[translate::IMAGE_TABLE_LEN as usize] = *number;
+            list[len] = *number;
         }
     }
     // (The V#s bound for those the program picks.)
@@ -9734,8 +9780,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         match r {
             Resolved::Image(t) => sgpr_data[ri + translate::RES_INFO_DWORDS as usize * k] = super::lodstats::info(t),
             Resolved::ImageTable(entries) => {
-                let at = (translate::lod_info_offset(&tr.plan) + translate::IMAGE_TABLE_LEN * translate::table_slot(&tr.plan, k)) as usize;
-                for (j, t) in entries.iter().enumerate().take(translate::IMAGE_TABLE_LEN as usize) {
+                let at = translate::table_lod_offset(&tr.plan, k, spec.learn) as usize;
+                for (j, t) in entries.iter().enumerate().take(translate::table_len(&tr.plan, k, spec.learn) as usize) {
                     sgpr_data[at + j] = t.as_ref().map(super::lodstats::info).unwrap_or(0);
                 }
             }
