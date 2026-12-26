@@ -11374,6 +11374,8 @@ pub(crate) mod tests {
         for (name, dim, rdim, grad, exp2) in [
             ("image_sample_d", 3, ImageDim::Cube, false, 0),
             ("image_sample_d_cl", 3, ImageDim::Cube, false, 0),
+            ("image_sample_d", 5, ImageDim::Cube, false, 0),
+            ("image_sample_d", 5, ImageDim::CubeArray, false, 0),
             ("image_sample_d", 1, ImageDim::D2, true, 0),
             ("image_sample_d_cl", 1, ImageDim::D2, true, 1),
             ("image_sample_d_cl", 2, ImageDim::D2, true, 1),
