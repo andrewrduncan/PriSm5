@@ -70,6 +70,7 @@ pub use alu::{native_f16, native_float, native_float_session, set_native_f16, se
 pub mod gs;
 pub mod mesh;
 mod mem;
+pub mod tess;
 pub mod native;
 pub(crate) mod relative;
 #[cfg(test)]
@@ -357,6 +358,9 @@ pub enum ResSpec {
     /// view reorder the components themselves; 0 where the view gives memory's order.
     Image { dim: ImageDim, class: NumClass, depth: bool, order: u16 },
     Sampler,
+    /// A sampler whose S# has FORCE_UNNORMALIZED: its instructions give coordinates in texels, not
+    /// in 0..1 (`mem::sample`).
+    TexelSampler,
     /// Base address of GLOBAL instructions (bound like a raw buffer).
     Global,
 }
@@ -722,6 +726,11 @@ pub struct Spec {
     /// workgroup, instead of workgroup memory: for a host whose workgroup memory is smaller than
     /// the program's LDS (Metal: 32 KiB, the console up to 64 KiB).
     pub lds_device: bool,
+    /// Pixel: the device orders overlapping fragments' critical sections
+    /// (`VK_EXT_fragment_shader_interlock`, pixel interlock): a program with primitive-ordered
+    /// pixel shading waits (`pops_waits`) then runs its body as one ordered critical section
+    /// (`PixelInterlockOrderedEXT`), as the console orders them; without it the waits only pass.
+    pub pops_interlock: bool,
     /// Compute: the device's subgroups can be the program's waves: 32 lanes, or 64 for a module
     /// that asks for them ([`WAVE_SUBGROUPS_MARK`]), and it reconverges maximally (`VK_KHR_shader_maximal_reconvergence`): the invocations a block
     /// runs together are the lanes EXEC has on. A single wave whose lockstep comes only from
@@ -760,6 +769,16 @@ pub struct Spec {
     /// [`mesh::NGG_THREADS`] threads with its LDS in workgroup memory (`cs_rsrc2`'s LDS size,
     /// [`mesh::ngg_rsrc2`]).
     pub ngg_mesh: bool,
+    /// Vertex stage: the byte offset from the program's start of the back half of a fused pair
+    /// (sceAgcFuseShaderHalves: an export stage's front half and a geometry back half, its own
+    /// code linked in at that offset); 0 none. The front half ends with `s_setpc_b64 s[6:7]`, the
+    /// address the hardware gives merged stages (a text program), so s[6:7] start as the
+    /// back half's address.
+    pub fused_back: u32,
+    /// A pass of a tessellated draw ([`tess::Tess`] packed; 0: none): the merged LS-HS program
+    /// as a compute stage or the domain program as a vertex stage, with the console's input
+    /// registers for them.
+    pub tess: u64,
 }
 
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
@@ -790,6 +809,20 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
         0 => 0,
         used => (used | vs_out_cntl & 0xE0_0000) << 8,
     }
+}
+
+/// `Spec::pos_xform`: the vertices choose their render target layer (PA_CL_VS_OUT_CNTL
+/// USE_VTX_RENDER_TARGET_INDX, bit 18, with the miscellaneous vector exported, bit 21). Set for a
+/// fused geometry stage alone (`Spec::fused_back`): its mesh stage writes each primitive's layer.
+pub const POS_LAYER: u32 = 1 << 26;
+
+/// `Spec::ps_input_addr` beside the register's bits: the ancillary input (bit 13) carries the layer
+/// drawn into (0 without the mark, as before 2026-12-22: no draw had chosen one).
+pub const PS_LAYER: u32 = 1 << 31;
+
+/// [`POS_LAYER`] and the vector it lies in, as PA_CL_VS_OUT_CNTL has them (0: no layer chosen).
+pub fn layer_bits(vs_out_cntl: u32) -> u32 {
+    if vs_out_cntl >> 18 & 1 != 0 && vs_out_cntl >> 21 & 1 != 0 { POS_LAYER | 1 << 29 } else { 0 }
 }
 
 /// [`clip_bits`] with the distances that cull made distances that clip, for devices that have
@@ -1471,6 +1504,14 @@ impl Spec {
         if self.ngg_mesh {
             0x4E47_474Du32.hash(state);
         }
+        if self.fused_back != 0 {
+            0x4655_5342u32.hash(state);
+            self.fused_back.hash(state);
+        }
+        if self.tess != 0 {
+            0x5445_5353u32.hash(state);
+            self.tess.hash(state);
+        }
         if let Some(o) = self.sgpr_pc {
             0x5350_4330u32.hash(state);
             o.hash(state);
@@ -1573,6 +1614,72 @@ pub const PRIVATE_BASE: u32 = 0x7000_0000;
 /// Of a table with more, the last bound one is left empty for all past it (63 textures): an entry
 /// more for that would change every translation.
 pub const IMAGE_TABLE_LEN: u32 = 64;
+
+/// Run-time images (`ResKind::RuntimeImage`): the descriptor set of the heap of image views,
+/// shared by every program that has one (binding 0 the directory, `RUNTIME_DIR_*`; binding
+/// `1 + runtime_heap_class` each class's array of `RUNTIME_HEAP_LEN` sampled views). Entry 0 of
+/// every array is a view that reads zeros: what a T# not in the directory reads.
+pub const RUNTIME_SET: u32 = 1;
+/// Views in each class's array of the image heap.
+pub const RUNTIME_HEAP_LEN: u32 = 16384;
+/// Directory entries (a power of two): four dwords each, (key low, key high, heap slot, class),
+/// open-addressed from `runtime_image_start`; a T# is looked for in `RUNTIME_DIR_PROBES` of them.
+pub const RUNTIME_DIR_ENTRIES: u32 = 16384;
+pub const RUNTIME_DIR_PROBES: u32 = 8;
+/// After the entries: dword 0 the miss ring's count, 1 the misses noted (both rising, cleared by the
+/// runtime when it reads the ring), then `RUNTIME_NOTED` pairs (keys noted missed, against repeats),
+/// then the ring: `RUNTIME_RING` records of 12 dwords (the T#'s 8 words, its class, 3 unused).
+pub const RUNTIME_NOTED: u32 = 1024;
+/// Set and binding of the command's generation (its first word, through a dynamic offset chosen
+/// when the command binds it; a set of its own, as a layout with bindings updated after they are
+/// bound may have no dynamic buffer): a directory entry's class word holds the class in bits 0-7
+/// and the generation it was learned in above; a probe takes only entries not newer than its
+/// command's, so a command never uses a slot whose image is not kept with it.
+pub const RUNTIME_GEN_SET: u32 = 2;
+pub const RUNTIME_GEN_BINDING: u32 = 0;
+/// Run-time samplers (`Plan::runtime_samplers`): their array in `RUNTIME_SET` (`RUNTIME_HEAP_LEN`
+/// samplers, entry 0 the default S#'s), and the heap class their directory entries and ring
+/// records carry (the S#'s four words, then four zeros, keyed as a T#).
+pub const RUNTIME_SAMPLER_BINDING: u32 = 17;
+pub const RUNTIME_SAMPLER_CLASS: u32 = 15;
+pub const RUNTIME_RING: u32 = 256;
+pub const RUNTIME_DIR_HEADER: u32 = 4 * RUNTIME_DIR_ENTRIES;
+pub const RUNTIME_DIR_NOTED: u32 = RUNTIME_DIR_HEADER + 4;
+pub const RUNTIME_DIR_RING: u32 = RUNTIME_DIR_NOTED + 2 * RUNTIME_NOTED;
+pub const RUNTIME_DIR_DWORDS: u32 = RUNTIME_DIR_RING + 12 * RUNTIME_RING;
+
+/// A run-time image's directory key: its T#'s first word (the base address's bits 8-39) and a mix
+/// of the other seven. The translation computes the same in the program (`mem::image::runtime_slot`):
+/// change both together.
+pub fn runtime_image_key(t: &[u32; 8]) -> (u32, u32) {
+    let mut h = t[1];
+    for &w in &t[2..] {
+        h = (h ^ w).wrapping_mul(0x0100_0193);
+    }
+    (t[0], h)
+}
+
+/// The first directory entry a key is looked for at (then the next ones, wrapping).
+pub fn runtime_image_start(key: (u32, u32)) -> u32 {
+    (key.0.wrapping_mul(0x9E37_79B1) ^ key.1) >> (32 - RUNTIME_DIR_ENTRIES.trailing_zeros())
+}
+
+/// The heap class of an image view: which array of the image heap holds it (dimension x number
+/// class); its binding in `RUNTIME_SET` is one more.
+pub fn runtime_heap_class(dim: ImageDim, class: NumClass) -> u32 {
+    let d = match dim {
+        ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => 0,
+        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => 1,
+        ImageDim::D3 | ImageDim::D3OrD2 => 2,
+        ImageDim::Cube => 3,
+        ImageDim::CubeArray => 4,
+    };
+    d * 3 + match class {
+        NumClass::Float => 0,
+        NumClass::Uint => 1,
+        NumClass::Sint => 2,
+    }
+}
 
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
@@ -1961,6 +2068,12 @@ pub fn image_atomic_float_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
 }
 
 pub const LOOP_LIMIT: u32 = 1 << 16;
+/// How long a loop that reads the clock (`s_memrealtime`) runs, in its ticks of 10 ns: 1 s. Such
+/// a loop waits for a time, in as many rounds as fit, so that a count of rounds would end it
+/// early; its rounds don't count for the program's other loops.
+pub const CLOCK_LOOP_TICKS: u32 = 100_000_000;
+/// The rounds that end such a loop all the same (a clock that stands still).
+pub const CLOCK_LOOP_ROUNDS: u32 = 1 << 26;
 /// How many times `loop_limit` passes a loop that waits for other waves gets ([`waits_on_others`]).
 /// Resident Evil Requiem's culling kernels take clusters from a ring all waves share and leave
 /// when no wave works any more; the idle ones passed the header 2^16 times in the ~35 ms the work
@@ -2076,6 +2189,9 @@ impl Binding {
 pub struct Output {
     pub spirv: Vec<u32>,
     pub bindings: Vec<Binding>,
+    /// Run-time images (`RUNTIME_SET`): bit 0 the directory, bit `1 + runtime_heap_class` each
+    /// class's heap array the program reads; 0 for a program without one.
+    pub runtime_heaps: u32,
     /// Number of vertex parameters exported (vertex) / highest attribute read (fragment).
     pub params: u32,
     /// Bit mask of MRTs written (fragment).
@@ -2351,6 +2467,19 @@ pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
     learn_slot(learn).map_or(0, |k| learn_stride(learn) * layout(plan).all()[3 + k])
 }
 
+/// Where a tessellation pass's parameters start in its data when they are appended to it
+/// (`tess::Tess::appended`): after the scalar-load data and the learned tables' words. The data
+/// holds `Tess::params` more words then.
+pub fn tess_params_at(plan: &Plan, learn: Learn) -> u32 {
+    sgpr_data_dwords(plan) + learn_dwords(plan, learn)
+}
+
+/// The words a stage's data holds beyond `tess_params_at`: the appended parameters of a
+/// tessellation pass (`Spec::tess`), else none.
+pub fn tess_appended_dwords(spec: &Spec) -> u32 {
+    tess::Tess::unpack(spec.tess).filter(|t| t.appended).map_or(0, |t| t.params())
+}
+
 pub(crate) struct Types {
     pub bool_: Word,
     pub u32: Word,
@@ -2436,6 +2565,14 @@ pub(crate) struct T<'a> {
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
     pub table_offsets: HashMap<u32, Word>,
+    /// Run-time images (`ResKind::RuntimeImage`): resource -> its heap class; the directory
+    /// variable; the heap bindings used (`Output::runtime_heaps`); each class's heap variable.
+    pub runtime_images: HashMap<usize, u32>,
+    pub runtime_dir: Option<Word>,
+    /// The batch's generation (`RUNTIME_GEN_BINDING`).
+    pub runtime_gen: Option<Word>,
+    pub runtime_heaps: u32,
+    pub heap_vars: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
     /// plain and for depth-compare instructions.
     pub sampler_res: BTreeSet<usize>,
@@ -2452,6 +2589,8 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     /// The clip and the cull distances (`clip_bits`), arrays of those in use.
     pub out_clip: [Option<Word>; 2],
+    /// The layer the vertex chooses ([`POS_LAYER`]).
+    pub out_layer: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
     /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
@@ -2650,6 +2789,11 @@ pub(crate) struct T<'a> {
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
     /// mask, and its position in that dword.
     pub own_bit: Option<(Word, Word)>,
+    /// The primitive-ordered pixel shading waits' compares, by pc: their result once every earlier
+    /// wave has left (`pops_waits`).
+    pub pops_passed: crate::HashMap<u32, bool>,
+    /// The adds that read the exiting-wave counter for those compares (`pops_waits`).
+    pub pops_adds: crate::HashSet<u32>,
     pub warnings: Vec<String>,
     pub params: u32,
     pub mrt_mask: u32,
@@ -3236,6 +3380,8 @@ impl<'a> T<'a> {
             // (The apertures' 64-bit values have their base in the upper half: `alu::s64`.)
             235 | 237 => self.u(0),
             256..=511 => self.vreg((op - 256) as u32)?,
+            // (The exiting-wave counter of a matched POPS wait: its compare reads as passed.)
+            239 if self.pops_adds.contains(&ins.pc) => self.u(0),
             _ => {
                 self.warn(format!("{:#x}: unsupported operand {}", ins.pc, crate::operand_name(op)));
                 self.u(0)
@@ -3472,6 +3618,43 @@ impl<'a> T<'a> {
         let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr_ty), Some(id), vec![Operand::StorageClass(sc)]);
         self.b.module_mut().types_global_values.push(inst);
         id
+    }
+
+    /// The run-time heap's directory and generation variables (`RUNTIME_SET` binding 0 and
+    /// `RUNTIME_GEN_SET`), declared at the first run-time image or sampler.
+    pub fn runtime_directory(&mut self) {
+        if self.runtime_dir.is_some() {
+            return;
+        }
+        let d = self.sb_var();
+        self.b.decorate(d, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+        self.b.decorate(d, Decoration::Binding, [Operand::LiteralBit32(0)]);
+        self.runtime_dir = Some(d);
+        self.runtime_heaps |= 1;
+        let g = self.sb_var();
+        self.b.decorate(g, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_GEN_SET)]);
+        self.b.decorate(g, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_GEN_BINDING)]);
+        self.runtime_gen = Some(g);
+    }
+
+    /// The run-time heap's array of samplers (`RUNTIME_SAMPLER_BINDING`), declared at first use.
+    pub fn runtime_sampler_heap(&mut self) -> Word {
+        if let Some(&v) = self.heap_vars.get(&RUNTIME_SAMPLER_CLASS) {
+            return v;
+        }
+        self.runtime_directory();
+        self.b.extension("SPV_EXT_descriptor_indexing");
+        self.b.capability(Capability::ShaderNonUniform);
+        self.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+        let n = self.u(RUNTIME_HEAP_LEN);
+        let arr = self.b.type_array(self.sampler_ty, n);
+        let pt = self.b.type_pointer(None, StorageClass::UniformConstant, arr);
+        let v = self.global_var(pt, StorageClass::UniformConstant);
+        self.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+        self.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_SAMPLER_BINDING)]);
+        self.heap_vars.insert(RUNTIME_SAMPLER_CLASS, v);
+        self.runtime_heaps |= 1 << RUNTIME_SAMPLER_BINDING;
+        v
     }
 
     /// The variable of sampler resource `i` for instructions with (`compare`)
@@ -5273,14 +5456,104 @@ impl Spec {
             gpu_res: 0,
             pt_linear: false,
             lds_device: false,
+            pops_interlock: false,
             wave_sg64: false,
             pair_waves: false,
             partial: false,
             outlier: None,
             pos_xform: 0,
             ngg_mesh: false,
+            fused_back: 0,
+            tess: 0,
         }
     }
+}
+
+/// The compares of primitive-ordered pixel shading (POPS) waits, with the result that leaves the
+/// wait, and the adds that read the counter for them. A POPS pixel shader sets its packer
+/// (s_setreg of HW_REG_POPS_PACKER), then waits in a loop until the hardware's exiting-wave
+/// counter (operand `src_pops_exiting_wave_id`) passes its own wave: it adds the counter to a
+/// base and compares that sum with its own id, unsigned. We have no such counter and no value
+/// read for it ends every wave's wait (the ids wrap), so the wait's compares read as passed: the
+/// exiting id taken as infinitely far ahead. Overlapping pixels then run unordered (possible
+/// blending-order artifacts) instead of a possible endless loop, or in order with pixel interlock
+/// (`Spec::pops_interlock`).
+///
+/// Only the exact shape is matched, so no ordinary compare is forced: after the packer set,
+/// - the loop: `T: s_sleep/s_nop*; A: s_add/s_sub sR, .., counter; A+4: s_cmp sR (or its other
+///   operand); A+8: s_cbranch_scc0/1 T`, its back edge (passed: the result that does not branch);
+/// - its entry test, optional: `s_add/s_sub sR' .. counter; s_cmp; s_cbranch_scc0/1 past the
+///   loop's back edge`, right before T (passed: the result that branches past the loop).
+/// The add is the instruction before its compare, so nothing else writes the sum in between.
+/// Anything else reading the counter keeps reading 0 and is reported as unsupported.
+pub(crate) fn pops_waits(code: &[Inst]) -> (crate::HashMap<u32, bool>, crate::HashSet<u32>) {
+    const EXITING: u16 = 239;
+    const HW_REG_POPS_PACKER: u16 = 25;
+    let (mut cmps, mut adds) = (crate::HashMap::default(), crate::HashSet::default());
+    // (Neither the compare nor its branch may be a jump target: the sum would be another value.)
+    let starts = block_starts(code);
+    let name = |i: &Inst| i.name().unwrap_or("");
+    let packer = code.iter().position(|i| name(i).starts_with("s_setreg") && i.simm16() & 0x3f == HW_REG_POPS_PACKER);
+    let Some(packer) = packer else { return (cmps, adds) };
+    let at = |pc: u32| code.binary_search_by_key(&pc, |i| i.pc).ok();
+    // (An add of the counter into a register and the compare right after reading it: the compare's
+    // pc and whether the sum is its second operand.)
+    let sum_cmp = |k: usize| -> Option<bool> {
+        let (add, cmp) = (code.get(k)?, code.get(k + 1)?);
+        let n = name(add);
+        if add.enc != Enc::Sop2 || !(n.starts_with("s_add_") || n.starts_with("s_sub_")) || (add.ssrc0() != EXITING && add.ssrc1() != EXITING) {
+            return None;
+        }
+        let c = name(cmp).strip_prefix("s_cmp_")?;
+        if !(c.ends_with("_u32") || c.ends_with("_i32")) {
+            return None;
+        }
+        let d = add.sdst();
+        match (cmp.ssrc0() == d, cmp.ssrc1() == d) {
+            (false, true) => Some(true),
+            (true, false) => Some(false),
+            _ => None,
+        }
+    };
+    for k in packer + 1..code.len() {
+        if sum_cmp(k).is_none() {
+            continue;
+        }
+        let Some(br) = code.get(k + 2) else { continue };
+        if starts.contains(&code[k + 1].pc) || starts.contains(&br.pc) {
+            continue;
+        }
+        let bn = name(br);
+        let (Some(t), true) = (br.branch_target(), bn == "s_cbranch_scc0" || bn == "s_cbranch_scc1") else { continue };
+        // The loop: back to T, T..A only sleeps or no-ops.
+        let Some(ti) = at(t) else { continue };
+        if ti > k || !code[ti..k].iter().all(|i| matches!(name(i), "s_sleep" | "s_nop")) || ti <= packer {
+            continue;
+        }
+        // Passed: the compare's result that falls out of the loop.
+        cmps.insert(code[k + 1].pc, bn == "s_cbranch_scc0");
+        adds.insert(code[k].pc);
+        // Its entry test, right before T, branching just past the back edge.
+        if ti >= 3 && ti - 3 > packer && sum_cmp(ti - 3).is_some() {
+            let eb = &code[ti - 1];
+            let en = name(eb);
+            if (en == "s_cbranch_scc0" || en == "s_cbranch_scc1") && eb.branch_target() == Some(br.pc + 4) && !starts.contains(&code[ti - 2].pc) && !starts.contains(&eb.pc) {
+                cmps.insert(code[ti - 2].pc, en == "s_cbranch_scc1");
+                adds.insert(code[ti - 3].pc);
+            }
+        }
+    }
+    (cmps, adds)
+}
+
+/// Whether the program runs as one ordered critical section (`Spec::pops_interlock`): a pixel
+/// program with POPS waits on a device with pixel interlock. Begun at the body's top level and
+/// ended at the return, both reached once by every invocation: the translation's one early exit,
+/// the kill at the valid-mask export, demotes there instead (`mem::export`; the device's
+/// shaderDemoteToHelperInvocation is part of `Spec::pops_interlock`). Its waits still read as
+/// passed: the interlock already orders.
+pub(crate) fn pops_ordered(tr: &T) -> bool {
+    tr.spec.pops_interlock && tr.spec.stage == Stage::Fragment && !tr.pops_passed.is_empty()
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
@@ -5350,7 +5623,9 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // stay within subgroups of 32 is made again asking for them, as a compute program's,
         // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
         // eyelid, half a mouth moved.)
-        let sg64 = std::mem::take(&mut s.wave_sg64);
+        // (A fused pair keeps it: its geometry half counts its output with ballots, right only in
+        // real waves, `masked_waves`.)
+        let sg64 = if s.fused_back != 0 { false } else { std::mem::take(&mut s.wave_sg64) };
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
         // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
@@ -5514,8 +5789,8 @@ fn uses_pushed_bases(tr: &T) -> bool {
 }
 
 /// Declares the program's one push-constant block (an entry point may use one): a u32 at byte
-/// `word` when given; with pushed bases, a mesh stage's four draw words at
-/// [`mesh::NGG_PUSH_OFFSET`] (members 0-3, read by `mesh::ngg_to_mesh`, which keeps this block)
+/// `word` when given; with pushed bases, a mesh stage's words at
+/// [`mesh::NGG_PUSH_OFFSET`] (members 0-5, read by `mesh::ngg_to_mesh`, which keeps this block)
 /// and the block's address at [`BASE_PUSH_OFFSET`], loaded into `tr.base`. Returns the
 /// u32's value. Call in the entry block.
 fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
@@ -5531,7 +5806,7 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
         members.push((u32t, w));
     }
     if ngg {
-        members.extend((0..4).map(|k| (u32t, mesh::NGG_PUSH_OFFSET + 4 * k)));
+        members.extend((0..mesh::NGG_PUSH_BYTES / 4).map(|k| (u32t, mesh::NGG_PUSH_OFFSET + 4 * k)));
     }
     let first_base = members.len() as u32;
     if bases {
@@ -5592,7 +5867,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     b.capability(Capability::ImageCubeArray);
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
-    let guest_access = guest_access(code, plan);
+    // (A hull pass reads its indexed draw's index buffer through the guest page table:
+    // `tess_hs_inputs`; a domain pass its patches' factors: `tess_ds_inputs`.)
+    let tess_reads = tess::Tess::unpack(spec.tess).is_some_and(|t| if t.mode == tess::MODE_HS { matches!(t.index_size, 2 | 4) } else { t.cull });
+    let guest_access = guest_access(code, plan) || tess_reads;
     let physical = spec.addresses || spec.gpu_res != 0 || guest_access;
     if physical {
         b.capability(Capability::PhysicalStorageBufferAddresses);
@@ -5657,7 +5935,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -5668,8 +5946,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let needs_masks = || crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64);
     // A workgroup of several waves that needs whole masks: each wave one subgroup (of 64 lanes
     // for a wave64, of the 32 every compute program has for a wave32).
-    // (A mesh stage's program opens by turning on its lanes: no mask read.)
-    let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !one_wave && !exact_waves && needs_masks();
+    // (A mesh stage's program opens by turning on its lanes: no mask read. One that reads masks
+    // as values, a geometry half counting its output with ballots (a text program), runs in real
+    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`.)
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64 && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -5717,6 +5997,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     } else {
         (BTreeSet::new(), BTreeSet::new(), pv_locs)
     };
+    let pops = pops_waits(code);
     let mut tr = T {
         b,
         t,
@@ -5754,6 +6035,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         ngg: None,
         out_pos: None,
         out_clip: [None; 2],
+        out_layer: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         guest_access,
@@ -5815,6 +6097,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         sg_size_var: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
+        runtime_images: HashMap::default(),
+        runtime_dir: None,
+        runtime_gen: None,
+        runtime_heaps: 0,
+        heap_vars: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks || exact_waves { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
@@ -5840,6 +6127,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         wave_firsts: wave_plan.as_ref().map(|p| p.firsts.clone()).unwrap_or_default(),
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
+        pops_passed: pops.0,
+        pops_adds: pops.1,
         warnings: Vec::new(),
         params: 0,
         mrt_mask: 0,
@@ -5931,7 +6220,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan) + learn_dwords(plan, spec.learn);
+    let sgpr_dwords = tess_params_at(plan, spec.learn) + tess_appended_dwords(spec);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -6000,6 +6289,56 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
         match (r.kind, spec.resources.get(i)) {
+            (ResKind::RuntimeImage, sp) => {
+                // The heap array of its class, in `RUNTIME_SET` (one variable a class for every
+                // such resource), and the directory. Dimension: the instructions' own (a T# the
+                // CPU never saw); number class: the spec's, else float.
+                let first = code.iter().find(|x| x.enc == Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|u| u.0 == i));
+                let dim = match sp {
+                    Some(ResSpec::Image { dim, .. }) => *dim,
+                    _ => first.map_or(ImageDim::D2, |x| mem::image::inst_dim(x.mimg_dim())),
+                };
+                let class = match sp {
+                    Some(ResSpec::Image { class, .. }) => *class,
+                    _ => NumClass::Float,
+                };
+                let hc = runtime_heap_class(dim, class);
+                let (sampled_ty, (sd, arrayed)) = (
+                    match class {
+                        NumClass::Float => tr.t.f32,
+                        NumClass::Sint => tr.t.i32,
+                        NumClass::Uint => tr.t.u32,
+                    },
+                    match dim {
+                        ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
+                        ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
+                        ImageDim::Cube => (spirv::Dim::DimCube, 0),
+                        ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
+                        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
+                    },
+                );
+                tr.b.extension("SPV_EXT_descriptor_indexing");
+                tr.b.capability(Capability::ShaderNonUniform);
+                tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, 1, spirv::ImageFormat::Unknown, None);
+                let v = match tr.heap_vars.get(&hc) {
+                    Some(&v) => v,
+                    None => {
+                        let n = tr.u(RUNTIME_HEAP_LEN);
+                        let arr = tr.b.type_array(img_ty, n);
+                        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
+                        let v = tr.global_var(pt, StorageClass::UniformConstant);
+                        tr.b.decorate(v, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+                        tr.b.decorate(v, Decoration::Binding, [Operand::LiteralBit32(1 + hc)]);
+                        tr.heap_vars.insert(hc, v);
+                        tr.runtime_heaps |= 1 << (1 + hc);
+                        v
+                    }
+                };
+                tr.runtime_directory();
+                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false });
+                tr.runtime_images.insert(i, hc);
+            }
             (ResKind::Buffer, _) if r.runtime => {
                 // (No binding: each access takes the V# from its SGPRs.)
                 let v = tr.b.id();
@@ -6419,6 +6758,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
+    if spec.fused_back != 0 {
+        let (lo, hi) = pc_address(&mut tr, spec.fused_back)?;
+        tr.set_sreg(6, lo)?;
+        tr.set_sreg(7, hi)?;
+    }
     if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
     } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && tr.base.is_none() {
@@ -6496,11 +6840,23 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.scalar_only = scalar & !other;
     }
 
-    // Body.
+    // Body. (A pixel program with POPS waits on a device with pixel interlock: the whole body is
+    // its ordered critical section, begun here at the top level and ended at the return,
+    // `pops_ordered`.)
+    if !tr.pops_passed.is_empty() {
+        let how = if pops_ordered(&tr) { "ordered by pixel interlock" } else { "unordered" };
+        tr.warn(format!("POPS wait passed, {how} ({} compares)", tr.pops_passed.len()));
+    }
+    if pops_ordered(&tr) {
+        tr.b.extension("SPV_EXT_fragment_shader_interlock");
+        tr.b.capability(Capability::FragmentShaderPixelInterlockEXT);
+        ok(tr.b.begin_invocation_interlock_ext())?;
+    }
     let starts = block_starts(code);
     if has_pc_ops(code) {
         // Jumps to addresses in SGPRs: only the dispatcher follows them.
-        tr.warn("dispatcher translation (calls or computed jumps)".into());
+        let ops: Vec<String> = code.iter().filter(|i| crate::pcflow::is_pc_op(i)).take(4).map(|i| format!("{:#x}: {}", i.pc, crate::disasm(i))).collect();
+        tr.warn(format!("dispatcher translation (calls or computed jumps: {})", ops.join(", ")));
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
         tr.page_runs = mem::page_runs(code.iter(), &|i| mem::run_load(&tr, i));
@@ -6568,6 +6924,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     match spec.stage {
         Stage::Fragment => {
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
+            if pops_ordered(&tr) {
+                tr.b.execution_mode(func, ExecutionMode::PixelInterlockOrderedEXT, []);
+            }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
                 match spec.depth_side {
@@ -6630,7 +6989,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, pair_waves: tr.pair, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, pair_waves: tr.pair, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, guest_reads: tr.guest_access, hook_loads: hook_loads(code, plan), sampler_images, lod_free, runtime_heaps: tr.runtime_heaps })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -6666,6 +7025,32 @@ pub fn wants_wave_subgroups(code: &[Inst], spec: &Spec) -> bool {
 /// Whether a translated module asks for subgroups of 64 lanes ([`wants_wave_subgroups`]): its
 /// `OpModuleProcessed` [`WAVE_SUBGROUPS_MARK`], among the debug instructions before the first
 /// annotation.
+/// Whether a translation declares a variable in `RUNTIME_SET` (its pipeline layout then has
+/// the run-time image heap's set there).
+pub fn uses_runtime_set(spirv: &[u32]) -> bool {
+    const OP_DECORATE: u32 = 71;
+    const DESCRIPTOR_SET: u32 = 34;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return false;
+        }
+        if op == OP_DECORATE && wc >= 4 && spirv[i + 2] == DESCRIPTOR_SET && spirv[i + 3] == RUNTIME_SET {
+            return true;
+        }
+        // (Decorations come before the types and functions.)
+        if op == 54 {
+            return false;
+        }
+        i += wc;
+    }
+    false
+}
+
 pub fn asks_wave_subgroups(spirv: &[u32]) -> bool {
     const OP_MODULE_PROCESSED: u32 = 330;
     const OP_DECORATE: u32 = 71;
@@ -8701,9 +9086,26 @@ fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
 }
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
-/// address is `h` (counted by the loop watchdog).
+/// address is `h` (counted by the loop watchdog; timed, where the loop reads the clock:
+/// [`CLOCK_LOOP_TICKS`]).
 fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    // (A loop that waits for a time: the clock and the count of rounds before it. A limit set
+    // for diagnosis counts rounds in every loop.)
+    let end = starts.get(hi).copied().unwrap_or(u32::MAX);
+    let waits = loop_limit() == LOOP_LIMIT && code.iter().any(|i| (starts[lo]..end).contains(&i.pc) && i.name() == Some("s_memrealtime"));
+    let timed = match tr.loop_ctr {
+        Some(ctr) if waits => match mem::real_time(tr)? {
+            Some([t0, _]) => {
+                let rounds = e(tr.b.load(tr.t.u32, None, ctr, None, []))?;
+                let z = tr.u(0);
+                ok(tr.b.store(ctr, z, None, []))?;
+                Some((ctr, t0, rounds))
+            }
+            None => None,
+        },
+        _ => None,
+    };
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
@@ -8717,21 +9119,34 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     let kh = tr.u(h);
     let mut again = e(tr.b.i_equal(bt, None, pc, kh))?;
     if let Some(ctr) = tr.loop_ctr {
-        let waits = tr.wait_ctr.filter(|_| loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l)));
+        // (A loop with a time limit keeps it, whatever else it waits for.)
+        let waits = tr.wait_ctr.filter(|_| timed.is_none() && loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l)));
         let count = waits.unwrap_or(ctr);
         let n = e(tr.b.load(tr.t.u32, None, count, None, []))?;
         let (z0, one) = (tr.u(0), tr.u(1));
         let n = e(tr.b.i_add(tr.t.u32, None, n, one))?;
         ok(tr.b.store(count, n, None, []))?;
-        let n = if waits.is_some() {
-            let z = tr.u(0);
-            ok(tr.b.store(ctr, z, None, []))?;
-            n
-        } else {
-            watchdog_join(tr, n)?
+        let now = if timed.is_some() { mem::real_time(tr)? } else { None };
+        let over = match (timed, now) {
+            (Some((_, t0, _)), Some([t, _])) => {
+                let ticks = e(tr.b.i_sub(tr.t.u32, None, t, t0))?;
+                let (most, rounds) = (tr.u(CLOCK_LOOP_TICKS), tr.u(CLOCK_LOOP_ROUNDS));
+                let late = e(tr.b.u_greater_than_equal(bt, None, ticks, most))?;
+                let many = e(tr.b.u_greater_than_equal(bt, None, n, rounds))?;
+                e(tr.b.logical_or(bt, None, late, many))?
+            }
+            _ => {
+                let n = if waits.is_some() {
+                    let z = tr.u(0);
+                    ok(tr.b.store(ctr, z, None, []))?;
+                    n
+                } else {
+                    watchdog_join(tr, n)?
+                };
+                let lim = tr.u(if waits.is_some() { loop_limit().saturating_mul(WAIT_LIMIT) } else { loop_limit() });
+                e(tr.b.u_greater_than_equal(bt, None, n, lim))?
+            }
         };
-        let lim = tr.u(if waits.is_some() { loop_limit().saturating_mul(WAIT_LIMIT) } else { loop_limit() });
-        let over = e(tr.b.u_greater_than_equal(bt, None, n, lim))?;
         // Stopped: no block runs any more (the record follows at the end).
         let stop = e(tr.b.logical_and(bt, None, again, over))?;
         let ks = tr.u(PC_STOPPED);
@@ -8767,6 +9182,9 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     }
     ok(tr.b.branch_conditional(again, head, merge, []))?;
     e(tr.b.begin_block(Some(merge)))?;
+    if let Some((ctr, _, rounds)) = timed {
+        ok(tr.b.store(ctr, rounds, None, []))?;
+    }
     Ok(())
 }
 
@@ -8965,6 +9383,9 @@ fn emit_return(tr: &mut T) -> R<()> {
             e(tr.b.atomic_and(u, None, p, scope, z, nb))?;
             Ok(())
         })?;
+    }
+    if pops_ordered(tr) {
+        ok(tr.b.end_invocation_interlock_ext())?;
     }
     ok(tr.b.ret())
 }
@@ -9382,12 +9803,15 @@ impl Spec {
             gpu_res,
             pt_linear,
             lds_device,
+            pops_interlock,
             wave_sg64,
             pair_waves,
             partial,
             outlier,
             pos_xform,
             ngg_mesh,
+            fused_back,
+            tess,
         } = self;
         let flags = [
             *wave64,
@@ -9435,6 +9859,7 @@ impl Spec {
             matches!(learn, Learn::Pools(_)),
             *bvh_hw,
             *pair_waves,
+            *pops_interlock,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -9497,6 +9922,7 @@ impl Spec {
                     ResSpec::Image { dim: d, class: c, depth, order: 0 } => format!("i{}.{}.{}", dim(*d), class(*c), *depth as u8),
                     ResSpec::Image { dim: d, class: c, depth, order } => format!("i{}.{}.{}.{order}", dim(*d), class(*c), *depth as u8),
                     ResSpec::Sampler => "s".into(),
+                    ResSpec::TexelSampler => "t".into(),
                     ResSpec::Global => "g".into(),
                 })
                 .collect::<Vec<_>>()
@@ -9509,8 +9935,14 @@ impl Spec {
         if *ngg_mesh {
             w.push("n".into());
         }
+        if *tess != 0 {
+            w.push(format!("T{tess:x}"));
+        }
         if *tr_set != 0 {
             w.push(format!("t{tr_set}"));
+        }
+        if *fused_back != 0 {
+            w.push(format!("h{fused_back:x}"));
         }
         if learn.growth() != 0 {
             w.push(format!("g{}", learn.growth()));
@@ -9643,6 +10075,9 @@ impl Spec {
                     if w == "s" {
                         return Some(ResSpec::Sampler);
                     }
+                    if w == "t" {
+                        return Some(ResSpec::TexelSampler);
+                    }
                     if w == "g" {
                         return Some(ResSpec::Global);
                     }
@@ -9659,11 +10094,16 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, g<Learn::growth>.)
-        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut growth) = (0, false, 0, 0u8);
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, h<fused_back, hex>, T<tess, hex>,
+        // g<Learn::growth>.)
+        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut fused_back, mut tess, mut growth) = (0, false, 0, 0, 0, 0u8);
         for x in t {
-            if let Some(v) = x.strip_prefix('x') {
+            if let Some(v) = x.strip_prefix('T') {
+                tess = u64::from_str_radix(v, 16).ok()?;
+            } else if let Some(v) = x.strip_prefix('x') {
                 pos_xform = v.parse().ok()?;
+            } else if let Some(v) = x.strip_prefix('h') {
+                fused_back = u32::from_str_radix(v, 16).ok()?;
             } else if let Some(v) = x.strip_prefix('t') {
                 tr_set = v.parse().ok()?;
             } else if let Some(v) = x.strip_prefix('g') {
@@ -9714,6 +10154,7 @@ impl Spec {
             bvh_miss: f(38),
             bvh_hw: f(42),
             pair_waves: f(43),
+            pops_interlock: f(44),
             base_instance_sgpr,
             sgpr_pc,
             addresses: f(20),
@@ -9738,6 +10179,8 @@ impl Spec {
             outlier,
             pos_xform,
             ngg_mesh,
+            fused_back,
+            tess,
         })
     }
 }
@@ -9815,6 +10258,7 @@ pub(crate) mod tests {
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.lds_device = b();
+        s.pops_interlock = b();
         s.wave_sg64 = b();
         s.pair_waves = b();
         s.partial = b();
@@ -11169,6 +11613,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// Coordinates in texels, asked for by the S# (`ResSpec::TexelSampler`) or the instruction,
+    /// are divided by the image's size; others are not.
+    #[test]
+    fn texel_coordinates_are_divided_by_the_images_size() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let count = |unorm: u32, sampler: ResSpec, dim: ImageDim| {
+            // image_sample_lz v[4:7], v[0:2], s[0:7], s[8:11]; buffer_store_dwordx4 v[4:7], off, s[12:15].
+            let d = if dim == ImageDim::D2Array { 5 } else { 1 };
+            let words = vec![
+                (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | unorm << 12 | (0xF << 8) | (d << 3),
+                4 << 8 | 2 << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Image => ResSpec::Image { dim, class: NumClass::Float, depth: false, order: 0 },
+                ResKind::Sampler => sampler,
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let n = |o: Op| m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == o).count();
+            (n(Op::ImageQuerySizeLod), n(Op::FDiv))
+        };
+        for dim in [ImageDim::D2, ImageDim::D2Array] {
+            let plain = count(0, ResSpec::Sampler, dim);
+            for (unorm, sampler) in [(0, ResSpec::TexelSampler), (1, ResSpec::Sampler)] {
+                // (x and y; never the layer.)
+                assert_eq!(count(unorm, sampler, dim), (plain.0 + 1, plain.1 + 2), "{dim:?}");
+            }
+        }
+    }
+
     /// A gather that names its level (`image_gather4_l`, the occlusion tests against a depth
     /// pyramid) reads that level: four samples at explicit levels, since Vulkan's gather reads
     /// level 0 only; `_lz` stays the one gather.
@@ -11273,6 +11758,63 @@ pub(crate) mod tests {
         let m = translate_one("image_sample_lz", 1, ImageDim::D2Msaa);
         assert!(coords(&m, Op::ImageSampleExplicitLod).is_empty() && coords(&m, Op::ImageSampleImplicitLod).is_empty());
         assert_eq!(coords(&m, Op::ImageFetch), vec![2]);
+    }
+
+    /// Run-time images (`ResKind::RuntimeImage`): a T# loaded through a pointer a lane picks
+    /// (v_readfirstlane, material records), whole and as a 128-bit T# (R128), sampled
+    /// through the heap: the program translates, declares the directory and its class's array,
+    /// and validates; with the switch off it is refused as before.
+    #[test]
+    fn a_run_time_image_is_looked_up_in_the_heap() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // (The S# too, from the same memory: s_load_dwordx4 s[24:27], s[2:3], 0x20, sampling
+        // with s[24:27]: looked up in the heap's samplers.)
+        for (r128, rs) in [(false, false), (true, false), (false, true)] {
+            // v_readfirstlane_b32 s2, v0 ; s_load_dwordx8 s[16:23], s[2:3], 0 ; s_waitcnt ;
+            // image_sample_lz v[4:7], v[0:1], s[16:23], s[8:11] dmask 0xf dim 2D (R128: s[16:19]) ;
+            // buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen ; s_endpgm
+            let mut words = vec![
+                0x7E04_0500,
+                0xF40C_0401,
+                0xFA00_0000,
+                0xBF8C_C07F,
+                (0x3C << 26) | (op(MIMG, "image_sample_lz") << 18) | (0xF << 8) | (1 << 3) | ((r128 as u32) << 15),
+                4 << 8 | 4 << 16 | if rs { 6 } else { 2 } << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            if rs {
+                words.splice(3..3, [0xF408_0601, 0xFA00_0020]);
+            }
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[0].name(), Some("v_readfirstlane_b32"));
+            assert!(crate::analysis::analyze(&code, 16, 0).errors.iter().any(|e| e.contains("(Image) has unresolvable")));
+            crate::analysis::runtime_images_here(true);
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            crate::analysis::runtime_images_here(false);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let r = plan.resources.iter().position(|r| r.kind == ResKind::RuntimeImage).expect("a run-time image");
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::RuntimeImage => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            assert_eq!(plan.runtime_samplers.len(), rs as usize, "{:?}", plan.notes);
+            let o = translate(&code, &plan, &spec).unwrap();
+            // The directory and the 2D float class's array (and the samplers').
+            let samplers = if rs { 1 << RUNTIME_SAMPLER_BINDING } else { 0 };
+            assert_eq!(o.runtime_heaps, 1 | 1 << (1 + runtime_heap_class(ImageDim::D2, NumClass::Float)) | samplers, "resource {r}");
+            assert!(uses_runtime_set(&o.spirv));
+            spirv_val(&o.spirv).unwrap();
+        }
     }
 
     /// A program's translation does not depend on its address (s_getpc_b64,
@@ -11403,6 +11945,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// A loop that waits for a time is ended by the clock after 1 s, not by the count of its
+    /// rounds; a loop that reads no clock, and any loop on a device without one, by the count.
+    #[test]
+    fn a_loop_that_reads_the_clock_is_timed() {
+        // s_memrealtime s[14:15] ; s_cmp_lt_u32 s14, s0 ; s_cbranch_scc1 (back to the start) ; s_endpgm
+        let waits = [0xf494_0380, 0xfa00_0000, 0xbf0a_000e, 0xbf85_fffc, 0xbf81_0000];
+        // s_add_u32 s14, s14, s0 ; s_cmp_lt_u32 s14, s0 ; s_cbranch_scc1 (back) ; s_endpgm
+        let counts = [0x800e_000e, 0xbf0a_000e, 0xbf85_fffd, 0xbf81_0000];
+        let clock = CLOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // (Clock reads, whether the time and whether the count is among the constants.)
+        let look = |words: &[u32], div: u32| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 1, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.user_sgprs = 1;
+            set_shader_clock_div(div);
+            let out = translate(&code, &plan, &spec);
+            set_shader_clock_div(0);
+            let out = out.unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let constant = |v: u32| m.types_global_values.iter().any(|i| i.class.opcode == spirv::Op::Constant && i.operands == [rspirv::dr::Operand::LiteralBit32(v)]);
+            (m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ReadClockKHR).count(), constant(CLOCK_LOOP_TICKS), constant(LOOP_LIMIT))
+        };
+        // (Before the loop, in it, and at the end of each round.)
+        assert_eq!(look(&waits, 1), (3, true, false));
+        assert_eq!(look(&waits, 0), (0, false, true));
+        assert_eq!(look(&counts, 1), (0, false, true));
+        drop(clock);
+    }
+
+    /// The device clock's divisor is one for the process: tests that set it take turns.
+    static CLOCK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// s_memrealtime reads the device's clock, again at each execution: a program that waits for a
     /// time (Ratchet & Clank's `s_memrealtime; v_cmp_lt_u64; s_cbranch`) ends.
     #[test]
@@ -11415,9 +11992,11 @@ pub(crate) mod tests {
         let mut spec = cs_spec([1, 1, 1]);
         spec.user_sgprs = 4;
         spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+        let clock = CLOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         set_shader_clock_div(10);
         let out = translate(&code, &plan, &spec);
         set_shader_clock_div(0);
+        drop(clock);
         let out = out.unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
         spirv_val(&out.spirv).unwrap();
@@ -12211,7 +12790,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A mesh stage with pushed bases keeps one push block, the draw's words at 16-31 and the
+    /// A mesh stage with pushed bases keeps one push block, its words at 8-31 and the
     /// block's address at 32-39, and stays valid.
     #[test]
     fn a_mesh_stage_takes_its_draw_words_and_the_bases_from_one_block() {
@@ -12227,7 +12806,7 @@ pub(crate) mod tests {
         let out = with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap();
         spirv_val(&out.spirv).unwrap();
         let n = mesh::NGG_PUSH_OFFSET;
-        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, BASE_PUSH_OFFSET]]);
+        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, n + 16, n + 20, BASE_PUSH_OFFSET]]);
     }
 
     /// A primitive shader that makes its own primitive becomes a valid mesh stage, which takes the
@@ -12247,6 +12826,208 @@ pub(crate) mod tests {
         spec.ngg_mesh = true;
         let out = translate(&code, &plan, &spec).unwrap();
         spirv_val(&out.spirv).unwrap();
+    }
+
+    /// A fused pair (sceAgcFuseShaderHalves): the front half jumps to the back half's address in
+    /// s[6:7] (a text program). With the back half linked at its offset
+    /// (`pcflow::link_decoded`) and `Spec::fused_back`, the dispatcher has a case for it and the
+    /// program makes its own primitives: a valid mesh stage.
+    #[test]
+    fn fused_halves_jump_into_the_back_half() {
+        // Front: s_setpc_b64 s[6:7]; s_endpgm. Back (at +0x100): s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm.
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        assert_eq!(front[0].name(), Some("s_setpc_b64"));
+        assert_eq!(front[0].ssrc0(), 6);
+        assert!(!mesh::makes_primitives(&front));
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        assert_eq!(code[2].pc, 0x100);
+        assert!(mesh::makes_primitives(&code));
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.fused_back = 0x100;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.warnings.iter().all(|w| !w.contains("outside the dispatcher")), "{:?}", out.warnings);
+        // OpSwitch (251) with a case for the back half.
+        let mut k = 5;
+        let mut case = false;
+        while k < out.spirv.len() {
+            let (n, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+            if op == 251 {
+                case |= out.spirv[k + 3..k + n].chunks(2).any(|c| c[0] == 0x100);
+            }
+            k += n.max(1);
+        }
+        assert!(case, "no dispatcher case for the back half");
+        // The spec keeps the offset through its words.
+        let w = spec.to_words();
+        assert_eq!(Spec::from_words(&w).unwrap().fused_back, 0x100, "{w}");
+    }
+
+    /// A fused pair whose geometry stage chooses the layer (a colour table drawn slice by slice): the mesh stage
+    /// writes it, one per primitive, and only where PA_CL_VS_OUT_CNTL says that it is one.
+    #[test]
+    fn a_geometry_stage_chooses_the_layer() {
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3;
+        // exp pos1 off, off, v8, off done; s_endpgm
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0, 0xF80000CF, 0x0302_0100, 0xF80008D4, 0x0008_0000, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        // Members decorated as the built-in Layer (9), with PerPrimitiveEXT (5271) beside it.
+        let layers = |cntl: u32| {
+            let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.ngg_mesh = true;
+            spec.fused_back = 0x100;
+            spec.pos_xform = layer_bits(cntl);
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut layer, mut per_prim) = (5, 0, 0);
+            while k < out.spirv.len() {
+                let (n, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+                let w = &out.spirv[k..k + n];
+                layer += (op == 72 && w[3] == 11 && w[4] == 9) as u32;
+                per_prim += (op == 72 && w[2] == 1 && w[3] == 5271) as u32;
+                k += n;
+            }
+            (layer, per_prim)
+        };
+        assert_eq!(layers(1 << 18 | 1 << 21), (1, 1));
+        assert_eq!(layers(1 << 18), (0, 0), "chosen but not exported");
+        assert_eq!(layers(1 << 21 | 1 << 16), (0, 0), "a point size");
+    }
+
+    /// The ancillary input carries the layer where it is marked, and only there.
+    #[test]
+    fn a_pixel_stage_reads_its_layer() {
+        // v_lshrrev_b32 v0, 16, v2; exp mrt0 v0, v0, v0, v0 done vm; s_endpgm (v0, v1: i, j)
+        let code = crate::decode_program(&[0x2C00_0490, 0xF800_180F, 0, 0xBF81_0000]).unwrap();
+        assert_eq!(code[0].name(), Some("v_lshrrev_b32"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let has_layer = |addr: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Fragment;
+            spec.ps_input_addr = addr;
+            spec.mrt[0] = MrtSpec { export_format: 4, ..Default::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut n) = (5, 0);
+            while k < out.spirv.len() {
+                let (len, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+                n += (op == 71 && out.spirv[k + 2] == 11 && out.spirv[k + 3] == 9) as u32;
+                k += len;
+            }
+            n
+        };
+        assert_eq!((has_layer(0x2020 | PS_LAYER), has_layer(0x2020), has_layer(0x20 | PS_LAYER)), (1, 0, 0));
+    }
+
+    /// The passes of a tessellated draw: the hull pass reads the draw's indices, the domain pass
+    /// its patches' outer factors where it leaves out the discarded ones, four comparisons with
+    /// zero for a quad and three for a triangle. A stage whose user SGPRs fill the window (30 for a
+    /// hull stage, 32 for a domain stage) takes its parameters appended to its data, the same.
+    #[test]
+    fn tessellation_passes_translate() {
+        use tess::{Tess, DOMAIN_QUAD, DOMAIN_TRI, MODE_DS, MODE_HS};
+        let base = Tess { ppt: 4, in_cp: 4, out_cp: 1, domain: DOMAIN_QUAD, slot_log2: 15, tf_bytes: 24, param_sgpr: 12, ..Default::default() };
+        let run = |words: &[u32], stage: Stage, t: Tess| {
+            let code = crate::decode_program(words).unwrap();
+            // (Appended parameters: the stage's own user SGPRs only, here all of them.)
+            let users = if t.appended { if stage == Stage::Vertex { 32 } else { 30 } } else { (t.param_sgpr - 8 + t.params()) as u16 };
+            let plan = crate::analysis::analyze(&code, users, 8);
+            let mut spec = cs_spec([if stage == Stage::Vertex { 1 } else { t.threads(64) }, 1, 1]);
+            spec.stage = stage;
+            spec.wave64 = true;
+            spec.user_sgprs = users;
+            spec.user_base = 8;
+            spec.tess = t.pack();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut above_zero) = (5, 0);
+            while k < out.spirv.len() {
+                // OpFOrdGreaterThan
+                above_zero += (out.spirv[k] & 0xFFFF == 186) as u32;
+                k += (out.spirv[k] >> 16) as usize;
+            }
+            above_zero
+        };
+        // exp pos0 v5, v6, v5, v6 done; s_endpgm
+        let domain = [0xF800_08CF, 0x0605_0605, 0xBF81_0000];
+        let ds = Tess { mode: MODE_DS, ..base };
+        assert_eq!(run(&domain, Stage::Vertex, ds), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, ..ds }), 4);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, domain: DOMAIN_TRI, tf_bytes: 16, ..ds }), 3);
+        for index_size in [0, 2, 4] {
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, ..base });
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, instanced: true, ..base });
+        }
+        // Several instances: the factors read stay the same.
+        assert_eq!(run(&domain, Stage::Vertex, Tess { instanced: true, ..ds }), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds }), 4);
+        // A grid of cells at the hull stage's factors.
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, level: 9, ..ds }), 4);
+        // User SGPRs filling the window: the parameters appended to the data.
+        let full = Tess { appended: true, param_sgpr: 0, ..base };
+        let ds_full = Tess { mode: MODE_DS, ..full };
+        assert_eq!(run(&domain, Stage::Vertex, ds_full), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds_full }), 4);
+        for index_size in [0, 2, 4] {
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, instanced: true, ..full });
+        }
+        let t = Tess { mode: MODE_HS, instanced: true, ..full };
+        assert_eq!(Tess::unpack(t.pack()), Some(t));
+        assert_eq!(t.per_instance_param(), Some(tess::HS_PARAMS));
+    }
+
+    #[test]
+    fn mesh_input_primitives() {
+        use mesh::ngg_prims;
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|n| ngg_prims(n, 3, true)), [0, 0, 0, 1, 2, 3]);
+        assert_eq!([0, 2, 3, 5, 6].map(|n| ngg_prims(n, 3, false)), [0, 0, 1, 1, 2]);
+        assert_eq!((ngg_prims(7, 1, false), ngg_prims(7, 2, false)), (7, 3));
+    }
+
+    /// A fused pair's mesh stage whose program counts lanes with a ballot (a geometry half sizing its output,
+    /// a text program) runs in real waves where its subgroups are waves of 64 (`Spec::wave_sg64`): the
+    /// translation asks for them, so the count is the wave's and not 1 per thread.
+    #[test]
+    fn a_mesh_stage_counting_lanes_runs_in_real_waves() {
+        // v_cmp_lg_u32 vcc, 0, v0; s_bcnt1_i32_b64 s4, vcc; s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm
+        let words = [0x7D8A_0080, 0xBE84_106A, 0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..2], ["v_cmp_lg_u32", "s_bcnt1_i32_b64"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.wave64 = true;
+        spec.fused_back = 0x100;
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(asks_wave_subgroups(&out.spirv), "real waves: subgroups of 64 asked for");
+        // Without subgroups of 64: as before.
+        spec.wave_sg64 = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!asks_wave_subgroups(&out.spirv));
+        // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
+        spec.wave_sg64 = true;
+        spec.fused_back = 0;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!asks_wave_subgroups(&out.spirv));
     }
 
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
@@ -14013,10 +14794,210 @@ pub(crate) mod tests {
     }
 }
 
+#[cfg(test)]
+mod pops {
+    /// A POPS wait (assembled here, not a title's): s_setreg POPS_PACKER; vcc_lo = s0 + exiting;
+    /// wait while vcc_hi >= vcc_lo (both orders of the add); then vcc_lo overwritten and compared again.
+    const WAIT: [u32; 11] = [
+        0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0004, 0xbf8e_0000, 0x816a_00ef, 0xbf09_6a6b, 0xbf85_fffc, 0xbeea_0380, 0xbf09_6a6b, 0xbf81_0000,
+    ];
+
+    #[test]
+    fn a_pops_wait_reads_as_passed() {
+        let code = crate::decode_program(&WAIT).expect("decodes");
+        let w = super::pops_waits(&code).0;
+        // Both compares of the sum are 'own >= sum': false, the loop's exit (scc0 out, scc1 back).
+        assert_eq!(w.get(&8), Some(&false));
+        assert_eq!(w.get(&24), Some(&false));
+        // Once vcc_lo is overwritten its compare is an ordinary one.
+        assert_eq!(w.get(&36), None);
+        assert_eq!(w.len(), 2);
+    }
+
+    /// The wait then a valid-mask export (the translation's kill: a fragment the guest dropped),
+    /// assembled here.
+    const WAIT_EXPORT: [u32; 12] = [
+        0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0004, 0xbf8e_0000, 0x816a_00ef, 0xbf09_6a6b, 0xbf85_fffc, 0xf800_180f, 0x0000_0000, 0xbf81_0000, 0,
+    ];
+
+    /// SPIR-V opcode counts of a translated pixel program.
+    fn ops(words: &[u32], interlock: bool) -> std::collections::HashMap<u32, usize> {
+        use super::*;
+        let code = crate::decode_program(words).expect("decodes");
+        let mut spec = super::tests::cs_spec([64, 1, 1]);
+        spec.stage = Stage::Fragment;
+        spec.pops_interlock = interlock;
+        let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
+        let out = translate(&code, &plan, &spec).expect("translates");
+        super::tests::spirv_val(&out.spirv).expect("valid SPIR-V");
+        let (mut i, w, mut n) = (5, &out.spirv, std::collections::HashMap::new());
+        while i < w.len() {
+            *n.entry(w[i] & 0xffff).or_insert(0) += 1;
+            i += ((w[i] >> 16) as usize).max(1);
+        }
+        n
+    }
+
+    #[test]
+    fn a_dropped_fragment_in_an_ordered_section_is_demoted_and_reaches_its_end() {
+        const KILL: u32 = 252;
+        const DEMOTE: u32 = 5380;
+        let n = ops(&WAIT_EXPORT[..11], true);
+        let c = |op: u32| n.get(&op).copied().unwrap_or(0);
+        assert_eq!((c(5364), c(5365), c(DEMOTE), c(KILL)), (1, 1, 1, 0));
+        // Unordered: the kill as before, no interlock.
+        let n = ops(&WAIT_EXPORT[..11], false);
+        let c = |op: u32| n.get(&op).copied().unwrap_or(0);
+        assert_eq!((c(5364), c(5365), c(DEMOTE), c(KILL)), (0, 0, 0, 1));
+    }
+
+    /// The wait translated as a pixel program: (begin interlock, end interlock, ordered mode) counts.
+    fn interlock_ops(interlock: bool) -> (usize, usize, usize) {
+        use super::*;
+        let code = crate::decode_program(&WAIT).expect("decodes");
+        let mut spec = super::tests::cs_spec([64, 1, 1]);
+        spec.stage = Stage::Fragment;
+        spec.pops_interlock = interlock;
+        let plan = crate::analysis::analyze(&code, spec.user_sgprs, spec.user_base);
+        let out = translate(&code, &plan, &spec).expect("translates");
+        super::tests::spirv_val(&out.spirv).expect("valid SPIR-V");
+        let (mut i, w) = (5, &out.spirv);
+        let (mut b, mut e, mut m) = (0, 0, 0);
+        while i < w.len() {
+            let (n, op) = ((w[i] >> 16) as usize, w[i] & 0xffff);
+            match op {
+                5364 => b += 1,
+                5365 => e += 1,
+                16 if w[i + 2] == 5366 => m += 1,
+                _ => {}
+            }
+            i += n.max(1);
+        }
+        (b, e, m)
+    }
+
+    #[test]
+    fn a_pops_program_is_one_ordered_critical_section_with_pixel_interlock() {
+        assert_eq!(interlock_ops(true), (1, 1, 1));
+        // Without the device's interlock: the waits only pass.
+        assert_eq!(interlock_ops(false), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_loop_s_exit_branch_decides_the_passed_result() {
+        // Other compares (lt, gt), same branches: still the results that leave the wait.
+        let mut other = WAIT;
+        other[2] = 0xbf0a_6b6a;
+        other[6] = 0xbf08_6b6a;
+        let w = super::pops_waits(&crate::decode_program(&other).expect("decodes")).0;
+        assert_eq!((w.get(&8), w.get(&24)), (Some(&false), Some(&false)));
+        // The branches the other way (entry scc1 past the loop, back edge scc0): true leaves.
+        let mut flipped = WAIT;
+        flipped[3] = 0xbf85_0004;
+        flipped[7] = 0xbf84_fffc;
+        let w = super::pops_waits(&crate::decode_program(&flipped).expect("decodes")).0;
+        assert_eq!((w.get(&8), w.get(&24)), (Some(&true), Some(&true)));
+    }
+
+    /// Nothing is forced outside the exact shape (four cases).
+    #[test]
+    fn near_misses_are_ordinary_compares() {
+        let none = |code: &[u32]| super::pops_waits(&crate::decode_program(code).expect("decodes")).0.is_empty();
+        // A v_cmp writing VCC between the add and the compare; an s_mov_b64 over the pair there.
+        for between in [0x7d84_0300, 0xbeea_0480] {
+            let code = [0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0005, 0xbf8e_0000, 0x816a_00ef, between, 0xbf09_6a6b, 0xbf85_fffb, 0xbf81_0000];
+            assert!(none(&code), "{between:#x} between");
+        }
+        // A branch around the add: the loop's compare reads a stale sum.
+        let around = [0xb9ea_1019, 0x816a_ef00, 0xbf09_6a6b, 0xbf84_0004, 0xbf82_0001, 0x816a_00ef, 0xbf09_6a6b, 0xbf85_fffc, 0xbf81_0000];
+        assert!(none(&around), "branch around the add");
+        // No packer set before it.
+        let mut no_packer = WAIT;
+        no_packer[0] = 0xbf80_0000;
+        assert!(none(&no_packer), "no packer set");
+        // The loop's compare also reached by a jump from elsewhere: the sum may be another value.
+        let mut jumped_to = WAIT;
+        jumped_to[3] = 0xbf84_0002;
+        assert!(none(&jumped_to), "compare is a jump target");
+    }
+}
+
 /// Unsupported instructions across a directory of raw programs (`CENSUS_DIR`, e.g. a shader
 /// store's `<codehash>.bin` files): `CENSUS_DIR=... cargo test --release -p rdna
 /// unsupported_census -- --ignored --nocapture`. The stage is guessed from the program
 /// (v_interp: pixel, exp: vertex, else compute) and every resource is a 2D float image.
+/// Run-time images over a folder of programs (`RUNTIME_CENSUS_DIR`; offline, the games' own code
+/// stays out of the repository): how many the analysis refused for an image, how many of those
+/// translate with run-time images on, and their SPIR-V in `RUNTIME_CENSUS_OUT` for spirv-val.
+#[cfg(test)]
+mod runtime_census {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn runtime_image_census() {
+        let dir = std::env::var("RUNTIME_CENSUS_DIR").unwrap();
+        let out = std::env::var("RUNTIME_CENSUS_OUT").ok();
+        let (mut refused, mut now, mut failed) = (0, 0, 0);
+        for ent in std::fs::read_dir(dir).unwrap() {
+            let p = ent.unwrap().path();
+            let bytes = std::fs::read(&p).unwrap();
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let Ok(code) = crate::decode_program(&words) else { continue };
+            crate::analysis::set_runtime_images(false);
+            // (16 user SGPRs: their words are what the draw sets, known to a run's analysis.)
+            let before = crate::analysis::analyze(&code, 16, 0);
+            if !before.errors.iter().any(|e| e.contains("(Image) has unresolvable") || e.contains("(ImageTable) has unresolvable")) {
+                continue;
+            }
+            refused += 1;
+            crate::analysis::set_runtime_images(true);
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            if !plan.errors.is_empty() {
+                println!("STILL {}: {:?}", p.display(), plan.errors.iter().map(|e| e.chars().take(120).collect::<String>()).collect::<Vec<_>>());
+                failed += 1;
+                continue;
+            }
+            let has_exp = code.iter().any(|i| i.enc == Enc::Exp);
+            let has_interp = code.iter().any(|i| i.enc == Enc::Vintrp);
+            let mut spec = super::tests::cs_spec([64, 1, 1]);
+            spec.stage = if has_interp { Stage::Fragment } else if has_exp { Stage::Vertex } else { Stage::Compute };
+            if spec.stage == Stage::Fragment {
+                spec.ps_input_addr = 0x7f;
+                spec.ps_inputs = (0..32).map(|k| PsInput { param: k, flat: false, default: None, custom: false }).collect();
+            }
+            spec.user_sgprs = 16;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Buffer | ResKind::Global => ResSpec::Buffer { format: if r.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 },
+                    _ => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: 0 },
+                })
+                .collect();
+            match std::panic::catch_unwind(|| translate(&code, &plan, &spec)) {
+                Ok(Ok(o)) => {
+                    now += 1;
+                    if let Some(d) = &out {
+                        let name = p.file_name().unwrap().to_string_lossy().replace(".bin", ".spv");
+                        let b: Vec<u8> = o.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        std::fs::write(std::path::Path::new(d).join(name), b).unwrap();
+                    }
+                }
+                Ok(Err(e)) => {
+                    println!("ERR {}: {e}", p.display());
+                    failed += 1;
+                }
+                Err(_) => {
+                    println!("PANIC {}", p.display());
+                    failed += 1;
+                }
+            }
+        }
+        crate::analysis::set_runtime_images(false);
+        println!("RUNTIME CENSUS refused for an image {refused}, translate now {now}, still not {failed}");
+    }
+}
+
 #[cfg(test)]
 mod census {
     use super::*;

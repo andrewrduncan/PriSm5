@@ -664,6 +664,34 @@ pub enum ResKind {
     /// `dwords` is the table's V#, `Resource::table` the pc of the
     /// s_buffer_load_dwordx8 that reads the T#.
     ImageTable,
+    /// A T# only the running program knows (built from records a draw's data picks, partly
+    /// overwritten, or lost to the analysis), read and not written: the translation looks its
+    /// image up at run time in the heap of image views (`translate::RUNTIME_SET`) by the T#'s own
+    /// words (`set_runtime_images`; `dwords` as the analysis found them, for the log only).
+    RuntimeImage,
+}
+
+/// Images whose T# the analysis cannot resolve become run-time images (`ResKind::RuntimeImage`)
+/// instead of an error that drops the program (`DS_RUNTIME_IMAGES`; off: the error, as before).
+static RUNTIME_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns run-time images on or off (`ResKind::RuntimeImage`) for the analyses that follow.
+pub fn set_runtime_images(on: bool) {
+    RUNTIME_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether run-time images are on (`set_runtime_images`, or this thread's `runtime_images_here`).
+pub fn runtime_images() -> bool {
+    RUNTIME_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || HERE.with(|h| h.get())
+}
+
+thread_local! {
+    static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run-time images on for this thread's analyses only (tests beside others that run at once).
+pub fn runtime_images_here(on: bool) {
+    HERE.with(|h| h.set(on));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -758,6 +786,13 @@ pub struct ScalarLoad {
     pub dwords: u32,
 }
 
+/// The user words holding the user-data address a merged stage starts with in s[0:1]
+/// (SPI_SHADER_USER_DATA_ADDR_LO/HI of its stage): `Prov::User(USER_ADDR)`, `USER_ADDR + 1`,
+/// after the 32 user SGPR words. A fused pair's back half loads its own user SGPRs through it
+/// (a table pointer and the driver's ring table); the runtime gives the two
+/// words there in the user words it resolves loads with.
+pub const USER_ADDR: u16 = 32;
+
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
     pub resources: Vec<Resource>,
@@ -769,13 +804,21 @@ pub struct Plan {
     pub loads: Vec<ScalarLoad>,
     /// Instruction pc -> index into `loads` for s_load_dword* instructions.
     pub inst_load: HashMap<u32, usize>,
+    /// The program is a front half joined with its back half (`pcflow::joined`).
+    pub joined: bool,
     /// Problems found (unresolvable descriptors etc.).
     pub errors: Vec<String>,
+    /// Images only read that this run left unresolved, each with its line in `errors`
+    /// (`heap_images`, once every run was tried).
+    pub unresolved_images: Vec<(usize, String)>,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
     pub notes: Vec<String>,
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
     /// Native descriptor admission must not treat those words as proven constants.
     pub approximate_samplers: HashSet<usize>,
+    /// Of those, the samplers whose S# the program reads from memory as it runs (run-time images
+    /// on): looked up in the run-time heap by their words, the default S# until learned.
+    pub runtime_samplers: HashSet<usize>,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
@@ -1654,6 +1697,7 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 /// those become `Resource::open`.
 pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, gpu_lengths: bool) -> Plan {
     let with_data = |mut p: Plan| {
+        heap_images(&mut p);
         p.load_data = data_only_loads(&p);
         let mut opened = p.clone();
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
@@ -1926,6 +1970,23 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
     plan.loads.iter().map(|l| !refs.iter().any(|(p, o)| *p == l.ptr && *o >= l.offset && *o < l.offset + 4 * l.dwords)).collect()
 }
 
+/// A merged stage's front half jumping to its back half (sceAgcFuseShaderHalves): the hardware
+/// starts the stage with the back half's address in s[6:7], and the front half ends with
+/// `s_setpc_b64 s[6:7]`, nothing having written the pair; the back half, linked after it
+/// (`pcflow::link_decoded`), starts at the first instruction past the jump on a 256-byte boundary
+/// (program addresses are PGM_LO << 8). The indices of the jump and of that instruction.
+fn fused_jump(code: &[Inst], user_base: u16) -> Option<(usize, usize)> {
+    if user_base != 8 || !crate::pcflow::joined(code) {
+        return None;
+    }
+    let i = code.iter().position(|x| x.enc == Enc::Sop1 && x.name() == Some("s_setpc_b64") && x.ssrc0() == 6)?;
+    if code[..i].iter().any(|x| crate::translate::writes_sgpr(x, 6) || crate::translate::writes_sgpr(x, 7)) {
+        return None;
+    }
+    let t = (i + 1..code.len()).find(|&j| code[j].pc > code[i].pc && code[j].pc % 256 == 0 && code[j].name() != Some("s_code_end"))?;
+    Some((i, t))
+}
+
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
 fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, thorough: bool, follow: bool, words: bool) -> Plan {
@@ -1941,6 +2002,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
         }
+    }
+    // A merged stage (user SGPRs from s8) starts with SPI_SHADER_USER_DATA_ADDR in s[0:1]: where
+    // the user SGPRs are kept in memory, which a fused pair's back half reloads them from
+    // (sceAgcFuseShaderHalves; the front half reuses their registers). Other merged stages as
+    // before: nothing is assumed of s[0:1].
+    let joined = user_base == 8 && crate::pcflow::joined(code);
+    if joined {
+        init.s[0] = Prov::User(USER_ADDR);
+        init.s[1] = Prov::User(USER_ADDR + 1);
     }
     let n = code.len();
     if n == 0 {
@@ -1968,6 +2038,11 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     if let Some(f) = &flow {
         starts.extend(f.starts.iter().filter_map(|pc| index.get(pc).copied()));
     }
+    let fused = fused_jump(code, user_base);
+    if let Some((j, t)) = fused {
+        starts.insert(t);
+        starts.insert(j + 1);
+    }
     let starts: Vec<usize> = starts.into_iter().collect();
     let block_at: HashMap<usize, usize> = starts.iter().enumerate().map(|(b, &s)| (s, b)).collect();
     let end = |b: usize| starts.get(b + 1).copied().unwrap_or(n);
@@ -1977,6 +2052,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
             let last = &code[e - 1];
             let mut v = Vec::new();
             if last.is_endpgm() {
+                return v;
+            }
+            if let Some((_, t)) = fused.filter(|&(j, _)| j == e - 1) {
+                v.push(block_at[&t]);
                 return v;
             }
             if let Some(ts) = flow.as_ref().and_then(|f| f.successors(last, code.get(e).map(|i| i.pc))) {
@@ -2019,7 +2098,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
     let mut work: VecDeque<usize> = VecDeque::from([0]);
     let mut queued = vec![false; starts.len()];
     queued[0] = true;
-    let mut scratch = Plan::default();
+    let mut scratch = Plan { joined, ..Plan::default() };
     let joins = thorough.then(|| Joins::new(&succ));
     while let Some(b) = work.pop_front() {
         queued[b] = false;
@@ -2032,7 +2111,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
         // (Where the s_buffer_loads read stays noted for the blocks after this one, which may
         // calculate with a loaded word, `list_word`. They are done again if it changes.)
-        scratch = Plan { table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+        scratch = Plan { joined, table_loads: std::mem::take(&mut scratch.table_loads), table_offsets: std::mem::take(&mut scratch.table_offsets), table_sums: std::mem::take(&mut scratch.table_sums), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
         if follow && visits[b] > 0 && noted(&scratch) != before {
             for x in 0..starts.len() {
                 if entry[x].is_some() && x != b && !queued[x] {
@@ -2108,7 +2187,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
     }
     // Final pass over reachable blocks with their converged entry states.
-    let mut plan = Plan { words, flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+    let mut plan = Plan { joined, words, flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.
@@ -2165,7 +2244,12 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 // constant-buffer value, merged by the analysis): a default S# (linear filters,
                 // wrap, the whole LOD range: the title's usual one) rather than refusing the
                 // program, which drops its draws. Filtering and addressing may differ.
-                plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                if runtime_images() && r.dwords.iter().all(|p| matches!(p, Prov::Table(..) | Prov::Unknown)) {
+                    plan.notes.push(format!("sampler resource {i} ({:?}): an S# only known when the program runs, looked up in the heap (a default linear, wrapping S# until learned)", r.dwords));
+                    plan.runtime_samplers.insert(i);
+                } else {
+                    plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                }
                 plan.approximate_samplers.insert(i);
                 r.dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
                 continue;
@@ -2183,10 +2267,33 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 plan.inst_res.retain(|_, x| x.0 != i);
                 continue;
             }
-            plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
+            let e = format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords);
+            if matches!(r.kind, ResKind::Image | ResKind::ImageTable) && !r.written {
+                plan.unresolved_images.push((i, e.clone()));
+            }
+            plan.errors.push(e);
         }
     }
     plan
+}
+
+/// With run-time images on, the images of the plan chosen that no run resolved are read through
+/// the heap of image views by their own words when the program runs, where their errors would drop
+/// the program. (Only now: an error is what makes `analyze_opts` try its next run, and an image a
+/// later run resolves, or finds in a table, is bound as it is with the switch off.)
+/// An image table whose own V# is unknown goes the same way: each instruction's T# is in its SGPRs
+/// all the same, as the table load left it.
+fn heap_images(plan: &mut Plan) {
+    let images = std::mem::take(&mut plan.unresolved_images);
+    if !runtime_images() {
+        return;
+    }
+    for (i, e) in images {
+        plan.errors.retain(|x| *x != e);
+        let r = &mut plan.resources[i];
+        plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, looked up in the image heap ({:?})", r.kind, r.dwords));
+        (r.kind, r.table) = (ResKind::RuntimeImage, None);
+    }
 }
 
 /// Whether some path from the first block to an end of the program leaves out block `b`.
@@ -2662,6 +2769,8 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
             let d = ins.sdst();
             let s = ins.ssrc0();
             match name {
+                // A joined pair's jump writes no register (its SDST field is unused).
+                "s_setpc_b64" if plan.joined => {}
                 "s_getpc_b64" => {
                     let pc = ins.pc as u64 + 4;
                     st.set(d, Prov::PtrLo(Ptr::Pc(pc), 0));
@@ -3041,13 +3150,20 @@ fn step_values(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>
         Enc::Mimg => {
             let base = ins.mem_srsrc();
             let mut dwords: Vec<Prov> = (0..8).map(|k| st.get(base + k)).collect();
+            // A 128-bit T# (R128): dwords 4-7 are 0, whatever the registers after it hold (the
+            // run-time-loaded material T#s of a tiled lighting pass, beside a saved EXEC mask).
+            if ins.mimg_r128() {
+                dwords[4..].fill(Prov::Const(0));
+            }
             let store = name.starts_with("image_store") || name.starts_with("image_atomic");
             // A T# the records of a buffer name: the table it was loaded from stays, with those
             // entries. (Known here, not at the load: engines load material data as wide as T#s.)
             if let Prov::Table(pc, _) = dwords[0] {
                 plan.table_picks.remove(&pc);
             } else if of_record(&dwords[0]) {
-                let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && **w == dwords).map(|(&pc, _)| pc).min();
+                // (With R128 its first four words: an 8-dword load still names it, as before.)
+                let r128 = ins.mimg_r128();
+                let load = plan.buffer_words.iter().filter(|(_, w)| w.len() == 8 && (**w == dwords || r128 && w[..4] == dwords[..4])).map(|(&pc, _)| pc).min();
                 // (A T# an s_load read where a branch bounds a record's word, `State::bound_by`:
                 // no table to bind it from. Refused, and the run that made it with it.)
                 if load.is_none() && dwords.iter().any(guarded_load) {
@@ -3176,6 +3292,22 @@ mod tests {
         let plan = analyze(&code, 0, 0);
         assert!(plan.errors.is_empty() && plan.inst_res.is_empty(), "{:?}", plan.errors);
         assert!(crate::translate::guest_access(&code, &plan));
+    }
+
+    /// A 128-bit T# (MIMG R128, bit 15) is its four SGPRs; dwords 4-7 are 0, not the registers
+    /// after it (which may hold a saved EXEC mask and leave the image unresolvable).
+    #[test]
+    fn a_128_bit_tsharp_has_four_dwords() {
+        // image_load v0, v1, s[8:15] dmask:0x1 dim:1D (R128 or not); s_endpgm
+        let dwords = |w0: u32| {
+            let code = crate::decode_program(&[w0, 0x0002_0001, 0xBF81_0000]).unwrap();
+            assert_eq!(code[0].name(), Some("image_load"));
+            let plan = analyze(&code, 32, 0);
+            plan.resources.iter().find(|r| r.kind == ResKind::Image).expect("an image").dwords.clone()
+        };
+        let user = |k: u16| Prov::User(k);
+        assert_eq!(dwords(0xF000_8100), [user(8), user(9), user(10), user(11), Prov::Const(0), Prov::Const(0), Prov::Const(0), Prov::Const(0)]);
+        assert_eq!(dwords(0xF000_0100), (8..16).map(user).collect::<Vec<_>>());
     }
 
     /// T#s that are members of structures: the multiplication that makes the load's offset
@@ -3619,6 +3751,32 @@ mod tests {
         assert_eq!(pick.reg.record(), Some(&RecordWord { base: Ptr::Pair(0, 1, 0), word1: Prov::User(1), records: Prov::User(2), at: 0x4C, step: 512, from: Prov::Const(0), first: Prov::Const(0) }));
     }
 
+    /// A joined pair's back half reloads its user SGPRs through the user-data address in s[0:1]
+    /// after its front half reused their registers: a load through the two user words after the
+    /// 32 user SGPRs (`USER_ADDR`), whether the jump became a branch (near) or stayed (far). Nothing of it for programs that are not joined
+    /// pairs: a merged stage alone, or both halves listed without the mark, are analyzed as before.
+    #[test]
+    fn a_joined_back_half_reloads_its_user_sgprs() {
+        // front: s_mov_b32 s8, 0; s_setpc_b64 s[6:7]; back: s_load_dwordx4 s[8:11], s[0:1], 0x0;
+        // buffer_load_dword v1, v0, s[8:11], 0 offen; s_endpgm
+        let reloads = |p: &Plan| p.resources.iter().any(|r| r.dwords[0] == Prov::Mem(Ptr::User(USER_ADDR), 0) && r.dwords[3] == Prov::Mem(Ptr::User(USER_ADDR), 12));
+        let front = crate::decode_program(&[0xbe88_0380, 0xbe80_2006]).unwrap();
+        assert_eq!(front[1].name(), Some("s_setpc_b64"));
+        let back = crate::decode_program(&[0xf408_0200, 0xfa00_0000, 0xe030_1000, 0x8002_0100, 0xbf81_0000]).unwrap();
+        for (at, branches, jump) in [(0x100u32, 1, None), (0x10_0000, 0, Some((1, 2)))] {
+            let mut code = crate::pcflow::link_decoded(&front, &[(at as i64, &back[..])]).unwrap();
+            assert!(!reloads(&analyze(&code, 4, 8)), "not marked");
+            assert_eq!(crate::pcflow::branch_to_back_half(&mut code, at), branches);
+            assert_eq!(fused_jump(&code, 8), jump);
+            let plan = analyze(&code, 4, 8);
+            assert!(plan.errors.is_empty(), "{at:#x}: {:?}", plan.errors);
+            assert!(reloads(&plan), "{at:#x}: {:?}", plan.resources);
+            // Not for a stage whose user SGPRs start at s0.
+            assert!(!reloads(&analyze(&code, 4, 0)));
+        }
+        assert!(!reloads(&analyze(&back, 4, 8)), "a merged stage alone");
+    }
+
     /// A V# used only behind a branch is `conditional` (the program may end without it); one
     /// used on every path is not, nor is one used both ways.
     #[test]
@@ -3982,6 +4140,8 @@ mod tests {
         assert_eq!(spans(&[load]), None);
         // An SGPR added to the offset: anywhere.
         assert_eq!(spans(&[[pair[0], 0x0400_0b00]]), None);
+        // A lane's own offset (offen, a hull program's computed slot addresses): anywhere.
+        assert_eq!(spans(&[[one[0] | 1 << 12, one[1]]]), None);
     }
 
     /// Evaluation is total: shift counts, bitfield offsets and widths out of range are
@@ -4119,6 +4279,27 @@ mod tests {
         }
         // No room for the number behind the user data: refused, as before.
         assert!(!analyze(&code, 32, 0).errors.is_empty());
+    }
+
+    /// Run-time images take only what no run of the analysis resolves: a program whose image the
+    /// last run finds keeps its plan, and one refused without them reads its image from the heap.
+    #[test]
+    fn run_time_images_come_after_every_run() {
+        let code = crate::decode_program(&material_program()).unwrap();
+        let on = |user: u16, data: bool| {
+            runtime_images_here(true);
+            let p = analyze_opts(&code, user, 0, data, data);
+            runtime_images_here(false);
+            p
+        };
+        for data in [false, true] {
+            let (with, without) = (on(5, data), analyze_opts(&code, 5, 0, data, data));
+            assert!(with.words && with.errors.is_empty() && with.runtime_samplers.is_empty(), "{:?}", with.errors);
+            assert_eq!(with.resources, without.resources);
+        }
+        let heap = on(32, false);
+        assert!(heap.errors.is_empty(), "{:?}", heap.errors);
+        assert!(heap.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
     }
 
     /// An s_load at a record's offset behind `s_cmp_ge_u32 index, count; s_cbranch_scc1`, with the

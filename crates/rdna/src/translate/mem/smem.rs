@@ -196,7 +196,7 @@ pub(super) fn smem_inner(tr: &mut T, ins: &Inst, within: Option<Word>) -> R<()> 
 /// lanes; None without a device clock (`crate::translate::shader_clock_div`), or where a wave is several
 /// subgroups in lockstep, whose halves would read different times and part at a branch on it.
 /// Titles wait on it: Ratchet & Clank holds its graphics queue until a time the CPU chose.
-pub(super) fn real_time(tr: &mut T) -> R<Option<[Word; 2]>> {
+pub(in crate::translate) fn real_time(tr: &mut T) -> R<Option<[Word; 2]>> {
     let div = crate::translate::shader_clock_div();
     let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
     if div == 0 || tr.lockstep && threads > if tr.spec.wave_sg64 && tr.spec.wave64 { 64 } else { 32 } {

@@ -236,20 +236,32 @@ fn note_pad_buffer(data: *mut PadData, how: &str) {
 /// The touch data of a touch pad click (ScePadTouchData: touchNum, 3 reserved bytes, a reserved
 /// word, then two ScePadTouch of x: u16, y: u16, id: u8 and 3 reserved bytes): a finger in the
 /// middle of the half the click is on (`input::TOUCH_LEFT` / `TOUCH_RIGHT`; the touch surface is
-/// 1920x1080, each half 960 wide), both halves two fingers, each contact's id new with each press
+/// `input::TOUCH_SIZE`, each half 960 wide), both halves two fingers, each contact's id new with each press
 /// as the DualSense numbers them (0-127, wrapping). The game tells a click's half by the finger's
 /// place: with no finger reported the click did nothing (the Tool Belt, a Discord report on 0.1.7,
-/// 2026-11-25).
-fn touch_of(buttons: u32) -> [u8; 24] {
+/// 2026-11-25). With no click, `finger` (contact number, x, y): one drawn across the pad
+/// (`input::swipe`).
+fn touch_of(buttons: u32, finger: Option<(u32, u16, u16)>) -> [u8; 24] {
     use crate::input::{BTN_TOUCHPAD, TOUCH_RIGHT, TOUCH_SIDES};
     use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
     // (The sides held at the last read, and the next contact id.)
     static WAS: AtomicU32 = AtomicU32::new(0);
+    // (The finger's contact at the last read, plus one.)
+    static STROKE: AtomicU32 = AtomicU32::new(0);
     static NEXT_ID: AtomicU8 = AtomicU8::new(0);
     static IDS: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
     let mut t = [0u8; 24];
     if buttons & BTN_TOUCHPAD == 0 {
         WAS.store(0, Relaxed);
+        if let Some((stroke, x, y)) = finger {
+            if STROKE.swap(stroke.wrapping_add(1), Relaxed) != stroke.wrapping_add(1) {
+                IDS[0].store(NEXT_ID.fetch_add(1, Relaxed) & 0x7f, Relaxed);
+            }
+            t[0] = 1;
+            t[8..10].copy_from_slice(&x.to_le_bytes());
+            t[10..12].copy_from_slice(&y.to_le_bytes());
+            t[12] = IDS[0].load(Relaxed);
+        }
         return t;
     }
     // (A click without a side, from no binding of ours, is on the left half.)
@@ -268,7 +280,7 @@ fn touch_of(buttons: u32) -> [u8; 24] {
         }
         let o = 8 + n * 8;
         t[o..o + 2].copy_from_slice(&x.to_le_bytes());
-        t[o + 2..o + 4].copy_from_slice(&540u16.to_le_bytes());
+        t[o + 2..o + 4].copy_from_slice(&(crate::input::TOUCH_SIZE.1 / 2).to_le_bytes());
         t[o + 4] = IDS[i].load(Relaxed);
         n += 1;
     }
@@ -280,7 +292,7 @@ fn read_pad() -> PadData {
     let mut d: PadData = unsafe { std::mem::zeroed() };
     let st = crate::input::pad_state();
     d.buttons = st.buttons & !(crate::input::TOUCH_SIDES | crate::input::SHAKE);
-    d.touch = touch_of(st.buttons);
+    d.touch = touch_of(st.buttons, crate::input::finger());
     d.lx = st.lx;
     d.ly = st.ly;
     d.rx = st.rx;
@@ -426,8 +438,8 @@ sysv! {
         if info.is_null() { return 0x80920001u32 as i32; }
         std::ptr::write_bytes(info, 0, 28);
         *(::platform::guestspace::host(info as u64) as *mut f32) = 44.86;
-        *(info.add(4) as *mut u16) = 1920;
-        *(info.add(6) as *mut u16) = 943;
+        *(info.add(4) as *mut u16) = crate::input::TOUCH_SIZE.0;
+        *(info.add(6) as *mut u16) = crate::input::TOUCH_SIZE.1;
         *info.add(8) = 13;
         *info.add(9) = 13;
         *info.add(10) = 0; // local connection

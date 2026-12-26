@@ -101,6 +101,10 @@ thread_local! {
     /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
     /// for point-list draws).
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stages prepared for a pass of a tessellated draw (`with_tess_pass`): `Spec::tess`.
+    static TESS_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Its parameters, for a pass that takes them appended to its data (`Tess::appended`).
+    static TESS_PARAMS: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
     /// Vertex stages prepared inside `with_triangles`: a mesh stage of triangle subgroups.
     static TRI_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `culls_primitives` by program: its code's hash and the answer.
@@ -2682,7 +2686,8 @@ pub enum StageKind {
 pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
-        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
+        let joined = super::tune::gs_mesh() || super::tune::tess();
+        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).chain(merged_sh(joined)).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
@@ -2698,7 +2703,7 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         }
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
-        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
+        let vs_ctx: Vec<u32> = [VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL].into_iter().chain(joined_ctx(joined)).collect();
         let cs_sh: Vec<u32> = [CS_PGM_LO, CS_PGM_LO + 1, CS_RSRC2, CS_NUM_THREAD, CS_NUM_THREAD + 1, CS_NUM_THREAD + 2].into_iter().chain(CS_USER_DATA..CS_USER_DATA + 16).collect();
         let mut v = [(vs_sh, vs_ctx), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
         for (sh, ctx) in v.iter_mut() {
@@ -3132,6 +3137,13 @@ const CS_PGM_LO: u32 = 0x20C;
 const CS_RSRC2: u32 = 0x213;
 const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
+/// The hull stage's program (a merged LS-HS pair's back half).
+const HS_PGM_LO: u32 = 0x108;
+/// The hull stage's 32 user-data registers (SPI_SHADER_USER_DATA_HS_0 on).
+const HS_USER_DATA: u32 = 0x10C;
+/// The user-data addresses merged stages start with in s[0:1] (`rdna::analysis::USER_ADDR`).
+const USER_DATA_ADDR_HS: u32 = 0x102;
+const USER_DATA_ADDR_GS: u32 = 0x82;
 
 /// Resolves and translates the compute shader bound on `cp`. `wave64` comes
 /// from the dispatch initiator (CS_W32_EN clear).
@@ -4201,7 +4213,7 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
-    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
+    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
     prep_warm(|| prepare_compute(cp, wave64));
@@ -4209,12 +4221,33 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     let sh = |i: u32| cp.sh(i);
     let addr = ((sh(CS_PGM_LO) as u64) | ((sh(CS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(CS_RSRC2);
-    let user: [u32; 16] = std::array::from_fn(|i| sh(CS_USER_DATA + i as u32));
+    // (A tessellated draw's hull pass, a merged stage: USER_DATA_ADDR_HS after the 32 user
+    // words, `rdna::analysis::USER_ADDR`.)
+    let hs_pass = rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS);
+    // (Its user words from the hull stage's own 32 registers when its parameters are appended
+    // (`Tess::appended`): the compute registers hold 16.)
+    let hs_full = hs_pass && rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.appended);
+    let user: [u32; 34] = std::array::from_fn(|i| match i {
+        0..32 if hs_full => sh(HS_USER_DATA + i as u32),
+        0..16 => sh(CS_USER_DATA + i as u32),
+        32 | 33 if hs_pass => sh(USER_DATA_ADDR_HS + i as u32 - 32),
+        _ => 0,
+    });
     let local = [sh(CS_NUM_THREAD) & 0xFFFF, sh(CS_NUM_THREAD + 1) & 0xFFFF, sh(CS_NUM_THREAD + 2) & 0xFFFF];
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    // A tessellated draw's hull pass: the merged LS-HS program, the HS back half (HS_PGM_LO/HI)
+    // linked after the LS front half.
+    let (insts, code_hash, back) = if rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS) {
+        let hs = ((sh(HS_PGM_LO) as u64) | ((sh(HS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+        link_fused(Some(hs).filter(|&b| b != 0 && b != addr), addr, insts, code_hash)
+    } else {
+        (insts, code_hash, 0)
+    };
     prep_lap(1);
     let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash, holes_now(addr, code_hash));
+    spec.fused_back = back;
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -4547,12 +4580,15 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -4750,6 +4786,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
     // other one aren't read.
     let t = crate::gpu::hal::translation();
     spec.pair_waves = spec.stage == rdna::translate::Stage::Compute && !spec.ngg_mesh && pair_waves_here(t.compute_subgroups32, t.wave64_compute);
+    spec.pops_interlock = spec.stage == rdna::translate::Stage::Fragment && crate::gpu::hal::translation().pixel_interlock;
     spec.bvh_hw = !spec.bvh_miss && bvh_hw() && known_to_trace(code_hash);
 }
 
@@ -5002,7 +5039,6 @@ const DB_STENCILREFMASK: u32 = 0x28430;
 const DB_STENCILREFMASK_BF: u32 = 0x28434;
 const DB_ALPHA_TO_MASK: u32 = 0x28B70;
 const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
-const CB_SHADER_MASK: u32 = 0x2823C;
 const CB_COLOR0_INFO: u32 = 0x28C70;
 const CB_BLEND0_CONTROL: u32 = 0x28780;
 
@@ -5604,7 +5640,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: ps_input_addr(ctx),
+        ps_input_addr: with_layer(ps_input_addr(ctx)),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -5656,12 +5692,17 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        // (The device's pixel interlock: a pixel program with POPS waits runs ordered. apply_modes,
+        // which sets it too, runs for compute programs only.)
+        pops_interlock: crate::gpu::hal::translation().pixel_interlock,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -5685,6 +5726,18 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         super::holes::HOLES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     spec
+}
+
+#[cfg(test)]
+mod ps_interlock_tests {
+    /// A pixel program's spec takes the device's pixel interlock (800bf5fab set it only in
+    /// apply_modes, which pixel programs never pass: every POPS program ran unordered).
+    #[test]
+    fn a_pixel_programs_spec_takes_the_devices_pixel_interlock() {
+        let s = super::ps_spec(0, 0, &|_| 0, 0);
+        assert_eq!(s.stage, rdna::translate::Stage::Fragment);
+        assert_eq!(s.pops_interlock, crate::gpu::hal::translation().pixel_interlock);
+    }
 }
 
 /// `DS_PROBE=<shader address>:<pc>:<vgpr>` (hex address and pc, decimal
@@ -5839,13 +5892,53 @@ pub const PS_BINDING_BASE: u32 = 128;
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
 const ES_PGM_LO: u32 = 0xC8;
+/// The geometry stage's program address: a fused pair's back half (`fused_back`).
+const GS_PGM_LO: u32 = 0x88;
 const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
+/// The pass of a tessellated draw being prepared (`Spec::tess`, 0: none).
+pub fn tess_pass() -> u64 {
+    TESS_PASS.with(|c| c.get())
+}
+
+/// Runs `f` with the stages it prepares made for pass `tess` of a tessellated draw
+/// (`rdna::translate::tess`), with `params` its parameters (the first `Tess::params`, appended to
+/// the data of a pass with `Tess::appended`; the others have theirs in registers).
+pub fn with_tess_pass<T>(tess: u64, params: [u32; 8], f: impl FnOnce() -> T) -> T {
+    let old = TESS_PASS.with(|c| c.replace(tess));
+    let old_params = TESS_PARAMS.with(|c| c.replace(params));
+    let r = f();
+    TESS_PASS.with(|c| c.set(old));
+    TESS_PARAMS.with(|c| c.set(old_params));
+    r
+}
+
+/// The parameters a pass appends to its data (`Tess::appended`) and how many: none for other
+/// stages.
+fn tess_appended(spec: &Spec) -> ([u32; 8], usize) {
+    let n = (translate::tess_appended_dwords(spec) as usize).min(8);
+    (if n == 0 { [0; 8] } else { TESS_PARAMS.with(|c| c.get()) }, n)
+}
+/// A spec made for the pass of a tessellated draw being prepared (`with_tess_pass`): its
+/// parameter SGPRs follow the program's user SGPRs, at s8 on (the merged stages' user data);
+/// never batched, never a mesh stage.
+fn tess_spec(spec: &mut Spec) {
+    let v = tess_pass();
+    let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
+    spec.tess = v;
+    spec.user_base = 8;
+    // (Appended parameters: `param_sgpr` is the first SGPR after the stage's own user SGPRs.)
+    spec.user_sgprs = if t.appended { (t.param_sgpr - 8) as u16 } else { (t.param_sgpr - 8 + t.params()) as u16 };
+    spec.batched = false;
+    spec.ngg_mesh = false;
+}
+
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    // (A fused pair takes the full path: its program is two halves.)
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -5857,16 +5950,142 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let stages = cp.ctx(VGT_SHADER_STAGES_EN);
     let addr = ((sh(ES_PGM_LO) as u64) | ((sh(ES_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(GS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
+    // (USER_DATA_ADDR_GS after the 32 user words: `rdna::analysis::USER_ADDR`.)
+    let user: [u32; 34] = std::array::from_fn(|i| if i < 32 { sh(GS_USER_DATA + i as u32) } else { sh(USER_DATA_ADDR_GS + i as u32 - 32) });
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    let (insts, code_hash, back) = link_fused(fused_back_addr(cp), addr, insts, code_hash);
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes_now(addr, code_hash));
+    spec.fused_back = back;
+    if back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
+        let layered = targets_layered(&|a| cp.ctx(a));
+        note_layer_choice(addr, layered);
+        if layered {
+            spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+        }
+    }
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
     r
+}
+
+/// A fused pair's back half (sceAgcFuseShaderHalves, `hle::libs::agc`): with the geometry stage
+/// on (VGT_SHADER_STAGES_EN.GS_EN), the program at GS_PGM_LO/HI when it is another than the
+/// front half's at ES_PGM_LO/HI and within 2 GiB of it.
+fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    if NO_MESH.with(|c| c.get()) || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) {
+        return None;
+    }
+    fused_pair(cp)
+}
+
+/// Whether draws with VGT_SHADER_STAGES_EN `stages` run a geometry stage that is joined with its
+/// front half (`link_fused`): GS_EN set, and [`gs_mesh_on`].
+pub fn geometry_stage(stages: u32) -> bool {
+    stages & 1 << 5 != 0 && gs_mesh_on()
+}
+
+/// `tune gs_mesh`, on a card with mesh shaders.
+pub fn gs_mesh_on() -> bool {
+    super::tune::gs_mesh() && crate::gpu::hal::ready() && crate::gpu::hal::caps().mesh_shader
+}
+
+/// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
+/// (`translate::PS_LAYER`), where geometry stages choose one ([`gs_mesh_on`]).
+fn with_layer(ps_input_addr: u32) -> u32 {
+    if ps_input_addr & 1 << 13 != 0 && gs_mesh_on() { ps_input_addr | translate::PS_LAYER } else { ps_input_addr }
+}
+
+/// Whether the draw's program is a fused pair that is joined ([`geometry_stage`]) and that a
+/// mesh stage can run: instanced geometry stages (VGT_GS_INSTANCE_CNT) are not supported.
+pub fn draws_fused<R: RegRead + ?Sized>(cp: &R) -> bool {
+    geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) && cp.ctx(0x28B90) & 1 == 0 && fused_pair(cp).is_some()
+}
+
+fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    let front = ngg_addr_of(cp);
+    let back = ((cp.sh(GS_PGM_LO) as u64) | ((cp.sh(GS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+    let off = back.wrapping_sub(front) as i64;
+    (back != 0 && off != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&off)).then_some(back)
+}
+
+/// The front half `insts` (at `addr`) with a fused pair's back half linked in at its offset
+/// (`rdna::pcflow::link`), when the front half jumps to it (`s_setpc_b64 s[6:7]`): the
+/// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
+/// unchanged, offset 0. (Translated alone, the front half of a fused export and geometry pair
+/// draws nothing.)
+fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
+    use std::cell::RefCell;
+    thread_local! {
+        static LINKED: RefCell<HashMap<(u64, u64, u64), Arc<Vec<rdna::Inst>>>> = RefCell::new(HashMap::new());
+    }
+    static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    let Some(back) = back else { return (insts, code_hash, 0) };
+    if !insts.iter().any(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
+        return (insts, code_hash, 0);
+    }
+    let (back_insts, back_hash) = match program_local(back) {
+        Ok(p) => p,
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not read: {e}");
+            }
+            return (insts, code_hash, 0);
+        }
+    };
+    // (The front half's own code only: what lies behind its jump is not, `rdna::pcflow::front_half`.)
+    let front = rdna::pcflow::front_half(&insts);
+    let off = fused_offset(front, &back_insts, back.wrapping_sub(addr));
+    let key = (code_hash, back_hash, off);
+    // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
+    // `USER_ADDR`; translations stored before stay unused.)
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004;
+    if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
+        return (Arc::new(Local(v)), hash, off as u32);
+    }
+    match rdna::pcflow::link_decoded(front, &[(off as i64, &back_insts[..])]) {
+        Ok(mut v) => {
+            // (The jump as a branch: a structured program, which real waves need.)
+            rdna::pcflow::branch_to_back_half(&mut v, off as u32);
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::info!("fused shader {addr:#x}: back half {back:#x} ({} instructions) linked at +{off:#x}", back_insts.len());
+                let _ = super::capture::save_program(addr);
+                let _ = super::capture::save_program(back);
+            }
+            let v = Arc::new(v);
+            LINKED.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 4096 {
+                    m.clear();
+                }
+                m.insert(key, v.clone());
+            });
+            (Arc::new(Local(v)), hash, off as u32)
+        }
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not linked: {}", e.0);
+            }
+            (insts, code_hash, 0)
+        }
+    }
+}
+
+/// Where the back half is linked, from the front half's start: its own offset `real` when the
+/// front's jump reaches it as an `s_branch` (±128 KiB, `pcflow::branch_to_back_half`), else the first 256-byte
+/// boundary past the front half (back halves can lie megabytes away), unless the
+/// back half reads its own address (`s_getpc_b64`), which only its real place keeps.
+fn fused_offset(front: &[rdna::Inst], back: &[rdna::Inst], real: u64) -> u64 {
+    let end = front.last().map_or(0, |i| i.pc as u64 + i.len as u64 * 4);
+    let reach = (real as i64 - end as i64).abs() < (1 << 17) - 64;
+    if reach || back.iter().any(|i| i.name() == Some("s_getpc_b64") || rdna::pcflow::is_pc_op(i) && i.name() != Some("s_setpc_b64")) {
+        return real;
+    }
+    (end + 255) & !255
 }
 
 /// R2: a vertex (NGG) stage's program and specialization template
@@ -6000,10 +6219,21 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     r
 }
 
+/// A sampler's part of the key by the first word of its S#: FORCE_UNNORMALIZED (bit 15) makes its
+/// instructions' coordinates texels.
+fn sampler_spec(w0: u32) -> ResSpec {
+    if w0 >> 15 & 1 == 0 {
+        return ResSpec::Sampler;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| crate::info!("gpu: a sampler takes coordinates in texels (S# {w0:08x}, FORCE_UNNORMALIZED): divided by the image's size in its programs"));
+    ResSpec::TexelSampler
+}
+
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
-/// primitive shader of that many instructions dumps the registers of that workgroup's
+/// primitive shader of that many instructions (0: any) dumps the registers of that workgroup's
 /// invocations after the instruction at pc (`exec::mesh_dump_report`).
 pub fn mesh_dump() -> Option<(u32, u32, usize)> {
     static V: std::sync::OnceLock<Option<(u32, u32, usize)>> = std::sync::OnceLock::new();
@@ -6032,6 +6262,68 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
 
 /// The vertices' exports beside the position: point size, layer, distances.
 const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
+
+/// CB_TARGET_MASK and CB_SHADER_MASK: four bits a colour target, the draw writes target n when
+/// both have some of its bits.
+const CB_TARGET_MASK: u32 = 0x28238;
+const CB_SHADER_MASK: u32 = 0x2823C;
+/// CB_COLOR0_VIEW (SLICE_START [12:0], SLICE_MAX [25:13]); target n's is 0x3C bytes on.
+const CB_COLOR0_VIEW: u32 = 0x28C6C;
+
+/// What a vertex stage's register snapshot (`reg_lists`) holds besides, where stages can be
+/// merged (`joined`): the user-data address its back half starts with. Without the switches none,
+/// so that a stage prepared ahead is not missed over a register it never reads.
+fn merged_sh(joined: bool) -> Vec<u32> {
+    if joined { vec![USER_DATA_ADDR_GS, USER_DATA_ADDR_GS + 1] } else { Vec::new() }
+}
+
+/// The same for the context registers: the targets' masks and views that `targets_layered` reads.
+fn joined_ctx(joined: bool) -> Vec<u32> {
+    if !joined {
+        return Vec::new();
+    }
+    [CB_TARGET_MASK, CB_SHADER_MASK, DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO].into_iter().chain((0..8).map(|n| CB_COLOR0_VIEW + 0x3C * n)).collect()
+}
+
+/// Whether a draw's vertices can choose among layers: one of the colour targets it writes is a
+/// view of more than one slice. Into a single slice every primitive is drawn whatever layer it
+/// names: the console clamps the index to the view (as D3D draws an out-of-range one into slice
+/// 0), where Vulkan drops it. (Text drawn by a joined geometry stage into the picture itself may
+/// name a layer in its miscellaneous vector all the same; a 3D target's slices are chosen.)
+/// The depth target counts too: a layered depth with single-slice colour still wants the layer.
+fn targets_layered(ctx: &dyn Fn(u32) -> u32) -> bool {
+    let written = ctx(CB_TARGET_MASK) & ctx(CB_SHADER_MASK);
+    let colour = (0..8).any(|n| written >> (4 * n) & 0xF != 0 && {
+        let view = ctx(CB_COLOR0_VIEW + 0x3C * n);
+        (view >> 13 & 0x1FFF).saturating_sub(view & 0x1FFF) > 0
+    });
+    // DB_DEPTH_VIEW: SLICE_START [10:0] with [12:11] above it, SLICE_MAX [23:13] with [31:30], as
+    // `exec::draw` reads it; a depth or stencil plane is bound (Z_INFO FORMAT, STENCIL_INFO FORMAT).
+    let depth = (ctx(DB_Z_INFO) & 3 != 0 || ctx(DB_STENCIL_INFO) & 1 != 0) && {
+        let view = ctx(DB_DEPTH_VIEW);
+        let start = (view & 0x7FF) | (view >> 11 & 3) << 11;
+        let max = (view >> 13 & 0x7FF) | (view >> 30 & 3) << 11;
+        max > start
+    };
+    colour || depth
+}
+
+/// DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO.
+const DB_DEPTH_VIEW: u32 = 0x28008;
+const DB_Z_INFO: u32 = 0x28040;
+const DB_STENCIL_INFO: u32 = 0x28044;
+
+/// Each joined geometry stage's layer choice, once per program and choice (a program drawn
+/// both ways is translated twice, and the log counts them).
+fn note_layer_choice(addr: u64, layered: bool) {
+    static SEEN: Mutex<Option<std::collections::HashSet<(u64, bool)>>> = Mutex::new(None);
+    let mut g = SEEN.lock();
+    let set = g.get_or_insert_with(Default::default);
+    if set.len() < 256 && set.insert((addr, layered)) {
+        let both = set.contains(&(addr, !layered));
+        crate::info!("joined geometry stage {addr:#x}: {} ({} choices noted{})", if layered { "its vertices choose the layer (a target of several slices)" } else { "layer 0 (its targets have one slice each)" }, set.len(), if both { "; drawn both ways: two translations" } else { "" });
+    }
+}
 
 /// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
 /// clip or cull (`translate::clip_bits`) where the device takes them (cull distances as clip
@@ -6120,12 +6412,15 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
@@ -6135,12 +6430,18 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
             spec.cs_local_size = [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1];
         }
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        // compute program's, review C34: a title's face programs.
+        // A program that counts its output with ballots runs in real waves then, `rdna::translate`
+        // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
+        // (A joined pair alone: other programs keep what their RSRC2 asks for.)
+        if rdna::pcflow::joined(insts) {
+            spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
+        }
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -6181,6 +6482,74 @@ pub fn ps_addr_run<R: RegRead + ?Sized>(r: &R) -> u64 {
         return 0;
     }
     ps_addr_of(r)
+}
+
+#[cfg(test)]
+mod layer_choice_tests {
+    use super::*;
+
+    fn regs(list: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |a| list.iter().find(|r| r.0 == a).map_or(0, |r| r.1)
+    }
+
+    /// Target 0 written, a view of one slice (0x0): no layer is chosen, so every
+    /// primitive lands in the picture whatever its miscellaneous vector names.
+    #[test]
+    fn a_single_slice_target_takes_no_layer() {
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 0)];
+        assert!(!targets_layered(&regs(&r)));
+        // (A view of slice 5 alone is one slice too.)
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 5 | 5 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// Target 0 a view of 32 slices: the vertices choose among them.
+    #[test]
+    fn a_layered_target_keeps_its_layers() {
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 31 << 13)];
+        assert!(targets_layered(&regs(&r)));
+        // Target 2 layered, written through both masks.
+        let r = [(CB_TARGET_MASK, 0xF00), (CB_SHADER_MASK, 0xF0F), (CB_COLOR0_VIEW + 0x3C * 2, 3 << 13)];
+        assert!(targets_layered(&regs(&r)));
+    }
+
+    /// A layered depth target with a single-slice colour target keeps the layer; a depth view
+    /// of one slice, or a layered view with no depth or stencil plane bound, doesn't.
+    #[test]
+    fn a_layered_depth_target_keeps_its_layers() {
+        let one = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 0)];
+        let with = |extra: &[(u32, u32)]| one.iter().chain(extra).copied().collect::<Vec<_>>();
+        let r = with(&[(DB_Z_INFO, 3), (DB_DEPTH_VIEW, 5 << 13)]);
+        assert!(targets_layered(&regs(&r)));
+        // (SLICE_MAX's high bits [31:30]: slices up to 2048 + .)
+        let r = with(&[(DB_STENCIL_INFO, 1), (DB_DEPTH_VIEW, 1 << 30)]);
+        assert!(targets_layered(&regs(&r)));
+        let r = with(&[(DB_Z_INFO, 3), (DB_DEPTH_VIEW, 4 | 4 << 13)]);
+        assert!(!targets_layered(&regs(&r)));
+        let r = with(&[(DB_DEPTH_VIEW, 5 << 13)]);
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// A layered view the draw doesn't write (either mask without its bits) doesn't count.
+    #[test]
+    fn an_unwritten_layered_target_does_not_count() {
+        let r = [(CB_TARGET_MASK, 0x0F), (CB_SHADER_MASK, 0xFF), (CB_COLOR0_VIEW + 0x3C, 7 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+        let r = [(CB_TARGET_MASK, 0xF0), (CB_SHADER_MASK, 0x0F), (CB_COLOR0_VIEW + 0x3C, 7 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// The vertex stage's register snapshot holds what the choice reads, so a stage prepared ahead
+    /// decides as its draw does; without joined stages it holds nothing more than before.
+    #[test]
+    fn the_vertex_snapshot_holds_the_targets() {
+        let ctx = joined_ctx(true);
+        for a in [CB_TARGET_MASK, CB_SHADER_MASK, DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO].into_iter().chain((0..8).map(|n| CB_COLOR0_VIEW + 0x3C * n)) {
+            assert!(ctx.contains(&a), "{a:#x}");
+        }
+        assert_eq!(merged_sh(true), [USER_DATA_ADDR_GS, USER_DATA_ADDR_GS + 1]);
+        assert!(joined_ctx(false).is_empty() && merged_sh(false).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -7125,13 +7494,25 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 }
 
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
-/// write through a V# that is only known when the program runs (`Resource::runtime`). The
-/// executor learns of no such write, so nothing orders the dispatches that read it after it and
-/// its pages are not marked as the GPU's. A ray-tracing library's bounding-box refit, which walks
-/// up a tree other dispatches made, then loops without end and the device is lost (Galactic
-/// Racer, Ratchet). `DS_RUNTIME_BUFFER_WRITES=1` runs such programs (development).
+/// write through a V# that is only known when the program runs (`Resource::runtime`).
+///
+/// Such writes go through the guest page table; the executor does not learn their range, so a
+/// dispatch with one counts as unseen work (`writes_unbound`, `exec::unseen::COMPUTED`): no
+/// barrier around it is skipped. But its pages are not marked as the GPU's: the store reaches the
+/// mirror only where the page table flags the page as held there (`guest_store_ptrs`), and a later
+/// binding of the page may read what the mirror had before it. Until that is closed all of these
+/// programs are refused, each logged once with its address and counted (`RUNTIME_WRITES`).
+/// `DS_RUNTIME_BUFFER_WRITES=2` runs those without atomics (a tiled lighting pass that also sets a
+/// byte flag through a V# from a per-volume record: refused, every lit tile stays black), `1` the
+/// others too: a ray-tracing library's bounding-box refit (counts arrivals with atomics, walks up
+/// a tree other dispatches made) looped without end and the device was lost (two titles).
 fn refused(plan: &Plan) -> Option<String> {
-    static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WRITES: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    refused_with(plan, *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+}
+
+/// `refused` with `writes`, the value of `DS_RUNTIME_BUFFER_WRITES`.
+fn refused_with(plan: &Plan, writes: u8) -> Option<String> {
     if !plan.errors.is_empty() {
         return Some(plan.errors.join("; "));
     }
@@ -7145,9 +7526,49 @@ fn refused(plan: &Plan) -> Option<String> {
     {
         return Some(format!("resource {i} is written through a descriptor picked from a list (DS_PICKED_WRITES)"));
     }
+    // A program that calls functions and reads images only it knows (`ResKind::RuntimeImage`) stays
+    // out: the first to run so took pointers out of registers that held vectors, and the card was
+    // lost.
+    if !plan.calls.is_empty() {
+        let n = plan.resources.iter().filter(|r| r.kind == ResKind::RuntimeImage).count();
+        if n > 0 {
+            return Some(format!("{n} of its images are only known when the program runs, and it calls functions"));
+        }
+    }
     let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
-    let on = *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1"));
-    (!on).then(|| format!("resource {i} is written through a descriptor only known when the program runs"))
+    let atomics = plan.resources.iter().any(|r| r.atomic);
+    if writes == 1 || writes == 2 && !atomics {
+        RUNTIME_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    RUNTIME_WRITES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(format!("resource {i} is written through a descriptor only known when the program runs{}", if atomics { ", and the program uses atomics" } else { "" }))
+}
+
+/// Translations with writes through a V# only known when the program runs (`refused`): [run,
+/// refused].
+pub(crate) static RUNTIME_WRITES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+#[test]
+fn a_runtime_written_buffer_refuses_its_program_unless_told() {
+    use rdna::analysis::{Prov, ResKind, Resource, TableLayout};
+    let res = |runtime: bool, written: bool, atomic: bool| Resource { kind: ResKind::Buffer, dwords: vec![Prov::Const(0); 4], written, read: !written || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime, open: false, picked: false };
+    let mut plan = Plan::default();
+    let runtime_writes = |p: &Plan| p.resources.iter().any(|r| r.runtime && r.written);
+    plan.resources = vec![res(false, false, false), res(true, true, false)];
+    assert!(runtime_writes(&plan));
+    // A lighting pass's byte flag: refused by default, run with 1 and 2.
+    assert!(refused_with(&plan, 0).is_some_and(|w| !w.contains("atomics")));
+    assert_eq!((refused_with(&plan, 1), refused_with(&plan, 2)), (None, None));
+    // With a counter anywhere in the program (a tree refit's arrivals): run with 1 alone.
+    plan.resources.push(res(false, true, true));
+    assert!([0, 2].iter().all(|&w| refused_with(&plan, w).is_some_and(|w| w.contains("atomics"))));
+    assert_eq!(refused_with(&plan, 1), None);
+    // Read-only through such a V#: neither refused nor a write.
+    plan.resources = vec![res(true, false, false)];
+    assert!(!runtime_writes(&plan));
+    assert_eq!(refused_with(&plan, 0), None);
 }
 
 /// An image table's key by its instructions (`dim_by_instructions`): the dimension when they
@@ -7532,7 +7953,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     note_shapes(plan_key, insts, plan, spec);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
-    let out = match super::trcache::load(plan_key, spec_hash) {
+    // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
+    // kept while they were off, a default sampler in their place, has the same key.)
+    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage);
+    let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
             if super::trcache::verify() {
                 match translate::translate(insts, plan, spec) {
@@ -8015,7 +8439,7 @@ fn resources_fit(kinds: impl ExactSizeIterator<Item = ResKind>, res: &[ResSpec])
         && kinds.zip(res).all(|(k, r)| {
             matches!(
                 (k, r),
-                (ResKind::Buffer, ResSpec::Buffer { .. }) | (ResKind::Global, ResSpec::Global | ResSpec::Buffer { .. }) | (ResKind::Sampler, ResSpec::Sampler) | (ResKind::Image | ResKind::ImageTable, ResSpec::Image { .. })
+                (ResKind::Buffer, ResSpec::Buffer { .. }) | (ResKind::Global, ResSpec::Global | ResSpec::Buffer { .. }) | (ResKind::Sampler, ResSpec::Sampler | ResSpec::TexelSampler) | (ResKind::Image | ResKind::ImageTable, ResSpec::Image { .. })
             )
         })
 }
@@ -8053,7 +8477,7 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     assert!(translate_code_for_spec(&code, h, shifted).is_err());
 }
 
-pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec: Spec) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -8070,6 +8494,10 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
             p
         }
     };
+    // (The masks a draw will prepare, as `translate_for_spec`: the learned recipes and exact
+    // specs come here with their kept code, and without them the precompiler made the masks of
+    // the start that learned them, which the next start's draws no longer ask for.)
+    stored_holes(&mut key_spec, plan_key, &plan);
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -8155,7 +8583,12 @@ fn stored_holes(spec: &mut Spec, plan_key: u64, plan: &Plan) {
     if add != 0 {
         spec.gpu_res |= add;
         spec.pt_linear = false;
-        super::holes::note_stored(plan_key, add);
+        // (Counted as from earlier starts only where the file gave them, not this start's bits
+        // the rebuild takes, `holes::with_kept`.)
+        let file = add & super::holes::from_file(plan_key);
+        if file != 0 {
+            super::holes::note_stored(plan_key, file);
+        }
     }
 }
 
@@ -8250,7 +8683,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
             ResKind::Buffer => ResSpec::Buffer { format: 0, dst_sel: 0 },
             ResKind::Global => ResSpec::Global,
             ResKind::Sampler => ResSpec::Sampler,
-            ResKind::Image | ResKind::ImageTable => {
+            ResKind::Image | ResKind::ImageTable | ResKind::RuntimeImage => {
                 let dim = insts
                     .iter()
                     .find(|i| i.enc == rdna::Enc::Mimg && plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r))
@@ -8258,6 +8691,9 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                         0 => ImageDim::D1,
                         1 => ImageDim::D2,
                         2 if !res.written && res.kind == ResKind::Image => ImageDim::D3OrD2,
+                        // (The heap's classes: 1D and multisampled read as 2D.)
+                        0 | 6 if res.kind == ResKind::RuntimeImage => ImageDim::D2,
+                        4 | 7 if res.kind == ResKind::RuntimeImage => ImageDim::D2Array,
                         2 => ImageDim::D3,
                         3 => ImageDim::Cube,
                         4 => ImageDim::D1Array,
@@ -8269,7 +8705,7 @@ pub(crate) fn guess_compute_spec(addr: u64, insts: &[rdna::Inst], plan: &Plan, c
                 // As `prepare` decides: images keep depth views without
                 // comparison emulation, else only the compared ones.
                 let depth = match res.kind {
-                    ResKind::ImageTable => false,
+                    ResKind::ImageTable | ResKind::RuntimeImage => false,
                     _ if !super::tune::cmp_emulate() => true,
                     _ => r < 64 && cmp & (1 << r) != 0,
                 };
@@ -8588,12 +9024,15 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     })
 }
 
@@ -8661,12 +9100,15 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     }
 }
 
@@ -8753,12 +9195,15 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
+        pops_interlock: false,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -8871,7 +9316,7 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
         if ok {
             super::lodstats::note(&t.raw);
         }
-        let dim = ImageDim::from_type(t.ty, t.depth);
+        let dim = t.dim();
         let fits = match keyed {
             Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
             None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
@@ -8881,7 +9326,7 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
             (None, Some((_, f))) => num_class(t.format) == num_class(f),
             (None, None) => true,
         };
-        let image = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some();
+        let image = ok && t.has_address() && super::images::vk_format(t.format).is_some() && dim.is_some();
         let usable = image && fits && class_fits;
         if !usable && stop && !(mixed && image) {
             break;
@@ -8994,6 +9439,108 @@ impl Drop for PlanRecGuard {
 
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
 /// which the plan's latest translation is checked against (`PlanRec`).
+/// What became of an `s_swappc_b64` call site when its program was prepared: linked, or why not
+/// (`CALL_SITES`, the status line `call_sites_status`). Index into `CALL_WHY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallWhy {
+    Linked = 0,
+    UserPast,
+    Unknown,
+    Loaded,
+    PtrMath,
+    Table,
+    Computed,
+    Record,
+    OutOfReach,
+    NoCode,
+    LinkFailed,
+}
+
+const CALL_WHY: [&str; 11] = [
+    "linked",
+    "address from user data past what the draw gives",
+    "address unknown",
+    "address loaded from memory",
+    "address from pointer arithmetic",
+    "address from a table at a run-time offset",
+    "address computed",
+    "address from a buffer record",
+    "callee out of reach (2 GiB)",
+    "no code at the callee",
+    "link failed",
+];
+
+/// A call's target from the provenance of its address's low and high dwords and the draw's user
+/// data, or why it is not known before the draw: only user words and constants are.
+fn call_target(lo: &Prov, hi: &Prov, user: &[u32]) -> Result<u64, CallWhy> {
+    let eval = |p: &Prov| match p {
+        Prov::User(i) => user.get(*i as usize).copied().ok_or(CallWhy::UserPast),
+        Prov::Const(c) => Ok(*c),
+        Prov::Unknown => Err(CallWhy::Unknown),
+        Prov::Mem(..) => Err(CallWhy::Loaded),
+        Prov::PtrLo(..) | Prov::PtrHi(..) => Err(CallWhy::PtrMath),
+        Prov::Table(..) => Err(CallWhy::Table),
+        Prov::Expr(_) => Err(CallWhy::Computed),
+        Prov::Record(_) => Err(CallWhy::Record),
+    };
+    Ok(eval(lo)? as u64 | (eval(hi)? as u64) << 32)
+}
+
+/// Each call site's last outcome, by program address and pc; and the programs whose
+/// `s_swappc_b64` instructions the analysis did not all reach: (programs, calls not reached).
+static CALL_SITES: Mutex<Option<HashMap<(u64, u32), CallWhy>>> = Mutex::new(None);
+static CALLS_UNREACHED: Mutex<Option<(std::collections::HashSet<u64>, usize)>> = Mutex::new(None);
+
+fn note_call(addr: u64, pc: u32, why: CallWhy) {
+    let mut g = CALL_SITES.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.get(&(addr, pc)) != Some(&why) {
+        m.insert((addr, pc), why);
+    }
+}
+
+/// The status line of call sites: how many, by outcome; calls the analysis never reaches.
+pub fn call_sites_status() -> String {
+    let mut n = [0usize; 11];
+    let mut programs = std::collections::HashSet::new();
+    if let Some(m) = CALL_SITES.lock().as_ref() {
+        for (&(addr, _), &w) in m {
+            n[w as usize] += 1;
+            programs.insert(addr);
+        }
+    }
+    let (up, uc) = CALLS_UNREACHED.lock().as_ref().map_or((0, 0), |(s, c)| (s.len(), *c));
+    if programs.is_empty() && uc == 0 {
+        return String::new();
+    }
+    let skipped: Vec<String> = (1..11).filter(|&i| n[i] != 0).map(|i| format!("{} {}", n[i], CALL_WHY[i])).collect();
+    format!(
+        "    calls (s_swappc_b64): {} sites in {} programs, {} linked, skipped: {}; calls the analysis never reaches: {uc} in {up} programs\n",
+        n.iter().sum::<usize>(),
+        programs.len(),
+        n[0],
+        if skipped.is_empty() { "none".to_string() } else { skipped.join(", ") }
+    )
+}
+
+#[cfg(test)]
+mod call_site_tests {
+    use super::*;
+
+    /// A call's target comes from user words and constants only; every other address says why not.
+    #[test]
+    fn a_call_target_is_known_from_user_words_and_constants_only() {
+        let user = [0x1000_0000, 0x0000_0001];
+        assert_eq!(call_target(&Prov::User(0), &Prov::User(1), &user), Ok(0x1_1000_0000));
+        assert_eq!(call_target(&Prov::User(0), &Prov::Const(2), &user), Ok(0x2_1000_0000));
+        assert_eq!(call_target(&Prov::User(0), &Prov::User(2), &user), Err(CallWhy::UserPast));
+        assert_eq!(call_target(&Prov::Unknown, &Prov::User(1), &user), Err(CallWhy::Unknown));
+        assert_eq!(call_target(&Prov::Table(8, 0), &Prov::Table(8, 1), &user), Err(CallWhy::Table));
+        assert_eq!(call_target(&Prov::User(0), &Prov::Unknown, &user), Err(CallWhy::Unknown), "the high half counts too");
+        assert_eq!(CALL_WHY.len(), CallWhy::LinkFailed as usize + 1);
+    }
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
 /// where a call's target address comes from the user data (or constants) and is code within
 /// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
@@ -9015,30 +9562,45 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 if !insts.iter().any(|i| i.name() == Some("s_swappc_b64")) {
                     return Calls::default();
                 }
-                std::rc::Rc::new(rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls)
+                let calls = rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls;
+                let all = insts.iter().filter(|i| i.name() == Some("s_swappc_b64")).count();
+                let mut g = CALLS_UNREACHED.lock();
+                let (set, n) = g.get_or_insert_with(Default::default);
+                if all > calls.len() && set.insert(code_hash) {
+                    *n += all - calls.len();
+                }
+                std::rc::Rc::new(calls)
             })
             .clone()
     });
     if calls.is_empty() {
         return (insts, code_hash);
     }
-    let eval = |p: &Prov| match p {
-        Prov::User(i) => user.get(*i as usize).copied(),
-        Prov::Const(c) => Some(*c),
-        _ => None,
-    };
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
+    let mut linked_pcs: Vec<u32> = Vec::new();
     let mut key = code_hash;
     for (pc, lo, hi) in calls.iter() {
-        let target = match (eval(lo), eval(hi)) {
-            (Some(l), Some(h)) => l as u64 | (h as u64) << 32,
-            _ => continue,
+        let target = match call_target(lo, hi, user) {
+            Ok(t) => t,
+            Err(why) => {
+                note_call(addr, *pc, why);
+                continue;
+            }
         };
         let off = target.wrapping_sub(addr) as i64;
-        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) {
+            note_call(addr, *pc, CallWhy::OutOfReach);
             continue;
         }
-        let Some(words) = code_slice(target) else { continue };
+        if parts.iter().any(|p| p.0 == off) {
+            linked_pcs.push(*pc);
+            continue;
+        }
+        let Some(words) = code_slice(target) else {
+            note_call(addr, *pc, CallWhy::NoCode);
+            continue;
+        };
+        linked_pcs.push(*pc);
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
@@ -9049,15 +9611,18 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         return (insts, code_hash);
     }
     if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+        linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
         return (Arc::new(Local(p)), key);
     }
     match rdna::pcflow::link(&insts, &parts) {
         Ok(v) => {
             let v = Arc::new(v);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
+            linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
             (Arc::new(Local(v)), key)
         }
         Err(e) => {
+            linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::LinkFailed));
             crate::warn!("{:?} shader {addr:#x}: callee not linked: {}", spec.stage, e.0);
             (insts, code_hash)
         }
@@ -9224,12 +9789,27 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             // (Fixed for a plan: comparing the dwords' expressions cost each draw more than the read.)
             rec.get_mut().map(|r| *r.whole.get_or_insert_with(|| plan.resources.iter().enumerate().filter(|(_, r)| picked_whole(&r.dwords)).fold(0, |m, (k, _)| m | low_bit(k))) & low_bit(i) != 0)
         };
+        // (A run-time image's T# is read by the program itself, from the heap: `rtimages`.)
+        if res.kind == ResKind::RuntimeImage {
+            let dim = insts.iter().find(|x| x.enc == rdna::Enc::Mimg && plan.inst_res.get(&x.pc).is_some_and(|y| y.0 == i)).map(|x| x.mimg_dim()).unwrap_or(1);
+            let dim = match dim {
+                5 => ImageDim::D2Array,
+                2 => ImageDim::D3,
+                3 => ImageDim::Cube,
+                _ => ImageDim::D2,
+            };
+            spec.resources.push(ResSpec::Image { dim, class: guess_image_class(&insts, &plan, i), depth: false, order: 0 });
+            resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+            continue;
+        }
         if !block {
             if let Err(k) = resource_words(&mut rd, &plan, i, whole, user, &mut w) {
                 return Err(format!("{:?} shader {addr:#x}: resource {i} dword {k} unresolvable ({:?})", spec.stage, res.dwords[k]));
             }
         }
         match res.kind {
+            // (Taken before its words are read, above.)
+            ResKind::RuntimeImage => return Err(format!("{:?} shader {addr:#x}: run-time image {i} reached the resolved ones", spec.stage)),
             ResKind::Buffer => {
                 let mut v = Vsharp::decode(&w);
                 if res.picked {
@@ -9288,7 +9868,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 // dimension. So is any entry picked from a table that the program does not reach
                 // (a material without this texture), whatever its words. Written images still
                 // need a real one.
-                let null = t.base == 0 || ImageDim::from_type(t.ty, t.depth).is_none();
+                let null = !t.has_address() || t.dim().is_none();
                 // A multisampled target's sample map also reads 0 (`Tsharp::is_fmask`).
                 if !res.written && (null || t.is_fmask() || picked && super::images::vk_format(t.format).is_none()) {
                     t = Tsharp::decode(&[0; 8]);
@@ -9312,7 +9892,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     resources.push(Resolved::Image(t));
                     continue;
                 }
-                let dim = ImageDim::from_type(t.ty, t.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
+                let dim = t.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: image resource {i} has type {}", spec.stage, t.ty))?;
                 // (Every image, where `d2_resources` knows the first 64.)
                 let mut by_inst = None;
                 if !res.written && odd_null() {
@@ -9372,7 +9952,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
-                spec.resources.push(ResSpec::Sampler);
+                spec.resources.push(sampler_spec(w[0]));
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             // A table that is written: the views of the image that its list's first record names, and
@@ -9391,8 +9971,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                     let mut d = [0u32; 8];
                     rd.read_into(tbase + p as u64 + res.layout.first() as u64, &mut d).then(|| Tsharp::decode(&d))
                 };
-                let t0 = load(lead).filter(|t| t.base != 0 && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
-                let dim = ImageDim::from_type(t0.ty, t0.depth).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
+                let t0 = load(lead).filter(|t| t.has_address() && super::images::vk_format(t.format).is_some()).ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has no usable T#", spec.stage))?;
+                let dim = t0.dim().ok_or_else(|| format!("{:?} shader {addr:#x}: written image table {i} has type {}", spec.stage, t0.ty))?;
                 let named = at.len();
                 let mut entries = Vec::with_capacity(at.len());
                 at.retain(|&p| match load(p) {
@@ -9778,6 +10358,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             _ => {}
         }
+    }
+    // A tessellation pass whose user SGPRs leave no room for its parameters: they follow the
+    // data (`Tess::appended`, `translate::tess_params_at`).
+    let (params, n) = tess_appended(spec);
+    if n > 0 {
+        let at = translate::tess_params_at(&tr.plan, spec.learn) as usize;
+        sgpr_data.resize(sgpr_data.len().max(at + n), 0);
+        sgpr_data[at..at + n].copy_from_slice(&params[..n]);
     }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());

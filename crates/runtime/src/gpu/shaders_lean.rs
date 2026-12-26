@@ -1369,14 +1369,14 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 let t = Tsharp::decode(&w);
                 // (A picked T# naming no usable texture is a null image with its instructions'
                 // dimension on the full path: left to it.)
-                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (t.base == 0 || super::super::images::vk_format(t.format).is_none() || ImageDim::from_type(t.ty, t.depth).is_none()) {
+                if r.delegate && !r.written && matches!(lp.plan.resources[i].dwords[0], Prov::Expr(_)) && (!t.has_address() || super::super::images::vk_format(t.format).is_none() || t.dim().is_none()) {
                     FAIL_AT[2].fetch_add(1, Ordering::Relaxed);
                     fail(resources, res_addrs);
                     return None;
                 }
                 // (None bound, as the full path has it: `ResKind::Image` in `prepare`. The
                 // dimension is known once that path met such a slot of this program.)
-                let dim = ImageDim::from_type(t.ty, t.depth).filter(|_| t.base != 0);
+                let dim = t.dim().filter(|_| t.has_address());
                 let none = dim.is_none() || !r.written && (t.is_fmask() || super::odd_null() && super::super::images::vk_format(t.format).is_none());
                 if none {
                     let known = if !r.written || super::super::hal::caps().robust_null { super::table_dim_known(lp.key, i) } else { None };
@@ -1409,7 +1409,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 resources.push(Resolved::Image(t));
             }
             ResKind::Sampler => {
-                specs.push(ResSpec::Sampler);
+                specs.push(super::sampler_spec(w[0]));
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             ResKind::ImageTable if r.table.is_some() => {
@@ -1445,7 +1445,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     }
                 }
             }
-            ResKind::ImageTable => {
+            ResKind::ImageTable | ResKind::RuntimeImage => {
                 FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                 fail(resources, res_addrs);
                 return None;

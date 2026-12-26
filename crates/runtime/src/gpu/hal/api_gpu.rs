@@ -282,6 +282,8 @@ pub struct RenderingDesc<'a, V> {
     pub colors: &'a [Option<ColorAttachment<V>>],
     pub depth: Option<DepthAttachment<V>>,
     pub area: Rect,
+    /// Layers drawn into (1 unless the vertices choose theirs).
+    pub layers: u32,
 }
 
 /// A clear of attachments inside a render pass.

@@ -291,6 +291,14 @@ fn nan_preserve_default(vendor: u32, device: u32) -> bool {
 /// Translated shaders declare maximal reconvergence (`exec::module_code`); set when the device is
 /// made.
 static MAX_RECONV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device's pixel interlock is enabled (`pixel_interlock`).
+static PIXEL_INTERLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pixel programs can run as ordered critical sections (VK_EXT_fragment_shader_interlock's
+/// pixel interlock, enabled at device creation).
+pub fn pixel_interlock() -> bool {
+    PIXEL_INTERLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether every translated shader declares maximal reconvergence (`MaximallyReconvergesKHR`,
 /// VK_KHR_shader_maximal_reconvergence; `exec::module_code` adds it to each module). The
@@ -1031,6 +1039,28 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
         }
         MAX_RECONV.store(max_reconv, std::sync::atomic::Ordering::Relaxed);
+        // Pixel interlock (VK_EXT_fragment_shader_interlock): pixel programs with primitive-ordered
+        // pixel shading waits run as ordered critical sections (`rdna::translate::Spec::pops_interlock`);
+        // without it their waits only pass. `DS_PIXEL_INTERLOCK=0`: not used.
+        let pixel_interlock = std::env::var("DS_PIXEL_INTERLOCK").ok().as_deref() != Some("0") && {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::fragment_shader_interlock::NAME) && {
+                let mut fi = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fi);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                // (And demotion: a discarded fragment must still reach the section's end.)
+                let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                fi.fragment_shader_pixel_interlock != 0 && f13.shader_demote_to_helper_invocation != 0
+            }
+        };
+        if pixel_interlock {
+            dexts.push(ash::ext::fragment_shader_interlock::NAME.as_ptr());
+        }
+        PIXEL_INTERLOCK.store(pixel_interlock, std::sync::atomic::Ordering::Relaxed);
+        crate::info!("Vulkan: pixel interlock {} (primitive-ordered pixel shading waits; DS_PIXEL_INTERLOCK=0 turns it off)", if pixel_interlock { "on" } else { "off: such waits only pass" });
+        let mut fi_f = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default().fragment_shader_pixel_interlock(true);
         crate::info!("effective translation policy: source={} portable={} maximal_reconvergence={} per_lane={} (DS_PLAIN_MODES={:?}, DS_MAX_RECONV={:?}); pipeline binaries verify SPIR-V plus reconvergence fingerprint",
             rdna::SOURCE_HASH, super::shaders::plain_modes(), max_reconv, super::tune::per_lane(),
             std::env::var("DS_PLAIN_MODES").ok(), std::env::var("DS_MAX_RECONV").ok());
@@ -1320,6 +1350,18 @@ fn init_inner() -> Result<(), String> {
         // (Capture and replay of device addresses is never asked for: programs take the addresses
         // as start values, `crate::gpu::fixedva`.)
         let mut f12 = f12.shader_buffer_int64_atomics(buffer64);
+        // Run-time images (`rtimages`, `DS_RUNTIME_IMAGES=1`): a heap of sampled views indexed per
+        // lane, partially bound, written while in use. Asked for only then (the features are
+        // part of the driver binaries' key).
+        let runtime_images = crate::gpu::rtimages::wanted()
+            && nonuniform
+            && f12_supported.descriptor_binding_partially_bound != 0
+            && f12_supported.descriptor_binding_sampled_image_update_after_bind != 0
+            && f12_supported.descriptor_binding_update_unused_while_pending != 0;
+        if runtime_images {
+            f12 = f12.descriptor_binding_partially_bound(true).descriptor_binding_sampled_image_update_after_bind(true).descriptor_binding_update_unused_while_pending(true);
+        }
+        crate::gpu::rtimages::set_supported(runtime_images);
         rdna::translate::set_buffer_int64_atomics(buffer64);
         crate::info!("64-bit buffer atomics: {buffer64}");
         // 16-bit float results convert on the device (`rdna::translate::set_native_f16`).
@@ -1338,7 +1380,7 @@ fn init_inner() -> Result<(), String> {
         };
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).shader_demote_to_helper_invocation(pixel_interlock).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
         // The features the port cannot do without, checked before the device is made: one the
         // card or its driver lacks is named, and vkCreateDevice is not tried (its failure under
         // some overlays' layers ends the process).
@@ -1519,6 +1561,9 @@ fn init_inner() -> Result<(), String> {
         }
         if max_reconv {
             dci = dci.push_next(&mut mr_f).push_next(&mut ucf_f);
+        }
+        if pixel_interlock {
+            dci = dci.push_next(&mut fi_f);
         }
         if has_fault {
             dci = dci.push_next(&mut fault_f);

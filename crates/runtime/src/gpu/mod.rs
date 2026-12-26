@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 298] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -337,15 +337,20 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lfe_fold", env: "DS_LFE_FOLD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fuse_in_place", env: "DS_FUSE_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1044,7 +1049,26 @@ pub mod tune {
         get(STENCIL_FEED) != 0
     }
 
+    /// `DS_FUSE_IN_PLACE` (live, default 1): a fused group (`submit_fuse`) plays each batch's
+    /// prologue right before its own commands, every barrier kept (`exec::fused_in_place`).
+    /// 0: all the group's prologues first, the barriers between them cut
+    /// (`exec::seamless_replay`), which let a later batch's uploads, fills and copies run ahead
+    /// of earlier batches' commands: whole frames drawn dark in one game (2026-12-26).
+    pub fn fuse_in_place() -> bool {
+        get(FUSE_IN_PLACE) != 0
+    }
+
+    /// `DS_LFE_FOLD=1` (live, default 0): an 8-channel bed port's LFE channel reaches stereo
+    /// speakers and headphones at -3 dB into both sides, like the centre (`audio2`); 0 leaves it
+    /// out there, as before. A title that puts its low effects on the bed alone (#57) otherwise
+    /// loses them in stereo. 5.1 and 7.1 have the LFE channel either way.
+    pub fn lfe_fold() -> bool {
+        get(LFE_FOLD) != 0
+    }
+
     const STENCIL_FEED: usize = 283;
+    const LFE_FOLD: usize = 284;
+    const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
@@ -1088,6 +1112,15 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// Workers of the background rebuild of the pairs a plan with grown hole bits is a stage of
+    /// (`precompile::hole_rebuild`), at most 2; 0: none (queued jobs wait). Live.
+    #[inline]
+    pub fn hole_rebuild() -> u64 {
+        get(HOLE_REBUILD).min(2)
+    }
+
+    const HOLE_REBUILD: usize = 293;
+
     /// NGS2 submixers' UserFx (param 0x20000004): the title's own handler is called on the bus
     /// each grain after its inputs are mixed (`hle::libs::ngs2_mix`). 0: not called (the
     /// handler set is kept, as before it was handled). Live: from the next grain.
@@ -1106,6 +1139,28 @@ pub mod tune {
     }
 
     const NGS2_RAMP: usize = 278;
+
+    /// Tessellated draws (a patch list with the hull stage on) are drawn: the hull half as a
+    /// dispatch, the domain half as a mesh over its patches (`Cp::draw_tess`). 0 (Metal, which has
+    /// not run it): such a draw is skipped (its primitive type has no plain form), as it is on a
+    /// device without mesh shaders. Read once, at the first draw.
+    pub fn tess() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| get(TESS) != 0)
+    }
+
+    const TESS: usize = 296;
+
+    /// Draws with a geometry stage run its program joined with the front half's
+    /// (`shaders::fused_back_addr`), as a mesh stage. 0 (Metal, which has not run it): the front
+    /// half alone, as on a device without mesh shaders. Read once: images made for layered drawing
+    /// and translated programs depend on it.
+    pub fn gs_mesh() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| get(GS_MESH) != 0)
+    }
+
+    const GS_MESH: usize = 297;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1713,6 +1768,8 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
+        assert_eq!((ALL[TESS].name, ALL[GS_MESH].name), ("tess", "gs_mesh"));
+        assert_eq!((ALL[TESS].default, ALL[GS_MESH].default), if cfg!(gpu_metal) { (0, 0) } else { (1, 1) });
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
@@ -1738,9 +1795,13 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[HOLE_REBUILD].name, "hole_rebuild");
         assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");
         assert_eq!(ALL[NGS2_RAMP].name, "ngs2_ramp");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
+        assert_eq!(ALL[LFE_FOLD].name, "lfe_fold");
+        assert_eq!(ALL[FUSE_IN_PLACE].name, "fuse_in_place");
+        assert_eq!(ALL[FUSE_IN_PLACE].default, 1);
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
@@ -3707,6 +3768,7 @@ pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;
 pub mod rundispatch;
+mod rundraw;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;
@@ -3719,6 +3781,7 @@ pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod holes;
+pub mod ctimes;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;
@@ -3806,6 +3869,8 @@ pub mod scatter_check;
 pub mod hal;
 #[cfg(gpu_vulkan)]
 pub mod vk;
+#[cfg(gpu_vulkan)]
+pub mod rtimages;
 /// The game window and its input (SDL on Unix, Win32 on Windows).
 #[cfg_attr(unix, path = "../platform/unix/window.rs")]
 #[cfg_attr(windows, path = "vk/window.rs")]
@@ -4986,6 +5051,7 @@ pub fn profile_report() -> String {
     }
     s.push_str(&exec::async_line());
     s.push_str(&shaders::fmt_line());
+    s.push_str(&shaders::call_sites_status());
     s.push_str(&present::watch_line());
     s.push_str(&exec::worker_progs_line());
     s.push_str(&crate::displayclock::status_line());
@@ -5248,6 +5314,8 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
+    s.push_str(&ctimes::line());
+    s.push_str(&precompile::hole_rebuild_line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());
