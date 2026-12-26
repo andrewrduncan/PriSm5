@@ -5306,7 +5306,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     if capped != 0 {
         s.push_str(&format!("    buffers whose count from memory was past belief, bound with 64 MiB (`tune count_cap`): {capped}\n"));
     }
-    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::draw_args_line());
+    s.push_str(&exec::own_narrow_line()); s.push_str(&exec::draw_args_line()); s.push_str(&exec::draw::strips_line());
     s.push_str(&cp::cond_narrow_line());
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
