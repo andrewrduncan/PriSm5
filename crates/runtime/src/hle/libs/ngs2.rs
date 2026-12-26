@@ -151,6 +151,35 @@ fn trace_line() {
     crate::info!("ngs2 trace counts: {}", list.join(", "));
 }
 
+/// `DS_NGS2_DUMP=<folder>` with the trace: the first block of each of the first two voices that
+/// add blocks, whole up to 8 KiB, as `<folder>/voice-<handle>-block-<n>.bin` (two blocks a
+/// voice), to tell a waveform type's codec from its bytes. The files stay on this machine.
+unsafe fn dump_block(voice: u64, at: *const u8, size: usize) {
+    static DUMPED: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    let Ok(dir) = std::env::var("DS_NGS2_DUMP") else { return };
+    let n = {
+        let mut g = DUMPED.lock();
+        let voices = g.len();
+        match g.iter_mut().find(|(v, _)| *v == voice) {
+            Some((_, n)) if *n < 2 => {
+                *n += 1;
+                *n
+            }
+            None if voices < 2 => {
+                g.push((voice, 1));
+                1
+            }
+            _ => return,
+        }
+    };
+    let len = size.min(8192);
+    // SAFETY: the title's waveform data, as long as its block says.
+    let bytes = std::slice::from_raw_parts(at, len);
+    let path = format!("{dir}/voice-{voice:x}-block-{n}.bin");
+    let r = std::fs::write(&path, bytes);
+    crate::info!("ngs2 dump {path}: {len} of {size} bytes ({r:?})");
+}
+
 /// The trace of one VoiceControl: its chain of params {u16 size, s16 next (bytes to the next
 /// param, 0 at the last), u32 id, payload}, each by id; a sampler setup (0x10000000) counted by
 /// its waveform type; a waveform block list (0x10000001: {data, u32 flags, u32 count, blocks})
@@ -174,6 +203,7 @@ unsafe fn trace_params(voice: u64, params: *const u8) {
                 let off = (blocks as *const u64).read_unaligned() as usize;
                 if !data.is_null() {
                     trace("WaveformBlocks data", count as u64, data.add(off), 64, format_args!("voice {voice:#x}, data {data:p} + first block's offset {off:#x}"));
+                    dump_block(voice, data.add(off), (blocks.add(8) as *const u64).read_unaligned() as usize);
                 }
             }
         }
