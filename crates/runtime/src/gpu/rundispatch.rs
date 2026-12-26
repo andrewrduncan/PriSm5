@@ -768,12 +768,14 @@ mod tests {
         use rdna::conformance as c;
         // SAFETY: a test run alone, before any thread of the runtime's.
         unsafe {
-            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1")] {
+            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1"), ("DS_SECTIONS", "1")] {
                 std::env::set_var(k, v);
             }
         }
         crate::mem::reserve_guest_range().unwrap();
-        assert!(crate::gpu::exec::enabled());
+        // (Section memory, or the buffers' imports fail and every read is the zero page's: the
+        // old way read 0 as well.)
+        assert!(crate::sections::on() && crate::gpu::exec::enabled());
         const DATA: u64 = 0x3_0000_0000;
         const LEN: usize = 3 * 4096;
         let data: Vec<u8> = (0..LEN).map(|i| (i * 7 + (i >> 8) * 13 + 1) as u8).collect();
