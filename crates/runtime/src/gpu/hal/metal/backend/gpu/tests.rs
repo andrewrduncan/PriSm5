@@ -1202,37 +1202,11 @@ fn ordering_cost() {
 }
 
 /// `rdna::subvote`'s subgroup-decided branches against the workgroup votes they replace, as
-/// Metal runs a translated wave64 program (two 32-lane simdgroups): a lane-dependent EXEC mask
-/// (`v_cmpx_lt_u32 s0, v0`, lanes above the user value s0), an `s_cbranch_execz` over a region
-/// writing a VGPR under it and an SGPR dead after it, then an LDS exchange between the halves
-/// (each lane reads lane ^ 32). For thresholds leaving both halves, one half or none active,
-/// the registers dumped at the end must agree between the forms and with the expected values;
-/// the subgroup form must have fewer workgroup barriers. Synthetic code, no title data.
-#[test]
-fn subgroup_votes_match_workgroup_votes() {
-    use rdna::translate::{self as tr, BindingKind as B};
-    let code_words: [u32; 18] = [
-        // (Lanes the mask turns off keep these: a register nothing wrote has no value, not zero,
-        // `rdna::translate::undef_regs`.)
-        0x7E02_0280, // v_mov_b32 v1, 0
-        0x7E04_0280, // v_mov_b32 v2, 0
-        0xBE82_047E, // s_mov_b64 s[2:3], exec
-        0x7DA2_0000, // v_cmpx_lt_u32 s0, v0
-        0xBF88_0002, // s_cbranch_execz 0x1c
-        0x4A02_0100, // v_add_u32 v1, v0, v0
-        0xBE94_0301, // s_mov_b32 s20, s1 (dead after the region)
-        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
-        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
-        0xD834_0000, 0x0000_0104, // ds_write_b32 v4, v1
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x3A0A_08FF, 0x0000_0080, // v_xor_b32 v5, 0x80, v4
-        0xD8D8_0000, 0x0300_0005, // ds_read_b32 v3, v5
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xBF81_0000, // s_endpgm
-    ];
-    let code = rdna::decode_program(&code_words).unwrap();
-    let plan = rdna::analysis::analyze(&code, 2, 0);
-    let spec = tr::Spec {
+/// A compute program of 64 lanes (wave64) with 512 bytes of LDS that reads no resources, its registers
+/// dumped after the instruction at `pc` (workgroup 0).
+fn lds_spec(pc: u32) -> rdna::translate::Spec {
+    use rdna::translate as tr;
+    tr::Spec {
         stage: tr::Stage::Compute,
         user_sgprs: 2,
         user_base: 0,
@@ -1248,7 +1222,7 @@ fn subgroup_votes_match_workgroup_votes() {
         resources: Vec::new(),
         binding_base: 0,
         probe: None,
-        dump: Some((0x38, [0, 0, 0])),
+        dump: Some((pc, [0, 0, 0])),
         force_dispatcher: false,
         dispatcher_for_loops: false,
         dom_nest: false,
@@ -1296,7 +1270,139 @@ fn subgroup_votes_match_workgroup_votes() {
         partial: false,
         outlier: None,
         pos_xform: 0,
-    };
+    }
+}
+
+/// 64-bit LDS atomics (`rdna`'s `lds_locked_x2`: Metal's workgroup memory has 32-bit ones only), every
+/// lane on the same address: no update is lost or torn. An exchange hands each value on exactly
+/// once; a maximum is the largest value; a compare-exchange loop (as RE Requiem's hair rasterizer
+/// has) counts every lane in both halves. Synthetic code, no title data.
+#[test]
+fn lds_atomics_of_64_bits_are_whole() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let ds = |op: u32, offset: u32, addr: u32, d0: u32, d1: u32, dst: u32| [0x36 << 26 | op << 18 | offset, addr | d0 << 8 | d1 << 16 | dst << 24];
+    let (write, read, swap, max, cmpst) = (0x4D, 0x76, 0x6D, 0x68, 0x70);
+    let mut w: Vec<u32> = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+    ];
+    for at in [0, 8, 16] {
+        w.extend(ds(write, at, 1, 2, 0, 0)); // ds_write_b64 [v1 + at], v[2:3]
+    }
+    w.extend([
+        0xBF8A_0000, // s_barrier
+        0x4A0C_0081, // v_add_u32 v6, 1, v0
+        0x7E0E_6F06, // v_not_b32 v7, v6
+        0x3A14_00AA, // v_xor_b32 v10, 42, v0
+        0x2C16_0082, // v_lshrrev_b32 v11, 2, v0
+    ]);
+    w.extend(ds(swap, 0, 1, 6, 0, 4)); // ds_wrxchg_rtn_b64 v[4:5], [v1], v[6:7]
+    w.extend(ds(max, 8, 1, 10, 0, 8)); // ds_max_rtn_u64 v[8:9], [v1 + 8], v[10:11]
+    w.extend(ds(read, 16, 1, 0, 0, 16)); // ds_read_b64 v[16:17], [v1 + 16]
+    w.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
+    w.extend([0x4A24_2081, 0x4A26_2281]); // again: v_add_u32 v18, 1, v16; v_add_u32 v19, 1, v17
+    w.extend(ds(cmpst, 16, 1, 16, 18, 20)); // ds_cmpst_rtn_b64 v[20:21], [v1 + 16], v[16:17], v[18:19]
+    w.extend([
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7DEA_2114, // v_cmpx_ne_u64 v[20:21], v[16:17]
+        0xBF88_0003, // s_cbranch_execz done
+        0x7E20_0314, // v_mov_b32 v16, v20
+        0x7E22_0315, // v_mov_b32 v17, v21
+        0xBF82_FFF6, // s_branch again
+        0xBEFE_04C1, // done: s_mov_b64 exec, -1
+        0xBF8A_0000, // s_barrier
+    ]);
+    for (at, dst) in [(0, 12), (8, 14), (16, 22)] {
+        w.extend(ds(read, at, 1, 0, 0, dst));
+    }
+    // (Dumped after the last read.)
+    let last = 4 * (w.len() as u32 - 2);
+    w.push(0xBF8C_C07F);
+    w.push(0xBF81_0000); // s_endpgm
+    let code = rdna::decode_program(&w).unwrap();
+    let plan = rdna::analysis::analyze(&code, 0, 0);
+    for wave64 in [true, false] {
+        let mut spec = lds_spec(last);
+        spec.wave64 = wave64;
+        let o = tr::translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::COMPUTE }).collect();
+        let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+        let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+        let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+        let (sgpr, debug, other) = (host(1 << 16), host(tr::DUMP_DWORDS as u64 * 4), host(1 << 16));
+        let binds: Vec<(u32, DescKind, BufferRange)> = o
+            .bindings
+            .iter()
+            .map(|b| {
+                let buf = match b.kind {
+                    B::SgprData => &sgpr,
+                    B::Debug => &debug,
+                    _ => &other,
+                };
+                (b.binding, DescKind::StorageBuffer, M::buffer_range(buf.buffer, 0, buf.size))
+            })
+            .collect();
+        let stride = tr::DUMP_STRIDE as usize;
+        for round in 0..50 {
+            u32s(&debug).fill(0);
+            one_shot(|c| {
+                M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+                M::push_bindings(c, BindPoint::Compute, p.layout, &binds, &[]);
+                if o.sgpr_pc.is_some() {
+                    M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+                }
+                M::dispatch(c, 16, 1, 1);
+            });
+            let lanes: Vec<&[u32]> = u32s(&debug)[..64 * stride].chunks(stride).collect();
+            let at = format!("wave64 {wave64}, round {round}");
+            let mut handed: Vec<(u32, u32)> = lanes.iter().map(|v| (v[4], v[5])).collect();
+            handed.push((lanes[0][12], lanes[0][13]));
+            handed.sort_unstable();
+            let all: Vec<(u32, u32)> = std::iter::once((0, 0)).chain((1..=64).map(|k| (k, !k))).collect();
+            assert_eq!(handed, all, "{at}: exchanged values");
+            for (l, v) in lanes.iter().enumerate() {
+                assert_eq!((v[14], v[15]), (23, 15), "{at} lane {l}: the maximum");
+                assert!((v[9], v[8]) <= (15, 23), "{at} lane {l}: a maximum before");
+                assert_eq!((v[22], v[23]), (64, 64), "{at} lane {l}: lanes counted");
+            }
+        }
+    }
+}
+
+/// Metal runs a translated wave64 program (two 32-lane simdgroups): a lane-dependent EXEC mask
+/// (`v_cmpx_lt_u32 s0, v0`, lanes above the user value s0), an `s_cbranch_execz` over a region
+/// writing a VGPR under it and an SGPR dead after it, then an LDS exchange between the halves
+/// (each lane reads lane ^ 32). For thresholds leaving both halves, one half or none active,
+/// the registers dumped at the end must agree between the forms and with the expected values;
+/// the subgroup form must have fewer workgroup barriers. Synthetic code, no title data.
+#[test]
+fn subgroup_votes_match_workgroup_votes() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    let code_words: [u32; 18] = [
+        // (Lanes the mask turns off keep these: a register nothing wrote has no value, not zero,
+        // `rdna::translate::undef_regs`.)
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x7DA2_0000, // v_cmpx_lt_u32 s0, v0
+        0xBF88_0002, // s_cbranch_execz 0x1c
+        0x4A02_0100, // v_add_u32 v1, v0, v0
+        0xBE94_0301, // s_mov_b32 s20, s1 (dead after the region)
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000, 0x0000_0104, // ds_write_b32 v4, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3A0A_08FF, 0x0000_0080, // v_xor_b32 v5, 0x80, v4
+        0xD8D8_0000, 0x0300_0005, // ds_read_b32 v3, v5
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF81_0000, // s_endpgm
+    ];
+    let code = rdna::decode_program(&code_words).unwrap();
+    let plan = rdna::analysis::analyze(&code, 2, 0);
+    let spec = lds_spec(0x38);
+
     // OpControlBarriers (the subgroup form decides with OpGroupNonUniformAny instead).
     let barriers = |w: &[u32]| {
         let (mut i, mut n) = (5, 0);

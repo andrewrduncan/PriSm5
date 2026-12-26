@@ -2488,6 +2488,11 @@ pub(crate) struct T<'a> {
     /// after the start's barrier), its first dword in `lds` (a storage buffer then), and whether
     /// the slot was taken (freed at the end, `emit_return`).
     pub lds_dev: Option<LdsDevice>,
+    /// The first dword of the locks after the program's LDS that its 64-bit atomics take
+    /// (`mem::atomics::lds_locked_x2`), where it has such atomics and there is room.
+    pub lds_locks: Option<u32>,
+    /// The program has such atomics.
+    pub lds_wide: bool,
     /// Register spills of stages without LDS (`spill_var`).
     pub spill: Option<Word>,
     /// Per-lane scratch memory (`scratch_var`).
@@ -5767,6 +5772,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         frag_coord: None,
         lds: None,
         lds_dev: None,
+        lds_locks: None,
+        lds_wide: code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && i.name().is_some_and(mem::needs_lds_locks)),
         spill: None,
         scratch: None,
         gds: None,
@@ -13835,7 +13842,8 @@ pub(crate) mod tests {
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         let ds = |opc: u32, addr: u32, data: u32, vdst: u32| [(0x36 << 26) | (opc << 18) | 16, addr | data << 8 | vdst << 24];
         let mut words = Vec::new();
-        for n in ["ds_add_u64", "ds_sub_u64", "ds_or_b64", "ds_and_b64", "ds_xor_b64", "ds_add_rtn_u64", "ds_or_rtn_b64"] {
+        let locked = ["ds_min_u64", "ds_max_rtn_u64", "ds_min_rtn_i64", "ds_max_i64", "ds_wrxchg_rtn_b64", "ds_cmpst_b64", "ds_cmpst_rtn_b64"];
+        for n in ["ds_add_u64", "ds_sub_u64", "ds_or_b64", "ds_and_b64", "ds_xor_b64", "ds_add_rtn_u64", "ds_or_rtn_b64"].into_iter().chain(locked) {
             words.extend(ds(op(DS, n), 0, 2, 4));
         }
         words.push(0xBF81_0000);
@@ -13844,7 +13852,9 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 0, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.cs_rsrc2 = 16 << 15;
-        for dev in [false, true] {
+        // (The last: no room for the locks.)
+        for (dev, size) in [(false, 16), (true, 16), (false, 64)] {
+            spec.cs_rsrc2 = size << 15;
             spec.lds_device = dev;
             let o = translate(&code, &plan, &spec).unwrap();
             assert!(o.warnings.is_empty(), "{:?}", o.warnings);
