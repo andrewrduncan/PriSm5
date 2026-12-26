@@ -12289,6 +12289,34 @@ pub(crate) mod tests {
         assert!(long.0 > 0 && long.1, "{long:?}");
     }
 
+    /// Four dwords through a V# from a table, in a long program: the one access as ever, and behind
+    /// it one loop for the dwords one by one, which the driver is told to leave a loop. In a short
+    /// program, or where addresses are not checked, no loop.
+    #[test]
+    fn long_programs_load_dwords_one_by_one_in_a_loop() {
+        let looped = |n: usize| {
+            // s_load_dwordx4 s[16:19], s[0:1], 0; s_waitcnt 0; buffer_load_dwordx4 v[4:7], v0, s[16:19] offen
+            let mut words = vec![0xF408_0400, 0xFA00_0000, 0xBF8C_0000, 0xE038_1000, 0x8004_0400];
+            words.extend(std::iter::repeat_n(0x7e000000, n));
+            words.push(0xbf810000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            assert!(plan.resources.iter().any(|r| r.runtime), "{:?}", plan.resources);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 2;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            let m = rspirv::dr::load_words(&translate(&code, &plan, &spec).unwrap().spirv).unwrap();
+            let kept = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::LoopMerge && i.operands.contains(&Operand::LoopControl(spirv::LoopControl::DONT_UNROLL))).count();
+            let whole = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.operands.contains(&Operand::LiteralBit32(16))).count();
+            (kept, whole)
+        };
+        set_high_addresses(true);
+        let (short, long) = (looped(1), looped(FRESH_HEADER_INSTS));
+        set_high_addresses(false);
+        assert_eq!((short, long), ((0, 1), (1, 1)));
+        assert_eq!(looped(FRESH_HEADER_INSTS), (0, 1));
+    }
+
     /// NBA 2K27's vertex programs read their geometry through a V# they make of a plain address
     /// with NUM_RECORDS -1: read through the guest page table, no range bound; and what they read
     /// is reported where the table has no page. Read at a constant offset it stays a range, as
