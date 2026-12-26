@@ -801,8 +801,12 @@ mod tests {
         let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
         let mut user = c::raw_buffer(c::INPUT_BASE, 260).to_vec();
         user.extend(c::raw_buffer(c::OUTPUT_BASE, 256));
-        user.extend([DATA as u32, (DATA >> 32) as u32]);
-        let run = |set: u32| {
+        let run = |set: u32, shift: u64| {
+            // (The V#'s base `shift` bytes past the data's first: bases not 4-byte aligned read
+            // a dword starting up to 3 bytes before the checked byte, on the page before when that
+            // byte is among its page's first three: offsets 4093..4095, 8189..8191.)
+            let mut user = user.clone();
+            user.extend([(DATA + shift) as u32, ((DATA + shift) >> 32) as u32]);
             assert!(crate::gpu::tune::set("tr_set", set as u64));
             let d = super::Dispatch {
                 wave64: true,
@@ -814,7 +818,7 @@ mod tests {
                 lds: 0,
                 code_orig: 0,
                 code: a.words(),
-                user: user.clone(),
+                user,
                 buffers: vec![(c::INPUT_BASE, bytes(&[offs.as_slice(), &[0]].concat())), (c::OUTPUT_BASE, bytes(&[c::UNWRITTEN; 64])), (DATA, data.clone())],
                 computes_addresses: true,
                 from: None,
@@ -822,19 +826,21 @@ mod tests {
             super::words(&d.run().unwrap()[1])
         };
         use rdna::translate::tr_set;
-        let old = run(tr_set::GIVEN);
-        let new = run(tr_set::GIVEN | tr_set::ONE_WALK);
-        crate::gpu::tune::set("tr_set", 0);
-        for (lane, &o) in offs.iter().enumerate() {
-            let o = o as usize;
-            // (The old way's bytes at an aligned offset are the data's; at an unaligned one they
-            // are what the translator makes of it, which one walk must not change.)
-            if o % 4 == 0 && o + 4 <= LEN {
-                let want = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
-                assert_eq!(old[lane], want, "old way, lane {lane}, offset {o}");
+        for shift in 0..4u64 {
+            let old = run(tr_set::GIVEN, shift);
+            let new = run(tr_set::GIVEN | tr_set::ONE_WALK, shift);
+            for (lane, &o) in offs.iter().enumerate() {
+                let o = o as usize;
+                // (The old way's bytes at an aligned address are the data's; elsewhere they are
+                // what the translator makes of it, which one walk must not change.)
+                if shift == 0 && o % 4 == 0 && o + 4 <= LEN {
+                    let want = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+                    assert_eq!(old[lane], want, "old way, lane {lane}, offset {o}");
+                }
+                assert_eq!(new[lane], old[lane], "one walk against the old way, base +{shift}, lane {lane}, offset {o}");
             }
-            assert_eq!(new[lane], old[lane], "one walk against the old way, lane {lane}, offset {o}");
         }
+        crate::gpu::tune::set("tr_set", 0);
     }
 
 }
