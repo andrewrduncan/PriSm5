@@ -48,6 +48,10 @@ pub enum Values {
 /// A row's key for an HDR display value (`crate::hdr::SETTINGS`): kept in advanced.txt, not in
 /// pcsettings.txt.
 const HDR_KEY: &str = "hdr:";
+/// The keys of the rows of other advanced settings the game reads as it runs (`ADVANCED`).
+const ADV_KEY: &str = "adv:";
+/// Advanced settings (advanced.txt, as PriSm5 OS lists them) shown as panel rows.
+const ADVANCED: [&dsconfig::advanced::Setting; 1] = [&dsconfig::advanced::SHADER_PROGRESS];
 /// The row that opens the HDR calibration (`crate::hdr`).
 const CALIBRATE_KEY: &str = "action:hdr-calibrate";
 
@@ -367,6 +371,7 @@ fn rows_now() -> Vec<Row> {
             (row.value, row.pending) = (v, v);
             row
         })
+        .chain(advanced_rows())
         .chain(hdr_rows())
         .collect()
 }
@@ -425,10 +430,30 @@ fn hdr_lists(p: &mut Panel) -> bool {
     changed
 }
 
+/// The rows of `ADVANCED`: each setting's choices, the one in force (automatic when none is).
+fn advanced_rows() -> Vec<Row> {
+    ADVANCED
+        .iter()
+        .map(|s| {
+            let v = advanced_value(s);
+            Row { key: format!("{ADV_KEY}{}", s.id), label: s.name.into(), tooltip: s.about.into(), values: Values::Choice(s.choices.iter().map(|c| c.label.to_string()).collect()), value: v, pending: v }
+        })
+        .collect()
+}
+
+/// The place among `s`'s choices of the one in force.
+fn advanced_value(s: &dsconfig::advanced::Setting) -> u32 {
+    let key = crate::hdr::advanced_file().and_then(|f| s.chosen_in(&f).map(str::to_string)).unwrap_or_else(|| s.automatic.to_string());
+    s.choices.iter().position(|c| c.key == key).unwrap_or(0) as u32
+}
+
 /// A row's value in effect now: the PC settings' store, or an HDR value (`hdr_rows`).
 fn value_now(key: &str) -> Option<u32> {
     if let Some(id) = key.strip_prefix(HDR_KEY) {
         return crate::hdr::SETTINGS.iter().find(|s| s.id == id).map(|s| crate::hdr::index(s));
+    }
+    if let Some(id) = key.strip_prefix(ADV_KEY) {
+        return ADVANCED.iter().find(|s| s.id == id).map(|s| advanced_value(s));
     }
     if key == CALIBRATE_KEY {
         return None;
@@ -463,8 +488,10 @@ pub fn open_on(tab: Tab, how: &str) {
         return;
     }
     STORE_SEEN.store(crate::pcsettings::store::GENERATION.load(Relaxed), Relaxed);
-    // (The HDR values again from advanced.txt: PriSm5 OS may have changed them.)
+    // (The HDR values and the other advanced settings again from advanced.txt: PriSm5 OS may have
+    // changed them.)
     crate::hdr::reload();
+    crate::shaderprog::reload();
     HDR_SEEN.store(crate::hdr::GENERATION.load(Relaxed), Relaxed);
     let mut p = Panel::new(rows_now());
     p.show(tab);
@@ -580,6 +607,18 @@ fn commit(changes: Vec<Change>) {
                         let Some(s) = crate::hdr::SETTINGS.iter().find(|s| s.id == id) else { continue };
                         if let Err(e) = crate::hdr::choose(s, c.bits as usize) {
                             crate::warn!("panel: {} not kept: {e}", c.label);
+                        }
+                        continue;
+                    }
+                    if let Some(id) = c.key.strip_prefix(ADV_KEY) {
+                        let Some(s) = ADVANCED.iter().find(|s| s.id == id) else { continue };
+                        let Some(choice) = s.choices.get(c.bits as usize) else { continue };
+                        let kept = crate::hdr::advanced_file().ok_or_else(|| "no advanced settings file (safe mode)".to_string()).and_then(|f| s.choose_in(&f, (choice.key != s.automatic).then_some(choice.key)).map_err(|e| e.to_string()));
+                        match kept {
+                            Ok(()) => {
+                                crate::shaderprog::reload();
+                            }
+                            Err(e) => crate::warn!("panel: {} not kept: {e}", c.label),
                         }
                         continue;
                     }
@@ -1079,17 +1118,19 @@ pub fn picture(pw: u32, ph: u32, hdr: bool) -> Option<Picture> {
     }
     // (The HDR values read again every 2 s while open: PriSm5 OS's changes show.)
     static RELOADED: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut advanced_changed = false;
     {
         let mut r = RELOADED.lock();
         if r.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             *r = Some(Instant::now());
             crate::hdr::reload();
+            advanced_changed = crate::shaderprog::reload();
         }
     }
     // (A value changed elsewhere since: shown.)
     let store = crate::pcsettings::store::GENERATION.load(Relaxed);
     let hdr_gen = crate::hdr::GENERATION.load(Relaxed);
-    if STORE_SEEN.swap(store, Relaxed) != store || HDR_SEEN.swap(hdr_gen, Relaxed) != hdr_gen {
+    if STORE_SEEN.swap(store, Relaxed) != store || HDR_SEEN.swap(hdr_gen, Relaxed) != hdr_gen || advanced_changed {
         let mut g = PANEL.lock();
         if let Some(p) = g.as_mut() {
             // (The peak's and full screen's lists follow the range maximum.)
@@ -1373,6 +1414,15 @@ mod tests {
 
     /// The HDR rows are the HDR settings at their defaults (no file: HDR Automatic, 1000, 600,
     /// 0 nits), then Calibrate HDR, whose Cross is its action when nothing waits to be applied.
+    #[test]
+    fn shader_progress_row() {
+        // (No advanced settings file in tests: the automatic choice.)
+        let rows = advanced_rows();
+        assert_eq!(rows.iter().map(|r| (r.key.as_str(), r.label.as_str(), r.text(r.value))).collect::<Vec<_>>(), [("adv:shader_progress", "Shader progress", "Automatic".to_string())]);
+        assert_eq!(value_now("adv:shader_progress"), Some(0));
+        assert_eq!(rows[0].text(1), "Off");
+    }
+
     #[test]
     fn hdr_rows_and_the_calibrate_action() {
         let rows = hdr_rows();

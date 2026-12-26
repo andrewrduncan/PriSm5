@@ -1093,6 +1093,15 @@ enum Job {
     Gfx(usize),
 }
 
+/// The precompile's work for the shader progress (`crate::shaderprog`): (pipelines queued,
+/// done: made, present already, without a spec or failed).
+pub fn work() -> (usize, u64) {
+    let q = QUEUE.lock();
+    let queued = q.fresh.len() + q.ready.len();
+    drop(q);
+    (queued, [0, 2, 3, 4].iter().map(|&i| DONE[i].load(Ordering::Relaxed)).sum())
+}
+
 static QUEUE: Mutex<Queues> = Mutex::new(Queues { fresh: std::collections::VecDeque::new(), ready: std::collections::BinaryHeap::new() });
 static CV: Condvar = Condvar::new();
 static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

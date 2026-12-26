@@ -1,7 +1,7 @@
 //! What the port draws over the game's picture, for the presenters: the system dialogs the PS5
 //! itself would show (the text entry, `hle::libs::ime_dialog`; the save list,
 //! `hle::libs::savedata`), the performance overlay (`perfhud`), the port's Advanced Settings
-//! panel (`panel`) and its HDR calibration screen (`hdr`). Each is an opaque picture
+//! panel (`panel`), its HDR calibration screen (`hdr`) and the shader progress (`shaderprog`). Each is an opaque picture
 //! (top-down BGRA8, display values; PQ values for HDR10 frames) placed in the picture as shown.
 //! Both presenters draw these (`gpu::hal::metal::present`, `gpu::vk::present`'s `draw_layers`),
 //! in order, each at 1:1.
@@ -94,10 +94,12 @@ pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
         }
     }
     // The performance overlay in the picture's bottom-right corner (the HUD keeps its health bar
-    // top left, its souls top right and its items bottom left).
+    // top left, its souls top right and its items bottom left), the shader progress above it.
+    let margin = (rh / 90).max(6);
+    let mut bottom = ry + rh - margin;
     if let Some(pic) = crate::perfhud::picture(rh, hdr) {
-        let margin = (rh / 90).max(6);
         if pic.w + 2 * margin <= rw && pic.h + 2 * margin <= rh {
+            bottom -= pic.h + margin;
             out.push(Layer {
                 name: "performance overlay",
                 key: (pic.generation, pic.frame as u64),
@@ -108,6 +110,13 @@ pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
                 px: Pixels::Perf(pic),
             });
         }
+    }
+    // The shader progress (`crate::shaderprog`): bottom right, above the performance overlay.
+    if let Some(p) = crate::shaderprog::picture(rh, hdr)
+        && p.w + 2 * margin <= rw
+        && p.h + margin <= bottom.saturating_sub(ry)
+    {
+        out.push(Layer { name: "shader progress", key: p.key, w: p.w, h: p.h, x: rx + rw - margin - p.w, y: bottom - p.h, px: Pixels::Box(p.px.clone()) });
     }
     // The Advanced Settings panel, centred over the picture, over the rest.
     if let Some(p) = crate::panel::picture(rw, rh, hdr)

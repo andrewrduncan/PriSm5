@@ -82,6 +82,7 @@ mod gtaslots;
 mod gtawatch;
 mod textbox;
 mod hdr;
+mod shaderprog;
 mod overlay;
 mod panel;
 mod uistate;
