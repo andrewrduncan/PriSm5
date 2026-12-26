@@ -299,6 +299,9 @@ mod store_tests {
         assert!(last_used(&store("a")) < hour && last_used(&store("b")) > hour);
         assert_eq!(prune_others(&base, &store("c"), 0), (1, 1));
         assert_eq!(left(), [true, false, true]);
+        // (Unlocked, not only closed: a process another test starts at this moment holds a copy of
+        // the file until it runs its program, and the lock lasts as long as any copy.)
+        other.unlock().unwrap();
         drop(other);
         assert_eq!(prune_others(&base, &store("c"), 0), (0, 1));
         assert_eq!(left(), [false, false, true]);
