@@ -342,7 +342,7 @@ pub mod tune {
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_287", env: "DS_RESERVED_287", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_288", env: "DS_RESERVED_288", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
