@@ -179,7 +179,10 @@ pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool
             for k in 0..n {
                 let kk = tr.u(k);
                 let i = e(tr.b.i_add(u, None, idx, kk))?;
-                v.push(load_dword(tr, var, i)?);
+                tr.dword_of = Some((addr, k));
+                let d = load_dword(tr, var, i);
+                tr.dword_of = None;
+                v.push(d?);
             }
         }
         Ok(v)
@@ -287,7 +290,10 @@ pub(super) fn load_bytes(tr: &mut T, var: Word, addr: Word, nbytes: u32) -> R<Wo
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-    let lo = load_dword(tr, var, idx)?;
+    tr.dword_of = Some((addr, 0));
+    let lo = load_dword(tr, var, idx);
+    tr.dword_of = None;
+    let lo = lo?;
     let one = tr.u(1);
     let idx1 = e(tr.b.i_add(u, None, idx, one))?;
     let hi = load_dword(tr, var, idx1)?;
@@ -315,7 +321,10 @@ pub(super) fn load_bytes_funnel(tr: &mut T, var: Word, addr: Word, nbytes: u32) 
     let bt = tr.t.bool_;
     let two = tr.u(2);
     let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-    let lo = load_dword(tr, var, idx)?;
+    tr.dword_of = Some((addr, 0));
+    let lo = load_dword(tr, var, idx);
+    tr.dword_of = None;
+    let lo = lo?;
     let k3 = tr.u(3);
     let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
     let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
