@@ -70,6 +70,7 @@ pub use alu::{native_f16, native_float, native_float_session, set_native_f16, se
 pub mod gs;
 pub mod mesh;
 mod mem;
+mod read_order;
 pub mod native;
 pub(crate) mod relative;
 #[cfg(test)]
@@ -1163,6 +1164,8 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// [`super::read_order`].
+    pub const READ_ORDER: u32 = 4096;
 }
 
 thread_local! {
@@ -1242,6 +1245,42 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Translation variable ([`tr_set::READ_ORDER`] of a given set; off otherwise): a `s_waitcnt
+/// vmcnt(0)` that a GLC load or returning atomic may be outstanding at, whose value decides a
+/// branch with another such read behind it, is a device-scope acquire (`read_order`): the guest's
+/// reads after it see what the group that wrote the status published before it. Part of every
+/// spec's hash. Without a given set: `DS_READ_ORDER=1`.
+pub fn read_order() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    tr_set_says(tr_set::READ_ORDER).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_READ_ORDER").ok().as_deref() == Some("1")))
+}
+
+/// Programs translated with acquire waits (`read_order`), their waits, and the first programs'
+/// code hashes (FNV-1a over the words; for the status line).
+pub static READ_ORDER_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static READ_ORDER_HASHES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+fn note_read_order(code: &[Inst], waits: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    READ_ORDER_COUNTS[0].fetch_add(1, Relaxed);
+    READ_ORDER_COUNTS[1].fetch_add(waits as u64, Relaxed);
+    let h = code.iter().flat_map(|i| [i.w0, i.w1]).fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ w as u64).wrapping_mul(0x100_0000_01b3));
+    let mut g = READ_ORDER_HASHES.lock().unwrap();
+    if g.len() < 32 && !g.contains(&h) {
+        g.push(h);
+    }
+}
+
+/// The status line's words for `read_order`: none where it's off.
+pub fn read_order_line() -> String {
+    if !read_order() {
+        return String::new();
+    }
+    let n = |i: usize| READ_ORDER_COUNTS[i].load(std::sync::atomic::Ordering::Relaxed);
+    let h: Vec<String> = READ_ORDER_HASHES.lock().unwrap().iter().map(|h| format!("{h:016x}")).collect();
+    format!("read order: {} programs translated this start with acquire waits ({} waits; code hashes {})", n(0), n(1), h.join(" "))
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -1351,6 +1390,9 @@ impl Spec {
         }
         if info_once() {
             0x494e_464f_u32.hash(state);
+        }
+        if read_order() {
+            0x5244_4f52_u32.hash(state);
         }
         if native_waves() {
             0x0a71_4e3a_u32.hash(state);
@@ -2539,6 +2581,8 @@ pub(crate) struct T<'a> {
     /// of the current round.
     pub sync_starts: Vec<u32>,
     pub sync_steps: Option<Word>,
+    /// The pcs of the `s_waitcnt vmcnt(0)` waits that are acquires (`read_order`).
+    pub acquire_waits: BTreeSet<u32>,
     /// LDS accesses since the last workgroup barrier: bit 0 reads, bit 1
     /// writes (3 at block entry: unknown).
     pub lds_state: u8,
@@ -5791,6 +5835,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         lds_fences: 0,
         sync_starts: Vec::new(),
         sync_steps: None,
+        acquire_waits: if read_order() { read_order::acquire_waits(code) } else { BTreeSet::new() },
         lds_state: 0,
         lane_guard: false,
         masked_skips: 0,
@@ -5877,6 +5922,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         counts: HashMap::default(),
         consts64: HashMap::default(),
     };
+    if !tr.acquire_waits.is_empty() {
+        note_read_order(code, tr.acquire_waits.len());
+    }
     for n in &plan.notes {
         tr.warn(n.clone());
     }
