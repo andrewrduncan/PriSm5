@@ -3897,6 +3897,36 @@ fn used_again(age: u64, was: u64, now: u64) -> Option<usize> {
     (now > was).then_some((age >= 1000) as usize)
 }
 
+/// How near view format `v` is to image format `f`: 0 the same, 1 its sRGB or UNORM twin, 2 the same
+/// channels read as another type, both float or neither, 3 further.
+fn near_format(f: hal::Format, v: hal::Format) -> usize {
+    let (a, b) = (format!("{f:?}"), format!("{v:?}"));
+    // (R8G8B8A8_UNORM: its channels, then its type.)
+    let parts = |s: &str| s.split_once('_').map(|(c, t)| (c.to_string(), t.to_string())).unwrap_or_default();
+    let ((ca, ta), (cb, tb)) = (parts(&a), parts(&b));
+    let float = |t: &str| t.contains("FLOAT");
+    if f == v {
+        0
+    } else if ca != cb || float(&ta) != float(&tb) {
+        3
+    } else if [&ta, &tb].iter().all(|t| t.starts_with("SRGB") || t.starts_with("UNORM")) {
+        1
+    } else {
+        2
+    }
+}
+
+#[test]
+fn formats_are_near_by_their_channels() {
+    use hal::Format as F;
+    assert_eq!(near_format(F::R8G8B8A8_UNORM, F::R8G8B8A8_UNORM), 0);
+    assert_eq!(near_format(F::R8G8B8A8_SRGB, F::R8G8B8A8_UNORM), 1);
+    assert_eq!(near_format(F::R8G8B8A8_UNORM, F::R8G8B8A8_UINT), 2);
+    assert_eq!(near_format(F::R16G16B16A16_SFLOAT, F::R16G16B16A16_UNORM), 3);
+    assert_eq!(near_format(F::R8G8B8A8_UNORM, F::R32_UINT), 3);
+    assert_eq!(near_format(F::B8G8R8A8_UNORM, F::R8G8B8A8_UNORM), 3, "another order");
+}
+
 /// An image as `second_images` sees it: `end` of its guest range, `recent` use, `placed` in
 /// another image (`Images::placed`).
 #[derive(Clone, Copy)]
@@ -17311,6 +17341,36 @@ impl Images {
         self.map.values().filter(|i| i.gpu_written).fold((0, 0), |(all, cold), i| (all + i.bytes, cold + if frame.saturating_sub(i.used.get()) >= age { i.bytes } else { 0 }))
     }
 
+    /// Status line: the formats the cached colour images of 512 x 512 on are viewed in now, by how
+    /// near they are to the image's own (`near_format`), and those a render pass draws to of them:
+    /// what a format list could hold (older cards compress a mutable image only with a list of
+    /// near formats).
+    fn view_formats_line(&self) -> String {
+        let mut n = [[0u64; 4]; 4];
+        let mut far: std::collections::BTreeMap<String, u64> = Default::default();
+        for (k, i) in &self.map {
+            if is_depth(k.format) || is_compressed(k.format) || (k.width as u64 * k.height as u64) <= 512 * 512 {
+                continue;
+            }
+            let class = i.views.keys().map(|v| near_format(k.format, v.0)).max().unwrap_or(0);
+            let target = i.views.keys().any(|v| v.7 == 2) as u64;
+            for (o, x) in n[class].iter_mut().zip([1, i.bytes, target, target * i.bytes]) {
+                *o += x;
+            }
+            if class == 3 && target == 1 {
+                for v in i.views.keys().filter(|v| near_format(k.format, v.0) == 3) {
+                    *far.entry(format!("{:?} as {:?}", k.format, v.0)).or_default() += 1;
+                }
+            }
+        }
+        let names = ["their own format only", "its sRGB or UNORM twin too", "others with the same channels", "others"];
+        let parts: Vec<String> = names.iter().zip(&n).map(|(name, c)| format!("{name} {} ({} MiB; targets {}, {} MiB)", c[0], c[1] >> 20, c[2], c[3] >> 20)).collect();
+        let mut far: Vec<(String, u64)> = far.into_iter().collect();
+        far.sort_by_key(|f| std::cmp::Reverse(f.1));
+        let far: Vec<String> = far.iter().take(8).map(|(f, n)| format!("{f} {n}")).collect();
+        format!("    views of large colour images by format: {}; targets' others: {}\n", parts.join(", "), far.join(", "))
+    }
+
     /// Status line: images over guest memory a larger image covers, by what keeps the two apart
     /// (`second_images`).
     fn second_images_line(&self) -> String {
@@ -21354,7 +21414,7 @@ impl Images {
             self.overwrite_untold,
             remaps.join(", "),
             hal::image_memory_status()
-        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &self.second_images_line() + &{
+        ) + &self.kept_line(super::FRAMES.load(Relaxed)) + &self.second_images_line() + &self.view_formats_line() + &{
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
