@@ -2952,42 +2952,6 @@ mod layout_tests {
     }
 }
 
-/// Float channels of `raw` texels (RGBA16F, RGBA32F, RG16F, R11G11B10F, R32F): min and max of the
-/// finite values and the NaN, Inf and zero counts (None: another format).
-pub fn float_stats(format: hal::Format, raw: &[u8]) -> Option<String> {
-    let vals: Vec<f32> = match format {
-        hal::Format::R16G16B16A16_SFLOAT | hal::Format::R16G16_SFLOAT => raw.chunks_exact(2).map(|b| half_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
-        hal::Format::R32G32B32A32_SFLOAT | hal::Format::R32_SFLOAT => raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
-        hal::Format::B10G11R11_UFLOAT_PACK32 => raw.chunks_exact(4).flat_map(|b| r11g11b10(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
-        _ => return None,
-    };
-    let (mut lo, mut hi, mut nan, mut inf, mut zero) = (f32::INFINITY, f32::NEG_INFINITY, 0u64, 0u64, 0u64);
-    for v in &vals {
-        if v.is_nan() {
-            nan += 1;
-        } else if v.is_infinite() {
-            inf += 1;
-        } else {
-            lo = lo.min(*v);
-            hi = hi.max(*v);
-            zero += (*v == 0.0) as u64;
-        }
-    }
-    Some(format!("{} values: min {lo} max {hi}, {nan} NaN, {inf} Inf, {zero} zero", vals.len()))
-}
-
-#[cfg(test)]
-#[test]
-fn float_stats_count_nan_inf_and_zero() {
-    // f16: 1.0, NaN, +Inf, 0, 2.0, -0.5
-    let raw: Vec<u8> = [0x3C00u16, 0x7E00, 0x7C00, 0x0000, 0x4000, 0xB800].iter().flat_map(|h| h.to_le_bytes()).collect();
-    assert_eq!(float_stats(hal::Format::R16G16_SFLOAT, &raw).unwrap(), "6 values: min -0.5 max 2, 1 NaN, 1 Inf, 1 zero");
-    // R11G11B10: red NaN (exponent 31, mantissa 1), green 1.0, blue 0.
-    let t: u32 = (31 << 6 | 1) | (15 << 17);
-    assert_eq!(float_stats(hal::Format::B10G11R11_UFLOAT_PACK32, &t.to_le_bytes()).unwrap(), "3 values: min 0 max 1, 1 NaN, 0 Inf, 1 zero");
-    assert!(float_stats(hal::Format::R8G8B8A8_UNORM, &[0; 4]).is_none());
-}
-
 pub fn half_to_f32(h: u16) -> f32 {
     let s = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let e = ((h >> 10) & 0x1F) as i32;
@@ -20954,7 +20918,7 @@ impl Images {
     }
 
     /// `dump_one` of the color image at `base` with exactly that size (`imgpng <a> <name> <w>x<h>`:
-    /// several images can share an address), with its float channels' range and NaN/Inf/zero counts.
+    /// several images can share an address), with its float channels' statistics (`float_stats`).
     pub fn dump_one_sized(&mut self, base: u64, dir: &std::path::Path, name: &str, size: Option<(u32, u32)>) -> Result<String, String> {
         if let Some((w, h)) = size {
             let k = self.map.values().filter(|i| i.key.base == base && !is_depth(i.key.format) && i.key.width == w && i.key.height == h).max_by_key(|i| (i.gpu_written, i.key.levels)).map(|i| i.key).ok_or("no color image of that size there")?;
