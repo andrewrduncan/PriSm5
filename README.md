@@ -9,7 +9,7 @@
 PriSm5 is a passion project. We'd like to see PS5 games playable on any computer: Windows, Mac or Linux. We start with the most popular PS5 games and exclusives. It is early: some games are playable, more of them reach gameplay, and many don't run yet. The [compatibility list](docs/compatibility.md) says how far each one gets.
 
 - **Linux leads the way.** New games and fixes are made and tested here first.
-- **Windows follows closely.** It shares the same Vulkan graphics engine, so the two should stay mostly in step. The newest builds still need testing on Windows PCs.
+- **Windows follows closely.** It shares the same Vulkan graphics engine, so the two should stay mostly in step. The main games are tested there too, on one PC with a Radeon card.
 - **Mac is experimental and gaining ground.** Games are recompiled to run natively on Apple silicon, with no Rosetta needed, and drawn by a Metal engine written for PriSm5.
 
 It sits somewhere between emulation and translation. The PS5 has an x86-64 processor like a PC's, so on Windows and Linux a game's own code runs directly, with no CPU emulation. On Apple silicon, PriSm5 recompiles it to run natively. The rest has to be translated or rewritten: the game's graphics commands and shaders become Vulkan, or Metal on a Mac, and the PS5's system libraries are written anew. That work is shared by all games, with a small profile for the fixes a single game needs. Nothing is added to the games themselves ([content policy](docs/content-policy.md)).
@@ -45,7 +45,7 @@ Boot up, grab your controller and pick a game, like on a console. Point PriSm5 a
 
 ## Games
 
-**Playable so far:** Demon's Souls, God of War Sons of Sparta, STAR WARS: Galactic Racer and Astro Bot. Eight more reach gameplay.
+**Playable so far:** Demon's Souls, God of War Sons of Sparta, STAR WARS: Galactic Racer, Astro Bot, NBA 2K27 and Madden NFL 27. Eight more reach gameplay, the newest being Resident Evil Requiem and Call of Duty: Modern Warfare 4.
 
 **[See the full compatibility list](docs/compatibility.md)** for every game's status, best frame rate and known problems.
 
@@ -53,40 +53,44 @@ Captured from PriSm5's own game window:
 
 <table>
 <tr>
-<td align="center"><img src="docs/images/games/demons-souls-1.jpg" alt="Demon's Souls running in PriSm5" width="400"><br>Demon's Souls</td>
-<td align="center"><img src="docs/images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta running in PriSm5" width="400"><br>God of War Sons of Sparta</td>
+<td align="center"><img src="docs/images/games/demons-souls-1.jpg" alt="Demon's Souls running in PriSm5" width="400"><br><b>Demon's Souls</b><br>60 fps</td>
+<td align="center"><img src="docs/images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta running in PriSm5" width="400"><br><b>God of War Sons of Sparta</b><br>60 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br>STAR WARS: Galactic Racer</td>
-<td align="center"><img src="docs/images/games/astro-bot-1.jpg" alt="Astro Bot running in PriSm5" width="400"><br>Astro Bot</td>
+<td align="center"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br><b>STAR WARS: Galactic Racer</b><br>48 to 55 fps</td>
+<td align="center"><img src="docs/images/games/astro-bot-1.jpg" alt="Astro Bot running in PriSm5" width="400"><br><b>Astro Bot</b><br>36 to 60 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/wolverine-3.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br>Marvel's Wolverine</td>
-<td align="center"><img src="docs/images/games/spider-man-2-1.jpg" alt="Marvel's Spider-Man 2 running in PriSm5" width="400"><br>Marvel's Spider-Man 2</td>
+<td align="center"><img src="docs/images/games/nba-2k27-1.jpg" alt="NBA 2K27 running in PriSm5" width="400"><br><b>NBA 2K27</b><br>27 to 42 fps</td>
+<td align="center"><img src="docs/images/games/madden-nfl-27-1.jpg" alt="Madden NFL 27 running in PriSm5" width="400"><br><b>Madden NFL 27</b><br>40 to 50 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br>Grand Theft Auto VI</td>
-<td align="center"><img src="docs/images/games/gta-6-3.jpg" alt="Grand Theft Auto VI (open water) running in PriSm5" width="400"><br>Grand Theft Auto VI (open water)</td>
+<td align="center"><img src="docs/images/games/resident-evil-requiem-1.jpg" alt="Resident Evil Requiem running in PriSm5" width="400"><br><b>Resident Evil Requiem</b><br>new: about 11 fps on an M4 Max Mac</td>
+<td align="center"><img src="docs/images/games/call-of-duty-modern-warfare-4-1.jpg" alt="Call of Duty: Modern Warfare 4 running in PriSm5" width="400"><br><b>Call of Duty: Modern Warfare 4</b><br>new: menus work, the first mission has heavy picture faults</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/ghost-of-yotei-2.jpg" alt="Ghost of Yōtei running in PriSm5" width="400"><br>Ghost of Yōtei</td>
-<td align="center"><img src="docs/images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7 running in PriSm5" width="400"><br>Gran Turismo 7</td>
+<td align="center"><img src="docs/images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7 running in PriSm5" width="400"><br><b>Gran Turismo 7</b><br>25 to 34 fps</td>
+<td align="center"><img src="docs/images/games/ghost-of-yotei-2.jpg" alt="Ghost of Yōtei running in PriSm5" width="400"><br><b>Ghost of Yōtei</b><br>about 14 fps, opening only</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/nba-2k27-1.jpg" alt="NBA 2K27 running in PriSm5" width="400"><br>NBA 2K27</td>
-<td align="center"><img src="docs/images/games/madden-nfl-27-1.jpg" alt="Madden NFL 27 running in PriSm5" width="400"><br>Madden NFL 27</td>
+<td align="center"><img src="docs/images/games/ratchet-and-clank-1.jpg" alt="Ratchet &amp; Clank: Rift Apart running in PriSm5" width="400"><br><b>Ratchet &amp; Clank: Rift Apart</b><br>about 33 fps</td>
+<td align="center"><img src="docs/images/games/wolverine-3.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br><b>Marvel's Wolverine</b><br>about 16 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/ratchet-and-clank-1.jpg" alt="Ratchet &amp; Clank: Rift Apart running in PriSm5" width="400"><br>Ratchet &amp; Clank: Rift Apart</td>
-<td align="center"><img src="docs/images/games/silent-hill-short-message-1.jpg" alt="SILENT HILL: The Short Message running in PriSm5" width="400"><br>SILENT HILL: The Short Message</td>
+<td align="center"><img src="docs/images/games/spider-man-2-1.jpg" alt="Marvel's Spider-Man 2 running in PriSm5" width="400"><br><b>Marvel's Spider-Man 2</b><br>about 18 fps</td>
+<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br><b>Grand Theft Auto VI</b><br>12 to 15 fps</td>
+</tr>
+<tr>
+<td align="center"><img src="docs/images/games/silent-hill-short-message-1.jpg" alt="SILENT HILL: The Short Message running in PriSm5" width="400"><br><b>SILENT HILL: The Short Message</b><br>14 to 39 fps</td>
+<td align="center"><img src="docs/images/games/saros-1.jpg" alt="SAROS running in PriSm5" width="400"><br><b>SAROS</b><br>menus and opening films</td>
 </tr>
 </table>
 
-These are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. The newest ones (Marvel's Spider-Man 2, Ghost of Yōtei, Gran Turismo 7, NBA 2K27, Madden NFL 27 and SILENT HILL: The Short Message) are shown on development builds that are ahead of `main` and the current release.
+The speeds are the latest we measured, on a Ryzen 7 9800X3D with a Radeon RX 9070 XT unless a Mac is named, and only for the scenes we tested. The pictures are single moments, not a promise of how a whole game looks or runs: several of these games are still slow or have picture faults. Gran Turismo 7, Ghost of Yōtei, Resident Evil Requiem and Call of Duty: Modern Warfare 4 need a build newer than 0.2.2 (the app's Developer channel). Marvel's Spider-Man 2, SILENT HILL: The Short Message and SAROS are shown on development builds that are ahead of `main`.
 
 The [GPU coverage page](docs/gpu-coverage.md) shows which of the PS5's GPU instructions and features PriSm5 handles.
 
-Only Demon's Souls has a profile of its own so far, and most of these games have only run on Linux. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the app says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
+Only Demon's Souls has a profile of its own so far, and most of these games have been tested mainly on Linux. Any other PS5 game can be chosen too: like them, it runs on the shared layer alone, with no fixes of its own, and the app says it is untested. A game gets a profile (its title ids, its tested version and any fixes it needs) once it has been dumped and played.
 
 ### Which games first
 
@@ -103,8 +107,8 @@ Linux leads, and Windows shares its Vulkan engine. The Mac has an engine of its 
 | Platform | Graphics | Status |
 |---|---|---|
 | Linux (x86-64) | Vulkan | Furthest along: the main platform of PriSm5's own work |
-| Windows (x86-64) | Vulkan | The same engine as Linux, built from every change to `main`; PriSm5's own changes are not yet tested on Windows hardware |
-| macOS (Apple silicon) | Metal | Experimental, and making steady progress: Demon's Souls plays at low frame rates; Astro Bot and Madden NFL 27 reach gameplay |
+| Windows (x86-64) | Vulkan | The same engine as Linux, built from every change to `main`. Tested on a Radeon RX 9070 XT with Demon's Souls, Astro Bot, Galactic Racer, NBA 2K27 and Madden NFL 27 |
+| macOS (Apple silicon) | Metal | Experimental, and making steady progress: Demon's Souls plays at low frame rates; Astro Bot, Madden NFL 27 and Resident Evil Requiem reach gameplay |
 
 ### Graphics cards
 
@@ -128,7 +132,7 @@ Works:
 
 In progress:
 
-- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at up to 88 fps, and STAR WARS: Galactic Racer drives at about 45 to 48 fps and reaches its own limit of 60 when parked; other games' figures are in the [compatibility list](docs/compatibility.md).
+- Frame rate in busy areas. Uncapped at 4K on a Ryzen 7 9800X3D with a Radeon RX 9070 XT (RADV), Demon's Souls has run at up to 88 fps, and STAR WARS: Galactic Racer races at about 48 to 55 fps; other games' figures are in the [compatibility list](docs/compatibility.md).
 - Stutter: short freezes, at worst over two seconds, where a game builds many large images at once with video memory nearly full (a crash or a camera cut in Galactic Racer), and at level loads. Galactic Racer now sends fewer large images to the card again at such moments, which has not removed the freezes. A track driven for the first time also stutters, most of all in its first lap, while its shaders are translated and compiled; they are kept for later runs. Wolverine shows a black screen for up to half a minute in its first run for the same reason.
 - Memory: games with large data (Demon's Souls) use 2 to 3 GB more than before 2026-12-17, made ready ahead so that loads stutter less.
 - Graphical glitches: faint flicker in places, a rare white-out at the start of a race in Galactic Racer, missing effects in the newer games.
@@ -136,7 +140,7 @@ In progress:
 
 ### Windows (Vulkan)
 
-Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. It has NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change, but PriSm5's own changes (the shared core, the renamed folders, the removed in-game PC tab, and the new app in place of the Windows launcher) have not been tested on a Windows PC yet.
+Windows uses the same Vulkan engine as Linux, so what is fixed for one should carry over to the other. It has NVIDIA DLSS, AMD FSR and Intel XeSS, HDR, Windows Sonic and Dolby Atmos for Headphones, and DualSense support without Steam Input. CI builds it from every change. Since 2026-12-23 we also test it on a PC with a Radeon RX 9070 XT: Galactic Racer ran at about 53 fps there and Madden NFL 27 at 40 to 50 (2026-12-26). NVIDIA and Intel cards have not been tested with current builds. A red flash can appear in Galactic Racer's opening flight ([#27](https://github.com/andrewrduncan/PriSm5/issues/27)).
 
 ### macOS (Metal): experimental
 
@@ -145,9 +149,9 @@ The Mac version is built around two pieces of its own:
 - **Native recompilation, no Rosetta.** A PS5 game is x86-64 code. PriSm5 translates it into ARM code on your Mac, from your own copy, and keeps the result for the next start. PriSm5 itself is a native Apple silicon app.
 - **A custom Metal engine.** Graphics go straight to Metal, with no MoltenVK in between, and with MetalFX upscaling and frame generation.
 
-Demon's Souls plays, and Astro Bot and Madden NFL 27 reach gameplay on an M4 Mac (2026-12-22). It is still experimental:
+Demon's Souls plays, and Astro Bot, Madden NFL 27 and Resident Evil Requiem reach gameplay on an M4 Mac (2026-12-26). It is still experimental:
 
-- Frame rates are low. Demon's Souls ran at about 25 fps at 2560x1440 on an M4 Max, measured on 2026-12-13 with the older Rosetta build. The native build has not been measured for this page yet.
+- Frame rates are low. Demon's Souls ran at about 25 fps at 2560x1440 on an M4 Max, measured on 2026-12-13 with the older Rosetta build. With the native build, Astro Bot's desert runs at 36 to 38 fps and Resident Evil Requiem's street at about 11 (2026-12-26, M4 Max).
 - Madden NFL 27 loses the graphics device after some minutes of play.
 - The PS5's GPU is an AMD design whose commands map closely onto Vulkan. Metal works differently, most of all in how separate GPU queues wait for each other, so more of the work has to be done anew there.
 
@@ -177,7 +181,7 @@ What PriSm5 has so far. Most of it was made and tested with Demon's Souls; how m
 
 ## Performance
 
-Each platform's current figures are in [Platform status](#platform-status). Windows has not been measured with the current builds yet. The processor's single-core speed matters most.
+Each platform's current figures are in [Platform status](#platform-status). The processor's single-core speed matters most.
 
 Shader preparation happens once: a game's **Prepare shaders** in PriSm5 compiles its shaders in the background, and on Linux and macOS it can also play the game's levels by itself, hidden and silent, to learn the rest (about an hour on a fast PC, longer on others). After a graphics driver or port update it only compiles them again, without the self-play.
 
@@ -192,7 +196,7 @@ On all platforms:
 On Windows (from earlier builds, not yet retested):
 
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
-- AMD and Intel graphics cards, HDR screens and 16 GB of memory have not been tested.
+- Intel graphics cards and 16 GB of memory have not been tested.
 
 On macOS:
 
@@ -209,7 +213,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
 - Linux first: every game running, a steady frame rate in the busiest places, no graphical glitches, and testing on more graphics cards.
 - macOS (experimental): more games in play with the native build, then playable frame rates on Apple silicon.
-- Windows: PriSm5's changes tested on Windows hardware, and signed PriSm5 releases.
+- Windows: testing on more graphics cards, and signed PriSm5 releases.
 - The Advanced Settings panel tried on Windows and Linux as it was on macOS, and drawn there as it is on macOS.
 - More games: each new dump played, its problems fixed in the shared layer where possible, and given a profile.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
