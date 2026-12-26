@@ -9969,6 +9969,10 @@ impl Cp {
         if bytes == 0 {
             return;
         }
+        if !das && matches!(dst_sel, 0 | 3) {
+            // (`watchwrites`: a DMA_DATA into a watched range, with its source.)
+            super::exec::watch_note(|| format!("{} DMA_DATA src_sel {src_sel}{} {src:#x}, {bytes:#x} bytes (sa inc {}, da inc {})", self.name, if sas { " (register)" } else { "" }, !saic, !daic), dst, bytes as u64);
+        }
         if dst_sel == 1 || das || src_sel == 1 || sas {
             gds_note(&self.name, self.cur_packet, || format!("DMA_DATA src_sel {src_sel}{} {src:#x} -> dst_sel {dst_sel}{} {dst:#x}, {bytes:#x} bytes (sa inc {}, da inc {})",
                 if sas { " (register)" } else { "" }, if das { " (register)" } else { "" }, !saic, !daic));
