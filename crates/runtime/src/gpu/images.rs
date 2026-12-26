@@ -3275,8 +3275,9 @@ fn a_block_view_stays_tied_to_its_texture_across_a_move() {
 pub static PLACED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// `tune empty_views`: [block views whose own memory was given back, its bytes, bytes without
-/// memory now, made again, the longest of those in us, refused].
-pub static EMPTY_VIEWS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// memory now, made again, the longest of those in us, refused, the most made again in one flip,
+/// the flip counted last, those made again in it].
+pub static EMPTY_VIEWS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 /// `EMPTY_VIEWS` for the status line.
 pub(super) fn empty_views_part() -> String {
@@ -3284,7 +3285,7 @@ pub(super) fn empty_views_part() -> String {
     if e[0] + e[5] == 0 {
         return String::new();
     }
-    format!("; own memory given back (`tune empty_views`) {} times ({} MiB), {} MiB less now; made again {} times, the longest {:.1} ms, refused {}", e[0], e[1] >> 20, e[2] >> 20, e[3], e[4] as f64 / 1e3, e[5])
+    format!("; own memory given back (`tune empty_views`) {} times ({} MiB), {} MiB less now; made again {} times, the longest {:.1} ms, at most {} in one flip, refused {}", e[0], e[1] >> 20, e[2] >> 20, e[3], e[4] as f64 / 1e3, e[6], e[5])
 }
 
 /// Flips a block view has been stored in its texture before its own memory goes: a title fills its
@@ -15871,6 +15872,11 @@ impl Images {
         EMPTY_VIEWS[2].fetch_sub(bytes.min(EMPTY_VIEWS[2].load(Relaxed)), Relaxed);
         EMPTY_VIEWS[3].fetch_add(1, Relaxed);
         EMPTY_VIEWS[4].fetch_max(t.elapsed().as_micros() as u64, Relaxed);
+        // (With the image cache locked: no other thread counts beside.)
+        let flip = super::FRAMES.load(Relaxed);
+        let n = if EMPTY_VIEWS[7].swap(flip, Relaxed) == flip { EMPTY_VIEWS[8].load(Relaxed) + 1 } else { 1 };
+        EMPTY_VIEWS[8].store(n, Relaxed);
+        EMPTY_VIEWS[6].fetch_max(n, Relaxed);
         Ok(())
     }
 
