@@ -7718,7 +7718,7 @@ impl Cp {
             self.guest_work_record("draw", state, digest);
         }
         // A patch list with the hull stage on: a tessellated draw (`draw_tess`).
-        if self.reg(Space::Uc, 0x242) & 0x3F == 9 && self.reg(Space::Ctx, 0x2D5) & 4 != 0 && super::tune::tess() {
+        if self.reg(Space::Uc, 0x242) & 0x3F == 9 && self.reg(Space::Ctx, 0x2D5) & 4 != 0 && super::tune::tess() && super::hal::ready() && super::hal::caps().mesh_shader {
             return self.draw_tess(args);
         }
         self.draw_plain(args)
