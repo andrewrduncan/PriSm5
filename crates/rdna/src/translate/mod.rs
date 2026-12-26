@@ -891,6 +891,19 @@ pub struct Area {
 /// At most this many extra areas.
 pub const EXTRA_AREAS_MAX: usize = 2;
 
+/// What an extra area's start and length are multiples of: 1 GiB, a multiple of every unit that
+/// works on rel and guest addresses alike and so needs them congruent (the page, the page
+/// table's regions, the write-back buckets; the runtime asserts its chunks and mirror blocks).
+/// Unaligned, one region or chunk would cover two parts. [`area_window`] rounds a window to it.
+pub const AREA_UNIT: u64 = 1 << 30;
+const _: () = assert!(AREA_UNIT % (1 << PT_PAGE_SHIFT) == 0 && AREA_UNIT % (1 << PT_REGION_SHIFT) == 0);
+const _: () = assert!(AREA_UNIT % (1 << (crate::kernels::WB_BUCKET_SHIFT + 12)) == 0 && REL_END % AREA_UNIT == 0);
+
+/// Guest window [lo, hi) rounded outwards to [`AREA_UNIT`] (the form `areas_for` takes).
+pub const fn area_window(lo: u64, hi: u64) -> (u64, u64) {
+    (lo & !(AREA_UNIT - 1), hi.saturating_add(AREA_UNIT - 1) & !(AREA_UNIT - 1))
+}
+
 static EXTRA: std::sync::OnceLock<Vec<Area>> = std::sync::OnceLock::new();
 
 /// The session's extra areas, in rel order (none until [`set_extra_areas`]).
@@ -899,15 +912,14 @@ pub fn extra_areas() -> &'static [Area] {
     EXTRA.get().map_or(&[], |v| v.as_slice())
 }
 
-/// The extra areas for guest windows `windows` ([start, end), page-aligned, outside the span, not
-/// overlapping, at most [`EXTRA_AREAS_MAX`]), laid behind the span in the order given; None if
-/// they break a rule.
+/// The extra areas for guest windows `windows` ([start, end), multiples of [`AREA_UNIT`], outside
+/// the span, not overlapping, at most [`EXTRA_AREAS_MAX`]), laid behind the span in the order
+/// given; None if they break a rule.
 pub fn areas_for(windows: &[(u64, u64)]) -> Option<Vec<Area>> {
-    let page = 1u64 << PT_PAGE_SHIFT;
     let mut out: Vec<Area> = Vec::new();
     let mut at = REL_END;
     for &(lo, hi) in windows {
-        let ok = lo < hi && lo % page == 0 && hi % page == 0 && !rel_meets_in(&[], lo, hi) && out.iter().all(|a| hi <= a.guest || lo >= a.guest + a.len);
+        let ok = lo < hi && lo % AREA_UNIT == 0 && hi % AREA_UNIT == 0 && !rel_meets_in(&[], lo, hi) && out.iter().all(|a| hi <= a.guest || lo >= a.guest + a.len);
         if !ok || out.len() == EXTRA_AREAS_MAX {
             return None;
         }
@@ -992,7 +1004,13 @@ pub fn guest_in(x: &[Area], r: u64) -> u64 {
 /// the part its last byte lies in.
 #[inline]
 pub fn guest_end(r: u64) -> u64 {
-    guest(r - 1) + 1
+    guest_end_in(extra_areas(), r)
+}
+
+/// [`guest_end`] for areas `x`.
+#[inline]
+pub fn guest_end_in(x: &[Area], r: u64) -> u64 {
+    guest_in(x, r - 1) + 1
 }
 
 /// The parts of guest [lo, hi) the rel space holds, one piece per part it meets (the span, then the
@@ -1088,31 +1106,42 @@ fn guest_addresses_and_rel_offsets_go_both_ways() {
 fn extra_areas_lie_behind_the_span_and_split_pieces_at_their_borders() {
     const G: u64 = 0x20_0000_0000;
     const H: u64 = 0x50_0000_0000;
-    let v = areas_for(&[(H, H + 0x4000_0000), (G, G + 0x1000_0000)]).unwrap();
+    const U: u64 = AREA_UNIT;
+    let v = areas_for(&[(H, H + 3 * U), (G, G + U)]).unwrap();
     let x = v.as_slice();
-    assert_eq!((x[0].rel, x[1].rel), (REL_END, REL_END + 0x4000_0000));
-    assert_eq!(rel_end_in(x), REL_END + 0x5000_0000);
+    assert_eq!((x[0].rel, x[1].rel), (REL_END, REL_END + 3 * U));
+    assert_eq!(rel_end_in(x), REL_END + 4 * U);
     // Both ways, in each part; the parts' ends.
-    for a in [PT_BASE, PT_END - 1, H, H + 0x3fff_ffff, G, G + 0xfff_ffff] {
+    for a in [PT_BASE, PT_END - 1, H, H + 3 * U - 1, G, G + U - 1] {
         let r = rel_of_in(x, a).unwrap();
         assert_eq!((guest_in(x, r), rel_in(x, a)), (a, r));
     }
-    assert_eq!(rel_of_in(x, H + 0x4000_0000), None);
+    assert_eq!(rel_of_in(x, H + 3 * U), None);
     assert_eq!(rel_of_in(x, G - 1), None);
-    assert_eq!(guest_in(x, rel_end_in(x)), G + 0x1000_0000);
-    assert_eq!(guest_in(x, REL_END + 0x4000_0000), G);
-    assert_eq!(guest_in(x, REL_END - 1) + 1, PT_END);
+    assert_eq!(guest_in(x, rel_end_in(x)), G + U);
+    assert_eq!(guest_in(x, REL_END + 3 * U), G);
+    assert_eq!((guest_end_in(x, REL_END), guest_end_in(x, REL_END + 3 * U)), (PT_END, H + 3 * U));
     // A guest range over the span's end and both areas: one piece per part, in rel order.
     let p: Vec<_> = rel_pieces_in(x, PT_END - 0x1000, u64::MAX).collect();
-    assert_eq!(p, [(PT_END - 0x1000, PT_END), (H, H + 0x4000_0000), (G, G + 0x1000_0000)]);
+    assert_eq!(p, [(PT_END - 0x1000, PT_END), (H, H + 3 * U), (G, G + U)]);
     assert_eq!(rel_pieces_in(x, G + 0x1000, G + 0x3000).collect::<Vec<_>>(), [(G + 0x1000, G + 0x3000)]);
-    assert!(rel_holds_in(x, H, H + 0x4000_0000) && !rel_holds_in(x, H, H + 0x4000_1000) && !rel_holds_in(x, PT_END - 1, PT_END + 1));
-    assert!(rel_meets_in(x, G - 1, G + 1) && !rel_meets_in(x, H + 0x4000_0000, G));
-    // The rules: page-aligned, outside the span, no overlap, at most two.
-    assert!(areas_for(&[(PT_END - 0x1000, PT_END + 0x1000)]).is_none());
-    assert!(areas_for(&[(G + 1, G + 0x1000)]).is_none());
-    assert!(areas_for(&[(G, G + 0x2000), (G + 0x1000, G + 0x3000)]).is_none());
-    assert!(areas_for(&[(G, G + 0x1000), (H, H + 0x1000), (H + 0x1000, H + 0x2000)]).is_none());
+    assert!(rel_holds_in(x, H, H + 3 * U) && !rel_holds_in(x, H, H + 3 * U + 0x1000) && !rel_holds_in(x, PT_END - 1, PT_END + 1));
+    assert!(rel_meets_in(x, G - 1, G + 1) && !rel_meets_in(x, H + 3 * U, G));
+    // A region (the page table's, as `pagetable::regions_read` makes it) at each border of each
+    // part lies in one part, start and end: guest and rel are congruent modulo the region.
+    for r in [REL_END - 1, REL_END, REL_END + 3 * U - 1, REL_END + 3 * U, REL_END + 4 * U - 1] {
+        let k = r >> PT_REGION_SHIFT;
+        let (a, e) = (guest_in(x, k << PT_REGION_SHIFT), guest_end_in(x, (k + 1) << PT_REGION_SHIFT));
+        assert!(rel_holds_in(x, a, e) && e - a == 1 << PT_REGION_SHIFT, "region {k:#x}: {a:#x}..{e:#x}");
+    }
+    // The rules: multiples of AREA_UNIT (a page-aligned window is refused; area_window rounds it
+    // out), outside the span, no overlap, at most two.
+    assert!(areas_for(&[(G + 0x1000, G + U)]).is_none() && areas_for(&[(G, G + U + 0x1000)]).is_none());
+    assert_eq!(area_window(G + 0x1000, G + U + 0x1000), (G, G + 2 * U));
+    assert!(areas_for(&[area_window(G + 0x1000, G + U + 0x1000)]).is_some());
+    assert!(areas_for(&[(PT_END - U, PT_END + U)]).is_none());
+    assert!(areas_for(&[(G, G + 2 * U), (G + U, G + 3 * U)]).is_none());
+    assert!(areas_for(&[(G, G + U), (H, H + U), (H + U, H + 2 * U)]).is_none());
     assert!(areas_for(&[]).is_some_and(|v| v.is_empty()));
 }
 

@@ -59,6 +59,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, O
 const PAGE: u64 = 4096;
 /// Page states per chunk: 64 MiB of the span.
 const CHUNK_SHIFT: u32 = 26;
+// (Chunks work on rel and guest addresses alike: an extra area holds whole chunks.)
+const _: () = assert!(rdna::translate::AREA_UNIT % (1 << CHUNK_SHIFT) == 0);
 const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
 pub const WORDS: usize = CHUNK_PAGES / 64;
 /// Chunks by place in the mirror (chunk table, step 2), and behind them one that never holds a
