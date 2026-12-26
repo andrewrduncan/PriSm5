@@ -5194,7 +5194,9 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if spec.ngg_mesh && spec.stage == Stage::Vertex {
         let mut s = spec.clone();
         s.stage = Stage::Compute;
-        s.cs_local_size = [mesh::NGG_THREADS, 1, 1];
+        // (Its draws' triangles assembled, `mesh::NGG_TRI_THREADS`, or points.)
+        let tris = s.cs_local_size[0] == mesh::NGG_TRI_THREADS;
+        s.cs_local_size = [if tris { mesh::NGG_TRI_THREADS } else { mesh::NGG_THREADS }, 1, 1];
         s.sgpr_pc = None;
         s.base_instance_sgpr = None;
         // (`wave_sg64` on a primitive shader says only that the device gives its mesh stage
@@ -5212,7 +5214,7 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             FORCE_WAVE_SG.with(|c| c.set(0));
             out = again?;
         }
-        out.spirv = mesh::ngg_to_mesh(&out.spirv)?;
+        out.spirv = mesh::ngg_to_mesh(&out.spirv, tris)?;
         return Ok(out);
     }
     if !subgroup_votes_on() {

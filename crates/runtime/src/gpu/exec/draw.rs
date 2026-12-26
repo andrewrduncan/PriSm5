@@ -197,7 +197,8 @@ struct StageCacheKey {
     registers: (u64, u64),
     generations: [u64; 3],
     base_instance: Option<u16>,
-    mesh: bool,
+    /// 0 a vertex stage, 1 a mesh stage of points, 2 one of triangles.
+    mesh: u8,
 }
 
 #[cfg(gpu_metal)]
@@ -379,7 +380,7 @@ impl DrawStageCache {
         let regs = shaders::DrawStageRegs::new(cp, kind);
 
         let p = match ahead.and_then(|s| crate::gpu::ahead::take(&s, cp, true))
-            .filter(|p| kind != shaders::StageKind::Vertex || key.mesh || !p.tr.spec.ngg_mesh)
+            .filter(|p| kind != shaders::StageKind::Vertex || key.mesh != 0 || !p.tr.spec.ngg_mesh)
         {
             Some(p) => p,
             None if repeated => prepare(&regs)?,
@@ -817,6 +818,64 @@ pub struct DrawArgs {
     /// The arguments' guest address when the GPU takes them (`Exec::args_pending`): the counts
     /// here are then the most the draw may have (indices) or stand for any.
     pub gpu: Option<u64>,
+}
+
+impl super::Exec {
+    /// A triangle draw (list, strip or fan) of a primitive shader that culls: mesh workgroups of
+    /// `NGG_TRI_PRIMS` triangles at most (fewer where the program's subgroups are smaller,
+    /// GE_CNTL and VGT_GS_ONCHIP_CNTL: its LDS is laid out for them), an instance a row, with the
+    /// draw described in the SGPR data ring (`mesh::NGG_TRI_RECORD`). `snap`: the indices' copy.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triangle_subgroups(&mut self, cp: &Cp, cmd: hal::CmdBuffer, layout: hal::PipelineLayout, a: &DrawArgs, base_vertex: i32, prim: u32, snap: Option<(hal::Buffer, u64, u64)>, vs: u64) -> Result<(), String> {
+        use rdna::translate::mesh;
+        let tris = if prim == 4 { a.count / 3 } else { a.count.saturating_sub(2) };
+        if tris == 0 || a.instances == 0 {
+            return Ok(());
+        }
+        let ge = cp.reg(Space::Uc, 0x25B);
+        let onchip = ctx_reg(cp, 0x28A44);
+        let (most_prims, most_verts) = ([ge & 0x1FF, (onchip >> 11) & 0x7FF], [(ge >> 9) & 0x1FF, onchip & 0x7FF]);
+        let group = most_prims.into_iter().chain(most_verts.map(|v| v / 3)).filter(|&n| n != 0).fold(mesh::NGG_TRI_PRIMS, u32::min);
+        let unit = (ctx_reg(cp, 0x28AAC) & 0x7FFF).max(1);
+        let whole = ctx_reg(cp, 0x28B54) >> 25 & 1;
+        static NOTED: AtomicU64 = AtomicU64::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {
+            crate::info!("gpu[{}]: triangle subgroups vs {vs:#x}: primitive type {prim}, {} vertices x{}, {group} triangles a group (GE_CNTL {ge:#x}, onchip {onchip:#x}), vertex offset unit {unit}, passthrough {whole}", self.name, a.count, a.instances);
+        }
+        let (at, size) = match a.index {
+            Some((_, size)) if snap.is_some() => {
+                let (buf, off, bias) = snap.unwrap();
+                (hal::buffer_address(buf) + off + bias, size)
+            }
+            Some((addr, size)) => {
+                let bytes = a.count as u64 * size as u64;
+                let Some((buffer, start, _)) = super::span(addr, bytes) else {
+                    return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
+                };
+                if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
+                    self.submit_behind(s);
+                }
+                (hal::buffer_address(buffer) + (addr - start), size)
+            }
+            None => (0, 0),
+        };
+        let topology = match prim {
+            4 => 0u32,
+            6 => 1,
+            _ => 2,
+        };
+        // (Without indices the first vertex counts on from the draw's; with them it is added.)
+        let (first, offset) = if size == 0 { (base_vertex as u32, 0) } else { (0, base_vertex as u32) };
+        let record: [u32; mesh::NGG_TRI_RECORD] = [at as u32, (at >> 32) as u32, size / 2 | topology << 2 | whole << 4, group | unit << 16, a.count, first, offset, a.first_instance];
+        let off = self.ring_alloc_at(0, 4 * record.len() as u64, 16).ok_or("no room for a draw's record (draw skipped)")?;
+        let (ring, ptr) = self.slots[self.cur].rings[0].ok_or("no SGPR data ring")?;
+        unsafe { std::ptr::copy_nonoverlapping(record.as_ptr() as *const u8, (ptr as *mut u8).add(off as usize), 4 * record.len()) };
+        let va = hal::buffer_address(ring) + off;
+        let bytes: Vec<u8> = [va as u32, (va >> 32) as u32, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        super::push_translated_at(cmd, layout, hal::ShaderStages::MESH, mesh::NGG_PUSH_OFFSET, &bytes);
+        hal::Cmd::raw(cmd).draw_mesh_tasks(tris.div_ceil(group), a.instances, 1);
+        Ok(())
+    }
 }
 
 /// `DS_MESH_DUMP` (diagnosis): every 64th mesh draw, the dumped invocations' registers so far
@@ -1967,6 +2026,11 @@ impl GfxRegs {
         self.prim & 0x3F == 1
     }
 
+    /// A triangle list, strip or fan (`shaders::culls_primitives`).
+    pub(crate) fn triangles(&self) -> bool {
+        matches!(self.prim & 0x3F, 4..=6)
+    }
+
     pub(crate) fn hash64(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut h);
@@ -2141,6 +2205,24 @@ type StageTr<'a> = (&'a super::super::shaders::Translated, u64);
 /// Graphics pipelines made with `gs::bary_tess`'s stages (`Ctx::bary_tess`): drawn as
 /// three-point patches (`PATCH_LIST`, set at each draw over the dynamic topology).
 pub static TESS_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+/// The vertices and primitives a subgroup makes at most, by primitive shader: its registers
+/// (GE_MAX_OUTPUT_PER_SUBGROUP; GE_NGG_SUBGRP_CNTL's primitives an input primitive times
+/// GE_CNTL's of these), set with the program, of its draws so far (`note_mesh_most`).
+static MESH_MOST: parking_lot::Mutex<std::collections::BTreeMap<u64, [u32; 2]>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+fn note_mesh_most(cp: &Cp, vs: u64) {
+    let all = rdna::translate::mesh::NGG_THREADS;
+    let or_all = |x: u32| if x == 0 { all } else { x.min(all) };
+    let prims = (ctx_reg(cp, 0x28B4C) & 0x1FF) * (cp.reg(Space::Uc, 0x25B) & 0x1FF);
+    let most = [or_all(ctx_reg(cp, 0x287FC) & 0x7FF), or_all(prims)];
+    let mut m = MESH_MOST.lock();
+    let e = m.entry(vs).or_insert(most);
+    if most[0] > e[0] || most[1] > e[1] {
+        crate::warn!("gpu: mesh stage vs {vs:#x}: subgroups of {most:?} vertices and primitives after {e:?}: pipelines made before keep the smaller");
+        *e = [e[0].max(most[0]), e[1].max(most[1])];
+    }
+}
+
 /// Graphics pipelines made with a mesh stage (`Spec::ngg_mesh`): a mesh draw checks it has one.
 pub static MESH_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Draws of tessellation pipelines whose primitives are not a triangle list (strips, fans,
@@ -2768,16 +2850,22 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     // An NGG primitive shader making its own primitives: a mesh stage (`Spec::ngg_mesh`), its
     // outputs as translated (no generated stages).
     let mesh = vs.0.spec.ngg_mesh;
-    if mesh && (key.rect_gs.is_some() || bary_gs_of(key, vs, ps).is_some()) {
-        return Err(format!("mesh stage vs {:#x} with a generated geometry stage (rect list or per-vertex values) is not supported", vs.1));
+    if mesh && key.rect_gs.is_some() {
+        return Err(format!("mesh stage vs {:#x} with a rect list's geometry stage is not supported", vs.1));
     }
-    let linked_vs = if mesh { std::borrow::Cow::Borrowed(&vs_spirv[..]) } else { link_vertex_outputs(&vs_spirv, missing)? };
+    // (A mesh stage writes the per-vertex values its pixel stage reads itself.)
+    let mesh_io = if mesh { ps.and_then(|p| p.0.out.bary_gs.as_ref()) } else { None };
+    let linked_vs = if mesh {
+        rdna::translate::mesh::ngg_link(&vs_spirv, mesh_io, ps.map_or(0, |p| p.0.out.in_mask) & !batch, MESH_MOST.lock().get(&vs.1).copied().filter(|_| cfg!(gpu_metal))).map_err(|e| format!("vs {:#x}: {e}", vs.1))?.into()
+    } else {
+        link_vertex_outputs(&vs_spirv, missing)?
+    };
     // The stage programs: the vertex stage, a generated geometry stage (rect lists, or per-vertex
     // values through a geometry or tessellation stages), the pixel stage.
     let mut generated: Vec<(hal::StageKind, Vec<u32>, String)> = Vec::new();
     if let Some(mask) = key.rect_gs {
         generated.push((hal::StageKind::Geometry, rdna::translate::gs::rect_list_gs(vs.0.out.param_mask, mask), format!("rect-list gs {mask:#x}")));
-    } else if let Some((io, batch)) = bary_gs_of(key, vs, ps) {
+    } else if let Some((io, batch)) = bary_gs_of(key, vs, ps).filter(|_| !mesh) {
         let p = ps.expect("a pixel stage");
         let name = format!("barycentric gs for ps {:#x}", p.1);
         if c.bary_tess {
@@ -2789,13 +2877,17 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             generated.push((hal::StageKind::Geometry, rdna::translate::gs::bary_gs(vs.0.out.param_mask, p.0.out.in_mask, io, batch), name));
         }
     }
-    let tess = c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
+    let tess = !mesh && c.bary_tess && key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_some();
     // (The fragment stage's module: inflated once here when its translation keeps it packed.)
     let ps_spirv = ps.map(|p| p.0.spirv());
+    let own_bary = match (mesh_io, &ps_spirv) {
+        (Some(io), Some(code)) => Some(rdna::translate::mesh::own_barycentrics(code, io)?),
+        _ => None,
+    };
     let mut stages = vec![hal::GfxStage { kind: if mesh { hal::StageKind::Mesh } else { hal::StageKind::Vertex }, spirv: &linked_vs, name: format!("vs {:#x}", vs.1) }];
     stages.extend(generated.iter().map(|(k, code, name)| hal::GfxStage { kind: *k, spirv: code, name: name.clone() }));
     if let (Some(p), Some(code)) = (ps, &ps_spirv) {
-        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: code, name: format!("ps {:#x}", p.1) });
+        stages.push(hal::GfxStage { kind: hal::StageKind::Fragment, spirv: own_bary.as_deref().unwrap_or(code), name: format!("ps {:#x}", p.1) });
     }
     let mut bindings: Vec<hal::BindingDesc> = Vec::new();
     let geo_stage = if mesh { hal::ShaderStages::MESH } else { hal::ShaderStages::VERTEX };
@@ -3706,6 +3798,18 @@ impl Exec {
         // chains the shaders resolve runs batched, its draws after a run's
         // first appended with their user data alone (no preparation).
         let direct = !fg_composite && a.gpu.is_none() && ps_addr != 0 && !rect && self.recording && !sync_mode();
+        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices, and the
+        // triangles of a program that culls them (`shaders::culls_primitives`); other draws of
+        // the program prepare it as a vertex stage, every time it is prepared for this draw
+        // (prepared again as a mesh stage below, indexed triangles ran as points and hung the GPU).
+        let tri_mesh = matches!(prim, 4..=6) && shaders::culls_primitives(vs_addr);
+        let mesh_draw = tri_mesh || prim == 1 && a.index.is_none();
+        if tri_mesh && a.base_inst.is_some() {
+            // (The start instance in its register: a mesh stage has no base instance.)
+            shaders::note_cpu_args_program(vs_addr);
+            return Err(NEEDS_CPU_ARGS.into());
+        }
+        let direct = direct && !tri_mesh;
         let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && hal::caps().draw_indirect_count && hal::caps().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
@@ -3716,16 +3820,12 @@ impl Exec {
         let mut batched_guard = shaders::batched_draw(batched);
         let gpu_masks = gpu_pair.as_ref().filter(|_| batched).map(|d| [(d.stages[0].gpu_loads, d.stages[0].gpu_res), (d.stages[1].gpu_loads, d.stages[1].gpu_res)]);
         let masks_guard = shaders::gpu_draw_masks(gpu_masks);
-        // A mesh stage (`Spec::ngg_mesh`) takes point lists drawn without indices; other draws of
-        // the program prepare it as a vertex stage, every time it is prepared for this draw
-        // (prepared again as a mesh stage below, indexed triangles ran as points and hung the GPU).
-        let mesh_draw = prim == 1 && a.index.is_none();
         let prep_vs = |cp: &Cp| {
             let prep = || match base_slot {
                 Some(s) => shaders::with_base_instance(s, || shaders::prepare_ngg(cp)),
                 None => shaders::prepare_ngg(cp),
             };
-            if mesh_draw { prep() } else { shaders::without_mesh(prep) }
+            if tri_mesh { shaders::with_triangles(prep) } else if mesh_draw { prep() } else { shaders::without_mesh(prep) }
         };
         let [pre_vs, pre_ps] = cp.take_ahead();
         let pre_vs = if base_slot.is_some() || batched { None } else { pre_vs };
@@ -3741,8 +3841,8 @@ impl Exec {
                 && super::super::tune::buffer_delta() != 2 && !self.held && !super::super::replay::replaying()
         }).and_then(|keys| shaders::draw_cache_gens(vs_addr).map(|generations| (keys, generations))).map(|(keys, generations)| {
             [
-                StageCacheKey { registers: keys[0], generations, base_instance: base_slot, mesh: mesh_draw },
-                StageCacheKey { registers: keys[1], generations, base_instance: None, mesh: false },
+                StageCacheKey { registers: keys[0], generations, base_instance: base_slot, mesh: mesh_draw as u8 + tri_mesh as u8 },
+                StageCacheKey { registers: keys[1], generations, base_instance: None, mesh: 0 },
             ]
         });
         let prepare_vs = |pre_vs: Option<std::sync::Arc<crate::gpu::ahead::Slot>>| match pre_vs.and_then(|s| crate::gpu::ahead::take(&s, cp, true)) {
@@ -3757,15 +3857,19 @@ impl Exec {
                     Some(slot) => shaders::with_base_instance(slot, || shaders::prepare_ngg(regs)),
                     None => shaders::prepare_ngg(regs),
                 };
-                if mesh_draw { prepare() } else { shaders::without_mesh(prepare) }
+                if tri_mesh { shaders::with_triangles(prepare) } else if mesh_draw { prepare() } else { shaders::without_mesh(prepare) }
             }, prep_vs)?,
             None => prepare_vs(pre_vs)?,
         };
         #[cfg(not(gpu_metal))]
         let mut vs = prepare_vs(pre_vs)?;
         // (One prepared ahead does not know the draw.)
-        if vs.tr.spec.ngg_mesh && !mesh_draw {
+        let of_tris = vs.tr.spec.ngg_mesh.then(|| vs.tr.spec.cs_local_size[0] == rdna::translate::mesh::NGG_TRI_THREADS);
+        if of_tris.map_or(tri_mesh, |t| !mesh_draw || t != tri_mesh) {
             vs = prep_vs(cp)?;
+        }
+        if vs.tr.spec.ngg_mesh {
+            note_mesh_most(cp, vs.addr);
         }
         if let Some(slot) = base_slot {
             if shaders::uses_user_word(&vs, slot) {
@@ -5181,6 +5285,8 @@ impl Exec {
                 }
             } else if vs.tr.spec.ngg_mesh && !mesh_draw {
                 return Err(format!("mesh stage vs {:#x} for a draw that is not a point list without indices (draw skipped)", vs.addr));
+            } else if tri_mesh {
+                self.draw_triangle_subgroups(cp, cmd, layout, a, base_vertex, prim, snap, vs.addr)?;
             } else if vs.tr.spec.ngg_mesh {
                 static NOTED: AtomicU64 = AtomicU64::new(0);
                 if NOTED.fetch_add(1, Ordering::Relaxed) < 6 {

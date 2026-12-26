@@ -9031,7 +9031,8 @@ impl Cp {
                         // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
                         let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
                             1
-                        } else if self.instance_offset_loc() != 0 {
+                        } else if self.instance_offset_loc() != 0 || super::shaders::culls_primitives(super::shaders::ngg_addr(self)) {
+                            // (Triangle subgroups are assembled from arguments the CPU knows.)
                             2
                         } else if super::capture::capturing() || super::verify::args_check_on() {
                             3

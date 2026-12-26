@@ -101,6 +101,10 @@ thread_local! {
     /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
     /// for point-list draws).
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Vertex stages prepared inside `with_triangles`: a mesh stage of triangle subgroups.
+    static TRI_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `culls_primitives` by program: its code's hash and the answer.
+    static CULLS: std::cell::RefCell<HashMap<u64, (u64, bool)>> = std::cell::RefCell::new(HashMap::new());
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -200,6 +204,38 @@ pub fn without_mesh<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     NO_MESH.with(|c| c.set(false));
     r
+}
+
+/// Runs `f` with the primitive shaders it prepares made mesh stages of triangle subgroups
+/// (`rdna::translate::mesh::NGG_TRI_THREADS`): a triangle draw of a program that culls.
+pub fn with_triangles<T>(f: impl FnOnce() -> T) -> T {
+    TRI_MESH.with(|c| c.set(true));
+    let r = f();
+    TRI_MESH.with(|c| c.set(false));
+    r
+}
+
+/// Whether triangle draws of the primitive shader at `addr` run as mesh stages: it culls its
+/// draw's primitives through LDS, which a vertex stage can't (one vertex at a time, it has no
+/// primitive, no other lane and no LDS). On Metal; elsewhere with `DS_NGG_TRIS=1` (`=0`: off).
+pub fn culls_primitives(addr: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("DS_NGG_TRIS").map_or(cfg!(gpu_metal), |v| v != "0"));
+    if !on || !crate::gpu::hal::caps().mesh_shader {
+        return false;
+    }
+    let Ok((insts, hash)) = program_local(addr) else { return false };
+    CULLS.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(&addr) {
+            Some(&(h, v)) if h == hash => v,
+            _ => {
+                let v = rdna::translate::mesh::culls_primitives(&insts);
+                c.insert(addr, (hash, v));
+                v
+            }
+        }
+    })
 }
 
 /// Runs `f` with the vertex stages it prepares taking user-data word `slot`
@@ -5831,7 +5867,8 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
     prep_lap(0);
     // (Bit 1: prepared `without_mesh`, a different specialization.)
-    let wave = (stages >> 22) & 1 | (NO_MESH.with(|c| c.get()) as u32) << 1;
+    // (Bit 2: `with_triangles`, another.)
+    let wave = (stages >> 22) & 1 | (NO_MESH.with(|c| c.get()) as u32) << 1 | (TRI_MESH.with(|c| c.get()) as u32) << 2;
     let base_instance = BASE_INSTANCE.with(|c| c.get());
     let batched = batched_draw_now();
     let tune_gen = super::tune::generation();
@@ -6048,6 +6085,9 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
+        if TRI_MESH.with(|c| c.get()) {
+            spec.cs_local_size = [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1];
+        }
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
         // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
