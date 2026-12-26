@@ -2151,6 +2151,45 @@ type StageTr<'a> = (&'a super::super::shaders::Translated, u64);
 pub static TESS_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 /// Graphics pipelines made with a mesh stage (`Spec::ngg_mesh`): a mesh draw checks it has one.
 pub static MESH_PIPELINES: parking_lot::Mutex<std::collections::BTreeSet<u64>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+/// Draws that ask for something not drawn here: [hull stages (VGT_SHADER_STAGES_EN.HS_EN), the
+/// card's own object id output (VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN: VGT_OBJECT_ID into a 32-bit
+/// target the pixel program does not export to), of the latter those with the primitive's index
+/// added (PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID)].
+static MISSING_KINDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Which of `MISSING_KINDS` a draw with these registers is.
+fn missing_kinds(stages: u32, payload: u32, objprim: u32) -> [bool; 3] {
+    let id = payload & 1 != 0;
+    [stages & 4 != 0, id, id && objprim & 2 != 0]
+}
+
+#[inline]
+fn note_missing_kinds(stages: u32, payload: u32, objprim: u32) {
+    for (c, yes) in MISSING_KINDS.iter().zip(missing_kinds(stages, payload, objprim)) {
+        if yes {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// For the status: `MISSING_KINDS` (empty while none).
+pub(super) fn missing_kinds_line() -> String {
+    let n = MISSING_KINDS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if n == [0; 3] {
+        return String::new();
+    }
+    format!("\n    draws that ask for what is not drawn here: {} with hull stages, {} with the card's object id output ({} of them with the primitive's index)", n[0], n[1], n[2])
+}
+
+#[cfg(test)]
+#[test]
+fn draws_asking_for_what_is_missing_are_told_by_their_registers() {
+    assert_eq!(missing_kinds(0x00A0_0020, 0, 2), [false; 3], "no hull stage; the index bit alone means nothing");
+    assert_eq!(missing_kinds(0x00A0_0025, 0, 0), [true, false, false]);
+    assert_eq!(missing_kinds(0, 1, 0), [false, true, false]);
+    assert_eq!(missing_kinds(0, 1, 2), [false, true, true]);
+}
+
 /// Draws of tessellation pipelines whose primitives are not a triangle list (strips, fans,
 /// restart): drawn as patches anyway, their triangles regrouped wrong.
 pub static TESS_NON_LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2945,6 +2984,7 @@ impl Exec {
     /// Executes a draw with the graphics state of `cp`; returns what
     /// happened (frame captures).
     pub fn draw(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
+        note_missing_kinds(ctx_reg(cp, 0x28B54), ctx_reg(cp, 0x28A98), ctx_reg(cp, 0x28834));
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         if super::ballast_progs().is_empty() {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());

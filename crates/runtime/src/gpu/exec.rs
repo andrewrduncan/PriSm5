@@ -33723,6 +33723,7 @@ pub fn status() -> String {
         + &stencil_feed_line()
         + &relay_line()
         + &single_clears_line()
+        + &draw::missing_kinds_line()
         + &super::track::status()
         + &crate::mem::remap_status()
         + &crate::mem::prot_census()
