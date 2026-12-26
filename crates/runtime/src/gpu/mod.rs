@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 275] = [
+    static ALL: [Tunable; 277] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -328,6 +328,8 @@ pub mod tune {
         Tunable { name: "fill_index", env: "DS_FILL_INDEX", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "map_dose", env: "DS_MAP_DOSE", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "map_dose_kind", env: "DS_MAP_DOSE_KIND", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -986,7 +988,27 @@ pub mod tune {
         get(EMPTY_VIEWS) != 0
     }
 
+    /// `map_dose` (measurement, default 0; MAPPING-COST.md, MAIN 26 Dec 04:52Z): that many
+    /// artificial mapping changes every 33.3 ms, evenly spread, made by a side thread on a private
+    /// region no draw uses (`hle::kernel::memory::map_dose_start`, started by a frame replay
+    /// alternating this switch). 0: none.
+    pub fn map_dose() -> u64 {
+        get(MAP_DOSE)
+    }
+
+    /// `map_dose_kind` (default 1): which change `map_dose` makes. 1: the memory table's
+    /// generation bump alone; 2: a protection change of a 2 MiB flexible mapping through our whole
+    /// path (read-only and back, each call one change); 3: map and unmap of 64 KiB flexible memory
+    /// through our whole path (each call one change); 4: the same with 2 MiB; 5: the bare OS calls
+    /// alone, mmap and munmap of 64 KiB anonymous memory outside the guest (each call one change);
+    /// 6: bare mprotect of 64 KiB outside the guest, read-only and back.
+    pub fn map_dose_kind() -> u64 {
+        get(MAP_DOSE_KIND)
+    }
+
     const EMPTY_VIEWS: usize = 274;
+    const MAP_DOSE: usize = 275;
+    const MAP_DOSE_KIND: usize = 276;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1614,6 +1636,8 @@ pub mod tune {
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
+        assert_eq!(ALL[MAP_DOSE].name, "map_dose");
+        assert_eq!(ALL[MAP_DOSE_KIND].name, "map_dose_kind");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");

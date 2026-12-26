@@ -523,3 +523,125 @@ mod tests {
         }
     }
 }
+
+/// `tune map_dose` (measurement): changes made and ns spent in them, by kind 1..6 (index 0 unused):
+/// [changes, ns].
+pub static MAP_DOSE: [[std::sync::atomic::AtomicU64; 2]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 7];
+
+/// Starts the `map_dose` side thread once (a frame replay alternating `map_dose` calls it).
+pub fn map_dose_start() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        if let Err(e) = std::thread::Builder::new().name("map-dose".into()).spawn(map_dose_loop) {
+            crate::warn!("map_dose: no side thread ({e})");
+        }
+    });
+}
+
+/// `map_dose`'s counts, one line (the replay logs it at its end).
+pub fn map_dose_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let kinds: Vec<String> = (1..7)
+        .filter(|&k| MAP_DOSE[k][0].load(Relaxed) > 0)
+        .map(|k| {
+            let (n, ns) = (MAP_DOSE[k][0].load(Relaxed), MAP_DOSE[k][1].load(Relaxed));
+            format!("kind {k}: {n} changes, {:.1} us each in the call", ns as f64 / n as f64 / 1000.0)
+        })
+        .collect();
+    format!("map_dose: {}", if kinds.is_empty() { "none made".to_string() } else { kinds.join("; ") })
+}
+
+/// The side thread: `map_dose` changes of kind `map_dose_kind` every 33.3 ms, evenly spread.
+fn map_dose_loop() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const REGION: u64 = 2 << 20;
+    let mut region = 0u64;
+    let mut held: Option<(u64, u64)> = None;
+    #[cfg(unix)]
+    let mut bare: Option<(*mut libc::c_void, bool)> = None;
+    let mut step = 0u64;
+    loop {
+        let n = crate::gpu::tune::map_dose();
+        let kind = crate::gpu::tune::map_dose_kind().clamp(1, 6) as usize;
+        // (Between doses, or the kind changed: what a change left behind goes back.)
+        if n == 0 || !matches!(kind, 3 | 4) {
+            if let Some((a, len)) = held.take() {
+                mem::lock_image_mapping_write(&[(a, len)]).unmap_range(a, a + len);
+            }
+        }
+        #[cfg(unix)]
+        if n == 0 || kind != 5 {
+            if let Some((p, true)) = bare {
+                // SAFETY: our own anonymous mapping of 64 KiB, mapped below.
+                unsafe { libc::munmap(p, 64 << 10) };
+                bare = None;
+            }
+        }
+        if n == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        if region == 0 && kind == 2 {
+            let mut a = 0u64;
+            if flexible(&mut a, REGION, 3, 0, "map_dose") != 0 {
+                crate::warn!("map_dose: no private region");
+                crate::gpu::tune::set("map_dose", 0);
+                continue;
+            }
+            region = a;
+        }
+        let t = std::time::Instant::now();
+        match kind {
+            1 => {
+                // (Under the memory table's lock, as every change bumps it.)
+                let _st = MEM.lock();
+                ::platform::guestmem::bump_generation(region.max(mem::GUEST_BASE), region.max(mem::GUEST_BASE) + PAGE);
+            }
+            2 => {
+                let prot = if step % 2 == 0 { 1 } else { 3 };
+                let _ = mem::lock_image_mapping_write(&[(region, REGION)]).protect(region, region + REGION, prot);
+            }
+            3 | 4 => {
+                let len = if kind == 3 { 64 << 10 } else { REGION };
+                match held.take() {
+                    Some((a, l)) => mem::lock_image_mapping_write(&[(a, l)]).unmap_range(a, a + l),
+                    None => {
+                        let mut a = 0u64;
+                        if flexible(&mut a, len, 3, 0, "map_dose") == 0 {
+                            held = Some((a, len));
+                        }
+                    }
+                }
+            }
+            #[cfg(unix)]
+            5 => match bare.take() {
+                // SAFETY: our own anonymous mapping, unmapped once.
+                Some((p, true)) => unsafe {
+                    libc::munmap(p, 64 << 10);
+                },
+                _ => {
+                    // SAFETY: a new private anonymous mapping outside the guest range (no hint).
+                    let p = unsafe { libc::mmap(std::ptr::null_mut(), 64 << 10, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+                    if p != libc::MAP_FAILED {
+                        bare = Some((p, true));
+                    }
+                }
+            },
+            #[cfg(unix)]
+            6 => {
+                static PAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                // SAFETY: one private anonymous mapping of 64 KiB, kept for the process's life.
+                let p = *PAGES.get_or_init(|| unsafe { libc::mmap(std::ptr::null_mut(), 64 << 10, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as usize });
+                let prot = if step % 2 == 0 { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
+                // SAFETY: our own mapping above.
+                unsafe { libc::mprotect(p as *mut libc::c_void, 64 << 10, prot) };
+            }
+            _ => {}
+        }
+        MAP_DOSE[kind][0].fetch_add(1, Relaxed);
+        MAP_DOSE[kind][1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        step += 1;
+        let period = std::time::Duration::from_nanos(33_333_333 / n);
+        std::thread::sleep(period.saturating_sub(t.elapsed()));
+    }
+}
