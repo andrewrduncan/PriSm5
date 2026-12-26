@@ -798,7 +798,10 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
                 let what = || format!("write of '{}' [{:#x}] from {:#x}", f.path, at + done as u64, data.as_ptr() as u64 + done as u64);
                 match crate::mem::kernel_io(&what, data.as_ptr() as u64 + done as u64, (data.len() - done) as u64, false, || file.seek_write(&data[done..], at + done as u64)) {
                     Ok(n) => done += n,
-                    Err(e) => return Err(io_errno(&e)),
+                    Err(e) => {
+                        crate::hle::libs::savedata::note_failed_write(&f.path);
+                        return Err(io_errno(&e));
+                    }
                 }
             }
             if off.is_none() {
@@ -1035,7 +1038,10 @@ pub fn ftruncate(fd: i32, len: u64) -> i32 {
     match &f.kind {
         Kind::File { file, writable: true } => match file.set_len(len) {
             Ok(()) => 0,
-            Err(e) => sce(io_errno(&e)),
+            Err(e) => {
+                crate::hle::libs::savedata::note_failed_write(&f.path);
+                sce(io_errno(&e))
+            }
         },
         _ => sce(EINVAL),
     }
@@ -1045,7 +1051,10 @@ pub fn truncate(path: &str, len: u64) -> i32 {
     match writable_target(path) {
         Ok(p) => match OpenOptions::new().write(true).open(&p).and_then(|f| f.set_len(len)) {
             Ok(()) => 0,
-            Err(e) => sce(io_errno(&e)),
+            Err(e) => {
+                crate::hle::libs::savedata::note_failed_write(path);
+                sce(io_errno(&e))
+            }
         },
         Err(e) => sce(e),
     }
