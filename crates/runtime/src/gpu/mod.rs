@@ -339,7 +339,7 @@ pub mod tune {
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "slot_pages", env: "DS_SLOT_PAGES", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
@@ -1009,6 +1009,18 @@ pub mod tune {
     const COPY_BLOCKS_MIB: usize = 258;
     const TITLE_ORDER: usize = 259;
     const SLOTS_READ: usize = 260;
+
+    /// What a slot no longer answers for once the card or the command processor wrote into it
+    /// (`resident::slots_written`): 0, the whole MiB, for the session; 1, the 4 KiB pages written
+    /// (a title's 8-byte labels lie between its constants and vertices: 397 writes took 969 MiB
+    /// out in one, and what it read there was copied by every batch); 2, as 0, the batch-start
+    /// copies 1 would spare counted ('slot pages:' on the status line). Pages are marked only in a
+    /// start begun with it above 0; live among 0, 1 and 2 there, without effect elsewhere.
+    #[inline]
+    pub fn slot_pages() -> u64 {
+        get(SLOT_PAGES)
+    }
+    const SLOT_PAGES: usize = 286;
     const SLOT_CHECK_ALL: usize = 261;
     const COST_BY_PROGRAM: usize = 262;
     const PICK_BASE: usize = 263;
@@ -1719,6 +1731,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[SLOT_PAGES].name, "slot_pages");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");

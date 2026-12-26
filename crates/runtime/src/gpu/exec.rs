@@ -24523,6 +24523,7 @@ impl Exec {
                 crate::info!("gpu[{}]: batch-start copy {base:#x}+{size:#x} ({}) for shaders {:#x} {:#x} (flip {}, batch command {})", self.name, if was_shared { "shared" } else { "this batch's" }, self.sync_readers[0], self.sync_readers[1], super::FRAMES.load(Ordering::Relaxed), self.batch_shaders.len());
             }
         }
+        super::resident::note_copied(base, size);
         PRE_COPIES.fetch_add(1, Ordering::Relaxed);
         PRE_BYTES.fetch_add(n, Ordering::Relaxed);
         self.ops[OP_PRE] += 1;

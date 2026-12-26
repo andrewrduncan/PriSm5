@@ -1866,6 +1866,18 @@ fn a_write_marks_the_mib_it_covers() {
     assert_eq!(mib_mask(cb, cb + (63 << 20), cb + SLOT_BYTES), 1 << 63);
 }
 
+#[test]
+fn a_write_marks_the_pages_it_touches() {
+    let cb = 5 * SLOT_BYTES;
+    let v = |a: u64, b: u64| page_words(cb, a, b).filter(|x| x.1 != 0).collect::<Vec<_>>();
+    assert_eq!(v(cb + 8, cb + 16), [(0, 1)]);
+    assert_eq!(v(cb + PAGE - 4, cb + PAGE + 4), [(0, 0b11)]);
+    assert_eq!(v(cb + 63 * PAGE, cb + 65 * PAGE), [(0, 1 << 63), (1, 1)]);
+    assert_eq!(v(cb + SLOT_BYTES - 1, cb + 2 * SLOT_BYTES), [(255, 1 << 63)]);
+    assert_eq!(v(cb - 100, cb + 64 * PAGE), [(0, u64::MAX)]);
+    assert_eq!(v(cb, cb + SLOT_BYTES).len(), 256);
+}
+
 /// Status part: thrown out by sized and by wide writes, and the MiB of the chunks thrown out by
 /// sized ones that sized writes covered (of 64 each).
 fn written_line() -> String {
@@ -1970,13 +1982,13 @@ fn slot_place(a: u64) -> Option<u64> {
 }
 
 /// Whether guest `a`'s chunk has a slot that may be read anew (given, not thrown out, not ended)
-/// and `a`'s MiB of it was never written (`OUT_MIB`).
+/// and `a`'s MiB of it, or its page (`tune slot_pages`), was never written (`mib_out`).
 #[inline]
 fn slot_live(a: u64) -> bool {
     SLOT_PLACE.load(Ordering::Relaxed) != u64::MAX
         && !SLOTS_ENDED.load(Ordering::Relaxed)
         && SLOT_OF.get((a >> SLOT_SHIFT) as usize).is_some_and(|k| matches!(k.load(Ordering::Acquire), k if k != 0 && k & SLOT_OUT == 0))
-        && OUT_MIB[(a >> SLOT_SHIFT) as usize].load(Ordering::SeqCst) >> ((a >> 20) & 63) & 1 == 0
+        && !mib_out(a, a + 1)
 }
 
 /// By guest chunk: its MiB anyone wrote (a write of known size, `slots_written`), 64 a word. Such
@@ -1991,11 +2003,100 @@ static MIB_OUT: AtomicU64 = AtomicU64::new(0);
 /// Writes whose MiB were all out already (test).
 static SKIPPED_MARKS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a MiB of guest [base, end) is marked out (it lies in at most two chunks).
+/// Whether a MiB of guest [base, end) is marked out (it lies in at most two chunks), with `tune
+/// slot_pages` 1 whether a page of it is.
 #[inline]
 fn mib_out(base: u64, end: u64) -> bool {
+    mibs_marked(base, end) && (super::tune::slot_pages() != 1 || pages_marked(base, end))
+}
+
+#[inline]
+fn mibs_marked(base: u64, end: u64) -> bool {
     let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
     (c0..=c1.min(c0 + 1)).any(|c| OUT_MIB.get(c).is_some_and(|w| w.load(Ordering::SeqCst) & mib_mask((c as u64) << SLOT_SHIFT, base, end) != 0))
+}
+
+/// A chunk's pages, 64 a word.
+type PageMarks = [AtomicU64; (SLOT_BYTES / PAGE / 64) as usize];
+/// By guest chunk: its pages written, below `OUT_MIB` (2 KiB a chunk written into). Marked before
+/// the MiB is: who finds a MiB marked finds the pages of that write here. A slot is only ever
+/// read, and filled from guest memory (`fe2`), so a page of it stands beside a written one as
+/// before: what the card writes is guest memory, never the slot.
+static OUT_PAGES: [std::sync::OnceLock<Box<PageMarks>>; GUEST_CHUNKS] = [const { std::sync::OnceLock::new() }; GUEST_CHUNKS];
+
+/// Whether pages are marked in this session (`tune slot_pages` above 0 at the first write).
+#[inline]
+fn marks_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || super::tune::slot_pages() != 0)
+}
+
+/// The words of a chunk's page marks that guest [base, end) covers, with their bits.
+fn page_words(cb: u64, base: u64, end: u64) -> impl Iterator<Item = (usize, u64)> {
+    let (a, b) = (base.max(cb) - cb, end.min(cb + SLOT_BYTES).saturating_sub(cb));
+    let (p0, p1) = (a / PAGE, b.div_ceil(PAGE).max(a / PAGE));
+    (p0 / 64..p1.div_ceil(64)).map(move |w| {
+        let (lo, hi) = (p0.max(w * 64) - w * 64, p1.min(w * 64 + 64) - w * 64);
+        (w as usize, if hi <= lo { 0 } else { u64::MAX >> (64 - (hi - lo)) << lo })
+    })
+}
+
+/// Whether a page of guest [base, end) was written; true as well where no pages were marked.
+fn pages_marked(base: u64, end: u64) -> bool {
+    if !marks_pages() {
+        return true;
+    }
+    let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
+    (c0..=c1.min(c0 + 1)).any(|c| {
+        let cb = (c as u64) << SLOT_SHIFT;
+        let out = OUT_MIB.get(c).map_or(0, |w| w.load(Ordering::SeqCst));
+        if out & mib_mask(cb, base, end) == 0 {
+            return false;
+        }
+        let Some(m) = OUT_PAGES[c].get() else { return true };
+        page_words(cb, base, end).any(|(w, bits)| m[w].load(Ordering::SeqCst) & bits != 0)
+    })
+}
+
+/// Whether every page of guest [base, end) in chunk `c` is marked (`unmarked_write`).
+fn all_pages_marked(c: usize, base: u64, end: u64) -> bool {
+    OUT_PAGES[c].get().is_some_and(|m| page_words((c as u64) << SLOT_SHIFT, base, end).all(|(w, bits)| m[w].load(Ordering::SeqCst) & bits == bits))
+}
+
+/// Marks the pages of guest [base, end) in chunk `c`: whether one of them was new.
+fn mark_pages(c: usize, base: u64, end: u64) -> bool {
+    let m = OUT_PAGES[c].get_or_init(|| Box::new([const { AtomicU64::new(0) }; (SLOT_BYTES / PAGE / 64) as usize]));
+    let mut new = false;
+    for (w, bits) in page_words((c as u64) << SLOT_SHIFT, base, end) {
+        if m[w].load(Ordering::SeqCst) & bits != bits {
+            new |= m[w].fetch_or(bits, Ordering::SeqCst) & bits != bits;
+        }
+    }
+    new
+}
+
+/// Batch-start copies by why the slot didn't answer (`tune slot_pages` above 0): a written MiB of
+/// it but no written page, a written page, neither; and their bytes.
+static COPIED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+
+/// A batch copies guest [base, base+size) of its own (`Exec::pre_copy`): counted.
+pub fn note_copied(base: u64, size: u64) {
+    if size == 0 || super::tune::slot_pages() == 0 || SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX {
+        return;
+    }
+    let end = base.saturating_add(size);
+    let k = if !mibs_marked(base, end) { 2 } else { pages_marked(base, end) as usize };
+    COPIED[k][0].fetch_add(1, Ordering::Relaxed);
+    COPIED[k][1].fetch_add(size, Ordering::Relaxed);
+}
+
+/// Status part: `COPIED`.
+fn copied_line() -> String {
+    if super::tune::slot_pages() == 0 {
+        return String::new();
+    }
+    let c = |k: usize| format!("{} ({} MiB)", COPIED[k][0].load(Ordering::Relaxed), COPIED[k][1].load(Ordering::Relaxed) >> 20);
+    format!("; slot pages: batch-start copies of ranges in a written MiB with no written page {}, with one {}, elsewhere {}; chunks with marks {}", c(0), c(1), c(2), OUT_PAGES.iter().filter(|p| p.get().is_some()).count())
 }
 
 /// The guest address at place `off`, which lies in a slot (None: not a slot's place).
@@ -2136,7 +2237,7 @@ pub fn unmarked_write(base: u64, len: u64, site: &std::panic::Location<'static>)
             continue;
         }
         let mask = mib_mask(cb, base, end);
-        if OUT_MIB[c].load(Ordering::Acquire) & mask == mask {
+        if OUT_MIB[c].load(Ordering::Acquire) & mask == mask && (super::tune::slot_pages() != 1 || all_pages_marked(c, base, end)) {
             continue;
         }
         UNMARKED.fetch_add(1, Ordering::Relaxed);
@@ -2229,8 +2330,10 @@ pub fn slots_written(base: u64, len: u64) {
             // looked at: a slot given meanwhile finds it (`slot_range` asks again after giving).)
             let mask = mib_mask(cb, base, end);
             // (All its MiB out already, the usual case at every written binding: nothing to mark,
-            // and nothing reads those MiB from the slot to invalidate.)
-            if OUT_MIB[c].load(Ordering::SeqCst) & mask == mask {
+            // and nothing reads those MiB from the slot to invalidate.
+            // With `slot_pages` the same asked of its pages, marked before the MiB.)
+            let new_pages = marks_pages() && mark_pages(c, base.max(cb), end.min(cb + SLOT_BYTES));
+            if !new_pages && OUT_MIB[c].load(Ordering::SeqCst) & mask == mask {
                 SKIPPED_MARKS.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -2243,10 +2346,10 @@ pub fn slots_written(base: u64, len: u64) {
                 }
             }
             let new = mask & !had;
-            if new != 0 {
+            if new != 0 || new_pages {
                 MIB_MARKS.fetch_add(1, Ordering::AcqRel);
                 let n = MIB_OUT.fetch_add(new.count_ones() as u64, Ordering::Relaxed);
-                if n < 64 && k & !SLOT_OUT != 0 {
+                if n < 64 && new != 0 && k & !SLOT_OUT != 0 {
                     crate::info!("resident: slot {} (guest chunk {cb:#x}): {} MiB out, written at {base:#x}+{len:#x}", (k & !SLOT_OUT) - 1, new.count_ones());
                 }
             }
@@ -2305,7 +2408,7 @@ pub fn slots_line() -> String {
         "    slots (chunk table, step 3): {} of {} given (made), placements answered from a slot {} (reused), chunks thrown out {}, ranges refused {} (no neighbours {}, no room {}, written while given {}; not counted there: a chunk thrown out {}, over more than two chunks {}, a MiB of it written {}), stale pages {} of {} compared{}{}\n",
         v[SL_MADE], SLOT_COUNT.load(Ordering::Relaxed), v[SL_REUSED], v[SL_OUT], v[SL_REFUSED],
         REFUSED_WHY[RF_NEIGHBOURS].load(Ordering::Relaxed), REFUSED_WHY[RF_ROOM].load(Ordering::Relaxed), REFUSED_WHY[RF_RACED].load(Ordering::Relaxed),
-        REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), REFUSED_WHY[RF_MIB].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED], written_line(),
+        REFUSED_WHY[RF_OUT].load(Ordering::Relaxed), REFUSED_WHY[RF_WIDE].load(Ordering::Relaxed), REFUSED_WHY[RF_MIB].load(Ordering::Relaxed), v[SL_STALE], v[SL_COMPARED], written_line() + &copied_line(),
         if SLOTS_ENDED.load(Ordering::Relaxed) { "; ENDED (a program stores where no binding lists)" } else if !super::tune::slots_read() { "; not read now (slots_read 0)" } else { "" }
     )
 }
@@ -2349,6 +2452,27 @@ fn slots_are_given_kept_and_thrown_out() {
     assert!(place_of(g + 0x1234) == Some(first + 0x1234) && !slot_range(g, PAGE) && !placed_live(g, PAGE));
     assert!(slot_range(g + (2 << 20), PAGE) && placed_live(g + (2 << 20), PAGE), "its other MiB stay");
     assert!(!slot_range(g + (1 << 20) - 0x100, 0x200), "a range reaching into the written MiB");
+    // By page (`tune slot_pages`): the written MiB's other pages are read again, the page itself
+    // and a range that reaches into it not; written then, a page goes as well, marked anew.
+    assert!(super::tune::set("slot_pages", 1));
+    assert!(!slot_range(g, PAGE) && !placed_live(g + 0xf00, 0x200) && !in_slot(g + 0x20));
+    assert!(slot_range(g + PAGE, PAGE) && placed_live(g + PAGE, 0x5000) && in_slot(g + PAGE));
+    let marks = MIB_MARKS.load(Ordering::Relaxed);
+    slots_written(g + 2 * PAGE - 4, 8);
+    assert_eq!(MIB_MARKS.load(Ordering::Relaxed), marks + 1);
+    assert!(!slot_range(g + PAGE, 16) && !slot_range(g + 2 * PAGE, 16) && slot_range(g + 3 * PAGE, (2 << 20) - 3 * PAGE));
+    // (Over both MiB, the second clean; and over a written one behind a clean one.)
+    slots_written(g + (5 << 20), 4);
+    assert!(!slot_range(g + (4 << 20), (1 << 20) + 4) && slot_range(g + (4 << 20), 1 << 20) && slot_range(g + (5 << 20) + PAGE, 2 << 20));
+    // (A write nobody marked, beside marked pages: found by page only.)
+    assert!(super::tune::set("slot_check_all", 1));
+    let un = UNMARKED.load(Ordering::Relaxed);
+    unmarked_write(g + 3 * PAGE, 8, std::panic::Location::caller());
+    unmarked_write(g + PAGE, 8, std::panic::Location::caller());
+    assert_eq!(UNMARKED.load(Ordering::Relaxed), un + 1);
+    assert!(super::tune::set("slot_check_all", 0));
+    assert!(super::tune::set("slot_pages", 0));
+    assert!(!slot_range(g + 3 * PAGE, PAGE) && !slot_range(g + (5 << 20) + PAGE, PAGE), "at 0 the whole MiB");
     // (Checking all: a write fe2 is told of over MiB not out is counted, one over MiB out not.)
     assert!(super::tune::set("slot_check_all", 1));
     let un = UNMARKED.load(Ordering::Relaxed);
