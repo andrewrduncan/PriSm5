@@ -737,6 +737,14 @@ pub mod tune {
         get(PAST_ANY) >= 2
     }
 
+    /// `past_any` 3: as 2, and a wait on a label this queue's own unfinished batch writes (its
+    /// drain: end of pipe = 1 after its earlier work) passes with the stretch ordered after that
+    /// batch (`Exec::depend_on`), when the value it writes passes.
+    #[inline]
+    pub fn past_drains() -> bool {
+        get(PAST_ANY) >= 3
+    }
+
     /// A stretch past a label wait keeps the values of what it read on the CPU (indirect
     /// arguments, V#s and tables, COPY_DATA sources, bindings; up to 64 KiB a read, label polls
     /// left out) and compares them at its settle (`Exec::held_cpu_changed`): another queue's CP

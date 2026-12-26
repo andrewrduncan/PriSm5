@@ -14068,6 +14068,14 @@ pub(super) fn commit_after(seq: u64) {
     COMMIT_AFTER.with(|c| c.set(seq));
 }
 
+/// The latest batch not complete yet whose GPU work or deferred CP write writes into [a, a + n)
+/// (any queue's; `Cp::held_wait`'s own drains, `tune past_any` 3).
+pub(super) fn unfinished_write_seq(a: u64, n: u64) -> Option<u64> {
+    let r = [(a, n)];
+    let done = done_seq();
+    INFLIGHT.latest(&r).into_iter().chain(CP_WRITES.latest(&r)).filter(|&s| s > done).max()
+}
+
 /// Whether GPU work not complete yet, or a deferred CP write, writes into [a, a + n) (any
 /// queue's; `Cp::past_wait_settle`'s label polls).
 pub(super) fn unfinished_write(a: u64, n: u64) -> bool {
