@@ -2520,6 +2520,33 @@ mod gate_tests {
     }
 
     #[test]
+    fn stencil_pick_assembles_and_its_index_math_takes_byte_0() {
+        crate::translate::tests::spirv_val(&super::stencil_pick()).unwrap();
+        // The kernel's arithmetic, as written there, against the reference: each output dword
+        // packs byte 0 of texels 4i..4i+3, for every texel size.
+        for stride in [1usize, 2, 4, 8] {
+            let texels: Vec<u8> = (0..64 * stride).map(|k| (k * 37 + 11) as u8).collect();
+            let words: Vec<u32> = texels.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let n = 64 / 4;
+            let out: Vec<u8> = (0..n as u32)
+                .flat_map(|i| {
+                    let mut o = 0u32;
+                    for k in 0..4u32 {
+                        let at = ((i << 2) + k) * stride as u32;
+                        let v = (words[(at >> 2) as usize] >> ((at & 3) * 8)) & 0xFF;
+                        o |= v << (8 * k);
+                    }
+                    o.to_le_bytes()
+                })
+                .collect();
+            assert_eq!(out, super::stencil_pick_reference(&texels, stride), "texel bytes {stride}");
+        }
+        // MW4's words: sample 0 of 0x00000080 and of 0x82828080 is 0x80.
+        let t = [0x80u8, 0, 0, 0, 0x80, 0x80, 0x82, 0x82];
+        assert_eq!(super::stencil_pick_reference(&t, 4), vec![0x80, 0x80]);
+    }
+
+    #[test]
     fn rows_to_image_assembles() {
         crate::translate::tests::spirv_val(&super::rows_to_image()).unwrap();
     }
@@ -2793,6 +2820,115 @@ fn build_depth16() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [DEPTH16_LOCAL_SIZE, 1, 1]);
     Ok(b.module().assemble())
+}
+
+/// Dwords of `stencil_pick`'s push constants.
+pub const STENCIL_PICK_PC_WORDS: u32 = 6;
+pub const STENCIL_PICK_LOCAL_SIZE: u32 = 64;
+
+/// Byte 0 of each texel of a colour view of a stencil plane, packed: the stencil of sample 0 of
+/// each pixel (an 8-bit stencil with n samples holds a pixel's samples in its n consecutive
+/// bytes: the view's texel of n bytes). Push constants: the texels' device address (low, high),
+/// the packed bytes' (low, high), output dwords, texel bytes (1, 2, 4 or 8). Invocation i writes
+/// output dword i: the bytes of texels 4i to 4i + 3.
+pub fn stencil_pick() -> Vec<u32> {
+    build_stencil_pick().expect("stencil pick kernel")
+}
+
+fn build_stencil_pick() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct([u32t; STENCIL_PICK_PC_WORDS as usize]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..STENCIL_PICK_PC_WORDS {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let c: Vec<Word> = (0..STENCIL_PICK_PC_WORDS).map(|v| b.constant_bit32(u32t, v)).collect();
+    let k32 = b.constant_bit64(u64t, 32);
+    let two64 = b.constant_bit64(u64t, 2);
+    let three = b.constant_bit32(u32t, 3);
+    let eight = b.constant_bit32(u32t, 8);
+    let byte = b.constant_bit32(u32t, 0xFF);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut w = [0; STENCIL_PICK_PC_WORDS as usize];
+    for (k, d) in w.iter_mut().enumerate() {
+        let p = b.access_chain(p_pcu, None, pcv, [c[k]])?;
+        *d = b.load(u32t, None, p, None, [])?;
+    }
+    let id = b.load(v3, None, gid, None, [])?;
+    let i = b.composite_extract(u32t, None, id, [0])?;
+    let (work, end) = (b.id(), b.id());
+    let inside = b.u_less_than(bool_, None, i, w[4])?;
+    b.selection_merge(end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, work, end, [])?;
+    b.begin_block(Some(work))?;
+    let join = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let (lo, hi) = (b.u_convert(u64t, None, lo)?, b.u_convert(u64t, None, hi)?);
+        let hi = b.shift_left_logical(u64t, None, hi, k32)?;
+        b.bitwise_or(u64t, None, lo, hi)
+    };
+    let src = join(&mut b, w[0], w[1])?;
+    let dst = join(&mut b, w[2], w[3])?;
+    let stride = w[5];
+    let mut out = c[0];
+    for k in 0..4u32 {
+        // (Texel 4i + k's first byte: byte (4i + k) * stride of the texels.)
+        let kk = b.constant_bit32(u32t, k);
+        let four_i = b.shift_left_logical(u32t, None, i, c[2])?;
+        let t = b.i_add(u32t, None, four_i, kk)?;
+        let at = b.i_mul(u32t, None, t, stride)?;
+        let word_i = b.shift_right_logical(u32t, None, at, c[2])?;
+        let sub = b.bitwise_and(u32t, None, at, three)?;
+        let sh = b.i_mul(u32t, None, sub, eight)?;
+        let o = b.u_convert(u64t, None, word_i)?;
+        let o = b.shift_left_logical(u64t, None, o, two64)?;
+        let a = b.i_add(u64t, None, src, o)?;
+        let ptr = b.convert_u_to_ptr(p_dev, None, a)?;
+        let v = b.load(u32t, None, ptr, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let v = b.shift_right_logical(u32t, None, v, sh)?;
+        let v = b.bitwise_and(u32t, None, v, byte)?;
+        let osh = b.constant_bit32(u32t, 8 * k);
+        let v = b.shift_left_logical(u32t, None, v, osh)?;
+        out = b.bitwise_or(u32t, None, out, v)?;
+    }
+    let i64 = b.u_convert(u64t, None, i)?;
+    let o = b.shift_left_logical(u64t, None, i64, two64)?;
+    let a = b.i_add(u64t, None, dst, o)?;
+    let ptr = b.convert_u_to_ptr(p_dev, None, a)?;
+    b.store(ptr, out, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(end)?;
+    b.begin_block(Some(end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [STENCIL_PICK_LOCAL_SIZE, 1, 1]);
+    Ok(b.module().assemble())
+}
+
+/// What `stencil_pick` writes for `texels` (texel bytes `stride`), on the CPU: the reference its
+/// tests and the card test compare with.
+pub fn stencil_pick_reference(texels: &[u8], stride: usize) -> Vec<u8> {
+    texels.chunks_exact(stride.max(1)).map(|t| t[0]).collect()
 }
 
 /// Conditions one `clear_gate` decides (`clear_gate`).
