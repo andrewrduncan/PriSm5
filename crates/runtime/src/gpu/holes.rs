@@ -267,14 +267,39 @@ pub fn open_store(dir: &std::path::Path) {
         return;
     }
     let path = dir.join("holes.txt");
-    let m = std::fs::read_to_string(&path).map(|t| parse_store(&t)).unwrap_or_default();
+    let (m, from) = match std::fs::read_to_string(&path) {
+        Ok(t) => (parse_store(&t), None),
+        // (A new translator version's store: the bits of the newest older one.)
+        Err(_) => carried(dir).map_or((HashMap::new(), None), |(m, p)| (m, Some(p))),
+    };
     if !m.is_empty() {
-        crate::info!("gpu: hole bits of earlier starts: {} programs, {} buffers ({})", m.len(), m.values().map(|b| b.count_ones()).sum::<u32>(), path.display());
+        let from = from.as_ref().map_or(String::new(), |p| format!(", carried over from {}", p.display()));
+        crate::info!("gpu: hole bits of earlier starts: {} programs, {} buffers ({}{from})", m.len(), m.values().map(|b| b.count_ones()).sum::<u32>(), path.display());
     }
     let _ = STORED.set(m.clone());
-    if STORE.set((path, Mutex::new((m, false)), parking_lot::Condvar::new())).is_ok() {
+    // (Carried bits are written to this version's file at once.)
+    let carried_over = from.is_some() && !m.is_empty();
+    if STORE.set((path, Mutex::new((m, carried_over)), parking_lot::Condvar::new())).is_ok() {
         let _ = std::thread::Builder::new().name("holes-store".into()).spawn(store_writer);
     }
+}
+
+/// The bits of the newest `holes.txt` among the other translator versions' stores beside `dir`
+/// (an update's new store starts empty, and the precompiler would make the masks without them).
+/// A plan key names the code, its user-data layout and plan mode, so a key the new version
+/// still meets is the same program; where the new analysis numbers its resources otherwise,
+/// `shaders::stored_holes_bits` keeps only bits on read-only buffers of the plan (such a bit
+/// costs page-table reads, never a wrong value).
+fn carried(dir: &std::path::Path) -> Option<(HashMap<u64, u64>, std::path::PathBuf)> {
+    let newest = std::fs::read_dir(dir.parent()?)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("holes.txt"))
+        .filter(|p| p.parent() != Some(dir))
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .max()?;
+    let m = parse_store(&std::fs::read_to_string(&newest.1).ok()?);
+    (!m.is_empty()).then_some((m, newest.1))
 }
 
 /// Writes the file whenever bits were added: a new file renamed over the old one, off the
@@ -338,6 +363,29 @@ pub fn line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new version's store, without a file, takes the newest older version's bits; its own
+    /// file, once there, is what it takes.
+    #[test]
+    fn a_new_translator_version_takes_the_newest_older_versions_hole_bits() {
+        let base = std::env::temp_dir().join(format!("prism5-holes-carry-{}", std::process::id()));
+        let (old, older, new) = (base.join("aaaa"), base.join("bbbb"), base.join("cccc"));
+        for d in [&old, &older, &new] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let one = |k: u64, b: u64| encode_store(&HashMap::from([(k, b)]));
+        std::fs::write(older.join("holes.txt"), one(1, 0b1)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(old.join("holes.txt"), one(2, 0b11)).unwrap();
+        let (m, from) = carried(&new).expect("bits carried over");
+        assert_eq!((m, from), (HashMap::from([(2, 0b11)]), old.join("holes.txt")), "the newest file");
+        std::fs::write(new.join("holes.txt"), one(3, 0b100)).unwrap();
+        assert_eq!(carried(&new).map(|c| c.1), Some(old.join("holes.txt")), "its own file is never carried from");
+        std::fs::write(old.join("holes.txt"), "torn").unwrap();
+        std::fs::remove_file(older.join("holes.txt")).unwrap();
+        assert!(carried(&new).is_none(), "a torn newest file carries nothing");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     /// The file: what was written is read back; torn, old or foreign text is none, never an
     /// error. Two starts that meet the holes in opposite order leave the same file, so the next
