@@ -15,7 +15,7 @@
 use crate::app::{App, Screen, ACCENT, DIM, WHITE};
 use crate::menu::{Page, Row};
 use crate::update::{self as up, Build, Channel, Offer, Staged, Target};
-use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, Sense};
+use eframe::egui::{self, pos2, vec2, FontId, Rect, Sense};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -361,7 +361,7 @@ impl App {
         let w = t.size().x.max(l.size().x) + 56.0 * s;
         let h = t.size().y + l.size().y + 36.0 * s;
         let box_ = Rect::from_min_size(pos2(r.left() + 90.0 * s, r.bottom() - 100.0 * s - h), vec2(w, h));
-        p.rect_filled(box_, 14.0 * s, Color32::from_rgba_unmultiplied(22, 26, 34, 235));
+        p.rect_filled(box_, 14.0 * s, crate::app::rgba(dsconfig::theme::BACK, 235));
         p.rect_filled(Rect::from_min_size(box_.min, vec2(6.0 * s, h)), 3.0 * s, ACCENT);
         let th = t.size().y;
         p.galley(box_.min + vec2(28.0, 14.0) * s, t, WHITE);

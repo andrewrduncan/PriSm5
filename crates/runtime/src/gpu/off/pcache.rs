@@ -66,6 +66,11 @@ pub fn reuse_report() -> serde_json::Value {
 pub fn made_mix() -> (u64, u64) {
     (0, 0)
 }
+/// (Metal's pipelines are not made here: none.)
+pub fn compiling() -> u64 {
+    0
+}
+
 pub fn status() -> String {
     crate::gpu::hal::metal::store::status()
 }

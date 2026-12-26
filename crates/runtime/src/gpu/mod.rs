@@ -330,8 +330,8 @@ pub mod tune {
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_275", env: "DS_RESERVED_275", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_276", env: "DS_RESERVED_276", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_277", env: "DS_RESERVED_277", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_278", env: "DS_RESERVED_278", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ngs2_user_fx", env: "DS_NGS2_USER_FX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "ngs2_ramp", env: "DS_NGS2_RAMP", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
@@ -1088,6 +1088,25 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// NGS2 submixers' UserFx (param 0x20000004): the title's own handler is called on the bus
+    /// each grain after its inputs are mixed (`hle::libs::ngs2_mix`). 0: not called (the
+    /// handler set is kept, as before it was handled). Live: from the next grain.
+    #[inline]
+    pub fn ngs2_user_fx() -> bool {
+        get(NGS2_USER_FX) != 0
+    }
+
+    const NGS2_USER_FX: usize = 277;
+
+    /// NGS2: a port's volume change goes from the old volume to the new one across the grain
+    /// (`hle::libs::ngs2_mix`). 0: it jumps at the grain's start, as before. Live.
+    #[inline]
+    pub fn ngs2_ramp() -> bool {
+        get(NGS2_RAMP) != 0
+    }
+
+    const NGS2_RAMP: usize = 278;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1719,6 +1738,8 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");
+        assert_eq!(ALL[NGS2_RAMP].name, "ngs2_ramp");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");

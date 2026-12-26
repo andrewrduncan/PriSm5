@@ -6198,6 +6198,13 @@ static ASYNC_QUEUED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_FAILED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static ASYNC_WORKERS: AtomicU64 = AtomicU64::new(0);
 pub static ASYNC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The particle programs' background compiles for the shader progress (`crate::shaderprog`):
+/// (jobs queued, pipelines made or failed, dispatches left out meanwhile).
+pub fn async_particles_work() -> (usize, u64, u64) {
+    let s = |i: usize| ASYNC_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    (ASYNC_JOBS.lock().len(), s(1) + s(3), s(0))
+}
+
 /// The error of a dispatch left out while its pipeline compiles.
 pub(super) const ASYNC_PENDING: &str = "a program's pipeline compiles in the background (its dispatches are left out until then)";
 

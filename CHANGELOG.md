@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.2.2
+
+NBA 2K27 has sound, a repaired arena and a much better frame rate. Games also make better use of video memory.
+
+### Updating
+
+Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
+saves stay where they are.
+
+**The first start of each game after this update is slow.** PriSm5 has to prepare the game's shaders again. On Windows
+the picture can stand still for a minute or two at a time, most of all in NBA 2K27, while the sound goes on. Let it
+finish: what it has prepared is kept for the next start.
+
+### New games that start
+
+- Gran Turismo 7 now reaches its title screen, Marvel's Spider-Man 2 its first setup menu and SILENT HILL: The Short
+  Message its opening notice. None of them is ready to play yet.
+
+### NBA 2K27
+
+- Has sound: music, commentary and the crowd ([#57](https://github.com/andrewrduncan/PriSm5/issues/57)).
+- The glass of the club boxes is clear instead of green and garbled ([#50](https://github.com/andrewrduncan/PriSm5/issues/50)).
+- The scoreboard and the boards along the court show their pictures ([#58](https://github.com/andrewrduncan/PriSm5/issues/58)).
+- Runs at around 30 frames per second in play on a Radeon RX 9070 XT, with drops below that. Close-ups and cutscenes are
+  slower ([#21](https://github.com/andrewrduncan/PriSm5/issues/21)).
+
+### Every game
+
+- A small box in the corner shows when PriSm5 is preparing shaders and how far along it is, also while the picture waits
+  for one. **Shader progress** in the settings turns it off.
+- Later starts no longer prepare again what an earlier start had already prepared. In NBA 2K27 on Windows this could stop
+  the picture for minutes in every start.
+- Uses video memory better. Astro Bot sometimes ran at half its speed because of this: in those starts it went from
+  about 18 to 36 frames per second on a Radeon RX 9070 XT.
+- Linux: about 700 MB more video memory for images on a 16 GB card.
+- Linux with a recent kernel and 20 GB of memory or more: data written by the graphics card could be lost.
+- A save that is interrupted while it is written no longer damages the old one.
+- HDR: peak, full-screen and black level can be set under **Settings**, and there is a calibration screen in the in-game
+  panel.
+
+### Known issues
+
+- NBA 2K27 can look paler on an HDR TV than on a PS5 ([#54](https://github.com/andrewrduncan/PriSm5/issues/54)), and the hair of some players sparkles
+  ([#51](https://github.com/andrewrduncan/PriSm5/issues/51)).
+- Marvel's Wolverine is still slow ([#22](https://github.com/andrewrduncan/PriSm5/issues/22)).
+- With 8 GB of video memory Galactic Racer is slow, about 14 frames per second in our test
+  ([#24](https://github.com/andrewrduncan/PriSm5/issues/24)).
+- Windows: a red flash can appear in Galactic Racer's opening flight ([#27](https://github.com/andrewrduncan/PriSm5/issues/27)).
+- Ratchet & Clank: the character can fall through some floors ([#23](https://github.com/andrewrduncan/PriSm5/issues/23)).
+- Madden NFL 27 can close while a match loads. It is rare; start the match again ([#37](https://github.com/andrewrduncan/PriSm5/issues/37)).
+- All known issues, sorted by game, are in the [issue list](https://github.com/andrewrduncan/PriSm5/issues).
+
 ## 0.2.1
 
 This version mainly fixes Madden NFL 27.

@@ -152,12 +152,24 @@ fn ensure_workers() {
     }
 }
 
+/// Jobs finished by the workers (`work`).
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+/// Jobs being run by the workers now.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// The workers' work for the shader progress (`crate::shaderprog`): (jobs queued, jobs being
+/// run, jobs finished).
+pub fn work() -> (usize, usize, u64) {
+    (POOL.jobs.lock().len(), RUNNING.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed))
+}
+
 fn worker() {
     loop {
         let job = {
             let mut q = POOL.jobs.lock();
             loop {
                 if let Some(s) = q.pop_front() {
+                    RUNNING.fetch_add(1, Ordering::Relaxed);
                     break s;
                 }
                 POOL.cv.wait(&mut q);
@@ -173,6 +185,8 @@ fn worker() {
             Job::Batched(slot) => run_batched(&slot),
             Job::Draw(d) => run_draw(&d.0, d.1.as_deref(), &d.2),
         }));
+        FINISHED.fetch_add(1, Ordering::Relaxed);
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

@@ -3,6 +3,7 @@
 //! screen shown while a game runs. Drawn at any size from a 1920x1080 layout (`s`: the window's
 //! height over 1080).
 
+use dsconfig::theme;
 use crate::config::Config;
 use crate::library::{self, Entry};
 use crate::pad::{self, Action};
@@ -19,9 +20,19 @@ use std::time::{Duration, Instant};
 
 /// How long a background takes to fade into the next.
 const FADE: f32 = 0.35;
-pub(crate) const WHITE: Color32 = Color32::WHITE;
-pub(crate) const DIM: Color32 = Color32::from_rgb(170, 176, 190);
-pub(crate) const ACCENT: Color32 = Color32::from_rgb(0, 112, 209);
+pub(crate) const WHITE: Color32 = rgb(theme::INK);
+pub(crate) const DIM: Color32 = rgb(theme::MUTED);
+pub(crate) const ACCENT: Color32 = rgb(theme::ACCENT);
+
+/// A colour of the look (`dsconfig::theme`) as egui's.
+pub(crate) const fn rgb(c: theme::Rgb) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// A colour of the look, `a` opaque.
+pub(crate) fn rgba(c: theme::Rgb, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], a)
+}
 
 pub(crate) struct Game {
     pub(crate) e: Entry,
@@ -954,7 +965,7 @@ impl App {
             if at.elapsed() < Duration::from_secs(8) {
                 let g = p.layout(t.clone(), FontId::proportional(22.0 * s), WHITE, r.width() * 0.6);
                 let box_ = Rect::from_center_size(pos2(r.center().x, r.bottom() - 150.0 * s), g.size() + vec2(48.0, 28.0) * s);
-                p.rect_filled(box_, 12.0 * s, Color32::from_rgba_unmultiplied(30, 34, 44, 240));
+                p.rect_filled(box_, 12.0 * s, rgba(theme::BACK, 240));
                 p.galley(box_.min + vec2(24.0, 14.0) * s, g, WHITE);
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
             } else {
@@ -1147,7 +1158,7 @@ impl App {
         p.text(pos2(x, y), Align2::LEFT_TOP, meta.join("   ·   "), FontId::proportional(24.0 * s), DIM);
         y += 70.0 * s;
         if let Some(prob) = &g.e.problem {
-            let gl = p.layout(prob.clone(), FontId::proportional(22.0 * s), Color32::from_rgb(255, 170, 150), 1000.0 * s);
+            let gl = p.layout(prob.clone(), FontId::proportional(22.0 * s), rgb(theme::PROBLEM), 1000.0 * s);
             p.galley(pos2(x, y), gl, WHITE);
             return;
         }
@@ -1270,7 +1281,7 @@ impl App {
         let rows_h: f32 = heights[top..top + shown].iter().sum();
         let h = head + rows_h + 30.0 * s;
         let card = Rect::from_center_size(r.center(), vec2(w, h));
-        p.rect_filled(card, 18.0 * s, Color32::from_rgb(22, 26, 34));
+        p.rect_filled(card, theme::CARD_RADIUS * s, rgb(theme::BACK));
         p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, &page.title, FontId::proportional(34.0 * s), WHITE);
         let mut y = card.top() + 96.0 * s;
         if let Some(g) = note_g {
@@ -1362,7 +1373,7 @@ pub(crate) fn progress_card(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, s: f3
     p.rect_filled(r, 0.0, Color32::from_black_alpha(150));
     let (w, h) = (1000.0 * s, 330.0 * s);
     let card = Rect::from_center_size(r.center(), vec2(w, h));
-    p.rect_filled(card, 18.0 * s, Color32::from_rgb(22, 26, 34));
+    p.rect_filled(card, theme::CARD_RADIUS * s, rgb(theme::BACK));
     p.text(card.min + vec2(40.0, 52.0) * s, Align2::LEFT_CENTER, title, FontId::proportional(34.0 * s), WHITE);
     p.text(card.min + vec2(40.0, 112.0) * s, Align2::LEFT_CENTER, what, FontId::proportional(24.0 * s), DIM);
     let frac = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
