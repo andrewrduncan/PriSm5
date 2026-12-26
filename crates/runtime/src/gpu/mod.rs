@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 284] = [
+    static ALL: [Tunable; 285] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -337,6 +337,7 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stencil_pass", env: "DS_STENCIL_PASS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1009,6 +1010,15 @@ pub mod tune {
     }
 
     const STENCIL_FEED: usize = 283;
+    const STENCIL_PASS: usize = 284;
+
+    /// Diagnosis only, never a fix: draws whose front stencil compare is EQUAL draw with the
+    /// stencil test off (`stencil_pass` 1): whether a stencil mask is what keeps a pass black.
+    /// Live; default 0.
+    #[inline]
+    pub fn stencil_pass() -> bool {
+        get(STENCIL_PASS) != 0
+    }
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1635,6 +1645,7 @@ pub mod tune {
         assert_eq!(ALL[LEAN_WAYS].name, "lean_ways");
         assert_eq!(ALL[TEX_CENSUS].name, "tex_census");
         assert_eq!(ALL[TEX_HELPERS].name, "tex_helpers");
+        assert_eq!(ALL[STENCIL_PASS].name, "stencil_pass");
         assert_eq!(ALL[FIRST_TEX].name, "first_tex");
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
