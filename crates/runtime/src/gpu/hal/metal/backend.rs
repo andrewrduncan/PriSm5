@@ -725,6 +725,10 @@ impl Backend for Metal {
     fn set_purgeable(image: Image, volatile: bool) -> Option<bool> {
         // SAFETY: the core keeps the image alive while it changes its state.
         let tex = unsafe { IMAGES.object(image.0) }?;
+        // (Not while its first clear is to come: that needs it resident.)
+        if volatile && gpu::zeroing_pending(tex) {
+            return None;
+        }
         // (Out of the residency set while volatile: a resource the set keeps resident is not one
         // the OS can take back. Back in before it is used again: the set is committed before
         // the next command buffers.)
@@ -753,7 +757,7 @@ impl Backend for Metal {
             if block.is_some() {
                 gpu::forget_zeroing(&tex);
             }
-            resident_remove(ProtocolObject::from_retained(tex));
+            gpu::remove_after_zeroing(tex);
         }
         if let Some(block) = block {
             gpu::sparse_free_block(block);

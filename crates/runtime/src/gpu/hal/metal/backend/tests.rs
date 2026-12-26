@@ -361,6 +361,9 @@ fn images_and_views() {
         let bad = view(case.image.format, ViewDim::D2, Aspects::COLOR, (case.image.levels, 1), (0, 1), ViewUsage::Sampled, RGBA);
         assert!(Metal::create_view(image, &bad).is_err());
         Metal::destroy_image(image, mem);
+        // (Another test's submission may have its first clear in flight: it leaves after that.)
+        cleared(&tex);
+        flush_new_images();
         assert!(!resident(tex.as_ref()));
         assert!(Metal::create_view(image, &case.views[0].0).is_err(), "view of a destroyed image");
     }
@@ -658,6 +661,50 @@ kernel void k(device uint* g [[buffer(0)]], uint li [[thread_index_in_threadgrou
     flush_new_images();
 }
 
+/// Commits the clears of new images and waits for `tex`'s.
+fn cleared(tex: &ProtocolObject<dyn MTLTexture>) {
+    flush_new_images();
+    let t0 = std::time::Instant::now();
+    while gpu::zeroing_pending(tex) {
+        assert!(t0.elapsed().as_secs() < 10, "the clear did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// An image destroyed before its first clear is done: a clear not committed yet is dropped, one
+/// in flight keeps the texture in the residency set until the GPU is done with it. (A clear of a
+/// texture outside the set faults, and other command buffers' results went missing with it.)
+#[test]
+fn an_image_destroyed_young_is_not_cleared_outside_the_residency_set() {
+    let new = || {
+        let (image, mem, _) = Metal::create_image(&img(Format::R8G8B8A8_UNORM, ImageDim::D2, 256, 256, 1, 1, ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST, false, false), false).unwrap_or_else(|e| panic!("{e}"));
+        (image, mem, alloc_of_image(image))
+    };
+    use crate::gpu::hal::GpuBackend as _;
+    // The queue held by a wait for the host (nothing asserted until it is let go): no clear committed after it runs.
+    let host = Metal::create_timeline(0).unwrap();
+    Metal::submit(crate::gpu::hal::Queue::Main, &[], &[(host, 1, crate::gpu::hal::Wait::All)], &[], None).unwrap();
+    let (image, mem, tex) = new();
+    flush_new_images();
+    let in_flight = gpu::zeroing_pending(&tex);
+    Metal::destroy_image(image, mem);
+    let held = resident(tex.as_ref());
+    // (Never committed: gone at once. Another test may commit it first: then as the one above.)
+    let (image, mem, young) = new();
+    Metal::destroy_image(image, mem);
+    let gone = !gpu::zeroing_pending(&young) || resident(young.as_ref());
+    Metal::signal_timeline(host, 1).unwrap();
+    assert!(in_flight, "its clear was committed and waits");
+    assert!(held, "resident while its clear is in flight");
+    assert!(gone, "no clear to come outside the set");
+    for t in [&tex, &young] {
+        cleared(t);
+        flush_new_images();
+        assert!(!resident(t.as_ref()), "left the set once cleared");
+    }
+    Metal::destroy_timeline(host);
+}
+
 /// `set_purgeable` (DS_PURGEABLE's parked textures): volatile takes the texture out of the
 /// residency set and `purged` reads its state without changing it; kept again it is back in the
 /// set, and reports its memory kept (nothing pressed the OS in between).
@@ -666,6 +713,9 @@ fn purgeable_round_trip() {
     let (image, mem, _) = Metal::create_image(&img(Format::R8G8B8A8_UNORM, ImageDim::D2, 256, 256, 4, 1, ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST, false, false), false).unwrap_or_else(|e| panic!("{e}"));
     let tex = alloc_of_image(image);
     assert!(resident(tex.as_ref()), "a new image is resident");
+    // (Its first clear needs it in the set: not volatile before that is done.)
+    assert_eq!(Metal::set_purgeable(image, true), None, "refused while its clear is to come");
+    cleared(&tex);
     assert!(Metal::set_purgeable(image, true).is_some());
     assert!(!resident(tex.as_ref()), "a volatile image leaves the residency set");
     assert_eq!(Metal::purged(image), Some(false));
