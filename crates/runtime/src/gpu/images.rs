@@ -20128,7 +20128,10 @@ impl Images {
         self.meta_now.remove(k);
         #[cfg(target_os = "linux")]
         self.dcc_extents.retain(|&(_, owner), _| owner != *k);
-        if img.gpu_written && !self.by_base.get(&k.base).is_some_and(|ks| ks.iter().any(|x| self.map.get(x).is_some_and(|i| i.gpu_written))) {
+        // (A depth image's stencil plane there still, its reads found by the base: a bloom target of
+        // 15x8 placed at one for a while, then dropped, left Resident Evil Requiem's skin and cloth
+        // white, their class read from the guest's stale bytes.)
+        if img.gpu_written && !self.stencil_of.contains_key(&k.base) && !self.by_base.get(&k.base).is_some_and(|ks| ks.iter().any(|x| self.map.get(x).is_some_and(|i| i.gpu_written))) {
             self.gpu_bases.remove(&k.base);
         }
         if let Some(id) = img.source {
@@ -24245,6 +24248,37 @@ mod refresh_completion_tests {
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
             all: false, cause: 3, remap: None, wait, first: false, keep: vec![], large: false };
         (im, job)
+    }
+
+    /// A small colour target placed for a while where a depth image's stencil plane lies: dropped, it
+    /// leaves reads of the plane to the depth image, not to a texture of the guest's stale bytes.
+    #[test]
+    fn a_dropped_target_leaves_the_stencil_plane_under_it() {
+        const DEPTH: u64 = 0x20_02f6_0000;
+        const PLANE: u64 = 0x20_018f_0000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 1920, height: 1080, layers: 1, levels: 1, ty3d: false, cube: false };
+        let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
+        let small = ImageKey { base: PLANE, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 15, height: 8, ..depth };
+        for (key, gpu_written) in [(depth, true), (view, false), (small, true)] {
+            im.map.insert(key, Image {
+                key, image: hal::Image::default(), views: Default::default(), gpu_written, source: None,
+                hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
+                gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+            });
+            im.by_base.entry(key.base).or_default().push(key);
+            if gpu_written {
+                im.gpu_bases.insert(key.base);
+            }
+        }
+        im.stencil_of.insert(PLANE, depth);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        im.drop_image(&small).unwrap();
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        // The depth image gone too: the texture.
+        im.drop_image(&depth).unwrap();
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
     }
 
     /// A fog volume an engine zeroes each frame with a compute fill of its memory (160x90x64 texels
