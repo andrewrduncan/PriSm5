@@ -32607,7 +32607,7 @@ impl Exec {
             note_block_pass(&self.name, p.addr, *base, *bytes, element.clone());
         }
         // (Held to the end of this command: what it notes as written are the pass's own writes.)
-        let _again = block_pass.as_ref().filter(|_| super::tune::block_pass_again() != 0).map(|(b, n, e)| super::repass::pass(*b, *n, e));
+        let mut again = block_pass.as_ref().filter(|_| super::tune::block_pass_again() != 0).map(|(b, n, e)| super::repass::pass(*b, *n, e));
         if let Some(why) = verify::fill_refused(&p) {
             // Once per program and reason: a fill kernel whose value is not taken (so its
             // writes reload what they cover).
@@ -32856,6 +32856,8 @@ impl Exec {
         if let Some((base, bytes, element)) = &block_pass {
             self.single_clear_pass(*base, *bytes, element);
         }
+        // (The stores alone; what they are noted for above and below stays.)
+        let bytes_stand = again.as_ref().is_some_and(|a| a.skips(self.held || self.deferred, plain && !p.tr.out.batched && bound.shadows.is_empty() && bound.linear_stores.is_empty()));
         lap.mark(9);
         if let Some(set) = set {
             self.write_set(set, std::slice::from_ref(&bound));
@@ -33381,10 +33383,14 @@ impl Exec {
                 hal::Cmd::raw(cmd).dispatch_indirect(buffer, offset);
             } else if start != [0, 0, 0] {
                 hal::Cmd::raw(cmd).dispatch_base(start[0], start[1], start[2], groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2]));
-            } else {
+            } else if !bytes_stand {
                 hal::Cmd::raw(cmd).dispatch(groups[0], groups[1], groups[2]);
             }
         }
+        }
+        // (Not for a chunk recorded ahead of its turn: it may be dropped, its stores with it.)
+        if let Some(a) = again.as_mut().filter(|_| !self.held && !self.deferred) {
+            a.done();
         }
         // Frame generation's inputs and the chosen upscaler after the title's TAA (`gpu::upscale`,
         // `gpu::upmerge`).

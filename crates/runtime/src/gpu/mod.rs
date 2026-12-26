@@ -1028,8 +1028,9 @@ pub mod tune {
     }
     const SLOT_PAGES: usize = 286;
 
-    /// 2: a single-colour clear's pass given again over memory nobody wrote since is counted
-    /// (`repass`, 'clear passes given again' on the status line). Live. Nothing is left out yet.
+    /// A single-colour clear's pass given again over memory nobody wrote since (`repass`, 'clear
+    /// passes given again' on the status line). 1: its stores are left out. 2: counted. 3: counted,
+    /// and a sample of the range compared with the colour (a test). Live.
     #[inline]
     pub fn block_pass_again() -> u64 {
         get(BLOCK_PASS_AGAIN)
