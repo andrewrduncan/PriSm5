@@ -833,6 +833,9 @@ pub struct Plan {
     /// Images only read that this run left unresolved, each with its line in `errors`
     /// (`heap_images`, once every run was tried).
     pub unresolved_images: Vec<(usize, String)>,
+    /// Images bound null for `set_unresolved_null` (`heap_images`): its translation is never kept
+    /// in or taken from the translation store, whose key does not hold the switch.
+    pub nulled_images: usize,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
     pub notes: Vec<String>,
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
@@ -2320,6 +2323,7 @@ fn heap_images(plan: &mut Plan) {
                 let r = &mut plan.resources[i];
                 plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, bound null (`DS_UNRESOLVED_NULL`) ({:?})", r.kind, r.dwords));
                 (r.kind, r.table, r.dwords) = (ResKind::Image, None, vec![Prov::Const(0); 8]);
+                plan.nulled_images += 1;
                 UNRESOLVED_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -4363,6 +4367,7 @@ mod tests {
         unresolved_null_here(false);
         assert!(null.errors.is_empty(), "{:?}", null.errors);
         assert!(zero(&null) > zero(&refused), "{} {}", zero(&null), zero(&refused));
+        assert_eq!((null.nulled_images, refused.nulled_images, heap.nulled_images), (zero(&null) - zero(&refused), 0, 0));
         assert!(!null.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
         assert!(heap.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
     }

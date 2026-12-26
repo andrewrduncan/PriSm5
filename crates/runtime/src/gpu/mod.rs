@@ -5289,6 +5289,10 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&segreserve::line());
     s.push_str(&still::line());
     let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
+    let nulled = rdna::analysis::UNRESOLVED_NULLED.load(Ordering::Relaxed);
+    if nulled != 0 {
+        s.push_str(&format!("    unresolved read-only images bound null (`DS_UNRESOLVED_NULL`): {nulled} (one per image of each plan made)\n"));
+    }
     let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));
     if open != [0; 2] {
         s.push_str(&format!("    buffers whose length the GPU reads, written: {} counted up to their length, {} as bound (GPU work still writing the length) (`tune open_lengths`)\n", open[0], open[1]));

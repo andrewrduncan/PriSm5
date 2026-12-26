@@ -7952,6 +7952,21 @@ fn a_slot_without_a_texture_keeps_its_shape() {
     assert_eq!(kept_shape(Cube, (D2, Float), true), None);
 }
 
+/// Whether `plan`'s translation goes through the translation store (`translate_now`): not with
+/// run-time images or samplers, nor with images `DS_UNRESOLVED_NULL` bound null; the store's keys
+/// hold none of those switches.
+fn stored_plan(plan: &Plan) -> bool {
+    plan.runtime_samplers.is_empty() && plan.nulled_images == 0 && !plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage)
+}
+
+#[test]
+fn plans_with_null_bound_images_skip_the_store() {
+    let mut p = Plan::default();
+    assert!(stored_plan(&p));
+    p.nulled_images = 1;
+    assert!(!stored_plan(&p));
+}
+
 /// Translates `insts` (planned as `plan`) for `spec` and keeps the
 /// translation under (plan_key, spec_hash) for `key_spec` (the spec it is
 /// kept for: the code base left out).
@@ -7961,7 +7976,14 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     // (Kept across runs: `gpu::trcache`.)
     // (Not for a plan with run-time images or samplers: the store never holds one with them, and one
     // kept while they were off, a default sampler in their place, has the same key.)
-    let heap = !plan.runtime_samplers.is_empty() || plan.resources.iter().any(|r| r.kind == ResKind::RuntimeImage);
+    // (Nor one with images bound null, `DS_UNRESOLVED_NULL`: the switch is in neither key.)
+    let heap = !stored_plan(plan);
+    if plan.nulled_images != 0 {
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(Default::default).insert(plan_key) {
+            crate::info!("shaders: {:?} shader {addr:#x}: {} unresolved read-only image(s) bound null (`DS_UNRESOLVED_NULL`), not kept in the translation store", spec.stage, plan.nulled_images);
+        }
+    }
     let out = match (!heap).then(|| super::trcache::load(plan_key, spec_hash)).flatten() {
         Some(o) => {
             if super::trcache::verify() {
@@ -8388,10 +8410,14 @@ pub(super) fn prebuild_translation(code: &[u32], code_hash: u64, spec: &Spec) ->
     if super::trcache::load(plan_key, spec_hash).is_some() {
         return Ok(PrebuildTranslation::Existing);
     }
-    let (_, _, out) = match translate_stored_code(code, code_hash, plan_key, spec) {
+    let (_, plan, out) = match translate_stored_code(code, code_hash, plan_key, spec) {
         Ok(result) => result,
         Err(e) => return Ok(PrebuildTranslation::Refused(e)),
     };
+    // (A plan `translate_now` keeps out of the store: not stored ahead either.)
+    if !stored_plan(&plan) {
+        return Ok(PrebuildTranslation::Refused("run-time or null-bound images: not kept in the translation store".into()));
+    }
     super::trcache::store_prebuilt(plan_key, spec_hash, &out)?;
     Ok(PrebuildTranslation::Written)
 }
