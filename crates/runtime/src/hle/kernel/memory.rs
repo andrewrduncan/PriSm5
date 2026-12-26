@@ -27,6 +27,12 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
         // A window the host kept cannot be given, and the title named the address: refused here,
         // whatever the kind (a reservation too), with nothing under the range unmapped.
         if let Some(v) = st.vmas_over(hint, hint + size).find(|v| v.host_hole()) {
+            // (Relocated where the host allows (`mem::relocate_held`): the title keeps the
+            // address, its memory goes to the base view. `map_common` takes the windows out of
+            // the map's holes.)
+            if mem::relocate_held(hint, size) {
+                return Ok(hint);
+            }
             mem::note_left_out(v.start);
             return Err(ENOMEM);
         }
@@ -144,7 +150,14 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
         },
     );
     let addr = match chosen {
-        Ok(a) => a,
+        Ok(a) => {
+            // (Relocated windows the map still holds as the host's: the mapping's range now
+            // the title's.)
+            if flags & MAP_FIXED != 0 && ::platform::guestspace::relocated(a) {
+                st.forget_host_holes(a, a + len);
+            }
+            a
+        }
         Err(e) => {
             let at = if flags & MAP_FIXED != 0 { st.find(hint).map(|v| format!("{:?} {:#x}+{:#x} '{}'", v.kind, v.start, v.size, v.name)) } else { None };
             crate::warn!("map {kind:?} '{name}' {hint:#x}+{len:#x} flags {flags:#x} refused (errno {e}); at the address: {}", at.as_deref().unwrap_or("nothing"));
@@ -406,7 +419,7 @@ sysv! {
                 if top > sp && top - sp < 0x4000 {
                     let mut a = sp & !7;
                     while a < top && callers.len() < 6 {
-                        let w = std::ptr::read(a as *const u64);
+                        let w = std::ptr::read(::platform::guestspace::host(a as u64) as *const u64);
                         if crate::loader::module_at(w).is_some() { callers.push(crate::loader::describe_addr(w)); }
                         a += 8;
                     }
@@ -424,7 +437,7 @@ sysv! {
         };
         let n = v.name.len().min(31);
         q.name[..n].copy_from_slice(&v.name.as_bytes()[..n]);
-        std::ptr::write_unaligned(info as *mut VirtualQueryInfo, q);
+        std::ptr::write_unaligned(::platform::guestspace::host(info as u64) as *mut VirtualQueryInfo, q);
         0
     }
     fn sceKernelBatchMap(entries: *const BatchEntry, n: i32, out: *mut i32) -> i32 {
@@ -449,7 +462,7 @@ sysv! {
         // File-backed: private copy of the file contents.
         let r = map_common(&mut a, len, prot | 3, flags, VmaKind::Flexible, 0, 0, "mmap-file");
         if r != 0 { posix_ret(r); return MAP_FAILED; }
-        let buf = std::slice::from_raw_parts_mut(a as *mut u8, len as usize);
+        let buf = std::slice::from_raw_parts_mut(::platform::guestspace::host(a as u64) as *mut u8, len as usize);
         match super::fs::pread_fd(fd, buf, offset as u64) {
             Ok(_) => {
                 crate::warn!("mmap of fd {fd} at {a:#x}+{len:#x}: private copy (not shared)");

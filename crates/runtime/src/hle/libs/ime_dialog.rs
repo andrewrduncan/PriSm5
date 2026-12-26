@@ -62,7 +62,7 @@ unsafe fn read_u16z(p: u64, max: usize) -> Vec<u16> {
         return v;
     }
     for i in 0..max {
-        let c = unsafe { *((p + 2 * i as u64) as *const u16) };
+        let c = unsafe { *(::platform::guestspace::host(((p + 2 * i as u64)) as u64) as *const u16) };
         if c == 0 {
             break;
         }
@@ -513,7 +513,7 @@ sysv! {
             d.delivered = true;
             if let (Some(t), true) = (&d.text, d.end == END_OK && d.buf != 0) {
                 for (i, c) in t.iter().chain(std::iter::once(&0)).enumerate() {
-                    *((d.buf + 2 * i as u64) as *mut u16) = *c;
+                    *(::platform::guestspace::host(((d.buf + 2 * i as u64)) as u64) as *mut u16) = *c;
                 }
                 crate::info!("ime dialog: entered '{}'", String::from_utf16_lossy(t));
             }
@@ -524,7 +524,7 @@ sysv! {
         let g = DIALOG.lock();
         let end = g.as_ref().map(|d| d.end).unwrap_or(END_CANCELED);
         if !result.is_null() {
-            std::ptr::write_bytes(result as *mut u8, 0, 16);
+            std::ptr::write_bytes(::platform::guestspace::host(result as u64) as *mut u8, 0, 16);
             *result = end;
         }
         0

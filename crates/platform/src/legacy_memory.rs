@@ -53,7 +53,7 @@ pub fn host_commit(observer: &impl VmObserver, hooks: &impl LegacyHostHooks, add
         for &(a, e) in &stale {
             for (a, e) in hooks.host_pieces(a, e).filter(|&(a, _)| !hooks.view_window(a)) {
                 if vm::commit(a, e - a, PAGE_READWRITE).is_ok() {
-                    unsafe { std::ptr::write_bytes(a as *mut u8, 0, (e - a) as usize) };
+                    unsafe { std::ptr::write_bytes(crate::guestspace::host(a) as *mut u8, 0, (e - a) as usize) };
                 }
             }
         }

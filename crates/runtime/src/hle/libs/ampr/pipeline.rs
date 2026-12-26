@@ -428,7 +428,7 @@ mod tests {
             for (i, submission) in submissions.iter_mut().enumerate() {
                 assert_eq!(execute(submission, true), (0, 0));
                 assert_eq!(marker, (i + 1) as u64);
-                assert_eq!(std::slice::from_raw_parts(p as *const u8, 4), [(i * 2 + 2) as u8; 4]);
+                assert_eq!(std::slice::from_raw_parts(::platform::guestspace::host(p as u64) as *const u8, 4), [(i * 2 + 2) as u8; 4]);
             }
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
         }

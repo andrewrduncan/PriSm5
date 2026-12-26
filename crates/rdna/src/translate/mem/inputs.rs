@@ -244,10 +244,12 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
 /// wave info (this wave's ES and GS threads in [7:0] and [15:8], the wave in [27:24], the
 /// subgroup's waves in [31:28]), v0 = primitive t's first two vertices (16 bits each), v1 its
 /// third, v2 = primitive id, v5 = vertex index (vertex t's; of a strip, its primitives' vertices
-/// one after the other), v8 = instance.
+/// one after the other), v8 = instance. A subgroup of
+/// triangles (`mesh::NGG_TRI_THREADS`) counts its vertices and primitives apart and takes v0, v1, v2
+/// and v5 as the entry assembled them.
 pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let u = tr.t.u32;
-    let n_in = tr.u(crate::translate::mesh::NGG_IN);
+    let n_in = tr.u(if tr.spec.cs_local_size[0] == crate::translate::mesh::NGG_TRI_THREADS { crate::translate::mesh::NGG_TRI_IN } else { crate::translate::mesh::NGG_IN });
     let arr = tr.b.type_array(u, n_in);
     let p_arr = tr.b.type_pointer(None, StorageClass::Private, arr);
     let p_u = tr.b.type_pointer(None, StorageClass::Private, u);
@@ -270,10 +272,17 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let vpp = word(tr, 3)?;
     let strip = word(tr, 4)?;
     let first_prim = word(tr, 5)?;
-    // (The subgroup's vertices: `vpp` per primitive, numbered in order.)
-    let nverts = e(tr.b.i_mul(u, None, n, vpp))?;
     let w = if tr.spec.wave64 { 64 } else { 32 };
-    let waves = crate::translate::mesh::NGG_THREADS / w;
+    // (A subgroup of triangles, `mesh::NGG_TRI_THREADS`: its primitives counted apart from its
+    // vertices, and the thread's own inputs as the entry assembled them.)
+    let tris = tr.spec.cs_local_size[0] == crate::translate::mesh::NGG_TRI_THREADS;
+    let tri = if tris { Some([word(tr, 3)?, word(tr, 4)?, word(tr, 5)?, word(tr, 6)?]) } else { None };
+    // (Else the subgroup's vertices are `vpp` per primitive, numbered in order.)
+    let (nverts, nprims) = match tri {
+        Some([prims, ..]) => (n, prims),
+        None => (e(tr.b.i_mul(u, None, n, vpp))?, n),
+    };
+    let waves = tr.spec.cs_local_size[0] / w;
     let kw_shift = tr.u(w.trailing_zeros());
     let wave = e(tr.b.shift_right_logical(u, None, idx, kw_shift))?;
     let kw = tr.u(w);
@@ -287,7 +296,7 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
         e(tr.b.select(u, None, past, z, left))
     };
     let es = in_wave(tr, nverts)?;
-    let gs = in_wave(tr, n)?;
+    let gs = in_wave(tr, nprims)?;
     let k8 = tr.u(8);
     let gs = e(tr.b.shift_left_logical(u, None, gs, k8))?;
     let k24 = tr.u(24);
@@ -300,9 +309,15 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let k12 = tr.u(12);
     let k22 = tr.u(22);
     let nv = e(tr.b.shift_left_logical(u, None, nverts, k12))?;
-    let np = e(tr.b.shift_left_logical(u, None, n, k22))?;
+    let np = e(tr.b.shift_left_logical(u, None, nprims, k22))?;
     let s2 = e(tr.b.bitwise_or(u, None, nv, np))?;
     tr.set_sreg(2, s2)?;
+    if let Some([_, v0, v1, prim]) = tri {
+        for (k, v) in [(0, v0), (1, v1), (2, prim), (3, z), (4, z), (6, z), (7, z), (5, first), (8, inst)] {
+            tr.set_vreg_raw(k, v)?;
+        }
+        return Ok(());
+    }
     // The primitive's vertices (16 bits each: v0 the first two, v1 the third): thread t's
     // primitive has vertices vpp * t + k, k < vpp (a point: v0 = t).
     // A fused pair's geometry half (`Spec::fused_back`) takes them as offsets of 4 per vertex

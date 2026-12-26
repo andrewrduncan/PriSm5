@@ -65,7 +65,7 @@ mod tests {
             // actual syscall. Linux returns a real short count first, then real EFAULT.
             assert!(write_watch_fault(p as usize));
             assert!(write_watch_fault(p as usize + 2 * PAGE));
-            let out = std::slice::from_raw_parts_mut((p as *mut u8).add(17), bytes.len());
+            let out = std::slice::from_raw_parts_mut((::platform::guestspace::host(p as u64) as *mut u8).add(17), bytes.len());
             let _write = crate::platform::file_hooks::host_write(out.as_ptr() as u64, out.len() as u64);
             let mut calls = 0;
             let mut saw_short = false;
@@ -85,7 +85,7 @@ mod tests {
             assert_eq!(n, bytes.len());
             assert_eq!(out, bytes, "every byte, including offsets after partial copies");
             assert!(std::slice::from_raw_parts(p.cast::<u8>(), 17).iter().all(|&b| b == 0xcc));
-            assert!(std::slice::from_raw_parts((p as *const u8).add(17 + n), 8 * PAGE - 17 - n).iter().all(|&b| b == 0xcc));
+            assert!(std::slice::from_raw_parts((::platform::guestspace::host(p as u64) as *const u8).add(17 + n), 8 * PAGE - 17 - n).iter().all(|&b| b == 0xcc));
             assert!(file.as_raw_fd() >= 0);
             drop(_write);
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
@@ -110,7 +110,7 @@ mod tests {
                 for i in 0..8 {
                     scope.spawn(move || {
                         let _stack = crate::platform::signals::SignalStack::new().unwrap();
-                        std::ptr::write_volatile((address + i * PAGE) as *mut u32, i as u32 + 1);
+                        std::ptr::write_volatile(::platform::guestspace::host(((address + i * PAGE)) as u64) as *mut u32, i as u32 + 1);
                     });
                 }
             });
@@ -136,7 +136,7 @@ mod tests {
             };
             assert_eq!(take(), (0..8).map(|i| i * PAGE).collect::<Vec<_>>());
             assert!(take().is_empty());
-            std::ptr::write_volatile((address + 3 * PAGE) as *mut u32, 99);
+            std::ptr::write_volatile(::platform::guestspace::host(((address + 3 * PAGE)) as u64) as *mut u32, 99);
             assert_eq!(take(), vec![3 * PAGE]);
             let fd = libc::memfd_create(c"prism5-io-test".as_ptr(), libc::MFD_CLOEXEC);
             assert!(fd >= 0);

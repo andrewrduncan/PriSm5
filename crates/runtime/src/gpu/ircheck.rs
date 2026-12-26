@@ -308,6 +308,11 @@ impl IrCheck {
                 self.builder.load(bank, (index, value));
             }
             Some(Op::State(_)) => {}
+            // (Before the record is read: `cp::base_vertex_write`.)
+            Some(Op::Draw(Draw::Indirect { locations, .. } | Draw::IndirectMulti { locations, .. })) if locations.base_vertex == 0 && self.record.is_none() => {
+                assert!(space == Space::Sh && value == 0, "IR check: a draw wrote {space:?} register {index:#x} = {value:#x} with no record read");
+                self.builder.write(b, index, value);
+            }
             Some(Op::Draw(d)) => {
                 let r = self.record.unwrap_or_else(|| panic!("IR check: {d:x?} wrote SH register {index:#x} with no record read"));
                 let (Draw::Indirect { indexed, locations, .. } | Draw::IndirectMulti { indexed, locations, .. }) = d else { panic!("IR check: {d:x?} wrote a register") };

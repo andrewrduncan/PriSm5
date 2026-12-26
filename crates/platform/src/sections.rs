@@ -795,7 +795,7 @@ pub fn phys_view(sec: Sec, off: u64, len: u64) -> Result<*mut u8, String> {
     if off.checked_add(len).is_none_or(|end| end > section_len) {
         return Err(format!("physical {sec:?} range {off:#x}+{len:#x} exceeds section {section_len:#x}"));
     }
-    Ok((base + off) as *mut u8)
+    Ok(crate::guestspace::host(((base + off)) as u64) as *mut u8)
 }
 
 /// Copies bytes from a physical backing interval, independent of guest VA mappings.
@@ -848,7 +848,7 @@ unsafe fn zero(at: u64, n: u64) {
         return;
     }
     let parts = zero_parts(n, threads);
-    let part = |(a, e): (u64, u64)| unsafe { std::ptr::write_bytes((at + a) as *mut u8, 0, (e - a) as usize) };
+    let part = |(a, e): (u64, u64)| unsafe { std::ptr::write_bytes(crate::guestspace::host(((at + a)) as u64) as *mut u8, 0, (e - a) as usize) };
     std::thread::scope(|s| {
         for &p in &parts[1..] {
             // (No thread to be had: here.)
@@ -1312,7 +1312,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool, ho
         }
         if fresh {
             for (a, e) in stale_for(sec, off, n) {
-                std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
+                std::ptr::write_bytes(crate::guestspace::host(((va + (a - off))) as u64) as *mut u8, 0, (e - a) as usize);
                 ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
             }
         }
@@ -1498,7 +1498,7 @@ mod tests {
         let k = 16u64 << 10;
         // A view at offset 0, written; unmapped; mapped elsewhere: same data.
         map_view(base, 4 * k, Sec::Dmem, 0, PAGE_READWRITE, test_hooks()).unwrap();
-        unsafe { std::ptr::write_volatile((base + k) as *mut u32, 0xDEAD_BEEF) };
+        unsafe { std::ptr::write_volatile(crate::guestspace::host(((base + k)) as u64) as *mut u32, 0xDEAD_BEEF) };
         #[cfg(unix)]
         unsafe {
             let (physical, len) = section_view(Sec::Dmem).unwrap();
@@ -1513,18 +1513,18 @@ mod tests {
         }
         unmap_view(base).unwrap();
         map_view(base + (1 << 20), 4 * k, Sec::Dmem, 0, PAGE_READWRITE, test_hooks()).unwrap();
-        assert_eq!(unsafe { std::ptr::read_volatile((base + (1 << 20) + k) as *const u32) }, 0xDEAD_BEEF);
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(((base + (1 << 20) + k)) as u64) as *const u32) }, 0xDEAD_BEEF);
         // Its alias shows the same pages; writes through either show in both.
         let slot = map_alias(base + (1 << 20), 4 * k, Sec::Dmem, 0, test_hooks()).unwrap();
         let al = alias_of(base + (1 << 20), slot);
-        assert_eq!(unsafe { std::ptr::read_volatile((al + k) as *const u32) }, 0xDEAD_BEEF);
-        unsafe { std::ptr::write_volatile((al + 2 * k) as *mut u32, 7) };
-        assert_eq!(unsafe { std::ptr::read_volatile((base + (1 << 20) + 2 * k) as *const u32) }, 7);
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(((al + k)) as u64) as *const u32) }, 0xDEAD_BEEF);
+        unsafe { std::ptr::write_volatile(crate::guestspace::host(((al + 2 * k)) as u64) as *mut u32, 7) };
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(((base + (1 << 20) + 2 * k)) as u64) as *const u32) }, 7);
         // Splitting a view: unmap it, map two views over the same offsets.
         unmap_view(base + (1 << 20)).unwrap();
         map_view(base + (1 << 20), k, Sec::Dmem, 0, PAGE_READWRITE, test_hooks()).unwrap();
         map_view(base + (1 << 20) + k, 3 * k, Sec::Dmem, k, PAGE_READWRITE, test_hooks()).unwrap();
-        assert_eq!(unsafe { std::ptr::read_volatile((base + (1 << 20) + k) as *const u32) }, 0xDEAD_BEEF);
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(((base + (1 << 20) + k)) as u64) as *const u32) }, 0xDEAD_BEEF);
         // A new mapping where an alias is still referenced takes another slot.
         let slot2 = map_alias(base + (1 << 20), k, Sec::Dmem, 0, test_hooks()).unwrap();
         assert_ne!(slot, slot2);
@@ -1572,18 +1572,18 @@ mod tests {
         // A new view of anonymous offsets freed after use reads zeros.
         let at = base + (2 << 20);
         map_new_view(at, 4 * k, Sec::Anon, 0, PAGE_READWRITE, test_hooks()).unwrap();
-        unsafe { std::ptr::write_volatile((at + k) as *mut u32, 5) };
+        unsafe { std::ptr::write_volatile(crate::guestspace::host(((at + k)) as u64) as *mut u32, 5) };
         unmap_view(at).unwrap();
         anon_free(0, 64 << 20);
         assert_eq!(anon_alloc(4 * k), Some(0));
         map_new_view(at, 4 * k, Sec::Anon, 0, PAGE_READWRITE, test_hooks()).unwrap();
-        assert_eq!(unsafe { std::ptr::read_volatile((at + k) as *const u32) }, 0);
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(((at + k)) as u64) as *const u32) }, 0);
         #[cfg(unix)]
         unsafe {
             let (physical, len) = section_view(Sec::Anon).unwrap();
             assert_eq!(len, 64 << 20);
             phys_write(Sec::Anon, k, &0x1234_5678u32.to_ne_bytes()).unwrap();
-            assert_eq!(std::ptr::read_volatile((at + k) as *const u32), 0x1234_5678);
+            assert_eq!(std::ptr::read_volatile(crate::guestspace::host(((at + k)) as u64) as *const u32), 0x1234_5678);
             unmap_view(at).unwrap();
             let mut bytes = [0; 4];
             phys_read(Sec::Anon, k, &mut bytes).unwrap();
@@ -1597,35 +1597,35 @@ mod tests {
         // allocated again; then its next mapping reads zeros.
         let at = base + (3 << 20);
         map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE, test_hooks()).unwrap();
-        unsafe { std::ptr::write_volatile(at as *mut u32, 9) };
+        unsafe { std::ptr::write_volatile(crate::guestspace::host((at) as u64) as *mut u32, 9) };
         unmap_view(at).unwrap();
         map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE, test_hooks()).unwrap();
-        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 9);
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host((at) as u64) as *const u32) }, 9);
         unmap_view(at).unwrap();
         dmem_allocated(8 * k, 4 * k);
         map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE, test_hooks()).unwrap();
-        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 0);
+        assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host((at) as u64) as *const u32) }, 0);
         // Released, its pages go back to the system, but not those GPU memory holds.
         #[cfg(target_os = "linux")]
         {
             for p in 0..4 {
-                unsafe { std::ptr::write_volatile((at + p * k) as *mut u32, 9) };
+                unsafe { std::ptr::write_volatile(crate::guestspace::host(((at + p * k)) as u64) as *mut u32, 9) };
             }
             unmap_view(at).unwrap();
             dmem_released(8 * k, 4 * k);
             dmem_allocated(11 * k, k);
             assert!(give_back(u64::MAX, |_, _, _, _| vec![(9 * k, 10 * k)]) >= 2 * k);
             map_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE, test_hooks()).unwrap();
-            let read: Vec<u32> = (0..4).map(|p| unsafe { std::ptr::read_volatile((at + p * k) as *const u32) }).collect();
+            let read: Vec<u32> = (0..4).map(|p| unsafe { std::ptr::read_volatile(crate::guestspace::host(((at + p * k)) as u64) as *const u32) }).collect();
             assert_eq!(read, [0, 9, 0, 9], "given back, held by the GPU, given back, allocated again");
             // Released, then mapped again without an allocation: its pages are not given back
             // under the mapping.
-            unsafe { std::ptr::write_volatile(at as *mut u32, 7) };
+            unsafe { std::ptr::write_volatile(crate::guestspace::host((at) as u64) as *mut u32, 7) };
             unmap_view(at).unwrap();
             dmem_released(8 * k, 4 * k);
             map_new_view(at, 4 * k, Sec::Dmem, 8 * k, PAGE_READWRITE, test_hooks()).unwrap();
             give_back(u64::MAX, |_, _, _, _| Vec::new());
-            assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 7, "mapped again before its turn");
+            assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host((at) as u64) as *const u32) }, 7, "mapped again before its turn");
             // Pages the title never mapped that an import made: given back; those it mapped stay.
             let fd = handle(Sec::Dmem).unwrap() as usize as i32 - 1;
             let far = 64 * k;
@@ -1639,7 +1639,7 @@ mod tests {
             assert!(d < 0 || d as u64 >= far + k, "never mapped, made by an import: a hole again");
             assert_eq!(unsafe { libc::lseek(fd, made as libc::off_t, libc::SEEK_DATA) }, made as libc::off_t, "made ahead: kept");
             ahead::MADE.lock().clear();
-            assert_eq!(unsafe { std::ptr::read_volatile(at as *const u32) }, 7, "mapped: kept");
+            assert_eq!(unsafe { std::ptr::read_volatile(crate::guestspace::host(at) as *const u32) }, 7, "mapped: kept");
         }
         unmap_view(at).unwrap();
         #[cfg(unix)]

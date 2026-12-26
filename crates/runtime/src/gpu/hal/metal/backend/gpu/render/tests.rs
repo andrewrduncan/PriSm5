@@ -990,6 +990,138 @@ fn ngg_triangle(distance: bool) {
     }
 }
 
+/// A triangle draw of a program that exports the primitives it is given (`mesh::NGG_TRI_THREADS`):
+/// two indexed triangles, 16-bit and 32-bit indices, one or two a subgroup, vertices 4-7 by the
+/// vertex offset, over the target's right upper quarter.
+#[test]
+fn ngg_indexed_triangles() {
+    use rdna::asm::{Asm, Mods, Src::*};
+    use rdna::translate::mesh::{NGG_PUSH_BYTES, NGG_PUSH_OFFSET, NGG_TRI_THREADS};
+    let mut a = Asm::new();
+    // m0 = vertices (s3[7:0]) | primitives (s3[15:8]) << 12.
+    a.sop2("s_and_b32", 20, S(3), L(0xFF));
+    a.sop2("s_lshl_b32", 21, S(3), I(4));
+    a.sop2("s_and_b32", 21, S(21), L(0xF_F000));
+    a.sop2("s_or_b32", 124, S(20), S(21));
+    a.sopp("s_sendmsg", 9);
+    // The primitive from its vertices' offsets, of 4 a vertex.
+    a.vop3("v_bfe_u32", 7, &[V(0), I(2), I(14)], Mods::default());
+    a.vop2("v_lshrrev_b32", 9, I(18), 0);
+    a.vop2("v_lshlrev_b32", 9, I(10), 9);
+    a.vop3("v_bfe_u32", 10, &[V(1), I(2), I(14)], Mods::default());
+    a.vop2("v_lshlrev_b32", 10, I(20), 10);
+    a.vop2("v_or_b32", 7, V(9), 7);
+    a.vop2("v_or_b32", 7, V(10), 7);
+    // Vertex v5: x = bit 0, y = bit 1, w = bit 2.
+    a.vop2("v_and_b32", 1, I(1), 5);
+    a.vop1("v_cvt_f32_u32", 1, V(1));
+    a.vop3("v_bfe_u32", 2, &[V(5), I(1), I(1)], Mods::default());
+    a.vop1("v_cvt_f32_u32", 2, V(2));
+    a.vop2("v_lshrrev_b32", 4, I(2), 5);
+    a.vop1("v_cvt_f32_u32", 4, V(4));
+    a.vop1("v_mov_b32", 3, I(0));
+    a.vop1("v_mov_b32", 8, Code(242));
+    a.vop1("v_mov_b32", 9, I(0));
+    a.vop1("v_mov_b32", 10, I(0));
+    a.vop1("v_mov_b32", 11, Code(242));
+    a.raw(&[0xF800_0941, 0x0000_0007, 0xF800_020F, 0x0B0A_0908, 0xF800_08CF, 0x0403_0201]);
+    a.end();
+    let code = rdna::decode_program(&a.words()).unwrap();
+    let plan = rdna::analysis::analyze(&code, 8, 8);
+    let mut spec = rdna::translate::Spec::compute([NGG_TRI_THREADS, 1, 1]);
+    spec.stage = rdna::translate::Stage::Vertex;
+    spec.user_sgprs = 8;
+    spec.user_base = 8;
+    spec.wave64 = true;
+    spec.ngg_mesh = true;
+    let out = rdna::translate::translate(&code, &plan, &spec).unwrap_or_else(|e| panic!("{e:?}"));
+    let mesh = rdna::translate::mesh::ngg_link(&out.spirv, None, 0b11, Some([6, 2])).unwrap();
+    let msl = shader::to_msl(&mesh).unwrap();
+    assert!(msl.source.contains("spvOwn<float4>") && !msl.source.contains("threadgroup spvUnsafeArray<float4"), "{}", msl.source);
+    let (_, layout, _) = shader::reflect(&mesh).unwrap();
+    let bindings: Vec<BindingDesc> = layout.slots.iter().map(|s| BindingDesc { binding: s.binding, kind: DescKind::StorageBuffer, count: 1, stages: ShaderStages::MESH }).collect();
+    let zeros = host(4096);
+    let fs = words(DRAW_FS);
+    let st = [GfxStage { kind: StageKind::Mesh, spirv: &mesh, name: "ngg".into() }, GfxStage { kind: StageKind::Fragment, spirv: &fs, name: "fs".into() }];
+    let pc = [PushRange { stages: ShaderStages::MESH, offset: NGG_PUSH_OFFSET, size: NGG_PUSH_BYTES }];
+    let colors = [Format::R8G8B8A8_UNORM];
+    let p = M::build_graphics(&GfxBuild {
+        stages: &st,
+        bindings: &bindings,
+        push_mode: true,
+        push_constants: &pc,
+        topology_class: Topology::TriangleList,
+        patches: false,
+        depth_clamp: false,
+        viewport_clamp: false,
+        fill: 0,
+        colors: &colors,
+        blend: &[no_blend()],
+        depth: Format::UNDEFINED,
+        cache_key: 0,
+        code_fingerprint: 0,
+        describe: &|| "ngg triangles test".into(),
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    let (w, h) = (32, 32);
+    let color = target(Format::R8G8B8A8_UNORM, w, h);
+    let mem = host(256);
+    // (The first index skipped by the record's `first`; the 16-bit ones at an odd half word.)
+    put(&mem, 64, &[9u32, 0, 1, 2, 2, 1, 3]);
+    put(&mem, 130, &[9u16, 0, 1, 2, 2, 1, 3]);
+    let at = M::buffer_address(mem.buffer);
+    for (size, ix, group) in [(2u32, at + 64, 1u32), (2, at + 64, 21), (1, at + 130, 1), (1, at + 130, 21)] {
+        put(&mem, 0, &[ix as u32, (ix >> 32) as u32, size, group | 4 << 16, 6, 1, 4, 0]);
+        let mut out = None;
+        one_shot(|c| {
+            color_pass(c, &color, [0.0, 0.0, 0.0, 0.0], None);
+            M::bind_pipeline(c, BindPoint::Graphics, p.pipeline);
+            let bound: Vec<_> = bindings.iter().map(|b| (b.binding, DescKind::StorageBuffer, M::buffer_range(zeros.buffer, 0, zeros.size))).collect();
+            M::push_bindings(c, BindPoint::Graphics, p.layout, &bound, &[]);
+            let words: Vec<u8> = [at as u32, (at >> 32) as u32, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+            M::push_constants(c, p.layout, ShaderStages::MESH, NGG_PUSH_OFFSET, &words);
+            M::set_viewport(c, Viewport { x: 0.0, y: h as f32, width: w as f32, height: -(h as f32), min_depth: 0.0, max_depth: 1.0 });
+            M::set_scissor(c, Rect { x: 0, y: 0, width: w, height: h });
+            M::draw_mesh_tasks(c, 2u32.div_ceil(group), 1, 1);
+            M::end_rendering(c);
+            out = Some(color.read_back(c, Aspects::COLOR, 4));
+        });
+        let b = read::<u8>(&out.unwrap());
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(px(&b, w, x, y)[3] != 0, x >= w / 2 && y < h / 2, "index size {size}, {group} a group: texel ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// A pass over one depth slice of a 3D texture (a 2D-array view of it, as the core asks): that
+/// slice is cleared, the others are not; a sampled view of that kind is refused, not fatal.
+#[test]
+fn slice_of_a_3d_target() {
+    let d = ImageDesc { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D3, width: 4, height: 4, depth_or_layers: 4, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED, cube: false, mutable_format: false, block_views: false };
+    let (image, _, _) = M::create_image(&d, false).unwrap();
+    let vd = |layer, usage| ViewDesc { format: d.format, dim: ViewDim::D2Array, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources { aspects: Aspects::COLOR, base_level: 0, levels: 1, base_layer: layer, layers: 1 }, usage, min_lod: 0.0 };
+    assert!(M::create_view(image, &vd(0, ViewUsage::Sampled)).is_err());
+    assert!(M::create_view(image, &vd(4, ViewUsage::ColorTarget)).is_err());
+    let b = host(4 * 4 * 4 * 4);
+    one_shot(|c| {
+        for (z, clear) in [(0, GREEN), (1, GREEN), (2, RED), (3, GREEN)] {
+            let t = Target { image, view: M::create_view(image, &vd(z, ViewUsage::ColorTarget)).unwrap(), format: d.format, w: 4, h: 4 };
+            color_pass(c, &t, clear, None);
+            M::end_rendering(c);
+        }
+        M::barrier(c, Stages::ALL, Stages::ALL, &[], &[]);
+        let r = BufferImageCopy { image_subresource: ImageLayers { aspect_mask: Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }, image_extent: Extent3D { width: 4, height: 4, depth: 4 }, image_offset: Offset3D::default(), ..Default::default() };
+        M::copy_image_to_buffer(c, image, Layout::General, b.buffer, &[r]);
+    });
+    let v = read::<u8>(&b);
+    for z in 0..4 {
+        let want = if z == 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+        assert!((0..16).all(|i| v[(z * 16 + i) * 4..][..4] == want), "slice {z}");
+    }
+}
+
 #[test]
 fn refusals() {
     let vs = words(DRAW_VS);

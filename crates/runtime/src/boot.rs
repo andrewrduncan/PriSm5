@@ -25,23 +25,23 @@ pub fn read_proc_param(m: &crate::loader::LoadedModule) -> (u64, String, i32) {
     let mut prio = crate::hle::kernel::pthread::PRIO_DEFAULT;
     if let Some(pp) = m.proc_param {
         unsafe {
-            let size = *(pp as *const u64);
-            let magic = *((pp + 8) as *const u32);
-            let sdk = *((pp + 0x10) as *const u64);
+            let size = *(::platform::guestspace::host(pp as u64) as *const u64);
+            let magic = *(::platform::guestspace::host(((pp + 8)) as u64) as *const u32);
+            let sdk = *(::platform::guestspace::host(((pp + 0x10)) as u64) as *const u64);
             crate::hle::kernel::misc::SDK_VERSION.store(sdk, std::sync::atomic::Ordering::Relaxed);
             crate::info!("proc param at {pp:#x}: size {size:#x} magic {magic:#x} sdk {sdk:#x}");
-            let field = |off: u64| if off + 8 <= size { *((pp + off) as *const u64) } else { 0 };
+            let field = |off: u64| if off + 8 <= size { *(::platform::guestspace::host(((pp + off)) as u64) as *const u64) } else { 0 };
             let name_pp = field(0x20);
-            if name_pp != 0 && *(name_pp as *const u64) != 0 {
+            if name_pp != 0 && *(::platform::guestspace::host(name_pp as u64) as *const u64) != 0 {
                 name = crate::hle::cstr(*(name_pp as *const u64) as *const u8).to_string();
             }
             let prio_p = field(0x28);
             if prio_p != 0 {
-                prio = *(prio_p as *const i32);
+                prio = *(::platform::guestspace::host(prio_p as u64) as *const i32);
             }
             let stack_p = field(0x30);
             if stack_p != 0 {
-                stack = *(stack_p as *const u32) as u64;
+                stack = *(::platform::guestspace::host(stack_p as u64) as *const u32) as u64;
             }
         }
     }

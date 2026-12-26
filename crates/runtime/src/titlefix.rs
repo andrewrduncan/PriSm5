@@ -698,6 +698,6 @@ guest! {
 /// in rcx loses its slot index.
 pub extern "sysv64" fn cmesh_unload_hook(regs: *const u64, _arg: u32) {
     let rcx = unsafe { *regs.add(1) };
-    unsafe { ((rcx + 0x33C) as *mut u32).write_volatile(u32::MAX) };
+    unsafe { (::platform::guestspace::host(((rcx + 0x33C)) as u64) as *mut u32).write_volatile(u32::MAX) };
 }
 }

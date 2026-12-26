@@ -41,7 +41,7 @@ pub(super) fn starts_with_code(addr: u64, codes: &[u64]) -> bool {
     !codes.is_empty()
         && super::cp::valid(addr, CODE_HEAD as u64)
         && crate::mem::os_readable(addr, CODE_HEAD as u64)
-        && codes.contains(&code_hash(unsafe { std::slice::from_raw_parts(addr as *const u8, CODE_HEAD) }))
+        && codes.contains(&code_hash(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u8, CODE_HEAD) }))
 }
 
 /// `<shader>[,<shader>...][:<groups>[:<min bytes>[:<min groups>]]]`.
@@ -160,7 +160,7 @@ impl rdna::emu::Env for Env {
             out.fill(0);
             return true;
         }
-        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(addr as u64) as *const u8, out.as_mut_ptr(), out.len()) };
         for (k, b) in out.iter_mut().enumerate() {
             if let Some(&x) = self.writes.get(&(addr + k as u64)) {
                 *b = x;
@@ -290,7 +290,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         if super::cp::guest_readable(addr, size) {
             let sdir = dir.join("shaders");
             let _ = std::fs::create_dir_all(&sdir);
-            let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, size as usize) };
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u8, size as usize) };
             let _ = std::fs::write(sdir.join(format!("{addr:012x}.bin")), bytes);
         }
     }
@@ -304,7 +304,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
                 if let super::shaders::Resolved::Buffer(v) = r {
                     let n = v.extent().min(64 << 20);
                     if n > 0 && super::cp::guest_readable(v.base, n) {
-                        let bytes = unsafe { std::slice::from_raw_parts(v.base as *const u8, n as usize) }.to_vec();
+                        let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, n as usize) }.to_vec();
                         let _ = std::fs::write(dir.join(format!("emucheck_{addr:x}_{k}_res{slot}_{:x}.bin", v.base)), bytes);
                     }
                 }
@@ -403,7 +403,7 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
             if let (Some(r), Some(n), Some(dir)) = (r.filter(|&r| r < 127), n.filter(|&n| n > 0 && n <= 1 << 20), crate::run_dir()) {
                 let a = s[r] as u64 | (s[r + 1] as u64) << 32;
                 if super::cp::guest_readable(a, n) {
-                    let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, n as usize) };
                     let k = MEM_SEQ.fetch_add(1, Ordering::Relaxed);
                     let _ = std::fs::write(dir.join(format!("emucheck_{addr:x}_{k}_mem.bin")), bytes);
                     crate::info!("emu check: cs {addr:#x}: {n:#x} bytes at s[{r}:{}] = {a:#x} written (dump {k})", r + 1);
@@ -528,7 +528,7 @@ pub fn compare(p: Pending) {
         if !super::cp::guest_readable(a, 1) {
             continue;
         }
-        let g = unsafe { *(a as *const u8) };
+        let g = unsafe { *(::platform::guestspace::host(a as u64) as *const u8) };
         n += 1;
         if g != b {
             bad += 1;
@@ -564,7 +564,7 @@ pub fn compare(p: Pending) {
                     if !super::cp::guest_readable(a0, seg.len() as u64) {
                         continue;
                     }
-                    let g = unsafe { std::slice::from_raw_parts(a0 as *const u8, seg.len()) };
+                    let g = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a0 as u64) as *const u8, seg.len()) };
                     for (out, bytes) in [(&mut cpu, &seg[..]), (&mut gpu, g)] {
                         out.extend_from_slice(&a0.to_le_bytes());
                         out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -732,7 +732,7 @@ pub fn res_hash(cp: &Cp, initiator: u32) {
             }
             let size = v.byte_size().unwrap_or(0).min(64 << 20);
             if size > 0 && super::cp::guest_readable(v.base, size) {
-                let s = unsafe { std::slice::from_raw_parts(v.base as *const u8, size as usize) };
+                let s = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, size as usize) };
                 let h = s.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
                     let mut w = [0u8; 8];
                     w[..c.len()].copy_from_slice(c);
@@ -771,7 +771,7 @@ pub fn race_check(cp: &Cp, initiator: u32) {
         }
     }
     let hash = |a: u64, n: u64| -> u64 {
-        let s = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+        let s = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, n as usize) };
         s.chunks(8).fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
             let mut w = [0u8; 8];
             w[..c.len()].copy_from_slice(c);

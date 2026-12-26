@@ -40,7 +40,7 @@ fn rd<const N: usize>(a: u64) -> Option<[u8; N]> {
     }
     let mut out = [0u8; N];
     for (i, b) in out.iter_mut().enumerate() {
-        *b = unsafe { std::ptr::read_volatile((a + i as u64) as *const u8) };
+        *b = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + i as u64)) as u64) as *const u8) };
     }
     Some(out)
 }

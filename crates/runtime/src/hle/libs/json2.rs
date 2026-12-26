@@ -91,11 +91,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 unsafe fn rd(p: u64) -> u64 {
-    if p == 0 { 0 } else { unsafe { *(p as *const u64) } }
+    if p == 0 { 0 } else { unsafe { *(::platform::guestspace::host(p as u64) as *const u64) } }
 }
 
 unsafe fn cstr<'a>(p: *const u8) -> &'a [u8] {
-    if p.is_null() { b"" } else { unsafe { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_bytes() } }
+    if p.is_null() { b"" } else { unsafe { std::ffi::CStr::from_ptr(::platform::guestspace::host(p as u64) as *const std::ffi::c_char).to_bytes() } }
 }
 
 impl State {
@@ -112,8 +112,8 @@ impl State {
     fn construct(&mut self, obj: u64, val: Val, value: bool) {
         let id = self.tree.alloc(val, true);
         unsafe {
-            if value { std::ptr::write_bytes(obj as *mut u8, 0, VALUE_SIZE) }
-            *(obj as *mut u64) = handle(id);
+            if value { std::ptr::write_bytes(::platform::guestspace::host(obj as u64) as *mut u8, 0, VALUE_SIZE) }
+            *(::platform::guestspace::host(obj as u64) as *mut u64) = handle(id);
         }
     }
 
@@ -122,7 +122,7 @@ impl State {
         if self.tree.get(id).is_some_and(|n| n.owned) {
             self.tree.free(id);
         }
-        unsafe { *(obj as *mut u64) = 0 };
+        unsafe { *(::platform::guestspace::host(obj as u64) as *mut u64) = 0 };
     }
 
     fn block(&mut self, id: Id) -> u64 {
@@ -138,8 +138,8 @@ impl State {
     fn value_ref(&mut self, id: Id) -> u64 {
         let v = self.block(id) + BLOCK_VALUE;
         unsafe {
-            std::ptr::write_bytes(v as *mut u8, 0, VALUE_SIZE);
-            *(v as *mut u64) = handle(id);
+            std::ptr::write_bytes(::platform::guestspace::host(v as u64) as *mut u8, 0, VALUE_SIZE);
+            *(::platform::guestspace::host(v as u64) as *mut u64) = handle(id);
         }
         v
     }
@@ -147,7 +147,7 @@ impl State {
     /// A `String&`, `Array&` or `Object&` for a node.
     fn view_ref(&mut self, id: Id) -> u64 {
         let v = self.block(id) + BLOCK_VIEW;
-        unsafe { *(v as *mut u64) = handle(id) };
+        unsafe { *(::platform::guestspace::host(v as u64) as *mut u64) = handle(id) };
         v
     }
 
@@ -155,7 +155,7 @@ impl State {
     fn pair_ref(&mut self, key: Id, val: Id) -> u64 {
         let v = self.value_ref(val);
         let pair = v - BLOCK_VALUE;
-        unsafe { *(pair as *mut u64) = handle(key) };
+        unsafe { *(::platform::guestspace::host(pair as u64) as *mut u64) = handle(key) };
         pair
     }
 
@@ -205,7 +205,7 @@ impl State {
 
     /// Writes a scalar into a Value's slot and returns its address.
     fn scalar(&mut self, obj: u64, bits: u64) -> u64 {
-        unsafe { *((obj + 8) as *mut u64) = bits };
+        unsafe { *(::platform::guestspace::host(((obj + 8)) as u64) as *mut u64) = bits };
         obj + 8
     }
 
@@ -249,6 +249,8 @@ fn numeric(v: &Val) -> (i64, u64, f64) {
 sysv! {
     // ---- Value
     fn json_value_ctor(this: u64) { with(|s| s.construct(this, Val::Null, true)) }
+    /// `Value(ValueType)`: an empty value of the type (null, false, 0, "", [], {}).
+    fn json_value_ctor_type(this: u64, t: u32) { with(|s| s.construct(this, Val::of_type(t), true)) }
     fn json_value_ctor_bool(this: u64, b: u32) { with(|s| s.construct(this, Val::Bool(b as u8 != 0), true)) }
     fn json_value_ctor_long(this: u64, v: i64) { with(|s| s.construct(this, Val::Int(v), true)) }
     fn json_value_ctor_ulong(this: u64, v: u64) { with(|s| s.construct(this, Val::UInt(v), true)) }
@@ -288,6 +290,25 @@ sysv! {
         with(|s| {
             let it = s.iter(this, false) | (i & 0xffff_ffff);
             match s.at(it) { Some((_, v)) if i <= u32::MAX as u64 => s.value_ref(v), _ => s.null_ref() }
+        })
+    }
+    /// `const Value& getValue(size_t) const`: as `operator[](size_t)`, the shared null past the end.
+    fn json_value_get_value_num(this: u64, i: u64) -> u64 { json_value_index_num(this, i) }
+    /// `const Value& getValue(const String& key) const`: the member, or the shared null.
+    fn json_value_get_value_key(this: u64, key: u64) -> u64 {
+        with(|s| {
+            let k = s.bytes(key);
+            match s.id(this).and_then(|id| s.tree.member(id, &k, false)) { Some(m) => s.value_ref(m), None => s.null_ref() }
+        })
+    }
+    /// `Value* referValue(size_t)`: the element at an index, or null when the value is not an
+    /// array or the index is past its end (as `referValue(const String&)`: nothing is added).
+    fn json_value_refer_value_num(this: u64, i: u64) -> u64 {
+        with(|s| {
+            let Some(id) = s.id(this) else { return 0 };
+            if !matches!(s.tree.val(id), Some(Val::Array(_))) || i > u32::MAX as u64 { return 0; }
+            let it = s.iter(this, false) | (i & 0xffff_ffff);
+            match s.at(it) { Some((_, v)) => s.value_ref(v), None => 0 }
         })
     }
     fn json_value_count(this: u64) -> u64 { with(|s| s.id(this).map_or(0, |id| s.tree.count(id) as u64)) }
@@ -372,7 +393,7 @@ sysv! {
             let Val::Str(b) = &n.val else { return s.empty_cstr };
             let b = b.clone();
             let p = s.pool.alloc(b.len() as u64 + 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, b.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), ::platform::guestspace::host(p as u64) as *mut u8, b.len());
             s.tree.get_mut(id).unwrap().cstr = p;
             p
         })
@@ -387,6 +408,7 @@ sysv! {
     fn json_array_push_back(this: u64, v: u64) -> i32 {
         with(|s| { if let (Some(a), Some(v)) = (s.id(this), s.id(v)) { s.tree.push(a, v); } 0 })
     }
+    fn json_object_size(this: u64) -> u64 { with(|s| s.id(this).map_or(0, |id| s.tree.count(id) as u64)) }
     fn json_array_size(this: u64) -> u64 { with(|s| s.id(this).map_or(0, |id| s.tree.count(id) as u64)) }
     fn json_array_empty(this: u64) -> u32 { with(|s| s.id(this).is_none_or(|id| s.tree.count(id) == 0) as u32) }
     fn json_array_back(this: u64) -> u64 {
@@ -396,11 +418,11 @@ sysv! {
         })
     }
     /// `begin`/`end` of an array or object (returned through the hidden result pointer).
-    fn json_container_begin(ret: u64, this: u64) -> u64 { *(ret as *mut u64) = with(|s| s.iter(this, false)); ret }
-    fn json_container_end(ret: u64, this: u64) -> u64 { *(ret as *mut u64) = with(|s| s.iter(this, true)); ret }
+    fn json_container_begin(ret: u64, this: u64) -> u64 { *(::platform::guestspace::host(ret as u64) as *mut u64) = with(|s| s.iter(this, false)); ret }
+    fn json_container_end(ret: u64, this: u64) -> u64 { *(::platform::guestspace::host(ret as u64) as *mut u64) = with(|s| s.iter(this, true)); ret }
     fn json_iter_dtor(this: u64) {}
     fn json_iter_ne(this: u64, other: u64) -> u32 { (rd(this) != rd(other)) as u32 }
-    fn json_iter_inc(this: u64) -> u64 { *(this as *mut u64) = rd(this).wrapping_add(1); this }
+    fn json_iter_inc(this: u64) -> u64 { *(::platform::guestspace::host(this as u64) as *mut u64) = rd(this).wrapping_add(1); this }
     fn json_array_iter_deref(this: u64) -> u64 {
         with(|s| match s.at(rd(this)) { Some((_, v)) => s.value_ref(v), None => s.null_ref() })
     }
@@ -434,6 +456,14 @@ sysv! {
         0
     }
     fn json_initializer_terminate(this: u64) -> i32 { 0 }
+    /// Four more global callback setters of the same shape, `(this, callback, user) -> int`, whose
+    /// names no hash gave (Resident Evil Requiem sets them one after another at its start and
+    /// accepts 0 or 0x80848104 from each). Recorded nowhere: like the null-access callback, the
+    /// library would only call them on a failed access or a parse error.
+    fn json_initializer_set_callback(this: u64, callback: u64, user: u64) -> i32 {
+        crate::debug!("json2: global callback {callback:#x} ({user:#x}) accepted, not called");
+        0
+    }
     /// 00oCq0RwSAY, inferred: `Initializer::setGlobalNullAccessCallback(callback, user)`; the
     /// callback `(ValueType, const Value*, void*) -> const Value&` gives the value null access returns.
     fn json_initializer_set_null_callback(this: u64, callback: u64, user: u64) -> i32 {
@@ -445,7 +475,7 @@ sysv! {
     /// reserved [3]}: the constructor clears it; the setters fill their fields (kept for the
     /// title to read back: values live in host memory, the allocator is not called).
     fn json_init_param2_ctor(this: *mut u64) -> *mut u64 {
-        if !this.is_null() { std::ptr::write_bytes(this as *mut u8, 0, 40); }
+        if !this.is_null() { std::ptr::write_bytes(::platform::guestspace::host(this as u64) as *mut u8, 0, 40); }
         this
     }
     fn json_init_param2_set_allocator(this: *mut u64, allocator: u64, user: u64) {
@@ -458,7 +488,7 @@ sysv! {
         if !this.is_null() { *(this.add(3) as *mut u32) = format; }
     }
     /// The base constructor: the derived class sets its own vtable after it.
-    fn json_mem_allocator_ctor(this: u64) { *(this as *mut u64) = 0; }
+    fn json_mem_allocator_ctor(this: u64) { *(::platform::guestspace::host(this as u64) as *mut u64) = 0; }
 }
 
 pub fn register(r: &mut Registry) {
@@ -471,6 +501,7 @@ pub fn register(r: &mut Registry) {
         }
     };
     cd("_ZN3sce4Json5ValueC1Ev", json_value_ctor as _);
+    cd("_ZN3sce4Json5ValueC1ENS0_9ValueTypeE", json_value_ctor_type as _);
     cd("_ZN3sce4Json5ValueC1Eb", json_value_ctor_bool as _);
     cd("_ZN3sce4Json5ValueC1El", json_value_ctor_long as _);
     cd("_ZN3sce4Json5ValueC1Em", json_value_ctor_ulong as _);
@@ -521,6 +552,10 @@ pub fn register(r: &mut Registry) {
         ("_ZNK3sce4Json5ValueixEPKc", json_value_index_key as _),
         ("_ZNK3sce4Json5ValueixEm", json_value_index_num as _),
         ("_ZNK3sce4Json5Value5countEv", json_value_count as _),
+        ("_ZNK3sce4Json5Value8getValueEm", json_value_get_value_num as _),
+        ("_ZNK3sce4Json5Value8getValueERKNS0_6StringE", json_value_get_value_key as _),
+        ("_ZN3sce4Json5Value10referValueEm", json_value_refer_value_num as _),
+        ("_ZNK3sce4Json6Object4sizeEv", json_object_size as _),
         ("_ZN3sce4Json5Value10referArrayEv", json_value_refer_array as _),
         ("_ZN3sce4Json5Value11referObjectEv", json_value_refer_object as _),
         ("_ZN3sce4Json5Value10referValueERKNS0_6StringE", json_value_refer_value as _),
@@ -558,12 +593,18 @@ pub fn register(r: &mut Registry) {
     ] {
         r.func(L, name, addr as u64);
     }
+    for nid in ["Xbl-LYVFNEE", "ukQodCmg99s", "bJWBpvGCIJU", "6tTbrt1O1SY"] {
+        r.func_nid(L, nid, &format!("sce::Json global callback setter ({nid}, inferred)"), json_initializer_set_callback as *const () as u64);
+    }
     r.func_nid(L, "00oCq0RwSAY", "sce::Json::Initializer::setGlobalNullAccessCallback (00oCq0RwSAY, inferred)", json_initializer_set_null_callback as *const () as u64);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests share the title's one store of values, and count what lives in it.
+    static ALONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     /// A guest object's storage (a Value's 32 bytes covers the 8-byte kinds too).
     fn obj() -> u64 {
@@ -577,8 +618,41 @@ mod tests {
         unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
 
+    /// Resident Evil Requiem's imports: a typed constructor, getValue by index and key,
+    /// referValue by index (null past the end or off an array), Object::size.
+    #[test]
+    fn typed_ctor_get_value_refer_by_index_object_size() {
+        let _alone = ALONE.lock();
+        unsafe {
+            let t = obj();
+            json_value_ctor_type(t, ty::OBJECT);
+            assert_eq!(json_value_get_type(t), ty::OBJECT);
+            json_value_dtor(t);
+
+            let v = obj();
+            json_value_ctor(v);
+            let src = r#"{"a":[10,20],"k":"x"}"#;
+            assert_eq!(json_parser_parse(v, src.as_ptr(), src.len() as u64), 0);
+            assert_eq!(json_object_size(json_value_get_object(v)), 2);
+            let key = obj();
+            json_string_ctor_cstr(key, c("a").as_ptr() as _);
+            let a = json_value_get_value_key(v, key);
+            assert_eq!(json_value_get_type(a), ty::ARRAY);
+            assert_eq!(*(json_value_get_uinteger(json_value_get_value_num(a, 1)) as *const u64), 20);
+            assert_eq!(json_value_get_type(json_value_get_value_num(a, 5)), ty::NULL);
+            let e = json_value_refer_value_num(a, 0);
+            assert_ne!(e, 0);
+            assert_eq!(*(json_value_get_uinteger(e) as *const u64), 10);
+            assert_eq!(json_value_refer_value_num(a, 2), 0);
+            assert_eq!(json_value_refer_value_num(v, 0), 0);
+            json_string_dtor(key);
+            json_value_dtor(v);
+        }
+    }
+
     #[test]
     fn guest_api_end_to_end() {
+        let _alone = ALONE.lock();
         unsafe {
             let base = with(|s| s.tree.live());
             let v = obj();

@@ -526,7 +526,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Moved to a monitor of another DPI: the size Windows suggests
             // (fullscreen keeps the monitor's).
             if !FULLSCREEN.load(Ordering::Relaxed) {
-                let r = unsafe { &*(lp as *const RECT) };
+                let r = unsafe { &*(::platform::guestspace::host(lp as u64) as *const RECT) };
                 unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
             }
             0

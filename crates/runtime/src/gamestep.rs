@@ -168,15 +168,15 @@ pub fn init(base: u64) {
 }
 
 fn rdf(a: u64) -> f32 {
-    unsafe { (a as *const f32).read_volatile() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const f32).read_volatile() }
 }
 
 fn rdq(a: u64) -> u64 {
-    unsafe { (a as *const u64).read_volatile() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_volatile() }
 }
 
 fn wrf(a: u64, v: f32) {
-    unsafe { (a as *mut f32).write_volatile(v) }
+    unsafe { (::platform::guestspace::host(a as u64) as *mut f32).write_volatile(v) }
 }
 
 /// A setting's float value through its pointer (NaN while the title has not set the pointer).
@@ -196,7 +196,7 @@ pub fn title_rate() -> Option<(f32, i32)> {
     if display == 0 || render == 0 {
         return None;
     }
-    Some((rdf(display + 0x28), unsafe { ((render + RENDER_VSYNC) as *const i32).read_volatile() }))
+    Some((rdf(display + 0x28), unsafe { (::platform::guestspace::host(((render + RENDER_VSYNC)) as u64) as *const i32).read_volatile() }))
 }
 
 impl Clock {
@@ -369,7 +369,7 @@ pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
     let own_flip = if pair_diag() {
         let base = BASE.load(Relaxed);
         let render = if base != 0 { rdq(base + RENDER) } else { 0 };
-        let ring = if render != 0 { unsafe { ((render + 8) as *const i32).read_volatile() } } else { -1 };
+        let ring = if render != 0 { unsafe { (::platform::guestspace::host(((render + 8)) as u64) as *const i32).read_volatile() } } else { -1 };
         let own = own_flip(ring);
         if PAIR_LEFT.load(Relaxed) > 0 {
             PAIR_LEFT.fetch_sub(1, Relaxed);

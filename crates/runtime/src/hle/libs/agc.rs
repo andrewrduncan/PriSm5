@@ -35,13 +35,13 @@ pub mod cb {
 struct Qword(u64);
 
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { std::ptr::read_volatile(a as *const Qword).0 }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const Qword).0 }
 }
 unsafe fn rd32(a: u64) -> u32 {
-    unsafe { std::ptr::read_volatile(a as *const u32) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { std::ptr::write_volatile(a as *mut Qword, Qword(v)) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut Qword, Qword(v)) }
 }
 
 /// Reserves `n` dwords at the command buffer's upward cursor (calling the
@@ -57,7 +57,7 @@ pub fn alloc_dw(buf: u64, n: u32) -> u64 {
         // (An atomic access needs 8-byte alignment on every host. A CommandBuffer holds pointers and
         // has it; one that does not is moved in two steps, as one thread at a time needs no more.)
         let at = buf + cb::CURSOR_UP;
-        let cursor = (at % 8 == 0).then(|| std::sync::atomic::AtomicU64::from_ptr(at as *mut u64));
+        let cursor = (at % 8 == 0).then(|| std::sync::atomic::AtomicU64::from_ptr(::platform::guestspace::host(at as u64) as *mut u64));
         let avail = |b: u64| -> u64 {
             let up = rd64(b + cb::CURSOR_UP) as i64;
             let down = rd64(b + cb::CURSOR_DOWN) as i64;
@@ -200,7 +200,7 @@ pub fn reg_index(addr: u32) -> u32 {
 fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
     let s = crate::mem::arena_alloc(0x40, 8);
     unsafe {
-        std::ptr::write_bytes(s as *mut u8, 0, 0x40);
+        std::ptr::write_bytes(::platform::guestspace::host(s as u64) as *mut u8, 0, 0x40);
         for table in 0..4u32 {
             let ds: Vec<&super::agc_defaults::Def> = defs.iter().filter(|d| d.table() == table).collect();
             let slots = ds.iter().map(|d| d.index() + 1).max().unwrap_or(0);
@@ -208,27 +208,27 @@ fn build_defaults(defs: &[super::agc_defaults::Def], what: &str) -> u64 {
                 continue;
             }
             let ptrs = crate::mem::arena_alloc(8 * slots as u64, 8);
-            std::ptr::write_bytes(ptrs as *mut u8, 0, 8 * slots as usize);
+            std::ptr::write_bytes(::platform::guestspace::host(ptrs as u64) as *mut u8, 0, 8 * slots as usize);
             for d in &ds {
                 let regs = crate::mem::arena_alloc(8 * d.regs.len() as u64, 8);
                 for (k, &(off, val)) in d.regs.iter().enumerate() {
-                    *((regs + 8 * k as u64) as *mut u32) = off;
-                    *((regs + 8 * k as u64 + 4) as *mut u32) = val;
+                    *(::platform::guestspace::host(((regs + 8 * k as u64)) as u64) as *mut u32) = off;
+                    *(::platform::guestspace::host(((regs + 8 * k as u64 + 4)) as u64) as *mut u32) = val;
                 }
-                *((ptrs + 8 * d.index() as u64) as *mut u64) = regs;
+                *(::platform::guestspace::host(((ptrs + 8 * d.index() as u64)) as u64) as *mut u64) = regs;
             }
-            *((s + 8 * table as u64) as *mut u64) = ptrs;
-            *((s + 0x20 + 4 * table as u64) as *mut u32) = slots;
+            *(::platform::guestspace::host(((s + 8 * table as u64)) as u64) as *mut u64) = ptrs;
+            *(::platform::guestspace::host(((s + 0x20 + 4 * table as u64)) as u64) as *mut u32) = slots;
         }
         let types = crate::mem::arena_alloc(12 * defs.len().max(1) as u64, 8);
         for (i, d) in defs.iter().enumerate() {
             let t = types + 12 * i as u64;
-            *(t as *mut u32) = d.id;
-            *((t + 4) as *mut u32) = d.loc;
-            *((t + 8) as *mut u32) = 0;
+            *(::platform::guestspace::host(t as u64) as *mut u32) = d.id;
+            *(::platform::guestspace::host(((t + 4)) as u64) as *mut u32) = d.loc;
+            *(::platform::guestspace::host(((t + 8)) as u64) as *mut u32) = 0;
         }
-        *((s + 0x30) as *mut u64) = types;
-        *((s + 0x38) as *mut u32) = defs.len() as u32;
+        *(::platform::guestspace::host(((s + 0x30)) as u64) as *mut u64) = types;
+        *(::platform::guestspace::host(((s + 0x38)) as u64) as *mut u32) = defs.len() as u32;
     }
     crate::info!("agc: {what} register defaults: {} register types", defs.len());
     s
@@ -252,6 +252,17 @@ pub use guest_gpu::shader_metadata::{shader_code_size, shader_registration, shad
 #[inline]
 pub fn instance_offset_slot(addr: u64) -> Option<u32> {
     guest_gpu::shader_metadata::instance_offset_slot(addr, crate::gpu::tune::plan_fast)
+}
+
+#[inline]
+pub fn base_vertex_slot(addr: u64) -> Option<u32> {
+    guest_gpu::shader_metadata::base_vertex_slot(addr, crate::gpu::tune::plan_fast)
+}
+
+/// The user-data slot in which a primitive shader takes a draw's base vertex, from its draw
+/// modifier: bit 0, slot in [13:9] (see `start_instance_slot`).
+fn base_vertex_slot_in(modifier: u64) -> Option<u8> {
+    (modifier & 1 != 0).then_some((modifier >> 9 & 0x1F) as u8)
 }
 
 /// The user-data slot in which a primitive shader takes the start instance of a draw, from its draw
@@ -293,32 +304,34 @@ fn the_draw_modifier_names_the_start_instances_slot() {
     ];
     for (m, vertex, index) in seen {
         // The three stand one behind the other, which no wrong reading of the fields gives.
-        assert_eq!((m & 1, m >> 9 & 0x1F), (1, vertex), "{m:#x}");
+        assert_eq!(base_vertex_slot_in(m), Some(vertex as u8), "{m:#x}");
         assert_eq!(start_instance_slot(m), Some(vertex as u8 + 1), "{m:#x}");
         assert_eq!((m & 8 != 0).then_some(m >> 24 & 0x3F), index, "{m:#x}");
         assert!(index.is_none_or(|i| i == vertex + 2), "{m:#x}");
     }
-    assert_eq!(start_instance_slot(0x40100004), Some(2), "a start instance alone");
+    assert_eq!((base_vertex_slot_in(0x40100004), start_instance_slot(0x40100004)), (None, Some(2)), "a start instance alone");
     assert_eq!((start_instance_slot(0x40000000), start_instance_slot(0x4c000008)), (None, None), "none, and a draw index alone");
 }
 
-/// The start-instance slot of a primitive shader object (`start_instance_slot`). On hardware an
+/// The base-vertex and start-instance slots of a primitive shader object (`base_vertex_slot_in`,
+/// `start_instance_slot`). On hardware an
 /// indirect draw has the command processor write its start instance there (START_INST_LOC), the
 /// program adds it to the instance id, and the instance id VGPR counts from 0.
-unsafe fn instance_offset_slot_of(h: u64, stage: u8) -> Option<u8> {
+unsafe fn draw_slots_of(h: u64, stage: u8) -> guest_gpu::shader_metadata::DrawSlots {
     use shader::*;
     let sp = unsafe { rd64(h + SPECIALS) };
     if stage != 2 || sp == 0 {
-        return None;
+        return Default::default();
     }
     let modifier = unsafe { rd64(sp + specials::DRAW_MODIFIER) };
-    let end = unsafe { *((sp + specials::USER_DATA_RANGE + 2) as *const u16) };
+    let end = unsafe { *(::platform::guestspace::host(((sp + specials::USER_DATA_RANGE + 2)) as u64) as *const u16) };
     let slot = start_instance_slot(modifier).filter(|&s| (s as u16) < end);
+    let base_vertex = base_vertex_slot_in(modifier).filter(|&s| (s as u16) < end);
     static SEEN: Mutex<Option<std::collections::HashSet<(u64, Option<u8>)>>> = Mutex::new(None);
     if SEEN.lock().get_or_insert_with(Default::default).insert((modifier, slot)) {
-        crate::info!("agc: primitive shaders with draw modifier {modifier:#x}: start instance in user-data slot {slot:?} (shader {h:#x})");
+        crate::info!("agc: primitive shaders with draw modifier {modifier:#x}: base vertex in user-data slot {base_vertex:?}, start instance in {slot:?} (shader {h:#x})");
     }
-    slot
+    guest_gpu::shader_metadata::DrawSlots { base_vertex, start_instance: slot }
 }
 
 pub mod shader {
@@ -383,7 +396,7 @@ unsafe fn log_shader_info(h: u64) {
     let readable = |a: u64, n: u64| a != 0 && crate::platform::loader_hooks::guest_readable(a, n);
     let words = |a: u64, n: u64| (0..n).map(|i| format!("{:08x}", unsafe { rd32(a + 4 * i) })).collect::<Vec<_>>().join(" ");
     unsafe {
-        let stage = *((h + TYPE) as *const u8);
+        let stage = *(::platform::guestspace::host(((h + TYPE)) as u64) as *const u8);
         let mut s = format!("agc: shader info {h:#x} stage {stage} header [{}]", words(h, 0x60 / 4));
         let sp = rd64(h + SPECIALS);
         if readable(sp, 0x30) {
@@ -394,12 +407,12 @@ unsafe fn log_shader_info(h: u64) {
             s += &format!(" userdata [{}]", words(ud, 0x40 / 4));
             let d = rd64(ud + UD_DIRECT);
             if readable(d, 0x40) {
-                let v: Vec<String> = (0..32).map(|i| format!("{:04x}", *((d + 2 * i) as *const u16))).collect();
+                let v: Vec<String> = (0..32).map(|i| format!("{:04x}", *(::platform::guestspace::host(((d + 2 * i)) as u64) as *const u16))).collect();
                 s += &format!(" direct [{}]", v.join(" "));
             }
         }
         let regs = rd64(h + SH_REGS);
-        let n = *((h + NUM_SH) as *const u8) as u64;
+        let n = *(::platform::guestspace::host(((h + NUM_SH)) as u64) as *const u8) as u64;
         if readable(regs, 8 * n) {
             let v: Vec<String> = (0..n).map(|i| format!("{:x}={:08x}", rd32(regs + 8 * i), rd32(regs + 8 * i + 4))).collect();
             s += &format!(" sh [{}]", v.join(" "));
@@ -484,7 +497,7 @@ unsafe fn interpolant_entries(regs: u64, gs: u64, ps: u64, tail: bool) -> i32 {
     unsafe {
         let n_in = if ps != 0 { rd32(ps + 0x50) } else { 0 };
         let ins = if ps != 0 { rd64(ps + INPUT_SEMANTICS) } else { 0 };
-        let n_out = if gs != 0 { *((gs + 0x56) as *const u16) as u64 } else { 0 };
+        let n_out = if gs != 0 { *(::platform::guestspace::host(((gs + 0x56)) as u64) as *const u16) as u64 } else { 0 };
         let outs = if gs != 0 { rd64(gs + OUTPUT_SEMANTICS) } else { 0 };
         // Custom-interpolated 32-bit inputs (semantic bit 24, no f16 halves): the program
         // interpolates them itself (`rdna::translate::PsInput::custom`).
@@ -512,8 +525,8 @@ unsafe fn interpolant_entries(regs: u64, gs: u64, ps: u64, tail: bool) -> i32 {
             } else {
                 i
             };
-            *((regs + 8 * i as u64) as *mut u32) = REG_SPI_PS_INPUT_CNTL_0 + i;
-            *((regs + 8 * i as u64 + 4) as *mut u32) = value;
+            *(::platform::guestspace::host(((regs + 8 * i as u64)) as u64) as *mut u32) = REG_SPI_PS_INPUT_CNTL_0 + i;
+            *(::platform::guestspace::host(((regs + 8 * i as u64 + 4)) as u64) as *mut u32) = value;
         }
     }
     0
@@ -617,10 +630,10 @@ sysv! {
             }
         }
         wr64(h + CODE, code);
-        let stage = *((h + TYPE) as *const u8);
+        let stage = *(::platform::guestspace::host(((h + TYPE)) as u64) as *const u8);
         if let Some(lo_reg) = program_register(stage) {
             let regs = rd64(h + SH_REGS);
-            let n = *((h + NUM_SH) as *const u8) as u64;
+            let n = *(::platform::guestspace::host(((h + NUM_SH)) as u64) as *const u8) as u64;
             let mut patched = false;
             for i in 0..n {
                 let e = regs + 8 * i;
@@ -629,8 +642,8 @@ sysv! {
                     let hi = rd32(e + 12);
                     // (The program's place in its code: from the last code's address when created before.)
                     let addr = code.wrapping_add(((lo << 8) | (((hi & 0xFF) as u64) << 40)).wrapping_sub(before.unwrap_or(0)));
-                    *((e + 4) as *mut u32) = (addr >> 8) as u32;
-                    *((e + 12) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
+                    *(::platform::guestspace::host(((e + 4)) as u64) as *mut u32) = (addr >> 8) as u32;
+                    *(::platform::guestspace::host(((e + 12)) as u64) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
                     patched = true;
                     break;
                 }
@@ -645,16 +658,16 @@ sysv! {
         if let Some(lo_reg) = program_register(stage) {
             // Program address as programmed (code may hold data before it).
             let regs = rd64(h + SH_REGS);
-            let n = *((h + NUM_SH) as *const u8) as u64;
+            let n = *(::platform::guestspace::host(((h + NUM_SH)) as u64) as *const u8) as u64;
             for i in 0..n.saturating_sub(1) {
                 let e = regs + 8 * i;
                 if rd32(e) == lo_reg {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr) as usize;
                     let extent = guest_gpu::shader_metadata::registered_shader_code_extent(size);
-                    let instance_slot = instance_offset_slot_of(h, stage);
+                    let slots = draw_slots_of(h, stage);
                     if !crate::gpu::backend::register_shader_code(addr, extent, || {
-                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
+                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || slots);
                     }) {
                         return ERR_INVALID_SHADER_PROGRAM;
                     }
@@ -695,7 +708,7 @@ sysv! {
     /// (DeS, GR, NBA, Ratchet, SAROS, SM2.)
     fn sceAgcGetGsPrimPayload(payload: *mut u32, gs: u64) -> i32 {
         if payload.is_null() || gs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
-        let n = *((gs + shader::NUM_CX) as *const u8) as usize;
+        let n = *(::platform::guestspace::host(((gs + shader::NUM_CX)) as u64) as *const u8) as usize;
         let regs = rd64(gs + shader::CX_REGS);
         if n > 0 && regs == 0 { return ERR_INVALID_SHADER_PROGRAM; }
         let cx: Vec<(u32, u32)> = (0..n as u64).map(|i| (rd32(regs + 8 * i), rd32(regs + 8 * i + 4))).collect();
@@ -733,21 +746,21 @@ sysv! {
             copy_reg(cx, gsp + specials::VGT_SHADER_STAGES_EN);
             let mut stages = rd32(cx + 4);
             if hsp != 0 { stages |= rd32(hsp + specials::VGT_SHADER_STAGES_EN + 4); }
-            *((cx + 4) as *mut u32) = stages;
+            *(::platform::guestspace::host(((cx + 4)) as u64) as *mut u32) = stages;
             if stages & 0x20 != 0 {
                 copy_reg(cx + 8, gsp + specials::VGT_GS_OUT_PRIM_TYPE); // real GS: its own output type
             } else if hsp != 0 {
                 copy_reg(cx + 8, hsp + specials::VGT_GS_OUT_PRIM_TYPE);
             } else {
-                *((cx + 8) as *mut u32) = REG_VGT_GS_OUT_PRIM_TYPE;
-                *((cx + 12) as *mut u32) = gs_out_prim(prim);
+                *(::platform::guestspace::host(((cx + 8)) as u64) as *mut u32) = REG_VGT_GS_OUT_PRIM_TYPE;
+                *(::platform::guestspace::host(((cx + 12)) as u64) as *mut u32) = gs_out_prim(prim);
             }
         }
         if uc != 0 {
             copy_reg(uc, gsp + specials::GE_CNTL);
             copy_reg(uc + 8, if hsp != 0 { hsp } else { gsp } + specials::GE_USER_VGPR_EN);
-            *((uc + 16) as *mut u32) = REG_VGT_PRIMITIVE_TYPE;
-            *((uc + 20) as *mut u32) = prim;
+            *(::platform::guestspace::host(((uc + 16)) as u64) as *mut u32) = REG_VGT_PRIMITIVE_TYPE;
+            *(::platform::guestspace::host(((uc + 20)) as u64) as *mut u32) = prim;
         }
         0
     }
@@ -767,9 +780,9 @@ sysv! {
     fn sceAgcUpdatePrimState(cx: u64, uc: u64, prim: u32) -> i32 {
         if cx != 0 && rd32(cx + 4) & 0x24 == 0 {
             let v = rd32(cx + 12);
-            *((cx + 12) as *mut u32) = (v & !7) | gs_out_prim(prim);
+            *(::platform::guestspace::host(((cx + 12)) as u64) as *mut u32) = (v & !7) | gs_out_prim(prim);
         }
-        if uc != 0 { *((uc + 20) as *mut u32) = prim; }
+        if uc != 0 { *(::platform::guestspace::host(((uc + 20)) as u64) as *mut u32) = prim; }
         0
     }
 }
@@ -781,8 +794,8 @@ unsafe fn describe_shader(sh: u64) -> String {
         return "null".into();
     }
     unsafe {
-        let ty = *((sh + TYPE) as *const u8);
-        let (ncx, nsh) = (*((sh + NUM_CX) as *const u8), *((sh + NUM_SH) as *const u8));
+        let ty = *(::platform::guestspace::host(((sh + TYPE)) as u64) as *const u8);
+        let (ncx, nsh) = (*(::platform::guestspace::host(((sh + NUM_CX)) as u64) as *const u8), *(::platform::guestspace::host(((sh + NUM_SH)) as u64) as *const u8));
         let regs = rd64(sh + SH_REGS);
         let sh_regs: Vec<String> = if regs != 0 { (0..nsh as u64).map(|i| format!("{:#x}={:#x}", rd32(regs + 8 * i), rd32(regs + 8 * i + 4))).collect() } else { Vec::new() };
         format!("{sh:#x} type {ty} code {:#x} size {:#x} cx {ncx} sh {nsh} [{}]", rd64(sh + CODE), rd32(sh + SHADER_SIZE), sh_regs.join(" "))
@@ -795,7 +808,7 @@ unsafe fn fused_type(front: u64, back: u64) -> Option<u8> {
     if front == 0 || back == 0 {
         return None;
     }
-    let (f, b) = unsafe { (*((front + shader::TYPE) as *const u8), *((back + shader::TYPE) as *const u8)) };
+    let (f, b) = unsafe { (*(::platform::guestspace::host(((front + shader::TYPE)) as u64) as *const u8), *(::platform::guestspace::host(((back + shader::TYPE)) as u64) as *const u8)) };
     match (f, b) {
         (4, 6) => Some(2),
         (5, 7) => Some(3),
@@ -810,19 +823,19 @@ const SHADER_HEAD: usize = 0x60;
 unsafe fn fuse(out: u64, front: u64, back: u64, memory: u64, ty: u8) {
     use shader::*;
     unsafe {
-        std::ptr::copy(back as *const u8, out as *mut u8, SHADER_HEAD);
-        *((out + TYPE) as *mut u8) = ty;
-        let n = *((back + NUM_SH) as *const u8) as u64;
+        std::ptr::copy(::platform::guestspace::host(back as u64) as *const u8, ::platform::guestspace::host(out as u64) as *mut u8, SHADER_HEAD);
+        *(::platform::guestspace::host(((out + TYPE)) as u64) as *mut u8) = ty;
+        let n = *(::platform::guestspace::host(((back + NUM_SH)) as u64) as *const u8) as u64;
         let src = rd64(back + SH_REGS);
         if n != 0 && src != 0 {
-            std::ptr::copy(src as *const u8, memory as *mut u8, 8 * n as usize);
-            *((out + SH_REGS) as *mut u64) = memory;
+            std::ptr::copy(::platform::guestspace::host(src as u64) as *const u8, ::platform::guestspace::host(memory as u64) as *mut u8, 8 * n as usize);
+            *(::platform::guestspace::host(((out + SH_REGS)) as u64) as *mut u64) = memory;
         }
         // The front stage's registers: its program address and RSRC1 (VGPRS bits 0-5, SGPRS 6-9).
         let (lo_reg, back_lo) = if ty == 2 { (0x0C8u32, 0x088u32) } else { (0x148, 0x108) };
         let regs = |sh: u64| -> Vec<(u32, u32)> {
             let p = rd64(sh + SH_REGS);
-            let k = *((sh + NUM_SH) as *const u8) as u64;
+            let k = *(::platform::guestspace::host(((sh + NUM_SH)) as u64) as *const u8) as u64;
             if p == 0 { Vec::new() } else { (0..k).map(|i| (rd32(p + 8 * i), rd32(p + 8 * i + 4))).collect() }
         };
         let fr = regs(front);
@@ -836,16 +849,16 @@ unsafe fn fuse(out: u64, front: u64, back: u64, memory: u64, ty: u8) {
             let at = memory + 8 * i;
             let r = rd32(at);
             if r == lo_reg || (!has_front && r == back_lo) {
-                *(at as *mut u32) = lo_reg;
-                *((at + 4) as *mut u32) = (code >> 8) as u32;
+                *(::platform::guestspace::host(at as u64) as *mut u32) = lo_reg;
+                *(::platform::guestspace::host(((at + 4)) as u64) as *mut u32) = (code >> 8) as u32;
             } else if r == lo_reg + 1 || (!has_front && r == back_lo + 1) {
-                *(at as *mut u32) = lo_reg + 1;
-                *((at + 4) as *mut u32) = (code >> 40) as u32;
+                *(::platform::guestspace::host(at as u64) as *mut u32) = lo_reg + 1;
+                *(::platform::guestspace::host(((at + 4)) as u64) as *mut u32) = (code >> 40) as u32;
             } else if r == back_lo + 2 || r == lo_reg + 2 {
                 let v = rd32(at + 4);
                 let vg = (v & 0x3F).max(front_rsrc1 & 0x3F);
                 let sg = ((v >> 6) & 0xF).max((front_rsrc1 >> 6) & 0xF);
-                *((at + 4) as *mut u32) = (v & !0x3FF) | vg | (sg << 6);
+                *(::platform::guestspace::host(((at + 4)) as u64) as *mut u32) = (v & !0x3FF) | vg | (sg << 6);
             } else if r == back_lo + 3 || r == lo_reg + 3 {
                 // RSRC2: the user SGPRs (count in bits 1-5, its high bit 27) the larger of the
                 // two halves': the front half runs first and reads its own (STAR WARS Galactic
@@ -858,7 +871,7 @@ unsafe fn fuse(out: u64, front: u64, back: u64, memory: u64, ty: u8) {
                 if ty == 2 {
                     w = (w & !(3 << 16)) | ((v >> 16) & 3).max((front_rsrc2 >> 16) & 3) << 16;
                 }
-                *((at + 4) as *mut u32) = w;
+                *(::platform::guestspace::host(((at + 4)) as u64) as *mut u32) = w;
             }
         }
     }
@@ -886,8 +899,8 @@ sysv! {
         }
         let Some(_) = fused_type(first, second) else { return 0x8A6C_0008u32 as i32 };
         if out != 0 {
-            *(out as *mut u64) = 8 * *((second + shader::NUM_SH) as *const u8) as u64;
-            *((out + 8) as *mut u32) = 4;
+            *(::platform::guestspace::host(out as u64) as *mut u64) = 8 * *(::platform::guestspace::host(((second + shader::NUM_SH)) as u64) as *const u8) as u64;
+            *(::platform::guestspace::host(((out + 8)) as u64) as *mut u32) = 4;
         }
         0
     }
@@ -902,7 +915,7 @@ sysv! {
             crate::info!("agc: fusing into {out:#x} with memory {memory:#x}: front {}; back {}", describe_shader(first), describe_shader(second));
         }
         let Some(ty) = fused_type(first, second) else { return 0x8A6C_0008u32 as i32 };
-        if out == 0 || (memory == 0 && *((second + shader::NUM_SH) as *const u8) != 0) {
+        if out == 0 || (memory == 0 && *(::platform::guestspace::host(((second + shader::NUM_SH)) as u64) as *const u8) != 0) {
             return 0x8A6C_0008u32 as i32;
         }
         fuse(out, first, second, memory, ty);
@@ -1028,13 +1041,13 @@ mod create_tests {
         let mut mem = Box::new([0u64; 64]);
         let h = mem.as_mut_ptr() as u64;
         unsafe {
-            *(h as *mut u32) = shader::MAGIC;
-            *((h + 4) as *mut u32) = shader::VERSION;
-            *((h + shader::SH_REGS) as *mut u64) = 0x80 - shader::SH_REGS;
-            *((h + shader::TYPE) as *mut u8) = 1;
-            *((h + shader::NUM_SH) as *mut u8) = 2;
+            *(::platform::guestspace::host(h as u64) as *mut u32) = shader::MAGIC;
+            *(::platform::guestspace::host(((h + 4)) as u64) as *mut u32) = shader::VERSION;
+            *(::platform::guestspace::host(((h + shader::SH_REGS)) as u64) as *mut u64) = 0x80 - shader::SH_REGS;
+            *(::platform::guestspace::host(((h + shader::TYPE)) as u64) as *mut u8) = 1;
+            *(::platform::guestspace::host(((h + shader::NUM_SH)) as u64) as *mut u8) = 2;
             for (i, v) in [8u32, 1, 9, 0].into_iter().enumerate() {
-                *((h + 0x80 + 4 * i as u64) as *mut u32) = v;
+                *(::platform::guestspace::host(((h + 0x80 + 4 * i as u64)) as u64) as *mut u32) = v;
             }
         }
         let code = Box::new([0u64; 512]);
@@ -1055,7 +1068,7 @@ mod create_tests {
         let base = room.as_mut_ptr() as u64;
         let mut bytes = [0u64; 9];
         let b = bytes.as_mut_ptr() as u64 + 4;
-        let put = |at: u64, v: u64| unsafe { ((b + at) as *mut u64).write_unaligned(v) };
+        let put = |at: u64, v: u64| unsafe { (::platform::guestspace::host(((b + at)) as u64) as *mut u64).write_unaligned(v) };
         put(cb::BOTTOM, base);
         put(cb::TOP, base + 64);
         put(cb::CURSOR_UP, base);

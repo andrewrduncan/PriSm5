@@ -873,7 +873,8 @@ impl ChunkState {
         let k = if indexed { 3 } else { 2 };
         let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
         let inst_loc = start_instance_register(locations.start_instance, &self.regs.sh, &self.regs.ctx);
-        for (loc, v) in [(locations.base_vertex, bv), (inst_loc, si), number.unwrap_or((0, 0))] {
+        let base = base_vertex_write(locations.base_vertex, bv, &self.regs.sh, &self.regs.ctx);
+        for (loc, v) in [base, (inst_loc, si), number.unwrap_or((0, 0))] {
             if loc != 0 {
                 put_reg(&mut self.regs.sh, Space::Sh, SH_DWORDS, loc as usize, v);
             }
@@ -888,7 +889,8 @@ impl ChunkState {
             _ => return,
         };
         let inst_loc = start_instance_register(locations.start_instance, &self.regs.sh, &self.regs.ctx);
-        for r in [locations.base_vertex, inst_loc, number.map_or(0, |n| n.0)] {
+        let base = base_vertex_write(locations.base_vertex, 0, &self.regs.sh, &self.regs.ctx).0;
+        for r in [base, inst_loc, number.map_or(0, |n| n.0)] {
             if r != 0 && !unknown.contains(&r) {
                 unknown.push(r);
             }
@@ -1643,6 +1645,19 @@ fn start_instance_register(named: u32, sh: &[u32], ctx: &[u32]) -> u32 {
     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s)
 }
 
+/// The SH register an indirect draw's base vertex goes to and what is written there: the register
+/// its packet names gets `bv`. Where it names none (our Agc builders), the draw made from the record
+/// carries the base vertex, so the vertex ids have it: the slot in which the bound program adds one
+/// itself gets 0. ((0, _): none.) Left alone it held whatever the title's data was there before:
+/// Resident Evil Requiem's programs added that to every vertex id, read past their buffers, and the
+/// screen stayed black.
+fn base_vertex_write(named: u32, bv: u32, sh: &[u32], ctx: &[u32]) -> (u32, u32) {
+    if named != 0 {
+        return (named, bv);
+    }
+    (crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s), 0)
+}
+
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
 /// Flushes and cache actions that compute queues' parallel runs keep inside
 /// them (front end 2: their chunks keep a barrier in the batch and order
@@ -1842,18 +1857,18 @@ struct Pred {
 }
 
 unsafe fn rd32(a: u64) -> u32 {
-    unsafe { std::ptr::read_volatile(a as *const u32) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) }
 }
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { std::ptr::read_volatile(a as *const u64) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) }
 }
 unsafe fn wr32(a: u64, v: u32) {
     super::precache::invalidate(a, 4);
-    unsafe { std::ptr::write_volatile(a as *mut u32, v) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u32, v) }
 }
 unsafe fn wr64(a: u64, v: u64) {
     super::precache::invalidate(a, 8);
-    unsafe { std::ptr::write_volatile(a as *mut u64, v) }
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(a as u64) as *mut u64, v) }
 }
 
 fn addr64(lo: u32, hi: u32) -> u64 {
@@ -2075,7 +2090,7 @@ impl Fetched {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| std::env::var("DS_CP_FETCH").ok().as_deref() != Some("0"));
         let n = size as usize;
-        let words = if on && size > 0 && size <= FETCH_DWORDS && valid(base, 4 * n as u64) { unsafe { std::slice::from_raw_parts(base as *const u32, n) }.to_vec() } else { Vec::new() };
+        let words = if on && size > 0 && size <= FETCH_DWORDS && valid(base, 4 * n as u64) { unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base as u64) as *const u32, n) }.to_vec() } else { Vec::new() };
         Fetched { base, words, live: false }
     }
 
@@ -2083,7 +2098,7 @@ impl Fetched {
     /// fetched); None when they straddle the fetched range.
     fn slice(&self, a: u64, len: usize) -> Option<&[u32]> {
         if self.words.is_empty() {
-            return valid(a, 4 * len as u64).then(|| unsafe { std::slice::from_raw_parts(a as *const u32, len) });
+            return valid(a, 4 * len as u64).then(|| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u32, len) });
         }
         let i = (a.checked_sub(self.base)? / 4) as usize;
         self.words.get(i..i + len)
@@ -2227,7 +2242,7 @@ pub(super) fn metal_missed_wait(wait: &guest_gpu::ir::Wait, since: Instant, reac
 #[test]
 fn metal_label_history_keeps_write_width_and_submission_time() {
     let word = Box::new(0u64);
-    let address = &*word as *const u64 as u64;
+    let address = &*::platform::guestspace::host(word as u64) as *const u64 as u64;
     let started = Instant::now();
     let mut wait = guest_gpu::ir::Wait {
         at: guest_gpu::pm4::WaitAddress { control: 0x13, address, wide: true },
@@ -2481,10 +2496,10 @@ fn wake_label(addr: u64, bytes: u8) {
     if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(addr as *const core::ffi::c_void) };
+    unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(::platform::guestspace::host(addr as u64) as *const core::ffi::c_void) };
     if bytes >= 8 {
         // A 32-bit wait on its upper half.
-        unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll((addr + 4) as *const core::ffi::c_void) };
+        unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(::platform::guestspace::host(((addr + 4)) as u64) as *const core::ffi::c_void) };
     }
 }
 
@@ -2987,7 +3002,7 @@ fn note_block(queue: &str, addr: u64, bytes: u64, at: u64) {
     }
     let mut a = addr & !7;
     while a < addr + bytes {
-        let v = if valid(a, 8) { unsafe { std::ptr::read_volatile(a as *const u64) } } else { 0 };
+        let v = if valid(a, 8) { unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) } } else { 0 };
         note_write(queue, a, v, at);
         a += 8;
     }
@@ -7015,10 +7030,11 @@ impl Cp {
                             break;
                         }
                         let inst_loc = start_instance_register(locations.start_instance, &st.sh, &st.ctx);
+                        let base = base_vertex_write(locations.base_vertex, 0, &st.sh, &st.ctx).0;
                         let registers = move |i: u64| {
                             let a = first + i * stride + if indexed { 12 } else { 8 };
                             let (bv, si) = unsafe { (rd32(a), rd32(a + 4)) };
-                            [(locations.base_vertex, bv), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
+                            [(base, if locations.base_vertex != 0 { bv } else { 0 }), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
                         };
                         for (loc, v) in registers(0).into_iter().filter(|r| r.0 != 0) {
                             st.write(Bank::Shader, loc as usize, v);
@@ -7040,8 +7056,9 @@ impl Cp {
                         if want_gfx && indexed && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(super::shaders::ngg_addr_of(&ScanRegs { sh: &st.sh, ctx: &st.ctx })) {
                             base_inst = Some((inst_loc - 0x8C) as u16);
                         }
-                        if vtx_loc != 0 {
-                            st.write(Bank::Shader, vtx_loc as usize, bv);
+                        let (base, v) = base_vertex_write(vtx_loc, bv, &st.sh, &st.ctx);
+                        if base != 0 {
+                            st.write(Bank::Shader, base as usize, v);
                         }
                         if inst_loc != 0 && base_inst.is_none() {
                             st.write(Bank::Shader, inst_loc as usize, si);
@@ -7118,7 +7135,7 @@ impl Cp {
         if size == 0 || !valid(addr, 4 * size as u64) {
             return;
         }
-        let words = unsafe { std::slice::from_raw_parts(addr as *const u32, size as usize) };
+        let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size as usize) };
         let mut h = super::fx::FxHasher::default();
         hash_words(&mut h, words);
         let contents = h.finish();
@@ -7301,7 +7318,7 @@ impl Cp {
         }
         let write = move || {
             for rb in 0..16u64 {
-                unsafe { ((a + 16 * rb) as *mut u64).write_unaligned(v) };
+                unsafe { (::platform::guestspace::host(((a + 16 * rb)) as u64) as *mut u64).write_unaligned(v) };
             }
         };
         self.effect(false, Some((a, ZPASS_BYTES)), Box::new(write));
@@ -7811,16 +7828,16 @@ impl Cp {
                 let regs: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x10C + i))).collect();
                 let ls: Vec<String> = (0..12).map(|i| format!("{:08x}", self.reg(Space::Sh, 0x14C + i))).collect();
                 let mem: Vec<String> = if a >= 1 << 32 && crate::mem::mapped(a, 48) {
-                    (0..12).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile((a + 4 * i) as *const u32) })).collect()
+                    (0..12).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 4 * i) as *const u32) })).collect()
                 } else {
                     Vec::new()
                 };
                 crate::info!("gpu[{}]: tessellated draw: HS user regs {} | LS user regs {} | at USER_DATA_ADDR_HS {a:#x}: {}", self.name, regs.join(" "), ls.join(" "), mem.join(" "));
                 // (The ring table that its words 2-3 name.)
                 if crate::mem::mapped(a, 16) {
-                    let t = unsafe { std::ptr::read_volatile((a + 8) as *const u64) };
+                    let t = unsafe { std::ptr::read_volatile(::platform::guestspace::host(a + 8) as *const u64) };
                     if t >= 1 << 32 && crate::mem::mapped(t, 256) {
-                        let w: Vec<String> = (0..64).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile((t + 4 * i) as *const u32) })).collect();
+                        let w: Vec<String> = (0..64).map(|i| format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(t + 4 * i) as *const u32) })).collect();
                         crate::info!("gpu[{}]: tessellated draw: table {t:#x}: {}", self.name, w.join(" "));
                     }
                 }
@@ -8083,6 +8100,15 @@ impl Cp {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr(self)).map_or(0, |s| GS_USER_DATA + s)
     }
 
+    /// Before an indirect draw whose packet names no base-vertex register (`base_vertex_write`).
+    #[inline]
+    fn clear_base_vertex(&mut self, named: u32) {
+        let (r, v) = base_vertex_write(named, 0, &self.regs.sh, &self.regs.ctx);
+        if named == 0 && r != 0 && self.reg(Space::Sh, r) != v {
+            self.set_reg(Space::Sh, r, v);
+        }
+    }
+
     /// Whether an indexed indirect draw's arguments (`first` index, `count`
     /// indices) run past the bound index buffer (INDEX_BUFFER_SIZE, in
     /// indices; 0: not set, not checked). No draw the title makes does: past
@@ -8214,6 +8240,7 @@ impl Cp {
     fn draw_indirect_multi(&mut self, indexed: bool, offset: u32, locations: ir::Locations, draw_index: ir::DrawIndex, max_count: u32, count_address: Option<u64>, stride: u32) -> String {
         let (vtx_loc, inst_loc) = (locations.base_vertex, locations.start_instance);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
+        self.clear_base_vertex(vtx_loc);
         let mut count = max_count;
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -9222,6 +9249,7 @@ impl Cp {
                 let args = match draw {
                     Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } => self.direct_args(&draw),
                     Draw::Indirect { indexed, offset, locations } => 'args: {
+                        self.clear_base_vertex(locations.base_vertex);
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + offset as u64;
                         let ta = super::exec::draw::trace_args_addr();
@@ -9240,7 +9268,8 @@ impl Cp {
                         // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
                         let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
                             1
-                        } else if self.instance_offset_loc() != 0 {
+                        } else if self.instance_offset_loc() != 0 || super::shaders::culls_primitives(super::shaders::ngg_addr(self)) {
+                            // (Triangle subgroups are assembled from arguments the CPU knows.)
                             2
                         } else if super::capture::capturing() || super::verify::args_check_on() {
                             3
@@ -9833,7 +9862,7 @@ impl Cp {
             self.list_dump_before(at, target, size);
             // `DS_BRANCH_DUMP=1` (diagnosis): the words a taken branch runs (GPU-built lists).
             if std::env::var("DS_BRANCH_DUMP").is_ok() && target != 0 && super::cp::guest_readable(target, size as u64 * 4) {
-                let w = unsafe { std::slice::from_raw_parts(target as *const u32, (size as usize).min(400)) };
+                let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(target as u64) as *const u32, (size as usize).min(400)) };
                 crate::info!("BRANCH target {target:#x} size {size}: {}", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
             }
             static CALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -9861,7 +9890,7 @@ impl Cp {
         }
         self.list_dumps += 1;
         let n = self.list_dumps;
-        let words = unsafe { std::slice::from_raw_parts(target as *const u8, 4 * size as usize) };
+        let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(target as u64) as *const u8, 4 * size as usize) };
         let _ = std::fs::write(format!("{dir}/list{n:02}.bin"), words);
         let _ = std::fs::write(format!("{dir}/list{n:02}.before"), self.list_dump_regs());
         crate::info!("list dump {n}: flip {frame}, branch at {at:#x}, depth {}, list {target:#x} of {size} dwords", self.depth);
@@ -9879,7 +9908,7 @@ impl Cp {
         let (Some((dir, _)), n) = (list_dump(), self.list_dumps) else { return };
         let _ = std::fs::write(format!("{dir}/list{n:02}.after"), self.list_dump_regs());
         if guest_readable(addr, 4 * size as u64) {
-            let _ = std::fs::write(format!("{dir}/list{n:02}.next"), unsafe { std::slice::from_raw_parts(addr as *const u8, 4 * size as usize) });
+            let _ = std::fs::write(format!("{dir}/list{n:02}.next"), unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u8, 4 * size as usize) });
         }
         crate::info!("list dump {n}: then {addr:#x} of {size} dwords at depth {}; registers {} context, {} shader, {} other", self.depth, self.regs.ctx.len(), self.regs.sh.len(), self.regs.uc.len());
     }
@@ -10307,7 +10336,7 @@ impl Cp {
                                 unsafe { wr32(d, rd32(s)) };
                             }
                         } else {
-                            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize) };
+                            unsafe { std::ptr::copy(::platform::guestspace::host(src as u64) as *const u8, ::platform::guestspace::host(dst as u64) as *mut u8, bytes as usize) };
                             // Shared copies checked in this epoch are stale now.
                             super::precache::invalidate(dst, bytes);
                         }
@@ -10395,7 +10424,7 @@ impl Cp {
             let vals: Vec<u32> = (0..num).map(|i| gds_read(4 * (idx + i))).collect();
             gds_note(&self.name, self.cur_packet, || format!("RELEASE_MEM GDS[{idx}..+{num}] -> {a:#x}: {vals:x?}"));
             for (i, v) in vals.iter().enumerate() {
-                unsafe { ((a + 4 * i as u64) as *mut u32).write_volatile(*v) };
+                unsafe { (::platform::guestspace::host(((a + 4 * i as u64)) as u64) as *mut u32).write_volatile(*v) };
             }
             super::replay::note_cp_write(a, 4 * num);
             return;
@@ -11240,7 +11269,7 @@ mod occlusion_tests {
         let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
         let a = crate::mem::MMAP_BASE + 0x9000_0000;
         MEM.lock().map(a, len, VmaKind::Direct, prot, phys, 0, "occlusion query test").unwrap();
-        let words = a as *mut u32;
+        let words = ::platform::guestspace::host(a as u64) as *mut u32;
         (0..68).for_each(|k| unsafe { words.add(k).write_volatile(0xDEAD) });
         let mut cp = super::Cp::new("occlusion-query", true);
         let mut exec = super::super::exec::Exec::new("occlusion-query").unwrap();
@@ -11265,7 +11294,7 @@ mod occlusion_tests {
         e.submit_for("occlusion query test");
         e.wait_own();
         for rb in 0..16u64 {
-            let c = |x: u64| unsafe { ((a + 16 * rb + x) as *const u64).read_volatile() };
+            let c = |x: u64| unsafe { (::platform::guestspace::host(((a + 16 * rb + x)) as u64) as *const u64).read_volatile() };
             assert!(c(0) >> 63 == 1 && c(8) >> 63 == 1 && c(8) > c(0), "render backend {rb}: {:#x} {:#x}", c(0), c(8));
         }
         (64..68).for_each(|k| assert_eq!(unsafe { words.add(k).read_volatile() }, 0xDEAD, "past the counters"));
@@ -11297,7 +11326,7 @@ mod relay_tests {
         let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
         let base = crate::mem::MMAP_BASE + 0x9100_0000;
         MEM.lock().map(base, len, VmaKind::Direct, prot, phys, 0, "relay test").unwrap();
-        let read = |a: u64| unsafe { (a as *const u32).read_volatile() };
+        let read = |a: u64| unsafe { (::platform::guestspace::host(a) as *const u32).read_volatile() };
         let send = |cp: &mut super::Cp, op: u32, body: &[u32]| {
             let p = |i: u64| body[i as usize];
             let h = 3 << 30 | (body.len() as u32 - 1) << 16 | op << 8;
@@ -11718,7 +11747,7 @@ mod multi_run_tests {
         let write = |packets: &[Vec<u32>]| {
             let mut a = base;
             for &w in packets.iter().flatten() {
-                unsafe { (a as *mut u32).write(w) };
+                unsafe { (::platform::guestspace::host(a as u64) as *mut u32).write(w) };
                 a += 4;
             }
             a
@@ -12011,7 +12040,7 @@ mod scan_path_tests {
                     found.push(a);
                 }
                 for &w in p {
-                    unsafe { (a as *mut u32).write(w) };
+                    unsafe { (::platform::guestspace::host(a as u64) as *mut u32).write(w) };
                     a += 4;
                 }
             }
@@ -12062,7 +12091,7 @@ mod scan_path_tests {
         assert!(scan(&cp, end(3, d), end(3, d), false).0.is_empty());
         cp.queued_bufs = None;
         // A buffer that jumps to itself ends at a limit; one that isn't mapped isn't read.
-        unsafe { ((end(4, round) - 4) as *mut u32).write(round | 1 << 20) };
+        unsafe { (::platform::guestspace::host(((end(4, round) - 4)) as u64) as *mut u32).write(round | 1 << 20) };
         let (found, why) = scan(&cp, at(4), end(4, round), true);
         assert!(found.len() <= 1025 && found.iter().all(|&x| x == rd[0]) && why != super::super::ahead::END_BUFFER);
         put(5, &[jump(base + (1 << 30), 64, false)]);
@@ -12073,7 +12102,7 @@ mod scan_path_tests {
         let records = at(8);
         for i in 0..3u32 {
             for (k, v) in [30, 1, 0, 100 + i, 200 + i].into_iter().enumerate() {
-                unsafe { ((records + 20 * i as u64 + 4 * k as u64) as *mut u32).write(v) };
+                unsafe { (::platform::guestspace::host(((records + 20 * i as u64 + 4 * k as u64)) as u64) as *mut u32).write(v) };
             }
         }
         let multi = |count| packet(op::DRAW_INDEX_INDIRECT_MULTI, &[0, 0x8C, 0x8D, 1 << 31 | 0x8E, count, 0, 0, 20, 0]);
@@ -12096,7 +12125,7 @@ mod scan_path_tests {
         // The primitive type loaded as a pair from memory counts as one set in the buffer does.
         let pairs = at(9);
         for (k, v) in [0x243, 7, REG_PRIMITIVE_TYPE, 1].into_iter().enumerate() {
-            unsafe { ((pairs + 4 * k as u64) as *mut u32).write(v) };
+            unsafe { (::platform::guestspace::host(((pairs + 4 * k as u64)) as u64) as *mut u32).write(v) };
         }
         let draw = || packet(op::DRAW_INDEX_AUTO, &[3, 2]);
         let load = packet(op::LOAD_UCONFIG_REG, &[pairs as u32, (pairs >> 32) as u32, 2]);
@@ -12200,7 +12229,7 @@ mod ir_check_tests {
             (va, va + PAGE)
         };
         assert!(guest_readable(mapped, 12) && valid(hole, 12) && !guest_readable(hole, 12));
-        (0..5).for_each(|k| unsafe { ((mapped + 4 * k) as *mut u32).write(1) });
+        (0..5).for_each(|k| unsafe { (::platform::guestspace::host(((mapped + 4 * k)) as u64) as *mut u32).write(1) });
         let mut cp = Cp::new("test-args", true);
         for a in [mapped, hole, mapped] {
             packet(&mut cp, op::DISPATCH_INDIRECT, &[a as u32, (a >> 32) as u32, 1]);
@@ -12241,7 +12270,7 @@ mod ir_check_tests {
         let mut put = |words: &[u32]| {
             let from = end;
             words.iter().for_each(|&w| {
-                unsafe { (end as *mut u32).write(w) };
+                unsafe { (::platform::guestspace::host(end as u64) as *mut u32).write(w) };
                 end += 4;
             });
             from

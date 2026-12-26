@@ -129,7 +129,7 @@ pub fn install(title: &str) -> Result<(), String> {
 pub fn window() -> Result<(), String> {
     let window = super::super::window::create("PriSm5 - Demon's Souls", 1280, 720)?;
     unsafe {
-        let view = sdl3::sys::metal::SDL_Metal_CreateView(window.hwnd as *mut _);
+        let view = sdl3::sys::metal::SDL_Metal_CreateView(::platform::guestspace::host(window.hwnd as u64) as *mut _);
         if view.is_null() {
             return Err("SDL Metal view unavailable".into());
         }

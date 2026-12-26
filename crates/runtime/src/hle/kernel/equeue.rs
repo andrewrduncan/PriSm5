@@ -148,7 +148,7 @@ impl Equeue {
 }
 
 fn equeue_detail(p: u64) -> String {
-    let q = unsafe { &*(p as *const Equeue) };
+    let q = unsafe { &*(::platform::guestspace::host(p as u64) as *const Equeue) };
     match q.events.try_lock() {
         Some(e) => {
             let evs: Vec<String> = e.list.iter().take(8).map(|x| format!("({},{})", x.ev.ident, x.ev.filter)).collect();
@@ -162,7 +162,7 @@ pub unsafe fn from_handle<'a>(h: u64) -> Option<&'a Equeue> {
     if h == 0 {
         return None;
     }
-    let q = unsafe { &*(h as *const Equeue) };
+    let q = unsafe { &*(::platform::guestspace::host(h as u64) as *const Equeue) };
     if q.magic == EQ_MAGIC { Some(q) } else { None }
 }
 

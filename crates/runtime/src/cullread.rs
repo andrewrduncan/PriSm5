@@ -217,11 +217,11 @@ const READ_PASS_SLOT: [Option<u64>; 7] = [None, Some(1), Some(0), Some(2), Some(
 static MASK_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn rd32(a: u64) -> Option<u32> {
-    crate::gpu::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    crate::gpu::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) })
 }
 
 fn rd64(a: u64) -> Option<u64> {
-    crate::gpu::cp::guest_readable(a, 8).then(|| unsafe { std::ptr::read_volatile(a as *const u64) })
+    crate::gpu::cp::guest_readable(a, 8).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) })
 }
 
 /// The view masks of `set` in `ctx`'s table at `slots`: (address, bytes) each, and the set's
@@ -231,7 +231,7 @@ fn masks_of(set: u64, ctx: u64, slots: &[Option<u64>]) -> (Vec<(u64, u64)>, u64)
     if objs == 0 || tab == 0 || !crate::gpu::cp::guest_readable(objs + 100, 2) {
         return (Vec::new(), 0);
     }
-    let count = unsafe { std::ptr::read_volatile((objs + 100) as *const u16) } as u64;
+    let count = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((objs + 100)) as u64) as *const u16) } as u64;
     let bytes = count.div_ceil(32).max(1) * 4;
     let block = idx as u64 * 0x2d0 + tab;
     let v = slots.iter().flatten().filter(|&&k| k < 0x2d0 / 8).filter_map(|&k| rd64(block + 8 * k)).filter(|&m| m != 0).map(|m| (m, bytes)).collect();
@@ -447,7 +447,7 @@ fn bytes_blank(m: u64, n: u64) -> bool {
     if n == 0 || n > 8192 || !crate::gpu::cp::guest_readable(m, n) {
         return false;
     }
-    let b = unsafe { std::slice::from_raw_parts(m as *const u8, n as usize) };
+    let b = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m as u64) as *const u8, n as usize) };
     b.iter().all(|&x| x == 0)
 }
 
@@ -460,7 +460,7 @@ fn mask_blank(m: u64, count: u64) -> bool {
     if !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return false;
     }
-    let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
+    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m as u64) as *const u64, words) };
     w.iter().enumerate().all(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 } == 0)
 }
 
@@ -479,7 +479,7 @@ fn mask_words(m: u64, count: u64) -> Option<Vec<u64>> {
     if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return None;
     }
-    let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
+    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m as u64) as *const u64, words) };
     Some(w.iter().enumerate().map(|(k, &x)| x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).collect())
 }
 
@@ -488,7 +488,7 @@ fn mask_bits(m: u64, count: u64) -> u64 {
     if words == 0 || !crate::gpu::cp::guest_readable(m, 8 * words as u64) {
         return 0;
     }
-    let w = unsafe { std::slice::from_raw_parts(m as *const u64, words) };
+    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(m as u64) as *const u64, words) };
     w.iter().enumerate().map(|(k, &x)| (x & if (k as u64 + 1) * 64 <= count { u64::MAX } else { (1u64 << (count % 64)) - 1 }).count_ones() as u64).sum()
 }
 

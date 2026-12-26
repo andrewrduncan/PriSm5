@@ -152,7 +152,7 @@ fn compare(func: u32, v: u64, r: u64) -> bool {
 }
 
 fn rd(a: u64) -> Option<u32> {
-    super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) })
 }
 
 #[derive(Default)]

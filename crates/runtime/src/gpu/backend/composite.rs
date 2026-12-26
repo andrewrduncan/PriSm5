@@ -1318,7 +1318,7 @@ mod tests {
         let vulkan = Fake::leak("vulkan", BackendKind::Vulkan, &EVENTS, |_| false);
         let composite = Composite::new(native, vulkan, Stages::Compute);
         let base = 0x32_0000_0000;
-        guest_gpu::shader_metadata::register_shader(base, 0, 64, || None);
+        guest_gpu::shader_metadata::register_shader(base, 0, 64, Default::default);
         let list = |address| {
             let mut builder = Builder::new(64, 1024, 64, &[]);
             let release = Release { event: 0x28, select: 1 << 29, address, data: 1, context: 0 };

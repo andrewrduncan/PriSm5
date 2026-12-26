@@ -706,9 +706,9 @@ fn run() -> Result<(), String> {
         }
         let params = mem::MEM.lock().alloc_internal(mem::PAGE, mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, "entry parameters").expect("entry parameters");
         unsafe {
-            *(params as *mut u32) = 1;
-            *((params + 8) as *mut u64) = params + 64;
-            std::ptr::copy_nonoverlapping(c"eboot.bin".as_ptr(), (params + 64) as *mut _, 10);
+            *(::platform::guestspace::host(params as u64) as *mut u32) = 1;
+            *(::platform::guestspace::host(((params + 8)) as u64) as *mut u64) = params + 64;
+            std::ptr::copy_nonoverlapping(c"eboot.bin".as_ptr(), ::platform::guestspace::host(((params + 64)) as u64) as *mut _, 10);
         }
         // {argc, argv[0], argv[1] = NULL}: argv starts at params + 8.
         hle::kernel::misc::set_args(params + 8);

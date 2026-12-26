@@ -580,6 +580,21 @@ struct Emitter<'a> {
 /// units stay under the other half. (Modules this size or smaller have the one copy at the
 /// blob's start.)
 const ISLAND_WORDS: usize = 1 << 24;
+/// Room in each island (and after the stubs) for code made while the translation runs: an
+/// access patched to reach relocated guest memory (`rt::relocate_fault`) branches to code
+/// placed here, within a branch's reach (islands are 64 MiB apart, a branch reaches 128 MiB).
+/// Filled with [`THUNK_MARK`] until used. 512 KiB: some 6000 thunks a room, and each access
+/// has two or three rooms in reach (128 KiB ran out in Madden with all its memory relocated,
+/// `DS_RELOCATE_ALL`).
+pub const THUNK_WORDS: usize = 1 << 17;
+/// `udf #0x5054`: a word of unused thunk room (no translation emits it otherwise).
+pub const THUNK_MARK: u32 = 0x0000_5054;
+
+fn thunk_area(a: &mut Asm) {
+    for _ in 0..THUNK_WORDS {
+        a.emit(THUNK_MARK);
+    }
+}
 
 impl Emitter<'_> {
     fn label(&mut self, g: u64) -> Label {
@@ -860,6 +875,7 @@ fn stubs(e: &mut Emitter) -> Stubs {
 
     let fail = a.len() as u32;
     a.brk(0x5e);
+    thunk_area(a);
     Stubs { dispatch, enter, exit, fail, ret_miss }
 }
 
@@ -1125,6 +1141,7 @@ pub fn translate_patched(img: &Image, patches: &crate::patches::Applied) -> Resu
                 (em.dispatch, em.ret_miss) = (em.a.label(), em.a.label());
                 em.island = em.a.len();
                 dispatch_stubs(&mut em.a, em.dispatch, em.ret_miss);
+                thunk_area(&mut em.a);
                 em.stats.islands += 1;
             }
             let insns = match u {

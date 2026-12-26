@@ -74,7 +74,7 @@ pub(super) fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord:
     let info = match tr.image_tables.get(&r).copied() {
         Some(pc) => {
             let idx = table_index(tr, ins, r, pc)?;
-            let base = tr.u(crate::translate::lod_info_offset(&tr.plan) + crate::translate::IMAGE_TABLE_LEN * crate::translate::table_slot(&tr.plan, r));
+            let base = tr.u(crate::translate::table_lod_offset(&tr.plan, r, tr.spec.learn));
             let i = e(tr.b.i_add(u, None, base, idx))?;
             let i = tr.sgpr_index(i)?;
             tr.sgpr_raw(i)?

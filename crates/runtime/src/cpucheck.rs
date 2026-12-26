@@ -215,7 +215,7 @@ mod tests {
             #[cfg(unix)]
             let mem = {
                 allocation.protect(0, 4096, crate::platform::vm::READ | crate::platform::vm::WRITE | crate::platform::vm::EXEC).unwrap();
-                allocation.base() as *mut u8
+                ::platform::guestspace::host((allocation.base()) as u64) as *mut u8
             };
             assert!(!mem.is_null());
             let bytes = a.assemble(mem as u64).unwrap();

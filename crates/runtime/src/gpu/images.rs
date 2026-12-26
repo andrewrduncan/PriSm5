@@ -2219,7 +2219,7 @@ fn first_upload_float_check(key: &ImageKey, t: &Tsharp) -> Option<(String, u64)>
         return None;
     }
     // SAFETY: readable guest range (checked above); a racing CPU write only changes what is counted.
-    let whole = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+    let whole = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, size as usize) };
     let cap = upload_scan_cap().max(32 << 20);
     let strided: Option<Vec<u8>>;
     let bytes: &[u8] = if size <= cap {
@@ -3536,6 +3536,8 @@ pub struct GatedClear {
     pub clear: [u32; 2],
     /// `meta` is its CMASK.
     pub cmask: bool,
+    /// The run of a layered surface's layers it clears, how many (None: the whole image).
+    pub run: Option<u32>,
     /// The value of the fill the writes may have replaced.
     pub kept: Option<u32>,
     /// The counter of its metadata's page in the write-back's record (buffer, byte offset) and
@@ -4877,7 +4879,7 @@ const CARD_HASH_MAX: u64 = 64 << 10;
 /// A hash of every byte of [base, base + len) (FNV-1a over 8-byte words): no sampling, so any
 /// write since shows.
 fn whole_hash(base: u64, len: u64) -> u64 {
-    let b = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+    let b = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base as u64) as *const u8, len as usize) };
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut words = b.chunks_exact(8);
     for w in &mut words {
@@ -7169,7 +7171,7 @@ fn staging_take(size: u64, locked: bool) -> Result<Staging, String> {
     };
     if let Some((c, (buf, mem, ptr))) = hit {
         STAGING_STATS[0].fetch_add(1, Relaxed);
-        return Ok(own(buf, mem, ptr as *mut u8, 64 << 10 << c));
+        return Ok(own(buf, mem, ::platform::guestspace::host(ptr as u64) as *mut u8, 64 << 10 << c));
     }
     STAGING_STATS[1].fetch_add(1, Relaxed);
     FRESH_STAGING.with(|c| c.set(true));
@@ -7469,10 +7471,21 @@ const SLICES: usize = 8;
 /// write tracking (`no_write_tracking`).
 static PAGE_HASHES: parking_lot::Mutex<std::collections::BTreeMap<(u64, u64), Vec<u64>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
-/// A page's sampled hash: its first 256 bytes (as `slice_hash` samples each page).
-fn page_hash(base: u64, size: u64, page: usize) -> u64 {
+/// The largest linear texture whose pages are hashed whole (`page_hash`): an eighth of it a frame.
+const WHOLE_PAGES: u64 = 16 << 20;
+
+/// Whether a texture's pages are hashed whole. A tiled page is a compact block of the picture: what
+/// changes in it mostly changes its first 256 bytes too. A linear one is a few whole rows, and the
+/// title's CPU writes small pieces of such textures: Resident Evil Requiem's font atlases (1024x1024
+/// R8) get their glyphs one by one, and only those in columns 0-255 of every fourth row were seen.
+fn whole_pages(sw_mode: u32, size: u64) -> bool {
+    sw_mode == 0 && size <= WHOLE_PAGES
+}
+
+/// A page's hash: of its first 256 bytes (as `slice_hash` samples each page), or `whole`.
+fn page_hash(base: u64, size: u64, page: usize, whole: bool) -> u64 {
     let a = base + 4096 * page as u64;
-    let n = 256.min(base + size - a) as usize;
+    let n = if whole { 4096 } else { 256 }.min(base + size - a) as usize;
     if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
 }
 
@@ -7929,7 +7942,7 @@ fn hash_parts(todo: &[(usize, u64, u64)], threads: usize) -> Vec<(usize, u64)> {
 pub(super) fn hash_bytes(a: u64, n: usize) -> u64 {
     let mut h = [0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
     let words = n / 8;
-    let p = a as *const u64;
+    let p = ::platform::guestspace::host(a as u64) as *const u64;
     let mut i = 0;
     while i + 4 <= words {
         for (l, hl) in h.iter_mut().enumerate() {
@@ -7940,7 +7953,7 @@ pub(super) fn hash_bytes(a: u64, n: usize) -> u64 {
     }
     let mut tail = 0u64;
     for k in i * 8..n {
-        tail = tail.rotate_left(8) ^ unsafe { *((a + k as u64) as *const u8) } as u64;
+        tail = tail.rotate_left(8) ^ unsafe { *(::platform::guestspace::host(((a + k as u64)) as u64) as *const u8) } as u64;
     }
     h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47) ^ tail.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
@@ -11788,7 +11801,7 @@ fn guest_plane_word(base: u64, t: PlaneTiling, width: u32, height: u32, levels: 
         return None;
     }
     // SAFETY: readable (above); volatile, as the title may write it meanwhile.
-    let word = |k: u64| unsafe { std::ptr::read_volatile((base as *const u32).add(k as usize)) };
+    let word = |k: u64| unsafe { std::ptr::read_volatile((::platform::guestspace::host(base) as *const u32).add(k as usize)) };
     let first = word(0);
     let same = (1..size / 4).all(|k| word(k) == first);
     static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -12250,7 +12263,7 @@ fn choose_2d(key: ImageKey, t: &Tsharp, only: Option<&[(u64, u64)]>, all: bool, 
         return Err(format!("texture {:#x}+{size:#x} not mapped", t.base));
     }
     // Detiling reads only mapped regions (holes between them are not read).
-    let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, end as usize) };
+    let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, end as usize) };
     let mut skipped = 0;
     // Every wanted, mapped (mip, layer) is detiled straight into the
     // staging buffer at its offset (sizes first: no intermediate copies,
@@ -13641,7 +13654,7 @@ fn copy_in(parts: &[(u64, u64)]) -> Option<(Staging, Vec<Source>)> {
     super::pool::for_each(pieces.len(), &|k| {
         let (from, to, n) = pieces[k];
         // (Each piece is its own range of the staging this upload took.)
-        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, (dst + to as usize) as *mut u8, n as usize) };
+        unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(from as u64) as *const u8, ::platform::guestspace::host(((dst + to as usize)) as u64) as *mut u8, n as usize) };
     });
     let ns = t0.elapsed().as_nanos() as u64;
     COPIED_IN[0].fetch_add(1, Relaxed);
@@ -13801,7 +13814,7 @@ fn prepare_reupload(job: &RefreshJob) -> Result<Prepared, String> {
     };
     let t_alloc0 = std::time::Instant::now();
     let st = staging_take(total as u64, false)?;
-    let src = unsafe { std::slice::from_raw_parts(job.t.base as *const u8, end as usize) };
+    let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(job.t.base as u64) as *const u8, end as usize) };
     let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, total) };
     let t_alloc = std::time::Instant::now();
     step_ends(t_alloc, "getting staging memory");
@@ -15131,7 +15144,7 @@ impl Images {
                 let (s, n) = ((g - t.base) as usize, n as usize);
                 let mine = &copied[at as usize..at as usize + n];
                 src[s..s + n].copy_from_slice(mine);
-                if unsafe { std::slice::from_raw_parts(g as *const u8, n) } != mine {
+                if unsafe { std::slice::from_raw_parts(::platform::guestspace::host(g as u64) as *const u8, n) } != mine {
                     changed += 1;
                 }
             }
@@ -15212,7 +15225,7 @@ impl Images {
                         at = y;
                     }
                 }
-                let held = unsafe { std::slice::from_raw_parts(t.base as *const u8, *n as usize) };
+                let held = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, *n as usize) };
                 let zeros = held.chunks(4096).filter(|c| c.iter().fold(0u8, |a, &x| a | x) == 0).count() as u64 * 409600 / (*n).max(1);
                 let over: Vec<String> = over.iter().take(3).map(|i| format!("{:#x} {}x{}x{} {:?}", i.key.base, i.key.width, i.key.height, i.key.layers, i.key.format)).collect();
                 // (What its metadata was last filled with, where that is known: a clear the upload
@@ -15221,7 +15234,7 @@ impl Images {
                 let clear = t.metadata().map_or("no metadata".to_string(), |m| {
                     let loose = self.loose_fills.get(&m).map(|f| format!("{:#x} {} flips ago{}", f.word, flip.saturating_sub(f.frame), if f.doubted { ", doubted" } else { "" }));
                     let noted: Vec<String> = self.pending_clears.iter().filter(|(_, v)| v.0 == m).map(|(k, v)| format!("{:?} of {:?} {}x{}", v.1.or(v.2), k.format, k.width, k.height)).collect();
-                    let first = if super::cp::guest_readable(m, 4) { unsafe { std::ptr::read_unaligned(m as *const u32) } } else { 0xdead_beef };
+                    let first = if super::cp::guest_readable(m, 4) { unsafe { std::ptr::read_unaligned(::platform::guestspace::host(m as u64) as *const u32) } } else { 0xdead_beef };
                     format!("metadata {m:#x} reads {first:#x}, loose fill {loose:?}, pending {noted:?}")
                 });
                 crate::info!(
@@ -15257,7 +15270,7 @@ impl Images {
             Chose::Parts(c) => c,
         };
         let range = |mip: usize, layer: u32| part_range(&lay, elem, mip, layer);
-        let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, end as usize) };
+        let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, end as usize) };
         // (Only while no mapping changed since the windows were made.)
         if gpu && held {
             let t_gpu = std::time::Instant::now();
@@ -15475,7 +15488,7 @@ impl Images {
         if !(super::cp::valid(t.base, size) && crate::mem::os_readable(t.base, size)) {
             return Err(format!("32_32_32 texture {:#x}+{size:#x} not mapped", t.base));
         }
-        let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+        let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, size as usize) };
         let one = if t.format == 74 { 1f32.to_bits() } else { 1 };
         let mut regions = Vec::new();
         let mut len = 0usize;
@@ -15588,7 +15601,7 @@ impl Images {
         } else if masks.is_some() {
             GPU_DETILE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, size as usize) };
+        let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, size as usize) };
         // Detiled straight into the staging buffer (no intermediate copy): the
         // mips one after another, each 16-byte aligned, a copy region each.
         let mut regions = Vec::with_capacity(mips.len());
@@ -17531,7 +17544,13 @@ impl Images {
 
     /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).
     pub fn htile_to_expand(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
-        let blocks = self.htile_cleared.take(key);
+        let mut blocks = self.htile_cleared.take(key);
+        // (Of the HTILE bound with it now: another's memory may hold anything since.)
+        if let Some(meta) = self.meta_bound(*key) {
+            let layer = meta_layer_bytes(key).unwrap_or_else(|| htile_bytes(key.width, key.height));
+            let end = meta + layer * key.layers.max(1) as u64;
+            blocks.retain(|b| b.0 >= meta && b.0 < end);
+        }
         HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
         blocks
     }
@@ -17636,7 +17655,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter, before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, run: (layers != 0).then_some(count), kept, counter, before });
             }
         }
         Some(out)
@@ -17650,6 +17669,11 @@ impl Images {
             // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
             if g.cmask {
                 self.cmask_cleared(g.meta);
+            } else if is_depth(g.key.format) {
+                // (A clear's code left in the HTILE a draw went over reads as a second clear at the
+                // title's own rewrite of it: `Exec::expand_htile`. Whether the gate opened isn't
+                // known here; the next draw's tiles are no clear's either way.)
+                self.htile_applied(g.key, g.meta, g.run);
             }
             self.clears_gated += 1;
             self.pending_change += 1;
@@ -17956,7 +17980,7 @@ impl Images {
                 spans.push((i.key.base, i.key.base + i.span));
             }
         }
-        covers(&mut spans, t.base, end) && (t.base..end - 256).step_by(64 << 10).all(|a| unsafe { std::slice::from_raw_parts(a as *const u64, 32) }.iter().all(|&w| w == 0))
+        covers(&mut spans, t.base, end) && (t.base..end - 256).step_by(64 << 10).all(|a| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u64, 32) }.iter().all(|&w| w == 0))
     }
 
     /// Remembers the guest layout of an image from a T# that describes it
@@ -19750,7 +19774,7 @@ impl Images {
         let span = span.min(lay.size(1)).min(range().unwrap_or(0));
         let _w = super::track::host_write(k.base, span);
         // (The guest bytes of the image's level 0, mapped: `guest_mapped`.)
-        let dst = unsafe { std::slice::from_raw_parts_mut(k.base as *mut u8, span as usize) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(k.base as u64) as *mut u8, span as usize) };
         tile_back(&lay, &host, k.width, k.height, 1 << el, img_layout(t.format), dst);
         CARD_WRITE_BACKS[0].fetch_add(1, Relaxed);
         CARD_WRITE_BACKS[1].fetch_add(span, Relaxed);
@@ -19958,7 +19982,7 @@ impl Images {
         let mut d = Vec::new();
         lay.detile(snap, 0, 0, &mut d);
         let image_diff = a.iter().zip(&d).filter(|(x, y)| x != y).count() as u64 + a.len().abs_diff(d.len()) as u64;
-        let g = unsafe { std::slice::from_raw_parts(k.base as *const u8, size) };
+        let g = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(k.base as u64) as *const u8, size) };
         let moved = snap.iter().zip(g).filter(|(x, y)| x != y).count() as u64;
         let boxed = (moved > 0).then(|| {
             let (e, m) = (1usize << el, &lay.mips[0]);
@@ -20076,7 +20100,7 @@ impl Images {
                 self.report(format!("image {:#x} overwritten through a buffer: guest memory not readable", k.base));
                 continue;
             }
-            let bytes = unsafe { std::slice::from_raw_parts(k.base as *const u8, span as usize) };
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(k.base as u64) as *const u8, span as usize) };
             let zero = bytes.chunks(4096).all(|c| c.iter().fold(0u8, |a, &x| a | x) == 0);
             let how = if zero {
                 let format = k.format;
@@ -20180,18 +20204,23 @@ impl Images {
             let mut changed_pages: Vec<(u64, u64)> = Vec::new();
             let changed = if pages_mode {
                 let npages = n.div_ceil(4096) as usize;
+                let whole = whole_pages(t.sw_mode as u32, n);
                 let mut map = PAGE_HASHES.lock();
                 let fresh = !map.contains_key(&(b, n));
-                let ph = map.entry((b, n)).or_insert_with(|| (0..npages).map(|p| page_hash(b, n, p)).collect());
-                if !fresh {
+                let ph = map.entry((b, n)).or_insert_with(|| (0..npages).map(|p| page_hash(b, n, p, whole)).collect());
+                if fresh && whole {
+                    // (Written since the upload, perhaps, before there was a hash to tell: uploaded
+                    // once more, as these hashes have it.)
+                    changed_pages.push((b, n));
+                } else if !fresh {
                     // This frame's slice tells whether the texture changed; once it did, every page
                     // is compared, so the upload covers all of the change (a movie frame rewrites
                     // most pages: the slice alone left the rest of the frame stale, blocks of the
                     // last frame over the new one).
-                    let sampled = (s..npages).step_by(SLICES).any(|p| page_hash(b, n, p) != ph[p]);
+                    let sampled = (s..npages).step_by(SLICES).any(|p| page_hash(b, n, p, whole) != ph[p]);
                     if sampled {
                         for p in 0..npages {
-                            let h = page_hash(b, n, p);
+                            let h = page_hash(b, n, p, whole);
                             if h != ph[p] {
                                 ph[p] = h;
                                 changed_pages.push((b + 4096 * p as u64, 4096.min(b + n - (b + 4096 * p as u64))));
@@ -21377,7 +21406,7 @@ impl Images {
                 } else if !super::cp::guest_readable(t.base + s, n) {
                     cmp = "; guest mip not readable now".into();
                 } else {
-                    let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, (s + n) as usize) };
+                    let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, (s + n) as usize) };
                     let mut lin = Vec::new();
                     lay.detile(src, mip as usize, 0, &mut lin);
                     let mut differ = 0usize;
@@ -21475,7 +21504,7 @@ impl Images {
         });
         let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
         hal::free_buffer(buf, mem);
-        let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, vlay.size(1) as usize) };
+        let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, vlay.size(1) as usize) };
         let mut lin = Vec::new();
         vlay.detile(src, 0, 0, &mut lin);
         // Rows of written elements as x ranges (a written element differs
@@ -21532,7 +21561,7 @@ impl Images {
             hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[hb], &[]);
         });
         let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
-        let src = unsafe { std::slice::from_raw_parts(t.base as *const u8, (s + n) as usize) };
+        let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, (s + n) as usize) };
         let mut lin = Vec::new();
         lay.detile(src, mip as usize, 0, &mut lin);
         let differ = lin.chunks_exact(e as usize).zip(data.chunks_exact(e as usize)).filter(|(a, b)| a != b).count();
@@ -21864,7 +21893,7 @@ impl Images {
         // data not loaded yet reads as zeros).
         let n = 64u64 << 10;
         let zeros = if super::cp::guest_readable(t.base, n) {
-            let s = unsafe { std::slice::from_raw_parts(t.base as *const u8, n as usize) };
+            let s = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.base as u64) as *const u8, n as usize) };
             format!("; guest data {}% zero", s.iter().filter(|&&b| b == 0).count() * 100 / s.len())
         } else {
             "; guest data unreadable".into()
@@ -21882,7 +21911,7 @@ impl Images {
                         for x in (0..ml.width).step_by((ml.width as usize / 16).max(1)) {
                             let a = t.base + lay.offset(m, 0, x, y);
                             if super::cp::guest_readable(a, e) {
-                                let s = unsafe { std::slice::from_raw_parts(a as *const u8, e as usize) };
+                                let s = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, e as usize) };
                                 z += s.iter().filter(|&&b| b == 0).count() as u64;
                                 n += e;
                             }
@@ -23146,7 +23175,7 @@ mod promote_tests {
         super::super::vk::init().unwrap();
         let size = (W * H * 4) as u64;
         let (buf, _m, at) = hal::host_buffer(size, hal::BufUsage::TRANSFER_DST).unwrap();
-        let at = at as *const u32;
+        let at = ::platform::guestspace::host(at as u64) as *const u32;
         let part = hal::Rect { x: 100, y: 200, width: 1000, height: 700 };
         let later = hal::Rect { x: 3000, y: 1000, width: 64, height: 64 };
         for (base, format) in [(0x7300_0000, hal::Format::B10G11R11_UFLOAT_PACK32), (0x7400_0000, hal::Format::D32_SFLOAT)] {
@@ -23288,7 +23317,7 @@ mod promote_tests {
         let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
         let size = (N * 4 * LAYERS as usize) as u64;
         let (dst, _m, at) = hal::host_buffer(size, usage).unwrap();
-        let at = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, N * LAYERS as usize) };
+        let at = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(at as u64) as *mut u32, N * LAYERS as usize) };
         for (on, base) in [(0, crate::mem::GUEST_BASE + 0x0200_0000), (1, crate::mem::GUEST_BASE + 0x0300_0000)] {
             assert!(super::super::tune::set("store_arrays", on));
             let mut view = Tsharp::decode(&[0; 8]);
@@ -23300,7 +23329,7 @@ mod promote_tests {
             let len = guest_size(&view).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, len, crate::mem::VmaKind::Internal, prot, 0, 0, "array test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0x40, len as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0x40, len as usize) };
             let fill = |im: &mut Images, image: hal::Image, layer: u32, v: u32| {
                 im.one_shot(|cmd| {
                     let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
@@ -23457,7 +23486,7 @@ mod promote_tests {
             let (src, _m, from) = hal::host_buffer(size, usage).unwrap();
             let (dst, _n, to) = hal::host_buffer(size, usage).unwrap();
             let n = size as usize / 4;
-            let (from, to) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u32, n), std::slice::from_raw_parts_mut(to as *mut u32, n)) };
+            let (from, to) = unsafe { (std::slice::from_raw_parts_mut(::platform::guestspace::host(from as u64) as *mut u32, n), std::slice::from_raw_parts_mut(::platform::guestspace::host(to as u64) as *mut u32, n)) };
             for (i, x) in from.iter_mut().enumerate() {
                 *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
             }
@@ -23518,7 +23547,7 @@ mod promote_tests {
         let (src, _m, from) = hal::host_buffer(size, usage).unwrap();
         let (dst, _n, to) = hal::host_buffer(size, usage).unwrap();
         let n = size as usize / 4;
-        let (from, to) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u32, n), std::slice::from_raw_parts_mut(to as *mut u32, n)) };
+        let (from, to) = unsafe { (std::slice::from_raw_parts_mut(::platform::guestspace::host(from as u64) as *mut u32, n), std::slice::from_raw_parts_mut(::platform::guestspace::host(to as u64) as *mut u32, n)) };
         for (i, x) in from.iter_mut().enumerate() {
             *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
         }
@@ -23673,7 +23702,7 @@ mod promote_tests {
         let (stale, _s, stale_at) = hal::host_buffer(size, usage).unwrap();
         let (stored, _t, stored_at) = hal::host_buffer(size, usage).unwrap();
         let (dst, _d, dst_at) = hal::host_buffer(size, usage).unwrap();
-        let [stale_at, stored_at, dst_at] = [stale_at, stored_at, dst_at].map(|p| unsafe { std::slice::from_raw_parts_mut(p as *mut u32, n) });
+        let [stale_at, stored_at, dst_at] = [stale_at, stored_at, dst_at].map(|p| unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(p as u64) as *mut u32, n) });
         stale_at.fill(0x1111_1111);
         for (i, x) in stored_at.iter_mut().enumerate() {
             *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
@@ -23742,7 +23771,7 @@ mod promote_tests {
             let (src, _m, from) = hal::host_buffer(size, usage).unwrap();
             let (dst, _n, to) = hal::host_buffer(size, usage).unwrap();
             let n = size as usize / 4;
-            let (from, to) = unsafe { (std::slice::from_raw_parts_mut(from as *mut u32, n), std::slice::from_raw_parts_mut(to as *mut u32, n)) };
+            let (from, to) = unsafe { (std::slice::from_raw_parts_mut(::platform::guestspace::host(from as u64) as *mut u32, n), std::slice::from_raw_parts_mut(::platform::guestspace::host(to as u64) as *mut u32, n)) };
             for (i, x) in from.iter_mut().enumerate() {
                 *x = (i as u32).wrapping_mul(0x9E37_79B9) | 1;
             }
@@ -24211,7 +24240,7 @@ mod export_lease_tests {
         let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native sample test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x5a, size as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x5a, size as usize) };
         assert!(prepare_native_sample(&tex, None).is_none(), "first upload defers native admission");
         let sample = prepare_native_sample(&tex, None).expect("settled CPU texture");
         let region = sample.source.expect("tracked source").0;
@@ -24247,7 +24276,7 @@ mod export_lease_tests {
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native BC format fixture").unwrap();
             mappings.push((tex.base, size));
-            unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x40, size as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x40, size as usize) };
             textures.push((tex, expected));
         }
         // Complete the fixture's CPU writes before preparing a whole draw. Linux write-watch
@@ -24368,7 +24397,7 @@ mod export_lease_tests {
         let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "typed optimal colour verifier test").unwrap();
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize); }
         let key = Images::key_of(&t).unwrap();
         with(|im| {
             im.view_full(&t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -24666,7 +24695,7 @@ mod export_lease_tests {
         let span = guest_size(&sibling).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "exact target sibling native write test").unwrap();
-        unsafe { std::slice::from_raw_parts_mut(base as *mut u32, span as usize / 4).fill(0x40000000); }
+        unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(base as u64) as *mut u32, span as usize / 4).fill(0x40000000); }
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 1280, height: 720, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
         let target_key = with(|im| im.surface_image(&surface)).unwrap();
         with(|im| assert_eq!(im.fill_at(base, 0.0), 1));
@@ -24818,7 +24847,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token data").unwrap();
         crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "4K colour DCC token metadata").unwrap();
-        unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0x55, meta_span as usize); }
         let surface = Surface { base, format: hal::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta, meta_extent: None, cmask: false, clear: [0; 2] };
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(2);
         let ordinary = prepare_native_colour_target(&surface, span).unwrap();
@@ -24886,7 +24915,7 @@ mod export_lease_tests {
         unsafe { lease.cancel() }.unwrap();
         drop(mapping);
         assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
-        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
+        assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
         ::platform::guestmem::repaged(meta + meta_span - crate::mem::PAGE, crate::mem::PAGE);
         assert!(native_colour_layout(target).is_err());
         assert!(native_colour_restore(target, &original).is_err());
@@ -25056,7 +25085,7 @@ mod export_lease_tests {
         assert!(reference_b == read(kb));
         if let Some(key) = kc { resolve(&mut exec, &[key]); assert!(reference_c == Some(read(key))); }
         assert!(!pending_hit(&keys));
-        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0));
+        assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0));
         assert!(!super::super::exec::DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed));
     }
 
@@ -25266,7 +25295,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native sample coverage test").unwrap();
-            unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x5a, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x5a, span as usize) };
             textures.push(tex);
         }
         let mut views = textures.clone();
@@ -25325,7 +25354,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RG8 storage output test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
             let key = Images::key_of(&tex).unwrap();
             let generation = with(|im| {
                 let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -25383,7 +25412,7 @@ mod export_lease_tests {
         for (address, size) in [(base, end - base), (meta, 0x48000)] {
             crate::mem::MEM.lock().map(address, size, crate::mem::VmaKind::Internal, prot, 0, 0, "zero-generation sampled overlap fixture").unwrap();
         }
-        unsafe { std::ptr::write_bytes(meta as *mut u8, 0x55, 0x48000); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0x55, 0x48000); }
         let ka = Images::key_of(&a).unwrap();
         let kb = Images::key_of(&b).unwrap();
         let mut exec = super::super::exec::Exec::new("zero-generation-overlap").unwrap();
@@ -25479,7 +25508,7 @@ mod export_lease_tests {
         assert_eq!(native_wrote(lease, ready, point).unwrap(), NativeWriteOutcome::Current);
         assert_eq!(read(ka), original_a);
         assert_eq!(read(kb), original_b);
-        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, 0x48000) }.iter().all(|&b| b == 0));
+        assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, 0x48000) }.iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -25497,7 +25526,7 @@ mod export_lease_tests {
         assert_eq!(guest_size(&sample_tex).unwrap().next_multiple_of(crate::mem::PAGE), 0x10000);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "overlapping storage sample test").unwrap();
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
         let array_key = Images::key_of(&array).unwrap();
         let sample_key = Images::key_of(&sample_tex).unwrap();
         let write_storage = |tex: &Tsharp, dim: hal::ViewDim, layers: u32, color: [f32; 4]| {
@@ -25651,7 +25680,7 @@ mod export_lease_tests {
         let size = (end - base).next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "720p sampled overlap").unwrap();
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0, size as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, size as usize); }
         with(|im| {
             let dim = if volume { hal::ViewDim::D3 } else { hal::ViewDim::D2 };
             if volume {
@@ -25753,7 +25782,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title 720p storage output test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
             let key = Images::key_of(&tex).unwrap();
             let generation = with(|im| {
                 let first = texture_first.then(|| im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap().1);
@@ -25808,7 +25837,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native R32_UINT storage output test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
             let key = Images::key_of(&tex).unwrap();
             let generation = with(|im| {
                 if base == crate::mem::GUEST_BASE + 0x0040_0000 {
@@ -25861,7 +25890,7 @@ mod export_lease_tests {
         let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RG8 alias test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0, span as usize) };
         let key = Images::key_of(&tex).unwrap();
         let generation = with(|im| {
             let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -25912,7 +25941,7 @@ mod export_lease_tests {
         let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native R8 alias test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0, span as usize) };
         let key = Images::key_of(&tex).unwrap();
         let generation = with(|im| {
             let (_, image, _) = im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -25961,7 +25990,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title RGBA8 sampled test").unwrap();
-            unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x80, span as usize) };
             textures.push(tex);
         }
         let lease = (0..8).find_map(|_| {
@@ -26011,7 +26040,7 @@ mod export_lease_tests {
         let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title RGBA8 mip test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x80, span as usize) };
         let lease = (0..8).find_map(|_| {
             let sample = prepare_native_sample(&tex, None);
             with(|im| im.one_shot(|_| {}));
@@ -26047,7 +26076,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RGBA16F storage output test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
             let key = Images::key_of(&tex).unwrap();
             let generation = with(|im| {
                 if width == 1280 {
@@ -26094,7 +26123,7 @@ mod export_lease_tests {
         let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage origin colour test").unwrap();
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
         let key = Images::key_of(&t).unwrap();
         let image = with(|im| {
             im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -26155,7 +26184,7 @@ mod export_lease_tests {
         let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F storage volume").unwrap();
-        unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x34, span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(t.base as u64) as *mut u8, 0x34, span as usize); }
         let key = Images::key_of(&t).unwrap();
         assert_eq!((key.width, key.height, key.layers, key.levels, key.ty3d, key.cube), (width, height, depth, 1, true, false));
         with(|im| {
@@ -26214,7 +26243,7 @@ mod export_lease_tests {
             let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "generic R32 float sample").unwrap();
-            unsafe { std::ptr::write_bytes(t.base as *mut u8, 0, span as usize); }
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(t.base as u64) as *mut u8, 0, span as usize); }
             let key = Images::key_of(&t).unwrap();
             for level in 0..levels {
                 with(|im| {
@@ -26300,7 +26329,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F four-mip data").unwrap();
         crate::mem::MEM.lock().map(meta, 0x20000, crate::mem::VmaKind::Internal, prot, 0, 0, "RGBA16F four-mip metadata").unwrap();
-        unsafe { std::ptr::write_bytes(t.base as *mut u8, 0x34, span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(t.base as u64) as *mut u8, 0x34, span as usize); }
         let key = Images::key_of(&t).unwrap();
         with(|im| {
             let (_, first, _) = im.view_full(&t, false, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -26404,7 +26433,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native RGBA16F storage output test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
             let key = Images::key_of(&tex).unwrap();
             let generation = with(|im| {
                 if base == crate::mem::GUEST_BASE + 0x0040_0000 {
@@ -26481,7 +26510,7 @@ mod export_lease_tests {
         let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title sRGB array test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x80, span as usize) };
         let lease = (0..6).find_map(|_| {
             let samples = [0, 3, 11].into_iter().map(|base_level| prepare_native_sample(&Tsharp { base_level, ..tex }, Some(hal::ViewDim::D2Array))).collect::<Option<Vec<_>>>();
             with(|im| im.one_shot(|_| {}));
@@ -26523,7 +26552,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native title five-layer sRGB array").unwrap();
         for layer in 0..layers {
-            unsafe { std::ptr::write_bytes((tex.base + u64::from(layer) * (span / u64::from(layers))) as *mut u8, 0x20 + layer as u8, (span / u64::from(layers)) as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(((tex.base + u64::from(layer) * (span / u64::from(layers)))) as u64) as *mut u8, 0x20 + layer as u8, (span / u64::from(layers)) as usize) };
         }
         let lease = (0..8).find_map(|_| {
             let sample = prepare_native_sample(&tex, Some(hal::ViewDim::D2Array));
@@ -26567,7 +26596,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native gfx1201 RGBA16F storage output test").unwrap();
-            unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize) };
             let key = Images::key_of(&tex).unwrap();
             let generation = with(|im| {
                 let first = texture_first.then(|| im.view_full(&tex, false, 0, Some(hal::ViewDim::D2), None).unwrap().1);
@@ -26636,7 +26665,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "gfx1201 R8 RG8 sample test").unwrap();
-            unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x80, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x80, span as usize) };
             textures.push(tex);
         }
         let lease = (0..6).find_map(|_| {
@@ -26682,7 +26711,7 @@ mod export_lease_tests {
             let span = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "gfx1201 BC3 BC5 sample test").unwrap();
-            unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x40, span as usize) };
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x40, span as usize) };
             textures.push(tex);
         }
         let lease = (0..6).find_map(|_| {
@@ -27032,7 +27061,7 @@ mod export_lease_tests {
         let size = 0x200000;
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "mixed compute image test").unwrap();
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0, size as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, size as usize); }
         let fill = |t: &Tsharp, color: [f32; 4]| with(|im| {
             let (_, image, _) = im.view_full(t, true, 0, Some(hal::ViewDim::D2), None).unwrap();
             im.reap(0, 0);
@@ -27106,7 +27135,7 @@ mod export_lease_tests {
         let span = 0x100000;
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "R32 mixed title allocations").unwrap();
-        unsafe { std::ptr::write_bytes(base as *mut u8, 0, span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(base as u64) as *mut u8, 0, span as usize); }
         for (t, value) in [(first, 0x12345678), (second, 0x87654321), (third, 0xfeedbeef)] {
             with(|im| {
                 let (_, image, _) = im.view_full(&t, true, 0, None, None).unwrap();
@@ -27163,7 +27192,7 @@ mod export_lease_tests {
             let span = guest_size(&t).unwrap().next_multiple_of(crate::mem::PAGE);
             let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
             crate::mem::MEM.lock().map(t.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "R32 title compute layout").unwrap();
-            unsafe { std::ptr::write_bytes(t.base as *mut u8, 0, span as usize); }
+            unsafe { std::ptr::write_bytes(::platform::guestspace::host(t.base as u64) as *mut u8, 0, span as usize); }
             let key = Images::key_of(&t).unwrap();
             with(|im| {
                 let (storage, image, _) = im.view_full(&t, true, 0, None, None).unwrap();
@@ -27209,7 +27238,7 @@ mod export_lease_tests {
         let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native compute storage test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, size as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0, size as usize) };
         let key = Images::key_of(&tex).unwrap();
         with(|im| {
             im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -27269,7 +27298,7 @@ mod export_lease_tests {
         let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native compute storage test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, size as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0, size as usize) };
         let meta_span = 128 << 10; // captured metadata mapping envelope
         crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "native DCC storage metadata test").unwrap();
         let key = Images::key_of(&tex).unwrap();
@@ -27334,7 +27363,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "native half storage data").unwrap();
         crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "native half storage metadata").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize); std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0, span as usize); std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0x55, meta_span as usize); }
         let key = Images::key_of(&tex).unwrap();
         with(|im| {
             im.view_full(&tex, true, 0, Some(hal::ViewDim::D2), None).unwrap();
@@ -27365,7 +27394,7 @@ mod export_lease_tests {
         lease.native_wrote(ready, point).unwrap();
         assert!(with(|im| im.map[&key].write_gen) > before);
         assert!(with(|im| im.native_dcc_unknown.contains(&meta)));
-        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
+        assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, meta_span as usize) }.iter().all(|&byte| byte == 0x55));
         with(|im| {
             let sibling = Surface { base: tex.base, format: key.format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2] };
             let sibling_key = im.surface_image(&sibling).unwrap();
@@ -27395,7 +27424,7 @@ mod export_lease_tests {
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage sibling data").unwrap();
         crate::mem::MEM.lock().map(meta, meta_span, crate::mem::VmaKind::Internal, prot, 0, 0, "storage sibling meta").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0, span as usize); std::ptr::write_bytes(meta as *mut u8, 0x55, meta_span as usize); }
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0, span as usize); std::ptr::write_bytes(::platform::guestspace::host(meta as u64) as *mut u8, 0x55, meta_span as usize); }
         let key = Images::key_of(&tex).unwrap();
         let clear = |im: &mut Images, image, color: [f32; 4]| {
             let range = hal::Subresources { aspects: hal::Aspects::COLOR, base_level: 0, levels: 1, base_layer: 0, layers: 1 };
@@ -27454,7 +27483,7 @@ mod export_lease_tests {
         assert_eq!(output_after.len(), 2560 * 1440 * 8);
         assert!(output_after.chunks_exact(8).all(|p| p == [0, 52, 0, 56, 0, 60, 0, 64]));
         assert_eq!(read(sibling_key), sibling_before);
-        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
+        assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
         let request = prepare_native_storage_with_dcc(&tex, meta_span).unwrap();
         assert_eq!(unsafe { export_draw_targets_dcc_storage_why(&targets, &[], std::slice::from_ref(&request), None, None) }.err(), Some("storage admission"));
         let (extra_key, previous_binding) = with(|im| {
@@ -27489,7 +27518,7 @@ mod export_lease_tests {
         });
         assert_eq!(read(sibling_key), sibling_before);
         assert_eq!(read(key), output_after);
-        assert!(unsafe { std::slice::from_raw_parts(meta as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
+        assert!(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u8, meta_span as usize) }.iter().all(|&b| b == 0x55));
     }
 
     #[test]
@@ -27521,7 +27550,7 @@ mod export_lease_tests {
         let size = guest_size(&tex).unwrap().next_multiple_of(crate::mem::PAGE);
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
         crate::mem::MEM.lock().map(tex.base, size, crate::mem::VmaKind::Internal, prot, 0, 0, "native initial compute storage test").unwrap();
-        unsafe { std::ptr::write_bytes(tex.base as *mut u8, 0x38, size as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(tex.base as u64) as *mut u8, 0x38, size as usize) };
         let key = Images::key_of(&tex).unwrap();
         let prepare = || {
             let request = (0..4).find_map(|_| prepare_native_storage(&tex)).expect("settled tracked initial storage");

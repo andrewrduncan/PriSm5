@@ -178,7 +178,7 @@ fn packet(cb: &mut Vec<u32>, op: u32, body: &[u32]) {
 fn run(case: &Case) -> Result<Vec<u32>, String> {
     let copy = |w: &[u32], name: &str| -> Result<u64, String> {
         let at = guest(w.len() as u64 * 4, name)?;
-        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), at as *mut u32, w.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), ::platform::guestspace::host(at) as *mut u32, w.len()) };
         Ok(at)
     };
     // (Both halves in one piece of memory, as a title links them.)
@@ -194,7 +194,7 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
     // (Room for any pitch and layer alignment.)
     let target = guest(1 << 20, "run-draw target")?;
     let label = guest(mem::PAGE, "run-draw label")?;
-    unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(label) as *mut u32, 0) };
 
     let mut cb = Vec::new();
     let half = (SIDE / 2) as f32;
@@ -293,7 +293,7 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
     // The end-of-pipe label, by the library's writer (its cursor as in `Dispatch::run`).
     let cb_len = 64 * 1024u64;
     let cb_mem = guest(cb_len, "run-draw command buffer")?;
-    unsafe { std::ptr::copy_nonoverlapping(cb.as_ptr(), cb_mem as *mut u32, used) };
+    unsafe { std::ptr::copy_nonoverlapping(cb.as_ptr(), ::platform::guestspace::host(cb_mem) as *mut u32, used) };
     let mut st = [cb_mem, cb_mem + cb_len, cb_mem + used as u64 * 4, cb_mem + cb_len, 0, 0, 0u64, 0];
     let stp = st.as_mut_ptr() as u64;
     if unsafe { crate::hle::libs::agc_cmd::sceAgcCbReleaseMem(stp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } == 0 {
@@ -303,7 +303,7 @@ fn run(case: &Case) -> Result<Vec<u32>, String> {
     super::submit(super::GFX, vec![(cb_mem, dwords)]);
     super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
     wait_label(label, cb_mem, dwords)?;
-    Ok(unsafe { std::slice::from_raw_parts(out as *const u32, size) }.to_vec())
+    Ok(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(out) as *const u32, size) }.to_vec())
 }
 
 /// Per layer, what differs (`x, y`: the first pixel that does).

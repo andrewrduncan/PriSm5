@@ -346,7 +346,7 @@ mod check {
                     continue; // unmapped or made writable since
                 }
                 // SAFETY: a live guest mapping with read access, held by the table lock.
-                let cpu = unsafe { std::slice::from_raw_parts(va as *const u8, SAMPLE as usize) };
+                let cpu = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va as u64) as *const u8, SAMPLE as usize) };
                 // SAFETY: the copy completed; `out` holds SAMPLES * SAMPLE bytes.
                 let gpu = unsafe { std::slice::from_raw_parts(out.cpu.add(i * SAMPLE as usize), SAMPLE as usize) };
                 COUNTS[1].fetch_add(1, Relaxed);
@@ -424,7 +424,7 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, guest_code: &[u8
             return Err(format!("spec: host patch outside a region at {va:#x}"));
         }
         // SAFETY: inside a region the runtime mapped read-write for this run.
-        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), va as *mut u32, w.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), ::platform::guestspace::host(va as u64) as *mut u32, w.len()) };
         skip.push((va, w.len() as u64 * 4));
     }
     let (host, vgprs, key) = match prepared {
@@ -444,7 +444,7 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, guest_code: &[u8
     }
     // SAFETY: inside the code region the runtime mapped for this run. The GPU reads the same
     // pages through the mirror; nothing runs the guest program after this.
-    unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), code_va as *mut u8, host.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), ::platform::guestspace::host(code_va as u64) as *mut u8, host.len()) };
     skip.push((code_va, (host.len() as u64).max(guest_len)));
     let granule = if initiator & 0x8000 != 0 { 8 } else { 4 };
     let d = Dispatch {
@@ -494,7 +494,7 @@ pub fn e2_native(path: &std::path::Path, j: &serde_json::Value, guest_code: &[u8
                 out.extend_from_slice(&va.to_le_bytes());
                 out.extend_from_slice(&size.to_le_bytes());
                 // SAFETY: the regions are mapped for this run; the dispatch completed.
-                out.extend_from_slice(unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va as u64) as *const u8, size as usize) });
             }
             std::fs::write(path.with_extension("native.bin"), &out).map_err(|e| e.to_string())?;
             match std::fs::read(path.with_extension("vk.bin")) {

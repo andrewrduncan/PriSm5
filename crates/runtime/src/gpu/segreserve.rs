@@ -117,7 +117,7 @@ pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), S
     start();
     #[cfg(gpu_vulkan)]
     if let Some((b, m, p)) = if kind == RINGS && super::tune::seg_reserve() == 0 { super::sysstock::take_ring() } else { None } {
-        return Ok((b, m, p as *mut u8));
+        return Ok((b, m, ::platform::guestspace::host(p as u64) as *mut u8));
     }
     let (got, left) = {
         let mut f = FREE[kind].lock();
@@ -128,7 +128,7 @@ pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), S
     if let Some((b, m, p)) = got {
         u[0].fetch_add(1, Ordering::Relaxed);
         top_up(kind, left);
-        return Ok((b, m, p as *mut u8));
+        return Ok((b, m, ::platform::guestspace::host(p as u64) as *mut u8));
     }
     // (Empty: the reserve's thread makes more for the requests after this one.)
     top_up(kind, 0);
@@ -138,7 +138,7 @@ pub(super) fn take(kind: usize) -> Result<(hal::Buffer, hal::Memory, *mut u8), S
     u[1].fetch_add(1, Ordering::Relaxed);
     u[2].fetch_add(ns, Ordering::Relaxed);
     u[3].fetch_max(ns, Ordering::Relaxed);
-    Ok((b, m, p as *mut u8))
+    Ok((b, m, ::platform::guestspace::host(p as u64) as *mut u8))
 }
 
 /// By kind: a top-up asked for and not yet begun by the worker (`top_up`).
@@ -269,7 +269,7 @@ pub(super) fn take_big(size: u64) -> Result<(hal::Buffer, hal::Memory, *mut u8),
     };
     if let Some((b, m, p)) = got {
         BIG_USES[0].fetch_add(1, Ordering::Relaxed);
-        return Ok((b, m, p as *mut u8));
+        return Ok((b, m, ::platform::guestspace::host(p as u64) as *mut u8));
     }
     let t = std::time::Instant::now();
     let made = hal::upload_buffer(size, hal::BufUsage::STORAGE | hal::BufUsage::INDEX)?;

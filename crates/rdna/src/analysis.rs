@@ -4301,7 +4301,7 @@ mod tests {
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
         let pick = &plan.table_picks[&plan.resources[r].table.unwrap()];
         assert!(pick.by_branch(), "{:?}", pick.reg);
-        assert!(crate::translate::learned_table(&plan, r, crate::translate::Learn::Tables));
+        assert!(crate::translate::learned_table(&plan, r, crate::translate::Learn::Tables(0)));
         // The translation reads 0 past the count: s13 holds it at the load, offset = index * 0x60.
         assert_eq!(plan.load_bounds.values().collect::<Vec<_>>(), [&(13, 0x60, false)]);
         // Once the count's register holds something else, no register stands for the bound.

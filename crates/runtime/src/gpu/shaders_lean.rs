@@ -702,7 +702,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // (`DS_LEAN_RUNTIME=1`: read-only runtime buffers take the lean path.
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
-        let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables) || translate::learned_table(&plan, i, translate::Learn::Pools));
+        let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables(0)) || translate::learned_table(&plan, i, translate::Learn::Pools(0)));
         let table_ok = r.kind == ResKind::ImageTable && !r.written && !learned && lean_tables() != 0;
         let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {
@@ -2145,7 +2145,7 @@ mod bench {
         page(a);
         page(a + 4 * w.len() as u64 - 1);
         for (k, &x) in w.iter().enumerate() {
-            unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, x) };
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(((a + 4 * k as u64)) as u64) as *mut u32, x) };
         }
     }
 
@@ -2174,7 +2174,7 @@ mod bench {
                 i += n;
             }
             // (The lane takes only programs of a registered shader object.)
-            guest_gpu::shader_metadata::register_shader(ps, 1, 4 * na, || None);
+            guest_gpu::shader_metadata::register_shader(ps, 1, 4 * na, Default::default);
             let ctx = f[i..i + 1024].to_vec();
             i += 1024;
             let mut draws = Vec::new();
@@ -2301,17 +2301,19 @@ mod tests {
 
     fn map_memory() -> u64 {
         crate::mem::reserve_guest_range().unwrap();
-        let a = crate::mem::GUEST_BASE + 0x0310_0000;
         let len = 4 * crate::mem::PAGE;
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ;
-        crate::mem::MEM.lock().map(a, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lean chains test").unwrap();
+        let mut m = crate::mem::MEM.lock();
+        let a = m.find_free(crate::mem::MMAP_BASE, len, crate::mem::PAGE, crate::mem::TITLE_END).unwrap();
+        m.map(a, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lean chains test").unwrap();
+        drop(m);
         unsafe {
             for i in 0..70u64 {
-                *((a + 8 * i) as *mut u64) = a + 0x1000 + 16 * i;
-                *((a + 0x1000 + 16 * i) as *mut u32) = 3 * i as u32 + 1;
-                *((a + 0x1004 + 16 * i) as *mut u32) = 3 * i as u32 + 2;
+                *(::platform::guestspace::host(((a + 8 * i)) as u64) as *mut u64) = a + 0x1000 + 16 * i;
+                *(::platform::guestspace::host(((a + 0x1000 + 16 * i)) as u64) as *mut u32) = 3 * i as u32 + 1;
+                *(::platform::guestspace::host(((a + 0x1004 + 16 * i)) as u64) as *mut u32) = 3 * i as u32 + 2;
             }
-            *((a + 0x2000) as *mut u64) = a + 0x1000;
+            *(::platform::guestspace::host(((a + 0x2000)) as u64) as *mut u64) = a + 0x1000;
         }
         a
     }

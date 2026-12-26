@@ -103,14 +103,18 @@ impl<T> GuestReg for *const T {
     type Reg = *const T;
     #[inline(always)]
     fn from_reg(r: *const T) -> *const T {
-        r
+        // (A guest pointer: its host address, `platform::guestspace`; the same unless the
+        // title's memory there is relocated.)
+        ::platform::guestspace::host(r as u64) as *const T
     }
 }
 impl<T> GuestReg for *mut T {
     type Reg = *mut T;
     #[inline(always)]
     fn from_reg(r: *mut T) -> *mut T {
-        r
+        // (A guest pointer: its host address, `platform::guestspace`; the same unless the
+        // title's memory there is relocated.)
+        ::platform::guestspace::host(r as u64) as *mut T
     }
 }
 
@@ -141,14 +145,18 @@ impl<T> GuestSlot for *const T {
     type Slot = *const T;
     #[inline(always)]
     fn from_slot(s: *const T) -> *const T {
-        s
+        // (A guest pointer: its host address, `platform::guestspace`; the same unless the
+        // title's memory there is relocated.)
+        ::platform::guestspace::host(s as u64) as *const T
     }
 }
 impl<T> GuestSlot for *mut T {
     type Slot = *mut T;
     #[inline(always)]
     fn from_slot(s: *mut T) -> *mut T {
-        s
+        // (A guest pointer: its host address, `platform::guestspace`; the same unless the
+        // title's memory there is relocated.)
+        ::platform::guestspace::host(s as u64) as *mut T
     }
 }
 
@@ -389,7 +397,7 @@ pub unsafe fn cstr<'a>(p: *const u8) -> &'a str {
         return "";
     }
     unsafe {
-        let s = std::ffi::CStr::from_ptr(p as *const std::ffi::c_char);
+        let s = std::ffi::CStr::from_ptr(::platform::guestspace::host(p as u64) as *const std::ffi::c_char);
         s.to_str().unwrap_or("<non-utf8>")
     }
 }

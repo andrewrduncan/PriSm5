@@ -148,7 +148,7 @@ struct Home {
 /// Reads guest words [a, a+4n) (a mapped range).
 fn guest_words(a: u64, n: usize, out: &mut [u32]) {
     for (i, w) in out.iter_mut().enumerate().take(n) {
-        *w = unsafe { std::ptr::read_volatile((a + 4 * i as u64) as *const u32) };
+        *w = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * i as u64)) as u64) as *const u32) };
     }
 }
 

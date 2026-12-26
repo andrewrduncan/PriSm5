@@ -1974,19 +1974,24 @@ fn image_token(dim: &ImageDim, class: &NumClass, depth: bool, order: u16) -> Str
 }
 
 /// `Spec::learn`'s token; none for `Learn::No`.
-fn learn_token(l: Learn) -> Option<&'static str> {
+fn learn_token(l: Learn) -> Option<String> {
     match l {
         Learn::No => None,
-        Learn::Tables => Some("L1"),
-        Learn::Pools => Some("L2"),
+        Learn::Tables(0) => Some("L1".into()),
+        Learn::Pools(0) => Some("L2".into()),
+        // (Grown: `Learn::growth` after it.)
+        Learn::Tables(g) => Some(format!("L1.{g}")),
+        Learn::Pools(g) => Some(format!("L2.{g}")),
     }
 }
 
 /// What follows the `L` of a token.
 fn learn_of(t: &str) -> Option<Learn> {
-    match t {
-        "1" => Some(Learn::Tables),
-        "2" => Some(Learn::Pools),
+    let (kind, growth) = t.split_once('.').unwrap_or((t, "0"));
+    let growth = growth.parse().ok().filter(|&g| g <= Learn::MOST)?;
+    match kind {
+        "1" => Some(Learn::Tables(growth)),
+        "2" => Some(Learn::Pools(growth)),
         _ => None,
     }
 }
@@ -2507,7 +2512,7 @@ mod tests {
         let (h, t) = parse(line.trim_end()).unwrap();
         assert_eq!(h, 0x1234_5678_9abc_def0);
         assert!(t == s);
-        for learn in [Learn::Tables, Learn::Pools] {
+        for learn in [Learn::Tables(0), Learn::Pools(0), Learn::Tables(2), Learn::Pools(1)] {
             let s = Seen { learn, ..s.clone() };
             let (_, t) = parse(format_line(1, &s).trim_end()).unwrap();
             assert!(t == s && t.learn == learn);
@@ -2600,7 +2605,7 @@ mod tests {
             lod_measure: ps,
             resources: vec![ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false, order: if ps { 0x2E4 } else { 0 } }, ResSpec::Sampler],
             pos_xform: if ps { 0 } else { 5 },
-            learn: if ps { Learn::Pools } else { Learn::No },
+            learn: if ps { Learn::Pools(0) } else { Learn::No },
         };
         let r = GfxRecipe {
             vs: 0x1111,

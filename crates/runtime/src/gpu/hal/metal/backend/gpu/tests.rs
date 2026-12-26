@@ -1211,10 +1211,14 @@ fn ordering_cost() {
 #[test]
 fn subgroup_votes_match_workgroup_votes() {
     use rdna::translate::{self as tr, BindingKind as B};
-    let code_words: [u32; 16] = [
+    let code_words: [u32; 18] = [
+        // (Lanes the mask turns off keep these: a register nothing wrote has no value, not zero,
+        // `rdna::translate::undef_regs`.)
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
         0xBE82_047E, // s_mov_b64 s[2:3], exec
         0x7DA2_0000, // v_cmpx_lt_u32 s0, v0
-        0xBF88_0002, // s_cbranch_execz 0x14
+        0xBF88_0002, // s_cbranch_execz 0x1c
         0x4A02_0100, // v_add_u32 v1, v0, v0
         0xBE94_0301, // s_mov_b32 s20, s1 (dead after the region)
         0xBEFE_0402, // s_mov_b64 exec, s[2:3]
