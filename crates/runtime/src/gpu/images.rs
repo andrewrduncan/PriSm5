@@ -2493,6 +2493,37 @@ fn linear_stores_of_layers_and_levels() {
     assert_eq!((v.len(), v[0].layer, v[0].offset, v[0].always), (1, 0, 0, false));
 }
 
+/// Stencil plane bases seen (`stencil_of`'s keys, never taken out), for a look without the
+/// image cache's lock (`maybe_stencil_base`); past the slots, every look says maybe.
+static STENCIL_BASES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static STENCIL_BASES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Feeds due (`Images::stencil_due`'s length), for `Exec::feed_stencil`'s look without the lock.
+pub static STENCIL_DUE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Notes a stencil plane base (`STENCIL_BASES`).
+fn note_stencil_base(base: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for slot in &STENCIL_BASES {
+        match slot.compare_exchange(0, base, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(b) if b == base => return,
+            Err(_) => {}
+        }
+    }
+    STENCIL_BASES_FULL.store(true, Relaxed);
+}
+
+/// Whether `base` may be a stencil plane's (no lock: a stale base only costs a look under it).
+pub fn maybe_stencil_base(base: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    base != 0 && (STENCIL_BASES_FULL.load(Relaxed) || STENCIL_BASES.iter().any(|s| s.load(Relaxed) == base))
+}
+
+/// The order of colour writes at stencil planes and of noted fast clears
+/// (`Images::note_stencil_view_write`, `Images::stencil_cleared`).
+static STENCIL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Bytes per texel (per 4x4 block for compressed formats); 0 if unknown.
 pub fn texel_bytes(f: hal::Format) -> u32 {
     f.texel_bytes()
@@ -7803,6 +7834,12 @@ pub struct Images {
     /// Bases of R32 float / R16 unorm images bound as storage: compute
     /// views of a depth plane (`depth_copies`).
     depth_feeds: super::fx::Set<u64>,
+    /// Depth images whose stencil plane a colour view wrote since its stencil was last fed or
+    /// cleared, with that view (`note_stencil_view_write`, `take_stencil_feed`).
+    stencil_due: HashMap<ImageKey, (ImageKey, u64)>,
+    /// When a fast clear of a depth image with a stencil was noted (`STENCIL_EPOCH`), for
+    /// `stencil_cleared`: one noted after the colour view's write drops the feed.
+    clear_noted: HashMap<ImageKey, u64>,
     /// CMASK metadata addresses (`Surface::cmask`) and those set to "every quad drawn" since
     /// their last fast clear (`Exec::expand_cmasks`).
     cmask_meta: super::fx::Set<u64>,
@@ -13533,7 +13570,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -15896,6 +15933,7 @@ impl Images {
             return count(3);
         }
         merge_clear(&mut self.pending_clears, key, meta, Some(word), 0);
+        self.note_clear_epoch(key);
         if doubted {
             merge_clear(&mut self.pending_clears, key, meta, None, 0);
             CLEARED_READS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16282,6 +16320,94 @@ impl Images {
         want
     }
 
+    /// A GPU write of colour image `written` (a storage image of a dispatch, `tune stencil_feed`):
+    /// at the base of a depth image's stencil plane, of the depth image's size, with texels of 1,
+    /// 2, 4 or 8 bytes: an 8-bit stencil with that many samples, each pixel's samples in its
+    /// texel's bytes (addrlib: SW_64K_Z_X with n fragments puts the sample in the low address
+    /// bits, as a texel of n bytes puts its bytes). The depth image's stencil is due to be fed
+    /// from it before its next use (`take_stencil_feed`); whether the sample counts agree is
+    /// checked there, where the depth surface's registers are.
+    pub fn note_stencil_view_write(&mut self, written: &ImageKey) {
+        if self.stencil_of.is_empty() || is_depth(written.format) || written.ty3d {
+            return;
+        }
+        let Some(depth) = self.stencil_of.get(&written.base).copied() else { return };
+        let tb = texel_bytes(written.format);
+        if !matches!(tb, 1 | 2 | 4 | 8) || depth.width != written.width || depth.height != written.height || !self.map.contains_key(&depth) {
+            super::exec::STENCIL_FEEDS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.stencil_due.insert(depth, (*written, at));
+        STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A fast clear of `key` was noted (`merge_clear`): its epoch, for `stencil_cleared` (kept
+    /// whether a feed is due or not: a write may come between the noting and the clear's use).
+    fn note_clear_epoch(&mut self, key: ImageKey) {
+        if has_stencil(key.format) && super::tune::stencil_feed() {
+            let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            self.clear_noted.insert(key, at);
+        }
+    }
+
+    /// The stencil of `depth` was cleared now, by a fast clear (`resolve_fast_clears`) or a
+    /// clear in program order (`noted`: false): a feed due from a write before that clear is
+    /// dropped (the clear came last); one from a write after it stays (the feed, recorded after
+    /// the clear, comes last as well). A fast clear with no epoch was noted before any write
+    /// (or with the switch off): older.
+    pub fn stencil_cleared(&mut self, depth: &ImageKey, noted: bool) {
+        let at = if noted { self.clear_noted.remove(depth) } else { None };
+        if let Some(&(_, w)) = self.stencil_due.get(depth) {
+            if !noted || at.is_some_and(|c| c > w) {
+                self.drop_stencil_feed(depth);
+            }
+        }
+    }
+
+    /// The depth keys of image `image` with a feed due (`clear_images` knows images only).
+    pub fn stencil_due_of_image(&self, image: hal::Image) -> Vec<ImageKey> {
+        if self.stencil_due.is_empty() {
+            return Vec::new();
+        }
+        self.stencil_due.keys().filter(|k| self.map.get(k).is_some_and(|i| i.image == image)).copied().collect()
+    }
+
+    /// Whether any of `keys` has a stencil feed due (a draw's hazard check).
+    pub fn stencil_feeds_due(&self, keys: &[ImageKey]) -> bool {
+        !self.stencil_due.is_empty() && keys.iter().any(|k| self.stencil_due.contains_key(k))
+    }
+
+    /// Whether a feed is due for `depth` (quick: nothing due, nothing looked at).
+    pub fn stencil_feed_due(&self, depth: &ImageKey) -> bool {
+        !self.stencil_due.is_empty() && self.stencil_due.contains_key(depth)
+    }
+
+    /// The stencil of `depth` was cleared: a feed due from before is not wanted.
+    pub fn drop_stencil_feed(&mut self, depth: &ImageKey) {
+        if self.stencil_due.remove(depth).is_some() {
+            STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
+            super::exec::STENCIL_FEEDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The feed due for `depth`, taken: (the colour view's image, its texel bytes), when the
+    /// depth surface has as many samples (`samples`) as the view's texels have bytes.
+    pub fn take_stencil_feed(&mut self, depth: &ImageKey, samples: u32) -> Option<(hal::Image, u32)> {
+        if self.stencil_due.is_empty() {
+            return None;
+        }
+        let (src, _) = self.stencil_due.remove(depth)?;
+        STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
+        let tb = texel_bytes(src.format);
+        let Some(img) = self.map.get(&src).filter(|i| i.gpu_written) else { return None };
+        if tb != samples {
+            super::exec::STENCIL_FEEDS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some((img.image, tb))
+    }
+
     /// Whether `depth_copies` may find something for `keys` (depth
     /// attachments over memory GPU work wrote through a color view).
     pub fn depth_feed_possible(&self, keys: &[ImageKey]) -> bool {
@@ -16640,6 +16766,7 @@ impl Images {
                 }
                 // (A fill's value it replaces is kept for the use: `merge_clear`.)
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                self.note_clear_epoch(key);
                 self.pending_change += 1;
                 if trace_clears() {
                     crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: write {b:#x}+{n:#x} covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -16671,6 +16798,7 @@ impl Images {
                     continue;
                 }
                 merge_clear(&mut self.pending_clears, key, meta, None, layers);
+                self.note_clear_epoch(key);
                 self.pending_change += 1;
                 if trace_clears() {
                     crate::info!("trace clears: {:#x} ({:?} {}x{}) pending: write {b:#x}+{n:#x} beside a fill covers its metadata {meta:#x} (layers {layers:#x}) (for flip {}, {})", key.base, key.format, key.width, key.height, crate::hle::libs::videoout::QUEUED_FLIP.load(std::sync::atomic::Ordering::Relaxed) + 1, std::thread::current().name().unwrap_or("?"));
@@ -19870,6 +19998,7 @@ impl Images {
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
             let old = self.stencil_of.insert(s.stencil_base, k);
+            note_stencil_base(s.stencil_base);
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed(7);
@@ -22171,6 +22300,118 @@ mod promote_tests {
             assert!(same(read(im, view), &stale), "and it stores");
             assert_eq!(EMPTY_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), 0, "none without memory now");
         });
+    }
+
+    /// A depth image's stencil fed from the colour image a compute pass stored over its stencil
+    /// plane (`tune stencil_feed`; MW4: an R32_UINT of the depth image's size over the 8-bit
+    /// stencil of a 4-sample surface, one texel = a pixel's four samples): the words 0x00000080 and
+    /// 0x82828080 give stencil 0x80 (sample 0) everywhere. A later write followed by a stencil
+    /// clear in program order is dropped (the clear came last); one after a noted fast clear is
+    /// fed; one whose texels do not match the surface's sample count is refused.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_stencil_is_fed_from_the_colour_image_over_its_plane() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const W: u32 = 952;
+        const H: u32 = 544;
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let n = (W * H) as usize;
+        let (buf, _m, at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST | hal::BufUsage::TRANSFER_SRC).unwrap();
+        let host = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, n) };
+        let dk = ImageKey { base: 0x7500_0000, format: hal::Format::D32_SFLOAT_S8_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+        let rk = ImageKey { base: 0x7600_0000, format: hal::Format::R32_UINT, width: W, height: H, layers: 1, levels: 1, ty3d: false, cube: false };
+        let whole = |aspect| hal::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D::default(),
+            image_extent: hal::Extent3D { width: W, height: H, depth: 1 },
+        };
+        let all = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let target = with(|im| {
+            for k in [dk, rk] {
+                let (image, mem, bytes) = im.create_in(k, false).unwrap();
+                im.to_general(image, k.format);
+                im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: n as u64 * 4, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            }
+            im.stencil_of.insert(rk.base, dk);
+            let view = im.attachment_view(dk, dk.format, 0, 0).unwrap();
+            Target { key: dk, image: im.map[&dk].image, view, used: UseStamp::new(0), format: dk.format, width: W, height: H }
+        });
+        // The colour image's words: a pixel's four stencil samples, byte 0 = sample 0.
+        let mut store = |words: &dyn Fn(usize) -> u32| {
+            for (i, w) in host.iter_mut().enumerate() {
+                *w = words(i);
+            }
+            with(|im| {
+                let r = im.map[&rk].image;
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_buffer_to_image(buf, r, hal::Layout::General, &[whole(hal::Aspects::COLOR)]);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                });
+            });
+        };
+        let stencil = || -> Vec<u8> {
+            with(|im| {
+                let d = im.map[&dk].image;
+                im.one_shot(|cmd| {
+                    let cmd = hal::Cmd::raw(cmd);
+                    cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                    cmd.copy_image_to_buffer(d, hal::Layout::General, buf, &[whole(hal::Aspects::STENCIL)]);
+                    let h = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                    cmd.barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[h], &[]);
+                });
+            });
+            unsafe { std::slice::from_raw_parts(at as *const u8, n) }.to_vec()
+        };
+        let mut exec = super::super::exec::Exec::new("gpu-gfx").unwrap();
+        let mut feed = |samples: u32| {
+            assert!(exec.feed_stencil(&target, samples));
+            exec.submit_for("stencil feed test");
+            exec.wait_own();
+        };
+        let fed = |k: usize| super::super::exec::STENCIL_FEEDS[k].load(Relaxed);
+        // MW4's mask: the geometry's pixels 0x82828080, the rest 0x00000080.
+        store(&|i| if (i % W as usize) < 300 { 0x8282_8080 } else { 0x0000_0080 });
+        with(|im| im.note_stencil_view_write(&rk));
+        let f0 = fed(0);
+        feed(4);
+        assert_eq!(fed(0), f0 + 1, "fed");
+        let s = stencil();
+        assert!(s.iter().all(|&x| x == 0x80), "sample 0's stencil 0x80 everywhere: {:?}", s.iter().find(|&&x| x != 0x80));
+        // Nothing written since: nothing fed.
+        feed(4);
+        assert_eq!(fed(0), f0 + 1, "no feed without a write since the last");
+        // A write, then a stencil clear in program order: dropped; the stencil keeps 0x80.
+        store(&|_| 0x0000_0040);
+        let d1 = fed(1);
+        with(|im| {
+            im.note_stencil_view_write(&rk);
+            im.stencil_cleared(&dk, false);
+        });
+        assert_eq!(fed(1), d1 + 1, "dropped by the clear");
+        feed(4);
+        assert!(stencil().iter().all(|&x| x == 0x80), "a feed dropped by a later clear is not recorded");
+        // A fast clear noted before the write, applied when the draw comes: the write is fed.
+        with(|im| {
+            im.note_clear_epoch(dk);
+            im.note_stencil_view_write(&rk);
+            im.stencil_cleared(&dk, true);
+        });
+        feed(4);
+        assert!(stencil().iter().all(|&x| x == 0x40), "a write after the noted clear is fed");
+        // 4-byte texels on a 2-sample surface: refused, counted.
+        store(&|_| 0x0000_0011);
+        let r0 = fed(2);
+        with(|im| im.note_stencil_view_write(&rk));
+        feed(2);
+        assert_eq!(fed(2), r0 + 1, "refused: sample count");
+        assert!(stencil().iter().all(|&x| x == 0x40), "a refused feed changes nothing");
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
