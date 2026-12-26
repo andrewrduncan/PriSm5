@@ -1096,7 +1096,7 @@ unsafe fn handle_watch_hit(ctx: &mut CONTEXT) -> bool {
                 windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
                     windows_sys::Win32::System::Threading::GetCurrentProcess(),
                     ::platform::guestspace::host(((a & !7)) as u64) as *const _,
-                    &mut ::platform::guestspace::host(v as u64) as *mut ::platform::guestspace::host(u64 as u64) as *mut _,
+                    &mut v as *mut u64 as *mut _,
                     8,
                     std::ptr::null_mut(),
                 );

@@ -421,7 +421,7 @@ fn check_signature(path: &Path, publisher: &str) -> Result<(), String> {
         data.dwStateAction = WTD_STATEACTION_VERIFY;
         data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let r = WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut ::platform::guestspace::host(data as u64) as *mut WINTRUST_DATA as *mut c_void);
+        let r = WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data as *mut WINTRUST_DATA as *mut c_void);
         // (The signer: the first certificate of the first signer's chain.)
         let mut signer = String::new();
         if r == 0 {
@@ -439,7 +439,7 @@ fn check_signature(path: &Path, publisher: &str) -> Result<(), String> {
             }
         }
         data.dwStateAction = WTD_STATEACTION_CLOSE;
-        WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut ::platform::guestspace::host(data as u64) as *mut WINTRUST_DATA as *mut c_void);
+        WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data as *mut WINTRUST_DATA as *mut c_void);
         if r != 0 {
             return Err(format!("{} has no valid signature (WinVerifyTrust {:#x})", path.display(), r as u32));
         }

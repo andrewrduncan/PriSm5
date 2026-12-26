@@ -1855,7 +1855,7 @@ fn low_placement(cmd: &mut [u16], pi: &mut PROCESS_INFORMATION) -> Result<(), u3
             return Err(GetLastError());
         }
         let policy = POLICY;
-        let r = if UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize, &policy as *const ::platform::guestspace::host(u64 as u64) as *const _, 8, std::ptr::null_mut(), std::ptr::null()) == 0 {
+        let r = if UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize, &policy as *const u64 as *const _, 8, std::ptr::null_mut(), std::ptr::null()) == 0 {
             Err(GetLastError())
         } else {
             let mut si: STARTUPINFOEXW = std::mem::zeroed();

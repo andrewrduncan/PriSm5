@@ -161,7 +161,7 @@ pub fn current_monitor() -> Option<(isize, String)> {
         let h = MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST);
         let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFOEXW = std::mem::zeroed();
         mi.monitorInfo.cbSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(h, &mut ::platform::guestspace::host(mi as u64) as *mut ::platform::guestspace::host(_ as u64) as *mut MONITORINFO) == 0 {
+        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO) == 0 {
             return None;
         }
         let n = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());

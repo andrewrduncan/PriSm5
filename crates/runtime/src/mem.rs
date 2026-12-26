@@ -1310,7 +1310,7 @@ pub fn commit_census() -> String {
     }
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut ::platform::guestspace::host(c as u64) as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let top = if top_wanted {
         let mut v: Vec<(u64, (u64, u32, u32))> = by_base.into_iter().collect();

@@ -1146,7 +1146,7 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let info = || {
                     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
                     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-                    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut ::platform::guestspace::host(c as u64) as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+                    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
                     format!("working set {} MiB (peak {}), private {} MiB, page faults {}", c.WorkingSetSize >> 20, c.PeakWorkingSetSize >> 20, c.PrivateUsage >> 20, c.PageFaultCount)
                 };
                 if cmd == "wstrim" {

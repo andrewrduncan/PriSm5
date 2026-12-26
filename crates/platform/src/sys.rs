@@ -110,7 +110,7 @@ const ULF_WAKE_ALL: u32 = 0x100;
 pub unsafe fn futex_wait(addr: *const c_void, expected: u32, timeout: Option<&libc::timespec>) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        let ts = timeout.map_or(std::ptr::null(), |t| crate::guestspace::host((t) as u64) as *const libc::timespec);
+        let ts = timeout.map_or(std::ptr::null(), |t| t as *const libc::timespec);
         unsafe { libc::syscall(libc::SYS_futex, addr, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, expected, ts) as i32 }
     }
     #[cfg(target_os = "macos")]
@@ -274,7 +274,7 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
     {
         let mut total = 0u64;
         let mut len = std::mem::size_of::<u64>();
-        if unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut crate::guestspace::host((total) as u64) as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        if unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut total as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
             return None;
         }
         // Free and reclaimable pages (free, inactive, purgeable, speculative).
@@ -288,7 +288,7 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
             // quarter of the free memory until 2026-12-10.)
             let mut page = 0u64;
             let mut plen = std::mem::size_of::<u64>();
-            if unsafe { libc::sysctlbyname(c"vm.pagesize".as_ptr(), (&mut crate::guestspace::host((page) as u64) as *mut u64).cast(), &mut plen, std::ptr::null_mut(), 0) } != 0 || page == 0 {
+            if unsafe { libc::sysctlbyname(c"vm.pagesize".as_ptr(), (&mut page as *mut u64).cast(), &mut plen, std::ptr::null_mut(), 0) } != 0 || page == 0 {
                 page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
             }
             // (Whatever the sysctl says, the counts must add up to about the memory.)
@@ -538,4 +538,16 @@ pub unsafe fn page_error(uc: *const libc::ucontext_t) -> u64 {
 #[inline]
 pub fn is_access_fault(signal: i32) -> bool {
     signal == libc::SIGSEGV || (cfg!(target_os = "macos") && signal == libc::SIGBUS)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    /// The machine's memory is read, not left at 0 (the budgets of video memory follow from it:
+    /// at 0 they fell to their least, and titles ran short of memory for a day unnoticed).
+    #[test]
+    fn physical_memory_is_read() {
+        let (total, free, _, _) = super::physical_memory().expect("the system tells");
+        assert!(total >= 1 << 30, "{total}");
+        assert!(free > 0 && free <= total, "{free} of {total}");
+    }
 }

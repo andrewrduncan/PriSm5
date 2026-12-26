@@ -158,7 +158,7 @@ fn import_inner(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Im
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let imp = ImportMemoryMetalHandleInfo {
                 s_type: IMPORT_INFO,
-                p_next: if c.device_addresses { (&mut ::platform::guestspace::host(flags as u64) as *mut vk::MemoryAllocateFlagsInfo).cast() } else { std::ptr::null() },
+                p_next: if c.device_addresses { (&mut flags as *mut vk::MemoryAllocateFlagsInfo).cast() } else { std::ptr::null() },
                 handle_type: MTLBUFFER,
                 handle: mtl,
             };

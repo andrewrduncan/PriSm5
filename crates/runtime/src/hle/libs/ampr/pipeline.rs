@@ -415,7 +415,7 @@ mod tests {
                     records.extend(read_rec(file_id, destination, 4, request.offset));
                     senders.push((tx, Staged { request, file: file.clone(), bytes: vec![(i * 2 + j + 1) as u8; 4], _reservation: Reservation::take(4).unwrap() }));
                 }
-                records.extend(fixed_rec(op::WRITE_ADDR, 0, 0, &mut ::platform::guestspace::host(marker as u64) as *mut u64 as u64, (i + 1) as u64));
+                records.extend(fixed_rec(op::WRITE_ADDR, 0, 0, &mut marker as *mut u64 as u64, (i + 1) as u64));
                 prepared.covered = records.len();
                 submissions.push(Submission { id: i + 1, cb: 0, records, result: 0, at: std::time::Instant::now(), file: true, crosses: true, prepared });
             }
