@@ -869,6 +869,29 @@ fn dump_draw_target(cp: &Cp, event: u64) -> Option<String> {
             Err(e) => out.push(format!("cb0 dump failed: {e}")),
         }
     }
+    // `DS_CAPTURE_TARGETS_RAW=1`: every colour target of a listed draw (`capture ps=`) as its raw
+    // texels, `draws/<event>_<base>_cb<k>.bin`: an 8-bit target clamps what a probe shows to
+    // 0..1, an integer one holds its first register's bits.
+    static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if listed && *RAW.get_or_init(|| std::env::var("DS_CAPTURE_TARGETS_RAW").ok().as_deref() == Some("1")) {
+        for k in 0..8 {
+            let Some(s) = super::exec::color_surface(cp, k).ok().flatten() else { continue };
+            let Some(dir) = crate::run_dir().map(|d| d.join("draws")) else { break };
+            let r = super::images::with(|im| -> Result<(Vec<u8>, u32, u32, hal::Format), String> {
+                let t = im.target(&s)?;
+                let raw = im.read_back(t.image, t.key.format, t.key.width, t.key.height)?;
+                Ok((raw, t.key.width, t.key.height, t.key.format))
+            });
+            match r {
+                Ok((raw, w, h, format)) => {
+                    let name = format!("{event:04}_{:010x}_cb{k}.bin", s.base);
+                    let _ = std::fs::write(dir.join(&name), &raw);
+                    out.push(format!("cb{k} raw {name} ({w}x{h} {})", format.name().unwrap_or("?")));
+                }
+                Err(e) => out.push(format!("cb{k} raw dump failed: {e}")),
+            }
+        }
+    }
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let r = super::images::with(|im| -> Result<Vec<u8>, String> {
             let t = im.target(&d)?;
