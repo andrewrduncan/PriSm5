@@ -1133,6 +1133,9 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// [`super::mads_fused`], a test for Andrew, not a change. (4096, 8192 and 16384 left to
+    /// other branches' switches.)
+    pub const MADS_FUSED: u32 = 32768;
 }
 
 thread_local! {
@@ -1208,6 +1211,27 @@ pub fn mark_runs() -> bool {
 /// Translation variable ([`tr_set::INFO_ONCE`] of a given set; off otherwise): the words about
 /// its resources (bounds, addresses, mark words) that a program reads from its data are loaded
 /// once, at its start (`T::info_word`). Part of every spec's hash.
+/// TEST ONLY, NOT EXACT (tr_set [`tr_set::MADS_FUSED`], default off): the multiply-adds the
+/// console rounds twice (v_mad_f32, v_mac_f32, v_madak_f32, v_madmk_f32) are made fused, as
+/// v_fma_f32 is (one rounding: last-bit differences), in pixel and compute programs only, and not
+/// in a pixel program that exports depth: vertex and geometry positions must stay equal to the
+/// last bit between passes (or surfaces flicker), and so must depth. The card has no
+/// twice-rounded multiply-add (RDNA3), so each is a multiply and an add otherwise: 97-99.5 % of
+/// the f32 multiply-adds of NBA, GR, DeS and MW4 (OP-EXPANSION.md). Whether the program qualifies
+/// is [`T::mads_fused`].
+pub fn mads_fused() -> bool {
+    tr_set_says(tr_set::MADS_FUSED).unwrap_or(false)
+}
+
+/// Whether a program of this stage may have its multiply-adds fused under [`mads_fused`].
+pub fn mads_fused_here(stage: Stage, code: &[Inst]) -> bool {
+    mads_fused() && match stage {
+        Stage::Compute => true,
+        Stage::Fragment => !code.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8),
+        _ => false,
+    }
+}
+
 pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2643,6 +2667,8 @@ pub(crate) struct T<'a> {
     /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
     /// the V#'s range it begins at (u32), and its length in bytes.
     pub rt_span: Option<(mem::Span, Word, u32)>,
+    /// The program's twice-rounded multiply-adds are made fused ([`mads_fused_here`]).
+    pub mads_fused: bool,
     /// `DS_TR_COUNTS=1`: per mnemonic, the guest instructions translated and the SPIR-V
     /// instructions they made ([`spirv_counts`]).
     pub counts: HashMap<String, (u32, u32)>,
@@ -5776,6 +5802,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         next_page: None,
         rt_vsharp: None,
         rt_span: None,
+        mads_fused: mads_fused_here(spec.stage, code),
         counts: HashMap::default(),
         consts64: HashMap::default(),
     };
@@ -11642,6 +11669,40 @@ pub(crate) mod tests {
         assert!(two1 < two0, "{all}");
         assert_eq!(three1, two1, "a third load adds no lookup: {all}");
         assert!(three0 > two0, "{all}");
+    }
+
+    /// [`mads_fused`] (a test for Andrew, not exact): with its bit a compute program's v_mad_f32 and
+    /// v_mac_f32 become one fused multiply-add each (no multiply left); without it, or in a
+    /// vertex program or a pixel program that exports depth, they stay a multiply and an add.
+    #[test]
+    fn mads_are_fused_only_with_their_bit_and_only_where_allowed() {
+        // v_mad_f32 v0, v1, v2, v3; v_mac_f32 v4, v5, v6; s_endpgm
+        let code = crate::decode_program(&[0xd541_0000, 0x040e_0501, 0x3e08_0d05, 0xbf81_0000]).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names[..2], ["v_mad_f32", "v_mac_f32"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let ops = |set: u32| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.tr_set = set;
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let muls = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::FMul).count();
+            let fmas = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ExtInst && i.operands.get(1) == Some(&Operand::LiteralExtInstInteger(50))).count(); // (GLSL.std.450 Fma)
+            (muls, fmas)
+        };
+        let (plain, fused) = (ops(tr_set::GIVEN), ops(tr_set::GIVEN | tr_set::MADS_FUSED));
+        assert!(plain.0 >= 2, "plain: {plain:?}");
+        assert!(fused.0 + 2 <= plain.0 && fused.1 >= plain.1 + 2, "plain {plain:?}, fused {fused:?}");
+        with_tr_set(tr_set::GIVEN | tr_set::MADS_FUSED, || {
+            let depth = crate::decode_program(&[0xf800_1881, 0, 0xbf81_0000]).unwrap();
+            let color = crate::decode_program(&[0xf800_180f, 0, 0xbf81_0000]).unwrap();
+            assert!(mads_fused_here(Stage::Compute, &code));
+            assert!(mads_fused_here(Stage::Fragment, &color));
+            assert!(!mads_fused_here(Stage::Fragment, &depth), "a depth-writing pixel program");
+            assert!(!mads_fused_here(Stage::Vertex, &code), "a vertex program");
+        });
+        with_tr_set(tr_set::GIVEN, || assert!(!mads_fused_here(Stage::Compute, &code)));
     }
 
     /// `DS_BUF_RUNS=2`: two scalar loads through a V# of the program's registers share their
