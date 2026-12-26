@@ -11693,6 +11693,10 @@ pub(crate) mod tests {
         for (load, name) in [(0xe0301000u32, "dword"), (0xe0341000, "dwordx2")] {
             assert_eq!(crate::decode_program(&[load, 0x80010100]).unwrap()[0].name(), Some(format!("buffer_load_{name}").as_str()));
             let (before, after) = (lookups(load, tr_set::GIVEN), lookups(load, tr_set::GIVEN | tr_set::ONE_WALK));
+            // (Through the page table at all: the table's loads are there both ways, or the test
+            // proves nothing.)
+            let plain = lookups(load, tr_set::GIVEN);
+            assert!(plain >= 2, "{name}: no page-table lookups: the V# was not read through the table");
             assert!(after < before, "{name}: {before} 64-bit loads before, {after} with one_walk");
         }
     }
