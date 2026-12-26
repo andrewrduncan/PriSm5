@@ -372,6 +372,10 @@ pub struct Cp {
     /// Boxed: commands take it out of the processor and put it back (one
     /// pointer moved per draw and dispatch, not the whole executor).
     exec: Option<Box<super::backend::VulkanQueue>>,
+    /// `exec` was made for a wait on a promise (`relay_ready`): no work of this queue's own so far.
+    relay_exec: bool,
+    /// It, while `tune relay_waits` is 0.
+    relay_parked: Option<Box<super::backend::VulkanQueue>>,
     exec_failed: bool,
     /// Front end 2's view of this queue (`fe2::views_on`; the graphics
     /// queue's and its workers' with `fe2::gfx_views`): advanced at its
@@ -2826,6 +2830,20 @@ fn check_empty_args() -> bool {
     *ON.get_or_init(|| std::env::var("DS_DROP_EMPTY_ARGS").is_ok_and(|v| v == "check"))
 }
 
+/// Waits a queue without a command of its own passed on a promise (`Cp::relay_ready`).
+static RELAYED: AtomicU64 = AtomicU64::new(0);
+
+/// Queues given an executor for such a wait.
+static RELAYS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn relayed() -> u64 {
+    RELAYED.load(Ordering::Relaxed)
+}
+
+pub(super) fn relays() -> u64 {
+    RELAYS.load(Ordering::Relaxed)
+}
+
 fn promises_on() -> bool {
     super::tune::promises()
 }
@@ -3816,6 +3834,8 @@ impl Cp {
             notes_seen: HashSet::new(),
             depth: 0,
             exec: None,
+            relay_exec: false,
+            relay_parked: None,
             exec_failed: false,
             fe2_view: (super::fe2::wanted() && super::fe2::views_on() && (compute || super::fe2::gfx_views())).then(|| super::fe2::view_cell(name)),
             fence_pending: false,
@@ -7515,14 +7535,10 @@ impl Cp {
             self.note("dispatches are decoded but not executed (set DS_GPU=1 to run them)");
             return;
         }
+        self.relay_exec = false;
         if self.exec.is_none() {
-            match super::backend::VulkanQueue::new(&self.name) {
-                Ok(e) => self.exec = Some(Box::new(e)),
-                Err(e) => {
-                    crate::error!("gpu[{}]: no executor: {e}", self.name);
-                    self.exec_failed = true;
-                    return;
-                }
+            if !self.make_exec() {
+                return;
             }
         }
         let mut e = self.exec.take().unwrap();
@@ -7699,14 +7715,10 @@ impl Cp {
             self.note("draws are decoded but not rendered (set DS_GPU=1 to render them)");
             return;
         }
+        self.relay_exec = false;
         if self.exec.is_none() {
-            match super::backend::VulkanQueue::new(&self.name) {
-                Ok(e) => self.exec = Some(Box::new(e)),
-                Err(e) => {
-                    crate::error!("gpu[{}]: no executor: {e}", self.name);
-                    self.exec_failed = true;
-                    return;
-                }
+            if !self.make_exec() {
+                return;
             }
         }
         // Measurement: draws with the last draw's context registers (and
@@ -10314,8 +10326,10 @@ impl Cp {
         if let Some(c) = &mut self.ir_check {
             c.seal(super::ircheck::Seal::Wait);
         }
+        self.relay_ready();
         if let Some((seq, by_cpu, epoch)) = promised(a, wide, func, mask, reference) {
             if let Some(e) = self.exec.as_mut() {
+                RELAYED.fetch_add(self.relay_exec as u64, Ordering::Relaxed);
                 e.depend_on(seq, by_cpu);
                 PROMISED.fetch_add(1, Ordering::Relaxed);
                 self.last_wait_kind = b'P';
@@ -10562,6 +10576,7 @@ impl Cp {
             // (A promise first, as the poll checks them: its dependency orders this queue after
             // the write; then the counter.)
             if let (Some((seq, by_cpu, epoch)), Some(e)) = (promised(a, wide, func, mask, reference), self.exec.as_mut()) {
+                RELAYED.fetch_add(self.relay_exec as u64, Ordering::Relaxed);
                 e.depend_on(seq, by_cpu);
                 PROMISED.fetch_add(1, Ordering::Relaxed);
                 kind = b'P';
@@ -10592,6 +10607,43 @@ impl Cp {
         match r {
             Flow::Stop => Flow::Stop,
             _ => Flow::Next,
+        }
+    }
+
+    /// Gives this command processor its executor; false: none to be had.
+    fn make_exec(&mut self) -> bool {
+        self.exec = self.relay_parked.take();
+        if self.exec.is_none() {
+            match super::backend::VulkanQueue::new(&self.name) {
+                Ok(e) => self.exec = Some(Box::new(e)),
+                Err(e) => {
+                    crate::error!("gpu[{}]: no executor: {e}", self.name);
+                    self.exec_failed = true;
+                }
+            }
+        }
+        self.exec.is_some()
+    }
+
+    /// `tune relay_waits`: a compute queue whose submissions so far held no command, only waits and
+    /// label writes, gets its executor at its first wait that has to wait, so that it too passes
+    /// on a value a submitted batch will write (`promised`) and orders its own label writes behind
+    /// that batch (`Exec::depend_on`), instead of standing until the value is in memory: a queue
+    /// waiting for its labels then stands with it (a title's graphics queue waiting for its own
+    /// last batch by way of a second queue, once a frame). At 0 such an executor is put aside.
+    fn relay_ready(&mut self) {
+        if !self.compute || self.ir_check.is_some() || self.held.is_some() {
+            return;
+        }
+        if super::tune::relay_waits() {
+            let parked = self.relay_parked.is_some();
+            if self.exec.is_none() && !self.exec_failed && super::exec::enabled() && self.make_exec() {
+                self.relay_exec = true;
+                RELAYS.fetch_add(!parked as u64, Ordering::Relaxed);
+            }
+        } else if self.relay_exec && self.exec.as_ref().is_some_and(|e| !e.busy()) {
+            self.relay_parked = self.exec.take();
+            self.relay_exec = false;
         }
     }
 
@@ -11023,6 +11075,104 @@ mod occlusion_tests {
         (64..68).for_each(|k| assert_eq!(unsafe { words.add(k).read_volatile() }, 0xDEAD, "past the counters"));
         drop(cp);
         MEM.lock().unmap_range(a, a + len);
+    }
+}
+
+/// A relay between queues: graphics work that takes the card a while, a label after it; a compute
+/// queue with no command of its own waits for that label and writes a second; the graphics queue waits
+/// for the second. With `tune relay_waits` both waits pass while the card still works, nothing is in
+/// memory before the card is done, and the first label is there whenever the second is. Without it the
+/// compute queue stands until the first is in memory.
+#[cfg(all(test, target_os = "linux", gpu_vulkan))]
+mod relay_tests {
+    use crate::mem::{MEM, PAGE, VmaKind};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_queue_with_only_waits_and_labels_passes_them_on_in_order() {
+        crate::hle::kernel::time::init();
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::exec::default_on();
+        assert!(super::super::exec::enabled(), "no GPU execution");
+        let len = 0x1_0000u64.next_multiple_of(PAGE);
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let base = crate::mem::MMAP_BASE + 0x9100_0000;
+        MEM.lock().map(base, len, VmaKind::Direct, prot, phys, 0, "relay test").unwrap();
+        let read = |a: u64| unsafe { (a as *const u32).read_volatile() };
+        let send = |cp: &mut super::Cp, op: u32, body: &[u32]| {
+            let p = |i: u64| body[i as usize];
+            let h = 3 << 30 | (body.len() as u32 - 1) << 16 | op << 8;
+            let node = super::ir::decode(0, h, body.len() as u64, &p);
+            cp.packet(&node, &p);
+        };
+        let label = |cp: &mut super::Cp, a: u64| {
+            send(cp, super::op::WRITE_DATA, &[1 << 20 | 5 << 8, a as u32, (a >> 32) as u32, 1]);
+            cp.submit_gpu("relay test");
+        };
+        // (Equal, in memory.)
+        let wait = |cp: &mut super::Cp, a: u64| {
+            let t = Instant::now();
+            cp.wait(3 | 1 << 4, a, false, 1, u32::MAX as u64, 0);
+            (t.elapsed(), cp.last_wait_kind)
+        };
+        let mut gfx = super::Cp::new("test-relay-gfx", false);
+        gfx.exec = Some(Box::new(super::super::exec::Exec::new("test-relay-gfx").unwrap()));
+        let mut acb = super::Cp::new("test-relay-acb", true);
+        // Live: on, off, on again.
+        for (round, on) in [true, false, true, false, true].into_iter().enumerate() {
+            assert!(super::super::tune::set("relay_waits", on as u64));
+            let (first, second) = (base + 0x1000 * round as u64, base + 0x1000 * round as u64 + 0x100);
+            let before = super::relayed();
+            let e = gfx.exec.as_mut().unwrap();
+            e.card_delay(60);
+            // (A partial flush: the label follows the work.)
+            send(&mut gfx, super::op::EVENT_WRITE, &[0x407]);
+            label(&mut gfx, first);
+            assert_eq!(read(first), 0, "round {round}: the card was done at once: nothing tested");
+            let (took, kind) = wait(&mut acb, first);
+            println!("round {round}, relay_waits {}: the compute queue's wait {:.3} ms, {}", on as u8, took.as_secs_f64() * 1e3, kind as char);
+            if !on {
+                assert_ne!(kind, b'P', "round {round}");
+                assert_eq!((read(first), super::relayed()), (1, before), "round {round}: passed before the value was there");
+                label(&mut acb, second);
+            } else {
+                assert_eq!((kind, super::relayed()), (b'P', before + 1), "round {round}");
+                label(&mut acb, second);
+                let seen = (read(second), read(first));
+                assert_eq!(seen, (0, 0), "round {round}: a label in memory while the card worked");
+                let (took, kind) = wait(&mut gfx, second);
+                println!("round {round}: the graphics queue's wait {:.3} ms, {}", took.as_secs_f64() * 1e3, kind as char);
+                assert_eq!(kind, b'P', "round {round}: the graphics queue stood");
+                assert_eq!(read(first), 0, "round {round}: it passed only once the card was done");
+            }
+            let t = Instant::now();
+            while read(second) == 0 {
+                assert!(t.elapsed() < Duration::from_secs(5), "round {round}: the second label never came");
+                std::hint::spin_loop();
+            }
+            assert_eq!(read(first), 1, "round {round}: the second label before the first");
+            for cp in [&mut gfx, &mut acb] {
+                if let Some(e) = cp.exec.as_mut() {
+                    e.wait_own();
+                }
+            }
+        }
+        // The queue's first command after such waits: the executor it has, not a second one.
+        let at = |cp: &super::Cp| cp.exec.as_deref().map(|e| e as *const _ as usize);
+        let (had, made) = (at(&acb), super::relays());
+        assert!(had.is_some() && acb.relay_exec && made == 1, "{made} executors made");
+        acb.dispatch([1, 1, 1], 1);
+        assert_eq!((at(&acb), acb.relay_exec, super::relays()), (had, false, 1), "after the first dispatch");
+        // One that never gave a command goes as it came, used or not.
+        let mut idle = super::Cp::new("test-relay-idle", true);
+        assert!(super::super::tune::set("relay_waits", 1));
+        idle.relay_ready();
+        assert!(idle.exec.is_some());
+        drop((gfx, acb, idle));
+        MEM.lock().unmap_range(base, base + len);
     }
 }
 

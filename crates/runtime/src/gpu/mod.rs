@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 284] = [
+    static ALL: [Tunable; 290] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -337,6 +337,12 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_287", env: "DS_RESERVED_287", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_288", env: "DS_RESERVED_288", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1010,6 +1016,17 @@ pub mod tune {
 
     const STENCIL_FEED: usize = 283;
 
+    // (284 to 288: numbers given to other branches, held by placeholders until they come in.)
+
+    /// A compute queue that has given no command yet passes its label waits on promises as the
+    /// others do (`Cp::relay_ready`). 0: it stands until the value is in memory. Live.
+    #[inline]
+    pub fn relay_waits() -> bool {
+        get(RELAY_WAITS) != 0
+    }
+
+    const RELAY_WAITS: usize = 289;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1641,6 +1658,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
+        assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
     }
 
     #[cfg(test)]

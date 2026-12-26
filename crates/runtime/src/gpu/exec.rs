@@ -441,6 +441,14 @@ pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
 /// queue, no buffer or kernel)].
 pub static STENCIL_FEEDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// The status line of `tune relay_waits` ("" before any).
+fn relay_line() -> String {
+    match super::cp::relayed() {
+        0 => String::new(),
+        n => format!("    queues without a command of their own (`tune relay_waits`): {n} waits passed on a promise by {} queues\n", super::cp::relays()),
+    }
+}
+
 /// The status line of `tune stencil_feed` ("" before any).
 fn stencil_feed_line() -> String {
     let v: Vec<u64> = STENCIL_FEEDS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -25893,6 +25901,23 @@ impl Exec {
         }
     }
 
+    /// `copies` copies of 32 MiB in a buffer of our own, one after another: work for the card that
+    /// touches nothing of the title's (tests: what happens while the card is busy).
+    #[cfg(all(test, gpu_vulkan))]
+    pub(crate) fn card_delay(&mut self, copies: u32) {
+        const COPY_BYTES: u64 = 32 << 20;
+        static BUF: std::sync::OnceLock<Option<hal::Buffer>> = std::sync::OnceLock::new();
+        let usage = hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+        let buf = BUF.get_or_init(|| hal::device_buffer(2 * COPY_BYTES, usage).ok().map(|b| b.0)).expect("a buffer to copy in");
+        self.begin();
+        self.end_rendering_then_barrier();
+        for i in 0..copies as u64 {
+            let (src_offset, dst_offset) = if i & 1 == 0 { (0, COPY_BYTES) } else { (COPY_BYTES, 0) };
+            hal::Cmd::raw(self.cmd()).copy_buffer(buf, buf, &[hal::BufferCopy { src_offset, dst_offset, size: COPY_BYTES }]);
+            self.barrier();
+        }
+    }
+
     /// The colour images `p` (a dispatch) writes that lie at a depth image's stencil plane make
     /// its stencil due to be fed (`Images::note_stencil_view_write`, `tune stencil_feed`).
     fn note_stencil_views(&mut self, p: &Prepared) {
@@ -33405,6 +33430,7 @@ pub fn status() -> String {
         + &super::resident::fill_line()
         + &fill_partial_line()
         + &stencil_feed_line()
+        + &relay_line()
         + &super::track::status()
         + &crate::mem::remap_status()
         + &crate::mem::prot_census()
