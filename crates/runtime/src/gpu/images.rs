@@ -2498,6 +2498,9 @@ fn linear_stores_of_layers_and_levels() {
 static STENCIL_BASES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 static STENCIL_BASES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Feeds due (`Images::stencil_due`'s length), for `Exec::feed_stencil`'s look without the lock.
+pub static STENCIL_DUE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Notes a stencil plane base (`STENCIL_BASES`).
 fn note_stencil_base(base: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -16336,6 +16339,7 @@ impl Images {
         }
         let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.stencil_due.insert(depth, (*written, at));
+        STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A fast clear of `key` was noted (`merge_clear`): its epoch, for `stencil_cleared` (kept
@@ -16382,6 +16386,7 @@ impl Images {
     /// The stencil of `depth` was cleared: a feed due from before is not wanted.
     pub fn drop_stencil_feed(&mut self, depth: &ImageKey) {
         if self.stencil_due.remove(depth).is_some() {
+            STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
             super::exec::STENCIL_FEEDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -16393,6 +16398,7 @@ impl Images {
             return None;
         }
         let (src, _) = self.stencil_due.remove(depth)?;
+        STENCIL_DUE_N.store(self.stencil_due.len(), std::sync::atomic::Ordering::Relaxed);
         let tb = texel_bytes(src.format);
         let Some(img) = self.map.get(&src).filter(|i| i.gpu_written) else { return None };
         if tb != samples {

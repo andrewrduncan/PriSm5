@@ -25921,7 +25921,8 @@ impl Exec {
     /// bands of rows. Before the draw that tests or writes it. False: stopped (the copy must come
     /// in program order: the immediate executor records it).
     pub(crate) fn feed_stencil(&mut self, depth: &super::images::Target, samples: u32) -> bool {
-        if !super::tune::stencil_feed() || !super::images::with(|im| im.stencil_feed_due(&depth.key)) {
+        // (Nothing due anywhere: no look under the image cache's lock.)
+        if !super::tune::stencil_feed() || super::images::STENCIL_DUE_N.load(Ordering::Relaxed) == 0 || !super::images::with(|im| im.stencil_feed_due(&depth.key)) {
             return true;
         }
         if self.deferred || self.held {
