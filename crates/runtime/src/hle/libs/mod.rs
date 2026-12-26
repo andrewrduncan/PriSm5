@@ -36,6 +36,8 @@ pub mod savedata;
 pub mod sysmodule;
 pub mod videoout;
 pub mod videodec2;
+pub mod usbd;
+pub mod jpegdec;
 
 use crate::hle::Registry;
 
@@ -65,6 +67,8 @@ pub fn register(r: &mut Registry) {
     savedata::register(r);
     videoout::register(r);
     videodec2::register(r);
+    usbd::register(r);
+    jpegdec::register(r);
     missing::register(r);
     absent::register(r);
     http_uri::register(r);
