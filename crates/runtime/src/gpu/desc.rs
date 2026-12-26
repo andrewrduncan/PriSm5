@@ -105,6 +105,22 @@ impl Tsharp {
         }
     }
 
+    /// A cube T#'s first layer and face count: BASE_ARRAY to DEPTH, the last layer it names, as for
+    /// an array. With fewer than six faces from BASE_ARRAY on no cube is left, and the whole
+    /// image is taken.
+    pub fn cube_faces(&self) -> (u32, u32) {
+        match self.depth.saturating_sub(self.base_array) {
+            n if n >= 6 => (self.base_array, n),
+            _ => (0, self.depth),
+        }
+    }
+
+    /// The shader's kind of this image: a cube of more than one cube's faces is a cube array, the
+    /// same choice as its view's (`Images::view`).
+    pub fn dim(&self) -> Option<rdna::translate::ImageDim> {
+        rdna::translate::ImageDim::from_type(self.ty, if self.ty == 11 { self.cube_faces().1 } else { self.depth })
+    }
+
     /// Whether this is a multisampled target's sample map (FORMAT 156 to 168, the FMASK8 to
     /// FMASK64 formats), which says for each sample of a pixel which stored colour it has.
     /// Targets are rendered with one sample here and have no such map in guest memory: read as
@@ -124,6 +140,25 @@ impl Tsharp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A cube view starts at the T#'s first layer, and view and shader agree on cube or cube array.
+    #[test]
+    fn a_cube_starts_at_its_base_array() {
+        use rdna::translate::ImageDim;
+        let cube = |last: u32, base: u32| Tsharp::decode(&[0x1000, 0, 0, 11 << 28, last | base << 16, 0, 0, 0]);
+        for (last, base, faces, dim) in [
+            (5, 0, (0, 6), ImageDim::Cube),
+            (23, 0, (0, 24), ImageDim::CubeArray),
+            (17, 12, (12, 6), ImageDim::Cube),
+            (23, 12, (12, 12), ImageDim::CubeArray),
+            (7232, 7227, (7227, 6), ImageDim::Cube),
+            (7, 4, (0, 8), ImageDim::CubeArray),
+            (5, 9, (0, 6), ImageDim::Cube),
+        ] {
+            let t = cube(last, base);
+            assert_eq!((t.cube_faces(), t.dim()), (faces, Some(dim)), "{last} {base}");
+        }
+    }
+
     #[test]
     fn tsharp_metadata() {
         // A 3840x2160 RGBA16F target read back compressed, and an image without metadata.
