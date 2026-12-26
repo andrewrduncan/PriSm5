@@ -914,6 +914,19 @@ mod tests {
                 }
                 assert_eq!(got, row(index), "R128 {r128}, step {step}: T# {index} learned{}", crate::gpu::rtimages::line());
             }
+            // The image cache lets go of the first image and the texels change, all within a frame: the
+            // next dispatch reads a new image of them, not the old one's view, whose memory goes
+            // back once the work submitted by then is done.
+            let at = placed[3].at;
+            assert!(crate::gpu::images::drop_now(at) > 0, "no image at {at:#x}");
+            {
+                // (Its pages may still be write-watched, and a test has no fault handler.)
+                let _w = crate::gpu::track::host_write(at, 4 * (SIDE * SIDE) as u64);
+                (0..(SIDE * SIDE) as usize).for_each(|i| put(3, i, texel(7, i as u32)));
+            }
+            (0..SIDE as usize).for_each(|i| put(2, i, 0xDEAD));
+            let got = super::words(&d.send(&placed).unwrap().0[2]);
+            assert_eq!(got, row(7), "R128 {r128}: the image made again in the same frame{}", crate::gpu::rtimages::line());
         }
     }
 

@@ -14058,6 +14058,18 @@ impl CacheTiming {
     }
 }
 
+/// Lets go of every image at guest address `base`, as eviction does; how many there were.
+#[cfg(test)]
+pub fn drop_now(base: u64) -> usize {
+    let out: Vec<Evicted> = with(|im| {
+        let keys = im.by_base.get(&base).cloned().unwrap_or_default();
+        keys.iter().filter_map(|k| im.drop_image(k)).map(|d| d.0).collect()
+    });
+    let n = out.len();
+    super::exec::bury_images(out);
+    n
+}
+
 #[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     static SCRUBBER: std::sync::Once = std::sync::Once::new();
