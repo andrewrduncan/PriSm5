@@ -2926,12 +2926,16 @@ static SYSTEM_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PAGES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the mirror's blocks of video memory have their share of the limit
-/// (`limit::mirror_full`) and the next can come from system memory instead.
+/// (`limit::mirror_full`), the card has no room to spare (`limit::has_room`) and the next can
+/// come from system memory instead.
 #[cfg(gpu_vulkan)]
 fn past_its_share(g: &Backing, m: &Mirror) -> bool {
     let limit = super::vk::limit::now();
     let held = || (g.mems.iter().enumerate().filter(|(b, x)| **x != PageMem::default() && !g.system.contains(b)).count() + g.spare.is_some() as usize) as u64;
-    limit != 0 && ctx().system_type(m.type_bits).is_some() && super::vk::limit::mirror_full(limit, held() * BLOCK, BLOCK, super::tune::mirror_share())
+    limit != 0
+        && ctx().system_type(m.type_bits).is_some()
+        && super::vk::limit::mirror_full(limit, held() * BLOCK, BLOCK, super::tune::mirror_share())
+        && !(super::tune::mirror_room() && super::vk::limit::has_room(limit, super::vk::limit::LEDGER.held(), BLOCK))
 }
 
 #[cfg(gpu_metal)]

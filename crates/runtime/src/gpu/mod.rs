@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 291] = [
+    static ALL: [Tunable; 292] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -344,6 +344,7 @@ pub mod tune {
         Tunable { name: "reserved_288", env: "DS_RESERVED_288", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1039,6 +1040,15 @@ pub mod tune {
 
     const MIRROR_SHARE: usize = 290;
 
+    /// Past its share (`mirror_share`) the mirror still takes video memory while the card has room
+    /// (`limit::has_room`). 0: not a block more, however much is free. Live.
+    #[inline]
+    pub fn mirror_room() -> bool {
+        get(MIRROR_ROOM) != 0
+    }
+
+    const MIRROR_ROOM: usize = 291;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1672,6 +1682,7 @@ pub mod tune {
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
+        assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
     }
 
     #[cfg(test)]
