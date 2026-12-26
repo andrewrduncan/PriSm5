@@ -206,6 +206,7 @@ pub fn give_back(most: u64) -> u64 {
     if HOST_USED.load(Ordering::Acquire) {
         return 0;
     }
+    crate::sections::give_back_turn();
     let mut done = 0;
     while done < most {
         let Some(_alone) = PINNING.try_write() else { break };

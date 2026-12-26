@@ -246,37 +246,47 @@ pub fn giving_back() -> [u64; 2] {
     STATE.lock().as_ref().map_or([0; 2], |st| [bytes(&st.released), bytes(&st.ripe)])
 }
 
+/// What `give_back` may take next, looked at anew every `AGE`: what the title released by the last
+/// time, and the pages imports left behind (`untouched_to_ripe`). To be called with imports let in:
+/// that walk of the section's file grows with it (0.13 s at 5.5 GiB), and an import made meanwhile
+/// is in `pinned` when its pages' turn comes.
+#[cfg(target_os = "linux")]
+pub fn give_back_turn() {
+    const AGE: std::time::Duration = std::time::Duration::from_secs(10);
+    static TURNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut g = STATE.lock();
+    let Some(st) = g.as_mut() else { return };
+    let mut t = TURNED.lock();
+    if !cfg!(test) && t.is_some_and(|t| t.elapsed() < AGE) {
+        return;
+    }
+    *t = Some(std::time::Instant::now());
+    for i in 0..2 {
+        for (a, e) in std::mem::take(&mut st.released[i]) {
+            rs_add(&mut st.ripe[i], a, e);
+        }
+    }
+    let dmem = st.dmem as usize as i32 - 1;
+    drop((t, g));
+    untouched_to_ripe(dmem);
+}
+
 /// Gives the pages of free section ranges back to the system: what the title released or unmapped
-/// and did not take again for `AGE` (its memory stayed resident for the session: nothing but a
-/// hole in the section's file lets go of its pages). At most `most` bytes a call, in steps of
+/// and did not take again by the next `give_back_turn` (its memory stayed resident for the session:
+/// nothing but a hole in the section's file lets go of its pages). At most `most` bytes a call, in steps of
 /// `STEP`, each under the state's lock, which every new mapping takes first. `pinned(device,
 /// inode, a, e)`: the parts of [a, e) of that file GPU memory holds pages of. Those stay: the GPU
 /// would keep the old pages while the file gets new ones. Returns the bytes given back.
 #[cfg(target_os = "linux")]
 pub fn give_back(most: u64, pinned: impl Fn(u64, u64, u64, u64) -> Vec<(u64, u64)>) -> u64 {
-    const AGE: std::time::Duration = std::time::Duration::from_secs(10);
     const STEP: u64 = 16 << 20;
-    static TURNED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut g = STATE.lock();
-    let Some(st) = g.as_mut() else { return 0 };
-    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
-    let turn = {
-        let mut t = TURNED.lock();
-        let turn = cfg!(test) || t.is_none_or(|t| t.elapsed() >= AGE);
-        if turn {
-            *t = Some(std::time::Instant::now());
-            for i in 0..2 {
-                for (a, e) in std::mem::take(&mut st.released[i]) {
-                    rs_add(&mut st.ripe[i], a, e);
-                }
-            }
-        }
-        turn
-    };
-    drop(g);
-    if turn {
-        untouched_to_ripe(files[0]);
+    if cfg!(test) {
+        give_back_turn();
     }
+    let g = STATE.lock();
+    let Some(st) = g.as_ref() else { return 0 };
+    let files = [st.dmem, st.anon].map(|h| h as usize as i32 - 1);
+    drop(g);
     let mut done = 0;
     for (i, fd) in files.into_iter().enumerate() {
         let mut s: libc::stat = unsafe { std::mem::zeroed() };
