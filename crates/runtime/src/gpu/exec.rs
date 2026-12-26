@@ -45,6 +45,20 @@ pub fn request_cs_dump(addr: u64) {
     CS_DUMP.store(addr, Ordering::Release);
 }
 
+/// `DS_CSDUMP_SYNC=1` (diagnosis): a `csdump` first submits what the queue recorded (the dispatch
+/// itself included) and waits for it, so the dump holds what the GPU left in guest memory: what
+/// the dispatch read, apart from what it writes itself. Not in parallel workers or deferred
+/// executors, which say so in the dump's line.
+fn cs_dump_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CSDUMP_SYNC").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the asked dump (`csdump`) is for `addr`.
+fn cs_dump_wanted(addr: u64) -> bool {
+    CS_DUMP.load(Ordering::Relaxed) == addr
+}
+
 /// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records,
 /// up to 64 MiB) as `cs-<program>-res<N>-<base>.bin`, with a log line naming them. Guest memory
 /// as it stands when the dispatch is recorded: GPU-written ranges hold what was written back
@@ -33102,6 +33116,15 @@ impl Exec {
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
             self.tap_args(p.addr, buf, off);
+        }
+        if cs_dump_sync() && cs_dump_wanted(p.addr) {
+            if self.deferred || self.par_worker || self.held {
+                crate::info!("csdump: cs {:#x}: not synchronized (deferred {}, parallel worker {}, held {})", p.addr, self.deferred, self.par_worker, self.held);
+            } else {
+                self.submit_for("csdump");
+                self.wait_own();
+                crate::info!("csdump: cs {:#x}: synchronized (the queue's work up to and with this dispatch completed)", p.addr);
+            }
         }
         cs_dump(&p);
         stamp(2);
