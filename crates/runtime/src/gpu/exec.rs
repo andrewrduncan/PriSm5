@@ -1662,8 +1662,8 @@ fn stored_range(plan: &rdna::analysis::Plan, i: usize, res: &Resolved, base: u64
     }
 }
 
-/// The memory a written buffer reaches: (address, bytes). One without a size reaches to the end of
-/// its mapping (at most `UNBOUNDED_MAX`), one past its mapping to that end.
+/// The memory a written buffer reaches: (address, bytes). One without a size reaches to
+/// `pointer_end`, one past its mapping to that end.
 fn written_view(res: &Resolved) -> Option<(u64, u64)> {
     let (base, size) = match res {
         Resolved::Buffer(v) => (v.base, v.byte_size()),
@@ -1671,7 +1671,7 @@ fn written_view(res: &Resolved) -> Option<(u64, u64)> {
         _ => return None,
     };
     let size = size.unwrap_or_else(|| {
-        let n = mapping(base).map_or(0, |(_, e)| (e - base).min(UNBOUNDED_MAX));
+        let n = pointer_end(base).map_or(0, |e| e - base);
         match crate::engine::record_extent(base) {
             Some(e) if super::tune::unb_bound() => n.min(e - base),
             _ => n,
@@ -2655,6 +2655,63 @@ fn fixed() -> &'static Fixed {
 /// Guest mapping containing `addr`: [start, end) of its VMA.
 fn mapping(addr: u64) -> Option<(u64, u64)> {
     crate::mem::vma_bounds(addr)
+}
+
+/// Where the memory behind a pointer without a size ends, at most `UNBOUNDED_MAX` on: at the end
+/// of its mapping, or of those that go on right behind it as far as one import window from the
+/// pointer. A title maps one heap in pieces and lets its data run over their seams (Resident Evil
+/// Requiem's upload lists, in pieces of 2 MiB: the rows past the seam read 0 and materials stayed
+/// black for the session). `DS_POINTER_RUNS=0`: its own mapping alone.
+fn pointer_end(base: u64) -> Option<u64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    thread_local! {
+        /// (Generation of the mappings, end of a mapping, end of those that go on behind it.)
+        static RUNS: std::cell::RefCell<[((u64, u64), u64, u64); 64]> = const { std::cell::RefCell::new([((0, 0), 0, 0); 64]) };
+    }
+    // (Read before the mappings are looked at.)
+    let generation = maps_generation();
+    let (_, end) = mapping(base)?;
+    let reach = base.saturating_add(window_bytes());
+    if end >= reach || !*ON.get_or_init(|| std::env::var("DS_POINTER_RUNS").ok().as_deref() != Some("0")) {
+        return Some(end.min(base.saturating_add(UNBOUNDED_MAX)));
+    }
+    let run = RUNS.with(|r| {
+        let slot = &mut r.borrow_mut()[(end >> 14) as usize % 64];
+        if (slot.0, slot.1) != (generation, end) {
+            *slot = (generation, end, mapping_run(base, base, end.saturating_add(window_bytes())).map_or(end, |x| x.1.max(end)));
+        }
+        slot.2
+    });
+    Some(run.min(reach))
+}
+
+/// A pointer without a size reaches over the seam of two mappings, no further than an import
+/// window, and not over a reservation; a mapping change is seen.
+#[cfg(test)]
+#[test]
+fn pointers_reach_over_seams() {
+    use crate::mem::{Vma, VmaKind, MEM, bump_gen};
+    let (a, n) = (0x7F16_0000_0000u64, 0x20_0000u64);
+    let vma = |start: u64, size: u64, kind: VmaKind| Vma { start, size, kind, prot: 3, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
+    let far = 4 * window_bytes();
+    let put = |v: Vec<Vma>| {
+        let mut st = MEM.lock();
+        for v in v {
+            st.vmas.insert(v.start, v);
+        }
+        bump_gen(a, a + 2 * n + far);
+    };
+    put(vec![vma(a, n, VmaKind::Flexible), vma(a + n, n, VmaKind::Flexible), vma(a + 2 * n, n, VmaKind::Reserved)]);
+    assert_eq!(pointer_end(a + n - 0x89a0), Some(a + 2 * n));
+    assert_eq!(pointer_end(a + n + 16), Some(a + 2 * n));
+    put(vec![vma(a + 2 * n, far, VmaKind::Flexible)]);
+    assert_eq!(pointer_end(a + n - 0x89a0), Some(a + n - 0x89a0 + window_bytes()));
+    assert_eq!(pointer_end(a + 2 * n), Some(a + 2 * n + far), "its own mapping is long enough");
+    let mut st = MEM.lock();
+    for v in [a, a + n, a + 2 * n] {
+        st.vmas.remove(&v);
+    }
+    bump_gen(a, a + 2 * n + far);
 }
 
 /// Adjacent guest mappings around `addr` that one import may cover,
@@ -9729,8 +9786,8 @@ static UNORDERED_BY: Mutex<Option<HashMap<(u64, u8), (u64, String)>>> = Mutex::n
 pub(super) enum HomeUse {
     /// A buffer descriptor's range.
     Sized,
-    /// An unbounded pointer (`Resolved::Global`): the window up to the
-    /// mapping's end or UNBOUNDED_MAX.
+    /// An unbounded pointer (`Resolved::Global`): the window up to
+    /// `pointer_end`.
     Unbounded,
     /// A draw's index buffer (may create the home).
     Index,
@@ -23046,7 +23103,7 @@ impl Exec {
                     }
                     let Some((_, e)) = mapping(a) else { return Err(F3_UNREADABLE) };
                     // (Unchecked buffers to the mapping's end, as bound in full.)
-                    let n = if n == u64::MAX { (e - a).min(UNBOUNDED_MAX) } else { n.min(e - a) };
+                    let n = if n == u64::MAX { pointer_end(a).unwrap_or(e) - a } else { n.min(e - a) };
                     if !super::fe2::in_span(a, n) {
                         return Err(F3_OUTSIDE);
                     }
@@ -29344,7 +29401,7 @@ impl Exec {
                         let sized_by = size.is_some();
                         let mut size = match size {
                             Some(n) => n,
-                            None => mapping(base).map(|(_, e)| (e - base).min(UNBOUNDED_MAX)).unwrap_or(0),
+                            None => pointer_end(base).map_or(0, |e| e - base),
                         };
                         // An unbounded base pointer reads at most to the end of
                         // the engine allocation it points into: the page

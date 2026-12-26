@@ -370,7 +370,7 @@ use ::platform::guestmem::CHANGES_KEEP;
 use ::platform::guestmem::revalidate;
 
 #[cfg(test)]
-fn bump_gen(start: u64, end: u64) {
+pub(crate) fn bump_gen(start: u64, end: u64) {
     ::platform::guestmem::bump_with_observer(&VM_OBSERVER, start, end);
 }
 
