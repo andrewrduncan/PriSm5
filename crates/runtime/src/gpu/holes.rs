@@ -74,7 +74,8 @@ pub fn bits(addr: u64, hash: u64) -> u64 {
 /// a frame of 471 ms in play, 73 programs meeting a hole first in that scene). The bits still
 /// go through the plan's fit (`fitting`) at each preparation.
 static KEPT: std::sync::OnceLock<HashMap<u64, u64>> = std::sync::OnceLock::new();
-static KEEP_OUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// The keep file this start's notes are added to (by the store's writer thread, `trcache::append`).
+static KEEP_OUT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 const KEEP_FILE: &str = "holes.lst";
 const KEEP_MAX: usize = 16_384;
 /// Programs in the keep file (none past `KEEP_MAX` is added).
@@ -107,7 +108,7 @@ pub fn keep_in(dir: &std::path::Path) {
     }
     KEEP_N.store(m.len(), Ordering::Relaxed);
     let _ = KEPT.set(m);
-    *KEEP_OUT.lock() = std::fs::OpenOptions::new().append(true).open(&p).ok();
+    let _ = KEEP_OUT.set(p);
 }
 
 /// The lines of a keep file (code hash, bits; a hash's lines taken together, unreadable ones left out).
@@ -173,15 +174,15 @@ pub fn note(addr: u64, hash: u64, r: usize, paged: bool) {
         }
         e.1 |= 1 << r;
         NOTES.fetch_add(1, Ordering::Release);
-        if let Some(f) = KEEP_OUT.lock().as_mut() {
-            use std::io::Write;
-            let new = first && kept(hash) == 0;
-            if !new || KEEP_N.fetch_add(1, Ordering::Relaxed) < KEEP_MAX {
-                let _ = writeln!(f, "{hash:016x} {:x}", e.1 | kept(hash));
-            }
-        }
-        first
+        // (The line only: written by the store's writer thread, after the lock.)
+        let new = first && kept(hash) == 0;
+        let line = KEEP_OUT.get().filter(|_| !new || KEEP_N.fetch_add(1, Ordering::Relaxed) < KEEP_MAX).map(|p| (p.clone(), format!("{hash:016x} {:x}\n", e.1 | kept(hash))));
+        (first, line)
     };
+    let (first, line) = first;
+    if let Some((p, l)) = line {
+        super::trcache::append(p, l);
+    }
     if first {
         FOUND_N.fetch_add(1, Ordering::Relaxed);
         HOLES[0].fetch_add(1, Ordering::Relaxed);
