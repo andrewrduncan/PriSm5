@@ -6624,7 +6624,28 @@ fn parse_addrs(v: &str) -> Vec<u64> {
         .collect()
 }
 
+/// `DS_PSDUMP=<hex ps>[:n]` (diagnosis): `psdump` asked from the start, for runs that send no
+/// control commands (the fail-fast loop): the program's next n draws (default 1) write their
+/// buffers to the run directory. Read at the first draw.
+fn ps_dump_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some((addr, n)) = std::env::var("DS_PSDUMP").ok().and_then(|v| parse_ps_dump(&v)) {
+            crate::info!("gpu: `DS_PSDUMP`: the next {n} draws of ps {addr:#x} dump their buffers");
+            request_ps_dump(addr, n);
+        }
+    });
+}
+
+/// `<hex address>[:n]`, n 1 when left out.
+fn parse_ps_dump(v: &str) -> Option<(u64, u32)> {
+    let (a, n) = v.trim().split_once(':').map_or((v.trim(), Some(1)), |(a, n)| (a, n.trim().parse().ok()));
+    let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok().filter(|&a| a != 0)?;
+    Some((a, n?))
+}
+
 fn skip_progs_on() -> bool {
+    ps_dump_env();
     let r = skip_ranges();
     !r.0.is_empty() || !r.1.is_empty() || !skip_ps_at().is_empty()
 }
@@ -7008,5 +7029,13 @@ mod skip_ps_at_tests {
     fn addresses_parse_with_or_without_0x_and_bad_entries_drop() {
         assert_eq!(super::parse_addrs("0x8028543a00, 80286d1400;zz;;0"), vec![0x80_2854_3a00, 0x80_286d_1400]);
         assert!(super::parse_addrs("").is_empty());
+    }
+
+    #[test]
+    fn a_ps_dump_names_the_program_and_its_draws() {
+        assert_eq!(super::parse_ps_dump("0x80284bfb00"), Some((0x80_284b_fb00, 1)));
+        assert_eq!(super::parse_ps_dump("80284bfb00:4"), Some((0x80_284b_fb00, 4)));
+        assert_eq!(super::parse_ps_dump("0x80284bfb00:x"), None);
+        assert_eq!(super::parse_ps_dump("zz"), None);
     }
 }
