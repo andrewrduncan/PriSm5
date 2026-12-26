@@ -3961,7 +3961,7 @@ fn second_images(mut v: Vec<SameMemory>) -> [[u64; 4]; SAME_MEMORY.len()] {
     let mut kept: std::collections::BTreeMap<u64, SameMemory> = Default::default();
     for i in v {
         let before = kept.range(..i.key.base).next_back().filter(|(_, k)| k.end > i.key.base);
-        let first = before.into_iter().chain(kept.range(i.key.base..i.end)).map(|(_, k)| (what_parts(&k.key, &i), k)).min_by_key(|(c, _)| *c);
+        let first = before.into_iter().chain(kept.range(i.key.base..i.end)).map(|(_, k)| (what_parts(&k.key, k.placed && k.key.base == i.key.base, &i), k)).min_by_key(|(c, _)| *c);
         let Some((class, larger)) = first else {
             kept.insert(i.key.base, i);
             continue;
@@ -3981,14 +3981,16 @@ fn second_images(mut v: Vec<SameMemory>) -> [[u64; 4]; SAME_MEMORY.len()] {
 }
 
 /// The class of `SAME_MEMORY` of image `i` over the memory of the larger `k`.
-fn what_parts(k: &ImageKey, i: &SameMemory) -> usize {
+fn what_parts(k: &ImageKey, placed: bool, i: &SameMemory) -> usize {
     let s = &i.key;
     let same_place = k.base == s.base && k.ty3d == s.ty3d;
-    if i.placed {
+    // (Either may be the larger by its padding: which of the two is the block view is by format.)
+    let blocks = |c: &ImageKey, v: &ImageKey| is_compressed(c.format) && !is_compressed(v.format) && texel_bytes(c.format) == texel_bytes(v.format) && (c.width.div_ceil(4), c.height.div_ceil(4)) == (v.width, v.height);
+    if i.placed || placed {
         0
     } else if same_place && (k.width, k.height) == (s.width, s.height) && view_compatible(k.format, s.format) {
         1
-    } else if same_place && is_compressed(k.format) && texel_bytes(k.format) == texel_bytes(s.format) && (k.width.div_ceil(4), k.height.div_ceil(4)) == (s.width, s.height) {
+    } else if same_place && (blocks(k, s) || blocks(s, k)) {
         2
     } else if k.base == s.base {
         3
@@ -4016,6 +4018,8 @@ fn second_images_count_once_by_what_parts_them() {
     let second = SameMemory { placed: true, ..blocks };
     assert_eq!(sum(vec![second, pool])[0], (1, 16, 1), "the view, not its texture");
     // (Of images as large as each other the one at the lower address, then the one listed first, is kept.)
+    let padded = SameMemory { bytes: 17 << 20, ..blocks };
+    assert_eq!((sum(vec![padded, pool])[2], sum(vec![SameMemory { placed: true, ..padded }, pool])[0]), ((1, 16, 1), (1, 16, 1)), "the view the larger");
     let block_view = SameMemory { bytes: 15 << 20, ..blocks };
     assert_eq!(sum(vec![block_view, pool])[2], (1, 15, 1));
     let target = SameMemory { recent: false, ..image(0x100_0000, (1920, 1080), F::R8G8B8A8_UNORM, 8) };
@@ -15815,7 +15819,9 @@ impl Images {
     /// texture for `EMPTY_AFTER` flips. Its image is stale from the first of those stores on and
     /// only `unplace` needs one again (`fill_empty`). In its place stands an image as large without
     /// memory, so that whatever still named it would read zeros and store nothing, never touch
-    /// what lies there next. The old one goes once no batch may name it, as at `move_image`.
+    /// what lies there next. The old one goes once no batch may name it (`exec::bury_images`): an
+    /// open one may, and does no harm, as nothing reads that image again. (`move_image` has to wait
+    /// for a moment without one; in play there was none for a minute.)
     #[cfg(gpu_vulkan)]
     fn empty_placed(&mut self, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -15829,14 +15835,6 @@ impl Images {
         let Some(key) = self.placed.keys().find(|k| own(k) && old_enough(k) && !self.shown.contains(k) && !self.refreshing.contains_key(k) && !NO_EMPTY.lock().contains(k)).copied() else { return };
         #[cfg(target_os = "linux")]
         if self.map.get(&key).is_some_and(|i| key_range_reserved(&key, i.span)) {
-            return;
-        }
-        let free = super::exec::no_batch_open() && {
-            LOOKUP_GEN.fetch_add(1, SeqCst);
-            gpu_images_changed(3);
-            super::exec::no_batch_open()
-        };
-        if !free {
             return;
         }
         let image = match create_empty(&key) {
@@ -21699,7 +21697,8 @@ mod promote_tests {
             let own = im.map[&view].image;
             im.empty_placed(10 + EMPTY_AFTER - 1);
             assert_eq!(im.map[&view].image, own, "not before its time");
-            im.empty_placed(10 + EMPTY_AFTER);
+            // (With a batch open, as in play always.)
+            super::super::exec::with_a_batch_open(|| im.empty_placed(10 + EMPTY_AFTER));
             assert!(im.map[&view].mem.is_nothing() && im.map[&view].bytes == 0 && im.map[&view].image != own);
             assert!(EMPTY_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed) >= size);
             assert!(same(read(im, view), &|_| 0), "without memory it reads zeros");

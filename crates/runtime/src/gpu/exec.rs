@@ -4775,6 +4775,16 @@ fn an_image_moves_only_while_no_batch_can_name_it() {
     assert!(images_free(u64::MAX, true, 9, 9));
 }
 
+/// Runs `f` as if an executor had a batch open.
+#[cfg(test)]
+pub(crate) fn with_a_batch_open(f: impl FnOnce()) {
+    let open = std::sync::Arc::new(AtomicU64::new(0));
+    EXEC_GENS.lock().push(open.clone());
+    assert!(!no_batch_open());
+    f();
+    EXEC_GENS.lock().retain(|g| !std::sync::Arc::ptr_eq(g, &open));
+}
+
 /// SPAN_GEN when the oldest batch not yet submitted began, of every executor (u64::MAX: none).
 fn oldest_open_gen() -> u64 {
     EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX)
