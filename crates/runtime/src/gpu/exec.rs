@@ -40,9 +40,77 @@ static SKIP_CS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// guest memory of its buffer resources to the run directory (0: none asked).
 static CS_DUMP: AtomicU64 = AtomicU64::new(0);
 
+/// `csdump`'s queue filter (part of the executor's name; empty: any) and the matching dispatches
+/// still to skip before the dump.
+static CS_DUMP_QUEUE: Mutex<String> = Mutex::new(String::new());
+static CS_DUMP_SKIP: AtomicU64 = AtomicU64::new(0);
+
 /// Asks for the buffers of `addr`'s next dispatch (`csdump`).
 pub fn request_cs_dump(addr: u64) {
+    request_cs_dump_on(addr, String::new(), 0);
+}
+
+/// Asks for the buffers of `addr`'s dispatch on an executor whose name contains `queue` (empty:
+/// any), the first `skip` such dispatches passed by (`csdump <addr>:<queue>:<skip>`).
+pub fn request_cs_dump_on(addr: u64, queue: String, skip: u64) {
+    CS_DUMP.store(0, Ordering::Release);
+    *CS_DUMP_QUEUE.lock() = queue;
+    CS_DUMP_SKIP.store(skip, Ordering::Release);
     CS_DUMP.store(addr, Ordering::Release);
+}
+
+/// `csdump`'s argument: `<hex address>[:<queue>[:<skip>]]`.
+pub fn parse_cs_dump(a: &str) -> Option<(u64, String, u64)> {
+    let mut it = a.split(':');
+    let addr = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+    let queue = it.next().unwrap_or("").trim().to_string();
+    let skip = match it.next() {
+        Some(n) => n.trim().parse().ok()?,
+        None => 0,
+    };
+    it.next().is_none().then_some((addr, queue, skip))
+}
+
+/// Whether this dispatch of `addr` on executor `name` is the asked dump (`csdump`); taking it
+/// clears the request, a skipped match counts down `skip`.
+fn cs_dump_take(addr: u64, name: &str) -> bool {
+    if CS_DUMP.load(Ordering::Relaxed) != addr {
+        return false;
+    }
+    {
+        let q = CS_DUMP_QUEUE.lock();
+        if !q.is_empty() && !name.contains(q.as_str()) {
+            return false;
+        }
+    }
+    if CS_DUMP_SKIP.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        return false;
+    }
+    CS_DUMP.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
+#[cfg(test)]
+mod cs_dump_tests {
+    use super::*;
+
+    #[test]
+    fn csdump_picks_the_queue_and_the_nth_dispatch() {
+        assert_eq!(parse_cs_dump("1b5c349600"), Some((0x1b5c349600, String::new(), 0)));
+        assert_eq!(parse_cs_dump("0x1b5c349600:acb0x28:2"), Some((0x1b5c349600, "acb0x28".to_string(), 2)));
+        assert_eq!(parse_cs_dump("1b5c349600:acb0x28:x"), None);
+        assert_eq!(parse_cs_dump("zz"), None);
+        // Another queue never takes it; the first match on the named queue is skipped.
+        request_cs_dump_on(0x1000, "acb0x28".to_string(), 1);
+        assert!(!cs_dump_take(0x1000, "gpu-gfx"));
+        assert!(!cs_dump_take(0x2000, "gpu-acb0x28"));
+        assert!(!cs_dump_take(0x1000, "gpu-acb0x28"), "skipped");
+        assert!(cs_dump_take(0x1000, "gpu-acb0x28"), "taken");
+        assert!(!cs_dump_take(0x1000, "gpu-acb0x28"), "taken once");
+        // Without a queue the next dispatch anywhere takes it, as before.
+        request_cs_dump(0x1000);
+        assert!(cs_dump_take(0x1000, "gpu-gfx"));
+        assert_eq!(CS_DUMP.load(Ordering::Relaxed), 0);
+    }
 }
 
 /// `DS_CSDUMP_SYNC=1` (diagnosis): a `csdump` first submits what the queue recorded (the dispatch
@@ -54,19 +122,11 @@ fn cs_dump_sync() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CSDUMP_SYNC").is_ok_and(|v| v == "1"))
 }
 
-/// Whether the asked dump (`csdump`) is for `addr`.
-fn cs_dump_wanted(addr: u64) -> bool {
-    CS_DUMP.load(Ordering::Relaxed) == addr
-}
-
 /// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records,
 /// up to 64 MiB) as `cs-<program>-res<N>-<base>.bin`, with a log line naming them. Guest memory
 /// as it stands when the dispatch is recorded: GPU-written ranges hold what was written back
 /// so far.
 fn cs_dump(p: &Prepared) {
-    if CS_DUMP.load(Ordering::Relaxed) != p.addr || CS_DUMP.compare_exchange(p.addr, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-        return;
-    }
     let Some(dir) = crate::run_dir() else { return };
     let mut names = Vec::new();
     for (i, r) in p.resources.iter().enumerate() {
@@ -34105,7 +34165,8 @@ impl Exec {
             let kind = p.resources.first().and_then(|r| match r { Resolved::Buffer(v) if super::cp::guest_readable(v.base, 8) => Some(unsafe { std::ptr::read_unaligned((v.base + 4) as *const u32) }), _ => None });
             self.snap(&format!("after-cs-{:x}-r0w1-{}", p.addr, kind.map_or("x".to_string(), |k| k.to_string())));
         }
-        if cs_dump_sync() && cs_dump_wanted(p.addr) {
+        let dump = cs_dump_take(p.addr, &self.name);
+        if dump && cs_dump_sync() {
             if self.deferred || self.par_worker || self.held {
                 crate::info!("csdump: cs {:#x}: not synchronized (deferred {}, parallel worker {}, held {})", p.addr, self.deferred, self.par_worker, self.held);
             } else {
@@ -34114,7 +34175,9 @@ impl Exec {
                 crate::info!("csdump: cs {:#x}: synchronized (the queue's work up to and with this dispatch completed)", p.addr);
             }
         }
-        cs_dump(&p);
+        if dump {
+            cs_dump(&p);
+        }
         stamp(2);
         lap.mark(12);
         let diag = match dispatch_barrier_diag() {

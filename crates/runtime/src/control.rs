@@ -612,14 +612,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 gpu::shaders::set_probe(rest)
             }
             "csdump" => {
-                // Diagnosis: `csdump <hex compute shader address>`: its next dispatch writes
-                // its buffer resources' guest memory to the run directory.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        gpu::exec::request_cs_dump(a);
+                // Diagnosis: `csdump <hex compute shader address>[:<queue>[:<n>]]`: its next
+                // dispatch (on an executor whose name contains <queue>, after skipping <n> such
+                // dispatches) writes its buffer resources' guest memory to the run directory.
+                match parts.next().and_then(gpu::exec::parse_cs_dump) {
+                    Some((a, q, n)) => {
+                        gpu::exec::request_cs_dump_on(a, q, n);
                         Ok(())
                     }
-                    None => Err("usage: csdump <hex address>".into()),
+                    None => Err("usage: csdump <hex address>[:<queue>[:<skip>]]".into()),
                 }
             }
             "skipcs" => {

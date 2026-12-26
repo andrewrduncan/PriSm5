@@ -53,10 +53,11 @@ pub fn staging_bytes() -> u64 {
     *B.get_or_init(|| std::env::var("DS_REPLAY_HASH_STAGING_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(STAGING, |m| m.clamp(16, 4096) << 20))
 }
 
-/// A draw's binding copied at most: `DS_REPLAY_HASH_DRAW_KIB` (default 64 KiB; the jump catcher).
+/// A draw's binding copied at most: `DS_REPLAY_HASH_DRAW_KIB` (default 64 KiB; the jump catcher;
+/// at most 64 MiB, a quarter of the default staging buffer).
 pub fn draw_max() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS_REPLAY_HASH_DRAW_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(64, |k| k.clamp(1, 4096)) << 10)
+    *B.get_or_init(|| std::env::var("DS_REPLAY_HASH_DRAW_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(64, |k| k.clamp(1, 65536)) << 10)
 }
 
 /// TRANSFER_SRC for the buffers vertex inputs are read from that are made without it (the batch's
