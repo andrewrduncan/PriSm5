@@ -68,6 +68,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, O
 pub const PAGE: u64 = 4096;
 /// Page states per chunk of the table: 64 MiB of guest memory.
 const CHUNK_SHIFT: u32 = 26;
+// (Chunks work on rel and guest addresses alike: an extra area holds whole chunks.)
+const _: () = assert!(rdna::translate::AREA_UNIT % (1 << CHUNK_SHIFT) == 0);
 const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
 /// Guest span the mirror covers: all of the guest's mappings from GUEST_BASE
 /// (fixed direct mappings such as 0x4_0000_0000 and 0x5_0000_0000 hold GPU
@@ -91,6 +93,8 @@ pub(super) fn block_bytes() -> u64 {
 }
 
 const BLOCK_MIB: u64 = if cfg!(gpu_metal) { 64 } else { 8 };
+// (An extra area holds whole mirror blocks, and so whole sparse pages.)
+const _: () = assert!(rdna::translate::AREA_UNIT % (BLOCK_MIB << 20) == 0);
 
 fn block_from(mib: Option<&str>) -> u64 {
     let n = mib.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| n.is_power_of_two() && (2..=64).contains(n));
