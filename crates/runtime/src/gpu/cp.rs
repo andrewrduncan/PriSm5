@@ -9070,10 +9070,15 @@ impl Cp {
                         // Arguments that GPU work is still to write stay on the GPU: no
                         // shader register takes a word of them here.
                         // (Why not, counted when GPU work still writes them: `ARGS_REFUSED`.)
+                        // (An instance offset slot takes the start instance from the draw itself,
+                        // `DrawArgs::base_inst`, where the stage and the device allow it.)
+                        let slot = self.instance_offset_loc();
                         let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
                             1
-                        } else if self.instance_offset_loc() != 0 || super::shaders::culls_primitives(super::shaders::ngg_addr(self)) {
+                        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) {
                             // (Triangle subgroups are assembled from arguments the CPU knows.)
+                            6
+                        } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
                             2
                         } else if super::capture::capturing() || super::verify::args_check_on() {
                             3
@@ -9088,13 +9093,25 @@ impl Cp {
                                 if self.exec.as_mut().is_some_and(|e| e.args_pending(a, if indexed { 20 } else { 16 })) {
                                     let index = indexed.then_some((self.index_base, sz));
                                     let count = if indexed { self.index_count } else { 3 };
-                                    break 'args Some(super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst: None, gpu: Some(a) });
+                                    let base_inst = (slot != 0).then(|| (slot - 0x8C) as u16);
+                                    let args = super::exec::DrawArgs { count, instances: 1, index, base_vertex: Some(0), first_instance: 0, base_inst, gpu: Some(a) };
+                                    if base_inst.is_none() {
+                                        break 'args Some(args);
+                                    }
+                                    self.repeat_ok = false;
+                                    self.draw(args);
+                                    if self.last_draw != super::exec::NEEDS_CPU_ARGS {
+                                        multi = Some(std::mem::take(&mut self.last_draw).into_owned());
+                                        break 'args None;
+                                    }
+                                    // (The stage needs the start instance on the CPU: read there.)
+                                    refused = 2;
                                 }
                             }
                         }
-                        let t0 = super::exec::profiling().then(Instant::now);
+                        let t0 = Instant::now();
                         if self.sync_reads(&[(a, Draw::record_bytes(indexed))]) {
-                            if let Some(t0) = t0 {
+                            {
                                 let us = t0.elapsed().as_micros() as u64;
                                 let c = &super::exec::ARGS_REFUSED[refused - 1];
                                 c[0].fetch_add(1, Ordering::Relaxed);

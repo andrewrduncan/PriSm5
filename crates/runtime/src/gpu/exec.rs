@@ -10253,6 +10253,11 @@ fn own_waits_line(flips: u64) -> String {
     format!("    own writes waited for per flip, reader for writer: {}\n", parts.join(", "))
 }
 
+/// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
+pub fn draw_args_line() -> String {
+    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]))
+}
+
 fn flush_for_line(flips: u64) -> String {
     let g = FLUSH_FOR.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -10267,7 +10272,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?})\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line()
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -11662,11 +11667,11 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 const ARGS_SLOTS: u64 = 1 << 15;
 /// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
 pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Single indirect draws whose CPU read of their arguments waited for GPU work (profiled runs only),
+/// Single indirect draws whose CPU read of their arguments waited for GPU work,
 /// [count, microseconds] by why they did not take them on the GPU: the draw's registers take words
 /// of them (`p(1)`), its vertex shader has an instance offset slot, a capture or argument check, no
-/// index size, the executor (split in `ARGS_REFUSED_BY`).
-pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// index size, the executor (split in `ARGS_REFUSED_BY`), triangles its program culls.
+pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
 /// Of those the executor refused: held, past a label wait, a batch_c batch, the path off or outside
 /// the mirror, a deferred run's batch (open, or closed and not submitted).
 pub(super) static ARGS_REFUSED_BY: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
@@ -11681,7 +11686,18 @@ fn pair(c: &[AtomicU64; 2]) -> [u64; 2] {
 }
 
 fn args_on_gpu() -> bool {
-    super::tune::draw_args_gpu() && super::fe2::on() && super::resident::mirror_address() != 0 && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
+    super::tune::draw_args_gpu() && (args_in_place() || super::fe2::on() && super::resident::mirror_address() != 0) && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
+}
+
+/// Draw arguments are read where they are in guest memory, not in front end 2's mirror: Metal,
+/// whose GPU shares the memory (`Exec::guest_import_place`).
+fn args_in_place() -> bool {
+    cfg!(gpu_metal) && !super::fe2::on()
+}
+
+/// Whether the GPU can read draw arguments at [a, a + n) (`args_in_place`, or the mirror).
+fn args_reach(a: u64, n: u64) -> bool {
+    a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
 }
 
 /// The pipeline of `rdna::kernels::draw_args`.
@@ -26496,13 +26512,19 @@ impl Exec {
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
     /// `flush_if_writes` would wait for is submitted, not waited for.
     pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {
-        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !super::fe2::in_span(a, n) || super::homes::overlaps(a, n)) {
+        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !args_reach(a, n)) {
             return false;
         }
         if self.pending.overlaps_any(reads) {
             self.submit_for("draw arguments");
         }
-        true
+        !reads.iter().any(|&(a, n)| self.args_from_cpu(a, n))
+    }
+
+    /// Whether a write of ours that the CPU has still to make reaches the draw arguments at
+    /// [a, a + n), and could land after the GPU read them in place.
+    fn args_from_cpu(&self, a: u64, n: u64) -> bool {
+        args_in_place() && self.cpu_write_to_come_at(a, n).0
     }
 
     /// Whether an indirect draw's arguments at [a, a + n) are still to be written by submitted
@@ -26517,7 +26539,7 @@ impl Exec {
             1
         } else if self.batch_c {
             2
-        } else if !args_on_gpu() || !super::fe2::in_span(a, n) || super::homes::overlaps(a, n) {
+        } else if !args_on_gpu() || !args_reach(a, n) {
             3
         } else {
             4
@@ -26537,6 +26559,10 @@ impl Exec {
             }
             self.submit_for("draw arguments");
         }
+        if self.args_from_cpu(a, n) {
+            ARGS_WHY.with(|c| c.set(3));
+            return false;
+        }
         true
     }
 
@@ -26545,8 +26571,14 @@ impl Exec {
     pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
         let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
-        let (_, off, _) = self.fe2_place_as(super::resident::place::INDIRECT, a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
-        let src = super::resident::mirror_address() + off;
+        let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
+        let src = if args_in_place() {
+            let (buf, start, _) = span(a, bytes).ok_or_else(unmapped)?;
+            hal::buffer_address(buf) + (a - start)
+        } else {
+            let (_, off, _) = self.fe2_place_as(super::resident::place::INDIRECT, a, bytes, false).ok_or_else(unmapped)?;
+            super::resident::mirror_address() + off
+        };
         let each = 4 * rdna::kernels::ARGS_RECORD as u64;
         let (buf, va) = match self.args_buf {
             Some(b) => b,
