@@ -2777,6 +2777,36 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             };
             fout(tr, &v, r)?;
         }
+        // D.f32 = S0.f16[0] * S1.f16[0] + S0.f16[1] * S1.f16[1] + D.f32 (VOP2, packed halves, no
+        // modifiers). The half products are exact in f32; the two adds round twice where the
+        // hardware may round once (within 1 ulp; the conformance case allows it).
+        "v_dot2c_f32_f16" => {
+            let a = usrc(tr, ins, &v, 0)?;
+            let b = usrc(tr, ins, &v, 1)?;
+            let dv = tr.vreg(v.dst as u32)?;
+            let d = tr.to_f(dv)?;
+            let mut p = [0; 2];
+            for (hi, pk) in p.iter_mut().enumerate() {
+                let x = half_to_f(tr, a, hi == 1)?;
+                let y = half_to_f(tr, b, hi == 1)?;
+                *pk = e(tr.b.f_mul(f, None, x, y))?;
+            }
+            let s = e(tr.b.f_add(f, None, p[0], p[1]))?;
+            let r = e(tr.b.f_add(f, None, s, d))?;
+            fout(tr, &v, r)?;
+        }
+        // D.f16 = S0.f16 * 2^S1.i16 (the exponent's low half, signed). Exact in f32 with the
+        // exponent clamped to +-80 (past that every finite non-zero half is infinite or zero
+        // already), then rounded once to f16.
+        "v_ldexp_f16" => {
+            let a = fsrc16(tr, ins, &v, 0)?;
+            let k = isrc16(tr, ins, &v, 1, true)?;
+            let k = tr.to_i(k)?;
+            let (lo, hi) = (tr.i(-80), tr.i(80));
+            let k = tr.glsl3(i, GLOp::SClamp, k, lo, hi)?;
+            let r = tr.glsl2(f, GLOp::Ldexp, a, k)?;
+            fout16_as(tr, &v, r, f)?;
+        }
         "v_madmk_f32" | "v_madak_f32" | "v_fmamk_f32" | "v_fmaak_f32" => {
             let a = fsrc(tr, ins, &v, 0)?;
             let b = fsrc(tr, ins, &v, 1)?;
