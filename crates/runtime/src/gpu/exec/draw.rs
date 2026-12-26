@@ -6602,9 +6602,31 @@ fn skip_ranges() -> &'static (Vec<(u64, u64)>, Vec<(u64, u64)>) {
     })
 }
 
+/// `DS_SKIP_PS_AT`: pixel programs left out by the address a capture
+/// names them by (`ps 0x...`), for programs whose code hash no log gives.
+fn skip_ps_at() -> &'static [u64] {
+    static S: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let v = parse_addrs(&std::env::var("DS_SKIP_PS_AT").unwrap_or_default());
+        if !v.is_empty() {
+            crate::info!("gpu: draws left out by pixel program address (`DS_SKIP_PS_AT` {v:x?})");
+        }
+        v
+    })
+}
+
+/// Hex addresses separated by commas or semicolons (`0x` optional);
+/// entries that do not parse are dropped.
+fn parse_addrs(v: &str) -> Vec<u64> {
+    v.split([',', ';'])
+        .filter_map(|e| u64::from_str_radix(e.trim().trim_start_matches("0x"), 16).ok())
+        .filter(|&a| a != 0)
+        .collect()
+}
+
 fn skip_progs_on() -> bool {
     let r = skip_ranges();
-    !r.0.is_empty() || !r.1.is_empty()
+    !r.0.is_empty() || !r.1.is_empty() || !skip_ps_at().is_empty()
 }
 
 thread_local! {
@@ -6622,7 +6644,8 @@ fn skip_by_program(cp: &Cp) -> bool {
         r.iter().any(|&(lo, hi)| h >= lo && h < hi).then_some(h)
     };
     let (na, pa) = (shaders::ngg_addr(cp), shaders::ps_addr_run(cp));
-    let hit = inside(ngg, na).map(|h| ("NGG", h, na)).or_else(|| inside(ps, pa).map(|h| ("pixel", h, pa)));
+    let at = || (pa != 0 && skip_ps_at().contains(&pa)).then(|| ("pixel", pa, pa));
+    let hit = inside(ngg, na).map(|h| ("NGG", h, na)).or_else(|| inside(ps, pa).map(|h| ("pixel", h, pa))).or_else(at);
     match hit {
         Some((k, h, a)) => {
             if SKIPPED_PROGS.with(|s| s.borrow_mut().insert(h)) {
@@ -6976,5 +6999,14 @@ mod stencil_tests {
         assert!(step_gap(0x050, 0x04ff_ff00));
         assert!(step_gap(0x900, 0x00ff_ff00));
         assert!(!step_gap(0x040, 0x04ff_ff00));
+    }
+}
+
+#[cfg(test)]
+mod skip_ps_at_tests {
+    #[test]
+    fn addresses_parse_with_or_without_0x_and_bad_entries_drop() {
+        assert_eq!(super::parse_addrs("0x8028543a00, 80286d1400;zz;;0"), vec![0x80_2854_3a00, 0x80_286d_1400]);
+        assert!(super::parse_addrs("").is_empty());
     }
 }
