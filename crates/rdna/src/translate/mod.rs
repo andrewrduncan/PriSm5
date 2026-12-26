@@ -12431,10 +12431,12 @@ pub(crate) mod tests {
     /// reads it again, where the same program without guards reads it once.
     #[test]
     fn a_format_read_in_a_lane_guard_is_read_again_after_it() {
-        use crate::asm::{Asm, Src::*};
+        use crate::asm::{Asm, Mods, Src::*};
         let mut a = Asm::new();
         a.raw(&[0x936aff2b, 0xc4, 0xf428080e, 0xd4000000]); // s[32:35] from an array of V#s
         a.vopc("v_cmp_gt_u32", I(7), 0);
+        // (A lane mask read as a value: the waves keep whole masks, and guards hold loads too.)
+        a.vop3("v_bcnt_u32_b32", 6, &[Code(crate::OP_VCC_LO), I(0)], Mods::default());
         a.sop1("s_and_saveexec_b64", 40, Code(crate::OP_VCC_LO));
         let skip = a.words().len();
         a.sopp("s_cbranch_execz", 0);
@@ -12453,9 +12455,9 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 4, 28);
         let reads = |guards: bool| {
-            let mut spec = cs_spec([64, 1, 1]);
+            let mut spec = cs_spec([128, 1, 1]);
             spec.user_sgprs = 4;
-            spec.sg_waves = true;
+            spec.wave_sg64 = true;
             spec.lane_guards = guards;
             spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
             NATIVE_WAVES_HERE.with(|c| c.set(Some(true)));
@@ -12516,7 +12518,7 @@ pub(crate) mod tests {
         ends.push(("s_load_dwordx2", 104, Box::new(move |a| a.raw(&smem(1, vcc as u32)))));
         for (name, at, f) in &ends {
             let (same, made) = shared(*at, f);
-            assert_eq!(made, [name.to_string()]);
+            assert_eq!(made.iter().map(|m| m.trim_end_matches("_e64")).collect::<Vec<_>>(), [*name]);
             assert!(!same, "{name} writes word 3 of s[{at}:{}], and the format is kept", at + 3);
         }
         let keep: [(&str, Between); 3] = [
