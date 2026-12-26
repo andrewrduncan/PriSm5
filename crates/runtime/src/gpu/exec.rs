@@ -33363,7 +33363,7 @@ impl Exec {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::info!("gpu[{}]: pattern fill cs {:#x}: plain {plain} (indirect {}), fill_dma {}, fe2 {}, mirror mode {}", self.name, p.addr, indirect.is_some(), super::tune::fill_dma(), super::fe2::on(), super::resident::mirror_mode()));
         }
-        if plain && (super::tune::fill_dma() || super::fe2::on()) && !super::resident::mirror_mode() {
+        if plain && super::tune::fill_replace() && (super::tune::fill_dma() || super::fe2::on()) && !super::resident::mirror_mode() {
             if let Some((base, len, v)) = verify::full_fill(&p, groups, local, threads_x).or_else(|| verify::pattern_fill(&p, groups, local, threads_x)) {
                 // A zero fill over nothing but GPU-written images it clears
                 // stores nothing into their guest memory (`tune fill_skip`).

@@ -347,7 +347,7 @@ pub mod tune {
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_replace", env: "DS_FILL_REPLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
@@ -667,6 +667,14 @@ pub mod tune {
     #[inline]
     pub fn first_tex() -> bool {
         get(FIRST_TEX) != 0
+    }
+
+    /// The title's fill kernels (`verify::full_fill`, `pattern_fill`) done as buffer fills in place
+    /// (`fill_in_place_parts`): 1; 0 (diagnosis, live): every such dispatch runs as the title's own
+    /// kernel.
+    #[inline]
+    pub fn fill_replace() -> bool {
+        get(FILL_REPLACE) != 0
     }
 
     /// The fill kernel (`verify::FILL`) through a buffer format that converts its value: 1, its
@@ -1078,6 +1086,7 @@ pub mod tune {
     const QUEUE_SERIAL: usize = 298;
     const KEEP_DEAD: usize = 299;
     const READ_ORDER: usize = 300;
+    const FILL_REPLACE: usize = 294;
     const FE2_TAKE_ALL: usize = 301;
     const FE2_CPU_BYTES: usize = 302;
     const HASH_DRAWS: usize = 303;
@@ -1825,6 +1834,7 @@ pub mod tune {
         assert_eq!(ALL[FE2_CPU_BYTES].name, "fe2_cpu_bytes");
         assert_eq!(ALL[HASH_DRAWS].name, "hash_draws");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
+        assert_eq!(ALL[FILL_REPLACE].name, "fill_replace");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
 
