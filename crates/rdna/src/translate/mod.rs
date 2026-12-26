@@ -1270,6 +1270,9 @@ impl Spec {
         use std::hash::Hash;
         // (The float parts are not in the hash otherwise: they are the session's, and in the
         // stored translation's name.)
+        if plain_vertex_reads(self.stage) {
+            0x504c_5652_u32.hash(state);
+        }
         let conversions = self.tr_set & tr_set::GIVEN != 0 && self.tr_set & tr_set::NATIVE_FLOAT != 0;
         if conversions {
             0x5452_4e47_u32.hash(state);
@@ -11567,6 +11570,17 @@ pub(crate) mod tests {
         assert_eq!(writes(&without), 0);
         assert!(without.len() < with.len(), "{} against {}", without.len(), with.len());
         assert_eq!(make(Stage::Compute, tr_set::GIVEN), make(Stage::Compute, on));
+        // Kept apart by their key, or a live change finds the programs of the other set.
+        let h = |stage: Stage, set: u32| {
+            use std::hash::{Hash, Hasher};
+            let mut s = cs_spec([64, 1, 1]);
+            (s.stage, s.tr_set) = (stage, set);
+            let mut x = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut x);
+            x.finish()
+        };
+        assert_ne!(h(Stage::Vertex, tr_set::GIVEN), h(Stage::Vertex, on));
+        assert_eq!(h(Stage::Compute, tr_set::GIVEN), h(Stage::Compute, on));
     }
 
     /// A buffer whose V# comes from an array of structures (a light probe picked by a
