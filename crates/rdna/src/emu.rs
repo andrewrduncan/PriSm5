@@ -793,6 +793,12 @@ impl<'a, E: Env> Group<'a, E> {
                 let x = self.sop64(w, ins, s)?.reverse_bits();
                 self.waves[w].set_s64(d, x);
             }
+            // Each bit of the 32-bit source twice, bit i into bits 2i and 2i+1 (no SCC).
+            "s_bitreplicate_b64_b32" => {
+                let x = a32()?;
+                let r = (0..32).fold(0u64, |r, i| r | (((x >> i) & 1) as u64 * 3) << (2 * i));
+                self.waves[w].set_s64(d, r);
+            }
             "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" => {
                 let x = a32()?;
                 let r = if name.starts_with("s_bcnt0") { (!x).count_ones() } else { x.count_ones() };
@@ -3137,6 +3143,23 @@ mod volume_tests {
         for (bits, expected) in [(0x33000001, 0), (0x47800000, 0x7bff), (0x7f800000, 0x7c00)] {
             assert_eq!(pack(13, &[bits, 0, 0, 0], true).unwrap().0[0], expected);
         }
+    }
+
+    /// s_bitreplicate_b64_b32: bit i of the source into bits 2i and 2i+1 (the masks of a wave64 scan's steps).
+    #[test]
+    fn bitreplicate_doubles_each_bit() {
+        let mut a = crate::asm::Asm::new();
+        for (k, v) in [0xAAAA_AAAAu32, 0xCCCC_CCCC, 0xF0F0_F0F0, 0xFF00_FF00, 0x8000_0001].into_iter().enumerate() {
+            a.sop1("s_bitreplicate_b64_b32", 2 * k as u16, crate::asm::Src::L(v));
+        }
+        a.end();
+        let prog = crate::decode_program(&a.words()).unwrap();
+        let mut env = Volume { nan: false };
+        let mut g = Group::new(&prog, &mut env, launch());
+        g.run(100).unwrap();
+        let s = &g.waves[0].s;
+        let got: Vec<u64> = (0..5).map(|k| s[2 * k] as u64 | (s[2 * k + 1] as u64) << 32).collect();
+        assert_eq!(got, [0xCCCC_CCCC_CCCC_CCCC, 0xF0F0_F0F0_F0F0_F0F0, 0xFF00_FF00_FF00_FF00, 0xFFFF_0000_FFFF_0000, 0xC000_0000_0000_0003]);
     }
 
     #[test]
