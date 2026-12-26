@@ -306,7 +306,7 @@ fn sync_why_status() -> String {
         draw::GFX_FLIGHT_WAITS[1].load(Ordering::Relaxed) / 1_000_000,
         draw::GFX_REPEAT_PAIRS[0].load(Ordering::Relaxed),
         draw::GFX_REPEAT_PAIRS[1].load(Ordering::Relaxed) / 1_000_000
-    ) + &draw::inline_why_line() + &{
+    ) + &draw::inline_why_line() + &super::compile::draw_ahead_line() + &{
         let s = |i: usize| draw::ASYNC_GFX_STATS[i].load(Ordering::Relaxed);
         let w = |i: usize| draw::ASYNC_GFX_WAITED[i].load(Ordering::Relaxed);
         format!(

@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 277] = [
+    static ALL: [Tunable; 278] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -330,6 +330,7 @@ pub mod tune {
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "store_ahead", env: "DS_STORE_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_keep", env: "DS_HOLE_KEEP", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "draw_ahead", env: "DS_DRAW_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -694,6 +695,17 @@ pub mod tune {
         get(SCRUB_STEPS) != 0
     }
 
+    /// A buffer's draws scanned at its first draw, that draw included, and their missing graphics
+    /// pipelines queued for the background workers before it runs (`Cp::draw_ahead_scan`,
+    /// DRAW-PIPES-AHEAD.md (a)); and a scan's limit lifted while fewer jobs wait than there are
+    /// workers ((b)). Without it a draw scans only once its own pipeline is missing, and makes
+    /// that one itself on the command thread (MW4's first start: ~110 of 125, 178 s). Nothing is
+    /// left out: every draw still waits for its pipeline. 0: off. Live.
+    #[inline]
+    pub fn draw_ahead() -> bool {
+        get(DRAW_AHEAD) != 0
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -1009,6 +1021,7 @@ pub mod tune {
 
     const EMPTY_VIEWS: usize = 274;
     const HOLE_KEEP: usize = 276;
+    const DRAW_AHEAD: usize = 277;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1642,6 +1655,7 @@ pub mod tune {
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
+        assert_eq!(ALL[DRAW_AHEAD].name, "draw_ahead");
     }
 
     #[cfg(test)]
