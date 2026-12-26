@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 276] = [
+    static ALL: [Tunable; 277] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -329,6 +329,7 @@ pub mod tune {
         Tunable { name: "scrub_steps", env: "DS_SCRUB_STEPS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "empty_views", env: "DS_EMPTY_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_owed", env: "DS_FILL_OWED", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -999,6 +1000,17 @@ pub mod tune {
         get(FILL_OWED) != 0
     }
 
+    /// A depth image's stencil is fed from a GPU-written colour image at its stencil plane of
+    /// its size, whose texels hold the samples' stencil bytes (`Exec::feed_stencil`): sample 0,
+    /// which our single-sampled rendering stands for. 0: the stencil keeps what was drawn into it
+    /// (comparison).
+    #[inline]
+    pub fn stencil_feed() -> bool {
+        get(STENCIL_FEED) != 0
+    }
+
+    const STENCIL_FEED: usize = 276;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1630,6 +1642,7 @@ pub mod tune {
         assert_eq!(ALL[LOCKFREE_DUE].name, "lockfree_due");
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
+        assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
     }
 
     #[cfg(test)]

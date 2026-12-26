@@ -435,6 +435,20 @@ pub static BLOCK_COPIES: AtomicU64 = AtomicU64::new(0);
 pub static BLOCK_TAIL_COPIES: AtomicU64 = AtomicU64::new(0);
 /// Depth planes refreshed from GPU-written color views (`sync_depth_views`).
 pub static DEPTH_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Stencil feeds (`tune stencil_feed`): [stencils fed from a colour view of their plane, feeds
+/// dropped by a stencil clear, refused for a sample count other than the view's texel bytes,
+/// colour writes at a stencil base not taken (size or format), not recorded (not the graphics
+/// queue, no buffer or kernel)].
+pub static STENCIL_FEEDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The status line of `tune stencil_feed` ("" before any).
+fn stencil_feed_line() -> String {
+    let v: Vec<u64> = STENCIL_FEEDS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v.iter().all(|&x| x == 0) {
+        return String::new();
+    }
+    format!("    stencils fed from colour views of their plane (`tune stencil_feed`): {} fed, {} dropped by a clear, {} refused (sample count), {} writes not taken (size, format), {} not recorded\n", v[0], v[1], v[2], v[3], v[4])
+}
 /// Storage images bound one view per mip level (image_store_mip /
 /// image_load_mip programs).
 pub static MIP_VIEW_BINDINGS: AtomicU64 = AtomicU64::new(0);
@@ -9889,6 +9903,19 @@ fn depth_copy_buffer() -> Option<(hal::Buffer, u64)> {
     *DEPTH_COPY_BUF.get_or_init(|| hal::device_buffer_addressed(DEPTH_COPY_BYTES, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST | hal::BufUsage::STORAGE).ok().map(|(b, _, va)| (b, va)))
 }
 
+/// The pipeline of `rdna::kernels::stencil_pick` (`Exec::feed_stencil`).
+fn stencil_pick_pipe() -> Result<&'static super::images::DetilePipe, String> {
+    static PIPE: std::sync::OnceLock<Result<super::images::DetilePipe, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let layout = hal::create_pipeline_layout(None, &[hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 * rdna::kernels::STENCIL_PICK_PC_WORDS }]).map_err(|e| format!("stencil pick {e}"))?;
+        let code = rdna::kernels::stencil_pick();
+        let pipeline = hal::create_compute_pipeline(&hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).map_err(|e| format!("stencil pick {e}"))?;
+        Ok(super::images::DetilePipe { pipeline, layout })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
 /// The pipeline of `rdna::kernels::depth16_convert`.
 fn depth16_pipe() -> Result<&'static super::images::DetilePipe, String> {
     static PIPE: std::sync::OnceLock<Result<super::images::DetilePipe, String>> = std::sync::OnceLock::new();
@@ -15091,7 +15118,7 @@ fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey
                 }
             }
         }
-        im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (super::tune::depth_views() && im.depth_feed_possible(v))
+        im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (super::tune::depth_views() && im.depth_feed_possible(v)) || im.stencil_feeds_due(v)
     })
 }
 
@@ -22243,6 +22270,13 @@ impl Exec {
             hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[mb], &[]);
             for c in clears {
                 if super::images::is_depth(c.format) {
+                    if c.range.aspects.contains(hal::Aspects::STENCIL) {
+                        super::images::with(|im| {
+                            for k in im.stencil_due_of_image(c.image) {
+                                im.stencil_cleared(&k, false);
+                            }
+                        });
+                    }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
                 } else {
                     hal::Cmd::raw(cmd).clear_color_image(c.image, hal::Layout::General, hal::ClearColor::Float([0.0; 4]), &[c.range]);
@@ -25244,7 +25278,12 @@ impl Exec {
                     return;
                 }
                 hal::Cmd::raw(self.cmd()).clear_depth_stencil_image(c.image, hal::Layout::General, depth, stencil, &[hal::Subresources { aspects, ..full }]);
-                super::images::with(|im| im.htile_applied(k, c.meta, run.map(|r| r.1)));
+                super::images::with(|im| {
+                    im.htile_applied(k, c.meta, run.map(|r| r.1));
+                    if aspects.contains(hal::Aspects::STENCIL) {
+                        im.stencil_cleared(&k, true);
+                    }
+                });
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
             } else {
                 // CMASK (`Surface::cmask`): code 0 is the clear colour (CB_COLOR_CLEAR_WORD),
@@ -25901,6 +25940,96 @@ impl Exec {
             super::images::with(|im| im.depth_copied_back(&copy, &feed));
             self.copy_depth_planes(&[copy], true);
         }
+    }
+
+    /// The colour images `p` (a dispatch) writes that lie at a depth image's stencil plane make
+    /// its stencil due to be fed (`Images::note_stencil_view_write`, `tune stencil_feed`).
+    fn note_stencil_views(&mut self, p: &Prepared) {
+        if !super::tune::stencil_feed() {
+            return;
+        }
+        for (i, r) in p.resources.iter().enumerate() {
+            let Resolved::Image(t) = r else { continue };
+            if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
+                continue;
+            }
+            if let Some(k) = super::images::Images::key_of(t) {
+                super::images::with(|im| im.note_stencil_view_write(&k));
+            }
+        }
+    }
+
+    /// Feeds the stencil of depth target `depth` (`samples` samples on the console) from the
+    /// colour view of its plane written since (`Images::take_stencil_feed`): byte 0 of each texel,
+    /// sample 0's stencil, which our single-sampled rendering stands for, packed by
+    /// `rdna::kernels::stencil_pick` through the depth-copy buffer into the STENCIL aspect, in
+    /// bands of rows. Before the draw that tests or writes it. False: stopped (the copy must come
+    /// in program order: the immediate executor records it).
+    pub(crate) fn feed_stencil(&mut self, depth: &super::images::Target, samples: u32) -> bool {
+        if !super::tune::stencil_feed() || !super::images::with(|im| im.stencil_feed_due(&depth.key)) {
+            return true;
+        }
+        if self.deferred || self.held {
+            self.stop("stencil feed");
+            return false;
+        }
+        let Some((src, tb)) = super::images::with(|im| im.take_stencil_feed(&depth.key, samples)) else { return true };
+        let (Some((buf, va)), Ok(pipe), true) = (depth_copy_buffer(), stencil_pick_pipe(), self.name == "gpu-gfx") else {
+            STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
+            self.report(format!("images: stencil of {:#x} not fed from its colour view on {} (no buffer, kernel or not the graphics queue)", depth.key.base, self.name));
+            return true;
+        };
+        if va == 0 {
+            STENCIL_FEEDS[4].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.xq_image_work();
+        self.begin();
+        self.end_rendering_then_barrier();
+        let cmd = self.cmd();
+        // (Texels in the buffer's first three quarters, the packed bytes after them.)
+        const PACKED_AT: u64 = (DEPTH_COPY_BYTES / 4 * 3) & !255;
+        let (w, h) = (depth.width, depth.height);
+        let row = w as u64 * tb as u64;
+        let band = ((PACKED_AT / row.max(1)) as u32).min(((DEPTH_COPY_BYTES - PACKED_AT) / (w as u64).max(1)) as u32).clamp(1, h.max(1));
+        let mut y = 0;
+        while y < h {
+            let bh = band.min(h - y);
+            if y != 0 {
+                // The buffer's previous band is read out before it is overwritten.
+                self.barrier();
+            }
+            let region = |aspect, buffer_offset| hal::BufferImageCopy {
+                buffer_offset,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                image_offset: hal::Offset3D { x: 0, y: y as i32, z: 0 },
+                image_extent: hal::Extent3D { width: w, height: bh, depth: 1 },
+            };
+            hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR, 0)]);
+            self.barrier();
+            let words = (w * bh).div_ceil(4);
+            let packed = va + PACKED_AT;
+            let pc = [va as u32, (va >> 32) as u32, packed as u32, (packed >> 32) as u32, words, tb];
+            let bytes: Vec<u8> = pc.iter().flat_map(|x| x.to_le_bytes()).collect();
+            hal::Cmd::raw(cmd).bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+            hal::Cmd::raw(cmd).push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &bytes);
+            hal::Cmd::raw(cmd).dispatch(words.div_ceil(rdna::kernels::STENCIL_PICK_LOCAL_SIZE), 1, 1);
+            // The next dispatch binds its own pipeline and pushes all its descriptors.
+            self.dyncache.cs_pipeline = pipe.pipeline;
+            self.dyncache.pushed[1] = PushedSet::default();
+            self.barrier();
+            hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, PACKED_AT)]);
+            y += bh;
+        }
+        self.barrier();
+        STENCIL_FEEDS[0].fetch_add(1, Ordering::Relaxed);
+        static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+        if SEEN.lock().get_or_insert_with(HashSet::new).insert(depth.key.base) {
+            crate::info!("images: stencil of {:#x} {}x{} fed from its GPU-written colour view ({tb}-byte texels, {samples} samples: sample 0's byte; logged once, each write of the view)", depth.key.base, w, h);
+        }
+        true
     }
 
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
@@ -32245,6 +32374,7 @@ impl Exec {
         }
         if !self.stopped {
             self.sync_depth_feeds(&p);
+            self.note_stencil_views(&p);
         }
         self.keys_scratch = keys;
         if self.stopped {
@@ -33377,6 +33507,7 @@ pub fn status() -> String {
         + &super::resident::fill_line()
         + &fill_partial_line()
         + &super::owed::line()
+        + &stencil_feed_line()
         + &super::track::status()
         + &crate::mem::remap_status()
         + &crate::mem::prot_census()

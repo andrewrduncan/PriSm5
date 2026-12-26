@@ -4594,6 +4594,16 @@ impl Exec {
                     self.resolve_overwrites(&used);
                     self.sync_block_textures(&used);
                     self.sync_depth_views(&used);
+                    if let Some(d) = depth.as_ref().filter(|d| images::has_stencil(d.key.format)) {
+                        if clear_s {
+                            // (A stencil clear by this draw comes after the view's write.)
+                            images::with(|im| im.stencil_cleared(&d.key, false));
+                        } else {
+                            // DB_Z_INFO.NUM_SAMPLES [3:2]: log2 of the surface's samples.
+                            let samples = 1u32 << ((reg(0x28040) >> 2) & 3);
+                            self.feed_stencil(d, samples);
+                        }
+                    }
                     if self.stopped {
                         return Err(super::STOPPED.into());
                     }
