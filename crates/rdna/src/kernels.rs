@@ -2822,9 +2822,10 @@ fn build_depth16() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
-/// Dwords of `stencil_pick`'s push constants.
-pub const STENCIL_PICK_PC_WORDS: u32 = 6;
-pub const STENCIL_PICK_LOCAL_SIZE: u32 = 64;
+/// Dwords of `stencil_pick`'s push constants. (Statics: a `const` line here enters the
+/// translator's source hash, `build.rs`.)
+pub static STENCIL_PICK_PC_WORDS: u32 = 6;
+pub static STENCIL_PICK_LOCAL_SIZE: u32 = 64;
 
 /// Byte 0 of each texel of a colour view of a stencil plane, packed: the stencil of sample 0 of
 /// each pixel (an 8-bit stencil with n samples holds a pixel's samples in its n consecutive
@@ -2850,7 +2851,7 @@ fn build_stencil_pick() -> Result<Vec<u32>, rspirv::dr::Error> {
     let u64t = b.type_int(64, 0);
     let v3 = b.type_vector(u32t, 3);
     let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
-    let pc = b.type_struct([u32t; STENCIL_PICK_PC_WORDS as usize]);
+    let pc = b.type_struct(vec![u32t; STENCIL_PICK_PC_WORDS as usize]);
     b.decorate(pc, Decoration::Block, []);
     for k in 0..STENCIL_PICK_PC_WORDS {
         b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
@@ -2870,7 +2871,7 @@ fn build_stencil_pick() -> Result<Vec<u32>, rspirv::dr::Error> {
     let fty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
-    let mut w = [0; STENCIL_PICK_PC_WORDS as usize];
+    let mut w = vec![0; STENCIL_PICK_PC_WORDS as usize];
     for (k, d) in w.iter_mut().enumerate() {
         let p = b.access_chain(p_pcu, None, pcv, [c[k]])?;
         *d = b.load(u32t, None, p, None, [])?;
