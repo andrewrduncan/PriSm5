@@ -4709,6 +4709,8 @@ impl Exec {
                 };
                 let cached = gfx_pipe_use(hkey);
                 let frame = crate::gpu::FRAMES.load(Ordering::Relaxed);
+                // (Whether this draw makes its pipeline: `odd_formats` 2 counts it.)
+                let mut made_here = false;
                 let Pipe { pipeline, layout, set_layout, push } = match cached {
                     Some(x) => x,
                     None => {
@@ -4812,12 +4814,16 @@ impl Exec {
                                 crate::info!("first use: vs {:#x} ps {ps_addr:#x} key {hkey:#x}: {d}", vs.addr);
                             }
                         }
+                        made_here = created.get();
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         p
                     }
                 };
                 super::super::pipeuse::note(hkey);
+                if super::super::tune::odd_formats() == 2 && (shaders::odd_formats(&vs.tr.spec.resources) || ps.as_ref().is_some_and(|p| shaders::odd_formats(&p.tr.spec.resources))) {
+                    crate::gpu::compile::note_odd_draw(hkey, made_here);
+                }
                 // The frames each target was drawn into (`async_gfx`).
                 for t in colors.iter().flatten() {
                     if t.used.stamp_drawn(frame) {

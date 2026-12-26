@@ -7210,6 +7210,28 @@ pub(crate) fn learned_fits(insts: &[rdna::Inst], plan: &Plan, resources: &[ResSp
     })
 }
 
+/// Whether a graphics stage's buffers name a format that does not exist, or a swizzle without a
+/// format or of reserved selectors: the bytes of a table nobody has written yet, read as V#s.
+/// (Raw buffers are keyed without a format: `format_resources`.)
+pub(crate) fn odd_formats(resources: &[ResSpec]) -> bool {
+    resources.iter().any(|r| match *r {
+        ResSpec::Buffer { format, .. } if format == translate::FORMAT_RT => false,
+        ResSpec::Buffer { format: 0, dst_sel } => dst_sel != 0,
+        ResSpec::Buffer { format, dst_sel } => rdna::format::gfx10(format as u16).is_none() || (0..4).any(|c| matches!(dst_sel >> (3 * c) & 7, 2 | 3)),
+        _ => false,
+    })
+}
+
+#[test]
+fn unwritten_tables_name_odd_formats() {
+    let b = |format, dst_sel| odd_formats(&[ResSpec::Buffer { format: 0, dst_sel: 0 }, ResSpec::Buffer { format, dst_sel }]);
+    // Null V#s, formats and swizzles as titles bind them, and the format read at run time.
+    assert!(!b(0, 0) && !b(77, 0xFAC) && !b(5, 516) && !b(64, 193) && !b(translate::FORMAT_RT, 0));
+    // A swizzle without a format, a format past the table, a reserved selector.
+    assert!(b(0, 32) && b(0, 2880) && b(127, 0xFAC) && b(77, 0o7624));
+    assert!(!odd_formats(&[ResSpec::Global, ResSpec::Sampler]));
+}
+
 /// `learned_fits` of a compute stage prepared from registers scanned ahead.
 pub(crate) fn scanned_fits(p: &Prepared, user_sgprs: u16) -> bool {
     stage_plan(p.addr, user_sgprs, 0).map_or(true, |(insts, plan, _)| {

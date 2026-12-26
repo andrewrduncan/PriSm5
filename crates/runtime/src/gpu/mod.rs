@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 299] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -351,6 +351,7 @@ pub mod tune {
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "odd_formats", env: "DS_ODD_FORMATS", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1162,6 +1163,17 @@ pub mod tune {
 
     const GS_MESH: usize = 297;
 
+    /// Graphics stages prepared ahead of their draws whose vertex or typed buffers name formats
+    /// that do not exist (`shaders::odd_formats`: their tables are not written yet). 1: no
+    /// pipeline is made ahead for them, and learned recipes that hold one are passed over (they
+    /// stay in the store); the draw itself makes what it binds, as ever. 0: made and learned like
+    /// any other. 2: as 0, counting the keys that scans queue and that draws use.
+    pub fn odd_formats() -> u64 {
+        get(ODD_FORMATS)
+    }
+
+    const ODD_FORMATS: usize = 298;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1807,6 +1819,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[ODD_FORMATS].name, "odd_formats");
     }
 
     #[cfg(test)]
