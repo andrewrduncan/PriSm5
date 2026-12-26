@@ -7993,6 +7993,72 @@ pub static FUSED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), Atomic
 /// replayed so, prologues moved into the first one's buffer, seams between
 /// a run's pure parts, write-backs left to a later batch, pure batches].
 pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Fused groups and their later batches' prologues (`tune fuse_in_place`): [groups replayed in
+/// place, groups with a later batch's prologue (one that hoisting puts ahead of an earlier
+/// batch's commands), such prologues]. Counted in both modes.
+pub static FUSE_HOIST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Of a fused group's batches (`true`: it has a prologue), those whose prologue hoisting would
+/// put ahead of an earlier batch's commands: every one after the first batch.
+fn later_prologues(has_pre: &[bool]) -> usize {
+    has_pre.iter().skip(1).filter(|&&p| p).count()
+}
+
+/// Counts a fused group in `FUSE_HOIST` (`in_place`: replayed by `fused_in_place`).
+fn note_hoist(lists: &[super::defer::Lists], in_place: bool) {
+    let has: Vec<bool> = lists.iter().map(|l| l.pre_raw() != 0).collect();
+    let later = later_prologues(&has) as u64;
+    if in_place {
+        FUSE_HOIST[0].fetch_add(1, Ordering::Relaxed);
+    }
+    if later > 0 {
+        FUSE_HOIST[1].fetch_add(1, Ordering::Relaxed);
+        FUSE_HOIST[2].fetch_add(later, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod fuse_hoist_tests {
+    /// Only a later batch's prologue goes ahead of earlier commands when hoisted; the first
+    /// batch's prologue is ahead of the group either way.
+    #[test]
+    fn later_prologues_are_the_ones_hoisting_moves_ahead() {
+        assert_eq!(super::later_prologues(&[]), 0);
+        assert_eq!(super::later_prologues(&[true]), 0);
+        assert_eq!(super::later_prologues(&[true, false, false]), 0);
+        assert_eq!(super::later_prologues(&[false, true, false, true]), 2);
+        assert_eq!(super::later_prologues(&[true, true, true]), 2);
+    }
+}
+
+/// A fused group replayed in place (`tune fuse_in_place`, the default): the first batch's
+/// prologue in its own buffer (returned: it goes ahead of the group), then each batch's commands
+/// into `first_cmd`, a later batch's prologue right before its own commands; nothing cut, so
+/// every batch keeps its leading full barriers. (The group's texture uploads and page table
+/// updates still go ahead of the whole group, as with `seamless_replay`.)
+fn fused_in_place(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
+    use super::defer::{SKIP_BEGIN, SKIP_END, end_fused};
+    SEAMS[0].fetch_add(1, Ordering::Relaxed);
+    note_hoist(&lists, true);
+    let mut pre_cb = None;
+    for (k, l) in lists.iter_mut().enumerate() {
+        if k == 0 {
+            if l.pre_raw() != 0 {
+                pre_cb = Some(super::defer::cmd_from_raw(l.pre_raw()));
+                l.play_part(1, None, 0, &[]);
+            }
+            l.play_part(0, None, SKIP_END, &[]);
+        } else {
+            if l.pre_raw() != 0 {
+                l.play_part(1, Some(first_cmd), SKIP_BEGIN | SKIP_END, &[]);
+            }
+            l.play_part(0, Some(first_cmd), SKIP_BEGIN | SKIP_END, &[]);
+        }
+    }
+    end_fused(first_cmd);
+    pre_cb
+}
+
 
 /// A fused group's replay with seamless chunks: every prologue first (into
 /// the first prologue's buffer: no upload lands between the batches'
@@ -8004,10 +8070,15 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// barrier cut (the last batch's covers the submission), and the later one's
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
+/// With `tune fuse_in_place` (the default) `fused_in_place` instead.
 fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
+    if super::tune::fuse_in_place() {
+        return fused_in_place(lists, first_cmd);
+    }
     let light = true;
     use super::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
+    note_hoist(&lists, false);
     let host = lists.iter().position(|l| l.pre_raw() != 0);
     let mut pre_cb = None;
     if let Some(h) = host {
@@ -33872,6 +33943,13 @@ pub fn status() -> String {
             SEAM_ORDER[1].load(Ordering::Relaxed),
             SEAM_ORDER[2].load(Ordering::Relaxed),
             SEAM_ORDER[3].load(Ordering::Relaxed)
+        )
+        + &format!(
+            "    fused groups in place (`tune fuse_in_place` {}): {} replayed so; {} groups with {} later batches' prologues (ahead of earlier commands when hoisted)\n",
+            super::tune::fuse_in_place() as u8,
+            FUSE_HOIST[0].load(Ordering::Relaxed),
+            FUSE_HOIST[1].load(Ordering::Relaxed),
+            FUSE_HOIST[2].load(Ordering::Relaxed)
         )
         + &format!(
             "    end-of-pipe writes without a full barrier: {} labels, {} of them written by the GPU once the work before had ended; {} waits ordered the work after them; {} CP writes right after front end 2's write-back with no barrier before them; CP writes without end of pipe the GPU performed, graphics / compute queues, by (neither, after a flush or acquire, held past a label wait, both): {:?} / {:?}; after a flush by what asked for it: graphics {}; compute queues {}{}\n",
