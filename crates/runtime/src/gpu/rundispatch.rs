@@ -994,6 +994,17 @@ mod tests {
             assert_eq!(super::words(&store.send(&placed).unwrap().0[3]), want, "guest memory after the stores, {}", state());
             assert_eq!(super::words(&read.send(&reading).unwrap().0[1]), want, "through a binding, {}", state());
         }
+        // A session without a mirror (the driver makes none, or something needed the page table before
+        // it): the base address programs get is not 0 then either, it lies where the mirror would,
+        // in front of the page table, and what is there belongs to others. No store may go there.
+        let mirror = || super::words(&crate::gpu::resident::readback_now(at, 4 * N as u64).unwrap());
+        let before = mirror();
+        assert_eq!(before, (0..N).map(|i| (3 << 16) + i).collect::<Vec<_>>(), "the mirror's copy");
+        crate::gpu::pagetable::hand_out_mirror(0).unwrap();
+        put(1, 1, 9 << 16);
+        let want: Vec<u32> = (0..N).map(|i| (9 << 16) + i).collect();
+        assert_eq!(super::words(&store.send(&placed).unwrap().0[3]), want, "guest memory without a mirror");
+        assert_eq!(mirror(), before, "a store went to where the mirror would be");
     }
 
     #[test]
