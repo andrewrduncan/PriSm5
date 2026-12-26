@@ -73,6 +73,7 @@ mod mem;
 pub mod tess;
 pub mod native;
 pub(crate) mod relative;
+pub use relative::loops_count;
 #[cfg(test)]
 mod wellformed;
 
@@ -2912,6 +2913,9 @@ pub(crate) struct T<'a> {
     /// (`mem::pt_translate_on`), then its answer.
     pub next_page: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
+    /// While a store through `rt_vsharp` is made in both places that hold its page
+    /// (`mem::access::both_copies`): the one its pointers lead to. Else the one reads take.
+    pub rt_copy: Option<mem::Side>,
     /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
     /// the V#'s range it begins at (u32), and its length in bytes.
     pub rt_span: Option<(mem::Span, Word, u32)>,
@@ -6202,6 +6206,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         one_piece: None,
         next_page: None,
         rt_vsharp: None,
+        rt_copy: None,
         rt_span: None,
         counts: HashMap::default(),
         consts64: HashMap::default(),
@@ -12371,7 +12376,20 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 4, 28);
         assert!(plan.errors.is_empty() && plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
         spec.resources.resize(plan.resources.len(), ResSpec::Buffer { format: 0, dst_sel: 0 });
-        assert!(translate(&code, &plan, &spec).unwrap().warnings.is_empty());
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        spirv_val(&out.spirv).unwrap();
+        // The value goes to guest memory and to the mirror's copy: two stores of it through
+        // device pointers (those with an alignment; one before, wherever reads look).
+        let m = rspirv::dr::load_words(&out.spirv).unwrap();
+        let constants: BTreeSet<Word> = m.types_global_values.iter().filter_map(|i| i.result_id).collect();
+        let mut stored: BTreeMap<Word, usize> = BTreeMap::new();
+        for i in m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Store && i.operands.len() > 2) {
+            if let Operand::IdRef(v) = i.operands[1] && !constants.contains(&v) {
+                *stored.entry(v).or_default() += 1;
+            }
+        }
+        assert_eq!(stored.values().copied().max(), Some(2), "{stored:?}");
     }
 
     /// The 64-bit loads (four to a page lookup) of a program whose buffers are read through V#s

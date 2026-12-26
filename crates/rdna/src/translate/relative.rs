@@ -454,6 +454,51 @@ fn counted(code: &[Inst], names: &[&str], targets: &Jumps, at: usize, reg: u16) 
     fit((first..bound).step_by(step as usize))
 }
 
+/// Whether every loop of the program counts: on the way to each branch back a scalar goes up by a
+/// constant that is compared, as less than, with a constant or a scalar the loop leaves alone, and
+/// the comparison's result is read before the branch. A loop over a list is one (a particle
+/// emitter's over its emitters); a walk along links in memory is not, and ends only if the links do.
+/// (Not a proof that the comparison ends the loop: how its result does is not followed.) No loop
+/// at all: true. A computed jump could lead anywhere: false.
+pub fn loops_count(code: &[Inst]) -> bool {
+    let names: Vec<&str> = code.iter().map(|i| i.base_name().unwrap_or("")).collect();
+    if names.iter().any(|n| matches!(*n, "s_setpc_b64" | "s_swappc_b64")) {
+        return false;
+    }
+    let targets: Vec<u32> = code.iter().filter_map(|i| i.branch_target()).collect();
+    (0..code.len()).all(|back| match code[back].branch_target() {
+        Some(t) if t <= code[back].pc => {
+            let head = code.partition_point(|i| i.pc < t);
+            // (Between the addition and the branch back no way in: each round adds.)
+            let straight = targets.iter().filter(|&&t| t <= code[back].pc).max().map_or(0, |&t| code.partition_point(|i| i.pc < t));
+            (head..back).any(|add| add >= straight && goes_up(code, &names, head, add, back))
+        }
+        _ => true,
+    })
+}
+
+/// Whether `code[add]` counts for the loop `head..=back` (`loops_count`).
+fn goes_up(code: &[Inst], names: &[&str], head: usize, add: usize, back: usize) -> bool {
+    let i = &code[add];
+    if !matches!(names[add], "s_add_i32" | "s_add_u32") || i.enc != crate::Enc::Sop2 {
+        return false;
+    }
+    let reg = i.sdst();
+    let step = match (i.ssrc0(), i.ssrc1()) {
+        (r, c) | (c, r) if r == reg => constant(i, c),
+        _ => None,
+    };
+    if !step.is_some_and(|s| (1..=0xFFFF).contains(&s)) || reg > 105 || (head..=back).any(|k| k != add && writes(&code[k], names[k], reg)) {
+        return false;
+    }
+    let Some(cmp) = (add + 1..back).find(|&k| code[k].enc == crate::Enc::Sopc) else { return false };
+    let c = &code[cmp];
+    let bound = c.ssrc1();
+    let still = bound <= 105 && !(head..=back).any(|k| writes(&code[k], names[k], bound)) || constant(c, bound).is_some();
+    let read = (cmp + 1..=back).find(|&k| names[k].starts_with("s_cselect") || names[k].starts_with("s_cbranch_scc") || crate::uniform::writes_scc(&code[k]));
+    matches!(names[cmp], "s_cmp_lt_i32" | "s_cmp_lt_u32") && c.ssrc0() == reg && still && read.is_some_and(|k| names[k].starts_with("s_cselect") || names[k].starts_with("s_cbranch"))
+}
+
 /// Whether `ins` writes scalar register `reg`: a scalar memory load its own dwords (the shared
 /// `writes_sgpr` takes 16 for any), else as `writes_sgpr` says.
 fn writes(ins: &Inst, name: &str, reg: u16) -> bool {
@@ -576,6 +621,38 @@ fn fit(v: impl IntoIterator<Item = u32>) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `loops_count`: a loop over a list of emitters, its counter below a count it does not touch;
+    /// then the same with each part of that taken away.
+    #[test]
+    fn a_loop_counts_only_with_its_step_its_bound_and_no_way_around_them() {
+        let emitters = [
+            0xBE9F_0380, // s_mov_b32 s31, 0
+            0xBF80_0000, // s_nop 0 (the loop's start)
+            0x811F_811F, // s_add_i32 s31, s31, 1
+            0xBF0A_1E1F, // s_cmp_lt_u32 s31, s30
+            0x856A_807E, // s_cselect_b32 vcc_lo, exec_lo, 0
+            0xBF82_FFFB, // s_branch (the loop's start)
+            0xBF81_0000, // s_endpgm
+        ];
+        let counts = |words: &[u32]| loops_count(&crate::decode_program(words).unwrap());
+        assert!(counts(&emitters));
+        for (at, word) in [
+            (1, 0xBE9E_0302), // The bound is written in the loop (s_mov_b32 s30, s2).
+            (1, 0xBE9F_0302), // The counter is.
+            (1, 0xBF84_0001), // A jump past the addition (s_cbranch_scc0).
+            (2, 0x811F_C11F), // Down, not up.
+            (2, 0x811F_031F), // By what a register holds.
+            (3, 0xBF06_1E1F), // Compared as equal: it can step over the bound.
+            (4, 0xBF80_0000), // Nothing reads the comparison.
+        ] {
+            let mut w = emitters;
+            w[at] = word;
+            assert!(!counts(&w), "word {at} as {word:#x}");
+        }
+        assert!(counts(&[0xBF84_0001, 0xBF80_0000, 0xBF81_0000]), "forward only");
+        assert!(!counts(&[0xBE80_2000, 0xBF81_0000]), "s_setpc_b64 s[0:1]");
+    }
 
     #[test]
     fn waterfall_first_set_bit_of_draining_mask() {

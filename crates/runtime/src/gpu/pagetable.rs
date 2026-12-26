@@ -1168,6 +1168,14 @@ fn page_in(addresses: Vec<u64>) {
 /// Bytes imported for reads that missed (status).
 static PAGED_IN: AtomicU64 = AtomicU64::new(0);
 
+/// The mirror's address the table hands to programs ([`PT_MIRROR`]) set to `va`: 0 is what a session
+/// without a mirror has there, while a test keeps the mirror to see what is written into it.
+#[cfg(all(test, gpu_vulkan))]
+pub fn hand_out_mirror(va: u64) -> Result<(), String> {
+    let t = table().ok_or("no table")?;
+    super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).update_buffer(t.buf, t.at + PT_MIRROR, &va.to_le_bytes()))
+}
+
 /// Diagnosis: the table's entry for guest page `guest` as the GPU sees it
 /// (a synchronous copy into host memory).
 pub fn read_entry(guest: u64) -> Option<u64> {

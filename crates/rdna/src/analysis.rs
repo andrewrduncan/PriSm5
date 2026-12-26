@@ -819,6 +819,8 @@ pub struct Plan {
     /// Of those, the samplers whose S# the program reads from memory as it runs (run-time images
     /// on): looked up in the run-time heap by their words, the default S# until learned.
     pub runtime_samplers: HashSet<usize>,
+    /// Every loop of the program counts up to a bound (`translate::loops_count`).
+    pub loops_count: bool,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
@@ -2187,7 +2189,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
         }
     }
     // Final pass over reachable blocks with their converged entry states.
-    let mut plan = Plan { joined, words, flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
+    let mut plan = Plan { joined, words, loops_count: crate::translate::loops_count(code), flats: std::mem::take(&mut scratch.flats), ..Plan::default() };
     if follow {
         // What the loads read, as it was found: a loop's body may come before the load whose word
         // it calculates with.

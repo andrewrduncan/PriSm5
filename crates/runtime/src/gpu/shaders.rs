@@ -7498,17 +7498,19 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 ///
 /// Such writes go through the guest page table; the executor does not learn their range, so a
 /// dispatch with one counts as unseen work (`writes_unbound`, `exec::unseen::COMPUTED`): no
-/// barrier around it is skipped. But its pages are not marked as the GPU's: the store reaches the
-/// mirror only where the page table flags the page as held there (`guest_store_ptrs`), and a later
-/// binding of the page may read what the mirror had before it. Until that is closed all of these
-/// programs are refused, each logged once with its address and counted (`RUNTIME_WRITES`).
-/// `DS_RUNTIME_BUFFER_WRITES=2` runs those without atomics (a tiled lighting pass that also sets a
-/// byte flag through a V# from a per-volume record: refused, every lit tile stays black), `1` the
-/// others too: a ray-tracing library's bounding-box refit (counts arrivals with atomics, walks up
-/// a tree other dispatches made) looped without end and the device was lost (two titles).
+/// barrier around it is skipped. Its pages are not marked as the GPU's: the store is made in guest
+/// memory and in the mirror alike (`mem::access::both_copies`), so that whoever reads the page next
+/// finds it. A tiled lighting pass that also sets a byte flag through a V# from a per-volume record
+/// was black while it was refused, and a particle emitter, which takes slots with an atomic and
+/// writes each emitter's particles through that emitter's V#, made none.
+/// Refused is a program with atomics and a loop that does not count (`rdna::translate::loops_count`),
+/// logged once with its address and counted (`RUNTIME_WRITES`): a ray-tracing library's bounding-box
+/// refit (counts arrivals with atomics, walks up a tree other dispatches made) looped without end
+/// and the device was lost (two titles). `DS_RUNTIME_BUFFER_WRITES`: 2 so (the default), 1 every
+/// program, 0 none.
 fn refused(plan: &Plan) -> Option<String> {
     static WRITES: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    refused_with(plan, *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+    refused_with(plan, *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").ok().and_then(|v| v.parse().ok()).unwrap_or(2)))
 }
 
 /// `refused` with `writes`, the value of `DS_RUNTIME_BUFFER_WRITES`.
@@ -7537,12 +7539,12 @@ fn refused_with(plan: &Plan, writes: u8) -> Option<String> {
     }
     let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
     let atomics = plan.resources.iter().any(|r| r.atomic);
-    if writes == 1 || writes == 2 && !atomics {
+    if writes == 1 || writes == 2 && (!atomics || plan.loops_count) {
         RUNTIME_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     RUNTIME_WRITES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(format!("resource {i} is written through a descriptor only known when the program runs{}", if atomics { ", and the program uses atomics" } else { "" }))
+    Some(format!("resource {i} is written through a descriptor only known when the program runs{}", if atomics { ", and the program uses atomics in a loop that does not count" } else { "" }))
 }
 
 /// Translations with writes through a V# only known when the program runs (`refused`): [run,
@@ -7558,13 +7560,17 @@ fn a_runtime_written_buffer_refuses_its_program_unless_told() {
     let runtime_writes = |p: &Plan| p.resources.iter().any(|r| r.runtime && r.written);
     plan.resources = vec![res(false, false, false), res(true, true, false)];
     assert!(runtime_writes(&plan));
-    // A lighting pass's byte flag: refused by default, run with 1 and 2.
+    // A lighting pass's byte flag: refused with 0, run with 1 and 2.
     assert!(refused_with(&plan, 0).is_some_and(|w| !w.contains("atomics")));
     assert_eq!((refused_with(&plan, 1), refused_with(&plan, 2)), (None, None));
-    // With a counter anywhere in the program (a tree refit's arrivals): run with 1 alone.
+    // With an atomic anywhere in the program and a loop that does not count (a tree refit's arrivals): run with 1 alone.
     plan.resources.push(res(false, true, true));
     assert!([0, 2].iter().all(|&w| refused_with(&plan, w).is_some_and(|w| w.contains("atomics"))));
     assert_eq!(refused_with(&plan, 1), None);
+    // An emitter's slot, in a loop over the emitters: run with 1 and 2.
+    plan.loops_count = true;
+    assert_eq!((refused_with(&plan, 1), refused_with(&plan, 2)), (None, None));
+    assert!(refused_with(&plan, 0).is_some());
     // Read-only through such a V#: neither refused nor a write.
     plan.resources = vec![res(true, false, false)];
     assert!(!runtime_writes(&plan));

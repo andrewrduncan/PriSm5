@@ -29,10 +29,21 @@ pub struct Tail {
 
 static TAIL: OnceLock<Result<Tail, String>> = OnceLock::new();
 
-/// The zero page and the table, behind the mirror if there is one by now: from the first call on
-/// that is settled, and no mirror is made any more ([`settled`]).
+/// The zero page and the table, behind the mirror: where front end 2 is wanted the first call makes
+/// the mirror first (`resident::make_mirror_once`). From the first call on where they lie is
+/// settled, and no mirror is made any more ([`settled`]).
 pub fn tail() -> Result<&'static Tail, String> {
     TAIL.get_or_init(|| {
+        // (Where front end 2 is wanted the mirror comes first, whoever asks first: a compute
+        // queue's first command may need the zero page while front end 2's set-up still runs on
+        // another thread, and once this has settled no mirror is made any more. Not in the
+        // tests: their processes make no mirror unless one asks, as before.)
+        if !cfg!(test)
+            && super::fe2::wanted()
+            && let Err(e) = resident::make_mirror_once(&|_| {})
+        {
+            crate::info!("gpu: the mirror was not made before the zero page and the page table: {e}");
+        }
         if let Some((buf, _)) = resident::mirror_buffer() {
             let base = resident::mirror_address();
             crate::info!("gpu: zero page and page table behind the mirror (base {base:#x})");
