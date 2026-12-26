@@ -7,6 +7,7 @@
 //! All images stay in VK_IMAGE_LAYOUT_GENERAL; work is ordered by the
 //! executor's global memory barriers.
 
+use rdna::translate::REL_END;
 use crate::gpu::hal;
 use super::desc::Tsharp;
 /// Views made with a MIN_LOD clamp (`vk::Ctx::view_min_lod`).
@@ -11457,7 +11458,7 @@ fn note_bucket(page: u64) -> usize {
 /// indexed the buckets marked about a third of their pages, so most writes
 /// passed `may_note` and took the lock (exact: +1.35% at the vista,
 /// FINDINGS.md 2026-11-01 morning).
-const SPAN_PAGES: usize = ((super::resident::MIRROR_END - super::resident::MIRROR_BASE) >> 16) as usize;
+const SPAN_PAGES: usize = (REL_END >> 16) as usize;
 static NOTE_SPAN: [std::sync::atomic::AtomicU64; SPAN_PAGES / 64] = [const { std::sync::atomic::AtomicU64::new(0) }; SPAN_PAGES / 64];
 
 fn span_page(page: u64) -> Option<usize> {

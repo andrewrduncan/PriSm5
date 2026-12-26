@@ -19,6 +19,7 @@
 //! (`STATS`); a destination whose copy did not land is not forwarded again
 //! (unless a few words missed, or its inputs were unchanged: `completed`).
 
+use rdna::translate::rel_of;
 use parking_lot::{Mutex, RwLock};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1566,7 +1567,7 @@ pub fn completed(done: u64) {
                 let first = ((a - e.base) / 4) as usize;
                 let copied: Vec<u32> = e.words.iter().skip(first).take(4).copied().collect();
                 let before: Vec<u32> = e.old.iter().skip(first).take(4).copied().collect();
-                if (super::resident::MIRROR_BASE..super::resident::MIRROR_END).contains(&a) {
+                if rel_of(a).is_some() {
                     let _ = std::thread::Builder::new().name("forward-check".into()).spawn(move || {
                         let hex = |v: &[u32]| v.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>().join(" ");
                         match super::resident::readback_now(a, 16) {

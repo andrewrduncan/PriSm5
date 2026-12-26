@@ -871,10 +871,67 @@ pub const PT_BASE: u64 = 0x70_0000_0000;
 #[cfg(target_os = "macos")]
 pub const PT_END: u64 = 0x78_0000_0000;
 pub const PT_PAGE_SHIFT: u32 = 12;
+
+/// The rel space: the guest memory the page table, front end 2's mirror and their tables cover,
+/// as byte offsets from its start ("rel"). It is the one window [PT_BASE, PT_END). Every
+/// conversion between a guest address and a rel offset goes through [`rel`], [`rel_of`],
+/// [`guest`], [`rel_clip`], [`rel_holds`] and [`rel_meets`], and every size of it is [`REL_END`]: one place that
+/// says how guest memory lies in it (further areas behind it come later).
+pub const REL_END: u64 = PT_END - PT_BASE;
+
+/// The rel offset of guest address `a`, which lies in the rel space or at its end.
+#[inline]
+pub const fn rel(a: u64) -> u64 {
+    a.wrapping_sub(PT_BASE)
+}
+
+/// The rel offset of guest address `a`; None outside the rel space.
+#[inline]
+pub const fn rel_of(a: u64) -> Option<u64> {
+    let r = rel(a);
+    if r < REL_END { Some(r) } else { None }
+}
+
+/// The guest address of rel offset `r` (at most [`REL_END`]).
+#[inline]
+pub const fn guest(r: u64) -> u64 {
+    PT_BASE.wrapping_add(r)
+}
+
+/// The part of guest [lo, hi) the rel space holds, as guest addresses (empty when lo >= hi).
+#[inline]
+pub fn rel_clip(lo: u64, hi: u64) -> (u64, u64) {
+    (lo.max(PT_BASE), hi.min(PT_END))
+}
+
+/// Whether the rel space holds all of guest [lo, hi).
+#[inline]
+pub const fn rel_holds(lo: u64, hi: u64) -> bool {
+    lo >= PT_BASE && hi <= PT_END
+}
+
+/// Whether guest [lo, hi) and the rel space have a byte in common.
+#[inline]
+pub const fn rel_meets(lo: u64, hi: u64) -> bool {
+    lo < PT_END && hi > PT_BASE
+}
+
+#[test]
+fn guest_addresses_and_rel_offsets_go_both_ways() {
+    for a in [PT_BASE, PT_BASE + 0x1234, PT_END - 1] {
+        assert_eq!(rel_of(a), Some(a - PT_BASE));
+        assert_eq!(guest(rel(a)), a);
+    }
+    assert_eq!((rel_of(PT_BASE - 1), rel_of(PT_END)), (None, None));
+    assert_eq!(rel_clip(0, u64::MAX), (PT_BASE, PT_END));
+    assert!(rel_holds(PT_BASE, PT_END) && !rel_holds(PT_BASE - 1, PT_END) && !rel_holds(PT_BASE, PT_END + 1));
+    assert!(rel_meets(PT_END - 1, PT_END + 9) && rel_meets(0, PT_BASE + 1) && !rel_meets(PT_END, PT_END + 9) && !rel_meets(0, PT_BASE));
+}
+
 /// Byte offset, from the table's address, of the u64 device address of
 /// its feedback words (u32: reads through unmapped pages, then the last
 /// such guest address, low and high).
-pub const PT_FEEDBACK: u64 = ((PT_END - PT_BASE) >> PT_PAGE_SHIFT) * 8;
+pub const PT_FEEDBACK: u64 = (REL_END >> PT_PAGE_SHIFT) * 8;
 /// Byte offset, from the table's address, of the mirror's device address (u64: that of guest
 /// PT_BASE in the buffer that holds the whole span at guest offsets).
 pub const PT_MIRROR: u64 = PT_FEEDBACK + 8;
@@ -900,7 +957,7 @@ pub const PT_MISSES: u64 = 64;
 /// Diagnosis ([`pt_count`]): byte offset into the feedback words of a u32 per 64 MiB chunk of
 /// guest memory ([`PT_COUNT_SHIFT`], [`PT_COUNT_CHUNKS`] of them): the lookups through the table at
 /// addresses in it, wrapping. Behind the regions' words.
-pub const PT_CHUNK_READS: u64 = PT_REGIONS + 4 * ((PT_END - PT_BASE) >> PT_REGION_SHIFT);
+pub const PT_CHUNK_READS: u64 = PT_REGIONS + 4 * (REL_END >> PT_REGION_SHIFT);
 pub const PT_COUNT_SHIFT: u32 = 26;
 pub const PT_COUNT_CHUNKS: u64 = PT_SPACE >> PT_COUNT_SHIFT;
 /// One page in this many is counted (a power of two): the counts are a sample, times this.
@@ -959,10 +1016,10 @@ pub const PT_SPACE: u64 = 0x880_0000_0000;
 pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, 22 << 30), (0x10_0000_0000 - PT_BASE, 20 << 30)];
 /// (macOS: the whole span is 32 GiB, one area.)
 #[cfg(target_os = "macos")]
-pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, PT_END - PT_BASE), (PT_END - PT_BASE, 0)];
+pub const MIRROR_AREAS: [(u64, u64); 2] = [(0, REL_END), (REL_END, 0)];
 /// How far the second area lies below its guest offset in the packed mirror.
 pub const MIRROR_MOVED: u64 = MIRROR_AREAS[1].0 - MIRROR_AREAS[0].1;
-const _: () = assert!(MIRROR_AREAS[0].0 == 0 && MIRROR_AREAS[1].0 >= MIRROR_AREAS[0].1 && MIRROR_AREAS[1].0 + MIRROR_AREAS[1].1 <= PT_END - PT_BASE);
+const _: () = assert!(MIRROR_AREAS[0].0 == 0 && MIRROR_AREAS[1].0 >= MIRROR_AREAS[0].1 && MIRROR_AREAS[1].0 + MIRROR_AREAS[1].1 <= REL_END);
 
 static BLOCK_PACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -993,7 +1050,7 @@ thread_local! {
 #[inline]
 pub fn mirror_offset(rel: u64) -> Option<u64> {
     if !block_packed() {
-        return (rel < PT_END - PT_BASE).then_some(rel);
+        return (rel < REL_END).then_some(rel);
     }
     let [(_, first), (at, second)] = MIRROR_AREAS;
     if rel < first {
@@ -1014,7 +1071,7 @@ pub fn mirror_rel(off: u64) -> u64 {
 /// The mirror's size, and so the zero page's place in the block.
 #[inline]
 pub fn block_zero() -> u64 {
-    if block_packed() { MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1 } else { PT_END - PT_BASE }
+    if block_packed() { MIRROR_AREAS[0].1 + MIRROR_AREAS[1].1 } else { REL_END }
 }
 
 /// The page table's place in the block (at the same place within a large page as the zero page).

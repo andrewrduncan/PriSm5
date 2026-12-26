@@ -19,6 +19,7 @@
 //! windows' memory, which stays until no batch can use it (`exec`'s
 //! graveyard).
 
+use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds, rel_of};
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
@@ -28,7 +29,7 @@ use rdna::translate::{PT_BASE, PT_DIR, PT_DIR_SHIFT, PT_END, PT_FEEDBACK, PT_FLA
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
-const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
+const PAGES: u64 = REL_END >> PT_PAGE_SHIFT;
 /// The table's size (8 bytes per page), then the feedback words' address, then the directory.
 pub const BYTES: u64 = PT_DIR + (PT_SPACE >> PT_DIR_SHIFT) * 8;
 const _: () = assert!(PT_DIR == PAGES * 8 + 256);
@@ -44,7 +45,7 @@ const POOL_LEAVES: u64 = 1024;
 pub(super) const PAST: u64 = 8;
 
 /// The regions programs report reading (`PT_REGION_SHIFT`), and the feedback words with theirs.
-const REGIONS: usize = ((PT_END - PT_BASE) >> PT_REGION_SHIFT) as usize;
+const REGIONS: usize = (REL_END >> PT_REGION_SHIFT) as usize;
 const FEEDBACK_BYTES: u64 = rdna::translate::PT_CHUNK_READS + 4 * rdna::translate::PT_COUNT_CHUNKS;
 const _: () = assert!(rdna::translate::PT_CHUNK_READS == PT_REGIONS + 4 * REGIONS as u64);
 const REGION_PAGES: u64 = 1 << (PT_REGION_SHIFT - PT_PAGE_SHIFT);
@@ -62,13 +63,13 @@ fn known(page: u64) -> bool {
 /// (`KNOWN`, from the feedback words). No binding names such memory, so no use of it stamps its
 /// import window (`exec::read_through_table` asks here as well as after misses).
 pub(super) fn programs_read(start: u64, end: u64) -> bool {
-    let (a, b) = (start.max(PT_BASE), end.min(PT_END));
-    a < b && ((a - PT_BASE) >> PT_REGION_SHIFT..=(b - 1 - PT_BASE) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0)
+    let (a, b) = rel_clip(start, end);
+    a < b && (rel(a) >> PT_REGION_SHIFT..=rel(b - 1) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0)
 }
 
 /// The regions programs were found to read, as ranges of guest memory.
 pub(super) fn regions_read() -> Vec<(u64, u64)> {
-    let region = |r: u64| (PT_BASE + (r << PT_REGION_SHIFT), PT_BASE + ((r + 1) << PT_REGION_SHIFT));
+    let region = |r: u64| (guest(r << PT_REGION_SHIFT), guest((r + 1) << PT_REGION_SHIFT));
     let bits = |(k, w): (usize, &AtomicU64)| {
         let w = w.load(Ordering::Relaxed);
         (0..64u64).filter(move |b| w >> b & 1 != 0).map(move |b| region(64 * k as u64 + b))
@@ -82,7 +83,7 @@ pub(super) fn regions_read() -> Vec<(u64, u64)> {
 pub(super) fn forget_regions(regions: &[(u64, u64)]) {
     let table = TABLE.get().and_then(|t| t.as_ref());
     for &(a, _) in regions {
-        let r = ((a - PT_BASE) >> PT_REGION_SHIFT) as usize;
+        let r = (rel(a) >> PT_REGION_SHIFT) as usize;
         if let Some(t) = table {
             // SAFETY: the region's host-visible word, as `note_regions` reads it.
             unsafe { std::ptr::write_volatile(t.feedback.add(PT_REGIONS as usize / 4 + r), 0) };
@@ -98,7 +99,7 @@ fn a_region_programs_reported_is_read_and_no_other() {
     // (A region near the span's end, which no other test uses.)
     let size = 1u64 << PT_REGION_SHIFT;
     let a = PT_END - 3 * size;
-    let r = ((a - PT_BASE) >> PT_REGION_SHIFT) as usize;
+    let r = (rel(a) >> PT_REGION_SHIFT) as usize;
     assert!(!programs_read(a, a + size));
     KNOWN[r / 64].fetch_or(1 << (r % 64), Ordering::Relaxed);
     assert!(programs_read(a, a + size) && programs_read(a - size, a + 1) && programs_read(a + size - 1, a + 4 * size));
@@ -338,7 +339,7 @@ fn blocks(guest: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
 /// Updates for the parts of [guest, guest+len) outside the table's span, its first byte at
 /// device address `dev` (0: cleared); returns the pages they cover.
 fn push_outside(guest: u64, len: u64, dev: u64) -> u64 {
-    if guest >= PT_BASE && guest.saturating_add(len) <= PT_END {
+    if rel_holds(guest, guest.saturating_add(len)) {
         return 0;
     }
     let mut l = LEAVES.lock();
@@ -535,7 +536,7 @@ pub(super) fn buffer() -> Option<(hal::Buffer, u64)> {
 fn pages(guest: u64, len: u64) -> Option<(u64, u64, u64)> {
     let lo = guest.max(PT_BASE) & !(PAGE - 1);
     let hi = guest.saturating_add(len).min(PT_END).next_multiple_of(PAGE);
-    (hi > lo).then(|| ((lo - PT_BASE) >> PT_PAGE_SHIFT, (hi - lo) >> PT_PAGE_SHIFT, lo))
+    (hi > lo).then(|| (rel(lo) >> PT_PAGE_SHIFT, (hi - lo) >> PT_PAGE_SHIFT, lo))
 }
 
 /// Guest [guest, guest+len) is at device address `dev` (its first byte)
@@ -647,7 +648,7 @@ static SEEN: [AtomicU64; super::fe2::MIRROR_CHUNKS] = [const { AtomicU64::new(0)
 
 /// The place in `SEEN` of the chunk with first page `first`.
 fn seen_at(first: u64) -> &'static AtomicU64 {
-    &SEEN[super::fe2::chunk_no(PT_BASE + (first << PT_PAGE_SHIFT))]
+    &SEEN[super::fe2::chunk_no(guest(first << PT_PAGE_SHIFT))]
 }
 
 /// The last look at all chunks (`point_at_mirror`): the low half of `fe2::mirror_stamp` from before
@@ -705,11 +706,11 @@ pub fn point_at_mirror(want: u32, ep: u32) {
         return;
     }
     let t0 = std::time::Instant::now();
-    let first_of = |at: u64| (at - PT_BASE) >> PT_PAGE_SHIFT;
+    let first_of = |at: u64| rel(at) >> PT_PAGE_SHIFT;
     // (Chunks whose pages changed, with their bits: looked up without the locks, which the takes
     // would hold for long.)
     let mut news = Vec::new();
-    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known((a - PT_BASE) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
+    let (takes, pages, holds) = super::fe2::mirror_pages(want, ep, |a| known(rel(a) >> PT_PAGE_SHIFT), |at, changes, host| super::fe2::seen_view(SEEN[super::fe2::chunk_no(at)].load(Ordering::Acquire), changes, host), |at, seen, bits| news.push((first_of(at), seen, *bits)));
     let checked = t0.elapsed();
     if !news.is_empty() {
         flag_pages(&news);
@@ -1180,8 +1181,8 @@ pub fn hand_out_mirror(va: u64) -> Result<(), String> {
 /// (a synchronous copy into host memory).
 pub fn read_entry(guest: u64) -> Option<u64> {
     let t = TABLE.get()?.as_ref()?;
-    let (buf, at, page) = if (PT_BASE..PT_END).contains(&guest) {
-        (t.buf, t.at, (guest - PT_BASE) >> PT_PAGE_SHIFT)
+    let (buf, at, page) = if rel_of(guest).is_some() {
+        (t.buf, t.at, rel(guest) >> PT_PAGE_SHIFT)
     } else {
         let l = LEAVES.lock();
         let Some(&leaf) = l.of.get(&(guest >> PT_DIR_SHIFT)) else { return (guest < PT_SPACE).then_some(0) };
@@ -1235,10 +1236,10 @@ pub fn written_entry(guest: u64) -> Option<u64> {
 
 /// Entry `guest` of `entries` (the CPU's copy of the span's entries).
 fn entry_of(entries: &[u64], guest: u64) -> Option<u64> {
-    if !(PT_BASE..PT_END).contains(&guest) {
+    if rel_of(guest).is_none() {
         return None;
     }
-    entries.get(((guest - PT_BASE) >> PT_PAGE_SHIFT) as usize).copied()
+    entries.get((rel(guest) >> PT_PAGE_SHIFT) as usize).copied()
 }
 
 /// Whether one of `runs` gives entry `at` of buffer `buf` (`Run::buf`) an address.
@@ -1424,7 +1425,7 @@ mod tests {
         let a = PT_END + 5 * block - PAGE;
         assert_eq!(blocks(a, 3 * PAGE), [(a >> PT_DIR_SHIFT, LEAF - 1, 1, a), ((a >> PT_DIR_SHIFT) + 1, 0, 2, a + PAGE)]);
         // Over both ends of the span: only the pages outside it.
-        let over = blocks(PT_BASE - PAGE, PT_END - PT_BASE + 2 * PAGE);
+        let over = blocks(PT_BASE - PAGE, REL_END + 2 * PAGE);
         assert_eq!(over.iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_BASE - PAGE), (1, PT_END)]);
         // Part of a page is that page; nothing for block 0 or past the directory.
         assert_eq!(blocks(PT_END + 12, 8).iter().map(|x| (x.2, x.3)).collect::<Vec<_>>(), [(1, PT_END)]);

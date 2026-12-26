@@ -23,13 +23,14 @@
 //! (diagnosis): pages left out are read and their non-zero dwords counted (status line): a
 //! writer that left a bit set.
 
+use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds, rel_meets, rel_of};
 use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: u64 = 4096;
-const PAGES: u64 = (MIRROR_END - MIRROR_BASE) / PAGE;
+const PAGES: u64 = REL_END / PAGE;
 /// The bitmap's 32-bit words (a bit per page).
 const WORDS: u64 = PAGES / 32;
 const BITMAP_BYTES: u64 = WORDS * 4;
@@ -137,7 +138,7 @@ fn rt_owner() -> Option<u8> {
 /// A zero fill of [base, base + len) whose guest stores may be left out where known zero: front
 /// end 2's span, the render-target pool's memory (every MiB), at most 1 GiB.
 pub fn eligible(base: u64, len: u64) -> bool {
-    if len == 0 || len > 1 << 30 || base < MIRROR_BASE || base + len > MIRROR_END || !super::fe2::on() {
+    if len == 0 || len > 1 << 30 || !rel_holds(base, base + len) || !super::fe2::on() {
         return false;
     }
     let Some(rt) = rt_owner() else { return false };
@@ -165,7 +166,7 @@ fn rt_touched(lo: u64, hi: u64) -> bool {
 }
 
 fn page_of(a: u64) -> u64 {
-    (a - MIRROR_BASE) / PAGE
+    rel(a) / PAGE
 }
 
 fn tracked(w0: u64, w1: u64) -> bool {
@@ -197,10 +198,10 @@ pub fn clears(base: u64, len: u64) -> bool {
 
 fn clear_if(cmd: Option<hal::CmdBuffer>, base: u64, len: u64) -> bool {
     let Some(z) = get() else { return false };
-    if len == 0 || base >= MIRROR_END || base.saturating_add(len) <= MIRROR_BASE {
+    if len == 0 || !rel_meets(base, base.saturating_add(len)) {
         return false;
     }
-    let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
+    let (lo, hi) = rel_clip(base, base.saturating_add(len));
     let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
     // (Tracked words, and the render-target pool's memory: a writer recorded beside the first
     // zero store of a word, before it marked the word tracked, still clears in GPU order.)
@@ -222,7 +223,7 @@ pub fn cpu_written(pages: &[u64]) {
     }
     let d = dirty();
     for &a in pages {
-        if (MIRROR_BASE..MIRROR_END).contains(&a) {
+        if rel_of(a).is_some() {
             let p = page_of(a);
             if TRACKED[(p / 32 / 64) as usize].load(Ordering::Relaxed) & (1 << (p / 32 % 64)) != 0 {
                 d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
@@ -234,10 +235,10 @@ pub fn cpu_written(pages: &[u64]) {
 /// Guest [base, base + len)'s mapping changed (`fe2::hash_clear_range`): its pages' bits
 /// cleared before the next zero store over them.
 pub fn cpu_dirty_range(base: u64, len: u64) {
-    if len == 0 || get().is_none() || base >= MIRROR_END || base.saturating_add(len) <= MIRROR_BASE {
+    if len == 0 || get().is_none() || !rel_meets(base, base.saturating_add(len)) {
         return;
     }
-    let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
+    let (lo, hi) = rel_clip(base, base.saturating_add(len));
     let d = dirty();
     // (Words no zero store tracks hold no set bit: skipped.)
     let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
@@ -271,7 +272,7 @@ pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Optio
     // CPU writes: pages written since their last take (a query that resets nothing) and pages
     // takes found written since the last store here (`DIRTY`).
     let mut written = Vec::new();
-    crate::mem::written_pages(p0 * PAGE + MIRROR_BASE, p1 * PAGE + MIRROR_BASE, &mut written)?;
+    crate::mem::written_pages(guest(p0 * PAGE), guest(p1 * PAGE), &mut written)?;
     STATS[4].fetch_add(written.len() as u64, Ordering::Relaxed);
     let d = dirty();
     let mut clear_runs: Vec<(u64, u64)> = Vec::new();

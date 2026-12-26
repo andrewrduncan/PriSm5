@@ -25,6 +25,7 @@
 //! read 2 billion times through unmapped pages in six minutes, one page a flip being imported
 //! after the fact, and culled every mesh: 2026-12-18.)
 
+use rdna::translate::{guest, rel, REL_END, rel_holds};
 use rdna::translate::{PT_BASE, PT_END, PT_PAGE_SHIFT, PT_SPACE};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -56,7 +57,7 @@ static IMPORTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static BITS: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 
 fn bits() -> &'static [AtomicU64] {
-    BITS.get_or_init(|| (0..((PT_END - PT_BASE) >> PT_PAGE_SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    BITS.get_or_init(|| (0..(REL_END >> PT_PAGE_SHIFT).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
 }
 
 /// Table pages [first, first+n) are mapped by the pool (`set`) or left the table.
@@ -79,11 +80,11 @@ pub(super) fn note(first: u64, n: u64, set: bool) {
 
 /// The end of the run of mapped table pages from guest `a`'s on, at most `hi` (`a`: none).
 fn run_end(a: u64, hi: u64) -> u64 {
-    if a < PT_BASE || hi > PT_END || a >= hi {
+    if !rel_holds(a, hi) || a >= hi {
         return a;
     }
     let b = bits();
-    let (mut p, end) = ((a - PT_BASE) >> PT_PAGE_SHIFT, (hi - PT_BASE).div_ceil(PAGE));
+    let (mut p, end) = (rel(a) >> PT_PAGE_SHIFT, rel(hi).div_ceil(PAGE));
     while p < end {
         let left = 64 - p % 64;
         let ones = (!(b[(p / 64) as usize].load(Ordering::Acquire) >> (p % 64))).trailing_zeros() as u64;
@@ -92,7 +93,7 @@ fn run_end(a: u64, hi: u64) -> u64 {
             break;
         }
     }
-    (PT_BASE + (p.min(end) << PT_PAGE_SHIFT)).clamp(a, hi)
+    guest(p.min(end) << PT_PAGE_SHIFT).clamp(a, hi)
 }
 
 /// Whether the table leads to guest [a, hi) already or does after its mappings are looked up:
@@ -238,7 +239,7 @@ pub(crate) fn unmapped(a: u64, e: u64) {
 
 /// Whether any of guest [a, e) is outside the table's span.
 fn outside(a: u64, e: u64) -> bool {
-    a < PT_BASE || e > PT_END
+    !rel_holds(a, e)
 }
 
 /// Ranges whose chunks the helper is to import and point the table at.
@@ -500,7 +501,7 @@ mod tests {
     #[test]
     fn runs_follow_the_bits() {
         unsafe { std::env::set_var("DS_IMPORT_ONCE", "1") };
-        let at = PT_BASE + 100 * PAGE;
+        let at = guest(100 * PAGE);
         assert_eq!(run_end(at, at + 300 * PAGE), at);
         note(100, 200, true);
         assert_eq!(run_end(at, at + 300 * PAGE), at + 200 * PAGE);

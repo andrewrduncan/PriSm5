@@ -852,7 +852,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     // (A page past the guest page table is never read there or in the map:
     // stored as unmapped, counted lost. Front end 3's C6 met one: a page
     // number no store's mark gives.)
-    let c_pages = c(&mut b, ((crate::translate::PT_END - crate::translate::PT_BASE) >> crate::translate::PT_PAGE_SHIFT) as u32);
+    let c_pages = c(&mut b, (crate::translate::REL_END >> crate::translate::PT_PAGE_SHIFT) as u32);
     let page_in = b.u_less_than(bool_, None, page, c_pages)?;
     let page = b.select(u32t, None, page_in, page, c0)?;
     // The page's bit in the zero-known bitmap (push constants 8-9: a bit per

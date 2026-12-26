@@ -12,6 +12,7 @@
 //!
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
+use rdna::translate::{guest, rel, rel_clip, REL_END, rel_meets};
 use crate::gpu::hal;
 use super::cp::{Cp, Space};
 use super::planes::ImageClear;
@@ -4278,7 +4279,7 @@ pub fn pt_audit() -> String {
 /// One scan (`pt_audit`); its mismatches (guest page, kind) go to `bad`.
 fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> String {
     let Some((tbuf, table_at)) = super::pagetable::buffer() else { return "no guest page table".into() };
-    let entries = (rdna::translate::PT_END - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT;
+    let entries = REL_END >> rdna::translate::PT_PAGE_SHIFT;
     let bytes = entries * 8;
     let (hb, hmem, hptr) = match hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST) {
         Ok(x) => x,
@@ -4308,10 +4309,10 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             let (mut pooled, mut pool_other, mut pool_unmapped) = (0u64, 0u64, 0u64);
             let (mut missing, mut missing_first) = (0u64, Vec::new());
             for s in spans_read().iter().filter(|s| s.valid) {
-                let (lo, hi) = (s.start.max(rdna::translate::PT_BASE), s.end.min(rdna::translate::PT_END));
+                let (lo, hi) = rel_clip(s.start, s.end);
                 let mut p = lo;
                 while p < hi {
-                    if t[((p - rdna::translate::PT_BASE) >> rdna::translate::PT_PAGE_SHIFT) as usize] == 0 {
+                    if t[(rel(p) >> rdna::translate::PT_PAGE_SHIFT) as usize] == 0 {
                         missing += 1;
                         bad.insert((p, "missing"));
                         if missing_first.len() < 4 {
@@ -4328,7 +4329,7 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
                     continue;
                 }
                 n += 1;
-                let guest = rdna::translate::PT_BASE + ((i as u64) << rdna::translate::PT_PAGE_SHIFT);
+                let guest = guest((i as u64) << rdna::translate::PT_PAGE_SHIFT);
                 let k = wins.partition_point(|w| w.0 <= e);
                 match k.checked_sub(1).map(|j| wins[j]).filter(|w| e < w.1) {
                     None if super::dmempool::phys_of(e).is_some() => {
@@ -4415,7 +4416,7 @@ fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     // Mirror mode: memory of the mirror's span is never imported (its pages
     // may be GPU-owned, no-access, which the driver cannot pin; an import
     // would make them host class for good): the caller's other path runs.
-    if found.is_none() && super::resident::mirror_mode() && base < super::resident::MIRROR_END && end > super::resident::MIRROR_BASE && !super::resident::all_host(base, size) {
+    if found.is_none() && super::resident::mirror_mode() && rel_meets(base, end) && !super::resident::all_host(base, size) {
         let mut g = MM_IMPORT_REFUSED.lock();
         *g.get_or_insert_with(HashMap::new).entry((site.file(), site.line())).or_default() += 1;
         return None;
@@ -12557,8 +12558,8 @@ impl SpanMarks {
 }
 
 /// The guest span's 64 KiB pages and 4 MiB blocks (`SpanMarks`).
-const SPAN_PAGES: usize = ((super::resident::MIRROR_END - super::resident::MIRROR_BASE) >> PAGE_SHIFT) as usize;
-const SPAN_BLOCKS: usize = ((super::resident::MIRROR_END - super::resident::MIRROR_BASE) >> COARSE_SHIFT) as usize;
+const SPAN_PAGES: usize = (REL_END >> PAGE_SHIFT) as usize;
+const SPAN_BLOCKS: usize = (REL_END >> COARSE_SHIFT) as usize;
 
 /// A page's (`PAGE_SHIFT`) or block's (`COARSE_SHIFT`) index inside the
 /// guest span.
@@ -24145,7 +24146,7 @@ impl Exec {
                 let mut at = 0u64;
                 while at < n_all {
                     let n = (n_all - at).min(PART);
-                    let first = (a - res::MIRROR_BASE) / res::PAGE + at;
+                    let first = rel(a) / res::PAGE + at;
                     push([n as u32, cap, first as u32, 0]);
                     hal::Cmd::raw(cmd).dispatch(n as u32, 1, 1);
                     at += n;

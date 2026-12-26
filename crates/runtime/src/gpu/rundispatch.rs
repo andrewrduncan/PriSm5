@@ -878,7 +878,7 @@ mod tests {
                     (b, bytes((0..SIDE * SIDE).map(|i| texel(1, i)).collect())),
                 ],
                 computes_addresses: true,
-                from: Some(rdna::translate::PT_BASE + (1 << 30)),
+                from: Some(rdna::translate::guest(1 << 30)),
             };
             let placed = d.place().unwrap();
             // SAFETY: each buffer placed above, dwords inside it.
@@ -951,7 +951,7 @@ mod tests {
             user,
             buffers,
             computes_addresses: true,
-            from: Some(rdna::translate::PT_BASE + (1 << 30)),
+            from: Some(rdna::translate::guest(1 << 30)),
         };
         let code = vec![
             0xE030_0000, 0x8001_0200, // buffer_load_dword v2, s[4:7]
@@ -1020,7 +1020,7 @@ mod tests {
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on() && rdna::translate::block_packed(), "front end 2 with the small block");
         const AT: u64 = 0x1_0000;
-        for from in [rdna::translate::PT_BASE + (1 << 30), 0x10_0000_0000] {
+        for from in [rdna::translate::guest(1 << 30), 0x10_0000_0000] {
             let d = super::Dispatch {
                 wave64: false,
                 rsrc1: super::RSRC1_TITLE,

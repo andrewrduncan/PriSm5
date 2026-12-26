@@ -53,6 +53,7 @@
 //! here would. Pages another armed through the host (front end 2) are
 //! joined, not taken for read-only to the guest (`host_mark`).
 
+use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds, rel_meets};
 use crate::gpu::hal;
 #[cfg(gpu_vulkan)]
 use crate::gpu::vk::FreeTracked as _;
@@ -72,16 +73,12 @@ const CHUNK_PAGES: usize = 1 << (CHUNK_SHIFT - 12);
 /// (fixed direct mappings such as 0x4_0000_0000 and 0x5_0000_0000 hold GPU
 /// buffers too, which outside the span were copied in at every batch start).
 /// It is sparse, so only the pages bound cost memory.
-#[cfg(not(target_os = "macos"))]
-pub const MIRROR_BASE: u64 = 0x3_0000_0000;
-#[cfg(not(target_os = "macos"))]
-pub const MIRROR_END: u64 = 0x18_0000_0000;
+/// The same span as the translator's page table ([`rdna::translate::PT_BASE`], whose `rel`
+/// helpers the guest/offset conversions go through): 0x3_0000_0000..0x18_0000_0000.
 /// (On macOS the guest's mappings land from 0x70_0000_0000: the lower range is the host's there;
 /// the direct mappings seen at the Outpost lie in [0x70_0030_0000, 0x74_99a0_0000).)
-#[cfg(target_os = "macos")]
-pub const MIRROR_BASE: u64 = 0x70_0000_0000;
-#[cfg(target_os = "macos")]
-pub const MIRROR_END: u64 = 0x78_0000_0000;
+pub const MIRROR_BASE: u64 = rdna::translate::PT_BASE;
+pub const MIRROR_END: u64 = rdna::translate::PT_END;
 /// Bytes of the device memory blocks the mirror's pages are bound from. A block goes back to the
 /// card only once none of its pages is bound: the smaller, the less memory lies in blocks that a
 /// few pages keep (`FreePages::empty_in_parts` counts it), for more allocations.
@@ -334,7 +331,7 @@ fn tracked_parts(lo: u64, hi: u64) -> Vec<(u64, u64)> {
         return vec![(lo, hi)];
     }
     if enabled() {
-        let (a, e) = (lo.max(MIRROR_BASE), hi.min(MIRROR_END));
+        let (a, e) = rel_clip(lo, hi);
         return if a < e { vec![(a, e)] } else { Vec::new() };
     }
     let mut out: Vec<(u64, u64)> = Vec::new();
@@ -1495,7 +1492,7 @@ pub fn gpu_wrote(writes: &super::ranges::Ranges) {
     }
     let mut stale = 0;
     for (a, n) in writes.iter() {
-        let (lo, hi) = ((a & !(PAGE - 1)).max(MIRROR_BASE), a.saturating_add(n).next_multiple_of(PAGE).min(MIRROR_END));
+        let (lo, hi) = rel_clip(a & !(PAGE - 1), a.saturating_add(n).next_multiple_of(PAGE));
         let mut p = lo;
         while p < hi {
             match chunk(p, false) {
@@ -1754,14 +1751,14 @@ pub fn mirror() -> Option<(hal::Buffer, u64)> {
 /// Whether the mirror holds guest address `a` (`rdna::translate::mirror_offset`).
 #[inline]
 pub fn holds(a: u64) -> bool {
-    rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE)).is_some()
+    rdna::translate::mirror_offset(rel(a)).is_some()
 }
 
 /// Whether it holds guest [base, base+size), in one piece.
 #[inline]
 pub fn holds_range(base: u64, size: u64) -> bool {
     let end = base.saturating_add(size);
-    base >= MIRROR_BASE && end <= MIRROR_END && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
+    rel_holds(base, end) && (!rdna::translate::block_packed() || size == 0 || matches!((off_of(base), off_of(end - 1)), (Some(a), Some(b)) if b - a == size - 1))
 }
 
 /// Whether the mirror holds guest [base, base+size) in one piece, in the span or in slots (slots
@@ -1780,7 +1777,7 @@ pub fn placed_live(base: u64, size: u64) -> bool {
 
 #[inline]
 fn off_of(a: u64) -> Option<u64> {
-    rdna::translate::mirror_offset(a.wrapping_sub(MIRROR_BASE))
+    rdna::translate::mirror_offset(rel(a))
 }
 
 /// The place in the mirror's buffer of guest address `a`, None where it holds none (chunk table,
@@ -2032,7 +2029,7 @@ pub fn slot_range(base: u64, size: u64) -> bool {
     }
     let end = base.saturating_add(size);
     let (c0, c1) = ((base >> SLOT_SHIFT) as usize, ((end - 1) >> SLOT_SHIFT) as usize);
-    if c1 >= GUEST_CHUNKS || holds(base) || holds(end - 1) || base < MIRROR_END && end > MIRROR_BASE {
+    if c1 >= GUEST_CHUNKS || holds(base) || holds(end - 1) || rel_meets(base, end) {
         return false;
     }
     if c1 > c0 + 1 {
@@ -2436,7 +2433,7 @@ pub fn held_parts(lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> {
 
 fn held_parts_in(lo: u64, hi: u64, packed: bool) -> impl Iterator<Item = (u64, u64)> {
     let areas: [(u64, u64); 2] = if packed {
-        rdna::translate::MIRROR_AREAS.map(|(at, n)| (MIRROR_BASE + at, MIRROR_BASE + at + n))
+        rdna::translate::MIRROR_AREAS.map(|(at, n)| (guest(at), guest(at) + n))
     } else {
         [(MIRROR_BASE, MIRROR_END), (MIRROR_END, MIRROR_END)]
     };
@@ -2467,7 +2464,7 @@ fn a_range_over_two_slots_is_backed_to_its_end() {
 /// The place where the area holding place `at` ends (in places).
 fn area_end(at: u64, packed: bool) -> u64 {
     let first = rdna::translate::MIRROR_AREAS[0].1;
-    if packed && at < first { first } else if packed { first + rdna::translate::MIRROR_AREAS[1].1 } else { MIRROR_END - MIRROR_BASE }
+    if packed && at < first { first } else if packed { first + rdna::translate::MIRROR_AREAS[1].1 } else { REL_END }
 }
 
 #[test]
@@ -2517,14 +2514,14 @@ pub fn guest_at(off: u64) -> u64 {
             return g;
         }
     }
-    MIRROR_BASE + rdna::translate::mirror_rel(off)
+    guest(rdna::translate::mirror_rel(off))
 }
 
 /// The word of the written-bit map for the dwords at place `off` of the mirror's buffer. The map goes
 /// by guest pages, as the write-back reads it: in the small block a place is not its guest offset.
 #[inline]
 pub fn mark_word(off: u64) -> u32 {
-    ((guest_at(off) - MIRROR_BASE) / 128) as u32
+    (rel(guest_at(off)) / 128) as u32
 }
 
 /// The end of the last guest address the mirror holds.
@@ -3456,7 +3453,7 @@ fn bind_pages_now(m: &Mirror, binds: &[vk::SparseMemoryBind], maps: &[(hal::Buff
 /// the place's guest page. None: a slot's place (chunk table step 3): slots are only read, and
 /// their guest pages lie outside what the maps cover.
 fn mark_page_of(at: u64, map_page: u64, span_end: u64) -> Option<u64> {
-    (at < span_end).then(|| (guest_at(at) - MIRROR_BASE) / 32 / map_page)
+    (at < span_end).then(|| rel(guest_at(at)) / 32 / map_page)
 }
 
 #[cfg(gpu_vulkan)] // (`super::block`: Vulkan only.)
@@ -3683,7 +3680,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
         return Err("no device-local memory type for the mirror".into());
     };
     // (By place: the span's, and the slots' behind the block.)
-    let pages = ((MIRROR_END - MIRROR_BASE).max(size) / req.alignment) as usize;
+    let pages = (REL_END.max(size) / req.alignment) as usize;
     // (Its device address too, when buffers have them: device faults name device addresses,
     // `vk::describe_address`.)
     let va = if c.device_addresses { hal::buffer_address(buf) } else { 0 };
@@ -3743,7 +3740,7 @@ fn back_tail(m: &Mirror, va: u64, note: &dyn Fn(&str)) -> Result<(), String> {
 /// placement heaps of BLOCK bytes (`alloc_block_now`).
 #[cfg(gpu_metal)]
 fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
-    let size = MIRROR_END - MIRROR_BASE;
+    let size = REL_END;
     let page = hal::metal::backend::SPARSE_PAGE;
     let buf = hal::metal::backend::sparse_buffer(size)?;
     let pages = (size / page) as usize;
@@ -3857,7 +3854,7 @@ pub fn back_ahead_for(base: u64, len: u64) {
 
 fn back_ahead_for_any(base: u64, len: u64) {
     let Some(m) = MIRROR.get() else { return };
-    let (lo, hi) = (base.max(MIRROR_BASE), base.saturating_add(len).min(MIRROR_END));
+    let (lo, hi) = rel_clip(base, base.saturating_add(len));
     if lo >= hi {
         return;
     }
@@ -5458,7 +5455,7 @@ pub fn apply_masks_copy(out: *const u32, cap: u32) -> u32 {
     let _readers = crate::mem::guest_readers();
     let _arming = arm_read(false);
     for &(ra, rk) in &runs {
-        let a = MIRROR_BASE + order[ra].0 as u64 * PAGE;
+        let a = guest(order[ra].0 as u64 * PAGE);
         let e = a + rk as u64 * PAGE;
         // Mapped still, and how the guest mapped it.
         let guest_prot = {
@@ -5639,7 +5636,7 @@ pub fn own_begin(ranges: &[(u64, u64)]) -> Option<std::sync::Arc<Owned>> {
     let _arming = arm_read(false);
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for &(a, e) in ranges {
-        let (lo, hi) = ((a & !(PAGE - 1)).max(MIRROR_BASE), e.next_multiple_of(PAGE).min(MIRROR_END));
+        let (lo, hi) = rel_clip(a & !(PAGE - 1), e.next_multiple_of(PAGE));
         let mut p = lo;
         while p < hi {
             let Some(c) = chunk(p, true) else {
@@ -5820,7 +5817,7 @@ pub fn apply_masks(out: *const u32, cap: u32) -> u32 {
     // (pages owned since the batch's submission already are: `own_begin`).
     let mut fresh: Vec<u64> = Vec::new();
     for &(page, k) in &order {
-        let p = MIRROR_BASE + page as u64 * PAGE;
+        let p = guest(page as u64 * PAGE);
         let Some(c) = chunk(p, false) else { continue };
         let i = idx(p);
         if seq != 0 && c.rseq[i].load(Ordering::Acquire) > seq {
@@ -6024,7 +6021,7 @@ fn note_shared(order: &[(u32, usize)]) {
         return;
     }
     for &(page, _) in order {
-        let p = MIRROR_BASE + page as u64 * PAGE;
+        let p = guest(page as u64 * PAGE);
         let Some(c) = chunk(p, false) else { continue };
         let s = c.pages[idx(p)].load(Ordering::Acquire);
         if s & ST_VALID == 0 || s & ST_VOLATILE != 0 {
@@ -6223,7 +6220,7 @@ pub fn release_range(base: u64, len: u64) {
     if !mirror_mode() || len == 0 {
         return;
     }
-    let (lo, hi) = ((base & !(PAGE - 1)).max(MIRROR_BASE), base.saturating_add(len).next_multiple_of(PAGE).min(MIRROR_END));
+    let (lo, hi) = rel_clip(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
     let mut p = lo;
     while p < hi {
         let Some(c) = chunk(p, false) else {
@@ -6295,7 +6292,7 @@ pub fn host_for_cp(a: u64, n: u64) -> bool {
         return false;
     }
     let (lo, hi) = (a & !(PAGE - 1), (a + n).next_multiple_of(PAGE));
-    if lo < MIRROR_BASE || hi > MIRROR_END {
+    if !rel_holds(lo, hi) {
         return false;
     }
     CP_HOSTED[0].fetch_add(1, Ordering::Relaxed);
@@ -6340,10 +6337,10 @@ static CP_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collec
 
 /// A CP write the CPU performed changed [a, a+n).
 pub fn cp_wrote(a: u64, n: u64) {
-    if n == 0 || a >= MIRROR_END || a + n <= MIRROR_BASE {
+    if n == 0 || !rel_meets(a, a + n) {
         return;
     }
-    let (lo, hi) = ((a & !(PAGE - 1)).max(MIRROR_BASE), (a + n).next_multiple_of(PAGE).min(MIRROR_END));
+    let (lo, hi) = rel_clip(a & !(PAGE - 1), (a + n).next_multiple_of(PAGE));
     let mut g = CP_PAGES.lock();
     let mut p = lo;
     while p < hi {
@@ -6625,7 +6622,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
     // (`backed` by place, the map by guest page: `claim_mark_page`.)
     for p in 0..rdna::translate::block_zero() / m.page {
         if m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0 {
-            let k = (guest_at(p * m.page) - MIRROR_BASE) / 32 / page;
+            let k = rel(guest_at(p * m.page)) / 32 / page;
             if !list.contains(&k) {
                 list.push(k);
             }

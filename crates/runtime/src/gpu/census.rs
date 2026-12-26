@@ -7,6 +7,7 @@
 //! processors also write (which keep needing imports until written data
 //! moves into the mirror too).
 
+use rdna::translate::REL_END;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The census runs (`DS_CENSUS=1` with `DS_PROFILE_GPU=1`): its notes (page
@@ -29,7 +30,7 @@ const NAMES: [&str; KINDS] = ["read-only", "read-only unsized", "written", "CP w
 
 const SHIFT: u32 = 26;
 const BASE: u64 = super::resident::MIRROR_BASE;
-const WINDOWS: usize = ((super::resident::MIRROR_END - super::resident::MIRROR_BASE) >> SHIFT) as usize;
+const WINDOWS: usize = (REL_END >> SHIFT) as usize;
 
 static FLAGS: [AtomicU32; WINDOWS] = [const { AtomicU32::new(0) }; WINDOWS];
 /// Uses per window and kind.
