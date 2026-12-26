@@ -63,12 +63,13 @@ pub fn one_lane(words: &[u32]) -> Result<Option<Vec<u32>>, String> {
     Ok(Some(b.module().assemble()))
 }
 
-/// Bytes of the outputs a vertex that mesh stage `m` declares, times its vertices, as Metal
-/// counts them: 16 for the position and for each location, the distances' floats.
-fn vertex_bytes(m: &dr::Module) -> u32 {
-    let vertices = m.execution_modes.iter().find(|i| i.operands.get(1) == Some(&Operand::ExecutionMode(ExecutionMode::OutputVertices))).map_or(0, |i| i.operands[2].unwrap_literal_bit32());
+/// Bytes of the outputs mesh stage `m` declares, as Metal counts them: 16 for each vertex's
+/// position and for each location, a vertex's or a primitive's.
+fn output_bytes(m: &dr::Module) -> u32 {
+    let most = |mode: ExecutionMode| m.execution_modes.iter().find(|i| i.operands.get(1) == Some(&Operand::ExecutionMode(mode))).map_or(0, |i| i.operands[2].unwrap_literal_bit32());
     let per_prim: HashSet<u32> = m.annotations.iter().filter(|a| a.class.opcode == Op::Decorate && a.operands[1] == Operand::Decoration(Decoration::PerPrimitiveEXT)).map(|a| a.operands[0].unwrap_id_ref()).collect();
-    vertices * 16 * (1 + locations(m, StorageClass::Output).values().filter(|v| !per_prim.contains(v)).count() as u32)
+    let (of_prims, of_vertices): (Vec<u32>, Vec<u32>) = locations(m, StorageClass::Output).into_values().partition(|v| per_prim.contains(v));
+    16 * (most(ExecutionMode::OutputVertices) * (1 + of_vertices.len() as u32) + most(ExecutionMode::OutputPrimitivesEXT) * of_prims.len() as u32)
 }
 
 /// The variables of `class` by location.
@@ -104,14 +105,30 @@ fn uses(m: &dr::Module, id: u32) -> Vec<&dr::Instruction> {
     m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.operands.contains(&Operand::IdRef(id))).collect()
 }
 
+/// The value of 32-bit constant `id`.
+fn constant(m: &dr::Module, id: u32) -> Option<u32> {
+    m.types_global_values.iter().find(|i| i.result_id == Some(id) && i.class.opcode == Op::Constant).and_then(|i| match i.operands[0] {
+        Operand::LiteralBit32(v) => Some(v),
+        _ => None,
+    })
+}
+
 /// How many of the leading components of its input `var` pixel stage `m` reads (4 where that is
 /// not plain to see).
 fn components_read(m: &dr::Module, var: u32) -> u32 {
-    if !pointee(m, var).is_some_and(|t| is_v4float(m, t)) || [Decoration::PerPrimitiveEXT, Decoration::PerVertexKHR, Decoration::Component].iter().any(|&d| decorated(m, var, d)) {
+    if !pointee(m, var).is_some_and(|t| is_v4float(m, t)) || [Decoration::PerVertexKHR, Decoration::Component].iter().any(|&d| decorated(m, var, d)) {
         return 4;
     }
     let mut n = 1;
     for load in uses(m, var) {
+        // (One component's pointer.)
+        if load.class.opcode == Op::AccessChain {
+            match (&load.operands[1..], load.operands.get(1).and_then(|i| constant(m, i.unwrap_id_ref()))) {
+                ([_], Some(c)) if c < 4 && uses(m, load.result_id.unwrap()).iter().all(|u| u.class.opcode == Op::Load) => n = n.max(c + 1),
+                _ => return 4,
+            }
+            continue;
+        }
         let (Op::Load, Some(v)) = (load.class.opcode, load.result_id) else { return 4 };
         for u in uses(m, v) {
             match (u.class.opcode, &u.operands[..]) {
@@ -128,7 +145,7 @@ fn stored_whole(m: &dr::Module, var: u32) -> bool {
     let array = pointee(m, var).filter(|t| t.class.opcode == Op::TypeArray);
     let elem = array.and_then(|a| m.types_global_values.iter().find(|i| i.result_id == Some(a.operands[0].unwrap_id_ref())));
     elem.is_some_and(|t| is_v4float(m, t))
-        && ![Decoration::PerPrimitiveEXT, Decoration::Component].iter().any(|&d| decorated(m, var, d))
+        && !decorated(m, var, Decoration::Component)
         && uses(m, var).iter().all(|c| {
             c.class.opcode == Op::AccessChain
                 && c.operands.len() == 2
@@ -137,12 +154,13 @@ fn stored_whole(m: &dr::Module, var: u32) -> bool {
 }
 
 /// Mesh stage `mesh` and its pixel stage `ps` without the trailing components of their locations
-/// the pixel stage never reads, where the mesh's vertices would take more than `most` bytes.
+/// the pixel stage never reads, where the mesh's outputs would take more than `most` bytes (one component
+/// stays of a location it never reads).
 /// None where they fit, or nothing can go. The pixel stage reads the same values.
 pub fn narrow(mesh: &[u32], ps: &[u32], most: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>, String> {
     let load = |w: &[u32]| dr::load_words(w).map_err(|e| format!("narrow: {e}"));
     let mm = load(mesh)?;
-    if vertex_bytes(&mm) <= most {
+    if output_bytes(&mm) <= most {
         return Ok(None);
     }
     let pm = load(ps)?;
@@ -197,7 +215,20 @@ pub fn narrow(mesh: &[u32], ps: &[u32], most: u32) -> Result<Option<(Vec<u32>, V
         let ty = if n == 1 { f32t } else { b.type_vector(f32t, n) };
         let p = b.type_pointer(None, StorageClass::Input, ty);
         retype(&mut b, var, p);
+        if n == 1 {
+            // (No components to point at: the variable itself.)
+            let chains: HashSet<u32> = uses(b.module_ref(), var).iter().filter(|i| i.class.opcode == Op::AccessChain).filter_map(|i| i.result_id).collect();
+            for bl in b.module_mut().functions.iter_mut().flat_map(|f| f.blocks.iter_mut()) {
+                bl.instructions.retain(|i| !i.result_id.is_some_and(|r| chains.contains(&r)));
+                for i in bl.instructions.iter_mut().filter(|i| i.class.opcode == Op::Load && chains.contains(&i.operands[0].unwrap_id_ref())) {
+                    i.operands[0] = Operand::IdRef(var);
+                }
+            }
+        }
         edit(&mut b, |i, id| {
+            if i.result_type != Some(v4) {
+                return Edit::None;
+            }
             if i.class.opcode != Op::Load || i.operands[0] != Operand::IdRef(var) {
                 return Edit::None;
             }
@@ -300,8 +331,8 @@ mod tests {
     }
 
     /// A mesh stage of `locs` whole locations, and a pixel stage reading component `c` of
-    /// location `l` for each (l, c).
-    fn pair(locs: u32, reads: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+    /// location `l` for each (l, c), by its own pointer or from the whole value.
+    fn pair(locs: u32, reads: &[(u32, u32)], by_pointer: bool) -> (Vec<u32>, Vec<u32>) {
         let mut b = Builder::new();
         start(&mut b);
         let (void, u, f) = (b.type_void(), b.type_int(32, 0), b.type_float(32, None));
@@ -335,6 +366,9 @@ mod tests {
         let (void, f) = (b.type_void(), b.type_float(32, None));
         let v4 = b.type_vector(f, 4);
         let p = b.type_pointer(None, StorageClass::Input, v4);
+        let pf = b.type_pointer(None, StorageClass::Input, f);
+        let u = b.type_int(32, 0);
+        let k = [0, 1, 2, 3].map(|c| b.constant_bit32(u, c));
         let mut at: HashMap<u32, u32> = HashMap::new();
         for &(l, _) in reads {
             if !at.contains_key(&l) {
@@ -347,6 +381,11 @@ mod tests {
         let main = b.begin_function(void, None, FunctionControl::NONE, ft).unwrap();
         b.begin_block(None).unwrap();
         for (l, c) in reads {
+            if by_pointer {
+                let p = b.access_chain(pf, None, at[l], [k[*c as usize]]).unwrap();
+                b.load(f, None, p, None, []).unwrap();
+                continue;
+            }
             let v = b.load(v4, None, at[l], None, []).unwrap();
             b.composite_extract(f, None, v, [*c]).unwrap();
         }
@@ -370,15 +409,19 @@ mod tests {
     /// the limit is not touched.
     #[test]
     fn locations_keep_the_components_read() {
-        let (mesh, ps) = pair(8, &[(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (4, 2)]);
-        assert!(narrow(&mesh, &ps, 256 * 16 * 9).unwrap().is_none());
-        let (mesh, ps) = narrow(&mesh, &ps, 32768).unwrap().expect("narrowed");
-        let (mesh, ps) = (dr::load_words(mesh).unwrap(), dr::load_words(ps).unwrap());
-        for (l, n) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 3)] {
-            assert_eq!((width(&mesh, StorageClass::Output, l), width(&ps, StorageClass::Input, l)), (n, n), "location {l}");
+        for by_pointer in [false, true] {
+            let (mesh, ps) = pair(8, &[(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (4, 2)], by_pointer);
+            assert!(narrow(&mesh, &ps, 256 * 16 * 9).unwrap().is_none());
+            let (mesh, ps) = narrow(&mesh, &ps, 32768).unwrap().expect("narrowed");
+            let (mesh, ps) = (dr::load_words(mesh).unwrap(), dr::load_words(ps).unwrap());
+            for (l, n) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 3)] {
+                assert_eq!((width(&mesh, StorageClass::Output, l), width(&ps, StorageClass::Input, l)), (n, n), "location {l}");
+            }
+            // (Not an input of the pixel stage: as it was.)
+            assert_eq!(width(&mesh, StorageClass::Output, 7), 4);
+            assert_eq!(count(&ps, Op::CompositeConstruct), if by_pointer { 0 } else { 5 });
+            // (The one component of location 0 has no pointer to a part of it.)
+            assert_eq!(count(&ps, Op::AccessChain), if by_pointer { 5 } else { 0 });
         }
-        // (Not read: as it was.)
-        assert_eq!(width(&mesh, StorageClass::Output, 7), 4);
-        assert_eq!(count(&ps, Op::CompositeConstruct), 5);
     }
 }

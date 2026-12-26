@@ -9271,8 +9271,8 @@ impl Cp {
                         let slot = self.instance_offset_loc();
                         let mut refused = if (locations.base_vertex, locations.start_instance) != (0, 0) {
                             1
-                        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) {
-                            // (Triangle subgroups are assembled from arguments the CPU knows.)
+                        } else if super::shaders::culls_primitives(super::shaders::ngg_addr(self)) && super::shaders::draws_fused(self) {
+                            // (A joined pair's triangles are assembled from arguments the CPU knows.)
                             6
                         } else if slot != 0 && !self.cpu_args_base_ok(0, slot) {
                             2

@@ -1095,6 +1095,49 @@ fn ngg_indexed_triangles() {
     }
 }
 
+/// `kernels::draw_args` for triangles: the workgroups and the record of a draw whose arguments the
+/// GPU reads are those the core works out from the same arguments (`draw_triangle_subgroups`), and
+/// arguments no draw has make none.
+#[test]
+fn triangle_arguments_on_the_gpu() {
+    use rdna::kernels::{ARGS_PC_WORDS, ARGS_RECORD, ARGS_TRIS, ARGS_TRIS_INDEXED};
+    let layout = M::create_pipeline_layout(None, &[PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 * ARGS_PC_WORDS }]).unwrap();
+    let code = rdna::kernels::draw_args();
+    let pipe = M::create_compute_pipeline(&crate::gpu::hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).unwrap();
+    let mem = host(256);
+    let at = M::buffer_address(mem.buffer);
+    let ix = 0x1_FFFF_FFF0u64;
+    // (arguments, index size, list, triangles a group, indices in the buffer, drawn)
+    for (args, size, list, group, indices, drawn) in [
+        ([100u32, 3, 7, 11, 5], 2u32, true, 21u32, 1000u32, true),
+        ([100, 1, 0, 0, 0], 4, false, 21, 1000, true),
+        ([63, 2, 8, 9, 0], 0, true, 21, 0, true),
+        ([2, 1, 0, 0, 0], 0, false, 21, 0, true),
+        ([0, 1, 0, 0, 0], 2, true, 7, 1000, true),
+        ([100, 1, 901, 0, 0], 2, true, 21, 1000, false),
+        ([3 << 30, 1, 0, 0, 0], 0, true, 21, 0, false),
+    ] {
+        put(&mem, 0, &args);
+        put(&mem, 128, &[ix as u32, (ix >> 32) as u32, 77, 78, 0, 0, 0, 0]);
+        let (dst, rec) = (at + 64, at + 128);
+        let kind = if size == 0 { ARGS_TRIS } else { ARGS_TRIS_INDEXED };
+        let pc: [u32; ARGS_PC_WORDS as usize] = [at as u32, (at >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, size | (list as u32) << 8, rec as u32, (rec >> 32) as u32];
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, pipe);
+            M::push_constants(c, layout, ShaderStages::COMPUTE, 0, &pc.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+            M::dispatch(c, 1, 1, 1);
+        });
+        let got = read::<u32>(&mem);
+        let count = if drawn { args[0] } else { 0 };
+        let tris = if list { count / 3 } else { count.saturating_sub(2) };
+        assert_eq!(got[16..19], [tris.div_ceil(group), if drawn { args[1] } else { 0 }, 1], "{args:?}: workgroups");
+        let from = ix + if size == 0 { 0 } else { args[2] as u64 * size as u64 };
+        let (first, offset, instance) = if size == 0 { (args[2], 0, args[3]) } else { (0, args[3], args[4]) };
+        assert_eq!(got[32..40], [from as u32, (from >> 32) as u32, 77, 78, count, first, offset, instance], "{args:?}: record");
+        const _: () = assert!(ARGS_RECORD * 4 <= 64);
+    }
+}
+
 /// A pass over one depth slice of a 3D texture (a 2D-array view of it, as the core asks): that
 /// slice is cleared, the others are not; a sampled view of that kind is refused, not fatal.
 #[test]

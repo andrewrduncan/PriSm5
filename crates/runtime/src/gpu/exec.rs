@@ -10353,7 +10353,7 @@ fn own_waits_line(flips: u64) -> String {
 
 /// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
 pub fn draw_args_line() -> String {
-    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]))
+    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]))
 }
 
 fn flush_for_line(flips: u64) -> String {
@@ -11763,8 +11763,8 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 
 /// Draw argument records an executor uses in turn (`Exec::args_record`): more than its unfinished batches draw with.
 const ARGS_SLOTS: u64 = 1 << 15;
-/// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
-pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Indirect draws that took their arguments on the GPU: plain, indexed, mesh, culled triangles.
+pub(super) static ARGS_ON_GPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Single indirect draws whose CPU read of their arguments waited for GPU work,
 /// [count, microseconds] by why they did not take them on the GPU: the draw's registers take words
 /// of them (`p(1)`), its vertex shader has an instance offset slot, a capture or argument check, no
@@ -26754,9 +26754,10 @@ impl Exec {
 
     /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
     /// arguments at guest `a`: the buffer, its offset there and its device address.
-    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
+    /// `tris`: for a draw of triangles its index size (| 256: a list) and its record's address.
+    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
-        let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
+        let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
         let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
         let src = if args_in_place() {
             let (buf, start, _) = span(a, bytes).ok_or_else(unmapped)?;
@@ -26777,8 +26778,8 @@ impl Exec {
         self.args_next += 1;
         let dst = va + at;
         let _ = self.open_pre();
-        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, 0]);
-        ARGS_ON_GPU[kind as usize].fetch_add(1, Ordering::Relaxed);
+        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
+        ARGS_ON_GPU[(kind as usize).min(3)].fetch_add(1, Ordering::Relaxed);
         Ok((buf, at, dst))
     }
 

@@ -563,8 +563,9 @@ pub const NGG_IN: u32 = 8;
 pub const NGG_TRI_THREADS: u32 = 64;
 pub const NGG_TRI_PRIMS: u32 = NGG_TRI_THREADS / 3;
 /// Its private inputs: the thread's vertex index, the subgroup's vertices, the instance, the
-/// subgroup's primitives, the thread's primitive's vertex offsets (v0, v1) and id.
-pub const NGG_TRI_IN: u32 = 7;
+/// subgroup's primitives, the thread's primitive's vertex offsets (v0, v1) and id, the draw's
+/// first instance.
+pub const NGG_TRI_IN: u32 = 8;
 /// The draw of such subgroups, dwords at the device address in the first two push words:
 /// [index buffer's address (low, high), flags, primitives a subgroup | vertex offsets' unit << 16,
 /// vertices or indices, first of them, vertex offset, first instance]. Flags: bits 0-1 the index
@@ -1292,7 +1293,7 @@ fn assemble_triangles(b: &mut Builder, umin: impl Fn(&mut Builder, u32, u32) -> 
     let g0 = b.select(u32t, None, whole, export, o01).map_err(er)?;
     let g1 = b.select(u32t, None, whole, k[0], o2).map_err(er)?;
     let id = b.i_add(u32t, None, base, li).map_err(er)?;
-    Ok([vertex, verts, instance, prims, g0, g1, id])
+    Ok([vertex, verts, instance, prims, g0, g1, id, first_instance])
 }
 
 /// Mesh stage `words` of [`ngg_to_mesh`] with the outputs its pixel stage reads (locations

@@ -335,6 +335,15 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let s2 = e(tr.b.bitwise_or(u, None, nv, np))?;
     tr.set_sreg(2, s2)?;
     if let Some([_, v0, v1, prim]) = tri {
+        let inst = match tr.spec.base_instance_sgpr {
+            // (As a vertex stage's: the start instance in its register, the instances from 0.)
+            Some(k) => {
+                let base = word(tr, 7)?;
+                tr.set_sreg(k as u32, base)?;
+                e(tr.b.i_sub(u, None, inst, base))?
+            }
+            None => inst,
+        };
         for (k, v) in [(0, v0), (1, v1), (2, prim), (3, z), (4, z), (6, z), (7, z), (5, first), (8, inst)] {
             tr.set_vreg_raw(k, v)?;
         }
