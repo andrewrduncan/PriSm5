@@ -4590,7 +4590,9 @@ impl Exec {
                 // A stencil feed due for the depth target counts only for a draw that uses its
                 // stencil (DB_DEPTH_CONTROL.STENCIL_ENABLE) or clears it; others leave it due.
                 let stencil_on = uses_stencil(reg(0x28800), reg(0x28000));
+                // (With the switch off nothing takes a feed noted before: it must not count.)
                 let feed_due = stencil_on
+                    && super::super::tune::stencil_feed()
                     && images::STENCIL_DUE_N.load(Ordering::Relaxed) != 0
                     && depth.as_ref().is_some_and(|d| images::with(|im| im.stencil_feed_due(&d.key)));
                 let pending = self.held_hit(&used) || pending || feed_due;
@@ -4610,7 +4612,9 @@ impl Exec {
                     if let Some(d) = depth.as_ref().filter(|d| stencil_on && images::has_stencil(d.key.format)) {
                         if clear_s {
                             // (A stencil clear by this draw comes after the view's write.)
-                            images::with(|im| im.stencil_cleared(&d.key, false));
+                            if images::STENCIL_DUE_N.load(Ordering::Relaxed) != 0 {
+                                images::with(|im| im.stencil_cleared(&d.key, false));
+                            }
                         } else {
                             // DB_Z_INFO.NUM_SAMPLES [3:2]: log2 of the surface's samples.
                             let samples = 1u32 << ((reg(0x28040) >> 2) & 3);
