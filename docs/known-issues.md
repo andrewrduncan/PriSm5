@@ -10,7 +10,7 @@ These are known issues of Demon's Souls, the first title, and of the platforms. 
 - Areas, bosses and the story were reached by the developer's shortcuts in testing. A full playthrough has not been made.
 - Water outside the Nexus can show bands. Some other rare picture faults are known.
 - The sky in the opening cutscene is a little darker than on PS5. Some light shafts look softer too.
-- On an HDR TV the picture can look paler than on a PS5 ([#54](https://github.com/andrewrduncan/PriSm5/issues/54)). The black, peak and full-screen levels can be set under **Settings**.
+- On Linux the picture can look pale on an HDR TV, depending on how the desktop and the TV handle HDR. On Windows it looked right on the same TV. The black, peak and full-screen levels can be set under **Settings**.
 - On Linux, AMD graphics are what PriSm5 is tested on (Radeon RX 9070 XT and 8060S). On Windows, the RX 9070 XT is tested. Intel graphics have not been tested on either.
 - On graphics cards with 12 GB or less the game can run short of graphics memory in busy places. It then keeps some textures in system memory, and the frame rate there can drop. Earlier Linux builds showed picture corruption under a simulated 8 GB limit and a stop on a 12 GB card. The 0.1.0 release includes a memory fix that still needs testing on real cards of those sizes.
 - On cards with 6 GB or less, large textures are drawn at half resolution so they fit. On cards with 4 or 5 GB the game also keeps its large images in system memory from the start. It runs, but slowly. Cards with less than 4 GB have not been tested.

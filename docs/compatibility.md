@@ -177,7 +177,7 @@ The 0.1.0 release includes support for GTA VI. The timings, pictures and checks 
 - **How far it gets:** the menus, the team screen, the introductions and a match, played with the controller.
 - **Frame rate:** about 27 to 42 fps through a first quarter on the RX 9070 XT (2026-12-26). Close-ups and cutscenes are slower ([#21](https://github.com/andrewrduncan/PriSm5/issues/21)). On 2026-12-23 a match ran at 6 to 10 on the Radeon 8060S; it has not been measured there since the changes.
 - **What has improved:** it has sound, clear glass at the club boxes, and pictures on the scoreboard and the boards along the court.
-- **Known problems:** the hair of some players sparkles ([#51](https://github.com/andrewrduncan/PriSm5/issues/51)), and the picture can look paler on an HDR TV than on a PS5 ([#54](https://github.com/andrewrduncan/PriSm5/issues/54)). In some starts players or parts of their bodies were missing ([#35](https://github.com/andrewrduncan/PriSm5/issues/35), [#42](https://github.com/andrewrduncan/PriSm5/issues/42)). The first two starts after an update are slow while its shaders are prepared.
+- **Known problems:** the hair of some players sparkles ([#51](https://github.com/andrewrduncan/PriSm5/issues/51)). In some starts players or parts of their bodies were missing ([#35](https://github.com/andrewrduncan/PriSm5/issues/35), [#42](https://github.com/andrewrduncan/PriSm5/issues/42)). The first two starts after an update are slow while its shaders are prepared.
 - **Builds:** `dd56b545` (in 0.2.2), on Linux; also started on Windows.
 
 ### Resident Evil Requiem
