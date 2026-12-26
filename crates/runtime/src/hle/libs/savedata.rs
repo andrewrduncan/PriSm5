@@ -215,11 +215,50 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
     Ok(n)
 }
 
+/// Makes `to` hold exactly `from`'s tree: what `to` has and `from` lacks removed first (files a
+/// title deleted, or added in a staging copy being undone), then `from` copied over it. For the
+/// copies of a commit by copying (`commit_by_copy`, `recover`).
+fn mirror_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
+    if to.is_dir() {
+        for e in std::fs::read_dir(to)? {
+            let e = e?;
+            let src = from.join(e.file_name());
+            let is_dir = e.file_type()?.is_dir();
+            if is_dir && src.is_dir() {
+                continue;
+            }
+            if !src.exists() || is_dir != src.is_dir() {
+                if is_dir { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+            }
+        }
+    }
+    std::fs::create_dir_all(to)?;
+    let mut n = 0;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            n += mirror_dir(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), &target)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Makes `staging` the content of `dir`: dir -> old, staging -> dir, old
 /// removed. Renaming a directory fails on Windows while a file in it is
 /// open; then the files are copied over instead (not atomic, logged).
 fn commit_dir(staging: &Path, dir: &Path) -> std::io::Result<()> {
     let old = old_path(dir);
+    if copying_path(dir).exists() {
+        // An earlier commit by copying stopped part way: `old` is the only whole save. It goes
+        // back first; if it cannot, nothing is committed over it.
+        mirror_dir(&old, dir)?;
+        std::fs::remove_file(copying_path(dir))?;
+        crate::warn!("savedata: '{}': an interrupted commit by copying was undone before this commit", dir_label(dir));
+    }
     let _ = std::fs::remove_dir_all(&old);
     let had_dir = dir.exists();
     if had_dir {
@@ -246,16 +285,17 @@ fn copying_path(dir: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// `commit_dir` where `dir` cannot be renamed: the old save copied to `old`, a marker made, the
-/// staged files copied over `dir`, then marker, `old` and `staging` removed. A failure before the
+/// `commit_dir` where `dir` cannot be renamed: the old save copied to `old`, a marker made, `dir`
+/// made a mirror of the staging copy (`mirror_dir`: files the title deleted go too), then marker,
+/// `old` and `staging` removed. A failure before the
 /// marker changes nothing in `dir`; one after it copies `old` back (and a crash leaves the marker:
 /// `recover` copies `old` back). Errors return with the old save in place.
 fn commit_by_copy(staging: &Path, dir: &Path, old: &Path) -> std::io::Result<()> {
     let marker = copying_path(dir);
     copy_dir(dir, old)?;
     std::fs::write(&marker, b"")?;
-    if let Err(e) = copy_dir(staging, dir) {
-        let back = copy_dir(old, dir);
+    if let Err(e) = mirror_dir(staging, dir) {
+        let back = mirror_dir(old, dir);
         if back.is_ok() {
             let _ = std::fs::remove_file(&marker);
             let _ = std::fs::remove_dir_all(old);
@@ -277,7 +317,7 @@ fn recover(dir: &Path) {
     let marker = copying_path(dir);
     if marker.exists() {
         // A commit by copying stopped part way: the old save, copied before, goes back whole.
-        let back = old.exists() && copy_dir(&old, dir).is_ok();
+        let back = old.exists() && mirror_dir(&old, dir).is_ok();
         if back {
             let _ = std::fs::remove_file(&marker);
             let _ = std::fs::remove_dir_all(&old);
@@ -1922,13 +1962,42 @@ mod tests {
         for f in ["progress", "extra"] {
             mode(&dir.join(f), 0o644);
         }
-        // A commit by copying stopped after part of the copy: the marker and the old copy left.
+        // A commit by copying stopped after part of the copy (a file the staging copy added
+        // already there): the marker and the old copy left. recover copies the old save back
+        // exactly: the added file goes.
         copy_dir(&dir, &old_path(&dir)).unwrap();
         std::fs::write(copying_path(&dir), b"").unwrap();
         std::fs::write(dir.join("progress"), "half").unwrap();
+        std::fs::write(dir.join("added"), "new file").unwrap();
         recover(&dir);
         assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "old");
+        assert!(!dir.join("added").exists(), "a file the interrupted copy added is gone");
         assert!(!copying_path(&dir).exists() && !old_path(&dir).exists());
+        // The same state met by a new commit instead of a mount: the old save goes back before
+        // anything (it is the only whole one), then the new staging copy lands whole.
+        copy_dir(&dir, &old_path(&dir)).unwrap();
+        std::fs::write(copying_path(&dir), b"").unwrap();
+        std::fs::write(dir.join("progress"), "half").unwrap();
+        std::fs::write(dir.join("added"), "new file").unwrap();
+        let staging = staging_path(&dir);
+        let _ = std::fs::remove_dir_all(&staging);
+        copy_dir(old_path(&dir).as_path(), &staging).unwrap();
+        std::fs::write(staging.join("progress"), "next").unwrap();
+        commit_dir(&staging, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "next");
+        assert_eq!(std::fs::read_to_string(dir.join("extra")).unwrap(), "kept");
+        assert!(!dir.join("added").exists());
+        assert!(!copying_path(&dir).exists() && !old_path(&dir).exists() && !staging.exists());
+        // A mirror removes what the source lacks, in sub-folders too, and copies the rest.
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::write(a.join("sub/x"), "1").unwrap();
+        std::fs::create_dir_all(b.join("sub")).unwrap();
+        std::fs::write(b.join("sub/y"), "2").unwrap();
+        std::fs::write(b.join("z"), "3").unwrap();
+        mirror_dir(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("sub/x")).unwrap(), "1");
+        assert!(!b.join("sub/y").exists() && !b.join("z").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
