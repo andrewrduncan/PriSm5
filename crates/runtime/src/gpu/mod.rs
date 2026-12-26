@@ -338,7 +338,7 @@ pub mod tune {
         Tunable { name: "extent_kept", env: "DS_EXTENT_KEPT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "live_views", env: "DS_LIVE_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "bundle", env: "DS_BUNDLE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
@@ -357,6 +357,13 @@ pub mod tune {
             return v;
         }
         first_get(i)
+    }
+
+    /// A switch that `bundle` turns on together with others, for one live pair of them all: `on`
+    /// while `bundle` is 1, else its own value. 2 (diagnosis, a switch's own) stays 2.
+    #[inline]
+    fn bundled(i: usize, on: u64) -> u64 {
+        if get(BUNDLE) == 0 || i != MULTI_SHARE && get(i) == 2 { get(i) } else { on }
     }
 
     /// One step of a countdown switch (`tune trace_waits <n>` and the
@@ -690,7 +697,7 @@ pub mod tune {
     /// the index's counted against it ('fill index:' on the status line). Live.
     #[inline]
     pub fn fill_index() -> u64 {
-        get(FILL_INDEX)
+        bundled(FILL_INDEX, 1)
     }
 
     /// The write-watch scrubber's turns (`Images::scrub_regions`) over a set of every image kept
@@ -731,7 +738,7 @@ pub mod tune {
     /// for each time and compared with the kept one (the status line's differences). Live.
     #[inline]
     pub fn live_views() -> u64 {
-        get(LIVE_VIEWS)
+        bundled(LIVE_VIEWS, 1)
     }
 
     /// How far a table is mapped (`holes::mapped_extent`), kept over mapping changes that can't
@@ -740,7 +747,7 @@ pub mod tune {
     /// differences). Live.
     #[inline]
     pub fn extent_kept() -> u64 {
-        get(EXTENT_KEPT)
+        bundled(EXTENT_KEPT, 1)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -1050,6 +1057,9 @@ pub mod tune {
     const EXTENT_SHARED: usize = 281;
     const EXTENT_KEPT: usize = 282;
     const LIVE_VIEWS: usize = 284;
+    /// 1: `multi_share` 2, `extent_kept`, `live_views` and `fill_index` 1 at once
+    /// (`bundled`), whatever they are set to. Live.
+    const BUNDLE: usize = 285;
 
     /// The own memory of a block view stored in its texture for `EMPTY_AFTER` flips is given back
     /// (`Images::empty_placed`); made again when the two are parted.
@@ -1216,7 +1226,7 @@ pub mod tune {
     /// (two starts on an 8-core desktop, 2026-12-25). Not measured on macOS: 0 there.
     #[inline]
     pub fn multi_share() -> u64 {
-        get(MULTI_SHARE)
+        bundled(MULTI_SHARE, 2)
     }
 
     /// Measurement: the images status line counts the cached images' MiB by kind (GPU-written,
@@ -1756,6 +1766,7 @@ pub mod tune {
         assert_eq!(ALL[EXTENT_SHARED].name, "extent_shared");
         assert_eq!(ALL[EXTENT_KEPT].name, "extent_kept");
         assert_eq!(ALL[LIVE_VIEWS].name, "live_views");
+        assert_eq!(ALL[BUNDLE].name, "bundle");
     }
 
     #[cfg(test)]
