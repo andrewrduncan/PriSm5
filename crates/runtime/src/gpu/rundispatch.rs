@@ -1057,7 +1057,15 @@ mod tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn lds_atomics_of_64_bits_are_whole() {
         use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
         crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled(), "the card runs the dispatches");
         const LANES: usize = 64;
         const GROUPS: usize = 256;
         const KEPT: [u16; 10] = [4, 5, 12, 13, 8, 9, 14, 15, 22, 23];
@@ -1146,7 +1154,14 @@ mod tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn image_atomics_of_64_bits_are_whole() {
         use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
         crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         assert!(crate::gpu::exec::enabled() && rdna::translate::image_int64_atomics(), "the device has 64-bit image atomics");
         let [out, image]: [u64; 2] = [0x10_0000, 0x20_0000];
         let op = |n: &str| rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
