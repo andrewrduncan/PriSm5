@@ -1099,6 +1099,7 @@ mod tests {
         }
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
         const LANES: usize = 64;
         const KINDS: [&str; 3] = ["inside the data", "over the V#'s end", "over the last page"];
         const SWIZZLES: usize = 4;
