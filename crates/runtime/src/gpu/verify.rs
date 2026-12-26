@@ -75,7 +75,7 @@ fn args(name: &str, c: &Check) {
     if !super::cp::guest_readable(c.addr, 4 * n as u64) {
         return;
     }
-    let now: Vec<u32> = (0..n).map(|i| unsafe { std::ptr::read_volatile((c.addr + 4 * i as u64) as *const u32) }).collect();
+    let now: Vec<u32> = (0..n).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((c.addr + 4 * i as u64)) as u64) as *const u32) }).collect();
     if now != c.user {
         let k = ARGS_CHECKS[1].fetch_add(1, Ordering::Relaxed);
         if k < 200 {
@@ -296,8 +296,92 @@ fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 4 || !super::cp::guest_readable(cb.base, 4) {
         return None;
     }
-    let v = unsafe { std::ptr::read_volatile(cb.base as *const u32) };
+    let v = unsafe { std::ptr::read_volatile(::platform::guestspace::host(cb.base as u64) as *const u32) };
     Some(((d.base, d.num_records as u64 * 4), v))
+}
+
+/// The split fill kernel: each thread stores the word at two elements, i = (workgroup id X <<
+/// log2(2 * group size)) + thread id X and i + group size. The V# is loaded through the pointer
+/// in s[2:3], the word through that in s[0:1] (to a constant buffer's V#, whose base holds it).
+/// The RE Engine clears its transient targets' memory and metadata so. Not known, the zeros over
+/// Resident Evil Requiem's hair depth (a target without HTILE) never reached the depth image:
+/// the hair of an earlier camera stayed in it, a black mass over the first-person view
+/// (cs 0x2107c00c00, 2026-12-26).
+const SPLIT_FILL: &[&str] = &[
+    "s_inst_prefetch",
+    "v_lshl_add_u32",
+    "s_load_dwordx2",
+    "s_lshl_b32",
+    "s_waitcnt",
+    "s_load_dword",
+    "s_waitcnt",
+    "v_mov_b32",
+    "v_add3_u32",
+    "s_load_dwordx4",
+    "s_waitcnt",
+    "buffer_store_dword",
+    "buffer_store_dword",
+    "s_endpgm",
+];
+
+/// Whether a program is the split fill kernel (`SPLIT_FILL`) for groups of `lx` threads whose
+/// workgroup id X is in s`tgid_x`, its operands included.
+fn is_split_fill(insts: &[rdna::Inst], tgid_x: u16, lx: u32) -> bool {
+    if !matches(insts, SPLIT_FILL) || !lx.is_power_of_two() || tgid_x < 4 {
+        return false;
+    }
+    let (ix, cb, hi, word, mov, ix2, vs) = (&insts[1], &insts[2], &insts[3], &insts[5], &insts[7], &insts[8], &insts[9]);
+    let shift = 128 + lx.trailing_zeros() as u16 + 1;
+    let plain = |i: &rdna::Inst| i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0;
+    let load = |i: &rdna::Inst, base: u16| i.smem_sbase() == base && i.smem_offset() == 0 && matches!(i.smem_soffset(), 128 | rdna::OP_NULL);
+    let store = |i: &rdna::Inst, at: u16| {
+        i.buf_srsrc() == vs.sdst() && i.vdst() == mov.vdst() && i.buf_vaddr() == at && i.buf_idxen() && !i.buf_offen() && i.buf_offset() == 0 && matches!(i.buf_soffset(), 128 | rdna::OP_NULL)
+    };
+    // (Registers written before a later read of them: the pointers and the workgroup id stay.)
+    let kept = |i: &rdna::Inst, n: u16| i.sdst() > tgid_x && !(i.sdst()..i.sdst() + n).contains(&hi.sdst());
+    plain(ix)
+        && plain(ix2)
+        && (ix.src(0), ix.src(1), ix.src(2)) == (tgid_x, shift, rdna::OP_VGPR0)
+        && (hi.ssrc0(), hi.ssrc1()) == (tgid_x, shift)
+        && (ix2.src(0), ix2.src(1), ix2.src(2)) == (hi.sdst(), rdna::OP_LITERAL, rdna::OP_VGPR0)
+        && ix2.lit == Some(lx)
+        && hi.sdst() > tgid_x
+        && load(cb, 0)
+        && load(word, cb.sdst())
+        && load(vs, 2)
+        && kept(cb, 2)
+        && kept(word, 1)
+        && kept(vs, 4)
+        && mov.src(0) == word.sdst()
+        // (v0, the thread id, is read by the second index: only that may replace it.)
+        && ix.vdst() != 0
+        && mov.vdst() != 0
+        && mov.vdst() != ix.vdst()
+        && mov.vdst() != ix2.vdst()
+        && ix.vdst() != ix2.vdst()
+        && store(&insts[11], ix.vdst())
+        && store(&insts[12], ix2.vdst())
+}
+
+/// The split fill kernel's V# and word (`SPLIT_FILL`), of groups of `lx` threads, read from guest
+/// memory when the dispatch is recorded, as `cb_fill_value`'s.
+fn split_fill(p: &Prepared, lx: u32) -> Option<(Vsharp, u32)> {
+    let rsrc2 = p.tr.spec.cs_rsrc2;
+    if p.user.len() < 4 || rsrc2 & (1 << 7) == 0 || !is_split_fill(&p.insts, ((rsrc2 >> 1) & 0x1F) as u16, lx) {
+        return None;
+    }
+    let ptr = |lo: u32, hi: u32| lo as u64 | ((hi & 0xFFFF) as u64) << 32;
+    let (cb, vs) = (ptr(p.user[0], p.user[1]), ptr(p.user[2], p.user[3]));
+    let v = rd(ptr(rd(cb)?, rd(cb + 4)?))?;
+    let raw = [rd(vs)?, rd(vs + 4)?, rd(vs + 8)?, rd(vs + 12)?];
+    let d = Vsharp::decode(&raw);
+    (d.stride == 4 && !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1).then_some((d, v))
+}
+
+/// The threads a group of the split fill kernel has, from the shift of its index.
+fn split_fill_group(p: &Prepared) -> Option<u32> {
+    let shift = p.insts.get(1).filter(|_| matches(&p.insts, SPLIT_FILL))?.src(1);
+    (129..=138).contains(&shift).then(|| 1 << (shift - 129))
 }
 
 /// A dispatch of the fill kernel storing one value in every component
@@ -309,6 +393,9 @@ fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
 pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     if let Some(f) = const_fill_value(p).or_else(|| cb_fill_value(p)) {
         return Some(f);
+    }
+    if let Some((d, v)) = split_fill_group(p).and_then(|lx| split_fill(p, lx)) {
+        return Some(((d.base, d.num_records as u64 * 4), v));
     }
     if p.user.len() < 8 || !is_fill(p) {
         return None;
@@ -418,6 +505,12 @@ fn converted_fill(p: &Prepared) -> Option<(Vsharp, u32)> {
 /// (`Exec::fill_in_place`). The caller checks the dispatch has no base and
 /// no partial groups.
 pub fn full_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, u32)> {
+    if let Some(lx) = split_fill_group(p) {
+        let (d, v) = split_fill(p, lx)?;
+        // (Two elements a thread.)
+        let whole = local[0].max(1) == lx && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1;
+        return whole.then(|| (d.base, (2 * threads_x).min(d.num_records as u64) * 4, v));
+    }
     let (_, v) = fill_value(p)?;
     match full_fill_range(p, groups, local, threads_x, v) {
         Ok(r) => Some(r),
@@ -519,7 +612,7 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
     if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 8 || !super::cp::guest_readable(cb.base, 8) {
         return Err("counts unreadable");
     }
-    let rd = |a: u64| unsafe { std::ptr::read_volatile(a as *const u32) };
+    let rd = |a: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) };
     let (count, mask) = (rd(cb.base) as u64, rd(cb.base + 4) as u64);
     let n = threads_x.min(count).min(dst.num_records as u64);
     if n == 0 {
@@ -696,7 +789,7 @@ pub fn snapshot_source(c: &mut Check) {
 }
 
 fn rd(a: u64) -> Option<u32> {
-    super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) })
 }
 
 /// Element indices to compare: all of them, or 4096 spread out plus the last.
@@ -760,7 +853,7 @@ pub fn run(name: &str, c: &Check) {
 fn shared(c: &Check) -> Result<String, String> {
     let s = c.staging.as_ref().ok_or("unverifiable: no readback buffer")?;
     let n = (s.len / 4) as usize;
-    let (guest, kept) = unsafe { (std::slice::from_raw_parts(s.ptr as *const u32, n), std::slice::from_raw_parts((s.ptr + s.len as usize) as *const u32, n)) };
+    let (guest, kept) = unsafe { (std::slice::from_raw_parts(::platform::guestspace::host(s.ptr as u64) as *const u32, n), std::slice::from_raw_parts(::platform::guestspace::host(((s.ptr + s.len as usize)) as u64) as *const u32, n)) };
     let diff: Vec<usize> = (0..n).filter(|&i| guest[i] != kept[i]).collect();
     if diff.is_empty() {
         return Ok(format!("shared copy of {:#x}+{:#x} equals guest memory", s.window.0, s.window.1));
@@ -820,7 +913,7 @@ fn converted_fill_check(c: &Check, v: &Vsharp) -> Result<String, String> {
         if !super::cp::guest_readable(a, e.len() as u64) {
             return Err("unverifiable: unmapped".into());
         }
-        let got = unsafe { std::slice::from_raw_parts(a as *const u8, e.len()) };
+        let got = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a) as *const u8, e.len()) };
         if got != &e[..] {
             if bad == 0 {
                 crate::warn!("verify: converted fill element {i} at {a:#x} is {got:02x?}, expected {e:02x?} (format {}, s4..s7 {:08x?})", v.format, &c.user[4..8]);
@@ -943,6 +1036,26 @@ mod tests {
             let mut code = CB_FILL_CODE;
             code[at] = word;
             assert!(!is_cb_fill(&decode(&code)), "word {at} = {word:#x}");
+        }
+    }
+
+    /// 256-thread groups, the workgroup id in s4, assembled as the engine's compiler does.
+    const SPLIT_FILL_CODE: [u32; 22] = [
+        0xbfa0_0001, 0xd746_0002, 0x0401_1204, 0xf404_0180, 0xfa00_0000, 0x8f6b_8904, 0xbf8c_c07f, 0xf400_1a83, 0xfa00_0000, 0xbf8c_c07f, 0x7e02_026a, 0xd76d_0000, 0x0401_fe6b, 0x0000_0100,
+        0xf408_0201, 0xfa00_0000, 0xbf8c_c07f, 0xe070_2000, 0x8042_0102, 0xe070_2000, 0x8042_0100, 0xbf81_0000,
+    ];
+
+    #[test]
+    fn the_split_fill_is_known_by_its_operands() {
+        assert!(is_split_fill(&decode(&SPLIT_FILL_CODE), 4, 256));
+        assert!(!is_split_fill(&decode(&SPLIT_FILL_CODE), 5, 256));
+        assert!(!is_split_fill(&decode(&SPLIT_FILL_CODE), 4, 128));
+        // The second half elsewhere, the word at an offset, another V#, a store at an offset, the
+        // same element stored twice.
+        for (at, word) in [(13, 0x80), (8, 0xfa00_0004), (14, 0xf408_0200), (17, 0xe070_2004), (20, 0x8042_0102)] {
+            let mut code = SPLIT_FILL_CODE;
+            code[at] = word;
+            assert!(!is_split_fill(&decode(&code), 4, 256), "word {at} = {word:#x}");
         }
     }
 }

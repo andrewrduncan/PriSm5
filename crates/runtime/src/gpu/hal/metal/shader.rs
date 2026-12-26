@@ -611,9 +611,16 @@ pub fn pin_cross_lane(words: &[u32]) -> Option<Vec<u32>> {
 
 /// What besides the SPIR-V shapes a module's MSL (the MSL store's key): 2 with the inlined helpers
 /// and the contraction pragma, 8 with cross-lane results pinned (`pin_cross_lane`), 16 for the
-/// signed-zero multiply helper (always).
+/// signed-zero multiply helper (always), 32 for a mesh stage (`own_outputs`).
 pub fn msl_variant(words: &[u32]) -> u32 {
-    (if inline_precise() { 2 } else { 0 }) | (if pin_cross_lane_on() && has_cross_lane_ops(words) { 8 } else { 0 }) | 16
+    let mesh = words.get(5..).is_some_and(|w| {
+        let mut i = 0;
+        while i + 1 < w.len() && w[i] & 0xFFFF != 15 {
+            i += ((w[i] >> 16) as usize).max(1);
+        }
+        w.get(i + 1) == Some(&(ExecutionModel::MeshEXT as u32))
+    });
+    (if mesh { 32 } else { 0 }) | (if inline_precise() { 2 } else { 0 }) | (if pin_cross_lane_on() && has_cross_lane_ops(words) { 8 } else { 0 }) | 16
 }
 
 /// SPIR-V's `OpMemoryBarrier` (the translator's memory-only barriers: LDS ordering in divergent
@@ -718,6 +725,47 @@ pub fn language_version(source: &str) -> (u32, u32) {
     if source.contains("atomic_thread_fence") { (3, 2) } else { MSL_VERSION }
 }
 
+/// A mesh stage's `source` with the threadgroup arrays of an element a thread (`threads`), each
+/// thread using its own only, as variables of the thread. SPIRV-Cross keeps every mesh output in
+/// such an array and copies element i out in thread i: the outputs of 256 vertices and primitives
+/// alone went past Metal's 32 KiB of threadgroup memory. An array with any other use stays.
+fn own_outputs(source: String, threads: u32) -> String {
+    const DECL: &str = "    threadgroup spvUnsafeArray<";
+    let end = format!(", {threads}> ");
+    let own = |name: &str| {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        source.match_indices(name).all(|(at, _)| {
+            let (before, after) = (&source[..at], &source[at + name.len()..]);
+            if before.ends_with(word) || after.starts_with(word) {
+                return true;
+            }
+            // Its declaration, a parameter, an argument, or its thread's element.
+            let passed = after.starts_with([',', ')', ';']) && !before.ends_with(['&', '*']) && (before.ends_with([' ', '(']));
+            let element = ["[gl_LocalInvocationIndex]", "[spvVI]", "[spvPI]"].iter().any(|i| after.starts_with(i));
+            passed || element && !before.ends_with(['&', '*'])
+        })
+    };
+    let mut moved: Vec<(String, String)> = Vec::new();
+    for line in source.lines() {
+        let Some(rest) = line.strip_prefix(DECL).and_then(|r| r.strip_suffix(';')) else { continue };
+        let Some((elem, name)) = rest.split_once(&end) else { continue };
+        if own(name) {
+            moved.push((elem.into(), name.into()));
+        }
+    }
+    if moved.is_empty() {
+        return source;
+    }
+    let mut out = source;
+    for (elem, name) in &moved {
+        out = out.replace(&format!("threadgroup spvUnsafeArray<{elem}{end}{name};"), &format!("spvOwn<{elem}> {name};"));
+        out = out.replace(&format!("threadgroup spvUnsafeArray<{elem}, {threads}>& {name}"), &format!("thread spvOwn<{elem}>& {name}"));
+    }
+    let at = out.find("using namespace metal;").map_or(0, |i| i + "using namespace metal;".len());
+    out.insert_str(at, "\n\ntemplate<typename T>\nstruct spvOwn\n{\n    T own;\n    thread T& operator [] (uint) thread { return own; }\n};\n");
+    out
+}
+
 pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     let (stage, layout, push_constants, vars) = reflect_vars(words)?;
     // Memory-only barriers: MSL 3.2's fences, or dropped where there are none (never lowered to
@@ -773,6 +821,9 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
         // addend cannot be folded into a fused multiply-add: its -0 differs), so they may inline.
         // (And no contraction anywhere in the shader, as a second guarantee.)
         source = format!("#pragma METAL fp contract(off)\n{}", source.replace("[[clang::optnone]] ", ""));
+    }
+    if stage == Stage::Mesh {
+        source = own_outputs(source, self::local_size(words)?.iter().product());
     }
     if o.dispatch_base {
         // SPIRV-Cross reads the base from `[[grid_origin]]`, which only a stage-in region sets

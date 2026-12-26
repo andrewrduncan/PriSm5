@@ -62,7 +62,7 @@ pub fn tracking() -> Option<u64> {
     if !crate::mem::readable(p, 8) {
         return None;
     }
-    let t = unsafe { std::ptr::read_volatile(p as *const u64) };
+    let t = unsafe { std::ptr::read_volatile(::platform::guestspace::host(p as u64) as *const u64) };
     (t != 0 && crate::mem::readable(t + MIB_TABLE, MIB_ENTRIES)).then_some(t)
 }
 
@@ -87,7 +87,7 @@ pub fn owner(addr: u64) -> u8 {
             None => return 0,
         }
     }
-    unsafe { std::ptr::read_volatile((t + i) as *const u8) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(((t + i)) as u64) as *const u8) }
 }
 
 /// The census of front end 2's events by owning allocator
@@ -168,7 +168,7 @@ fn records() -> Vec<(u64, u64, u8)> {
             steps += 1;
             let rec = n - 0x20;
             let (Some(alloc), Some(size), Some(addr)) = (rd64(rec + 0x40), rd64(rec + 0x58), rd64(rec + 0x60)) else { break };
-            let id = if alloc != 0 && crate::mem::readable(alloc + 0x30, 1) { unsafe { std::ptr::read_volatile((alloc + 0x30) as *const u8) } } else { 0 };
+            let id = if alloc != 0 && crate::mem::readable(alloc + 0x30, 1) { unsafe { std::ptr::read_volatile(::platform::guestspace::host(((alloc + 0x30)) as u64) as *const u8) } } else { 0 };
             v.push((addr, size, id));
             let Some(next) = rd64(n + 0x10) else { break };
             n = next;
@@ -347,7 +347,7 @@ fn census_line() -> String {
 /// address (the census of the table).
 pub fn census() -> Vec<(u8, u64, u64, u64)> {
     let Some(t) = tracking() else { return Vec::new() };
-    let table = unsafe { std::slice::from_raw_parts((t + MIB_TABLE) as *const u8, MIB_ENTRIES as usize) };
+    let table = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(((t + MIB_TABLE)) as u64) as *const u8, MIB_ENTRIES as usize) };
     let mut per: [(u64, u64, u64); 256] = [(0, u64::MAX, 0); 256];
     for (i, &id) in table.iter().enumerate() {
         if id != 0 {
@@ -362,12 +362,12 @@ pub fn census() -> Vec<(u8, u64, u64, u64)> {
 
 /// A u64 of guest memory when readable.
 fn rd64(a: u64) -> Option<u64> {
-    (a != 0 && crate::mem::readable(a, 8)).then(|| unsafe { std::ptr::read_volatile(a as *const u64) })
+    (a != 0 && crate::mem::readable(a, 8)).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) })
 }
 
 /// A u32 of guest memory when readable.
 fn rd32(a: u64) -> Option<u32> {
-    (a != 0 && crate::mem::readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    (a != 0 && crate::mem::readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) })
 }
 
 guest! {
@@ -403,7 +403,7 @@ fn rdstr(a: u64) -> Option<String> {
         if !crate::mem::readable(a + k, 1) {
             return None;
         }
-        let c = unsafe { std::ptr::read_volatile((a + k) as *const u8) };
+        let c = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + k)) as u64) as *const u8) };
         if c == 0 {
             return (s.len() >= 2).then_some(s);
         }
@@ -450,9 +450,9 @@ pub fn allocators() -> Vec<Allocator> {
             let (Some(alloc), Some(size), Some(addr)) = (rd64(rec + 0x40), rd64(rec + 0x58), rd64(rec + 0x60)) else { break };
             let e = by.entry((pool, alloc)).or_insert_with(|| Allocator {
                 ptr: alloc,
-                id: if alloc != 0 && crate::mem::readable(alloc + 0x30, 1) { unsafe { std::ptr::read_volatile((alloc + 0x30) as *const u8) } } else { 0 },
+                id: if alloc != 0 && crate::mem::readable(alloc + 0x30, 1) { unsafe { std::ptr::read_volatile(::platform::guestspace::host(((alloc + 0x30)) as u64) as *const u8) } } else { 0 },
                 name: rd64(alloc + 0x10).and_then(rdstr).unwrap_or_default(),
-                mtype: if alloc != 0 && crate::mem::readable(alloc + 0x18, 4) { unsafe { std::ptr::read_volatile((alloc + 0x18) as *const u32) } } else { 0 },
+                mtype: if alloc != 0 && crate::mem::readable(alloc + 0x18, 4) { unsafe { std::ptr::read_volatile(::platform::guestspace::host(((alloc + 0x18)) as u64) as *const u32) } } else { 0 },
                 allocs: 0,
                 bytes: 0,
                 lo: u64::MAX,
@@ -576,7 +576,7 @@ pub extern "sysv64" fn frame_alloc_hook(regs: *const u64, _arg: u32) {
     // The GPU arena (C2's allocation code compares allocators' arenas with
     // it): its memory type (+0x18) GPU and its name the default tagged
     // arena's.
-    if GPU_ARENA.load(Ordering::Relaxed) == 0 && arena != 0 && crate::mem::readable(arena + 0x18, 4) && unsafe { std::ptr::read_volatile((arena + 0x18) as *const u32) } == 2 && rd64(arena + 0x10).and_then(rdstr).as_deref() == Some("Default TaggedArena") {
+    if GPU_ARENA.load(Ordering::Relaxed) == 0 && arena != 0 && crate::mem::readable(arena + 0x18, 4) && unsafe { std::ptr::read_volatile(::platform::guestspace::host(((arena + 0x18)) as u64) as *const u32) } == 2 && rd64(arena + 0x10).and_then(rdstr).as_deref() == Some("Default TaggedArena") {
         GPU_ARENA.store(arena, Ordering::Release);
         crate::info!("engine map: the GPU arena at {arena:#x} (a frame allocator's init)");
     }
@@ -894,7 +894,7 @@ pub fn arena_owner() -> u8 {
     if a == 0 || !crate::mem::readable(a + 0x30, 1) {
         return 0;
     }
-    unsafe { std::ptr::read_volatile((a + 0x30) as *const u8) }
+    unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 0x30)) as u64) as *const u8) }
 }
 
 /// Whether `a` lies in the GPU arena's frame allocations of the current

@@ -308,14 +308,14 @@ unsafe fn run_split(info: *mut u64, instance: u32, flags: u64, inputs: u64, num_
             return ERR_INVALID_PARAMETER;
         }
         let Some(p) = reserve(info, run_size(num_inputs, num_outputs)) else { return ERR_JOB_CREATION };
-        *(p as *mut u32) = TAG_RUN;
-        *((p + 4) as *mut u32) = instance;
-        *((p + 8) as *mut u64) = flags;
+        *(::platform::guestspace::host(p as u64) as *mut u32) = TAG_RUN;
+        *(::platform::guestspace::host(((p + 4)) as u64) as *mut u32) = instance;
+        *(::platform::guestspace::host(((p + 8)) as u64) as *mut u64) = flags;
         let inline_in = p + RUN_SIZE;
         let inline_out = inline_in + 16 * num_inputs;
-        std::ptr::copy_nonoverlapping(inputs as *const u8, inline_in as *mut u8, 16 * num_inputs as usize);
-        std::ptr::copy_nonoverlapping(outputs as *const u8, inline_out as *mut u8, 16 * num_outputs as usize);
-        let q = (p + 16) as *mut u64;
+        std::ptr::copy_nonoverlapping(::platform::guestspace::host(inputs as u64) as *const u8, ::platform::guestspace::host(inline_in as u64) as *mut u8, 16 * num_inputs as usize);
+        std::ptr::copy_nonoverlapping(::platform::guestspace::host(outputs as u64) as *const u8, ::platform::guestspace::host(inline_out as u64) as *mut u8, 16 * num_outputs as usize);
+        let q = ::platform::guestspace::host(((p + 16)) as u64) as *mut u64;
         *q = inline_in;
         *q.add(1) = num_inputs;
         *q.add(2) = inline_out;
@@ -361,12 +361,12 @@ fn general_control_ops(flags: u64, sb_in: u64, sb_in_size: u64) -> Vec<(u32, u64
 unsafe fn control(info: *mut u64, op: u32, instance: u32, a: u64, b: u64, result: u64, extra: u64) -> i32 {
     unsafe {
         let Some(p) = reserve(info, CONTROL_SIZE) else { return ERR_JOB_CREATION };
-        let w = p as *mut u32;
+        let w = ::platform::guestspace::host(p as u64) as *mut u32;
         *w = TAG_CONTROL;
         *w.add(1) = op;
         *w.add(2) = instance;
         *w.add(3) = 0;
-        let q = (p + 16) as *mut u64;
+        let q = ::platform::guestspace::host(((p + 16)) as u64) as *mut u64;
         *q = a;
         *q.add(1) = b;
         *q.add(2) = result;
@@ -381,8 +381,8 @@ unsafe fn control(info: *mut u64, op: u32, instance: u32, a: u64, b: u64, result
 unsafe fn write_result(sb: u64, size: u64, result: i32) {
     if sb != 0 && size >= 8 {
         unsafe {
-            *(sb as *mut i32) = result;
-            *((sb + 4) as *mut i32) = 0;
+            *(::platform::guestspace::host(sb as u64) as *mut i32) = result;
+            *(::platform::guestspace::host(((sb + 4)) as u64) as *mut i32) = 0;
         }
     }
 }
@@ -866,15 +866,15 @@ fn note_job(codec: u32, instance: u32, flags: u64, input: &[u8], nin: u64, out_c
 
 unsafe fn run_job(p: u64) -> i32 {
     unsafe {
-        let instance = *((p + 4) as *const u32);
-        let flags = *((p + 8) as *const u64);
-        let q = (p + 16) as *const u64;
+        let instance = *(::platform::guestspace::host(((p + 4)) as u64) as *const u32);
+        let flags = *(::platform::guestspace::host(((p + 8)) as u64) as *const u64);
+        let q = ::platform::guestspace::host(((p + 16)) as u64) as *const u64;
         let (ins, nin, outs, nout, sb, sbsize) = (*q, *q.add(1), *q.add(2), *q.add(3), *q.add(4), *q.add(5));
         // Gather input and output buffers ({address, size} arrays). Sizes are
         // bounded: a job whose descriptors do not parse is rejected and logged.
         const MAX_BUF: u64 = 64 << 20;
         let sane = |base: u64, n: u64| -> bool {
-            n <= 64 && (n == 0 || base != 0) && (0..n).all(|i| *((base + 16 * i + 8) as *const u64) <= MAX_BUF)
+            n <= 64 && (n == 0 || base != 0) && (0..n).all(|i| *(::platform::guestspace::host(((base + 16 * i + 8)) as u64) as *const u64) <= MAX_BUF)
         };
         if !sane(ins, nin) || !sane(outs, nout) {
             crate::hle::stub_log("ajm: run job with implausible buffer descriptors rejected (see warning)", RESULT_INVALID_PARAMETER as i64);
@@ -884,10 +884,10 @@ unsafe fn run_job(p: u64) -> i32 {
         }
         let mut input = Vec::new();
         for i in 0..nin {
-            let a = *((ins + 16 * i) as *const u64);
-            let n = *((ins + 16 * i + 8) as *const u64);
+            let a = *(::platform::guestspace::host(((ins + 16 * i)) as u64) as *const u64);
+            let n = *(::platform::guestspace::host(((ins + 16 * i + 8)) as u64) as *const u64);
             if a != 0 && n != 0 {
-                input.extend_from_slice(std::slice::from_raw_parts(a as *const u8, n as usize));
+                input.extend_from_slice(std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, n as usize));
             }
         }
         // LibAtrac9's bit reader reads a few bytes past a frame (further
@@ -899,7 +899,7 @@ unsafe fn run_job(p: u64) -> i32 {
         let len = input.len();
         input.resize(len + INPUT_SLACK, 0);
         input.truncate(len);
-        let out_cap: usize = (0..nout).map(|i| *((outs + 16 * i + 8) as *const u64) as usize).sum();
+        let out_cap: usize = (0..nout).map(|i| *(::platform::guestspace::host(((outs + 16 * i + 8)) as u64) as *const u64) as usize).sum();
         let mut pcm = Vec::with_capacity(out_cap);
         let (outcome, codec, fmt) = {
             let mut g = crate::platform::loader_hooks::ajm_lock(&INSTANCES);
@@ -920,11 +920,11 @@ unsafe fn run_job(p: u64) -> i32 {
         // Scatter PCM into the output buffers.
         let mut off = 0usize;
         for i in 0..nout {
-            let a = *((outs + 16 * i) as *const u64);
-            let n = *((outs + 16 * i + 8) as *const u64) as usize;
+            let a = *(::platform::guestspace::host(((outs + 16 * i)) as u64) as *const u64);
+            let n = *(::platform::guestspace::host(((outs + 16 * i + 8)) as u64) as *const u64) as usize;
             let k = n.min(pcm.len().saturating_sub(off));
             if a != 0 && k > 0 {
-                std::ptr::copy_nonoverlapping(pcm.as_ptr().add(off), a as *mut u8, k);
+                std::ptr::copy_nonoverlapping(pcm.as_ptr().add(off), ::platform::guestspace::host(a as u64) as *mut u8, k);
             }
             off += k;
         }
@@ -941,18 +941,18 @@ unsafe fn run_job(p: u64) -> i32 {
         let mut at = 8u64;
         let room = |at: u64, n: u64| sb != 0 && at + n <= sbsize;
         if flags & FLAG_SIDEBAND_RESAMPLE_INFO != 0 && room(at, 40) {
-            std::ptr::write_bytes((sb + at) as *mut u8, 0, 40);
-            *((sb + at) as *mut f32) = 1.0;
+            std::ptr::write_bytes(::platform::guestspace::host(((sb + at)) as u64) as *mut u8, 0, 40);
+            *(::platform::guestspace::host(((sb + at)) as u64) as *mut f32) = 1.0;
             at += 40;
         }
         if flags & FLAG_SIDEBAND_GAPLESS != 0 && room(at, 8) {
-            *((sb + at) as *mut u32) = fmt.3;
-            *((sb + at + 4) as *mut u16) = fmt.4 as u16;
-            *((sb + at + 6) as *mut u16) = fmt.5 as u16;
+            *(::platform::guestspace::host(((sb + at)) as u64) as *mut u32) = fmt.3;
+            *(::platform::guestspace::host(((sb + at + 4)) as u64) as *mut u16) = fmt.4 as u16;
+            *(::platform::guestspace::host(((sb + at + 6)) as u64) as *mut u16) = fmt.5 as u16;
             at += 8;
         }
         if flags & (FLAG_SIDEBAND_FORMAT | FLAG_RUN_GET_CODEC_INFO) != 0 && room(at, 24) {
-            let w = (sb + at) as *mut u32;
+            let w = ::platform::guestspace::host(((sb + at)) as u64) as *mut u32;
             *w = (fmt.0).0;
             *w.add(1) = if (fmt.0).0 == 1 { 0x4 } else { 0x3 };
             *w.add(2) = (fmt.0).1;
@@ -962,14 +962,14 @@ unsafe fn run_job(p: u64) -> i32 {
             at += 24;
         }
         if flags & FLAG_SIDEBAND_STREAM != 0 && room(at, 16) {
-            *((sb + at) as *mut i32) = outcome.consumed as i32;
-            *((sb + at + 4) as *mut i32) = outcome.produced as i32;
-            *((sb + at + 8) as *mut u64) = fmt.2;
+            *(::platform::guestspace::host(((sb + at)) as u64) as *mut i32) = outcome.consumed as i32;
+            *(::platform::guestspace::host(((sb + at + 4)) as u64) as *mut i32) = outcome.produced as i32;
+            *(::platform::guestspace::host(((sb + at + 8)) as u64) as *mut u64) = fmt.2;
             at += 16;
         }
         if flags & FLAG_RUN_MULTIPLE_FRAMES != 0 && room(at, 8) {
-            *((sb + at) as *mut u32) = outcome.frames;
-            *((sb + at + 4) as *mut u32) = 0;
+            *(::platform::guestspace::host(((sb + at)) as u64) as *mut u32) = outcome.frames;
+            *(::platform::guestspace::host(((sb + at + 4)) as u64) as *mut u32) = 0;
         }
         0
     }
@@ -977,9 +977,9 @@ unsafe fn run_job(p: u64) -> i32 {
 
 unsafe fn control_job(p: u64) {
     unsafe {
-        let op = *((p + 4) as *const u32);
-        let instance = *((p + 8) as *const u32);
-        let q = (p + 16) as *const u64;
+        let op = *(::platform::guestspace::host(((p + 4)) as u64) as *const u32);
+        let instance = *(::platform::guestspace::host(((p + 8)) as u64) as *const u32);
+        let q = ::platform::guestspace::host(((p + 16)) as u64) as *const u64;
         let (a, b, result) = (*q, *q.add(1), *q.add(2));
         let r = with_instances(|m| {
             let Some(inst) = m.get_mut(&instance) else { return RESULT_INVALID_PARAMETER };
@@ -994,7 +994,7 @@ unsafe fn control_job(p: u64) {
                             return RESULT_INVALID_PARAMETER;
                         }
                         let mut cfg = [0u8; 4];
-                        std::ptr::copy_nonoverlapping(a as *const u8, cfg.as_mut_ptr(), 4);
+                        std::ptr::copy_nonoverlapping(::platform::guestspace::host(a as u64) as *const u8, cfg.as_mut_ptr(), 4);
                         if init_at9(inst, cfg) {
                             0
                         } else if inst.parse_riff && cfg[0] != 0xFE {
@@ -1011,7 +1011,7 @@ unsafe fn control_job(p: u64) {
                         } else {
                             static BAD: AtomicU32 = AtomicU32::new(0);
                             if BAD.fetch_add(1, Ordering::Relaxed) < 4 {
-                                let raw: Vec<String> = (0..32).map(|i| format!("{:02x}", *((a + i) as *const u8))).collect();
+                                let raw: Vec<String> = (0..32).map(|i| format!("{:02x}", *(::platform::guestspace::host(((a + i)) as u64) as *const u8))).collect();
                                 crate::warn!("ajm: instance {instance}: ATRAC9 init rejected config {:02x?} (parameters at {a:#x}: {}; b {b:#x})", cfg, raw.join(""));
                             }
                             RESULT_INVALID_PARAMETER
@@ -1026,7 +1026,7 @@ unsafe fn control_job(p: u64) {
                     CODEC_OPUS => {
                         inst.total_decoded = 0;
                         inst.skipped = 0;
-                        let w = |i: u64| *((a + 4 * i) as *const u32);
+                        let w = |i: u64| *(::platform::guestspace::host(((a + 4 * i)) as u64) as *const u32);
                         // (No parameters: the instance's own format, as before any job.)
                         let (channels, hz, family) = if a != 0 && b >= 12 { (w(0), w(1), w(2)) } else { (inst.max_channels, 48000, 0) };
                         static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -1062,8 +1062,8 @@ unsafe fn control_job(p: u64) {
                 OP_GAPLESS => {
                     // SceAjmSidebandGaplessDecode {u32 total_samples, u16 skip, u16 skipped}; b = reset.
                     if a != 0 {
-                        inst.gapless_total = *(a as *const u32);
-                        inst.gapless_skip = *((a + 4) as *const u16) as u32;
+                        inst.gapless_total = *(::platform::guestspace::host(a as u64) as *const u32);
+                        inst.gapless_skip = *(::platform::guestspace::host(((a + 4)) as u64) as *const u16) as u32;
                     }
                     if b != 0 {
                         inst.skipped = 0;
@@ -1077,12 +1077,12 @@ unsafe fn control_job(p: u64) {
         if op == OP_RESAMPLE_INFO && result != 0 {
             // Result, then SceAjmSidebandResampleInfo: the ratio first.
             write_result(result, 8, r);
-            *((result + 8) as *mut f32) = 1.0;
+            *(::platform::guestspace::host(((result + 8)) as u64) as *mut f32) = 1.0;
             return;
         }
         if op == OP_STATISTICS && result != 0 {
             // SceAjmGetStatisticsResult: result, engine usage (batch + 3 intervals), memory[6].
-            std::ptr::write_bytes(result as *mut u8, 0, 8 + 16 + 24);
+            std::ptr::write_bytes(::platform::guestspace::host(result as u64) as *mut u8, 0, 8 + 16 + 24);
             return;
         }
         write_result(result, 8, r);
@@ -1181,12 +1181,12 @@ sysv! {
     fn sceAjmBatchJobControl(info: *mut u64, instance: u32, flags: u64, sb_in: u64, sb_in_size: u64, sb_out: u64, sb_out_size: u64) -> i32 {
         if info.is_null() { return ERR_INVALID_PARAMETER; }
         if sb_out != 0 && sb_out_size != 0 {
-            std::ptr::write_bytes(sb_out as *mut u8, 0, sb_out_size.min(64) as usize);
+            std::ptr::write_bytes(::platform::guestspace::host(sb_out as u64) as *mut u8, 0, sb_out_size.min(64) as usize);
         }
         let ops = general_control_ops(flags, sb_in, sb_in_size);
         static LOGGED: AtomicU32 = AtomicU32::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 24 {
-            let head: Vec<String> = (0..sb_in_size.min(24)).map(|i| format!("{:02x}", *((sb_in + i) as *const u8))).collect();
+            let head: Vec<String> = (0..sb_in_size.min(24)).map(|i| format!("{:02x}", *(::platform::guestspace::host(((sb_in + i)) as u64) as *const u8))).collect();
             crate::info!("ajm: control job on instance {instance}: flags {flags:#x}, input sideband {sb_in_size} byte(s): {}, ops {:?}", head.join(""), ops.iter().map(|o| o.0).collect::<Vec<_>>());
         }
         let last = ops.len() - 1;
@@ -1225,11 +1225,11 @@ sysv! {
         let mut off = 0u64;
         while off < len {
             let p = buf + off;
-            match *(p as *const u32) {
+            match *(::platform::guestspace::host(p as u64) as *const u32) {
                 TAG_CONTROL => { control_job(p); off += CONTROL_SIZE; }
                 TAG_RUN => {
                     run_job(p);
-                    let q = (p + 16) as *const u64;
+                    let q = ::platform::guestspace::host(((p + 16)) as u64) as *const u64;
                     off += run_size((*q.add(1)).min(MAX_SPLIT), (*q.add(3)).min(MAX_SPLIT));
                 }
                 other => {

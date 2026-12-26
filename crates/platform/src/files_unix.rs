@@ -140,7 +140,10 @@ mod tests {
         std::os::unix::fs::symlink(root.join("game"), root.join("alias")).unwrap();
         assert!(output_path(&root.join("alias/new/output"), &[&root.join("game")]).is_err());
         std::fs::write(root.join("game/Textures/STONE.dds"), b"different").unwrap();
-        assert!(mount.open(Path::new("textures/stone.dds")).is_err());
+        // (Two files on a disk that tells case apart: which one is meant is unknown. On one that
+        // does not, macOS's as a rule, that was a write to the one file, found by any spelling.)
+        let two = std::fs::read_dir(root.join("game/Textures")).unwrap().count() == 2;
+        assert_eq!(mount.open(Path::new("textures/stone.dds")).is_err(), two);
         assert!(mount.open(Path::new("Textures/Stone.DDS")).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }

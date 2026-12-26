@@ -116,7 +116,7 @@ pub unsafe fn futex_wait(addr: *const c_void, expected: u32, timeout: Option<&li
     #[cfg(target_os = "macos")]
     {
         let ns = timeout.map_or(0, |t| (t.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec as u64).max(1));
-        let r = unsafe { __ulock_wait2(UL_COMPARE_AND_WAIT, addr as *mut c_void, expected as u64, ns, 0) };
+        let r = unsafe { __ulock_wait2(UL_COMPARE_AND_WAIT, crate::guestspace::host((addr) as u64) as *mut c_void, expected as u64, ns, 0) };
         if r >= 0 { 0 } else { -1 }
     }
 }
@@ -129,7 +129,7 @@ pub unsafe fn futex_wake(addr: *const c_void, all: bool) {
     }
     #[cfg(target_os = "macos")]
     unsafe {
-        __ulock_wake(UL_COMPARE_AND_WAIT | if all { ULF_WAKE_ALL } else { 0 }, addr as *mut c_void, 0);
+        __ulock_wake(UL_COMPARE_AND_WAIT | if all { ULF_WAKE_ALL } else { 0 }, crate::guestspace::host((addr) as u64) as *mut c_void, 0);
     }
 }
 
@@ -201,6 +201,26 @@ pub fn shared_region_spare(a: u64, e: u64) -> bool {
     let Some((s1, e1, 1, sub)) = entry(1) else { return false };
     s1 <= a && e <= e1 && sub[0] == 0 && sub[1] == 0 && sub[12] == 0 && sub[14] == 0
 }
+/// The first mapping at or after `at`, inside the system's shared regions too: its start, size
+/// and protection (`PROT_*`). None past the last.
+#[cfg(target_os = "macos")]
+pub fn region_at_or_after(at: u64) -> Option<(u64, u64, i32)> {
+    #[allow(deprecated)]
+    let task = unsafe { libc::mach_task_self() };
+    let mut depth = 0u32;
+    loop {
+        // (`vm_region_submap_info_64`, as in `shared_region_spare`.)
+        let (mut base, mut size, mut d, mut info, mut count) = (at, 0u64, depth, [0u32; 21], 21u32);
+        let r = unsafe { mach_vm_region_recurse(task, &mut base, &mut size, &mut d, info.as_mut_ptr(), &mut count) };
+        if r != 0 {
+            return None;
+        }
+        if info[12] == 0 || d < depth {
+            return Some((base, size, info[0] as i32));
+        }
+        depth = d + 1;
+    }
+}
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn mach_vm_region_recurse(task: libc::mach_port_t, address: *mut u64, size: *mut u64, depth: *mut u32, info: *mut u32, count: *mut u32) -> i32;
@@ -213,7 +233,7 @@ pub unsafe fn read_memory(from: u64, to: *mut c_void, len: usize) -> isize {
     #[cfg(target_os = "linux")]
     {
         let local = libc::iovec { iov_base: to, iov_len: len };
-        let remote = libc::iovec { iov_base: from as *mut c_void, iov_len: len };
+        let remote = libc::iovec { iov_base: crate::guestspace::host((from) as u64) as *mut c_void, iov_len: len };
         // (The typed call: through `syscall` the flags, its sixth argument, go on the stack, where an
         // `i32` zero leaves the upper half undefined and the kernel refuses the call at random.)
         unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) }
@@ -235,13 +255,14 @@ unsafe extern "C" {
 /// `mprotect` without libc's wrapper on Linux (a raw syscall, as the shared code did).
 #[inline]
 pub unsafe fn mprotect(a: u64, len: u64, prot: i32) -> i32 {
+    let a = crate::guestspace::host(a);
     #[cfg(target_os = "linux")]
     {
         unsafe { libc::syscall(libc::SYS_mprotect, a, len, prot) as i32 }
     }
     #[cfg(target_os = "macos")]
     {
-        unsafe { libc::mprotect(a as *mut c_void, len as usize, prot) }
+        unsafe { libc::mprotect(crate::guestspace::host((a) as u64) as *mut c_void, len as usize, prot) }
     }
 }
 
@@ -537,4 +558,16 @@ pub unsafe fn page_error(uc: *const libc::ucontext_t) -> u64 {
 #[inline]
 pub fn is_access_fault(signal: i32) -> bool {
     signal == libc::SIGSEGV || (cfg!(target_os = "macos") && signal == libc::SIGBUS)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    /// The machine's memory is read, not left at 0 (the budgets of video memory follow from it:
+    /// at 0 they fell to their least, and titles ran short of memory for a day unnoticed).
+    #[test]
+    fn physical_memory_is_read() {
+        let (total, free, _, _) = super::physical_memory().expect("the system tells");
+        assert!(total >= 1 << 30, "{total}");
+        assert!(free > 0 && free <= total, "{free} of {total}");
+    }
 }

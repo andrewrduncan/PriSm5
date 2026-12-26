@@ -3969,13 +3969,13 @@ pub(crate) fn has_flip(bufs: &[(u64, u32)]) -> bool {
             if !cp::guest_readable(a, 12) {
                 return false;
             }
-            let h = unsafe { *(a as *const u32) };
+            let h = unsafe { *(::platform::guestspace::host(a as u64) as *const u32) };
             if h >> 30 != 3 {
                 i += 1;
                 continue;
             }
             let n = ((h >> 16) & 0x3FFF) as u64 + 1;
-            if (h >> 8) & 0xFF == 0x10 && n >= 2 && unsafe { *((a + 4) as *const u32) } == DS_MAGIC && unsafe { *((a + 8) as *const u32) } == pop::FLIP {
+            if (h >> 8) & 0xFF == 0x10 && n >= 2 && unsafe { *(::platform::guestspace::host(((a + 4)) as u64) as *const u32) } == DS_MAGIC && unsafe { *(::platform::guestspace::host(((a + 8)) as u64) as *const u32) } == pop::FLIP {
                 return true;
             }
             i += n + 1;
@@ -3988,7 +3988,7 @@ fn buffer_copy(addr: u64, size: u32) -> Vec<u32> {
     if !cp::guest_readable(addr, 4 * size as u64) {
         return Vec::new();
     }
-    unsafe { std::slice::from_raw_parts(addr as *const u32, size as usize) }.to_vec()
+    unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size as usize) }.to_vec()
 }
 
 /// Diagnosis (`DS_SNAP_CHECK=<hex address>:<hex bytes>`): a sampled hash (every 16th dword) of a
@@ -4012,7 +4012,7 @@ fn snap_hash() -> u64 {
     }
     let mut h = fx::FxHasher::default();
     for k in (0..n / 4).step_by(16) {
-        std::hash::Hasher::write_u32(&mut h, unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) });
+        std::hash::Hasher::write_u32(&mut h, unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * k)) as u64) as *const u32) });
     }
     std::hash::Hasher::finish(&h)
 }
@@ -4045,7 +4045,7 @@ fn buffer_hash(addr: u64, size: u32) -> u64 {
     if !cp::guest_readable(addr, 4 * size as u64) {
         return 0;
     }
-    let w = unsafe { std::slice::from_raw_parts(addr as *const u32, size as usize) };
+    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size as usize) };
     w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -4106,7 +4106,7 @@ fn packet_mix(addr: u64, size: u32) -> (u32, u32, u32) {
         if !cp::guest_readable(a, 4) {
             break;
         }
-        let h = unsafe { *(a as *const u32) };
+        let h = unsafe { *(::platform::guestspace::host(a as u64) as *const u32) };
         if h >> 30 != 3 {
             i += 1;
             continue;
@@ -4153,7 +4153,7 @@ fn pm4_hash(addr: u64, size: u32, depth: u32, h: &mut u64, mix: &mut (u32, u32))
         *h ^= 0x9e37_79b9_7f4a_7c15;
         return;
     }
-    let w = unsafe { std::slice::from_raw_parts(addr as *const u32, size as usize) };
+    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size as usize) };
     for &x in w {
         *h = (*h ^ x as u64).wrapping_mul(0x100_0000_01b3);
     }
@@ -4192,7 +4192,7 @@ fn pm4_diff(queue_id: u32, addr: u64, size: u32) {
     if !cp::guest_readable(addr, 4 * size as u64) {
         return;
     }
-    let w = unsafe { std::slice::from_raw_parts(addr as *const u32, size as usize) };
+    let w = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size as usize) };
     let mut g = PM4_LAST.lock();
     let m = g.get_or_insert_with(std::collections::HashMap::new);
     if let Some(prev) = m.get(&(queue_id, addr)) {
@@ -4720,7 +4720,7 @@ fn sampled_instruction(rip: u64) -> (u8, u64) {
     use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut buf = [0u8; 32];
     let mut n = 0usize;
-    let ok = rip > 16 && unsafe { ReadProcessMemory(GetCurrentProcess(), (rip - 16) as *const core::ffi::c_void, buf.as_mut_ptr() as *mut core::ffi::c_void, 32, &mut n) } != 0 && n == 32;
+    let ok = rip > 16 && unsafe { ReadProcessMemory(GetCurrentProcess(), ::platform::guestspace::host(((rip - 16)) as u64) as *const core::ffi::c_void, buf.as_mut_ptr() as *mut core::ffi::c_void, 32, &mut n) } != 0 && n == 32;
     if !ok {
         return (0, 0);
     }

@@ -146,10 +146,10 @@ static SPLIT_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Waits for the end-of-pipe write of 1 to `label`.
 fn wait_label(label: u64, cb_mem: u64, dwords: u32) -> Result<(), String> {
     let t0 = Instant::now();
-    while unsafe { std::ptr::read_volatile(label as *const u32) } != 1 {
+    while unsafe { std::ptr::read_volatile(::platform::guestspace::host(label as u64) as *const u32) } != 1 {
         if t0.elapsed() > Duration::from_secs(30) {
             let q = super::queue(super::GFX);
-            let lv = unsafe { std::ptr::read_volatile(label as *const u32) };
+            let lv = unsafe { std::ptr::read_volatile(::platform::guestspace::host(label as u64) as *const u32) };
             return Err(format!(
                 "dispatch did not complete in 30 s (graphics queue: {} entries queued, {} done; label {lv:#x}; command buffer {cb_mem:#x}, {dwords} dwords)",
                 q.submitted.load(std::sync::atomic::Ordering::SeqCst),
@@ -203,17 +203,17 @@ impl Dispatch {
         for (k, (orig, data)) in self.buffers.iter().enumerate() {
             let name = format!("run-dispatch buffer {k}");
             let at = if let Some(a) = self.from { memory_from(a, data.len() as u64, &name)? } else if self.computes_addresses { title_memory(data.len() as u64, &name)? } else { guest(data.len() as u64, &name)? };
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, data.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ::platform::guestspace::host(at as u64) as *mut u8, data.len()) };
             bufs.push(Buffer { orig: *orig, len: data.len() as u64, at });
         }
         let code_at = guest(self.code.len() as u64 * 4, "run-dispatch program")?;
-        unsafe { std::ptr::copy_nonoverlapping(self.code.as_ptr(), code_at as *mut u32, self.code.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(self.code.as_ptr(), ::platform::guestspace::host(code_at as u64) as *mut u32, self.code.len()) };
         bufs.push(Buffer { orig: self.code_orig, len: self.code.len() as u64 * 4, at: code_at });
         let mut user = self.user.clone();
         rebase(&mut user, &bufs);
 
         let label = guest(mem::PAGE, "run-dispatch label")?;
-        unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(label as u64) as *mut u32, 0) };
         let cb_len = 64 * 1024u64;
         let cb_mem = guest(cb_len, "run-dispatch command buffer")?;
         // The title-owned CommandBuffer struct `agc::alloc_dw` reads: {bottom, top, cursor_up,
@@ -239,7 +239,7 @@ impl Dispatch {
             return Err("command buffer writers failed".into());
         }
         // (The writers moved the upward cursor through the pointer.)
-        let dwords = ((unsafe { std::ptr::read_volatile((cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+        let dwords = ((unsafe { std::ptr::read_volatile(::platform::guestspace::host(((cbp + 16)) as u64) as *const u64) } - cb_mem) / 4) as u32;
         if self.computes_addresses {
             if super::pagetable::address() == 0 {
                 return Err("no guest page table".into());
@@ -261,7 +261,7 @@ impl Dispatch {
         wait_label(label, cb_mem, dwords)?;
         // (The program's copy, last, is not returned.)
         let n = self.buffers.len();
-        Ok((bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(b.at as *const u8, b.len as usize) }.to_vec()).collect(), bufs[..n].iter().map(|b| b.at).collect()))
+        Ok((bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(b.at as u64) as *const u8, b.len as usize) }.to_vec()).collect(), bufs[..n].iter().map(|b| b.at).collect()))
     }
 }
 
@@ -557,7 +557,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
             }
             mem.map(va, size, mem::VmaKind::Internal, prot, 0, 0, "e2-spec region").map_err(|e| format!("region {va:#x}+{size:#x}: {e:?}"))?;
         }
-        let s = unsafe { std::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
+        let s = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(va as u64) as *mut u8, size as usize) };
         if r["kind"].as_str() == Some("code") {
             s.fill(0);
         } else {
@@ -574,13 +574,13 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
         if va % 4 != 0 || !mapped(va, w.len() * 4) {
             return Err(format!("spec: patch outside a mapped region or unaligned at {va:#x}"));
         }
-        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), va as *mut u32, w.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), ::platform::guestspace::host(va as u64) as *mut u32, w.len()) };
     }
     let code = unhex(j["guest_code"].as_str().ok_or("spec: no guest_code")?)?;
     if code.is_empty() || code.len() % 4 != 0 || code_va % 256 != 0 || !mapped(code_va, code.len()) {
         return Err("spec: invalid guest program address or length".into());
     }
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), code_va as *mut u8, code.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), ::platform::guestspace::host(code_va as u64) as *mut u8, code.len()) };
     let mut input_hash = 0xcbf29ce484222325u64;
     e2_ref_hash(&mut input_hash, &code_va.to_le_bytes());
     for word in [rsrc1, rsrc2, initiator].into_iter().chain(groups.iter().copied()).chain(threads.iter().copied()).chain([user.len() as u32]).chain(user.iter().copied()) {
@@ -589,7 +589,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     for &(va, size) in &regions {
         e2_ref_hash(&mut input_hash, &va.to_le_bytes());
         e2_ref_hash(&mut input_hash, &size.to_le_bytes());
-        e2_ref_hash(&mut input_hash, unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
+        e2_ref_hash(&mut input_hash, unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va as u64) as *const u8, size as usize) });
     }
     #[cfg(target_os = "linux")]
     if native_e2 {
@@ -621,12 +621,12 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
     if !ok {
         return Err("command buffer writers failed".into());
     }
-    let dwords = ((unsafe { std::ptr::read_volatile((cbp + 16) as *const u64) } - cb_mem) / 4) as u32;
+    let dwords = ((unsafe { std::ptr::read_volatile(::platform::guestspace::host(((cbp + 16)) as u64) as *const u64) } - cb_mem) / 4) as u32;
     let key = |t: &[(u64, [u64; 4])]| t.iter().filter(|(k, _)| k & 0x0000_FFFF_FFFF_FFFF == code_va).fold([0u64; 4], |a, (_, v)| [a[0] + v[0], a[1] + v[1], a[2] + v[2], a[3] + v[3]]);
     let mut per: Vec<[u64; 3]> = Vec::new();
     let mut last = key(&super::exec::shader_times());
     for rep in 0..reps {
-        unsafe { std::ptr::write_volatile(label as *mut u32, 0) };
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(label as u64) as *mut u32, 0) };
         super::submit(super::GFX, vec![(cb_mem, dwords)]);
         super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
         wait_label(label, cb_mem, dwords)?;
@@ -635,7 +635,7 @@ fn e2_spec_run(path: &Path, reps: u32) -> Result<(), String> {
             for &(va, size) in &regions {
                 out.extend_from_slice(&va.to_le_bytes());
                 out.extend_from_slice(&size.to_le_bytes());
-                out.extend_from_slice(unsafe { std::slice::from_raw_parts(va as *const u8, size as usize) });
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va as u64) as *const u8, size as usize) });
             }
             let dump = path.with_extension("vk.bin");
             let mut output_hash = 0xcbf29ce484222325u64;
@@ -697,7 +697,7 @@ mod tests {
     /// in front end 2, its page-table entry as the GPU sees it, the import window over it, and
     /// the counts of write-backs without an import.
     fn failure_evidence(at: u64, len: u64) -> String {
-        let guest = || super::words(unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) });
+        let guest = || super::words(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(at as u64) as *const u8, len as usize) });
         let now = guest();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let later = guest();

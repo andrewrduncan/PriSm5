@@ -2192,24 +2192,94 @@ pub(super) fn zero_later_from(tex: &ProtocolObject<dyn MTLTexture>, format: Form
     ZEROING.lock().unwrap().push((Shared(tex.retain()), format, slices, first));
 }
 
+/// The clears' own objects, and the ones the GPU has not finished.
+struct Zeroer {
+    zeros: Mtl<dyn MTLBuffer>,
+    done: Mtl<dyn MTLSharedEvent>,
+    n: u64,
+    flights: Vec<ZeroFlight>,
+}
+
+/// A command buffer of clears in flight with what it clears (kept until done).
+struct ZeroFlight {
+    n: u64,
+    _alloc: Mtl<dyn MTL4CommandAllocator>,
+    _cb: Mtl<dyn MTL4CommandBuffer>,
+    textures: Vec<Shared<Mtl<dyn MTLTexture>>>,
+    /// Those destroyed since: they leave the residency set once it is done.
+    leaving: Vec<Shared<Mtl<dyn MTLTexture>>>,
+}
+
+/// Locked before `ZEROING`, for as long as clears move from there to a flight: an image is always
+/// in one of the two while a clear of it is to come.
+static ZEROER: Mutex<Option<Shared<Zeroer>>> = Mutex::new(None);
+
+/// Drops the flights the GPU has finished; their destroyed textures leave the residency set.
+fn land_zeroing(z: &mut Zeroer) {
+    if z.flights.is_empty() {
+        return;
+    }
+    let reached = z.done.signaledValue();
+    z.flights.retain_mut(|f| {
+        if f.n > reached {
+            return true;
+        }
+        for t in f.leaving.drain(..) {
+            resident_remove(ProtocolObject::from_retained(t.0));
+        }
+        false
+    });
+}
+
+fn same_texture(a: &ProtocolObject<dyn MTLTexture>, b: &ProtocolObject<dyn MTLTexture>) -> bool {
+    std::ptr::eq(a as *const _ as *const u8, b as *const _ as *const u8)
+}
+
+/// `tex`, destroyed, leaves the residency set, but not before a clear that still writes it: one
+/// not committed yet is dropped, one in flight keeps the texture resident until it is done. (A
+/// clear of a texture outside the set is a GPU fault, and it took other command buffers' work
+/// with it, whose results were just missing: an image made and destroyed before the next
+/// submission.) Waits for nothing: the queue may itself wait for the calling thread.
+pub(super) fn remove_after_zeroing(tex: Mtl<dyn MTLTexture>) {
+    let mut g = ZEROER.lock().unwrap();
+    ZEROING.lock().unwrap().retain(|p| !same_texture(&p.0 .0, &tex));
+    if let Some(Shared(z)) = g.as_mut() {
+        let reached = z.done.signaledValue();
+        if let Some(f) = z.flights.iter_mut().rev().find(|f| f.n > reached && f.textures.iter().any(|t| same_texture(&t.0, &tex))) {
+            f.leaving.push(Shared(tex));
+            return;
+        }
+    }
+    resident_remove(ProtocolObject::from_retained(tex));
+}
+
+/// Whether a clear of `tex` is still to come or in flight.
+pub(super) fn zeroing_pending(tex: &ProtocolObject<dyn MTLTexture>) -> bool {
+    let g = ZEROER.lock().unwrap();
+    ZEROING.lock().unwrap().iter().any(|p| same_texture(&p.0 .0, tex))
+        || g.as_ref().is_some_and(|Shared(z)| {
+            let reached = z.done.signaledValue();
+            z.flights.iter().any(|f| f.n > reached && f.textures.iter().any(|t| same_texture(&t.0, tex)))
+        })
+}
+
 /// The clears `zero_later` queued, in a command buffer committed now; the queue waits for them
 /// before anything committed after (the submission that follows), so nothing reads an image
 /// before it is zero. Called under `SUBMIT`.
 fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
+    let mut g = ZEROER.lock().unwrap();
+    if let Some(Shared(z)) = g.as_mut() {
+        land_zeroing(z);
+    }
     let pending = std::mem::take(&mut *ZEROING.lock().unwrap());
     if pending.is_empty() {
         return None;
     }
-    struct Zeroer {
-        zeros: Mtl<dyn MTLBuffer>,
-        done: Mtl<dyn MTLSharedEvent>,
-        n: u64,
-        /// Command buffers in flight with what they clear (kept until done).
-        flights: Vec<(u64, Mtl<dyn MTL4CommandAllocator>, Mtl<dyn MTL4CommandBuffer>, Vec<Shared<Mtl<dyn MTLTexture>>>)>,
-    }
-    static Z: Mutex<Option<Shared<Zeroer>>> = Mutex::new(None);
+    // (Again, after they were taken: another thread may have made one of them since the caller's
+    // commit, and its clear would write a texture the GPU has no mapping of yet. An image joins
+    // the set before its clear is queued.)
+    commit_residency();
     let d = device();
-    let mut g = Z.lock().unwrap();
     let z = &mut g
         .get_or_insert_with(|| {
             let zeros = d.dev.newBufferWithLength_options(ZEROS, objc2_metal::MTLResourceOptions::StorageModeShared).expect("Metal: zero buffer");
@@ -2221,8 +2291,6 @@ fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
             Shared(Zeroer { zeros, done, n: 0, flights: Vec::new() })
         })
         .0;
-    let reached = z.done.signaledValue();
-    z.flights.retain(|f| f.0 > reached);
     let alloc = d.dev.newCommandAllocator().expect("Metal: command allocator");
     let cb = d.dev.newCommandBuffer().expect("Metal: command buffer");
     cb.beginCommandBufferWithAllocator(&alloc);
@@ -2240,7 +2308,7 @@ fn flush_zeroing() -> Option<(Mtl<dyn MTLSharedEvent>, u64)> {
     d.queue.signalEvent_value(ev, n);
     d.queue.waitForEvent_value(ev, n);
     ZEROED.fetch_add(pending.len() as u64, Ordering::Relaxed);
-    z.flights.push((n, alloc, cb, pending.into_iter().map(|p| p.0).collect()));
+    z.flights.push(ZeroFlight { n, _alloc: alloc, _cb: cb, textures: pending.into_iter().map(|p| p.0).collect(), leaving: Vec::new() });
     Some((z.done.clone(), n))
 }
 
@@ -2251,7 +2319,10 @@ static ZERO_N: AtomicU64 = AtomicU64::new(0);
 /// Before `tex`'s memory goes (a texture without its top levels frees its heap with it): its
 /// clear dropped if not committed yet, and the clears committed so far waited for.
 pub(super) fn forget_zeroing(tex: &ProtocolObject<dyn MTLTexture>) {
-    ZEROING.lock().unwrap().retain(|p| !std::ptr::eq(&*p.0 .0 as *const _ as *const u8, tex as *const _ as *const u8));
+    {
+        let _z = ZEROER.lock().unwrap();
+        ZEROING.lock().unwrap().retain(|p| !same_texture(&p.0 .0, tex));
+    }
     let n = ZERO_N.load(Ordering::Acquire);
     if let (Some(ev), true) = (ZERO_DONE.get(), n > 0) {
         if ev.0.signaledValue() < n {
@@ -2650,7 +2721,7 @@ fn write_args(ring: &mut Ring, layout: &shader::Layout, b: &Binds, extra: &[(u32
         return None;
     }
     let a = ring.alloc(layout.size as u64, RING_ALIGN);
-    let words = a.ptr as *mut u64;
+    let words = ::platform::guestspace::host(a.ptr as u64) as *mut u64;
     // SAFETY: the core keeps bound sets alive until the command buffer completes.
     let set_values = if b.set != 0 { unsafe { DESC_SETS.object(b.set) }.map(|s| s.values.lock().unwrap()) } else { None };
     let values: &Values = match &set_values {

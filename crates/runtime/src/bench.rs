@@ -88,7 +88,7 @@ pub extern "sysv64" fn area_hook(regs: *const u64, _arg: u32) {
     if mgr < 0x10000 {
         return;
     }
-    let (zone, pending) = unsafe { (((mgr + 0x298) as *const u32).read_volatile(), ((mgr + 0x29c) as *const u32).read_volatile()) };
+    let (zone, pending) = unsafe { ((::platform::guestspace::host(((mgr + 0x298)) as u64) as *const u32).read_volatile(), (::platform::guestspace::host(((mgr + 0x29c)) as u64) as *const u32).read_volatile()) };
     let z = ((zone as u64) << 32) | pending as u64;
     ZONE.store(z, Relaxed);
     if trace() && LAST_ZONE.swap(z, Relaxed) != z {
@@ -107,7 +107,7 @@ pub fn frame(app: u64) {
         return;
     }
     let Some(base) = crate::loader::main_module().map(|m| m.base) else { return };
-    let rd = |a: u64| if a < 0x10000 { 0 } else { unsafe { (a as *const u64).read_volatile() } };
+    let rd = |a: u64| if a < 0x10000 { 0 } else { unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_volatile() } };
     let gm = rd(rd(app + 0x28e8) + 0x28);
     if gm < 0x10000 {
         return;
@@ -128,7 +128,7 @@ pub fn frame(app: u64) {
     if p < 0x10000 {
         return;
     }
-    let xform: [f32; 12] = unsafe { std::ptr::read_unaligned(p as *const [f32; 12]) };
+    let xform: [f32; 12] = unsafe { std::ptr::read_unaligned(::platform::guestspace::host(p as u64) as *const [f32; 12]) };
     let e = to_euler(&xform, 1);
     let z = ZONE.load(Relaxed);
     let rec = Rec {
@@ -150,9 +150,9 @@ pub fn gate(left_ptr: u64) {
     if !GATE.load(Relaxed) {
         return;
     }
-    let left = f32::from_bits(unsafe { std::ptr::read_volatile(left_ptr as *const u32) });
+    let left = f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(left_ptr as u64) as *const u32) });
     if left > 60.0 && GATE.swap(false, Relaxed) {
-        unsafe { std::ptr::write_volatile(left_ptr as *mut u32, 0f32.to_bits()) };
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(left_ptr as u64) as *mut u32, 0f32.to_bits()) };
         crate::info!("bench: the plan's gate opened ({left:.0} s left)");
     }
 }

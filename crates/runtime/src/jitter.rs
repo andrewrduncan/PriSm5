@@ -54,9 +54,9 @@ fn halton(mut i: u64, b: u64) -> f32 {
 
 /// The title's point `i` (0-based): its table once filled, else the same Halton point.
 fn point(base: u64, i: u64) -> (f32, f32) {
-    let filled = base != 0 && unsafe { ((base + TABLE_GUARD) as *const u8).read_volatile() } != 0;
+    let filled = base != 0 && unsafe { (::platform::guestspace::host(((base + TABLE_GUARD)) as u64) as *const u8).read_volatile() } != 0;
     if filled {
-        let p = (base + TABLE + 8 * i) as *const u32;
+        let p = ::platform::guestspace::host(((base + TABLE + 8 * i)) as u64) as *const u32;
         let (x, y) = unsafe { (p.read_volatile(), p.add(1).read_volatile()) };
         (f32::from_bits(x), f32::from_bits(y))
     } else {
@@ -87,7 +87,7 @@ fn camdump_once(rdi: u64, rsi: u64, frame: u64) {
         return;
     }
     // SAFETY: readable guest memory (checked above), copied as it is now.
-    let bytes = unsafe { std::slice::from_raw_parts(rdi as *const u8, CAMDUMP_BYTES) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(rdi as u64) as *const u8, CAMDUMP_BYTES) }.to_vec();
     let path = dir.join(format!("viewdump-{frame}.bin"));
     match std::fs::write(&path, &bytes) {
         Ok(()) => crate::info!("viewdump: view {rdi:#x} (scale at {rsi:#x}) of frame {frame} written to {}", path.display()),
@@ -101,7 +101,7 @@ fn camdump_once(rdi: u64, rsi: u64, frame: u64) {
             continue;
         }
         // SAFETY: readable guest memory (checked above).
-        let t = unsafe { std::slice::from_raw_parts(p as *const u8, CAMDUMP_BYTES) }.to_vec();
+        let t = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(p as u64) as *const u8, CAMDUMP_BYTES) }.to_vec();
         if std::fs::write(dir.join(format!("viewdump-{frame}-{off:03x}.bin")), &t).is_ok() {
             followed.push(format!("+{off:#x} -> {p:#x}"));
         }
@@ -127,7 +127,7 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
     }
     // The frame's camera for frame generation: the view constants it builds (`[rdi+0x40]`).
     if crate::gpu::upscale::framegen::ready() {
-        let vc = unsafe { ((rdi + 0x40) as *const u64).read_volatile() };
+        let vc = unsafe { (::platform::guestspace::host(((rdi + 0x40)) as u64) as *const u64).read_volatile() };
         crate::gpu::upscale::framegen::note_camera(j.frame, vc);
     }
     let mut q = QUEUE.lock();
@@ -157,28 +157,28 @@ pub extern "sysv64" fn hook(regs: *const u64, _arg: u32) {
 /// The function's result for these arguments, in pixels; None where it returns no jitter.
 unsafe fn compute(base: u64, rdi: u64, rsi: u64, edx: u32) -> Option<Jitter> {
     unsafe {
-        let settings = ((rdi + 0x68) as *const u64).read_volatile();
+        let settings = (::platform::guestspace::host(((rdi + 0x68)) as u64) as *const u64).read_volatile();
         if settings == 0 {
             return None;
         }
-        let forced = ((settings + 0xaac) as *const i32).read_volatile();
+        let forced = (::platform::guestspace::host(((settings + 0xaac)) as u64) as *const i32).read_volatile();
         if forced < 0 {
-            let aa = ((settings + 0xaa0) as *const i32).read_volatile();
-            let on = ((settings + 0xaa8) as *const u8).read_volatile();
+            let aa = (::platform::guestspace::host(((settings + 0xaa0)) as u64) as *const i32).read_volatile();
+            let on = (::platform::guestspace::host(((settings + 0xaa8)) as u64) as *const u8).read_volatile();
             if aa == 0 || on != 1 {
                 return None;
             }
         }
         let phases = if edx == 0 { ENTRIES } else { (edx as u64).min(ENTRIES) };
-        let frame_obj = ((rdi + 0x10) as *const u64).read_volatile();
+        let frame_obj = (::platform::guestspace::host(((rdi + 0x10)) as u64) as *const u64).read_volatile();
         if frame_obj == 0 {
             return None;
         }
-        let frame = ((frame_obj + 0x78) as *const u32).read_volatile() as u64;
+        let frame = (::platform::guestspace::host(((frame_obj + 0x78)) as u64) as *const u32).read_volatile() as u64;
         let index = if forced >= 0 { forced as u64 } else { frame };
         let i = index % phases;
         let (px, py) = point(base, i);
-        let (sx, sy) = (f32::from_bits((rsi as *const u32).read_volatile()), f32::from_bits(((rsi + 4) as *const u32).read_volatile()));
+        let (sx, sy) = (f32::from_bits((::platform::guestspace::host(rsi as u64) as *const u32).read_volatile()), f32::from_bits((::platform::guestspace::host(((rsi + 4)) as u64) as *const u32).read_volatile()));
         // Clip space spans 2 units over the image: with the scale a pixel's width in clip
         // space halved (1 / size), the offset in pixels is (2p - 1) / 2 (the logged scale tells).
         Some(Jitter { x: px - 0.5, y: py - 0.5, index: i as u32, phases: phases as u32, scale: (sx, sy), frame })

@@ -31,7 +31,7 @@ unsafe fn read(at: u64, words: &mut [u64]) -> usize {
 }
 // Called only with the kernel-supplied machine context on the interrupted thread.
 unsafe fn capture(s: &Sample, context: *mut libc::c_void, stack_only: bool, read_words: impl Fn(u64, &mut [u64]) -> usize) {
-    let g = unsafe { crate::platform::sys::gregs(context as *const libc::ucontext_t) };
+    let g = unsafe { crate::platform::sys::gregs(::platform::guestspace::host(context as u64) as *const libc::ucontext_t) };
     for (v, r) in s.registers.iter().zip([crate::platform::sys::REG_RIP, crate::platform::sys::REG_RSP, crate::platform::sys::REG_RBP]) {
         v.store(g[r as usize] as u64, Relaxed);
     }
@@ -89,9 +89,41 @@ pub fn dump(dir: &std::path::Path, why: &str) -> std::io::Result<()> {
     let _report = REPORT.try_lock().ok_or_else(|| std::io::Error::other("another thread report is in progress"))?;
     let mut f = std::fs::File::create(dir.join("hang-threads.txt"))?;
     writeln!(f, "{why}\nNon-atomic snapshot; raw stack words are not a backtrace.")?;
-    let maps = std::fs::read("/proc/self/maps")?;
     let mut m = std::fs::File::create(dir.join("hang-maps.txt"))?;
-    m.write_all(&maps)?; m.sync_all()?;
+    #[cfg(target_os = "macos")]
+    macos::maps(&mut m)?;
+    #[cfg(not(target_os = "macos"))]
+    m.write_all(&std::fs::read("/proc/self/maps")?)?;
+    m.sync_all()?;
+    threads(&mut f)?;
+    writeln!(f, "{}", crate::gpu::cp::hang_waits())?;
+    f.sync_all()
+}
+
+/// What the guest threads on host thread `tid` wait for in the HLE.
+fn hle_waits(f: &mut dyn Write, guests: &[&'static crate::thread::GuestThread], tid: u64) -> std::io::Result<()> {
+    for t in guests.iter().filter(|t| t.host_tid.load(Relaxed) == tid) {
+        // Do not call detail callbacks which may need an object's lock or lifetime.
+        if let Some(w) = t.wait.try_lock() {
+            if let Some(w) = w.as_ref() { writeln!(f, "HLE: {} object={:#x} elapsed={:.3}s", w.what, w.obj, w.since.elapsed().as_secs_f64())?; }
+            else { writeln!(f, "HLE: no registered wait; guest id={}", t.id)?; }
+        } else { writeln!(f, "HLE: wait registry busy")?; }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[path = "hang_macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
+    let guests = crate::thread::THREADS.try_lock().map(|g| g.clone()).unwrap_or_default();
+    macos::threads(f, |out, tid| hle_waits(out, &guests, tid))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn threads(f: &mut std::fs::File) -> std::io::Result<()> {
     let mut tasks: Vec<_> = std::fs::read_dir("/proc/self/task")?.flatten().filter_map(|t| {
         Some((t.file_name().to_string_lossy().parse::<i32>().ok()?, t.path()))
     }).collect();
@@ -118,13 +150,7 @@ pub fn dump(dir: &std::path::Path, why: &str) -> std::io::Result<()> {
                 Err(e) => writeln!(f, "{name}: unavailable ({e})")?,
             }
         }
-        for t in guests.iter().filter(|t| t.host_tid.load(Relaxed) == *tid as u64) {
-            // Do not call detail callbacks which may need an object's lock or lifetime.
-            if let Some(w) = t.wait.try_lock() {
-                if let Some(w) = w.as_ref() { writeln!(f, "HLE: {} object={:#x} elapsed={:.3}s", w.what, w.obj, w.since.elapsed().as_secs_f64())?; }
-                else { writeln!(f, "HLE: no registered wait; guest id={}", t.id)?; }
-            } else { writeln!(f, "HLE: wait registry busy")?; }
-        }
+        hle_waits(f, &guests, *tid as u64)?;
         if i < LIMIT {
             if let Ok(signal) = signal {
                 let s = &SAMPLES[i];
@@ -148,8 +174,7 @@ pub fn dump(dir: &std::path::Path, why: &str) -> std::io::Result<()> {
             writeln!(f)?;
         }
     }
-    writeln!(f, "{}", crate::gpu::cp::hang_waits())?;
-    f.sync_all()
+    Ok(())
 }
 
 #[path = "slow_chunk.rs"]
@@ -172,17 +197,23 @@ mod tests {
             rx.recv().unwrap();
         }).unwrap();
         let tid = started.recv().unwrap();
+        // (Each system's names for a thread's program counter and for what it is blocked in.)
+        let (pc, blocked) = if cfg!(target_os = "macos") { ("pc", "state: waiting") } else { ("rip", "wchan:") };
+        let sampled = format!("tid {tid}: {pc}=0x");
         let dir = std::env::temp_dir().join(format!("prism5-hang-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         super::dump(&dir, "test hang").unwrap();
         let text = std::fs::read_to_string(dir.join("hang-threads.txt")).unwrap();
-        assert!(text.contains("hang-test-sleep")); assert!(text.contains(&format!("tid {tid}: rip=0x")));
-        assert!(text.contains("raw stack:")); assert!(text.contains("wchan:"));
+        assert!(text.contains("hang-test-sleep")); assert!(text.contains(&sampled));
+        assert!(text.contains("raw stack:")); assert!(text.contains(blocked));
+        let maps = std::fs::read_to_string(dir.join("hang-maps.txt")).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert!(maps.contains(exe.file_name().unwrap().to_str().unwrap()), "the program's own code is in the maps");
         // Ctrl+F10 may precede a later watchdog: it must not consume the only report.
         super::dump(&dir, "second report").unwrap();
         let text = std::fs::read_to_string(dir.join("hang-threads.txt")).unwrap();
         assert!(text.contains("second report"));
-        assert!(text.contains(&format!("tid {tid}: rip=0x")));
+        assert!(text.contains(&sampled));
         tx.send(()).unwrap(); worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }

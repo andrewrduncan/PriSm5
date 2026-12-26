@@ -257,9 +257,9 @@ pub extern "sysv64" fn automation_wait_hook(regs: *const u64, _arg: u32) {
     if !SKIP_FIRST_WAIT.load(Relaxed) {
         return;
     }
-    let left = f32::from_bits(unsafe { std::ptr::read_volatile(rdi as *const u32) });
+    let left = f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(rdi as u64) as *const u32) });
     if left > 60.0 && SKIP_FIRST_WAIT.swap(false, Relaxed) {
-        unsafe { std::ptr::write_volatile(rdi as *mut u32, 0f32.to_bits()) };
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(rdi as u64) as *mut u32, 0f32.to_bits()) };
         WAIT_SKIPPED_S.store(left as u32, Relaxed);
     }
 }

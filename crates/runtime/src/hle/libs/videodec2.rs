@@ -156,7 +156,7 @@ impl Decoder {
                 self.refused += 1;
                 return ERROR_FRAME_BUFFER_SIZE;
             }
-            std::ptr::copy_nonoverlapping(p.nv12.as_ptr(), buf as *mut u8, bytes as usize);
+            std::ptr::copy_nonoverlapping(p.nv12.as_ptr(), ::platform::guestspace::host(buf as u64) as *mut u8, bytes as usize);
             *fb.add(frame_buffer::ACCEPTED) = 1;
             *out.add(output::VALID) = 1;
             *out.add(output::ERROR_FRAME) = 0;
@@ -167,7 +167,7 @@ impl Decoder {
             *(out.add(output::HEIGHT) as *mut u32) = rows;
             *(out.add(output::BUFFER) as *mut u64) = buf;
             *(out.add(output::BUFFER_SIZE) as *mut u64) = bytes;
-            if *(out as *const u64) >= output::SIZE {
+            if *(::platform::guestspace::host(out as u64) as *const u64) >= output::SIZE {
                 *(out.add(output::FORMAT) as *mut u32) = 0; // NV12
                 *(out.add(output::PITCH_BYTES) as *mut u32) = pitch;
             }
@@ -190,7 +190,7 @@ unsafe fn clear(fb: *mut u8, out: *mut u8) {
 sysv! {
     fn sceVideodec2QueryComputeMemoryInfo(info: *mut u8) -> i32 {
         if info.is_null() { return ERROR_ARGUMENT_POINTER; }
-        if *(info as *const u64) != COMPUTE_MEMORY_INFO_SIZE { return ERROR_STRUCT_SIZE; }
+        if *(::platform::guestspace::host(info as u64) as *const u64) != COMPUTE_MEMORY_INFO_SIZE { return ERROR_STRUCT_SIZE; }
         *(info.add(0x08) as *mut u64) = WORK_MEMORY;
         *(info.add(0x10) as *mut u64) = 0;
         0
@@ -207,7 +207,7 @@ sysv! {
     }
     fn sceVideodec2QueryDecoderMemoryInfo(cfg: *const u8, mem: *mut u8) -> i32 {
         if cfg.is_null() || mem.is_null() { return ERROR_ARGUMENT_POINTER; }
-        if *(cfg as *const u64) != CONFIG_SIZE || *(mem as *const u64) != MEMORY_INFO_SIZE { return ERROR_STRUCT_SIZE; }
+        if *(::platform::guestspace::host(cfg as u64) as *const u64) != CONFIG_SIZE || *(::platform::guestspace::host(mem as u64) as *const u64) != MEMORY_INFO_SIZE { return ERROR_STRUCT_SIZE; }
         let (w, h) = (*(cfg.add(config::MAX_WIDTH) as *const i32), *(cfg.add(config::MAX_HEIGHT) as *const i32));
         if w <= 0 || h <= 0 { return ERROR_FRAME_WIDTH_HEIGHT; }
         let (_, _, bytes) = layout(w as u32, h as u32);
@@ -221,7 +221,7 @@ sysv! {
     }
     fn sceVideodec2CreateDecoder(cfg: *const u8, mem: *const u8, out: *mut u64) -> i32 {
         if cfg.is_null() || mem.is_null() || out.is_null() { return ERROR_ARGUMENT_POINTER; }
-        if *(cfg as *const u64) != CONFIG_SIZE || *(mem as *const u64) != MEMORY_INFO_SIZE { return ERROR_STRUCT_SIZE; }
+        if *(::platform::guestspace::host(cfg as u64) as *const u64) != CONFIG_SIZE || *(::platform::guestspace::host(mem as u64) as *const u64) != MEMORY_INFO_SIZE { return ERROR_STRUCT_SIZE; }
         let codec = *(cfg.add(config::CODEC_TYPE) as *const u32);
         if codec != CODEC_AVC {
             crate::warn!("videodec2: a decoder for codec {codec:#x} (only H.264 is decoded): refused");

@@ -106,7 +106,7 @@ sysv! {
         let l = t - west as i64 + dstsec as i64;
         if !local.is_null() { *local = l; }
         if !ts.is_null() {
-            *(ts as *mut i64) = t;
+            *(::platform::guestspace::host(ts as u64) as *mut i64) = t;
             *(ts.add(8) as *mut u32) = west as u32;
             *(ts.add(12) as *mut u32) = dstsec as u32;
         }
@@ -123,7 +123,7 @@ sysv! {
         let (west, dstsec) = zone_at_utc(u).unwrap_or((west, 0));
         if !utc.is_null() { *utc = u; }
         if !ts.is_null() {
-            *(ts as *mut i64) = u;
+            *(::platform::guestspace::host(ts as u64) as *mut i64) = u;
             *(ts.add(8) as *mut u32) = west as u32;
             *(ts.add(12) as *mut u32) = dstsec as u32;
         }

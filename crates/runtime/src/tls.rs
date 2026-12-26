@@ -89,13 +89,13 @@ pub fn alloc_thread_area(thread_ptr: u64) -> u64 {
             continue;
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(m.init_image as *const u8, (tp - m.offset) as *mut u8, m.init_size as usize);
+            std::ptr::copy_nonoverlapping(::platform::guestspace::host(m.init_image as u64) as *const u8, ::platform::guestspace::host(((tp - m.offset)) as u64) as *mut u8, m.init_size as usize);
         }
     }
     unsafe {
-        *(tp as *mut u64) = tp;
-        *((tp + 8) as *mut u64) = 0;
-        *((tp + 0x10) as *mut u64) = thread_ptr;
+        *(::platform::guestspace::host(tp as u64) as *mut u64) = tp;
+        *(::platform::guestspace::host(((tp + 8)) as u64) as *mut u64) = 0;
+        *(::platform::guestspace::host(((tp + 0x10)) as u64) as *mut u64) = thread_ptr;
     }
     tp
 }
@@ -123,7 +123,7 @@ pub fn get_addr(index: u64, offset: u64) -> u64 {
             let layout = Layout::from_size_align(m.mem_size.max(16) as usize, m.align.max(16) as usize).unwrap();
             let p = unsafe { alloc_zeroed(layout) } as u64;
             unsafe {
-                std::ptr::copy_nonoverlapping(m.init_image as *const u8, p as *mut u8, m.init_size as usize);
+                std::ptr::copy_nonoverlapping(::platform::guestspace::host(m.init_image as u64) as *const u8, ::platform::guestspace::host(p as u64) as *mut u8, m.init_size as usize);
             }
             p
         })

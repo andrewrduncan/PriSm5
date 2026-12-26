@@ -7,7 +7,7 @@ pub use ::platform::sys::*;
 pub unsafe fn gregs<'a>(uc: *const libc::ucontext_t) -> &'a mut [i64] {
     #[cfg(target_os = "linux")]
     {
-        let gregs = unsafe { &mut (*(uc as *mut libc::ucontext_t)).uc_mcontext.gregs };
+        let gregs = unsafe { &mut (*(::platform::guestspace::host(uc as u64) as *mut libc::ucontext_t)).uc_mcontext.gregs };
         &mut gregs[..]
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]

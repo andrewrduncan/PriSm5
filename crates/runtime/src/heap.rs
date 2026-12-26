@@ -188,7 +188,7 @@ pub mod linux {
             return;
         }
         unsafe { mi_option_set(MI_OPTION_DISALLOW_OS_ALLOC, 1) };
-        if !unsafe { mi_manage_os_memory(p as *mut u8, ARENA_BYTES, false, false, true, -1) } {
+        if !unsafe { mi_manage_os_memory(::platform::guestspace::host(p as u64) as *mut u8, ARENA_BYTES, false, false, true, -1) } {
             crate::warn!("host heap: mimalloc refused its arena; glibc's stays");
             return;
         }

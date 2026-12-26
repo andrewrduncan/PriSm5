@@ -20,7 +20,7 @@ impl Pool {
             None => carve(c),
         };
         self.class.insert(p, c);
-        unsafe { std::ptr::write_bytes(p as *mut u8, 0, c as usize) };
+        unsafe { std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 0, c as usize) };
         p
     }
 

@@ -166,11 +166,11 @@ fn apply_aspect() {
     if a == 0 || base == 0 {
         return;
     }
-    let vo = unsafe { ((base + 0x2F0A988) as *const u64).read_volatile() };
+    let vo = unsafe { (::platform::guestspace::host(((base + 0x2F0A988)) as u64) as *const u64).read_volatile() };
     if vo == 0 {
         return;
     }
-    let p = (vo + 4) as *mut u32;
+    let p = ::platform::guestspace::host(((vo + 4)) as u64) as *mut u32;
     let cur = unsafe { p.read_volatile() };
     if cur != a {
         unsafe { p.write_volatile(a) };
@@ -349,7 +349,7 @@ fn hold(regs: *const u64, reg: usize) {
     if m == 0 {
         return;
     }
-    unsafe { *(regs as *mut u64).add(reg) = m as u64 };
+    unsafe { *(::platform::guestspace::host(regs as u64) as *mut u64).add(reg) = m as u64 };
     HELD.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -553,7 +553,7 @@ fn swap_output(at: u64, site: usize) {
     if o == 0 || at == 0 {
         return;
     }
-    let p = at as *mut u32;
+    let p = ::platform::guestspace::host(at as u64) as *mut u32;
     unsafe {
         if (p.read_volatile(), p.add(1).read_volatile()) == (3840, 2160) {
             p.write_volatile((o >> 32) as u32);
@@ -580,12 +580,12 @@ pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
     }
     // Only for the 4K-output modes (the boot's 1080p mode keeps its own).
     let out = rbp.wrapping_sub(0x3C);
-    let (ow, oh) = unsafe { ((out as *const u32).read_volatile(), ((out + 4) as *const u32).read_volatile()) };
+    let (ow, oh) = unsafe { ((::platform::guestspace::host(out as u64) as *const u32).read_volatile(), (::platform::guestspace::host(((out + 4)) as u64) as *const u32).read_volatile()) };
     if (ow, oh) != (3840, 2160) && (o == 0 || (ow as u64, oh as u64) != (o >> 32, o & 0xFFFF_FFFF)) {
         return;
     }
     let at = rbp.wrapping_sub(0x4C);
-    let old = unsafe { ((at as *const u32).read_volatile(), ((at + 4) as *const u32).read_volatile()) };
+    let old = unsafe { ((::platform::guestspace::host(at as u64) as *const u32).read_volatile(), (::platform::guestspace::host(((at + 4)) as u64) as *const u32).read_volatile()) };
     let (w, h) = if r != 0 {
         ((r >> 32) as u32, r as u32)
     } else {
@@ -601,8 +601,8 @@ pub extern "sysv64" fn hook_render_size(regs: *const u64, _arg: u32) {
         shaped_lines(old.1, sw, sh)
     };
     unsafe {
-        (at as *mut u32).write_volatile(w);
-        ((at + 4) as *mut u32).write_volatile(h);
+        (::platform::guestspace::host(at as u64) as *mut u32).write_volatile(w);
+        (::platform::guestspace::host(((at + 4)) as u64) as *mut u32).write_volatile(h);
     }
     if RENDER_SET.fetch_add(1, Ordering::Relaxed) < 8 {
         crate::info!("render size {w}x{h} set (the mode's was {}x{})", old.0, old.1);
@@ -630,8 +630,8 @@ pub extern "sysv64" fn hook_targets(regs: *const u64, _arg: u32) {
         return;
     }
     unsafe {
-        *(regs as *mut u64).add(7) = o >> 32;
-        *(regs as *mut u64).add(6) = o & 0xFFFF_FFFF;
+        *(::platform::guestspace::host(regs as u64) as *mut u64).add(7) = o >> 32;
+        *(::platform::guestspace::host(regs as u64) as *mut u64).add(6) = o & 0xFFFF_FFFF;
     }
     if OUTPUT_SET[2].fetch_add(1, Ordering::Relaxed) < 4 {
         crate::info!("output size {}x{} set (display target)", o >> 32, o as u32);
@@ -679,8 +679,8 @@ pub extern "sysv64" fn hook_size_getter(regs: *const u64, _arg: u32) {
         return;
     }
     unsafe {
-        *(regs as *mut u64).add(9) = o >> 32;
-        *(regs as *mut u64).add(10) = o & 0xFFFF_FFFF;
+        *(::platform::guestspace::host(regs as u64) as *mut u64).add(9) = o >> 32;
+        *(::platform::guestspace::host(regs as u64) as *mut u64).add(10) = o & 0xFFFF_FFFF;
     }
     if OUTPUT_SET[4].fetch_add(1, Ordering::Relaxed) < 4 {
         crate::info!("output size {}x{} set (size getter)", o >> 32, o as u32);
@@ -719,7 +719,7 @@ pub extern "sysv64" fn hook_snapshot(regs: *const u64, _arg: u32) {
     }
     let r14 = unsafe { *regs.add(14) };
     if r14 != 0 {
-        unsafe { ((r14 + 0x390 + 0xD30) as *mut u32).write_volatile(m) };
+        unsafe { (::platform::guestspace::host(((r14 + 0x390 + 0xD30)) as u64) as *mut u32).write_volatile(m) };
     }
 }
 }

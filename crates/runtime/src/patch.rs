@@ -507,7 +507,7 @@ fn has_fs_mem(ins: &Instruction) -> bool {
 
 /// Debug aid: disassembles a function range around `site` (module-relative).
 pub fn dump_around(base: u64, range: (u64, u64), site: u64) {
-    let code = unsafe { std::slice::from_raw_parts((base + range.0) as *const u8, (range.1 - range.0) as usize) };
+    let code = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(((base + range.0)) as u64) as *const u8, (range.1 - range.0) as usize) };
     let mut dec = Decoder::with_ip(64, code, base + range.0, DecoderOptions::NONE);
     let mut fmt = iced_x86::FastFormatter::new();
     let mut ins = Instruction::default();
@@ -539,7 +539,7 @@ mod linux_tests {
             0x64, 0xc7, 0x04, 0x25, 0x28, 0, 0, 0, 7, 3, 2, 0xa0, 0xc3];
         let area = vm::Reservation::new_at(0, 8192).unwrap();
         area.protect(0, 8192, vm::READ | vm::WRITE).unwrap();
-        let bytes = unsafe { std::slice::from_raw_parts_mut(area.base() as *mut u8, 8192) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host((area.base()) as u64) as *mut u8, 8192) };
         bytes[..original.len()].copy_from_slice(&original);
         let (image, tramp) = bytes.split_at_mut(4096);
         let mut p = Patcher { image, base: area.base() as u64, tls_slot_disp: teb_tls_slot_offset(0), tramp_base: area.base() as u64 + 4096, tramp, tramp_used: 0 };
@@ -565,7 +565,7 @@ mod linux_tests {
     fn run_patched(code: &[u8], guard: u64) -> u64 {
         let area = vm::Reservation::new_at(0, 8192).unwrap();
         area.protect(0, 8192, vm::READ | vm::WRITE).unwrap();
-        let bytes = unsafe { std::slice::from_raw_parts_mut(area.base() as *mut u8, 8192) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host((area.base()) as u64) as *mut u8, 8192) };
         bytes[..code.len()].copy_from_slice(code);
         let (image, tramp) = bytes.split_at_mut(4096);
         let mut p = Patcher { image, base: area.base() as u64, tls_slot_disp: teb_tls_slot_offset(0), tramp_base: area.base() as u64 + 4096, tramp, tramp_used: 0 };

@@ -279,7 +279,7 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 let sampled = match class { NumClass::Float => tr.t.f32, NumClass::Sint => tr.t.i32, NumClass::Uint => tr.t.u32 };
                 let ty = tr.b.type_image(sampled, spirv::Dim::Dim2D, 0, 1, 0, 1, spirv::ImageFormat::Unknown, None);
                 let held = if table {
-                    let n = tr.u(crate::translate::IMAGE_TABLE_LEN);
+                    let n = tr.u(crate::translate::table_len(&tr.plan, ri, tr.spec.learn));
                     tr.b.type_array(ty, n)
                 } else {
                     ty
@@ -728,9 +728,10 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let learned = crate::translate::learn_info_offset(&tr.plan, r, tr.spec.learn);
     if let Some(list) = learned.or(crate::translate::pick_info_offset(&tr.plan, r)) {
+        let len = crate::translate::table_len(&tr.plan, r, tr.spec.learn);
         // The entries' offsets in rising order: the last one not past this offset, halving
         // (an offset not listed, which the draw's records do not name, gets another's entry).
-        let (mut idx, mut step) = (tr.u(0), crate::translate::IMAGE_TABLE_LEN / 2);
+        let (mut idx, mut step) = (tr.u(0), len / 2);
         while step > 0 {
             let s = tr.u(step);
             let next = e(tr.b.i_add(u, None, idx, s))?;
@@ -745,7 +746,7 @@ pub(super) fn table_index(tr: &mut T, ins: &Inst, r: usize, pc: u32) -> R<Word> 
         // (One not learned yet gets the last entry, which is left empty.)
         if learned.is_some() {
             let found = same_offset(tr, list, idx, off)?;
-            let none = tr.u(crate::translate::IMAGE_TABLE_LEN - 1);
+            let none = tr.u(len - 1);
             idx = e(tr.b.select(u, None, found, idx, none))?;
         }
         tr.b.decorate(idx, Decoration::NonUniform, []);
@@ -802,7 +803,7 @@ fn note_missed(tr: &mut T, ins: &Inst, r: usize, pc: u32, idx: Word) -> R<()> {
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let found = same_offset(tr, list, idx, off)?;
-    let number = tr.sgpr_data(list + crate::translate::IMAGE_TABLE_LEN)?;
+    let number = tr.sgpr_data(list + tr.spec.learn.len())?;
     let zero = tr.u(0);
     let noted = e(tr.b.i_not_equal(bt, None, number, zero))?;
     let lost = e(tr.b.logical_not(bt, None, found))?;

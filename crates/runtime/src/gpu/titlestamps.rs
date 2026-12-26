@@ -109,9 +109,9 @@ fn replace(s: Stamp, t: u64) -> bool {
     // SAFETY: aligned and mapped guest memory; the title's own accesses are atomic at this size.
     unsafe {
         if s.wide {
-            AtomicU64::from_ptr(s.addr as *mut u64).compare_exchange(s.first, t, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            AtomicU64::from_ptr(::platform::guestspace::host(s.addr as u64) as *mut u64).compare_exchange(s.first, t, Ordering::AcqRel, Ordering::Relaxed).is_ok()
         } else {
-            AtomicU32::from_ptr(s.addr as *mut u32).compare_exchange(s.first as u32, t as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            AtomicU32::from_ptr(::platform::guestspace::host(s.addr as u64) as *mut u32).compare_exchange(s.first as u32, t as u32, Ordering::AcqRel, Ordering::Relaxed).is_ok()
         }
     }
 }

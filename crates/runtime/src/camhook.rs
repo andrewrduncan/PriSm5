@@ -68,11 +68,11 @@ pub fn camera_yaw() -> Option<f32> {
 }
 
 fn rd32(a: u64) -> u32 {
-    unsafe { (a as *const u32).read_volatile() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_volatile() }
 }
 
 fn rdf(a: u64) -> f32 {
-    unsafe { (a as *const f32).read_volatile() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const f32).read_volatile() }
 }
 
 guest! {
@@ -80,9 +80,9 @@ guest! {
 /// controller. Reads only.
 pub extern "sysv64" fn controller_hook(regs: *const u64, _arg: u32) {
     let ctx = unsafe { *regs.add(3) };
-    let ctl = unsafe { (ctx as *const u64).read_volatile() };
+    let ctl = unsafe { (::platform::guestspace::host(ctx as u64) as *const u64).read_volatile() };
     STATS[0].fetch_add(1, Ordering::Relaxed);
-    let free = ctl != 0 && unsafe { ((ctl + DEVICE) as *const u8).read_volatile() } == 1 && rd32(ctx + CTX_FLAGS) & 0x200 != 0;
+    let free = ctl != 0 && unsafe { (::platform::guestspace::host(((ctl + DEVICE)) as u64) as *const u8).read_volatile() } == 1 && rd32(ctx + CTX_FLAGS) & 0x200 != 0;
     FREE.store(free, Ordering::Relaxed);
     LAST_MS.store(now_ms(), Ordering::Relaxed);
     if !free {
@@ -127,7 +127,7 @@ pub extern "sysv64" fn rig_hook(regs: *const u64, _arg: u32) {
 /// `DS_CAMDEBUG=1` the rigs: mode, controllers (+0x60, +0x68) and their
 /// fields +0x124..+0x13c (debug `cam`).
 pub fn describe() -> String {
-    let q = |a: u64| unsafe { (a as *const u64).read_volatile() };
+    let q = |a: u64| unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_volatile() };
     let parts: Vec<String> = SEEN.lock().iter().map(|&c| format!("{c:#x} pitch {:.5} yaw {:.5}", rdf(c + PITCH), rdf(c + YAW))).collect();
     let rigs: Vec<String> = RIGS
         .lock()
@@ -144,7 +144,7 @@ pub fn describe() -> String {
 /// floats from +0x40 to +0x280, one line each (diffed between moments to find the fields a mode
 /// turns).
 pub fn dump() -> String {
-    let q = |a: u64| unsafe { (a as *const u64).read_volatile() };
+    let q = |a: u64| unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_volatile() };
     let floats = |c: u64| -> String {
         (0x40..0x280u64).step_by(4).map(|o| format!("{o:x}:{:.4}", rdf(c + o))).collect::<Vec<_>>().join(" ")
     };

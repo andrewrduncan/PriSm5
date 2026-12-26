@@ -54,7 +54,7 @@ impl NativeHost for Host {
         guarded(|table| {
             // SAFETY: an aligned dword in a CPU-readable guest mapping, kept by the table's lock.
             // (Volatile: the GPU or the title may be writing it.)
-            covered(table, va, 4).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
+            covered(table, va, 4).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(va as u64) as *const u32) })
         })
     }
 
@@ -63,7 +63,7 @@ impl NativeHost for Host {
         let ran = guarded(|table| {
             let read = |va: u64| -> Option<u32> {
                 // SAFETY: an aligned dword in a CPU-readable guest mapping, kept by the table's lock.
-                (va % 4 == 0 && covered(table, va, 4)).then(|| unsafe { std::ptr::read_volatile(va as *const u32) })
+                (va % 4 == 0 && covered(table, va, 4)).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(va as u64) as *const u32) })
             };
             (f.take().unwrap())(&read);
             Some(())
@@ -83,7 +83,7 @@ impl NativeHost for Host {
         // (The size registry's lock before the mapping table's, never inside it.)
         let size = crate::hle::libs::agc::shader_code_size(code_base).map(|s| s as u64 & !3);
         guarded(|table| {
-            let read = |i: u64| unsafe { std::ptr::read_volatile((code_base + 4 * i) as *const u32) };
+            let read = |i: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((code_base + 4 * i)) as u64) as *const u32) };
             match size {
                 Some(n) if n >= 4 && n <= 16 * PROGRAM_MAX => {
                     // SAFETY: inside CPU-readable mappings, checked under the table's lock.
@@ -123,7 +123,7 @@ impl NativeHost for Host {
         exact_extent && guarded(|table| {
             Some(covered(table, code_base, bytes) && expected.iter().enumerate().all(|(i, &word)| {
                 // SAFETY: the exact extent is CPU-readable under this mapping guard.
-                unsafe { std::ptr::read_volatile((code_base + 4 * i as u64) as *const u32) == word }
+                unsafe { std::ptr::read_volatile(::platform::guestspace::host(((code_base + 4 * i as u64)) as u64) as *const u32) == word }
             }))
         }).unwrap_or(false)
     }

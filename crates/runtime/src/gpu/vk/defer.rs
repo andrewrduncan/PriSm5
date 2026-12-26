@@ -1246,9 +1246,9 @@ pub fn push_descriptors(cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout
             let buf = if k == 2 { l.put_ref(x.p_buffer_info, n) } else { 0 };
             let tex = if k == 3 { l.put_ref(x.p_texel_buffer_view, n) } else { 0 };
             let y = &mut l.items::<vk::WriteDescriptorSet<'static>>(w)[i];
-            y.p_image_info = img as *const _;
-            y.p_buffer_info = buf as *const _;
-            y.p_texel_buffer_view = tex as *const _;
+            y.p_image_info = ::platform::guestspace::host(img as u64) as *const _;
+            y.p_buffer_info = ::platform::guestspace::host(buf as u64) as *const _;
+            y.p_texel_buffer_view = ::platform::guestspace::host(tex as u64) as *const _;
         }
         l.ops.push(Op::PushDescriptors(bp, layout, set, w));
     })
