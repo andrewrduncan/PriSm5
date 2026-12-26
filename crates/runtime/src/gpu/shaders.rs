@@ -5731,7 +5731,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
 #[cfg(test)]
 mod ps_interlock_tests {
     /// A pixel program's spec takes the device's pixel interlock (800bf5fab set it only in
-    /// apply_modes, which pixel programs never pass: every POPS program ran unordered, Yōtei ya6).
+    /// apply_modes, which pixel programs never pass: every POPS program ran unordered).
     #[test]
     fn a_pixel_programs_spec_takes_the_devices_pixel_interlock() {
         let s = super::ps_spec(0, 0, &|_| 0, 0);
@@ -6431,7 +6431,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
             spec.cs_local_size = [rdna::translate::mesh::NGG_TRI_THREADS, 1, 1];
         }
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.
+        // compute program's, review C34: a title's face programs.
         // A program that counts its output with ballots runs in real waves then, `rdna::translate`
         // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
@@ -7505,7 +7505,7 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 /// record (while it was refused, every lit tile stayed black). The ones with atomics stay
 /// refused, the case the guard was made for: a ray-tracing library's bounding-box refit (counts
 /// arrivals with atomics, walks up a tree other dispatches made) looped without end and the
-/// device was lost (Galactic Racer, Ratchet). Each refusal is logged once with the program's
+/// device was lost (two titles). Each refusal is logged once with the program's
 /// address and counted (`RUNTIME_WRITES`). `DS_RUNTIME_BUFFER_WRITES=1` runs those too
 /// (development).
 fn refused(plan: &Plan) -> Option<String> {

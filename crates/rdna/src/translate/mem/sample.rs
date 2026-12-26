@@ -361,7 +361,7 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     let lod_or_clamp = if has_l || has_cl { Some(take_c(tr, &mut ad, &mut half)?) } else { None };
     let cube = matches!(rdim, ImageDim::Cube | ImageDim::CubeArray);
     // Vulkan's own samplers for texels take no level of detail from the pixels around, no offset and
-    // no array: divided here instead. (GT7's glyphs were sampled 23 images to the right.)
+    // no array: divided here instead. (A title's glyphs were sampled 23 images to the right.)
     if texels {
         let space = match idim {
             ImageDim::D1 | ImageDim::D1Array => 1,

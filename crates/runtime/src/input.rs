@@ -308,7 +308,7 @@ struct Swipe {
 pub const SWIPE_POINTS: usize = 32;
 
 /// How long a swipe's finger rests on its last point before it lifts: a stroke the game reads
-/// as written to its end (Yōtei's names: a stroke's bending tail did not count, 2026-12-26).
+/// as written to its end (names written on the pad: a stroke's bending tail did not count, 2026-12-26).
 const SWIPE_REST: std::time::Duration = std::time::Duration::from_millis(100);
 
 static SWIPE: parking_lot::Mutex<Option<Swipe>> = parking_lot::Mutex::new(None);
@@ -317,13 +317,13 @@ static SWIPE: parking_lot::Mutex<Option<Swipe>> = parking_lot::Mutex::new(None);
 /// resolution, 1920x943 as the console's pad library reports it): every finger the game reads is
 /// in these units, 0..1919 across and 0..942 down. A DualSense's own units (1080 down) are scaled
 /// into them (`pspad::touch_y`); a finger past 942 is off the surface the game maps (a stroke on
-/// the pad's lower part was out of place: Yōtei's names, 2026-12-26).
+/// the pad's lower part was out of place, 2026-12-26).
 pub const TOUCH_SIZE: (u16, u16) = (1920, 943);
 
 /// Control channel `swipe`: a finger touches the pad at the path's first point and moves along
 /// its straight pieces, at one speed (equal time per length), through the others in `dur`, rests
 /// `SWIPE_REST` on the last and lifts; no click; points in `TOUCH_SIZE` units, at most
-/// `SWIPE_POINTS` (more are dropped), fewer than 2 draw nothing. (Yōtei has the player write names
+/// `SWIPE_POINTS` (more are dropped), fewer than 2 draw nothing. (A title has the player write names
 /// on the pad; a curved stroke is a path of several points.)
 pub fn swipe(path: &[(u16, u16)], dur: std::time::Duration) {
     static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

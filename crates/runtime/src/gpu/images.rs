@@ -16590,7 +16590,7 @@ impl Images {
     /// the view's last stores; else the view itself. On the hardware both are the same memory. A
     /// deferred renderer's class pass binds the stencil read-write, so the view became an image of
     /// its own and every later lookup found it 'exact': the lighting passes read it, never the
-    /// stencil the G-buffer draws wrote, and every pixel was one material class (Ghost of Yōtei's
+    /// stencil the G-buffer draws wrote, and every pixel was one material class (a title's
     /// skin unlit, 2026-12-26; the 23 Dec line's 22b39e17a, here by the images' write stamps).
     fn newer_stencil(&self, key: &ImageKey) -> Option<ImageKey> {
         if key.format != hal::Format::R8_UINT || key.ty3d || self.stencil_of.is_empty() || !super::tune::depth_views() {

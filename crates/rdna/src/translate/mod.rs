@@ -14889,7 +14889,7 @@ mod pops {
         assert_eq!((w.get(&8), w.get(&24)), (Some(&true), Some(&true)));
     }
 
-    /// Nothing is forced outside the exact shape (R2's four cases).
+    /// Nothing is forced outside the exact shape (four cases).
     #[test]
     fn near_misses_are_ordinary_compares() {
         let none = |code: &[u32]| super::pops_waits(&crate::decode_program(code).expect("decodes")).0.is_empty();
@@ -14905,7 +14905,7 @@ mod pops {
         let mut no_packer = WAIT;
         no_packer[0] = 0xbf80_0000;
         assert!(none(&no_packer), "no packer set");
-        // The loop's compare also reached by a jump from elsewhere (R3): the sum may be another value.
+        // The loop's compare also reached by a jump from elsewhere: the sum may be another value.
         let mut jumped_to = WAIT;
         jumped_to[3] = 0xbf84_0002;
         assert!(none(&jumped_to), "compare is a jump target");
