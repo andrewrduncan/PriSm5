@@ -24,6 +24,7 @@ pub mod avplayer;
 pub mod json2;
 pub mod json2_tree;
 pub mod libc_internal;
+pub mod local_net;
 pub mod missing;
 pub mod ngs2;
 pub mod online;
