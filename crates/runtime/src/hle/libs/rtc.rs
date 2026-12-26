@@ -183,6 +183,7 @@ sysv! {
         if dt.is_null() || t.is_null() { return ERR_INVALID; }
         match dt_to_tick(&*dt) { Some(k) => { *t = (k as i64 - UNIX_EPOCH_TICK as i64).div_euclid(1_000_000); 0 } None => ERR_INVALID }
     }
+    /// As the console: a tick is a microsecond; an error for a null address.
     fn sceRtcTickAddTicks(out: *mut u64, tick: *const u64, add: i64) -> i32 {
         if out.is_null() || tick.is_null() { return ERR_INVALID; }
         *out = (*tick).wrapping_add_signed(add);

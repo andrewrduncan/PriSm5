@@ -1353,6 +1353,7 @@ sysv! {
         g.enabled[if kind == STREAM_VIDEO { 0 } else { 1 }] = true;
         0
     }
+    /// As the console: 0 and the stream isn't played, an error for a stream or player that isn't there.
     fn sceAvPlayerDisableStream(h: u64, stream: u32) -> i32 {
         let Some(p) = player(h) else { return ERROR_INVALID_PARAMS };
         let mut g = p.inner.lock().unwrap();

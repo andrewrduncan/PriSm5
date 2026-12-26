@@ -371,7 +371,8 @@ sysv! {
         crate::info!("scePadOpen user {user} type {kind} index {index} -> 1 (a controller {}; keyboard via window)", if crate::input::xinput_state().is_some() { "connected" } else { "not connected yet" });
         1
     }
-    /// Special controllers (wheels, sticks): none is connected.
+    /// Special controllers (wheels, sticks): the console gives a handle, or this error where none is
+    /// connected, as here always.
     fn scePadOpenExt(user: i32, kind: i32, index: i32, param: *const u8) -> i32 {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {

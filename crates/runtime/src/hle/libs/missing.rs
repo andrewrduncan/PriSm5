@@ -372,16 +372,17 @@ sysv! {
 
 sysv! {
     /// libSceDeviceService (external devices: wheels, headsets) export 84fDxStrG44, name not
-    /// known: called once during start-up with (3, 0), its result not read. No external device is attached and nothing is reported later, so it is accepted:
-    /// 0, logged once with its arguments' meaning unknown.
+    /// known, nor what the arguments (3, 0) of its one start-up call mean or the console returns; the
+    /// result is not read. Here: 0, no external device is attached and nothing is reported later.
     fn device_service_84fdx(_a: u64, _b: u64) -> i32 {
         stub_log("libSceDeviceService 84fDxStrG44 (accepted; no external devices attached)", 0);
         0
     }
 }
 
-// Start-up calls for devices, sharing and touch. Their names are not known; each answer is the one the title's own
-// caller reads as "no such device or event", from its code, and each is logged once.
+// Start-up calls for devices, sharing and touch. Their names are not known. What the console returns
+// is known only as far as their caller's code tells it, said at each; the answer here is the one that
+// caller reads as "nothing attached, nothing happened". Each is logged once.
 sysv! {
     /// libSceDeviceService 9ddRUOV8Q5A(kind): polled every 60 frames; the caller tests bits 0-1 of
     /// the result for "the attached devices changed" and lists them only then. Nothing changes.
@@ -408,19 +409,20 @@ sysv! {
         0
     }
     /// libSceBluetoothHid 4Ypfo9RIwfM(callback, 0, param): registers the connection callback, which
-    /// is never called (nothing connects).
+    /// the console calls when a device connects (its own result: 0 for success). Here: 0, and the
+    /// callback is never called, as nothing connects.
     fn bt_hid_callback(_cb: u64, _a: u64, _param: u64) -> i32 {
         stub_log("libSceBluetoothHid 4Ypfo9RIwfM (callback registered, never called)", 0);
         0
     }
     /// libSceBluetoothHid 4FUZ+c52d2k(vendor, product): called once per supported device model
-    /// (vendor 0x44f first); accepted, nothing matches.
+    /// (vendor 0x44f first), 0 for success. Here: 0, and no device ever matches.
     fn bt_hid_model(_vendor: u32, _product: u32) -> i32 {
         stub_log("libSceBluetoothHid 4FUZ+c52d2k (device model accepted; none present)", 0);
         0
     }
     /// libSceShare T64o-315wbg(name, a, b, c): a sharing setting, between two of the feature calls;
-    /// the result is not read. Nothing is shared: accepted.
+    /// the result is not read, the console's not known. Nothing is shared here: 0.
     fn share_setting(_name: u64, _a: u32, _b: u32, _c: u32) -> i32 {
         stub_log("libSceShare T64o-315wbg (sharing setting accepted)", 0);
         0
@@ -435,7 +437,7 @@ sysv! {
         0
     }
     /// libSceSystemGesture 1MMK0W-kMgA(handle, recognizer): called after each touch recognizer is
-    /// created; the result is not read. No touch input is mapped: accepted.
+    /// created; the result is not read, the console's not known. No touch input is mapped here: 0.
     fn gesture_recognizer_set(_h: i32, _rec: u64) -> i32 {
         stub_log("libSceSystemGesture 1MMK0W-kMgA (recognizer accepted; no touch input)", 0);
         0
