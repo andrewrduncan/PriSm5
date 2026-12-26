@@ -9841,8 +9841,9 @@ const FILL_HOME_MIN: u64 = 16 << 20;
 
 /// `tune fill_homes`: [homes made, fills left in guest memory (a held stretch, a parallel chunk,
 /// the second queue, the mirror's span), no video memory for one, reading bindings, writing
-/// bindings, copies back, their bytes, ended for a program that reaches memory by address].
-static FILL_HOMES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// bindings, copies back, their bytes, ended for a program that reaches memory by address, times
+/// such a program left it alone (`named_clear_of`)].
+static FILL_HOMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// The video-memory home a fill made for the batch being recorded (`Exec::fill_home_born`).
 struct FillHome {
@@ -9948,9 +9949,27 @@ fn fill_home_use(h: (u64, u64), b: (u64, u64), sized: bool) -> HomeReach {
     }
 }
 
+/// Whether a program that reaches memory by address provably stays clear of the home `h`: all it
+/// reaches so are buffers whose V# stands whole in its user data (`user`: the words this dispatch
+/// gets, so nothing changes them later), each with its whole range outside. Not one that computes
+/// addresses, loads scalars through the page table, stores where no binding lists or takes a word of
+/// a V# from anywhere else.
+fn named_clear_of(found: &shaders::Found, addr: u64, user: &[u32], h: (u64, u64)) -> bool {
+    let (spec, plan) = (&found.tr.spec, &found.tr.plan);
+    if spec.gpu_res == 0 || spec.gpu_loads != 0 || found.tr.writes_unbound || reaches_computed(&found.tr.out) {
+        return false;
+    }
+    (0..64).filter(|r| spec.gpu_res & (1u64 << r) != 0).all(|r| {
+        let whole = plan.resources.get(r).is_some_and(|x| {
+            x.dwords.len() >= 4 && x.dwords.iter().take(4).all(|d| matches!(d, rdna::analysis::Prov::User(n) if (*n as usize) < user.len()))
+        });
+        whole && shaders::resource_vsharp(addr, plan, r, user).is_some_and(|v| matches!(fill_home_use(h, (v.base, v.extent()), true), HomeReach::Apart))
+    })
+}
+
 /// Status line of `tune fill_homes`; empty while none was made or refused.
 fn fill_homes_line() -> String {
-    let [made, left, full, reads, writes, backs, bytes, walked] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| FILL_HOMES[i].load(Ordering::Relaxed));
+    let [made, left, full, reads, writes, backs, bytes, walked, spared] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| FILL_HOMES[i].load(Ordering::Relaxed));
     let checks = match [0, 1, 2, 3].map(|i| FILL_HOME_CHECKS[i].load(Ordering::Relaxed)) {
         [0, _, _, 0] => String::new(),
         [n, strange, apart, not] => format!("; compared (2) {n} copies back: {strange} words stored by somebody else meanwhile, {apart} unlike the home behind it, {not} not compared"),
@@ -9959,7 +9978,7 @@ fn fill_homes_line() -> String {
         return String::new();
     }
     format!(
-        "    homes in video memory made by a batch's large fill (`tune fill_homes` {}): {made} made, {reads} reading and {writes} writing bindings in them, {backs} copies back ({} MiB); {walked} ended for a program that reaches memory by address; {left} fills left in guest memory, {full} for want of video memory{checks}\n",
+        "    homes in video memory made by a batch's large fill (`tune fill_homes` {}): {made} made, {reads} reading and {writes} writing bindings in them, {backs} copies back ({} MiB); {walked} ended for a program that reaches memory by address, {spared} times left alone by one whose buffers lie elsewhere; {left} fills left in guest memory, {full} for want of video memory{checks}\n",
         super::tune::value("fill_homes").unwrap_or(0),
         bytes >> 20
     )
@@ -13282,6 +13301,106 @@ mod span_lookup_tests {
         gfx.wait_own();
         assert_eq!([get(list), get(list + len - 4)], [3, 3]);
         for (a, n) in [(list, len + small), (code, small), (out, small)] {
+            MEM.lock().unmap_range(a, a + n);
+        }
+    }
+
+    /// A program that reads a table through the page table (its V# in the user data) ends the batch's
+    /// home if the table's range reaches over it, and reads what the fill put there; one whose table
+    /// ends before it leaves the home alone.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_batchs_home_outlives_a_table_elsewhere() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let (len, small) = (super::FILL_HOME_MIN, 0x1_0000u64.next_multiple_of(PAGE));
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len + 4 * small, PAGE, 3).unwrap();
+        let list = 0x80_3000_0000u64;
+        let (table, code, out) = (list - 0x2000_0000, list + 0x1000_0000, list + 0x2000_0000);
+        // (The table goes on past a hole: from its second preparation on it is read by address.)
+        let behind = table + 2 * small;
+        MEM.lock().map(list, len, VmaKind::Direct, prot, phys, 0, "home and table test").unwrap();
+        for (k, a) in [table, behind, code, out].into_iter().enumerate() {
+            MEM.lock().map(a, small, VmaKind::Direct, prot, phys + len + k as u64 * small, 0, "home and table test").unwrap();
+        }
+        // As in `a_table_over_4_gib_with_a_hole_is_read`: four words of a table of 32-byte records, the
+        // first by a scalar load; by index the first, the first behind the hole, the list's first.
+        let words = [
+            0xF420_0200u32, 0xFA00_0000, 0x7E0A_02FF, 0, 0x7E0C_02FF, (2 * small / 32) as u32, 0x7E0E_02FF, ((list - table) / 32) as u32,
+            0xE030_2000, 0x8000_0205, 0xE030_2000, 0x8000_0306, 0xE030_2000, 0x8000_0407, 0xBF8C_0000, 0x7E02_0208,
+            0xE078_0000, 0x8001_0100, 0xBF81_0000,
+        ];
+        let get = |a: u64| unsafe { (a as *const u32).read_volatile() };
+        let put = |a: u64, v: u32| unsafe { (a as *mut u32).write_volatile(v) };
+        words.into_iter().enumerate().for_each(|(k, w)| put(code + 4 * k as u64, w));
+        let mut cp = super::super::cp::Cp::new("home-table", true);
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        let mut read = |exec: &mut super::Exec, bytes: u64| {
+            let v = [table as u32, (table >> 32) as u32 | 32 << 16, (bytes / 32) as u32, 0x1204];
+            let o = [out as u32, (out >> 32) as u32, small as u32, 3 << 28 | 20 << 12 | 0xFAC];
+            for (k, v) in v.into_iter().chain(o).enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+            }
+            exec.note_sync();
+            exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+        };
+        put(table, 0x1234_5678);
+        put(behind, 0x9ABC_DEF0);
+        // (Ends 256 MiB before the list; reaches past the list's end.)
+        let (before, over) = (0x1000_0000u64, 0x2000_0000 + len + 0x100_0000);
+        let mut exec = super::Exec::new("home-table").unwrap();
+        exec.compute_cp = true;
+        super::super::tune::set("fill_homes", 0);
+        put(list, 0x4444);
+        for (bytes, last) in [(before, 0), (over, 0x4444)] {
+            let t0 = std::time::Instant::now();
+            let want = [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, last];
+            loop {
+                (0..4).for_each(|k| put(out + 4 * k, 0xDEAD));
+                exec.begin();
+                read(&mut exec, bytes);
+                exec.submit_for("home and table test");
+                exec.wait_own();
+                let got = [0, 1, 2, 3].map(|k| get(out + 4 * k));
+                if got == want {
+                    break;
+                }
+                assert!(t0.elapsed().as_secs() < 20, "never read, {bytes:#x} bytes: {got:x?}");
+            }
+        }
+        assert_ne!(super::super::holes::at(code), 0, "the table is not read by address");
+        super::super::tune::set("fill_homes", 1);
+        for round in 0..4u32 {
+            for (bytes, lives) in [(before, true), (over, false)] {
+                let fill = 0x3300_0000 + round;
+                (0..4).for_each(|k| put(out + 4 * k, 0xDEAD));
+                put(list, 0xDEAD);
+                let was = [7, 8].map(|i| super::FILL_HOMES[i].load(std::sync::atomic::Ordering::Relaxed));
+                exec.begin();
+                assert!(exec.fill_in_place(list, len, fill).unwrap());
+                exec.note_write(list, len);
+                assert!(exec.fill_home.is_some());
+                read(&mut exec, bytes);
+                assert_eq!(exec.fill_home.is_some(), lives, "round {round}, table of {bytes:#x} bytes");
+                let now = [7, 8].map(|i| super::FILL_HOMES[i].load(std::sync::atomic::Ordering::Relaxed));
+                assert_eq!([now[0] - was[0], now[1] - was[1]], [!lives as u64, lives as u64]);
+                exec.submit_for("home and table test");
+                exec.wait_own();
+                let got = [0, 1, 2, 3].map(|k| get(out + 4 * k));
+                assert_eq!(got, [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, if lives { 0 } else { fill }], "round {round}: what the program read");
+                assert_eq!([get(list), get(list + len - 4)], [fill, fill], "round {round}: guest memory");
+            }
+        }
+        super::super::tune::set("fill_homes", 0);
+        for (a, n) in [(list, len), (table, small), (behind, small), (code, small), (out, small)] {
             MEM.lock().unmap_range(a, a + n);
         }
     }
@@ -22517,7 +22636,8 @@ impl Exec {
         self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
         self.note_copied(base, len);
-        if !lazy_barriers() {
+        // (`DS_PROFILE_GPU_STAMPS=seg`: the fill in a segment of its own, as the one in guest memory.)
+        if !lazy_barriers() || seg_stamps() {
             self.barrier();
         }
         FILL_HOMES[0].fetch_add(1, Ordering::Relaxed);
@@ -30505,10 +30625,16 @@ impl Exec {
                 // shadow still kept for the batch first. A buffer's binding does so for its range.
                 // Not where it reads the mirror alone: shadows are of memory outside it.)
                 // (The batch's home is not in the page table: a program that reaches memory by address
-                // ends it. None of this dispatch's bindings is placed yet: they use guest memory too.)
-                if reaches && self.fill_home.is_some() {
-                    FILL_HOMES[7].fetch_add(1, Ordering::Relaxed);
-                    self.fill_home_end();
+                // ends it, unless all it can reach lies elsewhere (`named_clear_of`). None of this
+                // dispatch's bindings is placed yet: they use guest memory too.)
+                if let Some(h) = self.fill_home.as_ref().filter(|_| reaches).map(|h| (h.base, h.len)) {
+                    let user = &p.sgpr_data[..(found.tr.spec.user_sgprs as usize).min(p.sgpr_data.len())];
+                    if named_clear_of(&found, p.addr, user, h) {
+                        FILL_HOMES[8].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        FILL_HOMES[7].fetch_add(1, Ordering::Relaxed);
+                        self.fill_home_end();
+                    }
                 }
                 if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
                     let all = !(super::tune::title_order() && self.compute_cp) || found.tr.writes_unbound;
@@ -32441,7 +32567,9 @@ impl Exec {
         if cs_addr(cp) != g.addr {
             return false;
         }
-        if r.batch != self.batch_count || r.uses != self.cmd_uses.get() || !self.recording || self.held || initiator & (1 << 5) != 0 || groups[1] != 1 || groups[2] != 1 || groups[0] == 0 || r.groups + groups[0] > BATCH_MAX_GROUPS || (0x204..0x207).any(|x| cp.reg(Space::Sh, x) != 0) || gpu_run_regs(cp) != g.regs {
+        // (While the batch has a home, `fill_homes`, every command is bound by itself: what an appended
+        // one reaches is looked at nowhere else.)
+        if self.fill_home.is_some() || r.batch != self.batch_count || r.uses != self.cmd_uses.get() || !self.recording || self.held || initiator & (1 << 5) != 0 || groups[1] != 1 || groups[2] != 1 || groups[0] == 0 || r.groups + groups[0] > BATCH_MAX_GROUPS || (0x204..0x207).any(|x| cp.reg(Space::Sh, x) != 0) || gpu_run_regs(cp) != g.regs {
             GPU_APPENDS[2].fetch_add(1, Ordering::Relaxed);
             return false;
         }
