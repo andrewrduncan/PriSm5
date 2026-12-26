@@ -700,6 +700,78 @@ pub static TURN_NS: AtomicU64 = AtomicU64::new(0);
 /// chunks.
 static PHASE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// A worker chunk's first [0] and second [1] command (`Cp::run_chunk_packets`; the second is the
+/// control): [commands, ns before it (the chunk's state packets from its start, or from the first
+/// command's end), ns of the command itself, minor page faults of the thread in it]. Two clock
+/// reads and two `getrusage` calls a command, two commands a chunk. Their steps:
+/// `exec::CHUNK_DRAW_STEPS`, `exec::CHUNK_CS_STEPS`.
+pub static FIRST_CMD: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+/// `tune par_first_price`: [first commands priced, the premium taken off them (TSC cycles), first
+/// commands with a cost known from before (the premium's samples), their premium summed (cycles,
+/// whether priced or not; below zero counted as zero)].
+pub static FIRST_PRICE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// TSC cycles in us (`threadcpu::tsc_hz`).
+fn cycles_us(c: f64) -> f64 {
+    c / super::threadcpu::tsc_hz().max(1.0) * 1e6
+}
+
+/// Notes a worker chunk's command `k` (0 first, 1 second): `before` and `cmd` in ns, `faults`.
+pub fn note_first_cmd(k: usize, before: u64, cmd: u64, faults: u64) {
+    let c = &FIRST_CMD[k];
+    c[0].fetch_add(1, Ordering::Relaxed);
+    c[1].fetch_add(before, Ordering::Relaxed);
+    c[2].fetch_add(cmd, Ordering::Relaxed);
+    c[3].fetch_add(faults, Ordering::Relaxed);
+}
+
+/// The status line of a worker chunk's first command against its second: us each before it and
+/// in it, faults each, and the steps of its draws and dispatches (us each, the dearest first;
+/// steps under 1 us in both left out).
+fn first_cmd_line() -> String {
+    let g = |k: usize, i: usize| FIRST_CMD[k][i].load(Ordering::Relaxed);
+    if g(0, 0) == 0 {
+        return String::new();
+    }
+    let each = |k: usize, i: usize| g(k, i) as f64 / g(k, 0).max(1) as f64;
+    let (dn, cn) = super::exec::chunk_step_names();
+    let steps = |t: &[[AtomicU64; 19]; 2], names: &[&str]| -> (u64, u64, String) {
+        let n = names.len();
+        let cnt = |k: usize| t[k][n].load(Ordering::Relaxed);
+        let us = |k: usize, i: usize| t[k][i].load(Ordering::Relaxed) as f64 / 1e3 / cnt(k).max(1) as f64;
+        let mut v: Vec<(f64, f64, &str)> = (0..n).map(|i| (us(0, i), us(1, i), names[i])).filter(|x| x.0 >= 1.0 || x.1 >= 1.0).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        (cnt(0), cnt(1), v.iter().map(|(a, b, n)| format!("{n} {a:.0}/{b:.0}")).collect::<Vec<_>>().join(", "))
+    };
+    let cs = |t: &[[AtomicU64; 21]; 2], names: &[&str]| -> (u64, u64, String) {
+        let n = names.len();
+        let cnt = |k: usize| t[k][n].load(Ordering::Relaxed);
+        let us = |k: usize, i: usize| t[k][i].load(Ordering::Relaxed) as f64 / 1e3 / cnt(k).max(1) as f64;
+        let mut v: Vec<(f64, f64, &str)> = (0..n).map(|i| (us(0, i), us(1, i), names[i])).filter(|x| x.0 >= 1.0 || x.1 >= 1.0).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        (cnt(0), cnt(1), v.iter().map(|(a, b, n)| format!("{n} {a:.0}/{b:.0}")).collect::<Vec<_>>().join(", "))
+    };
+    let (d0, d1, ds) = steps(&super::exec::CHUNK_DRAW_STEPS, dn);
+    let (c0, c1, css) = cs(&super::exec::CHUNK_CS_STEPS, cn);
+    let p = |i: usize| FIRST_PRICE[i].load(Ordering::Relaxed);
+    format!(
+        "    a worker chunk's first command / its second (us each): {} / {} commands; before it {:.1} / {:.1}, the command {:.1} / {:.1}, minor faults {:.2} / {:.2}; draws {d0} / {d1}: {ds}; dispatches {c0} / {c1}: {css}; premium over the command's cost elsewhere {:.0} us each ({} samples); priced (`tune par_first_price` {}) {} first commands, {:.0} us each taken off\n",
+        g(0, 0),
+        g(1, 0),
+        each(0, 1) / 1e3,
+        each(1, 1) / 1e3,
+        each(0, 2) / 1e3,
+        each(1, 2) / 1e3,
+        each(0, 3),
+        each(1, 3),
+        cycles_us(p(3) as f64 / p(2).max(1) as f64),
+        p(2),
+        super::tune::par_first_price() as u8,
+        p(0),
+        cycles_us(p(1) as f64 / p(0).max(1) as f64),
+    )
+}
 pub static CANCELLED: AtomicU64 = AtomicU64::new(0);
 /// Runs cut where a chunk was dropped at its turn before (`tune par_cut`): [cuts noted, runs
 /// planned up to one].
@@ -1122,6 +1194,9 @@ pub fn reset_stats() {
     for c in &PHASE_NS {
         c.store(0, Ordering::Relaxed);
     }
+    for c in FIRST_CMD.iter().flatten().chain(&FIRST_PRICE).chain(super::exec::CHUNK_DRAW_STEPS.iter().flatten()).chain(super::exec::CHUNK_CS_STEPS.iter().flatten()) {
+        c.store(0, Ordering::Relaxed);
+    }
     STOP_WHY.lock().clear();
     *LATE.lock() = [[0.0; 13]; 6];
     super::parstale::reset();
@@ -1277,6 +1352,7 @@ pub fn status() -> String {
         ends_c.join(", "),
         super::cp::run_passed_line()
     ) + &late_line()
+        + &first_cmd_line()
         + &super::parstale::line()
         + &super::hscensus::line()
         + &idle_line()
@@ -1304,6 +1380,31 @@ pub fn status() -> String {
 #[cfg(test)]
 mod lap_tests {
     use super::*;
+
+    /// A worker chunk's first and second commands are timed by step without the profiler, into
+    /// their own tables, and the status line shows them against each other.
+    #[test]
+    fn a_chunks_first_command_is_timed_by_step_against_its_second() {
+        let (dn, _) = super::super::exec::chunk_step_names();
+        let pipe = dn.iter().position(|n| *n == "pipeline").unwrap();
+        let count = |k: usize| super::super::exec::CHUNK_DRAW_STEPS[k][18].load(Ordering::Relaxed);
+        let (c0, c1) = (count(0), count(1));
+        for k in [1u8, 2] {
+            super::super::exec::set_chunk_cmd(k);
+            let mut lap = super::super::exec::Laps::for_draw(2, false);
+            std::thread::sleep(std::time::Duration::from_millis(if k == 1 { 3 } else { 1 }));
+            lap.mark(pipe);
+            super::super::exec::set_chunk_cmd(0);
+            note_first_cmd(k as usize - 1, 2_000, if k == 1 { 3_000_000 } else { 1_000_000 }, 1);
+        }
+        // Off the chunk's commands: the usual tables (none counted here).
+        let _ = super::super::exec::Laps::for_draw(2, false);
+        assert_eq!((count(0), count(1)), (c0 + 1, c1 + 1));
+        let ns = |k: usize| super::super::exec::CHUNK_DRAW_STEPS[k][pipe].load(Ordering::Relaxed);
+        assert!(ns(0) >= 3_000_000 && ns(1) >= 1_000_000, "{} {}", ns(0), ns(1));
+        let line = first_cmd_line();
+        assert!(line.contains("a worker chunk's first command / its second") && line.contains("pipeline "), "{line}");
+    }
 
     #[test]
     fn the_last_chunk_is_late_by_its_start_or_its_length() {

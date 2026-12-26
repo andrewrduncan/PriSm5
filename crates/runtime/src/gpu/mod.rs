@@ -337,7 +337,7 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "par_first_price", env: "DS_PAR_FIRST_PRICE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
@@ -1088,6 +1088,20 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// A parallel worker's chunk pays a start premium in its first command (its batch, state and
+    /// first lookups from cold: `par::FIRST_CMD`). 1: the premium measured (a first command's cost
+    /// over what the command cost where it was not first) is taken off a first command's
+    /// measured cost before it teaches the run's per-command costs (`Cp::note_chunk_costs`), so a
+    /// command that once began a chunk does not carry the premium into later splits where it
+    /// does not. 0: as before (the first command's whole cost teaches). Live: from the next
+    /// collected chunk.
+    #[inline]
+    pub fn par_first_price() -> bool {
+        get(PAR_FIRST_PRICE) != 0
+    }
+
+    const PAR_FIRST_PRICE: usize = 284;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1719,6 +1733,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[PAR_FIRST_PRICE].name, "par_first_price");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");

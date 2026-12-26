@@ -478,6 +478,9 @@ pub struct Cp {
     /// The frame `run_costs` was last pruned in (at most once a frame: a
     /// vista's runs keep it above its bound).
     run_costs_pruned: u64,
+    /// A worker chunk's start premium in its first command, smoothed (TSC cycles; 0: none
+    /// measured yet; `tune par_first_price`).
+    first_premium: f32,
     /// `tune par_cut`: by a run's signature, the command its chunk dropped at its turn began
     /// with (the run ends before it when planned again) and the frame that was noted in.
     run_cuts: HashMap<u64, (usize, u64)>,
@@ -667,6 +670,27 @@ fn share_weights(costs: &[f32], draws: &[u32]) -> Vec<f64> {
     let (sum, n) = known().fold((0.0, 0.0), |(s, n), (&c, &d)| (s + c as f64, n + d as f64));
     let each = if sum > 0.0 && n > 0.0 { sum / n } else { 1.0 };
     costs.iter().zip(draws).map(|(&c, &d)| if c.is_finite() { (c as f64).max(1e-3) } else { each * d.max(1) as f64 }).collect()
+}
+
+/// A worker chunk's first command, measured at `cost` (cycles) where its run had learned `known`
+/// for it (NaN: nothing yet), with the start premium smoothed so far `premium` (0: none yet):
+/// what it teaches, the premium smoothed with this sample, the sample (cost over known, at
+/// least 0) and what was taken off. Priced (`tune par_first_price`): the premium comes off, at
+/// most half the cost (a first command that is dear in itself still teaches so).
+///
+/// (Adding the premium to every chunk's estimate instead would change no split: each chunk has
+/// one first command and pays it once. What moves the split is the premium learned as a
+/// command's own cost: a command that began a chunk once is dear in the next split, wherever it
+/// falls, and the one that begins a chunk now is cheap.)
+fn price_first(cost: f32, known: f32, premium: f32, priced: bool) -> (f32, f32, Option<f32>, f32) {
+    let sample = known.is_finite().then(|| (cost - known).max(0.0));
+    let premium = match sample {
+        Some(x) if premium > 0.0 => premium + 0.05 * (x - premium),
+        Some(x) => x,
+        None => premium,
+    };
+    let off = if priced && premium > 0.0 { premium.min(0.5 * cost) } else { 0.0 };
+    (cost - off, premium, sample, off)
 }
 
 /// Splits commands [main_n, n) into `m` chunks of about equal summed cost
@@ -3869,6 +3893,7 @@ impl Cp {
             run_costs: HashMap::new(),
             prog_costs: HashMap::new(),
             run_costs_pruned: u64::MAX,
+            first_premium: 0.0,
             run_cuts: HashMap::new(),
             last_wait_gpu: false,
             last_wait_kind: b'-',
@@ -4172,6 +4197,9 @@ impl Cp {
         let mut cur = from;
         let mut commands = 0u64;
         let mut last = crate::hostarch::cycles();
+        // The chunk's first two commands timed (`par::FIRST_CMD`): from the chunk's start, or the
+        // first command's end, to the command's start, and the command.
+        let mut since = std::time::Instant::now();
         while (cur, self.multi_draw_at(cur)) < to {
             if super::shutting_down() || !valid(cur, 4) {
                 return Some(cur);
@@ -4239,7 +4267,18 @@ impl Cp {
             }
             let node = ir::decode(cur, h, n, &p);
             self.multi_to = if cur == to.0 { to.1 } else { u32::MAX };
+            let timed = (command && commands < 2).then(|| {
+                super::exec::set_chunk_cmd(commands as u8 + 1);
+                (std::time::Instant::now(), super::threadcpu::own_usage()[2])
+            });
             let flow = self.packet(&node, &p);
+            if let Some((t, f0)) = timed {
+                super::exec::set_chunk_cmd(0);
+                let end = std::time::Instant::now();
+                let faults = super::threadcpu::own_usage()[2].saturating_sub(f0);
+                super::par::note_first_cmd(commands as usize, (t - since).as_nanos() as u64, (end - t).as_nanos() as u64, faults);
+                since = end;
+            }
             self.compile_ctx.set(None);
             if command {
                 for s in self.take_ahead().iter().flatten() {
@@ -6601,7 +6640,18 @@ impl Cp {
         // (A chunk that begins with a large packet, `teaches`.)
         let d = rc.draws.get(first).map_or(1, |&d| d.max(1));
         if let (Some(&p), Some(&c), Some(slot)) = (rc.progs.get(first).filter(|p| teaches(true, Some(p))), costs.first(), rc.costs.get_mut(first)) {
-            let v = c as f32;
+            // Its start premium (`tune par_first_price`): over what this command cost before (as
+            // learned, mostly where it was not first), smoothed over the chunks.
+            let (v, premium, sample, off) = price_first(c as f32, *slot, self.first_premium, super::tune::par_first_price());
+            self.first_premium = premium;
+            if let Some(x) = sample {
+                super::par::FIRST_PRICE[2].fetch_add(1, Ordering::Relaxed);
+                super::par::FIRST_PRICE[3].fetch_add(x as u64, Ordering::Relaxed);
+            }
+            if off > 0.0 {
+                super::par::FIRST_PRICE[0].fetch_add(1, Ordering::Relaxed);
+                super::par::FIRST_PRICE[1].fetch_add(off as u64, Ordering::Relaxed);
+            }
             note_program_cost(&mut self.prog_costs, p, v / d as f32);
             *slot = if slot.is_finite() { 0.5 * *slot + 0.5 * v } else { v };
         }
@@ -11241,6 +11291,27 @@ mod dev_clock_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_first_commands_premium_comes_off_only_when_priced() {
+        // Nothing learned yet: no sample, nothing taken off.
+        assert_eq!(super::price_first(900.0, f32::NAN, 0.0, true), (900.0, 0.0, None, 0.0));
+        // The first sample sets the premium; unpriced, the whole cost teaches.
+        let (v, p, x, off) = super::price_first(900.0, 300.0, 0.0, false);
+        assert_eq!((v, p, x, off), (900.0, 600.0, Some(600.0), 0.0));
+        // Priced: the premium comes off, at most half the cost.
+        let (v, p, _, off) = super::price_first(900.0, 300.0, 600.0, true);
+        assert_eq!((v, p, off), (450.0, 600.0, 450.0));
+        let (v, _, _, off) = super::price_first(1500.0, 900.0, 600.0, true);
+        assert_eq!((v, off), (900.0, 600.0));
+        // Smoothed by a twentieth; at most half the cost comes off.
+        let (v, p, x, off) = super::price_first(400.0, 400.0, 600.0, true);
+        assert_eq!(x, Some(0.0));
+        assert!((p - 570.0).abs() < 1e-3);
+        assert_eq!((v, off), (200.0, 200.0));
+        // Cheaper than known: a sample of 0, not below.
+        assert_eq!(super::price_first(100.0, 300.0, 0.0, false).2, Some(0.0));
+    }
+
     /// An emptied indexed indirect record (no index, its first index past the buffer: GTA's
     /// culling) is dropped at once, counted apart; one that draws inside the buffer is drawn.
     #[test]

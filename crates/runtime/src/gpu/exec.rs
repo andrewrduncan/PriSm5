@@ -17921,6 +17921,36 @@ pub(super) fn ballast_cp(kind: u8, part: u8) {
     }
 }
 
+thread_local! {
+    /// A parallel worker's chunk is executing its first (1) or second (2) command, timed step by
+    /// step without the profiler (`par::FIRST_CMD`, `set_chunk_cmd`); 0: neither.
+    static CHUNK_CMD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the command a parallel worker's chunk executes next as its first (1) or second (2), or
+/// neither (0): its draw or dispatch is timed by step into `CHUNK_DRAW_STEPS` / `CHUNK_CS_STEPS`
+/// (two clock reads a step, for two commands a chunk). With the step timers on (`DS_STEP_LAPS`,
+/// the profiler) they keep their own tables.
+pub fn set_chunk_cmd(k: u8) {
+    CHUNK_CMD.with(|c| c.set(k));
+}
+
+fn chunk_cmd() -> Option<usize> {
+    let k = CHUNK_CMD.with(|c| c.get());
+    (k != 0 && !laps()).then(|| k as usize - 1)
+}
+
+/// Steps (`DRAW_STEP_NAMES`, ns) of the draws that were a parallel worker's chunk's first [0] or
+/// second [1] command, their count last (`set_chunk_cmd`; `par::first_cmd_line`).
+pub static CHUNK_DRAW_STEPS: [[AtomicU64; 19]; 2] = [const { [const { AtomicU64::new(0) }; 19] }; 2];
+/// The same for dispatches (`CS_STEP_NAMES`).
+pub static CHUNK_CS_STEPS: [[AtomicU64; CS_STEP_COUNT + 1]; 2] = [const { [const { AtomicU64::new(0) }; CS_STEP_COUNT + 1] }; 2];
+
+/// The step names of `CHUNK_DRAW_STEPS` and `CHUNK_CS_STEPS`.
+pub fn chunk_step_names() -> (&'static [&'static str], &'static [&'static str]) {
+    (&DRAW_STEP_NAMES, &CS_STEP_NAMES)
+}
+
 /// Lap timer of a command's steps (profiling only).
 pub(super) struct Laps {
     trace: Option<i64>,
@@ -17947,9 +17977,17 @@ static SLOW_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 impl Laps {
     pub(super) fn for_draw(kind: usize, first: bool) -> Laps {
+        if let Some(k) = chunk_cmd() {
+            CHUNK_DRAW_STEPS[k][18].fetch_add(1, Ordering::Relaxed);
+            return Laps { trace: super::timeline::detail_mark(), last: Some(std::time::Instant::now()), steps: &CHUNK_DRAW_STEPS[k][..18], local: [0; 24], names: &DRAW_STEP_NAMES };
+        }
         Laps { trace: (kind <= 1).then(super::timeline::detail_mark).flatten(), last: laps().then(std::time::Instant::now), steps: if first { &DRAW_STEPS_FIRST[kind][..18] } else { &DRAW_STEPS[kind][..18] }, local: [0; 24], names: &DRAW_STEP_NAMES }
     }
     fn for_dispatch(kind: usize, first: bool) -> Laps {
+        if let Some(k) = chunk_cmd() {
+            CHUNK_CS_STEPS[k][CS_STEP_COUNT].fetch_add(1, Ordering::Relaxed);
+            return Laps { trace: super::timeline::detail_mark(), last: Some(std::time::Instant::now()), steps: &CHUNK_CS_STEPS[k][..CS_STEP_COUNT], local: [0; 24], names: &CS_STEP_NAMES };
+        }
         Laps { trace: (kind <= 1).then(super::timeline::detail_mark).flatten(), last: laps().then(std::time::Instant::now), steps: if first { &CS_STEPS_FIRST[kind][..CS_STEP_COUNT] } else { &CS_STEPS[kind][..CS_STEP_COUNT] }, local: [0; 24], names: &CS_STEP_NAMES }
     }
     /// Adds the time since the last mark to step `k`.
