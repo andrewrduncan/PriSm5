@@ -4880,7 +4880,7 @@ pub(crate) fn writes_sgpr(p: &Inst, s: u16) -> bool {
     match p.enc {
         crate::Enc::Sop1 | crate::Enc::Sop2 | crate::Enc::Sopk => {
             let d = p.sdst();
-            d == s || (name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64")) && d + 1 == s || name.contains("saveexec") && pair(OP_EXEC_LO)
+            d == s || (name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64") || name == "s_bitreplicate_b64_b32") && d + 1 == s || name.contains("saveexec") && pair(OP_EXEC_LO)
         }
         crate::Enc::Smem => p.sdst() <= s && s < p.sdst() + 16,
         crate::Enc::Vopc => {
@@ -12387,6 +12387,15 @@ pub(crate) mod tests {
         m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
     }
 
+    /// How often a program reads the table of formats ([`rt_format_entry`]).
+    fn format_reads(spirv: &[u32]) -> usize {
+        let m = rspirv::dr::load_words(spirv).unwrap();
+        // The table: the variable that starts as 128 constants.
+        let lists: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::ConstantComposite && i.operands.len() == 128).filter_map(|i| i.result_id).collect();
+        let table = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::Variable && matches!(i.operands.get(1), Some(Operand::IdRef(x)) if lists.contains(x))).and_then(|i| i.result_id).unwrap();
+        m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::AccessChain && i.operands[0] == Operand::IdRef(table)).count()
+    }
+
     /// Formatted loads through a V# of the program's registers: an element's components share one
     /// lookup of its pages, and loads through one V# read its format once, a V# loaded again anew.
     #[test]
@@ -12408,12 +12417,7 @@ pub(crate) mod tests {
             let out = translate(&code, &plan, &spec).unwrap();
             assert!(out.warnings.is_empty(), "{:?}", out.warnings);
             spirv_val(&out.spirv).unwrap();
-            let m = rspirv::dr::load_words(&out.spirv).unwrap();
-            // The table: the variable that starts as 128 constants.
-            let lists: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::ConstantComposite && i.operands.len() == 128).filter_map(|i| i.result_id).collect();
-            let table = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::Variable && matches!(i.operands.get(1), Some(Operand::IdRef(x)) if lists.contains(x))).and_then(|i| i.result_id).unwrap();
-            let read = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::AccessChain && i.operands[0] == Operand::IdRef(table)).count();
-            (read, out.spirv.len())
+            (format_reads(&out.spirv), out.spirv.len())
         };
         let (one, four) = (table_loads(&of(&[&start, &x]), 0), table_loads(&of(&[&start, &xyzw]), 0));
         assert_eq!(one, four, "lookups of a load of one component and of four");
@@ -12421,6 +12425,109 @@ pub(crate) mod tests {
         println!("SPIR-V words: x {}, xyzw {}, xyzw twice by one V# {}, by a V# loaded again {}", x1.1, single.1, shared.1, apart.1);
         assert_eq!((single.0, shared.0, apart.0), (1, 1, 2), "formats read");
         assert!(shared.1 < apart.1);
+    }
+
+    /// A format read inside a lane guard is no value after it: the next access through the same V#
+    /// reads it again, where the same program without guards reads it once.
+    #[test]
+    fn a_format_read_in_a_lane_guard_is_read_again_after_it() {
+        use crate::asm::{Asm, Src::*};
+        let mut a = Asm::new();
+        a.raw(&[0x936aff2b, 0xc4, 0xf428080e, 0xd4000000]); // s[32:35] from an array of V#s
+        a.vopc("v_cmp_gt_u32", I(7), 0);
+        a.sop1("s_and_saveexec_b64", 40, Code(crate::OP_VCC_LO));
+        let skip = a.words().len();
+        a.sopp("s_cbranch_execz", 0);
+        a.mubuf("buffer_load_format_xyzw", 1, 0, 32, I(0), 0, false, true);
+        a.vop2("v_add_u32", 1, V(1), 2);
+        a.vop2("v_add_u32", 3, V(3), 4);
+        a.vop2("v_add_u32", 1, V(1), 3);
+        a.vop1("v_readfirstlane_b32", 42, V(1)); // ends the guard's run
+        a.mubuf("buffer_load_format_x", 5, 0, 32, I(0), 0, false, true);
+        a.vop1("v_readfirstlane_b32", 43, V(5));
+        let end = a.words().len();
+        a.sop1("s_mov_b64", crate::OP_EXEC_LO, S(40));
+        a.end();
+        let mut words = a.words();
+        words[skip] |= (end - skip - 1) as u32;
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 28);
+        let reads = |guards: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 4;
+            spec.sg_waves = true;
+            spec.lane_guards = guards;
+            spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+            NATIVE_WAVES_HERE.with(|c| c.set(Some(true)));
+            let out = translate(&code, &plan, &spec);
+            NATIVE_WAVES_HERE.with(|c| c.set(None));
+            let out = out.unwrap();
+            assert!(out.sg_waves, "{:?}", out.warnings);
+            // (A value used where its block does not dominate is an error here.)
+            spirv_val(&out.spirv).unwrap();
+            format_reads(&out.spirv)
+        };
+        assert_eq!((reads(false), reads(true)), (1, 2), "formats read without guards, with them");
+    }
+
+    /// Whatever writes a V#'s word 3 between two formatted accesses ends what they share
+    /// (`mem::format_runs`); a write beside it does not.
+    #[test]
+    fn a_write_of_word_3_ends_a_shared_format() {
+        use crate::asm::{Asm, Mods, Src::*};
+        let vcc = crate::OP_VCC_LO;
+        // (The V# in s[32:35]; `at` 104: its word 3 is VCC's high half.)
+        let shared = |at: u16, between: &dyn Fn(&mut Asm)| {
+            let mut a = Asm::new();
+            a.mubuf("buffer_load_format_xyzw", 1, 0, at, I(0), 0, false, true);
+            let first = a.words().len() as u32 * 4;
+            between(&mut a);
+            let second = a.words().len() as u32 * 4;
+            a.mubuf("buffer_load_format_x", 5, 0, at, I(0), 0, false, true);
+            a.end();
+            let code = crate::decode_program(&a.words()).unwrap();
+            assert!(second > first, "nothing between the loads");
+            let made: Vec<_> = code.iter().filter(|i| i.pc >= first && i.pc < second).map(|i| i.name().unwrap_or("?").to_string()).collect();
+            let runs = mem::format_runs(code.iter());
+            (runs[&0].0 == runs[&second].0, made)
+        };
+        // s_load_dword (op 0) to _x16 (4) and s_buffer_load_dword (8) to _x16 (12), base s[0:3], offset 0.
+        let smem = |op: u32, sdst: u32| [0xF400_0000 | op << 18 | sdst << 6, 0xFA00_0000];
+        type Between = Box<dyn Fn(&mut Asm)>;
+        let mut ends: Vec<(&str, u16, Between)> = Vec::new();
+        for (name, op, sdst) in [
+            ("s_load_dword", 0, 35), ("s_load_dwordx2", 1, 34), ("s_load_dwordx4", 2, 32), ("s_load_dwordx8", 3, 28), ("s_load_dwordx16", 4, 20),
+            ("s_buffer_load_dword", 8, 35), ("s_buffer_load_dwordx2", 9, 34), ("s_buffer_load_dwordx4", 10, 32), ("s_buffer_load_dwordx8", 11, 28), ("s_buffer_load_dwordx16", 12, 20),
+        ] {
+            ends.push((name, 32, Box::new(move |a| a.raw(&smem(op, sdst)))));
+        }
+        for name in ["s_mov_b64", "s_and_saveexec_b64", "s_or_saveexec_b64", "s_bitreplicate_b64_b32"] {
+            ends.push((name, 32, Box::new(move |a| a.sop1(name, 34, S(0)))));
+        }
+        ends.push(("s_mov_b32", 32, Box::new(|a| a.sop1("s_mov_b32", 35, S(0)))));
+        ends.push(("s_and_b64", 32, Box::new(|a| a.sop2("s_and_b64", 34, S(0), S(2)))));
+        ends.push(("s_bfm_b64", 32, Box::new(|a| a.sop2("s_bfm_b64", 34, S(0), S(2)))));
+        ends.push(("s_movk_i32", 32, Box::new(|a| a.sopk("s_movk_i32", 35, 1))));
+        ends.push(("v_readfirstlane_b32", 32, Box::new(|a| a.vop1("v_readfirstlane_b32", 35, V(0)))));
+        ends.push(("v_readlane_b32", 32, Box::new(|a| a.vop3("v_readlane_b32", 35, &[V(0), I(0)], Mods::default()))));
+        ends.push(("v_cmp_eq_u32", 32, Box::new(|a| a.vop3("v_cmp_eq_u32", 34, &[V(0), V(1)], Mods::default()))));
+        ends.push(("v_cmp_eq_u32", 104, Box::new(|a| a.vopc("v_cmp_eq_u32", V(0), 1))));
+        ends.push(("s_and_saveexec_b64", 104, Box::new(move |a| a.sop1("s_and_saveexec_b64", vcc, S(0)))));
+        ends.push(("s_load_dwordx2", 104, Box::new(move |a| a.raw(&smem(1, vcc as u32)))));
+        for (name, at, f) in &ends {
+            let (same, made) = shared(*at, f);
+            assert_eq!(made, [name.to_string()]);
+            assert!(!same, "{name} writes word 3 of s[{at}:{}], and the format is kept", at + 3);
+        }
+        let keep: [(&str, Between); 3] = [
+            ("s_mov_b32", Box::new(|a| a.sop1("s_mov_b32", 34, S(0)))),
+            ("s_load_dwordx4", Box::new(move |a| a.raw(&smem(2, 36)))),
+            ("v_add_u32", Box::new(|a| a.vop2("v_add_u32", 35, V(0), 1))),
+        ];
+        for (name, f) in &keep {
+            let (same, _) = shared(32, f);
+            assert!(same, "{name} writes no word 3, and the format is made again");
+        }
     }
 
     /// `DS_BUF_RUNS=1`: the loads through one V# of the program's registers, by one index, look
