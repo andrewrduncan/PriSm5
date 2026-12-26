@@ -1098,6 +1098,10 @@ pub mod tune {
     pub fn fill_homes() -> bool {
         get(FILL_HOMES) != 0
     }
+    /// 2: guest memory is filled as well, and each copy back compared (`exec::HomeCheck`). A test.
+    pub fn fill_homes_checked() -> bool {
+        get(FILL_HOMES) == 2
+    }
     const FILL_HOMES: usize = 293;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the

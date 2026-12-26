@@ -9841,8 +9841,8 @@ const FILL_HOME_MIN: u64 = 16 << 20;
 
 /// `tune fill_homes`: [homes made, fills left in guest memory (a held stretch, a parallel chunk,
 /// the second queue, the mirror's span), no video memory for one, reading bindings, writing
-/// bindings, copies back, their bytes].
-static FILL_HOMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// bindings, copies back, their bytes, ended for a program that reaches memory by address].
+static FILL_HOMES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// The video-memory home a fill made for the batch being recorded (`Exec::fill_home_born`).
 struct FillHome {
@@ -9855,6 +9855,76 @@ struct FillHome {
     bound: bool,
     /// To end once the dispatch is recorded (`Exec::fill_home_wrote`).
     ends: bool,
+    /// Checked (`tune fill_homes` 2): what guest memory was filled with too and must still hold at
+    /// the first copy back.
+    under: Option<u32>,
+}
+
+/// `tune fill_homes` 2: [copies back compared, words of guest memory somebody else had stored while
+/// the batch had its home, words that differed from the home behind a copy back, copies not
+/// compared (the check's buffer in use or refused)].
+static FILL_HOME_CHECKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The check's buffer, three ranges of `each` bytes in host memory: guest memory before the copy
+/// back, behind it, and the home. (Kept once made, for the largest range so far.)
+struct HomeCheck {
+    buf: hal::Buffer,
+    mem: hal::Memory,
+    ptr: *mut u8,
+    each: u64,
+}
+unsafe impl Send for HomeCheck {}
+static HOME_CHECK: Mutex<Option<HomeCheck>> = Mutex::new(None);
+
+impl HomeCheck {
+    /// The check's buffer for ranges of `n` bytes, out of its place until `compare` is through.
+    fn take(n: u64) -> Option<HomeCheck> {
+        static MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let old = HOME_CHECK.lock().take();
+        if let Some(c) = old {
+            if c.each >= n {
+                return Some(c);
+            }
+            hal::free_buffer(c.buf, c.mem);
+        } else if MADE.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        match hal::host_buffer(3 * n, hal::BufUsage::TRANSFER_DST) {
+            Ok((buf, mem, ptr)) => Some(HomeCheck { buf, mem, ptr, each: n }),
+            Err(_) => {
+                MADE.store(false, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Its batch is done: counts and names the words of the `n` bytes that differ.
+    fn compare(self, base: u64, n: u64, under: Option<u32>) {
+        let part = |k: u64| unsafe { std::slice::from_raw_parts(self.ptr.add((k * self.each) as usize) as *const u32, (n / 4) as usize) };
+        let (before, behind, home) = (part(0), part(1), part(2));
+        let strange = under.map_or((0, None), |v| words_that(before, |_, w| w != v));
+        let apart = words_that(behind, |k, w| w != home[k]);
+        FILL_HOME_CHECKS[0].fetch_add(1, Ordering::Relaxed);
+        for (i, (count, first), what) in [(1, strange, "stored by somebody else while the batch had its home"), (2, apart, "unlike the home behind its copy back")] {
+            if count != 0 && FILL_HOME_CHECKS[i].fetch_add(count, Ordering::Relaxed) < 1 << 20 {
+                let k = first.unwrap_or(0);
+                crate::warn!("gpu: batch home {base:#x}+{n:#x}: {count} words {what}, the first at +{:#x}: {:#x} before, {:#x} behind, home {:#x}", 4 * k, before[k], behind[k], home[k]);
+            }
+        }
+        *HOME_CHECK.lock() = Some(self);
+    }
+}
+
+/// How many of `words` are `odd` (index, word), and the first of them.
+fn words_that(words: &[u32], odd: impl Fn(usize, u32) -> bool) -> (u64, Option<usize>) {
+    let (mut n, mut first) = (0, None);
+    for (k, &w) in words.iter().enumerate() {
+        if odd(k, w) {
+            n += 1;
+            first = first.or(Some(k));
+        }
+    }
+    (n, first)
 }
 
 /// How a binding lies to a home.
@@ -9880,13 +9950,17 @@ fn fill_home_use(h: (u64, u64), b: (u64, u64), sized: bool) -> HomeReach {
 
 /// Status line of `tune fill_homes`; empty while none was made or refused.
 fn fill_homes_line() -> String {
-    let [made, left, full, reads, writes, backs, bytes] = [0, 1, 2, 3, 4, 5, 6].map(|i| FILL_HOMES[i].load(Ordering::Relaxed));
+    let [made, left, full, reads, writes, backs, bytes, walked] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| FILL_HOMES[i].load(Ordering::Relaxed));
+    let checks = match [0, 1, 2, 3].map(|i| FILL_HOME_CHECKS[i].load(Ordering::Relaxed)) {
+        [0, _, _, 0] => String::new(),
+        [n, strange, apart, not] => format!("; compared (2) {n} copies back: {strange} words stored by somebody else meanwhile, {apart} unlike the home behind it, {not} not compared"),
+    };
     if made + left + full == 0 {
         return String::new();
     }
     format!(
-        "    homes in video memory made by a batch's large fill (`tune fill_homes` {}): {made} made, {reads} reading and {writes} writing bindings in them, {backs} copies back ({} MiB); {left} fills left in guest memory, {full} for want of video memory\n",
-        super::tune::fill_homes() as u32,
+        "    homes in video memory made by a batch's large fill (`tune fill_homes` {}): {made} made, {reads} reading and {writes} writing bindings in them, {backs} copies back ({} MiB); {walked} ended for a program that reaches memory by address; {left} fills left in guest memory, {full} for want of video memory{checks}\n",
+        super::tune::value("fill_homes").unwrap_or(0),
         bytes >> 20
     )
 }
@@ -9902,6 +9976,15 @@ fn a_binding_across_a_batchs_home_does_not_use_it() {
     assert_eq!(fill_home_use(h, (0xff0, 0x20), true), HomeReach::Across);
     assert_eq!(fill_home_use(h, (0x5000, 0x20), true), HomeReach::Apart);
     assert_eq!(fill_home_use(h, (0xff0, 0x10), false), HomeReach::Apart);
+}
+
+#[cfg(test)]
+#[test]
+fn a_homes_check_counts_the_odd_words() {
+    assert_eq!(words_that(&[7, 7, 7], |_, w| w != 7), (0, None));
+    assert_eq!(words_that(&[7, 8, 7, 9], |_, w| w != 7), (2, Some(1)));
+    let home = [1, 2, 3];
+    assert_eq!(words_that(&[1, 2, 4], |k, w| w != home[k]), (1, Some(2)));
 }
 
 /// How a binding uses guest memory that a video-memory home may hold.
@@ -13158,6 +13241,27 @@ mod span_lookup_tests {
         exec.submit_for("batch home test");
         exec.wait_own();
         assert_eq!(get(out), 0x1234, "the title's own word after the batch");
+        // Checked: nothing differs; a store past the home (a copy of ours it knows nothing of) is found.
+        super::super::tune::set("fill_homes", 2);
+        for strange in [0u64, 1] {
+            let was = [0, 1, 2].map(|i| super::FILL_HOME_CHECKS[i].load(std::sync::atomic::Ordering::Relaxed));
+            exec.begin();
+            assert!(exec.fill_in_place(list, len, 0x44).unwrap());
+            exec.note_write(list, len);
+            if strange == 1 {
+                let (buf, start, _) = super::span(list, len).unwrap();
+                // (After the fill of guest memory, not beside it.)
+                exec.barrier();
+                hal::Cmd::raw(exec.cmd()).fill_buffer(buf, list + 256 - start, 4, 0x45);
+            }
+            copy(&mut exec, (out + 0x100, 4), list + 8192);
+            exec.submit_for("batch home test");
+            exec.wait_own();
+            let now = [0, 1, 2].map(|i| super::FILL_HOME_CHECKS[i].load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!([now[0] - was[0], now[1] - was[1], now[2] - was[2]], [1, strange, 0], "the check");
+            assert_eq!([get(list + 256), get(list + 8192)], [0x44, 0x7700_0005]);
+        }
+        super::super::tune::set("fill_homes", 1);
         // The graphics queue makes none.
         let mut gfx = super::Exec::new("batch-home-gfx").unwrap();
         gfx.begin();
@@ -22380,7 +22484,7 @@ impl Exec {
                 return Ok(false);
             };
             self.slots[self.cur].homes.push(buf.clone());
-            self.fill_home = Some(FillHome { base, len, buf, stale: true, bound: false, ends: false });
+            self.fill_home = Some(FillHome { base, len, buf, stale: true, bound: false, ends: false, under: None });
         }
         self.end_rendering_then_barrier();
         self.barrier_wanted = false;
@@ -22388,7 +22492,16 @@ impl Exec {
         let h = self.fill_home.as_mut().unwrap();
         h.stale = true;
         let buf = h.buf.buf;
-        hal::Cmd::raw(self.cmd()).fill_buffer(buf, 0, len, v);
+        let checked = super::tune::fill_homes_checked();
+        h.under = checked.then_some(v);
+        let cmd = self.cmd();
+        hal::Cmd::raw(cmd).fill_buffer(buf, 0, len, v);
+        if checked {
+            for (dst, off, ga, n) in guest_pieces(base, len) {
+                hal::Cmd::raw(cmd).fill_buffer(dst, off, n, v);
+                super::zk::clear(cmd, ga, n);
+            }
+        }
         self.ops[OP_FILLS] += 1;
         self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
@@ -22449,9 +22562,25 @@ impl Exec {
             return;
         }
         h.stale = false;
-        let (base, len, buf) = (h.base, h.len, h.buf.buf);
+        let (base, len, buf, under) = (h.base, h.len, h.buf.buf, h.under.take());
         self.end_rendering_then_barrier();
         let cmd = self.cmd();
+        let check = if super::tune::fill_homes_checked() {
+            let c = HomeCheck::take(len);
+            FILL_HOME_CHECKS[3].fetch_add(c.is_none() as u64, Ordering::Relaxed);
+            c
+        } else {
+            None
+        };
+        let look = |c: &HomeCheck, k: u64| {
+            for (src, off, ga, n) in guest_pieces(base, len) {
+                hal::Cmd::raw(cmd).copy_buffer(src, c.buf, &[hal::BufferCopy { src_offset: off, dst_offset: k * c.each + (ga - base), size: n }]);
+            }
+        };
+        if let Some(c) = &check {
+            look(c, 0);
+            self.barrier();
+        }
         let mut lost = len;
         for (dst, dst_off, ga, n) in guest_pieces(base, len) {
             hal::Cmd::raw(cmd).copy_buffer(buf, dst, &[hal::BufferCopy { src_offset: ga - base, dst_offset: dst_off, size: n }]);
@@ -22465,6 +22594,12 @@ impl Exec {
         self.ops[OP_WRITE_BACK_BYTES] += len;
         self.note_copied(base, len);
         self.barrier();
+        if let Some(c) = check {
+            look(&c, 1);
+            hal::Cmd::raw(cmd).copy_buffer(buf, c.buf, &[hal::BufferCopy { src_offset: 0, dst_offset: 2 * c.each, size: len }]);
+            self.barrier();
+            self.actions.push(Box::new(move || c.compare(base, len, under)));
+        }
         self.barrier_wanted = false;
         self.dispatched = false;
         FILL_HOMES[5].fetch_add(1, Ordering::Relaxed);
@@ -30355,13 +30490,11 @@ impl Exec {
                 // (What it reads is known only to the program: guest memory gets the data of every
                 // shadow still kept for the batch first. A buffer's binding does so for its range.
                 // Not where it reads the mirror alone: shadows are of memory outside it.)
-                // (A program that may write by address ends the batch's home, one that reads gets it back first.)
+                // (The batch's home is not in the page table: a program that reaches memory by address
+                // ends it. None of this dispatch's bindings is placed yet: they use guest memory too.)
                 if reaches && self.fill_home.is_some() {
-                    if found.tr.writes_unbound {
-                        self.fill_home_end();
-                    } else {
-                        self.fill_home_back(None);
-                    }
+                    FILL_HOMES[7].fetch_add(1, Ordering::Relaxed);
+                    self.fill_home_end();
                 }
                 if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
                     let all = !(super::tune::title_order() && self.compute_cp) || found.tr.writes_unbound;
