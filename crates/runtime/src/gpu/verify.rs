@@ -384,6 +384,40 @@ fn split_fill_group(p: &Prepared) -> Option<u32> {
     (129..=138).contains(&shift).then(|| 1 << (shift - 129))
 }
 
+/// The counted fill kernel, word for word: element i = (workgroup id X << 6) + thread id X takes
+/// word s[4 + (i & 3)] through the V# in s[0:3], for i below the count in s8 (the word picked with
+/// v_movrels in a loop over the lanes' first values). An engine clears its transient targets'
+/// memory and metadata with it (HTILE, DCC, CMASK, depth, stencil and colour, 23 dispatches a
+/// frame). Not known, the zeros over a stencil plane without HTILE never reached the stencil
+/// image: draws that pass where the stencil is not yet 1, and set it, drew in the first frame only.
+const COUNTED_FILL: [u32; 23] = [
+    0xbfa0_0001, 0xd746_0004, 0x0401_0c09, 0x7e00_0204, 0x7e02_0205, 0x7e04_0206, 0x7e06_0207, 0x7da8_0808, 0xbf88_000d, 0x360a_0883, 0xbe84_047e, 0xbe86_047e, 0x7e10_0505,
+    0x7da4_0a08, 0xbefc_0308, 0x7e0c_8700, 0x8a86_7e06, 0xbefe_0406, 0xbf85_fff9, 0xbefe_0404, 0xe010_2000, 0x8000_0604, 0xbf81_0000,
+];
+
+/// Whether a program is the counted fill kernel (`COUNTED_FILL`).
+fn is_counted_fill(insts: &[rdna::Inst]) -> bool {
+    // (21 instructions, the index and the store of two dwords each.)
+    insts.len() == 21 && insts.iter().flat_map(|i| [i.w0, i.w1].into_iter().take(i.len as usize)).eq(COUNTED_FILL)
+}
+
+/// The counted fill kernel's V#, its count of elements within the V#'s records, and the word, when
+/// s4..s7 are one word stored unchanged (one 32-bit component a 4-byte element, unswizzled).
+fn counted_fill(p: &Prepared) -> Option<(Vsharp, u64, u32)> {
+    // (The workgroup id X in s9: nine user SGPRs, TGID_X_EN.)
+    let rsrc2 = p.tr.spec.cs_rsrc2;
+    if p.user.len() < 9 || (rsrc2 >> 1) & 0x1F != 9 || rsrc2 & (1 << 7) == 0 || !is_counted_fill(&p.insts) {
+        return None;
+    }
+    let v = p.user[4];
+    let d = Vsharp::decode(&p.user[0..4]);
+    let whole = dword_components(d.format) == Some(1) && d.stride == 4 && d.dst_sel & 7 == 4 && !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1;
+    (whole && p.user[5..8].iter().all(|&w| w == v)).then(|| {
+        let n = (d.num_records as u64).min(p.user[8] as u64);
+        (d, n, v)
+    })
+}
+
 /// A dispatch of the fill kernel storing one value in every component
 /// (s4..s7 equal; 0 or all ones, the same 32-bit words in any format, or any
 /// word through a format that stores it unchanged): its
@@ -396,6 +430,9 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     }
     if let Some((d, v)) = split_fill_group(p).and_then(|lx| split_fill(p, lx)) {
         return Some(((d.base, d.num_records as u64 * 4), v));
+    }
+    if let Some((d, n, v)) = counted_fill(p) {
+        return Some(((d.base, n * 4), v));
     }
     if p.user.len() < 8 || !is_fill(p) {
         return None;
@@ -510,6 +547,11 @@ pub fn full_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64
         // (Two elements a thread.)
         let whole = local[0].max(1) == lx && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1;
         return whole.then(|| (d.base, (2 * threads_x).min(d.num_records as u64) * 4, v));
+    }
+    if let Some((d, n, v)) = counted_fill(p) {
+        // (Groups of 64 threads: the index's shift.)
+        let whole = local[0].max(1) == 64 && groups[1] <= 1 && groups[2] <= 1 && local[1] <= 1 && local[2] <= 1;
+        return whole.then(|| (d.base, threads_x.min(n) * 4, v));
     }
     let (_, v) = fill_value(p)?;
     match full_fill_range(p, groups, local, threads_x, v) {
@@ -1044,6 +1086,20 @@ mod tests {
         0xbfa0_0001, 0xd746_0002, 0x0401_1204, 0xf404_0180, 0xfa00_0000, 0x8f6b_8904, 0xbf8c_c07f, 0xf400_1a83, 0xfa00_0000, 0xbf8c_c07f, 0x7e02_026a, 0xd76d_0000, 0x0401_fe6b, 0x0000_0100,
         0xf408_0201, 0xfa00_0000, 0xbf8c_c07f, 0xe070_2000, 0x8042_0102, 0xe070_2000, 0x8042_0100, 0xbf81_0000,
     ];
+
+    #[test]
+    fn the_counted_fill_is_known_word_for_word() {
+        let insts = decode(&COUNTED_FILL);
+        assert_eq!(insts.len(), 21);
+        assert_eq!((insts[14].name(), insts[19].name()), (Some("v_movrels_b32"), Some("buffer_store_format_x")));
+        assert!(is_counted_fill(&insts));
+        // Another workgroup id, group size, count, V#, a store at an offset, the word not picked.
+        for (at, word) in [(2, 0x0401_0c08), (2, 0x0401_0e09), (7, 0x7da8_0809), (21, 0x8001_0604), (20, 0xe010_2004), (15, 0x7e0c_0300)] {
+            let mut code = COUNTED_FILL;
+            code[at] = word;
+            assert!(!is_counted_fill(&decode(&code)), "word {at} = {word:#x}");
+        }
+    }
 
     #[test]
     fn the_split_fill_is_known_by_its_operands() {
