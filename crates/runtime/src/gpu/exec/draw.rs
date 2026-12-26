@@ -4949,6 +4949,12 @@ impl Exec {
             if super::super::tune::race_checks() {
                 self.note_unordered(&bounds, &[vs.addr, ps_addr], true);
             }
+            if super::super::replay_hash::access_on() {
+                let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
+                let reads: Vec<(u64, u64)> = bounds.iter().flat_map(|b| b.reads.iter().copied()).chain(ib).collect();
+                let writes: Vec<(u64, u64)> = bounds.iter().flat_map(|b| b.writes.iter().copied()).collect();
+                super::super::replay_hash::access_command(&self.name, format!("draw vs {:#x} ps {ps_addr:#x}", vs.addr), reads, writes);
+            }
             if super::job_census_on() {
                 let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
                 super::job_note_reads(vs.addr, true, bounds.iter().flat_map(|b| b.reads.iter().copied()).chain(ib).collect());

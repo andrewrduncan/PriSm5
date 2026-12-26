@@ -737,11 +737,17 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         if digest_enabled() {
             super::replay_guest::begin();
         }
+        super::replay_hash::begin_iteration(i + 1);
+        if i == 0 {
+            super::replay_hash::access_begin();
+        }
         let s0 = sample();
         for (q, bufs, _) in &frame {
             super::enqueue(*q, bufs.clone(), None);
         }
         let done = quiesce(Duration::from_secs(60));
+        super::replay_hash::end_iteration();
+        super::replay_hash::access_end();
         let s1 = sample();
         if digest_enabled() {
             super::replay_guest::end(i + 1, done, i + 1 == iterations);
@@ -824,6 +830,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         crate::info!("replay pictures: {} distinct over {} iterations and the recorded frame", pictures.len(), runs.len());
     }
     REPLAYING.store(false, Ordering::SeqCst);
+    super::replay_hash::report(runs.len() as u32);
     // The title's view as at the hold.
     write_back(&bufs_end);
     write_back(&end);
