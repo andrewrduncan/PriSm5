@@ -2492,7 +2492,7 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             // (The title's frame as Streamline's index: frame generation's calls for this frame use
             // the same; else Streamline counts.)
             let index = frame.map(|f| f as u32);
-            let r = frame_token(&mut token, index.as_ref().map_or(std::ptr::null(), |i| ::platform::guestspace::host(i as u64) as *const u32));
+            let r = frame_token(&mut token, index.as_ref().map_or(std::ptr::null(), |i| i as *const u32));
             if r != SL_OK || token.is_null() {
                 warn_some(&N_TOKEN, "slGetNewFrameToken", r);
                 return;

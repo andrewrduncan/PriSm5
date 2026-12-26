@@ -262,7 +262,7 @@ unsafe fn snapshot_function(pc: u64, base: &mut u64) -> *const IMAGE_RUNTIME_FUN
         Some(e) if e[0] <= rva => {
             *base = t.base;
             // An odd unwind-data address points at another entry.
-            if e[2] & 1 != 0 { ::platform::guestspace::host(((t.base + (e[2] & !1) as u64)) as u64) as *const IMAGE_RUNTIME_FUNCTION_ENTRY } else { ::platform::guestspace::host(e as u64) as *const [u32; 3] as *const IMAGE_RUNTIME_FUNCTION_ENTRY }
+            if e[2] & 1 != 0 { (t.base + (e[2] & !1) as u64) as *const IMAGE_RUNTIME_FUNCTION_ENTRY } else { e as *const [u32; 3] as *const IMAGE_RUNTIME_FUNCTION_ENTRY }
         }
         _ => std::ptr::null(),
     }
