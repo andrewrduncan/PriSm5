@@ -1327,10 +1327,10 @@ fn ps_dump(p: &Prepared) {
     crate::info!("psdump: ps {:#x}, flip {flip}, {left} draws left: {}", p.addr, names.join(", "));
 }
 
-/// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
-/// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
+/// Whether `skipvs`, `skipps`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are
+/// then left out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
-    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
+    SKIP_VS_ANY.load(Ordering::Relaxed) || SKIP_PS_AT_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
 }
 
 pub fn toggle_skip_vs(addr: u64) -> bool {
@@ -6602,22 +6602,34 @@ fn skip_ranges() -> &'static (Vec<(u64, u64)>, Vec<(u64, u64)>) {
     })
 }
 
-/// `DS_SKIP_PS_AT`: pixel programs left out by the address a capture
-/// names them by (`ps 0x...`), for programs whose code hash no log gives.
-fn skip_ps_at() -> &'static [u64] {
-    static S: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
+/// Pixel programs left out by the address a capture names them by (`ps 0x...`), for programs
+/// whose code hash no log gives: `DS_SKIP_PS_AT` at start, replaced live by the control's
+/// `skipps <hex,...>` (`skipps none` empties it: halving a frame's programs in one start).
+static SKIP_PS_AT: parking_lot::RwLock<Vec<u64>> = parking_lot::RwLock::new(Vec::new());
+static SKIP_PS_AT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn skip_ps_at_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
         let v = parse_addrs(&std::env::var("DS_SKIP_PS_AT").unwrap_or_default());
         if !v.is_empty() {
             crate::info!("gpu: draws left out by pixel program address (`DS_SKIP_PS_AT` {v:x?})");
+            set_skip_ps_at(v);
         }
-        v
-    })
+    });
+}
+
+/// The control's `skipps`: the pixel programs (capture addresses) whose draws are left out from
+/// now on, in place of the list before.
+pub fn set_skip_ps_at(v: Vec<u64>) {
+    let mut g = SKIP_PS_AT.write();
+    SKIP_PS_AT_ANY.store(!v.is_empty(), Ordering::Relaxed);
+    *g = v;
 }
 
 /// Hex addresses separated by commas or semicolons (`0x` optional);
 /// entries that do not parse are dropped.
-fn parse_addrs(v: &str) -> Vec<u64> {
+pub fn parse_addrs(v: &str) -> Vec<u64> {
     v.split([',', ';'])
         .filter_map(|e| u64::from_str_radix(e.trim().trim_start_matches("0x"), 16).ok())
         .filter(|&a| a != 0)
@@ -6646,8 +6658,9 @@ fn parse_ps_dump(v: &str) -> Option<(u64, u32)> {
 
 fn skip_progs_on() -> bool {
     ps_dump_env();
+    skip_ps_at_env();
     let r = skip_ranges();
-    !r.0.is_empty() || !r.1.is_empty() || !skip_ps_at().is_empty()
+    !r.0.is_empty() || !r.1.is_empty() || SKIP_PS_AT_ANY.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -6665,7 +6678,7 @@ fn skip_by_program(cp: &Cp) -> bool {
         r.iter().any(|&(lo, hi)| h >= lo && h < hi).then_some(h)
     };
     let (na, pa) = (shaders::ngg_addr(cp), shaders::ps_addr_run(cp));
-    let at = || (pa != 0 && skip_ps_at().contains(&pa)).then(|| ("pixel", pa, pa));
+    let at = || (pa != 0 && SKIP_PS_AT_ANY.load(Ordering::Relaxed) && SKIP_PS_AT.read().contains(&pa)).then(|| ("pixel", pa, pa));
     let hit = inside(ngg, na).map(|h| ("NGG", h, na)).or_else(|| inside(ps, pa).map(|h| ("pixel", h, pa))).or_else(at);
     match hit {
         Some((k, h, a)) => {
@@ -7029,6 +7042,16 @@ mod skip_ps_at_tests {
     fn addresses_parse_with_or_without_0x_and_bad_entries_drop() {
         assert_eq!(super::parse_addrs("0x8028543a00, 80286d1400;zz;;0"), vec![0x80_2854_3a00, 0x80_286d_1400]);
         assert!(super::parse_addrs("").is_empty());
+    }
+
+    #[test]
+    fn a_live_list_replaces_the_one_before_and_none_empties_it() {
+        super::set_skip_ps_at(super::parse_addrs("0x80284bfb00,0x8028496100"));
+        assert!(super::SKIP_PS_AT_ANY.load(std::sync::atomic::Ordering::Relaxed) && super::diag_full_path());
+        super::set_skip_ps_at(super::parse_addrs("0x8023b47f00"));
+        assert_eq!(*super::SKIP_PS_AT.read(), vec![0x80_23b4_7f00]);
+        super::set_skip_ps_at(Vec::new());
+        assert!(!super::SKIP_PS_AT_ANY.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
