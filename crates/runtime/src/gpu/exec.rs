@@ -7538,6 +7538,14 @@ fn cpw_lazy_here() -> bool {
     super::tune::cpw_lazy() && super::fe2::on()
 }
 
+/// Status line of the run-time images ("" before any miss).
+fn rtimages_line() -> String {
+    #[cfg(gpu_vulkan)]
+    return super::rtimages::line();
+    #[cfg(not(gpu_vulkan))]
+    String::new()
+}
+
 /// Status line of the lazy CP-write barriers ("" before any).
 pub(super) fn cpw_lazy_line() -> String {
     let l: Vec<u64> = CPW_LAZY.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -7553,6 +7561,9 @@ pub(super) fn cpw_lazy_line() -> String {
 /// (the push then writes every binding).
 fn bind_descriptors(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout, set: Option<hal::DescSet>, bounds: &[Bound], state: &mut PushedSet, rebound: bool) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
+    // (The run-time image heap's set, where the layout has it: `rtimages`.)
+    #[cfg(gpu_vulkan)]
+    super::rtimages::bind(cmd, at, layout);
     match set {
         Some(set) => {
             note_pushed(1);
@@ -15102,6 +15113,8 @@ fn completion_thread() {
         after_completion();
         check_races(b.seq);
         super::forward::completed(b.seq);
+        #[cfg(gpu_vulkan)]
+        super::rtimages::completed();
     }
 }
 
@@ -31036,6 +31049,11 @@ impl Exec {
         let mut seen_in_lock = SeenViews::default();
         super::images::defer_refreshes(p.stage == rdna::translate::Stage::Compute);
         let r: Result<(), String> = super::images::with(|im| {
+            // (Run-time images: those learned, kept with the command; `rtimages`.)
+            #[cfg(gpu_vulkan)]
+            if found.tr.out.runtime_heaps != 0 {
+                super::rtimages::learn(im, frame, &mut bound.images)?;
+            }
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
@@ -33922,6 +33940,7 @@ pub fn status() -> String {
         + &async_line()
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
+        + &rtimages_line()
         + &xq_line()
         + &super::cp::past_wait_status()
         + &held_own_line()
