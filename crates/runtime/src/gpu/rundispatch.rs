@@ -77,12 +77,14 @@ fn title_memory(len: u64, name: &str) -> Result<u64, String> {
     Ok(at)
 }
 
-/// The first free guest memory from `from` on that the table's flat part covers.
+/// The first free guest memory from `from` on that the table's flat part covers, or behind it
+/// (where no mirror lies over it either) what its directory does.
 fn memory_from(from: u64, len: u64, name: &str) -> Result<u64, String> {
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     let len = len.next_multiple_of(mem::PAGE);
     let mut m = mem::MEM.lock();
-    let at = m.find_free(from, len, mem::PAGE, rdna::translate::PT_END).ok_or_else(|| format!("no guest addresses for {name}"))?;
+    let end = if from < rdna::translate::PT_END { rdna::translate::PT_END } else { rdna::translate::PT_SPACE };
+    let at = m.find_free(from, len, mem::PAGE, end).ok_or_else(|| format!("no guest addresses for {name}"))?;
     m.map(at, len, mem::VmaKind::Internal, prot, 0, 0, name).map_err(|e| format!("guest memory for {name}: {e:?}"))?;
     Ok(at)
 }
@@ -217,21 +219,12 @@ impl Dispatch {
         Ok(bufs)
     }
 
-    /// Dispatches the program over its placed memory (`place`; more than once for programs that
-    /// find something of an earlier dispatch): the buffers' contents after it, and where they are.
-    fn send(&self, bufs: &[Buffer]) -> Result<(Vec<Vec<u8>>, Vec<u64>), String> {
+    /// Writes the dispatch's registers and packet into the title's command buffer `cbp`; whether
+    /// all of it fitted.
+    fn write(&self, cbp: u64, bufs: &[Buffer]) -> Result<bool, String> {
         let code_at = bufs.last().ok_or("no program placed")?.at;
         let mut user = self.user.clone();
         rebase(&mut user, bufs);
-
-        let label = guest(mem::PAGE, "run-dispatch label")?;
-        unsafe { std::ptr::write_volatile(::platform::guestspace::host(label as u64) as *mut u32, 0) };
-        let cb_len = 64 * 1024u64;
-        let cb_mem = guest(cb_len, "run-dispatch command buffer")?;
-        // The title-owned CommandBuffer struct `agc::alloc_dw` reads: {bottom, top, cursor_up,
-        // cursor_down, callback, user_data, reserved_dw}.
-        let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
-        let cbp = cb.as_mut_ptr() as u64;
         // LDS_SIZE (RSRC2[23:15]) in 512-byte units.
         let rsrc2 = (self.rsrc2 & !(0x1FF << 15)) | (self.lds.div_ceil(512).min(0x1FF) << 15);
         let set = |offset: u32, values: &[u32]| unsafe { agc_cmd::sceAgcCbSetShRegisterRangeDirect(cbp, offset, values.as_ptr(), values.len() as u32) };
@@ -245,13 +238,11 @@ impl Dispatch {
         let modifier = if self.wave64 { 0 } else { 0x8000 } | if self.sized.is_some() { 1 << 5 } else { 0 };
         let g = self.sized.unwrap_or(self.groups).map(|n| n.max(1));
         ok &= unsafe { agc_cmd::sceAgcCbDispatch(cbp, g[0], g[1], g[2], modifier) } != 0;
-        // End of pipe (BOTTOM_OF_PIPE_TS), 32-bit data, no interrupt.
-        ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
-        if !ok {
-            return Err("command buffer writers failed".into());
-        }
-        // (The writers moved the upward cursor through the pointer.)
-        let dwords = ((unsafe { std::ptr::read_volatile(::platform::guestspace::host(((cbp + 16)) as u64) as *const u64) } - cb_mem) / 4) as u32;
+        Ok(ok)
+    }
+
+    /// The buffers' pages in the guest page table, for a program that computes addresses.
+    fn map_pages(&self, bufs: &[Buffer]) -> Result<(), String> {
         if self.computes_addresses {
             if super::pagetable::address() == 0 {
                 return Err("no guest page table".into());
@@ -266,6 +257,29 @@ impl Dispatch {
             let apart = bufs.iter().flat_map(|b| (b.at + 0x1000..b.at + b.len).step_by(0x1000)).filter(|&p| device(p) != device(p - 1).map(|d| d + 1)).count();
             SPLIT_PAGES.fetch_add(apart as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    /// Dispatches the program over its placed memory (`place`; more than once for programs that
+    /// find something of an earlier dispatch): the buffers' contents after it, and where they are.
+    fn send(&self, bufs: &[Buffer]) -> Result<(Vec<Vec<u8>>, Vec<u64>), String> {
+        let label = guest(mem::PAGE, "run-dispatch label")?;
+        unsafe { std::ptr::write_volatile(::platform::guestspace::host(label as u64) as *mut u32, 0) };
+        let cb_len = 64 * 1024u64;
+        let cb_mem = guest(cb_len, "run-dispatch command buffer")?;
+        // The title-owned CommandBuffer struct `agc::alloc_dw` reads: {bottom, top, cursor_up,
+        // cursor_down, callback, user_data, reserved_dw}.
+        let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+        let cbp = cb.as_mut_ptr() as u64;
+        let mut ok = self.write(cbp, bufs)?;
+        // End of pipe (BOTTOM_OF_PIPE_TS), 32-bit data, no interrupt.
+        ok &= unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0;
+        if !ok {
+            return Err("command buffer writers failed".into());
+        }
+        // (The writers moved the upward cursor through the pointer.)
+        let dwords = ((unsafe { std::ptr::read_volatile(::platform::guestspace::host(((cbp + 16)) as u64) as *const u64) } - cb_mem) / 4) as u32;
+        self.map_pages(bufs)?;
         super::submit(super::GFX, vec![(cb_mem, dwords)]);
         // Nothing follows (no flip): the command processor completes its recorded work, the
         // label's write included, as a frame replay's quiesce has it.
@@ -275,6 +289,38 @@ impl Dispatch {
         let n = self.buffers.len();
         Ok((bufs[..n].iter().map(|b| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(b.at as u64) as *const u8, b.len as usize) }.to_vec()).collect(), bufs[..n].iter().map(|b| b.at).collect()))
     }
+}
+
+/// Sends the dispatches (each over its placed memory) one after the other, each with an end-of-pipe
+/// write behind it, in one submission or (`apart`) one each, and waits for the last alone.
+#[cfg(all(test, gpu_vulkan))]
+fn send_in_order(all: &[(&Dispatch, &[Buffer])], apart: bool) -> Result<(), String> {
+    let cb_len = 64 * 1024u64;
+    let mut parts = Vec::new();
+    let mut label = 0;
+    for part in all.chunks(if apart { 1 } else { all.len() }) {
+        let cb_mem = guest(cb_len, "run-dispatch command buffer")?;
+        let mut cb = [cb_mem, cb_mem + cb_len, cb_mem, cb_mem + cb_len, 0, 0, 0u64, 0];
+        let cbp = cb.as_mut_ptr() as u64;
+        for (d, bufs) in part {
+            d.map_pages(bufs)?;
+            label = guest(mem::PAGE, "run-dispatch label")?;
+            // SAFETY: the page just made, and the title-owned struct above.
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(label) as *mut u32, 0) };
+            if !(d.write(cbp, bufs)? && unsafe { agc_cmd::sceAgcCbReleaseMem(cbp, 0x28, 0, 0, 0, label, 1, 1, 0, 0, 0, 0) } != 0) {
+                return Err("command buffer writers failed".into());
+            }
+        }
+        // (The writers moved the upward cursor through the pointer.)
+        let end = unsafe { std::ptr::read_volatile(::platform::guestspace::host(cbp + 16) as *const u64) };
+        parts.push((cb_mem, ((end - cb_mem) / 4) as u32));
+    }
+    for &p in &parts {
+        super::submit(super::GFX, vec![p]);
+    }
+    super::enqueue(super::GFX, Vec::new(), Some(super::Ctl::Finish));
+    let (cb_mem, dwords) = *parts.last().ok_or("nothing to send")?;
+    wait_label(label, cb_mem, dwords)
 }
 
 /// Runs one request; the answer's words.
@@ -1060,5 +1106,102 @@ mod tests {
             }
             assert_eq!(got, want, "buffer from {from:#x}");
         }
+    }
+
+    /// A program stores through a V# only it knows, and the next dispatch reads what it stored: a
+    /// small buffer, by the order the title gave the two. The buffer lies outside the mirror and the
+    /// write lists do not know the store, so a copy taken while the reader is recorded holds the
+    /// round before (`gpu::unlisted`). `tune unlisted_reads` 0: it does; 2 and 3: never. The reader
+    /// in the writer's batch and in one of its own, a buffer copied as a tiny one and as a small one.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn what_a_store_no_list_knows_left_is_read_by_the_next_dispatch() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
+        const N: u32 = 64;
+        const FROM: u64 = 0x50_0000_0000;
+        let [table, input, out, copy]: [u64; 4] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000];
+        let buffer = |at: u64, len: u32| rdna::conformance::raw_buffer(at, len);
+        let d = |code: Vec<u32>, user: Vec<u32>, buffers: Vec<(u64, Vec<u8>)>| super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: (user.len() as u32) << 1,
+            threads: [N, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user,
+            buffers,
+            computes_addresses: true,
+            from: Some(FROM),
+        };
+        let code = vec![
+            0xE030_0000, 0x8001_0200, // buffer_load_dword v2, s[4:7]
+            0xE030_0004, 0x8001_0500, // buffer_load_dword v5, s[4:7], 4
+            0xBF8C_0000,              // s_waitcnt 0
+            0x7E18_0502,              // v_readfirstlane_b32 s12, v2
+            0x8F0C_850C,              // s_lshl_b32 s12, s12, 5
+            0x800C_0C00,              // s_add_u32 s12, s0, s12
+            0x820D_8001,              // s_addc_u32 s13, s1, 0
+            0xF408_0406, 0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0
+            0xBF8C_0000,              // s_waitcnt 0
+            0xBE94_03FF, 0x0040_0000, // s_mov_b32 s20, 0x400000: some milliseconds, so that it
+            0x8094_8114,              // s_sub_u32 s20, s20, 1    still runs as the reader is
+            0xBF07_8014,              // s_cmp_lg_u32 s20, 0      recorded
+            0xBF85_FFFD,              // s_cbranch_scc1 to the s_sub
+            0x4A08_0105,              // v_add_nc_u32 v4, v5, v0
+            0x4A08_0814,              // v_add_nc_u32 v4, s20, v4
+            0x3406_0082,              // v_lshlrev_b32 v3, 2, v0
+            0xE070_1000, 0x8004_0403, // buffer_store_dword v4, v3, s[16:19] offen
+            0xBF81_0000,              // s_endpgm
+        ];
+        let plan = rdna::analysis::analyze(&rdna::decode_program(&code).unwrap(), 8, 0);
+        assert!(plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
+        let mut stale = Vec::new();
+        for (level, bytes, apart) in [0u64, 2, 3].into_iter().flat_map(|l| [(l, 4 * N, false), (l, 4 * N, true), (l, 4096, false), (l, 4096, true)]) {
+            assert!(crate::gpu::tune::set("unlisted_reads", level));
+            // (Memory of its own for each case: nothing kept by address serves it another's.)
+            let user = [table as u32, 0, 0, 0].into_iter().chain(buffer(input, 8)).collect();
+            let store = d(code.clone(), user, vec![(table, vec![0; 64]), (input, vec![0; 8]), (out, vec![0; 4096])]);
+            let placed = store.place().unwrap();
+            // v_lshlrev_b32 v1, 2, v0; buffer_load_dword v2, v1, s[0:3] offen; s_waitcnt 0;
+            // buffer_store_dword v2, v1, s[4:7] offen; s_endpgm
+            let reader = vec![0x3402_0082, 0xE030_1000, 0x8000_0201, 0xBF8C_0000, 0xE070_1000, 0x8001_0201, 0xBF81_0000];
+            let user = buffer(out, bytes).into_iter().chain(buffer(copy, 4 * N)).collect();
+            let read = d(reader, user, vec![(out, vec![0; 4096]), (copy, vec![0; 4 * N as usize])]);
+            let mut reading = read.place().unwrap();
+            let at = placed[2].at;
+            assert!(!crate::gpu::resident::holds(at), "{at:#x} lies in the mirror");
+            reading[0].at = at;
+            // SAFETY: the table and the input placed above, dwords inside them.
+            let put = |k: usize, i: usize, w: u32| unsafe { (::platform::guestspace::host(placed[k].at) as *mut u32).add(i).write_volatile(w) };
+            buffer(at, 4096).into_iter().enumerate().for_each(|(i, w)| put(0, i, w));
+            let mut old = 0;
+            for round in 1..9u32 {
+                put(1, 1, round << 16);
+                super::send_in_order(&[(&store, &placed[..]), (&read, &reading[..])], apart).unwrap();
+                // SAFETY: the reader's copy, placed above; the work that writes it is complete.
+                let got = super::words(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(reading[1].at) as *const u8, 4 * N as usize) });
+                let want = |r: u32| (0..N).map(|i| if r == 0 { 0 } else { (r << 16) + i }).collect::<Vec<u32>>();
+                assert!(got == want(round) || got == want(round - 1), "neither this round's data nor the last's: {:x?}", &got[..4]);
+                old += (got != want(round)) as u32;
+            }
+            println!("unlisted_reads {level}, {bytes} bytes, the reader in {}: {old} of 8 rounds read the round before", if apart { "a submission of its own" } else { "the same submission" });
+            stale.push((level, bytes, apart, old));
+        }
+        print!("{}", crate::gpu::unlisted::line());
+        crate::gpu::tune::set("unlisted_reads", 0);
+        assert!(stale.iter().all(|s| s.0 == 0 || s.3 == 0), "old data was read: {stale:?}");
+        assert!(stale.iter().any(|s| s.0 == 0 && s.3 != 0), "the case is not met: nothing read old data without the switch either: {stale:?}");
     }
 }

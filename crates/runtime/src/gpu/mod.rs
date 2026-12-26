@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 299] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -351,6 +351,7 @@ pub mod tune {
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "unlisted_reads", env: "DS_UNLISTED_READS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1162,6 +1163,16 @@ pub mod tune {
 
     const GS_MESH: usize = 297;
 
+    /// What reads guest memory on the CPU while a batch that may store anywhere is unfinished
+    /// (`unlisted`): 0 as ever; 1 is counted; 2 a dispatch's read-only buffers are bound in place
+    /// then; 3 waits for that batch.
+    #[inline]
+    pub fn unlisted_reads() -> u64 {
+        get(UNLISTED_READS)
+    }
+
+    const UNLISTED_READS: usize = 298;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1807,6 +1818,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[UNLISTED_READS].name, "unlisted_reads");
     }
 
     #[cfg(test)]
@@ -3851,6 +3863,7 @@ pub mod png;
 pub mod track;
 pub mod shaders;
 mod still;
+mod unlisted;
 pub mod swizzle_tables;
 pub mod tiling;
 #[cfg_attr(gpu_metal, path = "hal/metal/upscale.rs")]
@@ -5288,6 +5301,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     s.push_str(&segreserve::line());
     s.push_str(&still::line());
+    s.push_str(&unlisted::line());
     let odd = shaders::ODD_NULLS.load(std::sync::atomic::Ordering::Relaxed);
     let open = exec::OPEN_WRITTEN.each_ref().map(|c| c.load(Ordering::Relaxed));
     if open != [0; 2] {

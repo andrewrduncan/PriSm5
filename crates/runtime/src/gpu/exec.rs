@@ -27237,6 +27237,15 @@ impl Exec {
             }
         }
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::ResourceSync);
+        if !reads.is_empty() && self.unlisted_open() {
+            super::unlisted::note(self.sync_readers[0], super::unlisted::BY_CPU, reads[0].0, reads[0].1);
+            if super::tune::unlisted_reads() == 3 {
+                // (That batch as a writer of what is read: waited for as any other.)
+                let mut all = reads.to_vec();
+                all.push(super::unlisted::PLACE);
+                return self.sync_for_full(&all, why);
+            }
+        }
         if self.sync_quick(reads) {
             if laps() {
                 sync_quick_count();
@@ -27826,6 +27835,30 @@ impl Exec {
         let done = done_seq();
         self.inflight.prune(done);
         self.pending.overlaps_any(reads) || self.inflight.latest(reads, done).is_some() || self.closed_overlap(reads)
+    }
+
+    /// The batch being recorded holds a program that stores where no binding lists: it lists
+    /// `unlisted::PLACE` as written, and the lists carry that until the batch completed.
+    pub(super) fn note_unlisted(&mut self) {
+        if super::tune::unlisted_reads() == 0 {
+            return;
+        }
+        let (a, n) = super::unlisted::PLACE;
+        super::unlisted::writer();
+        self.pending.insert(a, n);
+        self.open_writes.add(a, n);
+        self.own_gen += 1;
+        self.clean_evict(std::iter::once((a, n)));
+    }
+
+    /// Whether a batch of any executor that may store anywhere is not finished (`note_unlisted`).
+    fn unlisted_open(&mut self) -> bool {
+        if super::tune::unlisted_reads() == 0 || !super::unlisted::seen() {
+            return false;
+        }
+        let (a, n) = super::unlisted::PLACE;
+        // (Not submitted yet asked before submitted: see `OpenWrites`.)
+        self.overlaps_pending(&[(a, n)]) || written_by_open_batch(a, n) || INFLIGHT.latest(&[(a, n)]).is_some()
     }
 
     /// Whether a closed batch not yet submitted (a deferred executor's)
@@ -30146,6 +30179,10 @@ impl Exec {
         bound.bufs.reserve(nb);
         bound.imgs.reserve(nb);
         bound.images.reserve(nb);
+        // A store no list knows may still come to what this stage reads (`unlisted`): a dispatch
+        // then takes no copy of a buffer and reads it in place, in the GPU's order.
+        let unlisted = self.unlisted_open();
+        let in_place = unlisted && allow_shadow && super::tune::unlisted_reads() == 2;
         // The slot's shadow space (grown to what this executor's batches
         // need: `shadow_room` below).
         let mut seg = self.slots[self.cur].shadow_cap;
@@ -30433,7 +30470,7 @@ impl Exec {
                                     .map(|h| (h.0, h.1, h.2))
                             })
                         };
-                        if tiny_ok && tiny.is_none() && home.is_none() {
+                        if tiny_ok && tiny.is_none() && home.is_none() && !in_place {
                             tiny = self.snapshot_as(base, size, 4096, false, false);
                         }
                         if imm_state_on() && home.is_some() && tiny.is_none() && read_only && IMM_PROGS.contains(&p.code_hash) && matches!(*res_i, Resolved::Buffer(_)) {
@@ -30459,7 +30496,7 @@ impl Exec {
                         let data_load = read_only && matches!(*res_i, Resolved::Global(_, Some(_)));
                         let snap = if tiny.is_some() {
                             tiny
-                        } else if read_only && resident.is_none() && home.is_none() && data_load && super::tune::data_snapshots() {
+                        } else if read_only && resident.is_none() && home.is_none() && data_load && super::tune::data_snapshots() && !in_place {
                             self.snapshot_exact(base, size)
                         } else {
                             None
@@ -30473,15 +30510,19 @@ impl Exec {
                         // Small buffers first as a snapshot taken now (`CPU_SNAP_BYTES`): a
                         // batch-start copy reads them when the batch executes, after the
                         // title's CPU may have written its next frame's constants there.
-                        let cpu_snap = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) && cpu_snap_fits(size, matches!(*res_i, Resolved::Buffer(_))) {
+                        let cpu_snap = if read_only && !in_place && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) && cpu_snap_fits(size, matches!(*res_i, Resolved::Buffer(_))) {
                             self.snapshot_as(base, size, CPU_SNAP_BYTES, true, false)
                         } else {
                             None
                         };
                         let snap = snap.or(cpu_snap);
-                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
+                        let pre = if read_only && !in_place && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
+                        }
+                        if unlisted && read_only && imm.is_none() && mirrored.is_none() && home.is_none() {
+                            use super::unlisted::{note, COPIED_AT_START, COPIED_NOW, IN_PLACE};
+                            note(p.addr, if pre.is_some() { COPIED_AT_START } else if snap.is_some() { COPIED_NOW } else { IN_PLACE }, base, size);
                         }
                         BindClock::mark(&mut clk, 5);
                         // Diagnosis: ranges read when the batch executes.
@@ -33070,6 +33111,7 @@ impl Exec {
         if p.tr.writes_unbound {
             super::resident::slots_end(p.tr.program_hash);
             shaders::count_unbound(p.tr.program_hash, p.addr, &self.name);
+            self.note_unlisted();
         }
         if job_census_on() {
             self.job_reads.extend(bound.reads.iter().copied().chain(indirect.map(|a| (a, 12))));

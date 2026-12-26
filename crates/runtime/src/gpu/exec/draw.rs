@@ -5601,6 +5601,9 @@ impl Exec {
             }
             let why = super::unseen_draw([Some(&vs), ps.as_ref()].into_iter().flatten().zip(bounds.iter()).map(|(p, b)| super::unseen_by(&p.tr, b)));
             self.unseen.recorded(why);
+            if [Some(&vs), ps.as_ref()].into_iter().flatten().any(|p| p.tr.writes_unbound) {
+                self.note_unlisted();
+            }
             // (The draws appended to its run use its programs and bindings.)
             if let Some(r) = self.draw_run.as_mut().filter(|r| r.fresh) {
                 r.unseen = why;
