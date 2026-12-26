@@ -23,6 +23,8 @@ use super::resident::block_bytes;
 
 /// A piece's size; images over half of it keep an allocation of their own.
 const PIECE: u64 = 32 << 20;
+/// What is kept ready of the mirror's blocks: one of 64 MiB, eight of 8.
+const BLOCK_STOCK: u64 = 64 << 20;
 /// Batch rings made at once (64 MiB in one allocation), and with how many left the next are.
 const RINGS: u64 = 32;
 const RINGS_LOW: usize = 8;
@@ -51,13 +53,14 @@ struct State {
     denied: Option<std::time::Instant>,
     /// Since when no piece was ready for an image that asked.
     bare: Option<std::time::Instant>,
-    /// The memory type the mirror's blocks are wanted of, once one was, and the one ready.
+    /// The memory type the mirror's blocks are wanted of, once one was, and those ready
+    /// (`BLOCK_STOCK` bytes of them).
     block_ty: Option<u32>,
-    block: Option<(u32, vk::DeviceMemory)>,
+    blocks: Vec<(u32, vk::DeviceMemory)>,
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None });
+    Mutex::new(State { pieces: Vec::new(), ready: Vec::new(), ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, blocks: Vec::new() });
 static WAKE: Condvar = Condvar::new();
 /// [images placed in pieces, images for which none was ready, pieces allocated, given back, rings
 /// made ahead, refused, the thread's longest allocation ns, moves put off, looks at which the
@@ -184,6 +187,25 @@ pub(super) fn give(i: u32, at: u64, size: u64) {
     ask(&mut g);
 }
 
+/// Whether `n` blocks of `each` bytes are less than the stock wanted of them.
+fn stock_short(n: usize, each: u64) -> bool {
+    (n as u64) * each < BLOCK_STOCK
+}
+
+/// One of `ready` of memory type `ty`, out of it.
+fn take_of<T: Copy>(ready: &mut Vec<(u32, T)>, ty: u32) -> Option<T> {
+    let i = ready.iter().rposition(|b| b.0 == ty)?;
+    Some(ready.swap_remove(i).1)
+}
+
+#[test]
+fn the_mirrors_stock_goes_by_bytes_and_type() {
+    assert_eq!([0, 1].map(|n| stock_short(n, 64 << 20)), [true, false]);
+    assert_eq!([0, 7, 8].map(|n| stock_short(n, 8 << 20)), [true, true, false]);
+    let mut ready = vec![(1, 'a'), (2, 'b'), (1, 'c')];
+    assert_eq!([1, 1, 1, 2].map(|ty| take_of(&mut ready, ty)), [Some('c'), Some('a'), None, Some('b')]);
+}
+
 /// A block of the mirror's pages (`block_bytes` bytes, with device addresses) for memory type
 /// bits `bits`, if one is ready.
 pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
@@ -193,7 +215,7 @@ pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
     let ty = ctx().system_type(bits)?;
     let mut g = STATE.lock();
     g.block_ty = Some(ty);
-    let got = g.block.take_if(|b| b.0 == ty).map(|b| b.1);
+    let got = take_of(&mut g.blocks, ty);
     COUNTS[if got.is_some() { 9 } else { 10 }].fetch_add(1, Relaxed);
     if got.is_some() {
         // (The mirror counts its own.)
@@ -261,7 +283,7 @@ fn short(g: &State) -> bool {
 }
 
 fn block_short(g: &State) -> bool {
-    g.block_ty.is_some() && g.block.is_none() && g.denied.is_none_or(|t| t.elapsed() >= COOL)
+    g.block_ty.is_some() && stock_short(g.blocks.len(), block_bytes()) && g.denied.is_none_or(|t| t.elapsed() >= COOL)
 }
 
 /// Wakes the thread if there is something for it, starting it the first time.
@@ -343,7 +365,7 @@ fn helper() {
                 let now = gvk::SYSTEM_STATS[0].fetch_add(block_bytes(), Relaxed) + block_bytes();
                 gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
                 gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
-                g.block = Some((ty, memory));
+                g.blocks.push((ty, memory));
                 (g.denied, g.bare) = (None, None);
             }
             Some(None) => {
@@ -391,7 +413,7 @@ mod tests {
 
     fn with(ready: &[(u32, u64)]) -> State {
         let ready = ready.iter().map(|&(ty, m)| (ty, vk::DeviceMemory::from_raw(m))).collect();
-        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, block: None }
+        State { pieces: Vec::new(), ready, ty: None, back: Vec::new(), rings: Vec::new(), no_ring: None, helper: false, begun: false, denied: None, bare: None, block_ty: None, blocks: Vec::new() }
     }
 
     #[test]
