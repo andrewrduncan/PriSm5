@@ -5308,6 +5308,8 @@ pub fn status_ex(with_stacks: bool) -> String {
     }
     s.push_str(&exec::own_narrow_line());
     s.push_str(&cp::cond_narrow_line());
+    s.push_str(&cp::pred_line());
+    s.push_str(&shaders::r128_line());
     if odd != 0 {
         s.push_str(&format!("    textures bound as none, of a shape or format their instructions cannot mean (`DS_ODD_NULL`): {odd}\n"));
     }

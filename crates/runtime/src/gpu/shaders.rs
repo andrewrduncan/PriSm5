@@ -4215,6 +4215,19 @@ pub fn fmt_census_lines() -> String {
 /// descriptor read from the wrong place (`odd_format_line`).
 static ODD_FORMATS: Mutex<Option<std::collections::BTreeMap<u8, u64>>> = Mutex::new(None);
 
+/// Image resources prepared from a 128-bit T# (MIMG r128: four words, the upper four read as 0):
+/// [all, those naming an image].
+static R128_IMAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Status line of `R128_IMAGES` (empty while none was prepared).
+pub fn r128_line() -> String {
+    let [n, real] = R128_IMAGES.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if n == 0 {
+        return String::new();
+    }
+    format!("    images from 128-bit T#s (r128): {n} preparations, {real} naming an image\n")
+}
+
 /// Whether a formatted access's V# names no gfx10 format (see `ODD_FORMATS`).
 pub fn odd_format(v: &Vsharp) -> bool {
     (78..=127).contains(&v.format) || (v.format == 0 && (v.base != 0 || v.num_records != 0))
@@ -9939,6 +9952,12 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             ResKind::Image => {
                 let mut t = Tsharp::decode(&w);
+                if res.dwords.len() == 4 {
+                    R128_IMAGES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if t.has_address() && t.dim().is_some() {
+                        R128_IMAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 // A null T# (no address, or a type that is no image's: an unused slot the title
                 // left zero) reads 0, as on the hardware; it is bound with its instructions'
                 // dimension. So is any entry picked from a table that the program does not reach
