@@ -336,8 +336,8 @@ impl Backend for VulkanBackend {
     fn status(&self, out: &mut String) {
         out.push_str(&exec::status());
         let [n, over, under, gap] = exec::draw::PACKED_EXPORTS.each_ref().map(|c| c.load(Ordering::Relaxed));
-        if n != 0 {
-            out.push_str(&format!("    packed pixel outputs: {n} draws with outputs moved over a gap in their targets ({over} with more outputs than targets, {under} with fewer, {gap} with a format missing between outputs)\n"));
+        if n + gap != 0 {
+            out.push_str(&format!("    packed pixel outputs: {n} draws with outputs moved over a gap in their targets ({over} with more outputs than targets, {under} with fewer); {gap} draws with a format missing between two outputs, kept at their own numbers\n"));
         }
         raw_writes::status(out);
     }

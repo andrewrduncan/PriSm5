@@ -2720,18 +2720,18 @@ fn target_formats(col_format: u32, shader_mask: u32) -> u32 {
 }
 
 /// Draws whose pixel outputs are packed over a gap in their targets [all; with more outputs than
-/// targets; with more targets than outputs; with a format missing between two outputs].
+/// targets; with more targets than outputs]; and draws with a format missing between two outputs
+/// and other targets than outputs, whose outputs keep their own numbers (`MrtSpec::targets`).
 pub(crate) static PACKED_EXPORTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts a draw for `PACKED_EXPORTS`.
 fn note_packed_exports(col_format: u32, shader_mask: u32) {
-    if target_formats(col_format, shader_mask) == col_format {
-        return;
-    }
-    let named = |r: u32| (0..8).filter(|n| r >> (4 * n) & 0xF != 0).count() as u32;
+    let named = |r: u32| (0..8u32).filter(|n| r >> (4 * n) & 0xF != 0).fold(0u32, |a, n| a | 1 << n);
     let (outputs, targets) = (named(col_format), named(shader_mask));
-    let gap = (32 - col_format.leading_zeros()).div_ceil(4) != outputs;
-    for (c, hit) in PACKED_EXPORTS.iter().zip([true, outputs > targets, targets > outputs, gap]) {
+    let moved = target_formats(col_format, shader_mask) != col_format;
+    let gap = outputs != targets && rdna::translate::MrtSpec::formats_gap(col_format);
+    let (o, t) = (outputs.count_ones(), targets.count_ones());
+    for (c, hit) in PACKED_EXPORTS.iter().zip([moved, moved && o > t, moved && t > o, gap]) {
         if hit {
             c.fetch_add(1, Ordering::Relaxed);
         }

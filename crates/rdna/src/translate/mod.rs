@@ -204,15 +204,27 @@ impl MrtSpec {
     /// format, or more outputs than targets.
     ///
     /// Where that moves no output, every output keeps its own number, those without a target
-    /// too, so such programs translate as they always did.
+    /// too, so such programs translate as they always did. So they do where a format is missing
+    /// between two outputs ([`MrtSpec::formats_gap`]): no title has shown yet whether the empty
+    /// one counts.
     pub fn targets(col_format: u32, shader_mask: u32) -> [Option<u8>; 8] {
+        let own = std::array::from_fn(|n| Some(n as u8));
+        if Self::formats_gap(col_format) {
+            return own;
+        }
         let named = |r: u32, n: u8| (r >> (4 * n)) & 0xF != 0;
         let mut left = (0..8u8).filter(|&t| named(shader_mask, t));
         let to: [Option<u8>; 8] = std::array::from_fn(|n| if named(col_format, n as u8) { left.next() } else { None });
         if to.iter().enumerate().all(|(n, t)| t.is_none_or(|t| t as usize == n)) {
-            return std::array::from_fn(|n| Some(n as u8));
+            return own;
         }
         to
+    }
+
+    /// Whether SPI_SHADER_COL_FORMAT `col_format` leaves out an output before its last one.
+    pub fn formats_gap(col_format: u32) -> bool {
+        let last = (32 - col_format.leading_zeros()).div_ceil(4);
+        (0..last).any(|n| (col_format >> (4 * n)) & 0xF == 0)
     }
 
     /// Output `n`'s spec with its colour target (`targets`), kept in `class` as the difference
@@ -12550,10 +12562,12 @@ pub(crate) mod tests {
         assert_eq!(MrtSpec::targets(0x441774, 0x7300_13ff), [Some(0), Some(1), Some(2), Some(3), Some(6), Some(7), None, None]);
         assert_eq!(MrtSpec::targets(0x477, 0x0300_03f0), [Some(1), Some(2), Some(6), None, None, None, None, None]);
         assert_eq!(MrtSpec::targets(0x4, 0x7000_0000)[0], Some(7));
-        // No gap, the same gap in both, no target at all, fewer targets than outputs.
-        for (col, mask) in [(0x1774, 0x13ff), (0x404, 0xf0f), (0x4, 0), (0, 0xf), (0x44, 0xf)] {
+        // No gap, no target at all, fewer targets than outputs; a format missing in between.
+        for (col, mask) in [(0x1774, 0x13ff), (0x4, 0), (0, 0xf), (0x44, 0xf), (0x404, 0xf0f), (0x404, 0xfff), (0x440, 0xf0f0)] {
             assert_eq!(MrtSpec::targets(col, mask), own, "{col:#x} {mask:#x}");
         }
+        assert!(MrtSpec::formats_gap(0x404) && MrtSpec::formats_gap(0x40));
+        assert!(!MrtSpec::formats_gap(0) && !MrtSpec::formats_gap(0x4444_4444));
         // More outputs than targets, one of them moved: the last has none.
         assert_eq!(MrtSpec::targets(0x444, 0xff0)[..3], [Some(1), Some(2), None]);
         let s = MrtSpec { export_format: 4, class: 2, swizzle: 0 };

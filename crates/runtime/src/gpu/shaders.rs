@@ -5267,7 +5267,7 @@ fn prepare_ps_once<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// SPI_PS_INPUT_CNTL_n, SPI_SHADER_COL_FORMAT, where its outputs go, the CB_COLORn_INFO formats,
 /// number types and component swaps, SPI_PS_INPUT_ADDR, `early_ok`'s depth and stencil state
 /// and whether target 0's blend reads source 1.
-const PS_KEY_MAX: usize = 52;
+const PS_KEY_MAX: usize = 56;
 
 fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     let in_control = cp.ctx(SPI_PS_IN_CONTROL);
@@ -5305,6 +5305,8 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     // states that leave source 1 alone share a template.
     k[n] = source1_key(cp.ctx(CB_BLEND0_CONTROL), dual_source_on() && to[0] == Some(0));
     n += 1;
+    // (`the_longest_pixel_key_fits`: a new word needs PS_KEY_MAX raised with it.)
+    debug_assert!(n <= PS_KEY_MAX);
     n
 }
 
@@ -5316,6 +5318,23 @@ fn targets_key(to: &[Option<u8>; 8]) -> u32 {
 /// `ps_key`'s word for target 0's blend: 1 where it reads source 1 and that is translated.
 fn source1_key(cb_blend0_control: u32, on: bool) -> u32 {
     (on && MrtSpec::blend_reads_source1(cb_blend0_control)) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn the_longest_pixel_key_fits() {
+    // Every register all ones: 32 inputs, the most a program has.
+    struct Ones;
+    impl RegRead for Ones {
+        fn sh(&self, _: u32) -> u32 {
+            0
+        }
+        fn ctx(&self, _: u32) -> u32 {
+            !0
+        }
+    }
+    let n = ps_key(&Ones, &mut [0u32; PS_KEY_MAX]);
+    assert!(n > 32 && n <= PS_KEY_MAX, "{n} words");
 }
 
 #[cfg(test)]
