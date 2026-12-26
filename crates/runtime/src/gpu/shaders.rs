@@ -7495,21 +7495,25 @@ fn a_buffer_longer_than_the_least_is_bound_whole() {
 }
 
 /// Why the program of `plan` cannot run, if it cannot: what its analysis could not resolve, or a
-/// write through a V# that is only known when the program runs (`Resource::runtime`) by a
-/// program that also uses atomics.
+/// write through a V# that is only known when the program runs (`Resource::runtime`).
 ///
 /// Such writes go through the guest page table; the executor does not learn their range, so a
 /// dispatch with one counts as unseen work (`writes_unbound`, `exec::unseen::COMPUTED`): no
-/// barrier around it is skipped. Its pages are not marked as the GPU's. Programs that store this way and use no
-/// atomics run: a tiled lighting pass that also sets a byte flag through a V# from a per-volume
-/// record (while it was refused, every lit tile stayed black). The ones with atomics stay
-/// refused, the case the guard was made for: a ray-tracing library's bounding-box refit (counts
-/// arrivals with atomics, walks up a tree other dispatches made) looped without end and the
-/// device was lost (two titles). Each refusal is logged once with the program's
-/// address and counted (`RUNTIME_WRITES`). `DS_RUNTIME_BUFFER_WRITES=1` runs those too
-/// (development).
+/// barrier around it is skipped. But its pages are not marked as the GPU's: the store reaches the
+/// mirror only where the page table flags the page as held there (`guest_store_ptrs`), and a later
+/// binding of the page may read what the mirror had before it. Until that is closed all of these
+/// programs are refused, each logged once with its address and counted (`RUNTIME_WRITES`).
+/// `DS_RUNTIME_BUFFER_WRITES=2` runs those without atomics (a tiled lighting pass that also sets a
+/// byte flag through a V# from a per-volume record: refused, every lit tile stays black), `1` the
+/// others too: a ray-tracing library's bounding-box refit (counts arrivals with atomics, walks up
+/// a tree other dispatches made) looped without end and the device was lost (two titles).
 fn refused(plan: &Plan) -> Option<String> {
-    static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WRITES: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    refused_with(plan, *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)))
+}
+
+/// `refused` with `writes`, the value of `DS_RUNTIME_BUFFER_WRITES`.
+fn refused_with(plan: &Plan, writes: u8) -> Option<String> {
     if !plan.errors.is_empty() {
         return Some(plan.errors.join("; "));
     }
@@ -7533,41 +7537,39 @@ fn refused(plan: &Plan) -> Option<String> {
         }
     }
     let i = plan.resources.iter().position(|r| r.runtime && r.written)?;
-    let on = *WRITES.get_or_init(|| std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1"));
     let atomics = plan.resources.iter().any(|r| r.atomic);
-    if on || !atomics {
+    if writes == 1 || writes == 2 && !atomics {
         RUNTIME_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     RUNTIME_WRITES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(format!("resource {i} is written through a descriptor only known when the program runs, and the program uses atomics"))
+    Some(format!("resource {i} is written through a descriptor only known when the program runs{}", if atomics { ", and the program uses atomics" } else { "" }))
 }
 
 /// Translations with writes through a V# only known when the program runs (`refused`): [run,
-/// refused for their atomics].
+/// refused].
 pub(crate) static RUNTIME_WRITES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
 #[test]
-fn a_runtime_written_buffer_refuses_only_a_program_with_atomics() {
+fn a_runtime_written_buffer_refuses_its_program_unless_told() {
     use rdna::analysis::{Prov, ResKind, Resource, TableLayout};
     let res = |runtime: bool, written: bool, atomic: bool| Resource { kind: ResKind::Buffer, dwords: vec![Prov::Const(0); 4], written, read: !written || atomic, formatted: false, atomic, table: None, extent: None, layout: TableLayout::default(), dim: 0, runtime, open: false, picked: false };
     let mut plan = Plan::default();
     let runtime_writes = |p: &Plan| p.resources.iter().any(|r| r.runtime && r.written);
     plan.resources = vec![res(false, false, false), res(true, true, false)];
     assert!(runtime_writes(&plan));
-    if std::env::var("DS_RUNTIME_BUFFER_WRITES").is_ok_and(|v| v == "1") {
-        return;
-    }
-    // A lighting pass's byte flag: it runs.
-    assert_eq!(refused(&plan), None);
-    // With a counter anywhere in the program (a tree refit's arrivals): refused.
+    // A lighting pass's byte flag: refused by default, run with 1 and 2.
+    assert!(refused_with(&plan, 0).is_some_and(|w| !w.contains("atomics")));
+    assert_eq!((refused_with(&plan, 1), refused_with(&plan, 2)), (None, None));
+    // With a counter anywhere in the program (a tree refit's arrivals): run with 1 alone.
     plan.resources.push(res(false, true, true));
-    assert!(refused(&plan).is_some_and(|w| w.contains("atomics")));
+    assert!([0, 2].iter().all(|&w| refused_with(&plan, w).is_some_and(|w| w.contains("atomics"))));
+    assert_eq!(refused_with(&plan, 1), None);
     // Read-only through such a V#: neither refused nor a write.
     plan.resources = vec![res(true, false, false)];
     assert!(!runtime_writes(&plan));
-    assert_eq!(refused(&plan), None);
+    assert_eq!(refused_with(&plan, 0), None);
 }
 
 /// An image table's key by its instructions (`dim_by_instructions`): the dimension when they
