@@ -3,6 +3,7 @@
 //! complete immediately (their text is logged).
 
 use crate::hle::{Registry, cstr};
+use super::local_net;
 use crate::{fixed, reg, sysv};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -187,8 +188,141 @@ sysv! {
         0
     }
     fn sceNetEpollWait(eid: i32, events: *mut u8, max: i32, timeout_us: i32) -> i32 {
+        if local_net::on() {
+            return match local_net::epoll_wait(eid, max.max(0) as usize, timeout_us as i64) {
+                Ok(ready) => {
+                    // SceNetEpollEvent: u32 events, u32 reserved, u64 ident, u64 data.
+                    for (k, &(id, ev, data)) in ready.iter().enumerate() {
+                        let e = events.add(24 * k);
+                        (e as *mut u32).write_unaligned(ev);
+                        (e.add(4) as *mut u32).write_unaligned(0);
+                        (e.add(8) as *mut u64).write_unaligned(id as u64);
+                        (e.add(16) as *mut u64).write_unaligned(data);
+                    }
+                    ready.len() as i32
+                }
+                Err(e) => net_err(e),
+            };
+        }
         if timeout_us > 0 { std::thread::sleep(std::time::Duration::from_micros(timeout_us.min(100_000) as u64)); }
         0
+    }
+    // ---- sockets: the local network (`DS_LOCAL_NET=1`, local_net.rs), else refused as before.
+    fn sceNetEpollCreate(name: *const u8, flags: i32) -> i32 {
+        if local_net::on() { local_net::epoll_create() } else { 1 }
+    }
+    fn sceNetEpollControl(eid: i32, op: i32, id: i32, ev: *const u8) -> i32 {
+        if !local_net::on() { return 0; }
+        let (events, data) = if ev.is_null() { (0, 0) } else { ((ev as *const u32).read_unaligned(), (ev.add(16) as *const u64).read_unaligned()) };
+        net_result(local_net::epoll_control(eid, op, id as u32, events, data).map(|_| 0))
+    }
+    fn sceNetEpollDestroy(eid: i32) -> i32 {
+        if !local_net::on() { return 0; }
+        net_result(local_net::epoll_destroy(eid).map(|_| 0))
+    }
+    fn sceNetEpollAbort(eid: i32, flags: i32) -> i32 {
+        if !local_net::on() { return 0; }
+        net_result(local_net::epoll_abort(eid).map(|_| 0))
+    }
+    fn sceNetSocket(name: *const u8, family: i32, ty: i32, protocol: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_ENETDOWN as i32; }
+        let r = local_net::with(|n| n.socket(family, ty));
+        crate::info!("local net: socket '{}' family {family} type {ty} protocol {protocol} -> {r:?}", if name.is_null() { String::new() } else { cstr(name).to_string() });
+        net_result(r.map(|id| id as i32))
+    }
+    fn sceNetSocketClose(id: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        net_result(local_net::with(|n| n.close(id as u32)).map(|_| 0))
+    }
+    fn sceNetSocketAbort(id: i32, flags: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        net_result(local_net::with(|n| n.abort(id as u32)).map(|_| 0))
+    }
+    fn sceNetBind(id: i32, addr: *const u8, len: u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let Some(a) = sockaddr_in(addr, len) else { return net_err(local_net::EINVAL) };
+        let r = local_net::with(|n| n.bind(id as u32, a));
+        crate::info!("local net: bind {id} to {}.{}.{}.{}:{} -> {r:?}", a.ip[0], a.ip[1], a.ip[2], a.ip[3], a.port);
+        net_result(r.map(|_| 0))
+    }
+    fn sceNetListen(id: i32, backlog: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        net_result(local_net::with(|n| n.listen(id as u32)).map(|_| 0))
+    }
+    fn sceNetConnect(id: i32, addr: *const u8, len: u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let Some(a) = sockaddr_in(addr, len) else { return net_err(local_net::EINVAL) };
+        let r = local_net::with(|n| n.connect(id as u32, a));
+        crate::info!("local net: connect {id} to {}.{}.{}.{}:{} -> {r:?}", a.ip[0], a.ip[1], a.ip[2], a.ip[3], a.port);
+        net_result(r.map(|_| 0))
+    }
+    fn sceNetAccept(id: i32, addr: *mut u8, len: *mut u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        match local_net::accept(id as u32) {
+            Ok((s, peer)) => { put_sockaddr(addr, len, peer); s as i32 }
+            Err(e) => net_err(e),
+        }
+    }
+    fn sceNetSend(id: i32, buf: *const u8, n: u64, flags: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let data = if buf.is_null() { &[][..] } else { std::slice::from_raw_parts(buf, n as usize) };
+        net_result(local_net::with(|net| net.send(id as u32, data, None)).map(|k| k as i32))
+    }
+    fn sceNetSendto(id: i32, buf: *const u8, n: u64, flags: i32, to: *const u8, tolen: u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let data = if buf.is_null() { &[][..] } else { std::slice::from_raw_parts(buf, n as usize) };
+        let dest = if to.is_null() { None } else { match sockaddr_in(to, tolen) { Some(a) => Some(a), None => return net_err(local_net::EINVAL) } };
+        net_result(local_net::with(|net| net.send(id as u32, data, dest)).map(|k| k as i32))
+    }
+    fn sceNetRecv(id: i32, buf: *mut u8, n: u64, flags: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let b = if buf.is_null() { &mut [][..] } else { std::slice::from_raw_parts_mut(buf, n as usize) };
+        net_result(local_net::recv(id as u32, b, flags & 0x80 != 0).map(|(k, _)| k as i32))
+    }
+    fn sceNetRecvfrom(id: i32, buf: *mut u8, n: u64, flags: i32, from: *mut u8, fromlen: *mut u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let b = if buf.is_null() { &mut [][..] } else { std::slice::from_raw_parts_mut(buf, n as usize) };
+        match local_net::recv(id as u32, b, flags & 0x80 != 0) {
+            Ok((k, src)) => { put_sockaddr(from, fromlen, src); k as i32 }
+            Err(e) => net_err(e),
+        }
+    }
+    fn sceNetSetsockopt(id: i32, level: i32, name: i32, val: *const u8, len: u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        let v = if val.is_null() { &[][..] } else { std::slice::from_raw_parts(val, len as usize) };
+        net_result(local_net::with(|n| n.set_option(id as u32, level, name, v)).map(|_| 0))
+    }
+    fn sceNetGetsockopt(id: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        match local_net::with(|n| n.get_option(id as u32, level, name)) {
+            Ok(v) => {
+                if !val.is_null() && !len.is_null() {
+                    let k = v.len().min(*len as usize);
+                    std::ptr::copy_nonoverlapping(v.as_ptr(), val, k);
+                    *len = k as u32;
+                }
+                0
+            }
+            Err(e) => net_err(e),
+        }
+    }
+    fn sceNetGetsockname(id: i32, addr: *mut u8, len: *mut u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        match local_net::with(|n| n.local_name(id as u32)) {
+            Ok(a) => { put_sockaddr(addr, len, a); 0 }
+            Err(e) => net_err(e),
+        }
+    }
+    fn sceNetGetpeername(id: i32, addr: *mut u8, len: *mut u32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        match local_net::with(|n| n.peer_name(id as u32)) {
+            Ok(a) => { put_sockaddr(addr, len, a); 0 }
+            Err(e) => net_err(e),
+        }
+    }
+    fn sceNetShutdown(id: i32, how: i32) -> i32 {
+        if !local_net::on() { return NET_ERROR_EBADF as i32; }
+        net_result(local_net::with(|n| n.shutdown(id as u32, how)).map(|_| 0))
     }
     fn sceNetCtlGetState(state: *mut i32) -> i32 {
         if !state.is_null() { *state = 0; } // DISCONNECTED
@@ -370,26 +504,7 @@ fixed! {
     sceNetResolverStartNtoa => NET_ERROR_ENETDOWN,
     sceNetResolverStartNtoaMultipleRecords => NET_ERROR_ENETDOWN,
     sceNetResolverStartAton => NET_ERROR_ENETDOWN,
-    sceNetEpollCreate => 1,
-    sceNetEpollControl => 0,
-    sceNetEpollDestroy => 0,
-    sceNetEpollAbort => 0,
-    sceNetSocket => NET_ERROR_ENETDOWN,
-    sceNetSocketClose => NET_ERROR_EBADF,
-    sceNetSocketAbort => NET_ERROR_EBADF,
-    sceNetRecv => NET_ERROR_EBADF,
-    sceNetRecvfrom => NET_ERROR_EBADF,
-    sceNetSend => NET_ERROR_EBADF,
-    sceNetSendto => NET_ERROR_EBADF,
     sceNetSendmsg => NET_ERROR_EBADF,
-    sceNetConnect => NET_ERROR_EBADF,
-    sceNetBind => NET_ERROR_EBADF,
-    sceNetListen => NET_ERROR_EBADF,
-    sceNetAccept => NET_ERROR_EBADF,
-    sceNetSetsockopt => NET_ERROR_EBADF,
-    sceNetGetsockopt => NET_ERROR_EBADF,
-    sceNetGetsockname => NET_ERROR_EBADF,
-    sceNetShutdown => NET_ERROR_EBADF,
     // NetCtl
     sceNetCtlInit => 0,
     sceNetCtlTerm => 0,
@@ -511,7 +626,7 @@ pub fn register(r: &mut Registry) {
         sceNetEpollControl, sceNetEpollDestroy, sceNetEpollAbort, sceNetSocket, sceNetSocketClose,
         sceNetSocketAbort, sceNetRecv, sceNetRecvfrom, sceNetSend, sceNetSendto, sceNetSendmsg, sceNetConnect, sceNetBind,
         sceNetListen, sceNetAccept, sceNetSetsockopt, sceNetGetsockopt, sceNetGetsockname, sceNetShutdown,
-        sceNetGetMacAddress, sceNetEtherNtostr,
+        sceNetGetMacAddress, sceNetEtherNtostr, sceNetGetpeername,
     ]);
     reg!(r, "libSceGameLiveStreaming", [sceGameLiveStreamingInitialize]);
     reg!(r, "libSceNpManager", [sceNpRegisterNpReachabilityStateCallback]);
@@ -576,6 +691,45 @@ unsafe fn set_ready(set: *const u64, nfds: i32, open: &dyn Fn(i32) -> bool) -> O
         n += 1;
     }
     Some(n)
+}
+
+/// A sceNet error (0x80410100 | errno), also left in sceNetErrnoLoc's errno.
+fn net_err(errno: i32) -> i32 {
+    NET_ERRNO.store(errno, Ordering::Relaxed);
+    (0x8041_0100u32 | errno as u32) as i32
+}
+
+fn net_result(r: Result<i32, i32>) -> i32 {
+    r.unwrap_or_else(net_err)
+}
+
+/// A SceNetSockaddrIn (u8 length, u8 family 2, big-endian port, the address, 8 zero bytes).
+unsafe fn sockaddr_in(p: *const u8, len: u32) -> Option<local_net::Addr> {
+    if p.is_null() || len < 8 {
+        return None;
+    }
+    let b = unsafe { std::slice::from_raw_parts(p, 8) };
+    if b[1] != 2 {
+        crate::info!("local net: an address of family {} (only 2 is reached)", b[1]);
+        return None;
+    }
+    Some(local_net::Addr { ip: [b[4], b[5], b[6], b[7]], port: u16::from_be_bytes([b[2], b[3]]) })
+}
+
+/// Writes `a` as a SceNetSockaddrIn where the caller gave room (its length then 16).
+unsafe fn put_sockaddr(p: *mut u8, len: *mut u32, a: local_net::Addr) {
+    if p.is_null() || len.is_null() || unsafe { *len } < 16 {
+        return;
+    }
+    let mut b = [0u8; 16];
+    b[0] = 16;
+    b[1] = 2;
+    b[2..4].copy_from_slice(&a.port.to_be_bytes());
+    b[4..8].copy_from_slice(&a.ip);
+    unsafe {
+        std::ptr::copy_nonoverlapping(b.as_ptr(), p, 16);
+        *len = 16;
+    }
 }
 
 /// An address as text: AF_INET (2) or FreeBSD's AF_INET6 (28).
