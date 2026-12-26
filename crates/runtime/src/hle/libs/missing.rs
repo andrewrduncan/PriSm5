@@ -95,6 +95,15 @@ sysv! {
         g.push((eq, udata));
         0
     }
+    /// (RE Requiem.) Registers equeue `eq` for output-mode changes (resolution, HDR, refresh):
+    /// the output mode never changes here, so the event never fires and nothing is queued.
+    fn sceVideoOutAddOutputModeEvent(eq: u64, _handle: i32, _udata: u64) -> i32 {
+        if crate::hle::kernel::equeue::from_handle(eq as _).is_none() { return 0x8029_0001u32 as i32 }
+        0
+    }
+    fn sceVideoOutDeleteOutputModeEvent(_eq: u64, _handle: i32) -> i32 {
+        0
+    }
     /// Share Play's connection: none (status and mode 0; the names after them are not written).
     fn sceSharePlayGetCurrentConnectionInfoA(info: *mut u32) -> i32 {
         if !info.is_null() { *info = 0; *info.add(1) = 0; }
@@ -357,7 +366,7 @@ fixed! {
 }
 
 pub fn register(r: &mut Registry) {
-    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData]);
+    reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData, sceVideoOutAddOutputModeEvent, sceVideoOutDeleteOutputModeEvent]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
     reg!(r, "libkernel", [
         scePthreadCondSignalto, _nanosleep, sceKernelDirectMemoryQuery, sceKernelInternalMemoryGetModuleSegmentInfo,
