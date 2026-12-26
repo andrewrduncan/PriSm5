@@ -447,7 +447,11 @@ sysv! {
         if let Some(&(sys, kind)) = m.racks.get(&rack) {
             m.voices.insert(h, sys);
             if let Some((mx, _)) = m.systems.get_mut(&sys) {
-                mx.voices.entry(h).or_insert_with(|| Voice::new(kind));
+                mx.voices.entry(h).or_insert_with(|| {
+                    let mut v = Voice::new(kind);
+                    v.handle = h;
+                    v
+                });
             }
         }
         0
