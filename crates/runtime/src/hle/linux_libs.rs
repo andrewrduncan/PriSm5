@@ -62,6 +62,8 @@ pub fn register(r: &mut super::Registry) {
     agcdriver::register(r);
     videoout::register(r);
     videodec2::register(r);
+    usbd::register(r);
+    jpegdec::register(r);
     missing::register(r);
     absent::register(r);
     http_uri::register(r);
@@ -91,6 +93,10 @@ pub mod agcdriver;
 pub mod videoout;
 #[path = "libs/videodec2.rs"]
 pub mod videodec2;
+#[path = "libs/usbd.rs"]
+pub mod usbd;
+#[path = "libs/jpegdec.rs"]
+pub mod jpegdec;
 
 #[path = "libs/http_uri.rs"]
 pub mod http_uri;
