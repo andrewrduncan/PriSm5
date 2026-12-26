@@ -145,7 +145,8 @@ pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
     /// 0 float, 1 sint, 2 uint (render target number type, [`MrtSpec::num_class`]); MRT1 with
-    /// [`MrtSpec::SOURCE1`] set too: dual-source blending.
+    /// [`MrtSpec::SOURCE1`] set too: dual-source blending. Bits 3 to 6: the colour target the
+    /// output goes to ([`MrtSpec::target`]).
     pub class: u8,
     /// The export component each output channel takes ([`MrtSpec::perm`]), packed two bits per
     /// channel from R and XORed with the identity's packing, so 0 is the identity. A target's
@@ -195,6 +196,52 @@ impl MrtSpec {
         let s1 = |f: u32| (15..=18).contains(&(f & 0x1F));
         s1(b) || s1(b >> 8) || (b & (1 << 29) != 0 && (s1(b >> 16) || s1(b >> 24)))
     }
+
+    /// The colour target each pixel output goes to. The outputs are packed: the n-th with a format
+    /// in SPI_SHADER_COL_FORMAT goes to the n-th target named in CB_SHADER_MASK, whatever its
+    /// number (radv packs its exports the same way, `radv_compact_spi_shader_col_format`). A
+    /// title whose material writes targets 0-4 and 7 exports 0-5. None: an output without a
+    /// format, or more outputs than targets.
+    ///
+    /// Where that moves no output, every output keeps its own number, those without a target
+    /// too, so such programs translate as they always did. So they do where a format is missing
+    /// between two outputs ([`MrtSpec::formats_gap`]): no title has shown yet whether the empty
+    /// one counts.
+    pub fn targets(col_format: u32, shader_mask: u32) -> [Option<u8>; 8] {
+        let own = std::array::from_fn(|n| Some(n as u8));
+        if Self::formats_gap(col_format) {
+            return own;
+        }
+        let named = |r: u32, n: u8| (r >> (4 * n)) & 0xF != 0;
+        let mut left = (0..8u8).filter(|&t| named(shader_mask, t));
+        let to: [Option<u8>; 8] = std::array::from_fn(|n| if named(col_format, n as u8) { left.next() } else { None });
+        if to.iter().enumerate().all(|(n, t)| t.is_none_or(|t| t as usize == n)) {
+            return own;
+        }
+        to
+    }
+
+    /// Whether SPI_SHADER_COL_FORMAT `col_format` leaves out an output before its last one.
+    pub fn formats_gap(col_format: u32) -> bool {
+        let last = (32 - col_format.leading_zeros()).div_ceil(4);
+        (0..last).any(|n| (col_format >> (4 * n)) & 0xF == 0)
+    }
+
+    /// Output `n`'s spec with its colour target (`targets`), kept in `class` as the difference
+    /// from its own number: 0, as before, where the output isn't moved. (So the spec's hash and
+    /// the precompile lines carry it without a new field, as for `SOURCE1`.)
+    pub fn with_target(mut self, n: u8, target: Option<u8>) -> MrtSpec {
+        self.class = self.class & (3 | Self::SOURCE1) | target.map_or(Self::NO_TARGET, |t| ((t ^ n) & 7) << 3);
+        self
+    }
+
+    /// The colour target output `n` goes to, which is its Location; None: it is dropped.
+    pub fn target(&self, n: u8) -> Option<u8> {
+        (self.class & Self::NO_TARGET == 0).then_some(n ^ (self.class >> 3 & 7))
+    }
+
+    /// `class` bit of an output that goes to no target (`with_target`).
+    const NO_TARGET: u8 = 1 << 6;
 
     /// `class` bit of MRT1 marking it as target 0's second blend source (`apply_dual_source`).
     pub const SOURCE1: u8 = 4;
@@ -12503,6 +12550,68 @@ pub(crate) mod tests {
         let only0 = translate(&code0, &plan0, &spec).unwrap();
         assert_eq!(outputs(&only0.spirv), vec![(0, 0), (0, 1)]);
         assert_eq!(only0.mrt_mask, 0b1);
+    }
+
+    /// Packed outputs (`MrtSpec::targets`): moved over the gaps of CB_SHADER_MASK, and nothing
+    /// changed where there is none to move.
+    #[test]
+    fn packed_exports_go_to_the_targets_named() {
+        let own: [Option<u8>; 8] = std::array::from_fn(|n| Some(n as u8));
+        // (Registers of one title's frame: its emission is target 7.)
+        assert_eq!(MrtSpec::targets(0x411774, 0x7001_13ff), [Some(0), Some(1), Some(2), Some(3), Some(4), Some(7), None, None]);
+        assert_eq!(MrtSpec::targets(0x441774, 0x7300_13ff), [Some(0), Some(1), Some(2), Some(3), Some(6), Some(7), None, None]);
+        assert_eq!(MrtSpec::targets(0x477, 0x0300_03f0), [Some(1), Some(2), Some(6), None, None, None, None, None]);
+        assert_eq!(MrtSpec::targets(0x4, 0x7000_0000)[0], Some(7));
+        // No gap, no target at all, fewer targets than outputs; a format missing in between.
+        for (col, mask) in [(0x1774, 0x13ff), (0x4, 0), (0, 0xf), (0x44, 0xf), (0x404, 0xf0f), (0x404, 0xfff), (0x440, 0xf0f0)] {
+            assert_eq!(MrtSpec::targets(col, mask), own, "{col:#x} {mask:#x}");
+        }
+        assert!(MrtSpec::formats_gap(0x404) && MrtSpec::formats_gap(0x40));
+        assert!(!MrtSpec::formats_gap(0) && !MrtSpec::formats_gap(0x4444_4444));
+        // More outputs than targets, one of them moved: the last has none.
+        assert_eq!(MrtSpec::targets(0x444, 0xff0)[..3], [Some(1), Some(2), None]);
+        let s = MrtSpec { export_format: 4, class: 2, swizzle: 0 };
+        for n in 0..8 {
+            assert_eq!(s.with_target(n, Some(n)), s);
+            assert_eq!(s.with_target(n, None).target(n), None);
+            for t in 0..8 {
+                let m = s.with_target(n, Some(t));
+                assert_eq!((m.target(n), m.num_class(), m.source1()), (Some(t), 2, false));
+            }
+        }
+        // exp mrt0, exp mrt1, exp mrt2 done vm: to targets 1 and 6, the third to none.
+        let words = [0x7e0002f2, 0xf800000f, 0, 0xf800001f, 0, 0xf800182f, 0, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[]);
+        for n in 0..3u8 {
+            spec.mrt[n as usize] = MrtSpec { export_format: 4, class: 0, swizzle: 0 };
+        }
+        let plain = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(plain.mrt_mask, 0b111);
+        for (n, t) in MrtSpec::targets(0x444, 0x0f00_00f0).into_iter().enumerate() {
+            spec.mrt[n] = spec.mrt[n].with_target(n as u8, t);
+        }
+        let moved = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(moved.mrt_mask, 1 << 1 | 1 << 6);
+        // (SPIR-V: OpDecorate (71) of an output variable (OpVariable 59, class 3), Location 30.)
+        let mut at = 5;
+        let (mut locs, mut outs) = (HashMap::<u32, u32>::default(), Vec::new());
+        while at < moved.spirv.len() {
+            let (op, n) = (moved.spirv[at] & 0xFFFF, (moved.spirv[at] >> 16) as usize);
+            let a = &moved.spirv[at + 1..at + n];
+            match op {
+                71 if a[1] == 30 => {
+                    locs.insert(a[0], a[2]);
+                }
+                59 if a[2] == 3 => outs.push(a[1]),
+                _ => {}
+            }
+            at += n.max(1);
+        }
+        let mut got: Vec<u32> = outs.iter().filter_map(|v| locs.get(v).copied()).collect();
+        got.sort();
+        assert_eq!(got, [1, 6]);
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps

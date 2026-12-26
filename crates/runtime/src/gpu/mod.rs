@@ -5044,6 +5044,7 @@ pub fn status_ex(with_stacks: bool) -> String {
         )
     ));
     s.push_str(&cp::shared_line());
+    #[cfg(gpu_vulkan)]
     s.push_str(&vk::alive::status());
     s.push_str(&format!(
         "    stops at multi-draw packets: {:?} [all, after some of its draws were recorded, those draws (not drawn again), of the stops and of the draws with blending]\n",

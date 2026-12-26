@@ -1909,6 +1909,7 @@ pub(crate) struct GfxRegs {
     /// DB_RENDER_OVERRIDE.
     db_override: u32,
     su_mode: u32,
+    /// SPI_SHADER_COL_FORMAT by target (`target_formats`).
     col_format: u32,
     target_mask: u32,
     zinfo: u32,
@@ -1936,7 +1937,7 @@ impl GfxRegs {
             clip: ctx(0x28810),
             db_override: ctx(0x2800C),
             su_mode: ctx(0x28814),
-            col_format: ctx(0x28714),
+            col_format: target_formats(ctx(0x28714), ctx(0x2823C)),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
             sinfo: ctx(0x28044),
@@ -2709,6 +2710,42 @@ fn stages_share_no_binding() {
     let pair = |base| stage(0, 36, hal::ShaderStages::VERTEX).chain(stage(base, 8, hal::ShaderStages::FRAGMENT)).collect::<Vec<_>>();
     assert_eq!(shared_binding(&pair(32)), Some(32));
     assert_eq!(shared_binding(&pair(super::super::shaders::PS_BINDING_BASE)), None);
+}
+
+/// SPI_SHADER_COL_FORMAT with each output's format at its colour target's place
+/// (`MrtSpec::targets`): the register itself where no output is moved.
+fn target_formats(col_format: u32, shader_mask: u32) -> u32 {
+    let to = rdna::translate::MrtSpec::targets(col_format, shader_mask);
+    to.iter().enumerate().fold(0, |a, (n, t)| a | t.map_or(0, |t| (col_format >> (4 * n) & 0xF) << (4 * t as u32)))
+}
+
+/// Draws whose pixel outputs are packed over a gap in their targets [all; with more outputs than
+/// targets; with more targets than outputs]; and draws with a format missing between two outputs
+/// and other targets than outputs, whose outputs keep their own numbers (`MrtSpec::targets`).
+pub(crate) static PACKED_EXPORTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Counts a draw for `PACKED_EXPORTS`.
+fn note_packed_exports(col_format: u32, shader_mask: u32) {
+    let named = |r: u32| (0..8u32).filter(|n| r >> (4 * n) & 0xF != 0).fold(0u32, |a, n| a | 1 << n);
+    let (outputs, targets) = (named(col_format), named(shader_mask));
+    let moved = target_formats(col_format, shader_mask) != col_format;
+    let gap = outputs != targets && rdna::translate::MrtSpec::formats_gap(col_format);
+    let (o, t) = (outputs.count_ones(), targets.count_ones());
+    for (c, hit) in PACKED_EXPORTS.iter().zip([moved, moved && o > t, moved && t > o, gap]) {
+        if hit {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn formats_stand_at_their_targets() {
+    assert_eq!(target_formats(0x411774, 0x7001_13ff), 0x4001_1774);
+    assert_eq!(target_formats(0x477, 0x0300_03f0), 0x0400_0770);
+    for (col, mask) in [(0x1774, 0x13ff), (0x4, 0), (0, 0xf), (0x44, 0xf)] {
+        assert_eq!(target_formats(col, mask), col);
+    }
 }
 
 /// Whether a bound target's blend (CB_BLENDn_CONTROL, `blend`; `bound`: the target has a
@@ -4175,7 +4212,8 @@ impl Exec {
                 // Color targets: enabled in CB_TARGET_MASK and CB_SHADER_MASK,
                 // exported by the pixel shader with a non-zero export format.
                 let mrt_mask = ps.as_ref().map(|p| p.tr.out.mrt_mask).unwrap_or(0);
-                let col_format = reg(0x28714);
+                let col_format = target_formats(reg(0x28714), reg(0x2823C));
+                note_packed_exports(reg(0x28714), reg(0x2823C));
                 let target_mask = reg(0x28238) & reg(0x2823C);
                 let mut colors: [Option<Target>; MAX_RT] = [None; MAX_RT];
                 // Each colour target's metadata and clear words as bound now (`claim_meta`).
