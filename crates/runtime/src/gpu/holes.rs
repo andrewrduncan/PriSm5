@@ -293,8 +293,6 @@ pub fn line() -> String {
 mod tests {
     use super::*;
 
-    /// A thread's copy of the found programs takes in a note made after it was taken, on that
-    /// thread and on another that asked before.
     /// A keep file's lines of one code hash are taken together; a torn last line is left out.
     #[test]
     fn a_keep_file_gives_each_programs_bits_together() {
@@ -304,6 +302,8 @@ mod tests {
         assert_eq!(m[&0xbb], 0x10);
     }
 
+    /// A thread's copy of the found programs takes in a note made after it was taken, on that
+    /// thread and on another that asked before.
     #[test]
     fn a_note_reaches_every_threads_copy() {
         let (a, b, h) = (0x7e57_0000_1000u64, 0x7e57_0000_2000u64, 0x77);
