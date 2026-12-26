@@ -921,6 +921,11 @@ mod comeback_tests {
         let (a, b, c) = (key(0x1000, 8), key(0x1000, 16), key(0x2000, 8));
         assert_eq!([turns.access(&a), turns.access(&a), turns.access(&c), turns.access(&b), turns.access(&b), turns.access(&a)], [None, None, None, Some(a), None, Some(b)]);
         assert!(super::turns_part().contains("turn changes begun by: a full overwrite "));
+        // (Zero hashes equal the walk's hashes of real zero bytes, the last piece short.)
+        let buf = vec![0u8; 3 * 4096 * super::SLICES + 100];
+        let at = buf.as_ptr() as u64;
+        let real: [u64; super::SLICES] = std::array::from_fn(|s| super::slice_hash_by(buf.len() as u64, s, |off, n| super::hash_bytes(at + off, n)));
+        assert_eq!(super::zero_hashes(buf.len() as u64), real);
         // (Overlapping ranges count once.)
         assert_eq!(super::merged_ranges(&mut vec![(10, 20), (0, 5), (15, 30), (30, 31), (40, 50)]), [(0, 5), (10, 31), (40, 50)]);
         // (Zeros tell apart at any alignment and length.)
@@ -8132,15 +8137,26 @@ fn piece_readable(a: u64, n: u64) -> bool {
 }
 
 fn slice_hash(base: u64, size: u64, slice: usize) -> u64 {
+    slice_hash_by(size, slice, |off, n| if piece_readable(base + off, n as u64) { hash_bytes(base + off, n) } else { 0x5555_5555_5555_5555 })
+}
+
+/// `slice_hash`'s walk over `size` bytes, each piece (offset, length) hashed by `piece`.
+fn slice_hash_by(size: u64, slice: usize, piece: impl Fn(u64, usize) -> u64) -> u64 {
     let mut h = 0u64;
-    let mut a = base + 4096 * slice as u64;
-    while a < base + size {
-        let n = 256.min(base + size - a) as usize;
-        let v = if piece_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 };
-        h = h.rotate_left(5) ^ v;
-        a += 4096 * SLICES as u64;
+    let mut off = 4096 * slice as u64;
+    while off < size {
+        let n = 256.min(size - off) as usize;
+        h = h.rotate_left(5) ^ piece(off, n);
+        off += 4096 * SLICES as u64;
     }
     h
+}
+
+/// `all_hashes` of `size` bytes of zeros, without reading them (`tune zero_tables`: the hashes
+/// of what was scanned, not of what memory holds by the time it is hashed).
+fn zero_hashes(size: u64) -> [u64; SLICES] {
+    static ZEROS: [u8; 256] = [0; 256];
+    std::array::from_fn(|s| slice_hash_by(size, s, |_, n| hash_bytes(ZEROS.as_ptr() as u64, n)))
 }
 
 /// Sampled hash of a guest range (diagnostics): all of it up to 4 KiB, else
@@ -18079,13 +18095,19 @@ impl Images {
         let poison = if storage { poison_first(&key) } else { None };
         // (`tune zero_tables`: an image table's texture whose guest bytes are all zeros over a
         // card-written image: zeros on the card, no upload; watched and hashed as uploaded.)
-        if let Some(n) = self.zero_table_ok(&key, storage).then(|| guest_size(t)).flatten().filter(|&n| super::cp::guest_readable(t.base, n) && guest_all_zero(t.base, n)) {
-            self.to_general(image, key.format);
-            let region = super::track::watch(t.base, n);
-            self.note_texture_made(&key, t, bytes, frame, true);
-            self.insert_zero_table(key, image, mem, bytes, region, all_hashes(t.base, n), frame);
-            self.note_layout(key, t);
-            return Ok(key);
+        // (Watched BEFORE the scan: a CPU write after the scan then dirties the region; one
+        // between a scan and a later watch would be lost. Hashed as zeros, not read again.)
+        if let Some(n) = self.zero_table_ok(&key, storage).then(|| guest_size(t)).flatten().filter(|&n| super::cp::guest_readable(t.base, n)) {
+            if let Some(region) = super::track::watch(t.base, n) {
+                if guest_all_zero(t.base, n) {
+                    self.to_general(image, key.format);
+                    self.note_texture_made(&key, t, bytes, frame, true);
+                    self.insert_zero_table(key, image, mem, bytes, Some(region), zero_hashes(n), frame);
+                    self.note_layout(key, t);
+                    return Ok(key);
+                }
+                super::track::unwatch(region);
+            }
         }
         let large = large_later(&key, t);
         let deferred = poison.is_none() && REFRESH_DEFER.with(|d| d.get()) && (large || reupload_on_cpu(&key, t));
@@ -24089,9 +24111,18 @@ mod refresh_completion_tests {
         im.map_remove(&card);
         assert!(im.map.get(&tex).is_some_and(|i| i.source == Some(region)));
         assert!(!ok(&im, &key(hal::Format::R8G8B8A8_UNORM, 16), false), "and makes no more");
+        // The race (MAIN 14:27Z): watched first, so a CPU write after the scan, before the texture
+        // is entered and hashed, still dirties it; its hashes are the scanned zeros', not memory's.
+        let late = ImageKey { base: base + 0x2_0000, ..tex };
+        let watched = super::super::track::watch(late.base, 4096).unwrap();
+        super::super::track::cpu_range(late.base + 8, 4, None);
+        im.insert_zero_table(late, hal::Image::default(), test_memory(), 4096, Some(watched), zero_hashes(4096), 2);
+        assert!(super::super::track::is_dirty(watched), "the write between scan and entry is seen");
+        assert_eq!(im.map[&late].hashes, Some(zero_hashes(4096)));
         set_table_lookup(false);
         super::super::tune::set("zero_tables", 0);
         super::super::track::unwatch(region);
+        super::super::track::unwatch(watched);
     }
 
     #[test]
