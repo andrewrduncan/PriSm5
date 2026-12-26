@@ -413,13 +413,6 @@ fn host_symbol(a: u64) -> String {
     format!("{name}+{:#x}", a - info.dli_saddr as u64)
 }
 
-/// A fault at guest address `addr`, in relocated memory (`platform::guestspace`), by translated
-/// code: the access at the fault's pc patched to reach the memory where it lives (`reloc`), and
-/// the code continued at the patched instruction. False if the address isn't relocated, the
-/// pc isn't a translation's access, or there is no room for its thunk near it.
-///
-/// # Safety
-/// `ctx` is the `ucontext_t` a signal handler was given.
 fn unrelocatable(pc: u64, addr: u64, what: &str) {
     let n = RELOCATED_ACCESSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if n < 16 {
@@ -428,6 +421,13 @@ fn unrelocatable(pc: u64, addr: u64, what: &str) {
     }
 }
 
+/// A fault at guest address `addr`, in relocated memory (`platform::guestspace`), by translated
+/// code: the access at the fault's pc patched to reach the memory where it lives (`reloc`), and
+/// the code continued at the patched instruction. False if the address isn't relocated, the
+/// pc isn't a translation's access, or there is no room for its thunk near it.
+///
+/// # Safety
+/// `ctx` is the `ucontext_t` a signal handler was given.
 pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
     if !platform::guestspace::relocated(addr) {
         return false;

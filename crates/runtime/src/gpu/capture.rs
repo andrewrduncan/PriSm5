@@ -189,7 +189,7 @@ fn dump_textures(dir: &std::path::Path, textures: &std::collections::BTreeMap<u6
         if !crate::gpu::cp::guest_readable(*base, size) {
             continue;
         }
-        let src = unsafe { std::slice::from_raw_parts(*base as *const u8, size as usize) };
+        let src = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(*base) as *const u8, size as usize) };
         let mut lin = Vec::new();
         l.detile(src, 0, 0, &mut lin);
         let e = 1usize << elem_log2;

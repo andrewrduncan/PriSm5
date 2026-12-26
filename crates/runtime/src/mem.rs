@@ -814,6 +814,7 @@ pub fn reserve_guest_range_early() {
             // (After the guest range and what goes with it (sections' alias slots): the view
             // goes where none of that is.)
             relocation_start();
+            relocate_all_for_test();
             return;
         }
     }
@@ -1043,6 +1044,47 @@ fn relocation_start() {
     });
 }
 
+/// `DS_RELOCATE_ALL=1`, a test of relocation with titles that need none: every window of the
+/// guest range is relocated before the title maps anything, so all its memory is served from
+/// the base view and every access translated code makes there is patched. (The windows keep
+/// their identity reservation, inaccessible; the memory layer's records stay as they were.)
+fn relocate_all_for_test() {
+    #[cfg(unix)]
+    {
+        crate::info!("mem: {}", relocation_status());
+        if !env_is("DS_RELOCATE_ALL", "1") || !relocation_on() {
+            return;
+        }
+        let win = mixed_window();
+        let _g = MIXED_LOCK.lock();
+        let mut n = 0u64;
+        // (The title's own memory: from `DS_RELOCATE_ALL_START` to below the modules
+        // (`DS_RELOCATE_ALL_END`, hex, else 960 GiB);
+        // the runtime's areas above, whose objects host code uses at their addresses, stay.)
+        let end = env_hex("DS_RELOCATE_ALL_END").unwrap_or(0xf0_0000_0000).min(GUEST_END);
+        let start = (env_hex("DS_RELOCATE_ALL_START").unwrap_or(GUEST_BASE).max(GUEST_BASE) - GUEST_BASE) / win * win + GUEST_BASE;
+        for w in (start..end).step_by(win as usize) {
+            if mixed_hole(w) || ::platform::guestspace::relocated(w) {
+                continue;
+            }
+            if !::platform::guestspace::relocate(w, win) {
+                crate::warn!("mem: DS_RELOCATE_ALL: the window {w:#x} could not be relocated");
+                continue;
+            }
+            // (Its identity held inaccessible too: no host allocation may land there, where
+            // `guestspace::host` would send it to the base view.)
+            let h = ::platform::guestspace::host(w);
+            let none = |at: u64| unsafe { libc::mmap(::platform::guestspace::host(at as u64) as *mut libc::c_void, win as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | libc::MAP_NORESERVE, -1, 0) } as u64 == at;
+            // (An identity something holds already, the start's reservation, stays as it is. Its
+            // base view is left free: the memory layer makes the window there when the title
+            // first maps in it, as for any window.)
+            let _ = (none(w), h);
+            n += 1;
+        }
+        crate::info!("mem: DS_RELOCATE_ALL: {n} windows of {} MiB relocated (test); {}", win >> 20, relocation_status());
+    }
+}
+
 /// Whether guest address relocation is on (`relocation_start`).
 pub fn relocation_on() -> bool {
     RELOCATION.get().is_some_and(|r| r.is_ok())
@@ -1268,7 +1310,7 @@ pub fn commit_census() -> String {
     }
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut ::platform::guestspace::host(c as u64) as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) } != 0;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let top = if top_wanted {
         let mut v: Vec<(u64, (u64, u32, u32))> = by_base.into_iter().collect();
@@ -1964,7 +2006,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         let _arm = VM_OBSERVER.changing(w, win);
         // (Readable first: the guest's protection may forbid our reads.)
         let _ = vm::protect(w, win, PAGE_READONLY);
-        unsafe { std::ptr::copy_nonoverlapping(w as *const u8, copy.as_mut_ptr(), win as usize) };
+        unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(w as u64) as *const u8, copy.as_mut_ptr(), win as usize) };
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
@@ -1979,7 +2021,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         let _arm = VM_OBSERVER.changing(w, win);
         let committed = vm::commit(w, win, PAGE_READWRITE).is_ok();
         if committed {
-            unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), w as *mut u8, win as usize) };
+            unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr(), ::platform::guestspace::host(w as u64) as *mut u8, win as usize) };
             let _ = vm::protect(w, win, win_prot(prot));
         }
         VM_OBSERVER.settled(w, win);
@@ -3095,8 +3137,8 @@ pub fn arena_alloc(size: u64, align: u64) -> u64 {
 pub fn arena_cstr(s: &str) -> u64 {
     let p = arena_alloc(s.len() as u64 + 1, 1);
     unsafe {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), p as *mut u8, s.len());
-        *((p + s.len() as u64) as *mut u8) = 0;
+        std::ptr::copy_nonoverlapping(s.as_ptr(), ::platform::guestspace::host(p as u64) as *mut u8, s.len());
+        *(::platform::guestspace::host(((p + s.len() as u64)) as u64) as *mut u8) = 0;
     }
     p
 }
@@ -3406,14 +3448,14 @@ mod tests {
             let page = PAGE as usize;
             let p = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
             assert_ne!(p, libc::MAP_FAILED);
-            let out = std::slice::from_raw_parts_mut(p as *mut u8, 2 * page);
+            let out = std::slice::from_raw_parts_mut(::platform::guestspace::host(p as u64) as *mut u8, 2 * page);
             let r = file_read_at(&|_| "unmapped read test".into(), out, 0, |buf, _| {
-                assert_eq!(libc::mprotect((p as *mut u8).add(page).cast(), page, libc::PROT_NONE), 0);
+                assert_eq!(libc::mprotect((::platform::guestspace::host(p as u64) as *mut u8).add(page).cast(), page, libc::PROT_NONE), 0);
                 buf.fill(0x5a);
                 Ok(buf.len())
             });
             assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EFAULT));
-            assert_eq!(*(p as *const u8), 0x5a, "what was there got its bytes");
+            assert_eq!(*(::platform::guestspace::host(p as u64) as *const u8), 0x5a, "what was there got its bytes");
             assert_eq!(libc::munmap(p, 2 * page), 0);
         }
     }

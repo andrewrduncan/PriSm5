@@ -15,7 +15,7 @@ pub fn alloc_slot() -> Result<u32, String> {
 }
 
 pub fn set(slot: u32, tp: u64) {
-    let rc = unsafe { libc::pthread_setspecific(slot as libc::pthread_key_t, tp as *const libc::c_void) };
+    let rc = unsafe { libc::pthread_setspecific(slot as libc::pthread_key_t, ::platform::guestspace::host(tp as u64) as *const libc::c_void) };
     assert_eq!(rc, 0, "pthread_setspecific({slot})");
 }
 

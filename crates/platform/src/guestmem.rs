@@ -1287,7 +1287,7 @@ const FILE_PIECE: usize = 4 << 20;
 #[cfg(target_os = "linux")]
 fn kernel_copy(from: &[u8], dest: u64) -> std::io::Result<usize> {
     let local = libc::iovec { iov_base: from.as_ptr() as *mut _, iov_len: from.len() };
-    let remote = libc::iovec { iov_base: dest as *mut _, iov_len: from.len() };
+    let remote = libc::iovec { iov_base: crate::guestspace::host((dest) as u64) as *mut _, iov_len: from.len() };
     // SAFETY: `local` is `from`; the kernel checks the pages at `remote`.
     let n = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
     if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }

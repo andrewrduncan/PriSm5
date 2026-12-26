@@ -25429,7 +25429,7 @@ impl Exec {
         if !old_way.is_empty() {
             self.flush_for("reload check");
             for (b, v) in &old_way {
-                let g = unsafe { std::slice::from_raw_parts(*b as *const u8, v.len()) };
+                let g = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(*b) as *const u8, v.len()) };
                 let moved = v.iter().zip(g).filter(|(x, y)| x != y).count() as u64;
                 RELOAD_CHECK[7].fetch_add(1, Ordering::Relaxed);
                 if moved > 0 {

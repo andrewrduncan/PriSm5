@@ -721,6 +721,7 @@ impl Player {
                     break;
                 }
                 LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
+                crate::info!("avplayer: frame buffer {p:#x}+{size:#x} (pitch {pitch}, {h} rows)");
                 let luma = pitch as usize * h as usize;
                 unsafe {
                     std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 16, luma);

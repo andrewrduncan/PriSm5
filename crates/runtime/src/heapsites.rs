@@ -255,7 +255,7 @@ unsafe extern "C" fn mi_out(msg: *const std::ffi::c_char, _arg: *mut std::ffi::c
 #[cfg(target_os = "linux")]
 fn image_base() -> u64 {
     let mut i: libc::Dl_info = unsafe { std::mem::zeroed() };
-    if unsafe { libc::dladdr(report as *const () as _, &mut i) } != 0 { i.dli_fbase as u64 } else { 0 }
+    if unsafe { libc::dladdr(::platform::guestspace::host(report as u64) as *const () as _, &mut i) } != 0 { i.dli_fbase as u64 } else { 0 }
 }
 
 /// mimalloc's own statistics (its OS-level lines: what it reserved,

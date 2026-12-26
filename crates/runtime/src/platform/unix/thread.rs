@@ -60,7 +60,7 @@ pub fn spawn_guest(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -
     };
     struct Start { name: String, f: Box<dyn FnOnce() + Send>, done: Arc<AtomicBool> }
     extern "C" fn start(p: *mut libc::c_void) -> *mut libc::c_void {
-        let s = unsafe { Box::from_raw(p as *mut Start) };
+        let s = unsafe { Box::from_raw(::platform::guestspace::host(p as u64) as *mut Start) };
         let mut n = [0u8; 16];
         let len = s.name.len().min(15);
         n[..len].copy_from_slice(&s.name.as_bytes()[..len]);
@@ -88,8 +88,8 @@ pub fn spawn_guest(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -
     let r = unsafe {
         let mut attr: libc::pthread_attr_t = std::mem::zeroed();
         libc::pthread_attr_init(&mut attr);
-        pthread_attr_setstack(&mut attr, (base + GUARD) as *mut libc::c_void, size as usize);
-        let r = libc::pthread_create(&mut tid, &attr, start, arg as *mut libc::c_void);
+        pthread_attr_setstack(&mut attr, ::platform::guestspace::host(((base + GUARD)) as u64) as *mut libc::c_void, size as usize);
+        let r = libc::pthread_create(&mut tid, &attr, start, ::platform::guestspace::host(arg as u64) as *mut libc::c_void);
         libc::pthread_attr_destroy(&mut attr);
         r
     };
@@ -136,7 +136,7 @@ fn guest_stack_map(name: &str, size: u64) -> Option<u64> {
     let at = m.find_free(STACK_BASE, total, 64 << 10, STACK_END)?;
     m.map(at, total, VmaKind::Reserved, 0, 0, 0, &format!("stack {name}")).ok()?;
     let p = unsafe {
-        libc::mmap((at + GUARD) as *mut libc::c_void, size as usize, libc::PROT_READ | libc::PROT_WRITE,
+        libc::mmap(::platform::guestspace::host(((at + GUARD)) as u64) as *mut libc::c_void, size as usize, libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0)
     };
     if p == libc::MAP_FAILED {
@@ -156,7 +156,7 @@ fn guest_stack_map(_name: &str, _size: u64) -> Option<u64> {
 fn guest_stack_unmap(base: u64, len: u64) {
     let mut st = crate::mem::lock_image_mapping_write(&[(base, len)]);
     unsafe {
-        libc::mmap(base as *mut libc::c_void, len as usize, libc::PROT_NONE, libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0);
+        libc::mmap(::platform::guestspace::host(base as u64) as *mut libc::c_void, len as usize, libc::PROT_NONE, libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0);
     }
     st.unmap_range(base, base + len);
 }
@@ -194,7 +194,7 @@ mod tests {
             let tp: u64;
             unsafe { std::arch::asm!("mov {}, gs:[0x1480]", out(reg) tp, options(nostack, readonly, preserves_flags)); }
             let me = thread::current().unwrap();
-            if tp != me.tp.load(Ordering::Relaxed) || unsafe { *(tp as *const u64) } != tp { return 0; }
+            if tp != me.tp.load(Ordering::Relaxed) || unsafe { *(::platform::guestspace::host(tp as u64) as *const u64) } != tp { return 0; }
             // This host allocation must still use libc's FS while guest GS is installed.
             let host = vec![value; 64];
             if value & 1 != 0 { thread::exit_current(host[31] + 1); }
@@ -203,7 +203,7 @@ mod tests {
         }
         crate::tls::init_slot().unwrap();
         let threads: Vec<_> = (40..48).map(|value| {
-            let t = thread::new_thread("linux-guest-test", entry as *const () as u64, value, 1 << 20, 700);
+            let t = thread::new_thread("linux-guest-test", ::platform::guestspace::host(entry as u64) as *const () as u64, value, 1 << 20, 700);
             thread::spawn(t).unwrap();
             (t, value)
         }).collect();

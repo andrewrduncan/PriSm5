@@ -720,7 +720,7 @@ pub(super) fn run(m: &Mirror, d: &DrawIn, expected_backing: Option<u64>) -> Resu
                 }) {
                     return Err("GFX12 replacement shader is not currently readable".into());
                 }
-                let current = unsafe { std::slice::from_raw_parts(code_base as *const u32, stage.words.len()) };
+                let current = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(code_base as u64) as *const u32, stage.words.len()) };
                 if current != stage.words.as_slice() {
                     return Err("GFX12 replacement shader code changed".into());
                 }

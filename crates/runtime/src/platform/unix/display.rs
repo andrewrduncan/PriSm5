@@ -103,7 +103,7 @@ mod drm {
     const EOTF_ST2084: u8 = 2;
 
     fn ioctl<T>(fd: i32, req: u64, arg: &mut T) -> bool {
-        unsafe { libc::ioctl(fd, req as _, arg as *mut T) == 0 }
+        unsafe { libc::ioctl(fd, req as _, ::platform::guestspace::host(arg as u64) as *mut T) == 0 }
     }
 
     /// Whether a connector of the card at `path` carries PQ HDR metadata (None: unreadable).

@@ -31,7 +31,7 @@ unsafe fn read(at: u64, words: &mut [u64]) -> usize {
 }
 // Called only with the kernel-supplied machine context on the interrupted thread.
 unsafe fn capture(s: &Sample, context: *mut libc::c_void, stack_only: bool, read_words: impl Fn(u64, &mut [u64]) -> usize) {
-    let g = unsafe { crate::platform::sys::gregs(context as *const libc::ucontext_t) };
+    let g = unsafe { crate::platform::sys::gregs(::platform::guestspace::host(context as u64) as *const libc::ucontext_t) };
     for (v, r) in s.registers.iter().zip([crate::platform::sys::REG_RIP, crate::platform::sys::REG_RSP, crate::platform::sys::REG_RBP]) {
         v.store(g[r as usize] as u64, Relaxed);
     }
@@ -71,10 +71,10 @@ type Handler = unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void
 fn install(signal: i32, handler: Handler) -> std::io::Result<i32> {
     let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
     if unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) } != 0 { return Err(std::io::Error::last_os_error()); }
-    if old.sa_sigaction == handler as *const () as usize { return Ok(signal); }
+    if old.sa_sigaction == ::platform::guestspace::host(handler as u64) as *const () as usize { return Ok(signal); }
     if old.sa_sigaction != libc::SIG_DFL { return Err(std::io::Error::other("sampling signal already owned; left unchanged")); }
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = handler as *const () as usize;
+    action.sa_sigaction = ::platform::guestspace::host(handler as u64) as *const () as usize;
     action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
     unsafe { libc::sigemptyset(&mut action.sa_mask) };
     if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 { return Err(std::io::Error::last_os_error()); }

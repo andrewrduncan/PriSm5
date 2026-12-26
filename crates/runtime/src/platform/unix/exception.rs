@@ -41,7 +41,7 @@ pub fn sample_thread(tid: u32, depth: usize) -> Option<String> {
         const WORDS: usize = 8192;
         let mut buf = vec![0u64; WORDS];
         let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: WORDS * 8 };
-        let remote = libc::iovec { iov_base: sp as *mut libc::c_void, iov_len: WORDS * 8 };
+        let remote = libc::iovec { iov_base: ::platform::guestspace::host(sp as u64) as *mut libc::c_void, iov_len: WORDS * 8 };
         let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
         if n <= 0 {
             return None;

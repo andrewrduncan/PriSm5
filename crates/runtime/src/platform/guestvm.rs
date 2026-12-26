@@ -41,11 +41,11 @@ mod tests {
         let sec = create_section(K).expect("a section");
         map_view(sec, base + K, 0, K, PAGE_READWRITE).expect("mapping");
         commit(base + K, K, PAGE_READWRITE).ok();
-        unsafe { *((base + K + 8) as *mut u32) = 0x5EED };
+        unsafe { *(::platform::guestspace::host(((base + K + 8)) as u64) as *mut u32) = 0x5EED };
         let r = query(base + K).expect("the view");
         assert_eq!((r.allocation, r.kind), (base + K, MEM_MAPPED));
         assert_eq!(protect(base + K, K, PAGE_READONLY), Ok(PAGE_READWRITE));
-        assert_eq!(unsafe { *((base + K + 8) as *const u32) }, 0x5EED);
+        assert_eq!(unsafe { *(::platform::guestspace::host(((base + K + 8)) as u64) as *const u32) }, 0x5EED);
         unmap_view(base + K).expect("unmapping");
         let r = query(base + K).expect("the placeholder");
         assert_eq!(r.state, MEM_RESERVE);
@@ -56,7 +56,7 @@ mod tests {
         split_placeholder(base + 2 * K, K).expect("splitting the end off again");
         replace_placeholder_watched(base + K, K).expect("watched memory");
         commit(base + K, K, PAGE_READWRITE).expect("committing");
-        unsafe { *((base + K + 0x3008) as *mut u8) = 1 };
+        unsafe { *(::platform::guestspace::host(((base + K + 0x3008)) as u64) as *mut u8) = 1 };
         let mut out = [0u64; 4];
         assert_eq!(written(base + K, K, true, &mut out), Ok(1));
         assert_eq!(out[0], base + K + 0x3000);

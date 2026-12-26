@@ -143,7 +143,7 @@ pub extern "sysv64" fn take_hook(regs: *const u64, _: u32) {
         return;
     }
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
-    let end = unsafe { ((r[5] - 0xA0) as *const u64).read() };
+    let end = unsafe { (::platform::guestspace::host(((r[5] - 0xA0)) as u64) as *const u64).read() };
     if r[15].wrapping_add(0x9220) == end {
         idle();
     }

@@ -110,13 +110,13 @@ const ULF_WAKE_ALL: u32 = 0x100;
 pub unsafe fn futex_wait(addr: *const c_void, expected: u32, timeout: Option<&libc::timespec>) -> i32 {
     #[cfg(target_os = "linux")]
     {
-        let ts = timeout.map_or(std::ptr::null(), |t| t as *const libc::timespec);
+        let ts = timeout.map_or(std::ptr::null(), |t| crate::guestspace::host((t) as u64) as *const libc::timespec);
         unsafe { libc::syscall(libc::SYS_futex, addr, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, expected, ts) as i32 }
     }
     #[cfg(target_os = "macos")]
     {
         let ns = timeout.map_or(0, |t| (t.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec as u64).max(1));
-        let r = unsafe { __ulock_wait2(UL_COMPARE_AND_WAIT, addr as *mut c_void, expected as u64, ns, 0) };
+        let r = unsafe { __ulock_wait2(UL_COMPARE_AND_WAIT, crate::guestspace::host((addr) as u64) as *mut c_void, expected as u64, ns, 0) };
         if r >= 0 { 0 } else { -1 }
     }
 }
@@ -129,7 +129,7 @@ pub unsafe fn futex_wake(addr: *const c_void, all: bool) {
     }
     #[cfg(target_os = "macos")]
     unsafe {
-        __ulock_wake(UL_COMPARE_AND_WAIT | if all { ULF_WAKE_ALL } else { 0 }, addr as *mut c_void, 0);
+        __ulock_wake(UL_COMPARE_AND_WAIT | if all { ULF_WAKE_ALL } else { 0 }, crate::guestspace::host((addr) as u64) as *mut c_void, 0);
     }
 }
 
@@ -213,7 +213,7 @@ pub unsafe fn read_memory(from: u64, to: *mut c_void, len: usize) -> isize {
     #[cfg(target_os = "linux")]
     {
         let local = libc::iovec { iov_base: to, iov_len: len };
-        let remote = libc::iovec { iov_base: from as *mut c_void, iov_len: len };
+        let remote = libc::iovec { iov_base: crate::guestspace::host((from) as u64) as *mut c_void, iov_len: len };
         // (The typed call: through `syscall` the flags, its sixth argument, go on the stack, where an
         // `i32` zero leaves the upper half undefined and the kernel refuses the call at random.)
         unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) }
@@ -242,7 +242,7 @@ pub unsafe fn mprotect(a: u64, len: u64, prot: i32) -> i32 {
     }
     #[cfg(target_os = "macos")]
     {
-        unsafe { libc::mprotect(a as *mut c_void, len as usize, prot) }
+        unsafe { libc::mprotect(crate::guestspace::host((a) as u64) as *mut c_void, len as usize, prot) }
     }
 }
 
@@ -274,7 +274,7 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
     {
         let mut total = 0u64;
         let mut len = std::mem::size_of::<u64>();
-        if unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut total as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+        if unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut crate::guestspace::host((total) as u64) as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
             return None;
         }
         // Free and reclaimable pages (free, inactive, purgeable, speculative).
@@ -288,7 +288,7 @@ pub fn physical_memory() -> Option<(u64, u64, u64, u64)> {
             // quarter of the free memory until 2026-12-10.)
             let mut page = 0u64;
             let mut plen = std::mem::size_of::<u64>();
-            if unsafe { libc::sysctlbyname(c"vm.pagesize".as_ptr(), (&mut page as *mut u64).cast(), &mut plen, std::ptr::null_mut(), 0) } != 0 || page == 0 {
+            if unsafe { libc::sysctlbyname(c"vm.pagesize".as_ptr(), (&mut crate::guestspace::host((page) as u64) as *mut u64).cast(), &mut plen, std::ptr::null_mut(), 0) } != 0 || page == 0 {
                 page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
             }
             // (Whatever the sysctl says, the counts must add up to about the memory.)

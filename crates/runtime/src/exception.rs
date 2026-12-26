@@ -99,7 +99,7 @@ fn module_offset(addr: u64) -> Option<(String, u64)> {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
     unsafe {
         let mut m = std::ptr::null_mut();
-        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) == 0 {
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, ::platform::guestspace::host(addr as u64) as *const u16, &mut m) == 0 {
             return None;
         }
         Some((host_module(addr), addr - m as u64))
@@ -117,7 +117,7 @@ pub fn export_label(addr: u64) -> String {
         return s.clone();
     }
     let mut m = std::ptr::null_mut();
-    if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) } == 0 {
+    if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, ::platform::guestspace::host(addr as u64) as *const u16, &mut m) } == 0 {
         return format!("{addr:#x}");
     }
     let base = m as u64;
@@ -141,26 +141,26 @@ pub fn export_label(addr: u64) -> String {
 /// A loaded module's named exports by RVA (code and data alike; forwarders left out).
 unsafe fn export_table(base: u64) -> Vec<(u32, String)> {
     unsafe {
-        let nt = base + *((base + 0x3C) as *const u32) as u64;
+        let nt = base + *(::platform::guestspace::host(((base + 0x3C)) as u64) as *const u32) as u64;
         // (IMAGE_OPTIONAL_HEADER64's data directories start at +0x70; the export one first.)
-        let dir_rva = *((nt + 0x18 + 0x70) as *const u32) as u64;
-        let dir_size = *((nt + 0x18 + 0x74) as *const u32) as u64;
+        let dir_rva = *(::platform::guestspace::host(((nt + 0x18 + 0x70)) as u64) as *const u32) as u64;
+        let dir_size = *(::platform::guestspace::host(((nt + 0x18 + 0x74)) as u64) as *const u32) as u64;
         if dir_rva == 0 {
             return Vec::new();
         }
         let d = base + dir_rva;
-        let names = *((d + 0x18) as *const u32) as usize;
-        let funcs = base + *((d + 0x1C) as *const u32) as u64;
-        let name_rvas = base + *((d + 0x20) as *const u32) as u64;
-        let ords = base + *((d + 0x24) as *const u32) as u64;
+        let names = *(::platform::guestspace::host(((d + 0x18)) as u64) as *const u32) as usize;
+        let funcs = base + *(::platform::guestspace::host(((d + 0x1C)) as u64) as *const u32) as u64;
+        let name_rvas = base + *(::platform::guestspace::host(((d + 0x20)) as u64) as *const u32) as u64;
+        let ords = base + *(::platform::guestspace::host(((d + 0x24)) as u64) as *const u32) as u64;
         let mut v = Vec::with_capacity(names);
         for k in 0..names {
-            let ord = *((ords + 2 * k as u64) as *const u16) as u64;
-            let f = *((funcs + 4 * ord) as *const u32);
+            let ord = *(::platform::guestspace::host(((ords + 2 * k as u64)) as u64) as *const u16) as u64;
+            let f = *(::platform::guestspace::host(((funcs + 4 * ord)) as u64) as *const u32);
             if (f as u64) >= dir_rva && (f as u64) < dir_rva + dir_size {
                 continue;
             }
-            let np = (base + *((name_rvas + 4 * k as u64) as *const u32) as u64) as *const std::ffi::c_char;
+            let np = ::platform::guestspace::host(((base + *((name_rvas + 4 * k as u64) as *const u32) as u64)) as u64) as *const std::ffi::c_char;
             v.push((f, std::ffi::CStr::from_ptr(np).to_string_lossy().into_owned()));
         }
         v.sort_unstable();
@@ -173,7 +173,7 @@ fn host_module(addr: u64) -> String {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
     unsafe {
         let mut m = std::ptr::null_mut();
-        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) == 0 {
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, ::platform::guestspace::host(addr as u64) as *const u16, &mut m) == 0 {
             return "?".into();
         }
         let mut buf = [0u16; 260];
@@ -226,15 +226,15 @@ fn refresh_unwind_tables() {
             // PE32+ headers: the NT headers at e_lfanew; SizeOfImage at +56
             // of the optional header, the exception directory (data
             // directory 3) at +112 + 3 * 8.
-            let nt = base + *((base + 0x3c) as *const u32) as u64;
-            if !readable(nt) || *(nt as *const u32) != 0x4550 || *((nt + 24) as *const u16) != 0x20b {
+            let nt = base + *(::platform::guestspace::host(((base + 0x3c)) as u64) as *const u32) as u64;
+            if !readable(nt) || *(::platform::guestspace::host(nt as u64) as *const u32) != 0x4550 || *(::platform::guestspace::host(((nt + 24)) as u64) as *const u16) != 0x20b {
                 continue;
             }
             let opt = nt + 24;
             let dir = opt + 112 + 3 * 8;
-            let (va, size) = (*(dir as *const u32) as u64, *((dir + 4) as *const u32));
+            let (va, size) = (*(::platform::guestspace::host(dir as u64) as *const u32) as u64, *(::platform::guestspace::host(((dir + 4)) as u64) as *const u32));
             if va != 0 && size >= 12 {
-                v.push(UnwindTable { base, end: base + *((opt + 56) as *const u32) as u64, table: base + va, count: size / 12 });
+                v.push(UnwindTable { base, end: base + *(::platform::guestspace::host(((opt + 56)) as u64) as *const u32) as u64, table: base + va, count: size / 12 });
             }
         }
     }
@@ -256,13 +256,13 @@ unsafe fn snapshot_function(pc: u64, base: &mut u64) -> *const IMAGE_RUNTIME_FUN
         return std::ptr::null();
     }
     let rva = (pc - t.base) as u32;
-    let entries = unsafe { std::slice::from_raw_parts(t.table as *const [u32; 3], t.count as usize) };
+    let entries = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(t.table as u64) as *const [u32; 3], t.count as usize) };
     let k = entries.partition_point(|e| e[1] <= rva);
     match entries.get(k) {
         Some(e) if e[0] <= rva => {
             *base = t.base;
             // An odd unwind-data address points at another entry.
-            if e[2] & 1 != 0 { (t.base + (e[2] & !1) as u64) as *const IMAGE_RUNTIME_FUNCTION_ENTRY } else { e as *const [u32; 3] as *const IMAGE_RUNTIME_FUNCTION_ENTRY }
+            if e[2] & 1 != 0 { ::platform::guestspace::host(((t.base + (e[2] & !1) as u64)) as u64) as *const IMAGE_RUNTIME_FUNCTION_ENTRY } else { ::platform::guestspace::host(e as u64) as *const [u32; 3] as *const IMAGE_RUNTIME_FUNCTION_ENTRY }
         }
         _ => std::ptr::null(),
     }
@@ -324,12 +324,12 @@ pub fn current_guest_returns(depth: usize, readable: &dyn Fn(u64) -> bool) -> Ve
     out.push(c.0.Rip);
     let mut bp = c.0.Rbp;
     while out.len() < depth && bp & 7 == 0 && readable(bp) && readable(bp + 8) {
-        let ret = unsafe { *((bp + 8) as *const u64) };
+        let ret = unsafe { *(::platform::guestspace::host(((bp + 8)) as u64) as *const u64) };
         if ret < 0x10000 {
             break;
         }
         out.push(ret);
-        let next = unsafe { *(bp as *const u64) };
+        let next = unsafe { *(::platform::guestspace::host(bp as u64) as *const u64) };
         if next <= bp {
             break;
         }
@@ -401,13 +401,13 @@ unsafe fn unwind_with(c: &mut AlignedContext, host: &mut [u64], guest: &mut [u64
     ng = 1;
     let mut bp = c.0.Rbp;
     while ng < guest.len() && bp & 7 == 0 && readable(bp) {
-        let ret = unsafe { *((bp + 8) as *const u64) };
+        let ret = unsafe { *(::platform::guestspace::host(((bp + 8)) as u64) as *const u64) };
         if ret < 0x10000 {
             break;
         }
         guest[ng] = ret;
         ng += 1;
-        let next = unsafe { *(bp as *const u64) };
+        let next = unsafe { *(::platform::guestspace::host(bp as u64) as *const u64) };
         if next <= bp {
             break;
         }
@@ -556,8 +556,8 @@ pub fn host_symbol(addr: u64) -> String {
 pub fn host_image() -> (u64, u64) {
     *HOST_IMAGE.get_or_init(|| unsafe {
         let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as u64;
-        let nt = base + *((base + 0x3C) as *const u32) as u64;
-        let size = *((nt + 0x50) as *const u32) as u64;
+        let nt = base + *(::platform::guestspace::host(((base + 0x3C)) as u64) as *const u32) as u64;
+        let size = *(::platform::guestspace::host(((nt + 0x50)) as u64) as *const u32) as u64;
         (base, base + size)
     })
 }
@@ -638,7 +638,7 @@ unsafe fn stack_bounded_frames(ctx: &CONTEXT, out: &mut [u64]) -> usize {
 /// chance instead.)
 unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
     UNHANDLED.store(true, Ordering::SeqCst);
-    unsafe { veh_body(info as *mut EXCEPTION_POINTERS) };
+    unsafe { veh_body(::platform::guestspace::host(info as u64) as *mut EXCEPTION_POINTERS) };
     EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -725,8 +725,8 @@ unsafe fn patch_code_byte(addr: u64, byte: u8) {
         if crate::platform::guestvm::protect(addr, 1, PAGE_EXECUTE_READWRITE).is_err() {
             return;
         }
-        std::ptr::write_volatile(addr as *mut u8, byte);
-        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), addr as *const _, 1);
+        std::ptr::write_volatile(::platform::guestspace::host(addr as u64) as *mut u8, byte);
+        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), ::platform::guestspace::host(addr as u64) as *const _, 1);
     }
 }
 /// Remaining breakpoint hits to log unconditionally (control `breaklog N`).
@@ -737,13 +737,13 @@ pub static BREAK_VERBOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub use crate::text_hooks::{install_text_hooks, text_reset};
 
 pub fn install_breakpoint(addr: u64) -> Result<(), String> {
-    let orig = unsafe { *(addr as *const u8) };
+    let orig = unsafe { *(::platform::guestspace::host(addr as u64) as *const u8) };
     if orig == 0xCC {
         return Err(format!("{addr:#x} already holds int3"));
     }
     BREAKPOINTS.lock().push((addr, 0, orig));
     unsafe { patch_code_byte(addr, 0xCC) };
-    if unsafe { *(addr as *const u8) } != 0xCC {
+    if unsafe { *(::platform::guestspace::host(addr as u64) as *const u8) } != 0xCC {
         return Err("could not patch code".into());
     }
     Ok(())
@@ -766,10 +766,10 @@ pub(crate) unsafe fn peek_string(a: u64, wide: bool) -> String {
     let unit = if wide { 2 } else { 1 };
     let n = (((end - a) / unit) as usize).min(120);
     if wide {
-        let v: Vec<u16> = (0..n).map(|i| unsafe { *((a + 2 * i as u64) as *const u16) }).take_while(|&c| c != 0).collect();
+        let v: Vec<u16> = (0..n).map(|i| unsafe { *(::platform::guestspace::host(((a + 2 * i as u64)) as u64) as *const u16) }).take_while(|&c| c != 0).collect();
         String::from_utf16_lossy(&v)
     } else {
-        let v: Vec<u8> = (0..n).map(|i| unsafe { *((a + i as u64) as *const u8) }).take_while(|&c| c != 0).collect();
+        let v: Vec<u8> = (0..n).map(|i| unsafe { *(::platform::guestspace::host(((a + i as u64)) as u64) as *const u8) }).take_while(|&c| c != 0).collect();
         String::from_utf8_lossy(&v).into_owned()
     }
 }
@@ -793,7 +793,7 @@ unsafe fn eval_peek(expr: &str, regs: &[(&str, u64)]) -> Option<u64> {
             if !readable(v & !7) {
                 return None;
             }
-            v = unsafe { *((v & !7) as *const u64) };
+            v = unsafe { *(::platform::guestspace::host(((v & !7)) as u64) as *const u64) };
             rest = r;
         } else if let Some(r) = rest.strip_prefix('+') {
             let end = r.find(['+', '-', '*']).unwrap_or(r.len());
@@ -821,14 +821,14 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
             })
         };
         let Some((bp, n, orig)) = hit else { return false };
-        if *(bp as *const u8) != 0xCC && rip == bp {
+        if *(::platform::guestspace::host(bp as u64) as *const u8) != 0xCC && rip == bp {
             // Restored by another thread's step: just execute the instruction.
             return true;
         }
         if break_stats_enabled() {
             // Return address (meaningful at function entries) and rbp chain.
             let mut key = [0u64; 4];
-            key[0] = *(ctx.Rsp as *const u64);
+            key[0] = *(::platform::guestspace::host(ctx.Rsp as u64) as *const u64);
             let depth: usize = std::env::var("DS_BREAK_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3);
             let mut fp = ctx.Rbp;
             for slot in key.iter_mut().skip(1).take(depth) {
@@ -836,14 +836,14 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                 if fp < 0x1000 || fp & 7 != 0 || !crate::platform::guestvm::query(fp).is_some_and(|mbi| mbi.state == MEM_COMMIT) {
                     break;
                 }
-                *slot = *((fp + 8) as *const u64);
-                fp = *(fp as *const u64);
+                *slot = *(::platform::guestspace::host(((fp + 8)) as u64) as *const u64);
+                fp = *(::platform::guestspace::host(fp as u64) as *const u64);
             }
             *BREAK_STATS.lock().get_or_insert_with(Default::default).entry((bp, key)).or_insert(0) += 1;
         }
         let verbose = BREAK_VERBOSE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok();
         if !break_stats_enabled() && (n <= 64 || n.is_power_of_two() || verbose) {
-            let ret = *(ctx.Rsp as *const u64);
+            let ret = *(::platform::guestspace::host(ctx.Rsp as u64) as *const u64);
             // DS_BREAK_PEEK: comma-separated expressions logged with each hit.
             let mut extra = String::new();
             // DS_BREAK_DEPTH: caller frames (rbp chain) appended to each hit.
@@ -859,9 +859,9 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                     if !crate::platform::guestvm::query(bp_).is_some_and(|mbi| mbi.state == MEM_COMMIT) {
                         break;
                     }
-                    let r = *((bp_ + 8) as *const u64);
+                    let r = *(::platform::guestspace::host(((bp_ + 8)) as u64) as *const u64);
                     extra.push_str(&format!(" <{}", describe(r)));
-                    bp_ = *(bp_ as *const u64);
+                    bp_ = *(::platform::guestspace::host(bp_ as u64) as *const u64);
                 }
             }
             // DS_BREAK_XMM=<n>: the low float of xmm0..xmm(n-1) (float
@@ -924,7 +924,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
         if orig == 0x55 {
             // Emulate the replaced `push rbp`.
             ctx.Rsp -= 8;
-            *(ctx.Rsp as *mut u64) = ctx.Rbp;
+            *(::platform::guestspace::host(ctx.Rsp as u64) as *mut u64) = ctx.Rbp;
             ctx.Rip = bp + 1;
         } else {
             // Execute the original instruction with the trap flag set; the
@@ -1095,8 +1095,8 @@ unsafe fn handle_watch_hit(ctx: &mut CONTEXT) -> bool {
             unsafe {
                 windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
                     windows_sys::Win32::System::Threading::GetCurrentProcess(),
-                    (a & !7) as *const _,
-                    &mut v as *mut u64 as *mut _,
+                    ::platform::guestspace::host(((a & !7)) as u64) as *const _,
+                    &mut ::platform::guestspace::host(v as u64) as *mut ::platform::guestspace::host(u64 as u64) as *mut _,
                     8,
                     std::ptr::null_mut(),
                 );
@@ -1123,7 +1123,7 @@ unsafe fn handle_watch_hit(ctx: &mut CONTEXT) -> bool {
                     ctx.Rsp,
                     // The return address of a leaf function (frames from the
                     // frame-pointer chain skip it).
-                    if readable(ctx.Rsp) { describe(unsafe { *(ctx.Rsp as *const u64) }) } else { "?".to_string() }
+                    if readable(ctx.Rsp) { describe(unsafe { *(::platform::guestspace::host(ctx.Rsp as u64) as *const u64) }) } else { "?".to_string() }
                 ),
             );
         }
@@ -1286,7 +1286,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         // no suspect line for it, the compile's in-flight record covers a death
                         // after it (the second review).)
                         if code == 0x80000003 && crate::hosted::on() {
-                            let at = rip as *const u8;
+                            let at = ::platform::guestspace::host(rip as u64) as *const u8;
                             let padding = rip & 0xFFF != 0xFFF && *at.add(1) == 0xCC;
                             if *at == 0xCC && !padding && crate::gpu::pcache::note_stepped_break() {
                                 (*(*info).ContextRecord).Rip += 1;
@@ -1378,11 +1378,11 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if compile_crash {
             crate::gpu::pcache::note_crash();
         }
-        if in_guest(rip) && *(rip as *const u8) == 0xCD && *((rip + 1) as *const u8) == 0x45 {
+        if in_guest(rip) && *(::platform::guestspace::host(rip as u64) as *const u8) == 0xCD && *(::platform::guestspace::host(((rip + 1)) as u64) as *const u8) == 0x45 {
             // PS5 libc's fatal-error trap: `mov dword ptr fs:[28h], code; int 45h`
             // (the FS store is rewritten to the guest TCB).
             let tp = crate::tls::current_tp();
-            let ec = if tp != 0 { *((tp + 0x28) as *const u32) } else { 0 };
+            let ec = if tp != 0 { *(::platform::guestspace::host(((tp + 0x28)) as u64) as *const u32) } else { 0 };
             let _ = writeln!(r, "  guest error trap `int 45h`: TCB error code {ec:#010x}");
         }
         if code == 0xC0000005 && rec.NumberParameters >= 2 {
@@ -1460,7 +1460,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             for (name, v) in regs {
                 let a = v & !7;
                 if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a) && readable(a) {
-                    let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
+                    let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *(::platform::guestspace::host(((a + i * 8)) as u64) as *const u64))).collect();
                     let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
                 }
             }
@@ -1488,7 +1488,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 if !readable(a) {
                     break;
                 }
-                let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
+                let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *(::platform::guestspace::host(((a + i * 8)) as u64) as *const u64))).collect();
                 let _ = writeln!(r, "  [rsp+{:#x}] {a:#x}: {}", k * 64, q.join(" "));
             }
             // DS_CRASH_PEEK: comma-separated `base(+hex|*)*[:count]` expressions,
@@ -1506,7 +1506,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     chars = &chars[base_end..];
                     while let (Some(cur), false) = (v, chars.is_empty()) {
                         if let Some(rest) = chars.strip_prefix('*') {
-                            v = if readable(cur & !7) { Some(*((cur & !7) as *const u64)) } else { None };
+                            v = if readable(cur & !7) { Some(*(::platform::guestspace::host(((cur & !7)) as u64) as *const u64)) } else { None };
                             chars = rest;
                         } else if let Some(rest) = chars.strip_prefix('+') {
                             let end = rest.find(['+', '*']).unwrap_or(rest.len());
@@ -1519,7 +1519,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     match v {
                         Some(a) if readable(a & !7) => {
                             let a = a & !7;
-                            let q: Vec<String> = (0..count).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
+                            let q: Vec<String> = (0..count).map(|i| format!("{:016x}", *(::platform::guestspace::host(((a + i * 8)) as u64) as *const u64))).collect();
                             let _ = writeln!(r, "  peek {item} = {a:#x}: {}", q.join(" "));
                         }
                         _ => {

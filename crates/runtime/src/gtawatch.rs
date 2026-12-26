@@ -50,7 +50,7 @@ pub fn tick() {
             if !crate::mem::readable(a, CHECK_LEN as u64) {
                 return;
             }
-            let code: Vec<u8> = (0..CHECK_LEN as u64).map(|i| unsafe { std::ptr::read_volatile((a + i) as *const u8) }).collect();
+            let code: Vec<u8> = (0..CHECK_LEN as u64).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + i)) as u64) as *const u8) }).collect();
             if fnv1a(&code) != CHECK_FNV {
                 crate::warn!("GTA watchdog feeding: unexpected code at eboot+{CHECK:#x} (another executable?); not fed");
                 STATE.store(2, Ordering::Relaxed);
@@ -62,11 +62,11 @@ pub fn tick() {
     }
     let Some(base) = crate::loader::main_module().map(|m| m.base) else { return };
     let s = base + SWITCH;
-    if !crate::mem::readable(s, 1) || unsafe { std::ptr::read_volatile(s as *const u8) } == 1 {
+    if !crate::mem::readable(s, 1) || unsafe { std::ptr::read_volatile(::platform::guestspace::host(s as u64) as *const u8) } == 1 {
         return;
     }
     let _w = crate::gpu::track::host_write(s, 1);
-    unsafe { std::ptr::write_volatile(s as *mut u8, 1) };
+    unsafe { std::ptr::write_volatile(::platform::guestspace::host(s as u64) as *mut u8, 1) };
     FED.fetch_add(1, Ordering::Relaxed);
 }
 

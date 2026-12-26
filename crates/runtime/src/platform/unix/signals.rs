@@ -658,7 +658,7 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
         // Darwin can report a translation fault for a page it protected.
         // Alignment faults still belong to the translator's recovery path.
         if unsafe { crate::platform::sys::page_error(uc) } & 2 != 0 && esr & 0x3f != 0x21
-            && crate::platform::write_watch::fault(unsafe { (*info).si_addr() } as u64)
+            && crate::platform::write_watch::fault({ let a = unsafe { (*info).si_addr() } as u64; ::platform::guestspace::guest_of(a).unwrap_or(a) })
         {
             RECOVERED.fetch_add(1, Ordering::Relaxed);
             unsafe { *errno = saved_errno };
@@ -806,7 +806,9 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
     // (The checked read can be refused (Linux: process_vm_readv on the process itself under a
     // strict ptrace policy). The faulting thread's stack is mapped: read its words directly,
     // up to the end of rsp's page and the next one if the stack runs on past it.)
-    if n <= 0 && rsp != 0 && rsp % 8 == 0 {
+    // (Linux only: the kernel's read is never refused elsewhere, so a failure means rsp is no
+    // address, as on a host thread that runs no guest code; reading it faults in this handler.)
+    if cfg!(target_os = "linux") && n <= 0 && rsp != 0 && rsp % 8 == 0 {
         let page_end = (rsp | 0xFFF) + 1;
         let avail = ((page_end - rsp) as usize).min(std::mem::size_of_val(&words));
         unsafe { std::ptr::copy_nonoverlapping(rsp as *const u8, words.as_mut_ptr().cast::<u8>(), avail) };
@@ -1315,6 +1317,9 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     if ::platform::guestspace::relocated(address) {
         return false;
     }
+    // (A fault in the base view is one at the guest address it serves: the services' records
+    // are by guest address.)
+    let address = ::platform::guestspace::guest_of(address).unwrap_or(address);
     let registers = unsafe { crate::platform::sys::gregs(context) };
     let rip = registers[crate::platform::sys::REG_RIP as usize] as u64;
     let fd = REQUEST_FD.load(Ordering::Acquire);

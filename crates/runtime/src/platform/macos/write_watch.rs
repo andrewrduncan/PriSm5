@@ -354,17 +354,17 @@ mod native {
         assert!(collect().is_empty());
 
         let faults = FAULTS.load(Relaxed);
-        unsafe { (ptr as *mut u32).write_volatile(71) };
+        unsafe { (::platform::guestspace::host(ptr as u64) as *mut u32).write_volatile(71) };
         assert_eq!(FAULTS.load(Relaxed) - faults, 1);
         assert_eq!(collect(), [base]);
         assert!(collect().is_empty());
-        unsafe { (ptr as *mut u32).write_volatile(72) };
+        unsafe { (::platform::guestspace::host(ptr as u64) as *mut u32).write_volatile(72) };
         assert_eq!(collect(), [base]);
 
         let file = std::fs::File::open("/dev/zero").unwrap();
         let address = base + PAGE - 1;
         let n = crate::mem::kernel_io(&|| "macOS write-watch test".into(), address, 2, true, || {
-            let n = unsafe { libc::read(file.as_raw_fd(), address as *mut _, 2) };
+            let n = unsafe { libc::read(file.as_raw_fd(), ::platform::guestspace::host(address as u64) as *mut _, 2) };
             if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n) }
         }).unwrap();
         assert_eq!(n, 2);

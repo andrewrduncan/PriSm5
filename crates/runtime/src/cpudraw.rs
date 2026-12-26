@@ -52,16 +52,16 @@ static WALKED: [Mutex<Option<HashSet<u64>>>; 3] = [const { Mutex::new(None) }; 3
 static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn rd64(a: u64) -> Option<u64> {
-    (a >= 0x10000 && crate::mem::readable(a, 8)).then(|| unsafe { std::ptr::read_volatile(a as *const u64) })
+    (a >= 0x10000 && crate::mem::readable(a, 8)).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u64) })
 }
 
 fn rd16(a: u64) -> Option<u16> {
-    (a >= 0x10000 && crate::mem::readable(a, 2)).then(|| unsafe { std::ptr::read_volatile(a as *const u16) })
+    (a >= 0x10000 && crate::mem::readable(a, 2)).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u16) })
 }
 
 fn rdf(a: u64) -> f32 {
     if a >= 0x10000 && crate::mem::readable(a, 4) {
-        unsafe { std::ptr::read_volatile(a as *const f32) }
+        unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const f32) }
     } else {
         f32::NAN
     }
@@ -144,13 +144,13 @@ pub extern "sysv64" fn epilogue_hook(regs: *const u64, _arg: u32) {
         }
         found = true;
         if m == 4 {
-            unsafe { std::ptr::write_volatile((rec + 0x38) as *mut u32, 0) };
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(((rec + 0x38)) as u64) as *mut u32, 0) };
             KEPT[3].fetch_add(1, Ordering::Relaxed);
         }
     }
     if found && crate::mem::readable(item + 0x30, 1) {
         unsafe {
-            let b = (item + 0x30) as *mut u8;
+            let b = ::platform::guestspace::host(((item + 0x30)) as u64) as *mut u8;
             std::ptr::write_volatile(b, std::ptr::read_volatile(b) & !1);
         }
         KEPT[2].fetch_add(1, Ordering::Relaxed);
@@ -167,7 +167,7 @@ guest! {
 pub extern "sysv64" fn handoff_hook(regs: *const u64, _arg: u32) {
     let (rbx, rbp) = unsafe { (*regs.add(3), *regs.add(5)) };
     let Some(prog) = rd64(rbx + 0x20) else { return };
-    let rd32 = |a: u64| (a >= 0x10000 && crate::mem::readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(a as *const u32) });
+    let rd32 = |a: u64| (a >= 0x10000 && crate::mem::readable(a, 4)).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) });
     let takes = rd32(prog + 0x3d8) == Some(4) && rd64(prog + 0x60) == Some(0) && rd32(prog + 0x3f0).is_some_and(|f| f & 0x10 == 0) && rd32(prog + 0x3e4) == Some(0);
     if !takes {
         return;
@@ -177,7 +177,7 @@ pub extern "sysv64" fn handoff_hook(regs: *const u64, _arg: u32) {
     let model = rd64(p2).and_then(rd64);
     let keep = mode() == 1 && model.is_some_and(in_region);
     if keep {
-        unsafe { *(regs as *mut u64).add(3) = stand_part() };
+        unsafe { *(::platform::guestspace::host(regs as u64) as *mut u64).add(3) = stand_part() };
         KEPT[0].fetch_add(1, Ordering::Relaxed);
     } else {
         KEPT[1].fetch_add(1, Ordering::Relaxed);
@@ -196,7 +196,7 @@ pub extern "sysv64" fn handoff_hook(regs: *const u64, _arg: u32) {
     if e.0 == 1 && crate::mem::readable(model, 0x200) {
         let mut w = Box::new([0u64; 64]);
         for (k, x) in w.iter_mut().enumerate() {
-            *x = unsafe { std::ptr::read_volatile((model + 8 * k as u64) as *const u64) };
+            *x = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((model + 8 * k as u64)) as u64) as *const u64) };
         }
         AT_BAKE.lock().get_or_insert_with(HashMap::new).insert(model, w);
     }
