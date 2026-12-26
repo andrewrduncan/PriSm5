@@ -154,7 +154,7 @@ pub(super) fn digest_enabled() -> bool {
 
 /// `DS_REPLAY_PICTURE=1` (diagnosis): after each iteration the display buffer shown last (the
 /// frame's own, which the iteration renders again) is read back and hashed; each new hash's
-/// picture is written as `replay-<iteration>.png` (8 at most). Equal hashes over all iterations:
+/// picture is written as `replay-<iteration>.png` (the first 8 new ones, and every new one of the last 10 iterations). Equal hashes over all iterations:
 /// the GPU work of the frame repeats itself; different ones: something in it does not.
 fn picture_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -724,7 +724,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             match crate::hle::libs::videoout::shown_picture(None) {
                 Ok((h, w, hh)) => {
                     let new = !pictures.contains(&h);
-                    if new && pictures.len() < 8 {
+                    if new && (pictures.len() < 8 || i + 10 >= iterations) {
                         let _ = crate::hle::libs::videoout::shown_picture(Some(&name));
                     }
                     crate::info!("replay picture {}: {h:016x} ({w}x{hh}){}", i + 1, if new { " NEW" } else { "" });
