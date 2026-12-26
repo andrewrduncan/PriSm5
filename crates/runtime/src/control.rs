@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipps", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -669,6 +669,25 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     gpu::exec::request_vs_dump(&addrs, n);
                     info!("control: vsdump {} shader(s), {n} draw(s) each", addrs.len());
                     Ok(())
+                }
+            }
+            "skipps" => {
+                // Diagnosis: `skipps <hex ps>[,<hex ps>...]` leaves out the draws of those pixel
+                // programs (the addresses a capture gives) in place of the list before;
+                // `skipps none` runs them all again.
+                match parts.next() {
+                    Some("none") => {
+                        gpu::exec::set_skip_ps_at(Vec::new());
+                        info!("control: no pixel program left out");
+                        Ok(())
+                    }
+                    Some(l) => {
+                        let v = gpu::exec::parse_addrs(l);
+                        info!("control: draws of {} pixel programs left out: {v:x?}", v.len());
+                        gpu::exec::set_skip_ps_at(v);
+                        Ok(())
+                    }
+                    None => Err("usage: skipps <hex ps>[,...] | none".into()),
                 }
             }
             "psdump" => {
