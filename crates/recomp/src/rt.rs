@@ -410,6 +410,14 @@ fn thunk_rooms(code: u64, code_len: u64) -> Vec<(u64, u64)> {
 ///
 /// # Safety
 /// `ctx` is the `ucontext_t` a signal handler was given.
+fn unrelocatable(pc: u64, addr: u64, what: &str) {
+    let n = RELOCATED_ACCESSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 16 {
+        let s = format!("recomp: the access at {pc:#x} to relocated memory at {addr:#x} can't be patched: {what}\n");
+        unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+    }
+}
+
 pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
     if !platform::guestspace::relocated(addr) {
         return false;
@@ -417,15 +425,23 @@ pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
     // ucontext_t.uc_mcontext (offset 48) -> mcontext64.__ss: pc at 272.
     let mc = unsafe { *((ctx as *const u8).add(48) as *const *mut u8) };
     let pc = unsafe { *(mc.add(272) as *const u64) };
-    let Ok(mods) = MODULES.try_read() else { return false };
-    let Some(m) = mods.iter().find(|m| pc >= m.code && pc < m.code + m.code_len) else { return false };
+    // (Contended: modules are being registered; the access runs again and faults again.)
+    let Ok(mods) = MODULES.try_read() else { return true };
+    let Some(m) = mods.iter().find(|m| pc >= m.code && pc < m.code + m.code_len) else {
+        // Host code given a guest pointer that was not converted (`guestspace::host`): it
+        // can't be patched; the fault is fatal, and its report names the caller.
+        let lr = unsafe { *(mc.add(256) as *const u64) };
+        unrelocatable(pc, addr, &format!("host code (lr {lr:#x})"));
+        return false;
+    };
     let w = unsafe { std::ptr::read(pc as *const u32) };
     // (Another thread patched it meanwhile: run it again.)
     if crate::reloc::is_branch(w) {
         return true;
     }
     let Some(acc) = crate::reloc::decode(w) else {
-        RELOCATED_ACCESSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(mods);
+        unrelocatable(pc, addr, &format!("translated code, instruction {w:#010x} not decoded (guest {:#x})", guest_pc(pc).unwrap_or(0)));
         return false;
     };
     let (code, code_len) = (m.code, m.code_len);

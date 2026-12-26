@@ -71,7 +71,7 @@ fn hexdump(addr: u64, len: usize) -> String {
         if i % 32 == 0 {
             s.push_str("\n          ");
         }
-        let v = unsafe { ((addr + i as u64) as *const u64).read_unaligned() };
+        let v = unsafe { (::platform::guestspace::host(((addr + i as u64)) as u64) as *const u64).read_unaligned() };
         s.push_str(&format!(" {v:016x}"));
     }
     s
@@ -87,14 +87,14 @@ unsafe fn dump_job(args: &[u64; 7]) {
     s.push_str(&format!("\n    convolver[0] {}", hexdump(conv, 0x60)));
     unsafe {
         if inputs >= 0x10000 {
-            let p = *(inputs as *const u64);
+            let p = *(::platform::guestspace::host(inputs as u64) as *const u64);
             s.push_str(&format!("\n    input[0] -> {}", hexdump(p, 0x40)));
         }
         if gains >= 0x10000 {
-            s.push_str(&format!("\n    gain[0] = {}", *(gains as *const f32)));
+            s.push_str(&format!("\n    gain[0] = {}", *(::platform::guestspace::host(gains as u64) as *const f32)));
         }
         if outputs >= 0x10000 {
-            let p = *(outputs as *const u64);
+            let p = *(::platform::guestspace::host(outputs as u64) as *const u64);
             s.push_str(&format!("\n    output[0] -> {}", hexdump(p, 0x40)));
         }
     }
@@ -118,8 +118,8 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
             return format!("{a:#x} (not readable)");
         }
         let n32 = (bytes / 4) as usize;
-        let f: &[f32] = unsafe { std::slice::from_raw_parts(a as *const f32, n32) };
-        let w: &[u16] = unsafe { std::slice::from_raw_parts(a as *const u16, (bytes / 2) as usize) };
+        let f: &[f32] = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const f32, n32) };
+        let w: &[u16] = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u16, (bytes / 2) as usize) };
         let nz32 = f.iter().filter(|v| v.to_bits() != 0).count();
         let fin: Vec<f32> = f.iter().copied().filter(|v| v.is_finite()).collect();
         let max32 = fin.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -131,8 +131,8 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
         let headw: Vec<String> = w.iter().take(8).map(|x| format!("{x:04x}")).collect();
         format!("{a:#x}+{bytes:#x}: nonzero dwords {nz32}/{n32}, f32 max {max32:.4e} rms {rms32:.3e} [{}], as f16 max {maxh:.4e}, as i16 max {maxi} [{}]", head.join(" "), headw.join(" "))
     };
-    let rd = |a: u64| -> u64 { if readable(a, 8) { unsafe { *(a as *const u64) } } else { 0 } };
-    let rd32 = |a: u64| -> u32 { if readable(a, 4) { unsafe { *(a as *const u32) } } else { 0 } };
+    let rd = |a: u64| -> u64 { if readable(a, 8) { unsafe { *(::platform::guestspace::host(a as u64) as *const u64) } } else { 0 } };
+    let rd32 = |a: u64| -> u32 { if readable(a, 4) { unsafe { *(::platform::guestspace::host(a as u64) as *const u32) } } else { 0 } };
     let [_, _, conv, _, inputs, gains, outputs] = *args;
     let mut s = format!("acm dump at job {job}:");
     // The convolver: {block, partitions, n_ir, ?, 0, ptr ir_list, ptr out_list}.
@@ -152,7 +152,7 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
     // The input descriptor: {block, partitions, channels, ?, ptr, ptr list}.
     let ind = rd(inputs);
     let (ib, ip, ich) = (rd32(ind) as u64, rd32(ind + 4) as u64, rd32(ind + 8) as u64);
-    s.push_str(&format!("\n  input {ind:#x}: block {ib}, partitions {ip}, channels {ich}, word3 {}, gain {}", rd32(ind + 12), if readable(gains, 4) { unsafe { *(gains as *const f32) } } else { f32::NAN }));
+    s.push_str(&format!("\n  input {ind:#x}: block {ib}, partitions {ip}, channels {ich}, word3 {}, gain {}", rd32(ind + 12), if readable(gains, 4) { unsafe { *(::platform::guestspace::host(gains as u64) as *const f32) } } else { f32::NAN }));
     s.push_str(&format!("\n    buffer: {}", stats(rd(ind + 16), 4 * ip.max(1))));
     let chl = rd(ind + 24);
     for k in 0..ich.min(2) {
@@ -168,7 +168,7 @@ fn dump_buffers(args: &[u64; 7], job: u64) {
             let mut t = vec![0f32; 2048];
             let mut scratch = vec![super::acm_fft::C::default(); 1024];
             for p in [0u64, 1, ip / 4, ip / 2, ip.saturating_sub(1)] {
-                let w: &[u16] = unsafe { std::slice::from_raw_parts((ir + 4096 * p) as *const u16, 2048) };
+                let w: &[u16] = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(((ir + 4096 * p)) as u64) as *const u16, 2048) };
                 for (j, v) in spec.iter_mut().enumerate() {
                     *v = super::acm_fft::C { re: half(w[2 * j]), im: half(w[2 * j + 1]) };
                 }
@@ -216,7 +216,7 @@ fn convolve(_job: u64, a: [u64; 6]) {
         }
         return;
     }
-    let (irs, gain, out) = unsafe { (*(inputs as *const u64), *(gains as *const f32), *(outputs as *const u64)) };
+    let (irs, gain, out) = unsafe { (*(::platform::guestspace::host(inputs as u64) as *const u64), *(::platform::guestspace::host(gains as u64) as *const f32), *(::platform::guestspace::host(outputs as u64) as *const u64)) };
     if let Err(e) = super::acm_conv::run(conv, irs, gain, out) {
         if WARNED.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::warn!("acm: convolution job not computed: {e}");
@@ -237,9 +237,9 @@ unsafe fn fft_job(n: usize, samples: usize, input: u64, output: u64) {
     }
     let (peak, top) = INPUT.with_borrow_mut(|x| {
         x.clear();
-        x.extend_from_slice(unsafe { std::slice::from_raw_parts(input as *const f32, samples) });
+        x.extend_from_slice(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(input as u64) as *const f32, samples) });
         x.resize(n, 0.0);
-        fft_packed(x, unsafe { std::slice::from_raw_parts_mut(output as *mut u16, n) })
+        fft_packed(x, unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(output as u64) as *mut u16, n) })
     });
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -311,7 +311,7 @@ unsafe fn run_pending(descs: *const u64) {
             }
             continue;
         }
-        let (op, size) = unsafe { (*(rec as *const u64), *((rec + 8) as *const u64)) };
+        let (op, size) = unsafe { (*(::platform::guestspace::host(rec as u64) as *const u64), *(::platform::guestspace::host(((rec + 8)) as u64) as *const u64)) };
         if !matches!(op, OP_DS_CONVOLVE | OP_DS_FFT) {
             continue;
         }
@@ -323,7 +323,7 @@ unsafe fn run_pending(descs: *const u64) {
             crate::hle::stub_log("acm: a job built for a batch of no buffers not run (see error)", 0);
             crate::error!("acm: {e}");
         }
-        unsafe { *(rec as *mut u64) = OP_DS_DONE };
+        unsafe { *(::platform::guestspace::host(rec as u64) as *mut u64) = OP_DS_DONE };
     }
 }
 
@@ -333,36 +333,36 @@ unsafe fn run_buffer(desc: *const u64) -> Result<(), String> {
     let mut off = 0u64;
     while off < used {
         let rec = data + off;
-        let op = unsafe { *(rec as *const u64) };
+        let op = unsafe { *(::platform::guestspace::host(rec as u64) as *const u64) };
         match op {
             OP_STATUS => {
                 // status+8: processor load of the batch (no coprocessor time is spent).
-                let status = unsafe { *((rec + 8) as *const u64) };
+                let status = unsafe { *(::platform::guestspace::host(((rec + 8)) as u64) as *const u64) };
                 if status >= 0x10000 {
-                    unsafe { *((status + 8) as *mut u32) = 0 };
+                    unsafe { *(::platform::guestspace::host(((status + 8)) as u64) as *mut u32) = 0 };
                 }
                 off += 16;
             }
             OP_DS_CONVOLVE => {
-                let size = unsafe { *((rec + 8) as *const u64) };
+                let size = unsafe { *(::platform::guestspace::host(((rec + 8)) as u64) as *const u64) };
                 if size < 16 {
                     return Err(format!("bad record size {size:#x} at +{off:#x}"));
                 }
                 let job = JOBS.fetch_add(1, Ordering::Relaxed);
-                let w = |i: u64| unsafe { *((rec + 8 * i) as *const u64) };
+                let w = |i: u64| unsafe { *(::platform::guestspace::host(((rec + 8 * i)) as u64) as *const u64) };
                 dump_buffers(&[0, w(2), w(3), w(4), w(5), w(6), w(7)], job);
                 convolve(job, [w(2), w(3), w(4), w(5), w(6), w(7)]);
                 off += size;
             }
             OP_DS_DONE => {
-                let size = unsafe { *((rec + 8) as *const u64) };
+                let size = unsafe { *(::platform::guestspace::host(((rec + 8)) as u64) as *const u64) };
                 if size < 16 {
                     return Err(format!("bad record size {size:#x} at +{off:#x}"));
                 }
                 off += size;
             }
             OP_DS_FFT => {
-                let w = |i: u64| unsafe { *((rec + 8 * i) as *const u64) };
+                let w = |i: u64| unsafe { *(::platform::guestspace::host(((rec + 8 * i)) as u64) as *const u64) };
                 let (size, n, samples, count) = (w(1), w(2) as u32 as usize, (w(2) >> 32) as usize, w(3));
                 for k in 0..count {
                     unsafe { fft_job(n, samples, w(4 + k), w(4 + count + k)) };
@@ -482,7 +482,7 @@ sysv! {
             crate::hle::stub_log("acm: no room for an FFT job in its batch", bytes as i64);
             return ERR_BUFFER_FULL;
         }
-        let rec = (data + used) as *mut u64;
+        let rec = ::platform::guestspace::host(((data + used)) as u64) as *mut u64;
         *rec = OP_DS_FFT;
         *rec.add(1) = bytes;
         let samples = if flags & 1 != 0 { size / 2 } else { size };
@@ -523,7 +523,7 @@ sysv! {
             }
             return ERR_BUFFER_FULL;
         }
-        let rec = (data + used) as *mut u64;
+        let rec = ::platform::guestspace::host(((data + used)) as u64) as *mut u64;
         *rec = OP_DS_CONVOLVE;
         *rec.add(1) = CONVOLVE_RECORD;
         for (i, a) in args.iter().enumerate().skip(1) {
@@ -534,9 +534,9 @@ sysv! {
         // are in its stack frame, which is gone when the batch starts (GTA VI).
         if n_in == 1 && inputs != 0 && gains != 0 && outputs != 0 {
             *rec.add(8) = 1;
-            *rec.add(9) = *(inputs as *const u64);
-            *rec.add(10) = *(gains as *const u32) as u64;
-            *rec.add(11) = *(outputs as *const u64);
+            *rec.add(9) = *(::platform::guestspace::host(inputs as u64) as *const u64);
+            *rec.add(10) = *(::platform::guestspace::host(gains as u64) as *const u32) as u64;
+            *rec.add(11) = *(::platform::guestspace::host(outputs as u64) as *const u64);
             for k in 0..3 {
                 *rec.add(5 + k) = rec.add(9 + k) as u64;
             }
@@ -549,9 +549,9 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
-    r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
-    r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64);
-    r.func_nid("libSceAcm", "LA4RCNKnFjg", "sceAcm_Panner (job builder, left undone)", ds_acm_batch_panner as *const () as u64);
+    r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ::platform::guestspace::host(ds_acm_batch_convolution as u64) as *const () as u64);
+    r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ::platform::guestspace::host(ds_acm_batch_fft as u64) as *const () as u64);
+    r.func_nid("libSceAcm", "LA4RCNKnFjg", "sceAcm_Panner (job builder, left undone)", ::platform::guestspace::host(ds_acm_batch_panner as u64) as *const () as u64);
 }
 
 #[cfg(test)]
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(buffer[..10], [OP_DS_FFT, 80, 512 | 256 << 32, 3, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         let c = &buffer[10..22];
         assert_eq!((c[0], c[1], c[2], c[3], c[4]), (OP_DS_CONVOLVE, CONVOLVE_RECORD, 1, 0x99, 1));
-        let v = |p: u64| unsafe { *(p as *const u64) };
+        let v = |p: u64| unsafe { *(::platform::guestspace::host(p as u64) as *const u64) };
         assert_eq!((v(c[5]), v(c[6]), v(c[7]), batch[1]), (0x77, 0x3F80_0000, 0x88, 80 + CONVOLVE_RECORD));
         assert_eq!(unsafe { ds_acm_batch_fft(batch.as_mut_ptr(), 512, 100, 0, at(&one, 0) as *const u64, 1, at(&one, 0) as *const u64, 1) }, ERR_BUFFER_FULL);
     }

@@ -67,7 +67,7 @@ fn read_u32(a: u64) -> Option<u32> {
     if a & 3 != 0 || !super::cp::guest_readable(a, 4) {
         return None;
     }
-    let mut w = [unsafe { std::ptr::read_volatile(a as *const u32) }];
+    let mut w = [unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) }];
     super::forward::overlay(a, &mut w);
     Some(w[0])
 }
@@ -118,7 +118,7 @@ impl Census {
                 if size == 0 || !super::cp::guest_readable(code_base, size as u64) {
                     return Err("program code not readable".into());
                 }
-                let b = unsafe { std::slice::from_raw_parts(code_base as *const u8, size & !3) };
+                let b = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(code_base as u64) as *const u8, size & !3) };
                 let w = std::sync::Arc::new(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>());
                 self.code.insert(code_base, w.clone());
                 w

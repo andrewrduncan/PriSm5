@@ -1137,7 +1137,7 @@ fn note_decal_bufs(p: &Prepared, b: &Bound) {
         if Some(inf.buffer) != mirror || len == 0 || !super::super::resident::holds_range(v.base, len) || !super::super::cp::guest_readable(v.base, len) {
             continue;
         }
-        let bytes: Vec<u8> = (0..len).map(|k| unsafe { std::ptr::read_volatile((v.base + k) as *const u8) }).collect();
+        let bytes: Vec<u8> = (0..len).map(|k| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((v.base + k)) as u64) as *const u8) }).collect();
         g.push((flip, p.addr, v.base, bytes, inf.buffer, super::super::resident::mirror_at(v.base)));
     }
 }
@@ -1228,7 +1228,7 @@ fn ps_dump(p: &Prepared) {
             names.push(format!("res{i} {base:#x} not readable ({what})"));
             continue;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+        let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base as u64) as *const u8, len as usize) };
         let name = format!("psdump-{flip}-{left:03}-res{i}-{base:x}.bin");
         if std::fs::write(dir.join(&name), bytes).is_ok() {
             names.push(format!("{name} ({what})"));
@@ -1350,7 +1350,7 @@ fn trace_bin_match(addr: u64) -> bool {
     let mut g = SEEN.lock();
     let m = g.get_or_insert_with(Default::default);
     *m.entry(addr).or_insert_with(|| {
-        let hit = bins.iter().any(|b| super::super::cp::guest_readable(addr, b.len() as u64) && unsafe { std::slice::from_raw_parts(addr as *const u8, b.len()) } == &b[..]);
+        let hit = bins.iter().any(|b| super::super::cp::guest_readable(addr, b.len() as u64) && unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u8, b.len()) } == &b[..]);
         if hit {
             crate::info!("trace ps: program {addr:#x} matches a DS_TRACE_PS_BINS binary");
         }
@@ -1397,7 +1397,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
         }
         let bufs: Vec<String> = p.found.resources.iter().enumerate().filter_map(|(i, r)| match r {
             Resolved::Buffer(v) => {
-                let words: Vec<String> = (first..first + n).map(|k| v.base + 4 * k).map(|w| if super::super::cp::guest_readable(w, 4) { format!("{:08x}", unsafe { std::ptr::read_volatile(w as *const u32) }) } else { "-".into() }).collect();
+                let words: Vec<String> = (first..first + n).map(|k| v.base + 4 * k).map(|w| if super::super::cp::guest_readable(w, 4) { format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(w as u64) as *const u32) }) } else { "-".into() }).collect();
                 Some(format!("{i}:{:#x}/{}x{} [{}]", v.base, v.stride, v.num_records, words.join(" ")))
             }
             _ => None,
@@ -1438,7 +1438,7 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     // Buffer resources: their guest bytes now (first 12 words) and the bound buffer/offset.
     let bufs: Vec<String> = p.found.resources.iter().enumerate().filter_map(|(i, r)| match r {
         Resolved::Buffer(v) => {
-            let words: Vec<String> = (0..12u64).map(|k| v.base + 4 * k).map(|a| if super::super::cp::guest_readable(a, 4) { format!("{:08x}", unsafe { std::ptr::read_volatile(a as *const u32) }) } else { "-".into() }).collect();
+            let words: Vec<String> = (0..12u64).map(|k| v.base + 4 * k).map(|a| if super::super::cp::guest_readable(a, 4) { format!("{:08x}", unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) }) } else { "-".into() }).collect();
             let bn = p.tr.out.bindings.iter().find(|bd| matches!(bd.kind, BindingKind::Buffer(j) if j == i)).map(|bd| bd.binding);
             let info = bn.and_then(|bn| b.bufs.iter().find(|(x, _)| *x == bn).map(|(_, inf)| *inf));
             Some(format!("{i}:{:#x} [{}] bound {}", v.base, words.join(" "), info.map_or("-".into(), |inf| format!("{:x}+{:#x}", inf.buffer.as_raw(), inf.offset))))
@@ -6189,7 +6189,7 @@ fn imm_recheck(now: f64) {
         if now - at > 40.0 || !super::super::cp::guest_readable(base, 48) {
             continue;
         }
-        let cur: [u32; 12] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile((base + 4 * i as u64) as *const u32) });
+        let cur: [u32; 12] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((base + 4 * i as u64)) as u64) as *const u32) });
         IMM_CHECKS[3].fetch_add(1, Relaxed);
         if cur != then {
             IMM_CHECKS[4].fetch_add(1, Relaxed);
@@ -6218,7 +6218,7 @@ fn imm_check_draw(cp: &Cp, args: &DrawArgs, prog: u64) {
             bad.push(format!("v{i} unreadable at {a:#x}"));
             continue;
         }
-        let p: [f32; 3] = unsafe { [std::ptr::read_volatile(a as *const f32), std::ptr::read_volatile((a + 4) as *const f32), std::ptr::read_volatile((a + 8) as *const f32)] };
+        let p: [f32; 3] = unsafe { [std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const f32), std::ptr::read_volatile(::platform::guestspace::host(((a + 4)) as u64) as *const f32), std::ptr::read_volatile(::platform::guestspace::host(((a + 8)) as u64) as *const f32)] };
         if p.iter().any(|x| !x.is_finite() || x.abs() > 1e3) {
             bad.push(format!("v{i} {p:?} at {a:#x}"));
         }
@@ -6229,7 +6229,7 @@ fn imm_check_draw(cp: &Cp, args: &DrawArgs, prog: u64) {
     imm_recheck(now);
     if stride == 12 && n >= 4 && super::super::cp::guest_readable(base + first * 12, 48) {
         let a = base + first * 12;
-        let snap: [u32; 12] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile((a + 4 * i as u64) as *const u32) });
+        let snap: [u32; 12] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * i as u64)) as u64) as *const u32) });
         let mut g = IMM_SNAPS.lock();
         if g.len() < 4096 {
             g.push_back((k, now, a, snap));

@@ -133,7 +133,7 @@ sysv! {
     /// The tick (UTC) of RFC 3339 text.
     fn sceRtcParseRFC3339(tick: *mut u64, text: *const u8) -> i32 {
         if tick.is_null() || text.is_null() { return 0x8060_0002u32 as i32; }
-        let s = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char).to_string_lossy();
+        let s = std::ffi::CStr::from_ptr(::platform::guestspace::host(text as u64) as *const std::ffi::c_char).to_string_lossy();
         match parse_rfc3339(&s) {
             Some(t) => { *tick = t; 0 }
             None => 0x8060_0003u32 as i32,

@@ -203,11 +203,11 @@ pub unsafe fn supported(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> b
     }
     let mut props = Properties { s_type: ST_PROPERTIES, p_next: std::ptr::null_mut(), internal_cache: 0xFFFF, internal_cache_control: 0xFFFF, prefers_internal_cache: 0xFFFF, precompiled_internal_cache: 0xFFFF, compressed_data: 0xFFFF };
     let mut p2 = vk::PhysicalDeviceProperties2::default();
-    p2.p_next = &mut props as *mut Properties as *mut c_void;
+    p2.p_next = &mut ::platform::guestspace::host(props as u64) as *mut Properties as *mut c_void;
     unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
     let mut feats = Features { s_type: ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 0xFFFF };
     let mut f2 = vk::PhysicalDeviceFeatures2::default();
-    f2.p_next = &mut feats as *mut Features as *mut c_void;
+    f2.p_next = &mut ::platform::guestspace::host(feats as u64) as *mut Features as *mut c_void;
     unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
     let bools = [props.internal_cache, props.internal_cache_control, props.prefers_internal_cache, props.precompiled_internal_cache, props.compressed_data, feats.pipeline_binaries];
     crate::info!(
@@ -270,7 +270,7 @@ impl Fns {
     /// cache (right after that pipeline was made): each one's key and data
     /// (`prism5 --pb-test`).
     pub fn probe(&self, create_info: *const c_void) -> Result<Vec<(Vec<u8>, Vec<u8>)>, vk::Result> {
-        let pci = PipelineCreateInfo { s_type: ST_PIPELINE_CREATE_INFO, p_next: create_info as *mut c_void };
+        let pci = PipelineCreateInfo { s_type: ST_PIPELINE_CREATE_INFO, p_next: ::platform::guestspace::host(create_info as u64) as *mut c_void };
         let ci = CreateInfo { s_type: ST_CREATE_INFO, p_next: std::ptr::null(), p_keys_and_data: std::ptr::null(), pipeline: vk::Pipeline::null(), p_pipeline_create_info: &pci };
         self.binaries_of(&ci, None, &|_| false)
     }

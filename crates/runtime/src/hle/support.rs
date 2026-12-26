@@ -360,7 +360,7 @@ mod call_guest_tests {
             r
         }
         let before = frame_pointer();
-        let got = unsafe { super::ds_call_guest(&[1; 6], ds_test_callback as *const () as u64) };
+        let got = unsafe { super::ds_call_guest(&[1; 6], ::platform::guestspace::host(ds_test_callback as u64) as *const () as u64) };
         assert_eq!(got, 63);
         assert_eq!(frame_pointer(), before);
     }
@@ -397,7 +397,7 @@ pub unsafe fn cstr<'a>(p: *const u8) -> &'a str {
         return "";
     }
     unsafe {
-        let s = std::ffi::CStr::from_ptr(p as *const std::ffi::c_char);
+        let s = std::ffi::CStr::from_ptr(::platform::guestspace::host(p as u64) as *const std::ffi::c_char);
         s.to_str().unwrap_or("<non-utf8>")
     }
 }

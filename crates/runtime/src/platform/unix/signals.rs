@@ -1310,6 +1310,11 @@ struct Request {
 
 // Only raw syscalls, fixed stack storage and lock-free atomics run in signal context.
 unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool {
+    // (Relocated guest memory is never at its own address (`platform::guestspace`): an access
+    // there the translator could not patch is fatal, not a page to commit and retry forever.)
+    if ::platform::guestspace::relocated(address) {
+        return false;
+    }
     let registers = unsafe { crate::platform::sys::gregs(context) };
     let rip = registers[crate::platform::sys::REG_RIP as usize] as u64;
     let fd = REQUEST_FD.load(Ordering::Acquire);

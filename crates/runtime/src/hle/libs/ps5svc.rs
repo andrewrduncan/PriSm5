@@ -36,7 +36,7 @@ fn uds_alloc() -> u64 {
 }
 fn uds_free(p: u64) {
     if p != 0 && UDS_LIVE.lock().remove(&p) {
-        drop(unsafe { Box::from_raw(p as *mut [u64; 8]) });
+        drop(unsafe { Box::from_raw(::platform::guestspace::host(p as u64) as *mut [u64; 8]) });
     }
     if p != 0 {
         let mut g = UDS_DATA.lock();
@@ -339,7 +339,7 @@ sysv! {
     }
     fn sceSystemGestureClose(h: i32) -> i32 { 0 }
     fn sceSystemGestureCreateTouchRecognizer(h: i32, rec: *mut u8, kind: u32, rect: u64, param: u64) -> i32 {
-        if !rec.is_null() { *(rec as *mut u32) = kind; }
+        if !rec.is_null() { *(::platform::guestspace::host(rec as u64) as *mut u32) = kind; }
         0
     }
     fn sceSystemGestureUpdatePrimitiveTouchRecognizer(data: u64) -> i32 { 0 }
@@ -542,7 +542,7 @@ sysv! {
     /// Spider-Man 2, Wolverine).
     fn sceNpUniversalDataSystemGetStorageStat(ctx: i32, stat: *mut u64) -> i32 {
         if stat.is_null() { return UDS_ERROR_INVALID_ARGUMENT; }
-        std::ptr::write_bytes(stat as *mut u8, 0, UDS_STORAGE_STAT);
+        std::ptr::write_bytes(::platform::guestspace::host(stat as u64) as *mut u8, 0, UDS_STORAGE_STAT);
         0
     }
     fn sceNpUniversalDataSystemPostEvent(ctx: i32, h: i32, ev: u64, options: u64) -> i32 {
@@ -568,7 +568,7 @@ sysv! {
         if param.is_null() || result.is_null() { return GAME_UPDATE_ERROR_INVALID_ARG; }
         let size = *result;
         if size < 16 || size > 0x400 { return GAME_UPDATE_ERROR_INVALID_SIZE; }
-        std::ptr::write_bytes(result as *mut u8, 0, size as usize);
+        std::ptr::write_bytes(::platform::guestspace::host(result as u64) as *mut u8, 0, size as usize);
         *result = size;
         stub_log("sceGameUpdateCheck (offline: no update found)", 0);
         0
@@ -592,7 +592,7 @@ sysv! {
     /// Async result {i32 event_type, i32 req_id, i32 result, pad, void* reserved}.
     fn sceHttp2WaitAsync(id: i32, result: *mut i32, timeout: *mut u32, opt: u64) -> i32 {
         if result.is_null() { return HTTP2_ERROR_NULL_POINTER; }
-        std::ptr::write_bytes(result as *mut u8, 0, 24);
+        std::ptr::write_bytes(::platform::guestspace::host(result as u64) as *mut u8, 0, 24);
         *result.add(1) = id;
         *result.add(2) = HTTP2_ERROR_TIMEOUT;
         0
@@ -654,7 +654,7 @@ sysv! {
     /// {i32 result (1 = user canceled), i32 reserved[3]}
     fn sceSigninDialogGetResult(result: *mut i32) -> i32 {
         if result.is_null() { return 0x8135_0003u32 as i32; }
-        std::ptr::write_bytes(result as *mut u8, 0, 16);
+        std::ptr::write_bytes(::platform::guestspace::host(result as u64) as *mut u8, 0, 16);
         *result = 1;
         0
     }
@@ -668,7 +668,7 @@ sysv! {
     /// nothing is allocated because events are discarded.
     fn sceNpUniversalDataSystemGetMemoryStat(stat: *mut u64) -> i32 {
         if stat.is_null() { return 0x8155_1002u32 as i32; }
-        std::ptr::write_bytes(stat as *mut u8, 0, 24);
+        std::ptr::write_bytes(::platform::guestspace::host(stat as u64) as *mut u8, 0, 24);
         0
     }
 }
@@ -693,11 +693,11 @@ pub fn register(r: &mut Registry) {
         sceSystemGestureGetTouchEventsCount, sceSystemGestureGetTouchEventByIndex,
     ]);
     reg!(r, "libSceShare", [sceShareInitialize, sceShareSetContentParam]);
-    r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ds_share_register_callback as *const () as u64);
-    r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ds_content_export_init as *const () as u64);
+    r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ::platform::guestspace::host(ds_share_register_callback as u64) as *const () as u64);
+    r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ::platform::guestspace::host(ds_content_export_init as u64) as *const () as u64);
     reg!(r, "libSceNpManager", [sceNpRegisterStateCallbackA, sceNpUnregisterStateCallbackA]);
     reg!(r, "libSceNpSessionSignaling", [sceNpSessionSignalingInitialize, sceNpSessionSignalingRequestPrepare]);
-    r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
+    r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ::platform::guestspace::host(ds_user_service_platform_privacy as u64) as *const () as u64);
     reg!(r, "libSceNpEntitlementAccess", [
         sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList,
         sceNpEntitlementAccessGetAddcontEntitlementInfo, sceNpEntitlementAccessGetSkuFlag, sceNpEntitlementAccessGetGameTrialsFlag,

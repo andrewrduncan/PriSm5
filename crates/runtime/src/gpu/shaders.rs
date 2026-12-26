@@ -583,7 +583,7 @@ fn unregistered_code_size(addr: u64) -> usize {
     const LIMIT: usize = guest_gpu::shader_metadata::MAX_SCANNED_SHADER_CODE_BYTES;
     static SIZES: Mutex<Option<HashMap<u64, (usize, u64)>>> = Mutex::new(None);
     let readable = |n: usize| super::cp::guest_readable(addr + n as u64, 4);
-    let words = |n: usize| unsafe { std::slice::from_raw_parts(addr as *const u32, n / 4) };
+    let words = |n: usize| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, n / 4) };
     if let Some(&(n, h)) = SIZES.lock().as_ref().and_then(|m| m.get(&addr)) {
         if super::cp::guest_readable(addr, n as u64) && hash_words(words(n)) == h {
             return n;
@@ -592,7 +592,7 @@ fn unregistered_code_size(addr: u64) -> usize {
     let mut n = 0usize;
     loop {
         while n < LIMIT && readable(n) {
-            let w = unsafe { std::ptr::read_volatile((addr + n as u64) as *const u32) };
+            let w = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + n as u64)) as u64) as *const u32) };
             n += 4;
             if w == 0xBF81_0000 {
                 break;
@@ -632,7 +632,7 @@ fn copy_words(addr: u64, words: &[u32]) -> Option<Vec<u32>> {
     use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut v = vec![0u32; words.len()];
     let (len, mut n) = (v.len() * 4, 0usize);
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), addr as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), ::platform::guestspace::host(addr as u64) as *const core::ffi::c_void, v.as_mut_ptr() as *mut core::ffi::c_void, len, &mut n) } != 0;
     (ok && n == len).then_some(v)
 }
 
@@ -646,7 +646,7 @@ fn code_slice(addr: u64) -> Option<&'static [u32]> {
     if size < 4 || !super::cp::guest_readable(addr, size as u64) {
         return None;
     }
-    Some(unsafe { std::slice::from_raw_parts(addr as *const u32, size / 4) })
+    Some(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u32, size / 4) })
 }
 
 /// Whether the program at `addr` uses ds_ordered_count (diagnostics: `DS_EMU_CHECK=ordered`).
@@ -1256,7 +1256,7 @@ impl<'a> Reader<'a> {
     #[inline(always)]
     fn peek(&mut self, addr: u64) -> u32 {
         // A copy recorded earlier leaves other words there (`gpu::forward`).
-        let mem = unsafe { std::ptr::read_volatile(addr as *const u32) };
+        let mem = unsafe { std::ptr::read_volatile(::platform::guestspace::host(addr as u64) as *const u32) };
         if super::tune::fast_read() != 0 { super::forward::word_or_memo(&mut self.fwd, addr, mem) } else { super::forward::word_or(addr, mem) }
     }
 
@@ -1276,7 +1276,7 @@ impl<'a> Reader<'a> {
             _ => self.reads.push((addr, n)),
         }
         for (k, o) in out.iter_mut().enumerate() {
-            *o = unsafe { std::ptr::read_volatile((addr + 4 * k as u64) as *const u32) };
+            *o = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + 4 * k as u64)) as u64) as *const u32) };
         }
         if super::tune::fast_read() != 0 {
             super::forward::overlay_memo(&mut self.fwd, addr, out);
@@ -1773,7 +1773,7 @@ fn same_words<'w>(reads: &[(u64, u64)], words: &'w [u32]) -> Option<&'w [u32]> {
         let (want, after) = rest.split_at_checked((n / 4) as usize)?;
         for (j, &w) in want.iter().enumerate() {
             // SAFETY: readable, as the caller checked.
-            if unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) } != w {
+            if unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) } != w {
                 return None;
             }
         }
@@ -2989,7 +2989,7 @@ impl DrawPayload {
                 offset += n;
                 words.iter().enumerate().all(|(i, &want)| {
                     // The cache checks the mapping generation before calling.
-                    unsafe { std::ptr::read_volatile((addr + 4 * i as u64) as *const u32) == want }
+                    unsafe { std::ptr::read_volatile(::platform::guestspace::host(((addr + 4 * i as u64)) as u64) as *const u32) == want }
                 })
             })
         }) {
@@ -3064,7 +3064,7 @@ fn compare_words(p: &Prepared, forward: bool) -> bool {
             #[cfg(not(gpu_metal))]
             let now = storage.as_mut_slice();
             for (j, o) in now.iter_mut().enumerate() {
-                *o = unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) };
+                *o = unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) };
             }
             super::forward::overlay(a, now);
             if now != want {
@@ -3074,7 +3074,7 @@ fn compare_words(p: &Prepared, forward: bool) -> bool {
             continue;
         }
         for (j, &w) in want.iter().enumerate() {
-            if unsafe { std::ptr::read_volatile((a + 4 * j as u64) as *const u32) } != w {
+            if unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j as u64)) as u64) as *const u32) } != w {
                 return false;
             }
         }
@@ -6595,7 +6595,7 @@ fn note_repeat(stage: Stage, key: u64, reads: &[(u64, u64)]) -> u64 {
         }
         let mut k = 0;
         while k + 4 <= n {
-            h.write_u32(unsafe { std::ptr::read_volatile((a + k) as *const u32) });
+            h.write_u32(unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + k)) as u64) as *const u32) });
             k += 4;
         }
     }

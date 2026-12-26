@@ -419,7 +419,7 @@ sysv! {
                 if top > sp && top - sp < 0x4000 {
                     let mut a = sp & !7;
                     while a < top && callers.len() < 6 {
-                        let w = std::ptr::read(a as *const u64);
+                        let w = std::ptr::read(::platform::guestspace::host(a as u64) as *const u64);
                         if crate::loader::module_at(w).is_some() { callers.push(crate::loader::describe_addr(w)); }
                         a += 8;
                     }
@@ -437,7 +437,7 @@ sysv! {
         };
         let n = v.name.len().min(31);
         q.name[..n].copy_from_slice(&v.name.as_bytes()[..n]);
-        std::ptr::write_unaligned(info as *mut VirtualQueryInfo, q);
+        std::ptr::write_unaligned(::platform::guestspace::host(info as u64) as *mut VirtualQueryInfo, q);
         0
     }
     fn sceKernelBatchMap(entries: *const BatchEntry, n: i32, out: *mut i32) -> i32 {
@@ -462,7 +462,7 @@ sysv! {
         // File-backed: private copy of the file contents.
         let r = map_common(&mut a, len, prot | 3, flags, VmaKind::Flexible, 0, 0, "mmap-file");
         if r != 0 { posix_ret(r); return MAP_FAILED; }
-        let buf = std::slice::from_raw_parts_mut(a as *mut u8, len as usize);
+        let buf = std::slice::from_raw_parts_mut(::platform::guestspace::host(a as u64) as *mut u8, len as usize);
         match super::fs::pread_fd(fd, buf, offset as u64) {
             Ok(_) => {
                 crate::warn!("mmap of fd {fd} at {a:#x}+{len:#x}: private copy (not shared)");
@@ -499,7 +499,7 @@ pub fn register(r: &mut Registry) {
         sceKernelIsStack,
     ]);
     reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize, mlock, munlock, mlockall, munlockall]);
-    r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", kernel_map_flexible_heap as *const () as usize as u64);
+    r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", ::platform::guestspace::host(kernel_map_flexible_heap as u64) as *const () as usize as u64);
 }
 
 #[cfg(test)]

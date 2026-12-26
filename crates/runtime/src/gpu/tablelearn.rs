@@ -198,7 +198,7 @@ fn names_texture(a: u64) -> bool {
     if !super::cp::guest_readable(a, 32) {
         return false;
     }
-    let d: [u32; 8] = std::array::from_fn(|k| unsafe { std::ptr::read_volatile((a + 4 * k as u64) as *const u32) });
+    let d: [u32; 8] = std::array::from_fn(|k| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * k as u64)) as u64) as *const u32) });
     let t = super::desc::Tsharp::decode(&d);
     t.base != 0 && super::images::vk_format(t.format).is_some()
 }

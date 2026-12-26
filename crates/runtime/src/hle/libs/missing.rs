@@ -76,7 +76,7 @@ sysv! {
     fn sceVideoOutGetEventId(ev: *const u8) -> i32 {
         if ev.is_null() { return 0x8029_0001u32 as i32; } // SCE_VIDEO_OUT_ERROR_INVALID_VALUE
         if *(ev.add(8) as *const i16) != EVFILT_VIDEO_OUT { return 0x8029_0007u32 as i32; } // INVALID_EVENT
-        *(ev as *const u64) as i32
+        *(::platform::guestspace::host(ev as u64) as *const u64) as i32
     }
     /// A video-out event's data (the flip or vblank count).
     fn sceVideoOutGetEventData(ev: *const u8, data: *mut i64) -> i32 {
@@ -403,7 +403,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceSystemService", [sceSystemServiceLoadExec]);
     reg!(r, "libSceVoice", [sceVoiceGetResourceInfo, sceVoiceSetThreadsParams]);
     reg!(r, "libSceSharePlay", [sceSharePlayInitialize, sceSharePlayTerminate, sceSharePlayGetCurrentConnectionInfoA]);
-    r.func_nid("libSceSharePlay", "FzQS6DREDfk", "FzQS6DREDfk (unnamed: a flag)", ds_share_play_set_flag as *const () as u64);
+    r.func_nid("libSceSharePlay", "FzQS6DREDfk", "FzQS6DREDfk (unnamed: a flag)", ::platform::guestspace::host(ds_share_play_set_flag as u64) as *const () as u64);
     reg!(r, "libSceErrorDialog", [sceErrorDialogInitialize, sceErrorDialogOpen, sceErrorDialogUpdateStatus, sceErrorDialogTerminate]);
     reg!(r, "libScePsml_mfsr2", [scePsmlMfsr2Init, scePsmlMfsr2CreateContext]);
     reg!(r, "libSceNpWebApi2", [

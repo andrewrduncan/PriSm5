@@ -613,9 +613,9 @@ impl Backend for Metal {
         let opts = MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeDefaultCache | MTLResourceOptions::HazardTrackingModeUntracked;
         // SAFETY: the caller hands over a live, page-aligned range of guest memory that outlives
         // the buffer; no deallocator (the guest owns the pages).
-        let buf = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(ptr as *mut c_void).unwrap(), size as usize, opts, None) }
+        let buf = unsafe { device().dev.newBufferWithBytesNoCopy_length_options_deallocator(NonNull::new(::platform::guestspace::host(ptr as u64) as *mut c_void).unwrap(), size as usize, opts, None) }
             .ok_or_else(|| format!("newBufferWithBytesNoCopy refused {ptr:#x}+{size:#x}"))?;
-        let o = insert_buffer(buf, true, ptr as *mut u8, size)?;
+        let o = insert_buffer(buf, true, ::platform::guestspace::host(ptr as u64) as *mut u8, size)?;
         IMPORTED.lock().insert(o.buffer.0, size);
         IMPORTED_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
         Ok(o)

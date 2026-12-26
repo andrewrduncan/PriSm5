@@ -737,7 +737,7 @@ sysv! {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |_| {
             std::ptr::write_bytes(st, 0, 0x30);
-            *(st as *mut u32) = OUTPUT_RESOLUTION;
+            *(::platform::guestspace::host(st as u64) as *mut u32) = OUTPUT_RESOLUTION;
             *(st.add(4) as *mut u32) = dynamic_range();
             *(st.add(8) as *mut u64) = REFRESH_59_94HZ;
             0
@@ -823,7 +823,7 @@ sysv! {
             // SceVideoOutFlipStatus is 0x80 bytes (seven reserved words end it): a byte more
             // overran Ratchet & Clank's stack buffer into its stack protector.
             std::ptr::write_bytes(st, 0, 0x80);
-            *(st as *mut u64) = p.count;
+            *(::platform::guestspace::host(st as u64) as *mut u64) = p.count;
             *(st.add(0x08) as *mut u64) = p.process_time;
             *(st.add(0x18) as *mut i64) = p.flip_arg;
             *(st.add(0x28) as *mut u64) = p.tsc;
@@ -842,7 +842,7 @@ sysv! {
         if st.is_null() { return ERR_INVALID_ADDRESS; }
         port(h, |p| {
             std::ptr::write_bytes(st, 0, 0x28);
-            *(st as *mut u64) = p.vblanks;
+            *(::platform::guestspace::host(st as u64) as *mut u64) = p.vblanks;
             *(st.add(0x08) as *mut u64) = p.vblank_time;
             *(st.add(0x18) as *mut u64) = p.vblank_tsc;
             0
@@ -876,8 +876,8 @@ unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64
 }
 
 pub fn register(r: &mut Registry) {
-    r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
-    r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
+    r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", ::platform::guestspace::host(videoout_vrr_status_setup as u64) as *const () as usize as u64);
+    r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", ::platform::guestspace::host(videoout_vrr_status_get as u64) as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
         sceVideoOutSetGlobalBlendSpace,
         sceVideoOutAllowOutputResolutionWqhdDetection,

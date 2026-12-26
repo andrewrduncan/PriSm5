@@ -161,7 +161,7 @@ pub fn current_monitor() -> Option<(isize, String)> {
         let h = MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST);
         let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFOEXW = std::mem::zeroed();
         mi.monitorInfo.cbSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO) == 0 {
+        if GetMonitorInfoW(h, &mut ::platform::guestspace::host(mi as u64) as *mut ::platform::guestspace::host(_ as u64) as *mut MONITORINFO) == 0 {
             return None;
         }
         let n = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
@@ -526,7 +526,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Moved to a monitor of another DPI: the size Windows suggests
             // (fullscreen keeps the monitor's).
             if !FULLSCREEN.load(Ordering::Relaxed) {
-                let r = unsafe { &*(lp as *const RECT) };
+                let r = unsafe { &*(::platform::guestspace::host(lp as u64) as *const RECT) };
                 unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
             }
             0

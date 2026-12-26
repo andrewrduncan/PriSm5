@@ -112,7 +112,7 @@ pub(super) fn take(size: u64) -> Option<(hal::Buffer, hal::Memory, *mut u8, Rang
     let class = [64, 256, 1024, 2048, 4096, 8192].iter().position(|&k| size <= k << 10).unwrap_or(6);
     BY_SIZE[class][0].fetch_add(1, Relaxed);
     BY_SIZE[class][1].fetch_add(size, Relaxed);
-    Some((p.buf, p.mem, (p.ptr + at as usize) as *mut u8, Range { piece: i, at, size: got }))
+    Some((p.buf, p.mem, ::platform::guestspace::host(((p.ptr + at as usize)) as u64) as *mut u8, Range { piece: i, at, size: got }))
 }
 
 /// The GPU is done with `r`.

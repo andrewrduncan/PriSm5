@@ -69,7 +69,7 @@ fn args(name: &str, c: &Check) {
     if !super::cp::guest_readable(c.addr, 4 * n as u64) {
         return;
     }
-    let now: Vec<u32> = (0..n).map(|i| unsafe { std::ptr::read_volatile((c.addr + 4 * i as u64) as *const u32) }).collect();
+    let now: Vec<u32> = (0..n).map(|i| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((c.addr + 4 * i as u64)) as u64) as *const u32) }).collect();
     if now != c.user {
         let k = ARGS_CHECKS[1].fetch_add(1, Ordering::Relaxed);
         if k < 200 {
@@ -271,7 +271,7 @@ fn cb_fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 4 || !super::cp::guest_readable(cb.base, 4) {
         return None;
     }
-    let v = unsafe { std::ptr::read_volatile(cb.base as *const u32) };
+    let v = unsafe { std::ptr::read_volatile(::platform::guestspace::host(cb.base as u64) as *const u32) };
     Some(((d.base, d.num_records as u64 * 4), v))
 }
 
@@ -413,7 +413,7 @@ fn pattern_fill_range(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x
     if (cb.num_records as u64) * (cb.stride.max(1) as u64) < 8 || !super::cp::guest_readable(cb.base, 8) {
         return Err("counts unreadable");
     }
-    let rd = |a: u64| unsafe { std::ptr::read_volatile(a as *const u32) };
+    let rd = |a: u64| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) };
     let (count, mask) = (rd(cb.base) as u64, rd(cb.base + 4) as u64);
     let n = threads_x.min(count).min(dst.num_records as u64);
     if n == 0 {
@@ -550,7 +550,7 @@ pub fn snapshot_source(c: &mut Check) {
 }
 
 fn rd(a: u64) -> Option<u32> {
-    super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(a as *const u32) })
+    super::cp::guest_readable(a, 4).then(|| unsafe { std::ptr::read_volatile(::platform::guestspace::host(a as u64) as *const u32) })
 }
 
 /// Element indices to compare: all of them, or 4096 spread out plus the last.
@@ -614,7 +614,7 @@ pub fn run(name: &str, c: &Check) {
 fn shared(c: &Check) -> Result<String, String> {
     let s = c.staging.as_ref().ok_or("unverifiable: no readback buffer")?;
     let n = (s.len / 4) as usize;
-    let (guest, kept) = unsafe { (std::slice::from_raw_parts(s.ptr as *const u32, n), std::slice::from_raw_parts((s.ptr + s.len as usize) as *const u32, n)) };
+    let (guest, kept) = unsafe { (std::slice::from_raw_parts(::platform::guestspace::host(s.ptr as u64) as *const u32, n), std::slice::from_raw_parts(::platform::guestspace::host(((s.ptr + s.len as usize)) as u64) as *const u32, n)) };
     let diff: Vec<usize> = (0..n).filter(|&i| guest[i] != kept[i]).collect();
     if diff.is_empty() {
         return Ok(format!("shared copy of {:#x}+{:#x} equals guest memory", s.window.0, s.window.1));

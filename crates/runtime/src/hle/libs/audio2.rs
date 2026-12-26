@@ -134,7 +134,7 @@ impl Port {
     unsafe fn copy_grain(to: &mut Vec<u32>, from: u64, bytes: usize) {
         to.clear();
         to.resize(bytes.div_ceil(4), 0);
-        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to.as_mut_ptr() as *mut u8, bytes) };
+        unsafe { std::ptr::copy_nonoverlapping(::platform::guestspace::host(from as u64) as *const u8, to.as_mut_ptr() as *mut u8, bytes) };
     }
 
     /// The title sets the port's grain. The samples are taken here, not at the advance or the
@@ -208,7 +208,7 @@ unsafe fn haptics(p: &Port, n: usize) {
     }
     let ch = channels(p.format);
     let float = p.format & 0x7F == 0;
-    let sample = |i: usize| -> f32 { unsafe { if float { *((p.latched as *const f32).add(i)) } else { *((p.latched as *const i16).add(i)) as f32 / 32768.0 } } };
+    let sample = |i: usize| -> f32 { unsafe { if float { *((::platform::guestspace::host(p.latched as u64) as *const f32).add(i)) } else { *((::platform::guestspace::host(p.latched as u64) as *const i16).add(i)) as f32 / 32768.0 } } };
     let (mut l, mut r) = (0f64, 0f64);
     for f in 0..n {
         let a = sample(f * ch) * p.gains[0];
@@ -301,7 +301,7 @@ fn note_balance(w: &[f32], y: &[f32], x: &[f32]) {
 fn note_attr(id: u32, value: u64, size: u64) {
     static SEEN: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
     if SEEN.lock().get_or_insert_with(Default::default).insert(id) {
-        let first = if value != 0 && size >= 8 { format!(" first qword {:#x}", unsafe { *(value as *const u64) }) } else { String::new() };
+        let first = if value != 0 && size >= 8 { format!(" first qword {:#x}", unsafe { *(::platform::guestspace::host(value as u64) as *const u64) }) } else { String::new() };
         crate::info!("AudioOut2 port attribute id {id:#x} (value {value:#x}, size {size}){first}");
     }
 }
@@ -326,7 +326,7 @@ fn trace_attr(port: u32, port_type: u16, id: u32, value: u64, size: u64) {
     if n > limit && n % 500 != 0 {
         return;
     }
-    let bytes: Vec<u8> = if value != 0 && size > 0 { (0..size.min(64) as usize).map(|i| unsafe { *(value as *const u8).add(i) }).collect() } else { Vec::new() };
+    let bytes: Vec<u8> = if value != 0 && size > 0 { (0..size.min(64) as usize).map(|i| unsafe { *(::platform::guestspace::host(value as u64) as *const u8).add(i) }).collect() } else { Vec::new() };
     let words: Vec<String> = bytes.chunks(4).map(|c| {
         let mut w = [0u8; 4];
         w[..c.len()].copy_from_slice(c);
@@ -346,7 +346,7 @@ fn dump_ports(ctx: u32) {
         let peak = if p.latched != 0 {
             let float = p.format & 0x7F == 0;
             (0..p.grain * ch).fold(0f32, |m, i| {
-                let v = if float { unsafe { *(p.latched as *const f32).add(i) } } else { (unsafe { *(p.latched as *const i16).add(i) }) as f32 / 32768.0 };
+                let v = if float { unsafe { *(::platform::guestspace::host(p.latched as u64) as *const f32).add(i) } } else { (unsafe { *(::platform::guestspace::host(p.latched as u64) as *const i16).add(i) }) as f32 / 32768.0 };
                 m.max(v.abs())
             })
         } else {
@@ -437,7 +437,7 @@ unsafe fn beds_raw(ports: &HashMap<u32, Port>, ctx: u32, n: usize) -> Vec<(Strin
         let v = &mut out[i].1;
         for f in 0..n {
             for c in 0..8 {
-                let x = unsafe { if float { *((p.latched as *const f32).add(f * ch + c)) } else { *((p.latched as *const i16).add(f * ch + c)) as f32 / 32768.0 } };
+                let x = unsafe { if float { *((::platform::guestspace::host(p.latched as u64) as *const f32).add(f * ch + c)) } else { *((::platform::guestspace::host(p.latched as u64) as *const i16).add(f * ch + c)) as f32 / 32768.0 } };
                 v[8 * f + c] += x * p.gains[c];
             }
         }
@@ -456,7 +456,7 @@ unsafe fn field_raw(ports: &HashMap<u32, Port>, ctx: u32, n: usize) -> Vec<f32> 
         let float = p.format & 0x7F == 0;
         let g = p.gains[0];
         for i in 0..n {
-            let x = unsafe { if float { *((p.latched as *const f32).add(i)) } else { *((p.latched as *const i16).add(i)) as f32 / 32768.0 } };
+            let x = unsafe { if float { *((::platform::guestspace::host(p.latched as u64) as *const f32).add(i)) } else { *((::platform::guestspace::host(p.latched as u64) as *const i16).add(i)) as f32 / 32768.0 } };
             out[FIELD_RAW * i + acn as usize] += x * g;
         }
     }
@@ -606,7 +606,7 @@ unsafe fn add_field(p: &Port, n: usize, field: &mut [Vec<f32>]) {
     }
     let g = p.gains[0];
     for (i, v) in f.iter_mut().enumerate().take(n) {
-        let x = unsafe { if float { *((p.latched as *const f32).add(i)) } else { *((p.latched as *const i16).add(i)) as f32 / 32768.0 } };
+        let x = unsafe { if float { *((::platform::guestspace::host(p.latched as u64) as *const f32).add(i)) } else { *((::platform::guestspace::host(p.latched as u64) as *const i16).add(i)) as f32 / 32768.0 } };
         *v += x * g;
     }
 }
@@ -639,7 +639,7 @@ unsafe fn add_bed_field(p: &Port, n: usize, field: &mut [Vec<f32>]) -> bool {
     }
     for i in 0..n {
         for c in [0usize, 1, 2, 4, 5, 6, 7] {
-            let x = unsafe { if float { *((p.latched as *const f32).add(i * ch + c)) } else { *((p.latched as *const i16).add(i * ch + c)) as f32 / 32768.0 } } * p.gains[c];
+            let x = unsafe { if float { *((::platform::guestspace::host(p.latched as u64) as *const f32).add(i * ch + c)) } else { *((::platform::guestspace::host(p.latched as u64) as *const i16).add(i * ch + c)) as f32 / 32768.0 } } * p.gains[c];
             if x == 0.0 {
                 continue;
             }
@@ -715,7 +715,7 @@ unsafe fn mix_port_ch(p: &Port, n: usize, out: &mut [f32], och: usize) {
 /// far past full scale), with where they start, how many there are and their bits.
 unsafe fn note_wild(p: &Port, n: usize, ch: usize) {
     static NOTED: AtomicU32 = AtomicU32::new(0);
-    let at = |i: usize| unsafe { *(p.latched as *const f32).add(i) };
+    let at = |i: usize| unsafe { *(::platform::guestspace::host(p.latched as u64) as *const f32).add(i) };
     let wild = |v: f32| !v.is_finite() || v.abs() > 64.0;
     let Some(first) = (0..n * ch).find(|&i| wild(at(i))) else { return };
     if NOTED.fetch_add(1, Ordering::Relaxed) >= 24 {
@@ -742,7 +742,7 @@ unsafe fn port_energy(p: &Port, n: usize) {
         }
         let mut e = 0f64;
         for i in 0..n * ch {
-            let v = if float { unsafe { *(p.latched as *const f32).add(i) } } else { (unsafe { *(p.latched as *const i16).add(i) }) as f32 / 32768.0 };
+            let v = if float { unsafe { *(::platform::guestspace::host(p.latched as u64) as *const f32).add(i) } } else { (unsafe { *(::platform::guestspace::host(p.latched as u64) as *const i16).add(i) }) as f32 / 32768.0 };
             let v = (v * p.gains[i % ch]) as f64;
             e += v * v;
         }
@@ -768,9 +768,9 @@ unsafe fn mix_port_body(p: &Port, n: usize, out: &mut [f32], och: usize) {
     let sample = |i: usize| -> f32 {
         unsafe {
             if float {
-                *((p.latched as *const f32).add(i))
+                *((::platform::guestspace::host(p.latched as u64) as *const f32).add(i))
             } else {
-                *((p.latched as *const i16).add(i)) as f32 / 32768.0
+                *((::platform::guestspace::host(p.latched as u64) as *const i16).add(i)) as f32 / 32768.0
             }
         }
     };
@@ -853,7 +853,7 @@ sysv! {
     /// queue_depth, num_grains, flags, reserved[10]}.
     fn sceAudioOut2ContextResetParam(p: *mut u32) -> i32 {
         if p.is_null() { return ERR_INVALID_PARAM; }
-        std::ptr::write_bytes(p as *mut u8, 0, 64);
+        std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 0, 64);
         *p = 256;
         *p.add(1) = 256;
         *p.add(3) = 4;
@@ -890,8 +890,8 @@ sysv! {
     fn sceAudioOut2ContextSetAttributes(ctx: u32, attrs: u64, num: u32) -> i32 {
         if attrs != 0 {
             for i in 0..num as u64 {
-                let a = (attrs + i * 24) as *const u8;
-                trace_attr(ctx, 0xffff, *(a as *const u32), *(a.add(8) as *const u64), *(a.add(16) as *const u64));
+                let a = ::platform::guestspace::host(((attrs + i * 24)) as u64) as *const u8;
+                trace_attr(ctx, 0xffff, *(::platform::guestspace::host(a as u64) as *const u32), *(a.add(8) as *const u64), *(a.add(16) as *const u64));
             }
         }
         0
@@ -976,7 +976,7 @@ sysv! {
                 }
                 match ambi_channel(p) {
                     Some(acn @ (0 | 1 | 3)) if p.attr9 == 0 && p.latched != 0 && channels(p.format) == 1 && p.format & 0x7F == 0 => {
-                        let s: Vec<f32> = (0..n).map(|i| *(p.latched as *const f32).add(i) * p.gains[0]).collect();
+                        let s: Vec<f32> = (0..n).map(|i| *(::platform::guestspace::host(p.latched as u64) as *const f32).add(i) * p.gains[0]).collect();
                         match acn {
                             0 => w = s,
                             1 => y = s,
@@ -1037,7 +1037,7 @@ sysv! {
     /// u32 sampling_freq, u32 flags, u32 user_handle, ...}.
     fn sceAudioOut2PortCreate(ctx: u32, p: *const u8, out: *mut u32) -> i32 {
         if p.is_null() || out.is_null() { return ERR_INVALID_PARAM; }
-        let port_type = *(p as *const u16);
+        let port_type = *(::platform::guestspace::host(p as u64) as *const u16);
         let format = *(p.add(4) as *const u32);
         let freq = *(p.add(8) as *const u32);
         if freq != 48000 {
@@ -1063,19 +1063,19 @@ sysv! {
         let Some(p) = g.get_or_insert_with(HashMap::new).get_mut(&port) else { return ERR_INVALID_PORT };
         for i in 0..num as usize {
             let a = attrs.add(i * 24);
-            let id = *(a as *const u32);
+            let id = *(::platform::guestspace::host(a as u64) as *const u32);
             let value = *(a.add(8) as *const u64);
             let size = *(a.add(16) as *const u64);
             note_attr(id, value, size);
             trace_attr(port, p.port_type, id, value, size);
             match id {
-                ATTR_PCM => p.take_pcm(if value == 0 { 0 } else { *(value as *const u64) }),
+                ATTR_PCM => p.take_pcm(if value == 0 { 0 } else { *(::platform::guestspace::host(value as u64) as *const u64) }),
                 ATTR_GAIN if value != 0 => {
                     let n = (size as usize / 4).min(16);
-                    for c in 0..n { p.gains[c] = *((value as *const f32).add(c)); }
+                    for c in 0..n { p.gains[c] = *((::platform::guestspace::host(value as u64) as *const f32).add(c)); }
                 }
-                0x8 if value != 0 && size >= 4 => p.attr8 = *(value as *const u32),
-                0x9 if value != 0 && size >= 1 => p.attr9 = *(value as *const u8),
+                0x8 if value != 0 && size >= 4 => p.attr8 = *(::platform::guestspace::host(value as u64) as *const u32),
+                0x9 if value != 0 && size >= 1 => p.attr9 = *(::platform::guestspace::host(value as u64) as *const u8),
                 _ => {}
             }
         }
@@ -1116,7 +1116,7 @@ sysv! {
             }
         }
         std::ptr::write_bytes(st, 0, 0x40);
-        *(st as *mut u16) = output;
+        *(::platform::guestspace::host(st as u64) as *mut u16) = output;
         *st.add(2) = ch;
         *(st.add(4) as *mut i16) = 127;
         0
@@ -1182,7 +1182,7 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
-    r.func_nid("libSceAudioOut2", "1hdjgLpYoY0", "1hdjgLpYoY0 (unnamed: a direction's field gains)", ds_audio_out2_field_gains as *const () as u64);
+    r.func_nid("libSceAudioOut2", "1hdjgLpYoY0", "1hdjgLpYoY0 (unnamed: a direction's field gains)", ::platform::guestspace::host(ds_audio_out2_field_gains as u64) as *const () as u64);
     reg!(r, "libSceAudioOut2", [
         sceAudioOut2Set3DLatency,
         sceAudioOut2Initialize, sceAudioOut2ContextResetParam, sceAudioOut2ContextQueryMemory,
@@ -1208,7 +1208,7 @@ mod port_tests {
     #[test]
     fn grains_are_taken_when_set() {
         let mut p = port(0x100, 4);
-        let at = |p: &Port, i: usize| unsafe { *(p.latched as *const f32).add(i) };
+        let at = |p: &Port, i: usize| unsafe { *(::platform::guestspace::host(p.latched as u64) as *const f32).add(i) };
         let mut buf = [0.1f32, 0.2, 0.3, 0.4];
         unsafe {
             p.take_pcm(buf.as_ptr() as u64);

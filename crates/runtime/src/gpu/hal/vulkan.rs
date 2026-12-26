@@ -788,7 +788,7 @@ impl super::Backend for Vulkan {
     #[track_caller]
     fn import_guest(ptr: u64, size: u64, usage: super::BufUsage) -> Result<super::OwnedBuffer<Self>, String> {
         let (buffer, memory, address) = crate::gpu::vk::ctx().import_host(ptr, size, buffer_usage(usage))?;
-        Ok(super::OwnedBuffer { buffer, memory, ptr: ptr as *mut u8, address, size })
+        Ok(super::OwnedBuffer { buffer, memory, ptr: ::platform::guestspace::host(ptr as u64) as *mut u8, address, size })
     }
 
     fn sub_buffer(buffer: vk::Buffer, memory: vk::DeviceMemory, offset: u64, size: u64) -> Result<super::OwnedBuffer<Self>, String> {

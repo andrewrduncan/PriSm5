@@ -222,7 +222,7 @@ pub fn save_program(a: u64) -> Option<std::path::PathBuf> {
     }
     let sdir = run_dir.join("shaders");
     let _ = std::fs::create_dir_all(&sdir);
-    let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, size) };
+    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, size) };
     let path = sdir.join(format!("{a:012x}.bin"));
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
@@ -252,7 +252,7 @@ fn save_buffer(a: u64, n: u64) -> Option<std::path::PathBuf> {
     }
     let dir = crate::run_dir()?.join("buffers");
     let _ = std::fs::create_dir_all(&dir);
-    let bytes = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, n as usize) };
     let path = dir.join(format!("{a:012x}.bin"));
     std::fs::write(&path, bytes).ok().map(|_| path)
 }
@@ -262,7 +262,7 @@ pub(crate) fn scan_to_endpgm(a: u64) -> usize {
         if !crate::gpu::cp::guest_readable(a + 4 * i, 4) {
             return 0;
         }
-        if unsafe { *((a + 4 * i) as *const u32) } == 0xBF81_0000 {
+        if unsafe { *(::platform::guestspace::host(((a + 4 * i)) as u64) as *const u32) } == 0xBF81_0000 {
             return 4 * (i as usize + 1);
         }
     }
@@ -301,7 +301,7 @@ fn vertex_data(out: &mut String, p: &super::shaders::Prepared) {
         let mut recs = Vec::new();
         for k in 0..n {
             let a = v.base + k * v.stride as u64;
-            let words: Vec<u32> = (0..(v.stride as u64 / 4).min(4)).map(|j| unsafe { std::ptr::read_volatile((a + 4 * j) as *const u32) }).collect();
+            let words: Vec<u32> = (0..(v.stride as u64 / 4).min(4)).map(|j| unsafe { std::ptr::read_volatile(::platform::guestspace::host(((a + 4 * j)) as u64) as *const u32) }).collect();
             recs.push(match v.format {
                 // 32-bit float components.
                 64 | 74 | 77 | 22 => format!("({})", words.iter().map(|w| format!("{}", f32::from_bits(*w))).collect::<Vec<_>>().join(", ")),
@@ -474,7 +474,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         if let super::shaders::Resolved::Buffer(v) = r {
             if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 16 << 20 && super::cp::guest_readable(v.base, n)) {
                 let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
-                let bytes = unsafe { std::slice::from_raw_parts(v.base as *const u8, n as usize) };
+                let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, n as usize) };
                 let _ = std::fs::write(dir.join(&name), bytes);
                 let _ = writeln!(s, "      input: {name}");
             }
@@ -1088,7 +1088,7 @@ pub fn draw(cp: &Cp, what: &str) {
                     if !crate::gpu::cp::guest_readable(v.base, n) {
                         continue;
                     }
-                    let words: Vec<String> = (0..n / 4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile((v.base + 4 * k) as *const u32) })).map(|x| format!("{x}")).collect();
+                    let words: Vec<String> = (0..n / 4).map(|k| f32::from_bits(unsafe { std::ptr::read_volatile(::platform::guestspace::host(((v.base + 4 * k)) as u64) as *const u32) })).map(|x| format!("{x}")).collect();
                     let _ = writeln!(s, "      {name} {i} constants @{:#x}: {}", v.base, words.join(" "));
                 }
                 // `DS_CAPTURE_BUFFERS=1`: larger buffers (up to 2 MiB, such as a
@@ -1275,7 +1275,7 @@ pub fn dispatch(cp: &Cp, what: &str) {
                     }
                     let _ = std::fs::create_dir_all(dir);
                     let name = format!("{}_{:04}_{:010x}_{i}_{:010x}.bin", c.flip, c.events, p.addr, v.base);
-                    let bytes = unsafe { std::slice::from_raw_parts(v.base as *const u8, n as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, n as usize) };
                     let nz = bytes.iter().filter(|&&b| b != 0).count();
                     let _ = std::fs::write(dir.join(&name), bytes);
                     let _ = writeln!(s, "      buffer after dispatch: {name} ({n} bytes, {nz} non-zero)");

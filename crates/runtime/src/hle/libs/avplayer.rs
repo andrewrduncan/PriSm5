@@ -723,8 +723,8 @@ impl Player {
                 LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
                 let luma = pitch as usize * h as usize;
                 unsafe {
-                    std::ptr::write_bytes(p as *mut u8, 16, luma);
-                    std::ptr::write_bytes((p as *mut u8).add(luma), 128, size as usize - luma);
+                    std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 16, luma);
+                    std::ptr::write_bytes((::platform::guestspace::host(p as u64) as *mut u8).add(luma), 128, size as usize - luma);
                 }
                 b.video.push(p);
             }
@@ -740,7 +740,7 @@ impl Player {
                     break;
                 }
                 LIVE_BUFFERS.fetch_add(1, Ordering::Relaxed);
-                unsafe { std::ptr::write_bytes(p as *mut u8, 0, AUDIO_BUFFER_BYTES as usize) };
+                unsafe { std::ptr::write_bytes(::platform::guestspace::host(p as u64) as *mut u8, 0, AUDIO_BUFFER_BYTES as usize) };
                 b.audio.push(p);
             }
         }
@@ -869,7 +869,7 @@ guest! {
 /// and may call back into the player): delivers queued events in order, and ends the stream when
 /// its time is up, until the player closes.
 unsafe extern "sysv64" fn event_thread(arg: u64, _unused: u64) -> u64 {
-    let p = unsafe { Arc::from_raw(arg as *const Player) };
+    let p = unsafe { Arc::from_raw(::platform::guestspace::host(arg as u64) as *const Player) };
     loop {
         let mut g = p.inner.lock().unwrap();
         let ev = loop {
@@ -1084,7 +1084,7 @@ fn get_video(h: u64, info: *mut u8, ex: bool) -> bool {
     let dec = p.inner.lock().unwrap().dec.clone();
     if let Some(f) = dec.and_then(|d| d.frame(k, std::time::Duration::from_millis(25))) {
         let size = Player::layout(v).3 as usize;
-        unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), buf as *mut u8, size.min(f.len())) };
+        unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), ::platform::guestspace::host(buf as u64) as *mut u8, size.min(f.len())) };
     }
     unsafe { video_info(info, ex, buf, stamp, v) };
     true
@@ -1133,7 +1133,7 @@ fn new_player(s: Settings) -> u64 {
     }
     let prio = s.priority;
     // The event thread delivers events and ends streams on time.
-    let t = crate::thread::new_thread("SceAvPlayer", event_thread as *const () as u64,
+    let t = crate::thread::new_thread("SceAvPlayer", ::platform::guestspace::host(event_thread as u64) as *const () as u64,
         Arc::into_raw(p.clone()) as u64, 1 << 20, if prio > 0 { prio } else { 700 });
     if let Err(e) = crate::thread::spawn(t) {
         crate::warn!("avplayer: event thread: {e}");
@@ -1237,7 +1237,7 @@ sysv! {
     /// A source by its details ({const char* uri; u32 length; ...}): files (uri type 0) only.
     fn sceAvPlayerAddSourceEx(h: u64, uri_type: u32, details: *const u8) -> i32 {
         if details.is_null() { return ERROR_INVALID_PARAMS; }
-        let name = *(details as *const *const u8);
+        let name = *(::platform::guestspace::host(details as u64) as *const *const u8);
         let len = *(details.add(8) as *const u32) as usize;
         if name.is_null() { return ERROR_INVALID_PARAMS; }
         if uri_type != 0 {

@@ -198,7 +198,7 @@ pub fn before(cp: &Cp, dispatch: bool, packet: u64, opcode: u32, index: (u64, u6
         for (name, base, total) in requests.into_iter().take(128) {
             let n = total.min(64 << 10);
             if n > 0 && super::cp::guest_readable(base, n) {
-                let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, n as usize) }.to_vec();
+                let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base as u64) as *const u8, n as usize) }.to_vec();
                 probe.buffers.push(Buffer { name, base, total, bytes });
             }
         }

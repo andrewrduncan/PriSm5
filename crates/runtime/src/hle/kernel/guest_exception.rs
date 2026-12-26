@@ -277,7 +277,7 @@ unsafe extern "sysv64" {
 
 #[cfg(target_arch = "x86_64")]
 extern "sysv64" fn deliver_captured(t: u64, frame: *const u64) {
-    let t = unsafe { &*(t as *const GuestThread) };
+    let t = unsafe { &*(::platform::guestspace::host(t as u64) as *const GuestThread) };
     let f = |i: usize| unsafe { *frame.add(i) };
     // (The guest's callee-saved registers are these or saved in the frames above: the collector
     // scans from this stack pointer up, so it sees them either way.)
@@ -297,7 +297,7 @@ fn deliver_here() {
     STATS[3].fetch_add(1, Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        ds_exc_capture(deliver_captured, t as *const GuestThread as u64)
+        ds_exc_capture(deliver_captured, ::platform::guestspace::host(t as u64) as *const GuestThread as u64)
     };
     #[cfg(not(target_arch = "x86_64"))]
     crate::hostarch::no_title_code("guest exception delivery");
@@ -384,7 +384,7 @@ mod host {
     pub fn arm() {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as *const () as usize;
+            action.sa_sigaction = ::platform::guestspace::host(on_signal as u64) as *const () as usize;
             action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
             if libc::sigaction(sig(), &action, std::ptr::null_mut()) != 0 {
@@ -411,7 +411,7 @@ mod host {
             && let Some(t) = current()
             && t.exc_pending.load(Ordering::SeqCst) != 0
         {
-            let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
+            let uc = unsafe { &mut *(::platform::guestspace::host(ctx as u64) as *mut libc::ucontext_t) };
             let g = &mut uc.uc_mcontext.gregs;
             let rip = g[libc::REG_RIP as usize] as u64;
             let in_guest = crate::loader::MODULES.try_read().is_some_and(|m| m.iter().any(|x| x.contains(rip)));
@@ -436,12 +436,12 @@ mod host {
         }
         if !handled {
             STATS[4].fetch_add(1, Ordering::Relaxed);
-            let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
+            let uc = unsafe { &*(::platform::guestspace::host(ctx as u64) as *const libc::ucontext_t) };
             LAST_DEFERRED[0].store(uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64, Ordering::Relaxed);
             LAST_DEFERRED[1].store(DEPTH.with(|d| d.get()) as u64, Ordering::Relaxed);
             // (The word at the stack pointer: a leaf's return address, e.g. libc's syscall().)
             let rsp = uc.uc_mcontext.gregs[libc::REG_RSP as usize] as u64;
-            LAST_DEFERRED[2].store(if rsp != 0 { unsafe { *(rsp as *const u64) } } else { 0 }, Ordering::Relaxed);
+            LAST_DEFERRED[2].store(if rsp != 0 { unsafe { *(::platform::guestspace::host(rsp as u64) as *const u64) } } else { 0 }, Ordering::Relaxed);
         }
         unsafe { *libc::__errno_location() = saved_errno };
     }

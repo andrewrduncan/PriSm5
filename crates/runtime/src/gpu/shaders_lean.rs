@@ -2019,7 +2019,7 @@ mod bench {
         page(a);
         page(a + 4 * w.len() as u64 - 1);
         for (k, &x) in w.iter().enumerate() {
-            unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, x) };
+            unsafe { std::ptr::write_volatile(::platform::guestspace::host(((a + 4 * k as u64)) as u64) as *mut u32, x) };
         }
     }
 
@@ -2151,11 +2151,11 @@ mod tests {
         crate::mem::MEM.lock().map(a, len, crate::mem::VmaKind::Internal, prot, 0, 0, "lean chains test").unwrap();
         unsafe {
             for i in 0..70u64 {
-                *((a + 8 * i) as *mut u64) = a + 0x1000 + 16 * i;
-                *((a + 0x1000 + 16 * i) as *mut u32) = 3 * i as u32 + 1;
-                *((a + 0x1004 + 16 * i) as *mut u32) = 3 * i as u32 + 2;
+                *(::platform::guestspace::host(((a + 8 * i)) as u64) as *mut u64) = a + 0x1000 + 16 * i;
+                *(::platform::guestspace::host(((a + 0x1000 + 16 * i)) as u64) as *mut u32) = 3 * i as u32 + 1;
+                *(::platform::guestspace::host(((a + 0x1004 + 16 * i)) as u64) as *mut u32) = 3 * i as u32 + 2;
             }
-            *((a + 0x2000) as *mut u64) = a + 0x1000;
+            *(::platform::guestspace::host(((a + 0x2000)) as u64) as *mut u64) = a + 0x1000;
         }
         a
     }

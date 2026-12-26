@@ -307,7 +307,7 @@ pub fn recent_writes_near(a: u64, len: u64) -> Vec<String> {
 
 pub fn note_cp_write(a: u64, len: u64) {
     {
-        let first = if len >= 4 && super::cp::guest_readable(a, 4) { unsafe { (a as *const u32).read_unaligned() } } else { 0 };
+        let first = if len >= 4 && super::cp::guest_readable(a, 4) { unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_unaligned() } } else { 0 };
         let name = std::thread::current().name().unwrap_or("?").to_string();
         let mut r = RECENT.lock();
         if r.len() >= RECENT_MAX {
@@ -365,7 +365,7 @@ pub fn force_wait(at: u64, since: Instant, what: &str) -> bool {
 }
 
 fn read(a: u64, len: usize) -> Vec<u8> {
-    unsafe { std::slice::from_raw_parts(a as *const u8, len) }.to_vec()
+    unsafe { std::slice::from_raw_parts(::platform::guestspace::host(a as u64) as *const u8, len) }.to_vec()
 }
 
 /// Writes locations back, the earlier first-written last (their contents

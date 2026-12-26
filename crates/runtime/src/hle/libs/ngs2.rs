@@ -162,7 +162,7 @@ sysv! {
     fn sceNgs2SystemResetOption(option: *mut u8) -> i32 {
         if option.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         std::ptr::write_bytes(option, 0, SYSTEM_OPTION_BYTES);
-        (option as *mut u64).write_unaligned(SYSTEM_OPTION_BYTES as u64);
+        (::platform::guestspace::host(option as u64) as *mut u64).write_unaligned(SYSTEM_OPTION_BYTES as u64);
         let words = option.add(8 + 64 + 32 + 4) as *mut u32;
         for (k, v) in [512u32, 256, 48_000, 8].into_iter().enumerate() {
             words.add(k).write_unaligned(v);

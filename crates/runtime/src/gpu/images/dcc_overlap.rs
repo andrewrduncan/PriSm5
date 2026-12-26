@@ -271,7 +271,7 @@ impl PreparedNativeDccOverlap {
         for (base, end) in union {
             let mut bytes = vec![0u8; usize::try_from(end - base).map_err(|_| "metadata snapshot size overflow")?];
             let local = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
-            let remote = libc::iovec { iov_base: base as *mut libc::c_void, iov_len: bytes.len() };
+            let remote = libc::iovec { iov_base: ::platform::guestspace::host(base as u64) as *mut libc::c_void, iov_len: bytes.len() };
             let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
             if read != bytes.len() as isize { return Err("metadata owner range is not fully readable".into()); }
             raw_metadata.push((base, bytes));

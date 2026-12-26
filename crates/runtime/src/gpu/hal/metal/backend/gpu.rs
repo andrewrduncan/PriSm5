@@ -2650,7 +2650,7 @@ fn write_args(ring: &mut Ring, layout: &shader::Layout, b: &Binds, extra: &[(u32
         return None;
     }
     let a = ring.alloc(layout.size as u64, RING_ALIGN);
-    let words = a.ptr as *mut u64;
+    let words = ::platform::guestspace::host(a.ptr as u64) as *mut u64;
     // SAFETY: the core keeps bound sets alive until the command buffer completes.
     let set_values = if b.set != 0 { unsafe { DESC_SETS.object(b.set) }.map(|s| s.values.lock().unwrap()) } else { None };
     let values: &Values = match &set_values {

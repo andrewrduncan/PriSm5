@@ -115,11 +115,11 @@ pub(super) fn readable(a: u64, n: u64) -> bool {
 }
 
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { (a as *const u64).read_unaligned() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_unaligned() }
 }
 
 unsafe fn rd32(a: u64) -> u32 {
-    unsafe { (a as *const u32).read_unaligned() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_unaligned() }
 }
 
 /// Computes one job: convolver `conv`, impulse response set `irs`, gain
@@ -155,7 +155,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         return Err("lists not readable".into());
     }
     let ones: Vec<f32> = if gains_at == 0 { vec![1.0; iparts] } else { Vec::new() };
-    let pgain: &[f32] = if gains_at == 0 { &ones } else { unsafe { std::slice::from_raw_parts(gains_at as *const f32, iparts) } };
+    let pgain: &[f32] = if gains_at == 0 { &ones } else { unsafe { std::slice::from_raw_parts(::platform::guestspace::host(gains_at as u64) as *const f32, iparts) } };
     // (No partition sizes, a null pointer: every partition whole.)
     let full = std::cell::OnceCell::new();
     // Per channel: the impulse response (spectra, partition sizes), output.
@@ -176,9 +176,9 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         if let Some((what, _)) = bad.iter().find(|b| b.1) {
             return Err(format!("channel {c}'s {what} not readable (pair {pair:#x}: spectra {spec_at:#x}, sizes {sizes_at:#x}; output {ob:#x}; {iparts} partitions of {block})"));
         }
-        let sizes: &[u16] = if sizes_at == 0 { full.get_or_init(|| vec![(4 * block) as u16; 2 * iparts]) } else { unsafe { std::slice::from_raw_parts(sizes_at as *const u16, 2 * iparts) } };
-        ir.push(unsafe { (std::slice::from_raw_parts(spec_at as *const u16, 2 * block * iparts), sizes) });
-        outs.push(unsafe { std::slice::from_raw_parts_mut(ob as *mut f32, block) });
+        let sizes: &[u16] = if sizes_at == 0 { full.get_or_init(|| vec![(4 * block) as u16; 2 * iparts]) } else { unsafe { std::slice::from_raw_parts(::platform::guestspace::host(sizes_at as u64) as *const u16, 2 * iparts) } };
+        ir.push(unsafe { (std::slice::from_raw_parts(::platform::guestspace::host(spec_at as u64) as *const u16, 2 * block * iparts), sizes) });
+        outs.push(unsafe { std::slice::from_raw_parts_mut(::platform::guestspace::host(ob as u64) as *mut f32, block) });
     }
     let mut dry = Vec::with_capacity(inputs);
     for i in 0..inputs {
@@ -186,7 +186,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
         if !readable(d, 4 * block as u64) {
             return Err(format!("dry buffer {i} not readable"));
         }
-        dry.push(unsafe { std::slice::from_raw_parts(d as *const f32, block) });
+        dry.push(unsafe { std::slice::from_raw_parts(::platform::guestspace::host(d as u64) as *const f32, block) });
     }
     // The state buffer of input 0 (the title clears it at a reset).
     // (Without one there is no reset to see: the history is kept.)
@@ -224,7 +224,7 @@ unsafe fn run_inner(conv: u64, irs: u64, gain: f32, out: u64) -> Result<(), Stri
     let mut lv = [0f64; 6];
     process(&mut st, &dry, &ir, pgain, gain, &mut outs, &mut lv);
     if readable(marker_at, 8) {
-        unsafe { (marker_at as *mut u64).write_unaligned(MARKER) };
+        unsafe { (::platform::guestspace::host(marker_at as u64) as *mut u64).write_unaligned(MARKER) };
     }
     STATES.lock().get_or_insert_with(HashMap::new).insert(conv, st);
     let mut l = LEVELS.lock();
@@ -427,8 +427,8 @@ mod tests {
             // (The structures, then the buffers, each on a page of its own.)
             let (conv, irs, out, pair, lists) = (at, at + 0x100, at + 0x200, at + 0x300, at + 0x400);
             let (spectra, dry, output) = (at + 0x10000, at + 0x20000, at + 0x30000);
-            let w32 = |a: u64, v: u32| unsafe { (a as *mut u32).write_unaligned(v) };
-            let w64 = |a: u64, v: u64| unsafe { (a as *mut u64).write_unaligned(v) };
+            let w32 = |a: u64, v: u32| unsafe { (::platform::guestspace::host(a as u64) as *mut u32).write_unaligned(v) };
+            let w64 = |a: u64, v: u64| unsafe { (::platform::guestspace::host(a as u64) as *mut u64).write_unaligned(v) };
             for (s, third) in [(conv, 1), (irs, 1)] {
                 w32(s, block as u32);
                 w32(s + 4, 1);
@@ -445,10 +445,10 @@ mod tests {
             w64(out + 0x10, lists + 0x40);
             w64(lists + 0x40, output);
             for (i, v) in noise(2 * block, 5).iter().enumerate() {
-                unsafe { (spectra as *mut u16).add(i).write(to_half(*v)) };
+                unsafe { (::platform::guestspace::host(spectra as u64) as *mut u16).add(i).write(to_half(*v)) };
             }
             for (i, v) in noise(block, 9).iter().enumerate() {
-                unsafe { (dry as *mut f32).add(i).write(*v) };
+                unsafe { (::platform::guestspace::host(dry as u64) as *mut f32).add(i).write(*v) };
             }
             const GUARD: u32 = 0xDEAD_BEEF;
             for k in 0..16 {
@@ -457,7 +457,7 @@ mod tests {
             for _ in 0..2 {
                 run(conv, irs, 1.0, out).unwrap();
             }
-            let o = unsafe { std::slice::from_raw_parts(output as *const u32, block + 16) };
+            let o = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(output as u64) as *const u32, block + 16) };
             assert!(o[..block].iter().any(|&v| v != 0), "the block is written ({block} samples)");
             assert!(o[block..].iter().all(|&v| v == GUARD), "written behind an output of {block} samples: {:x?}", &o[block..]);
         }

@@ -92,13 +92,13 @@ fn metal() -> Option<&'static Metal> {
 unsafe fn no_copy_buffer(m: &Metal, ptr: u64, size: u64) -> *mut c_void {
     type NoCopy = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, u64, u64, *mut c_void) -> *mut c_void;
     let send: NoCopy = unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
-    unsafe { send(m.device as *mut c_void, m.no_copy as *const c_void, ptr as *mut c_void, size, STORAGE_SHARED, std::ptr::null_mut()) }
+    unsafe { send(::platform::guestspace::host(m.device as u64) as *mut c_void, ::platform::guestspace::host(m.no_copy as u64) as *const c_void, ::platform::guestspace::host(ptr as u64) as *mut c_void, size, STORAGE_SHARED, std::ptr::null_mut()) }
 }
 
 unsafe fn release(m: &Metal, object: *mut c_void) {
     type Release = unsafe extern "C" fn(*mut c_void, *const c_void);
     let send: Release = unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
-    unsafe { send(object, m.release as *const c_void) }
+    unsafe { send(object, ::platform::guestspace::host(m.release as u64) as *const c_void) }
 }
 
 // ---- the import ------------------------------------------------------------------------------
@@ -158,7 +158,7 @@ fn import_inner(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Im
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let imp = ImportMemoryMetalHandleInfo {
                 s_type: IMPORT_INFO,
-                p_next: if c.device_addresses { (&mut flags as *mut vk::MemoryAllocateFlagsInfo).cast() } else { std::ptr::null() },
+                p_next: if c.device_addresses { (&mut ::platform::guestspace::host(flags as u64) as *mut vk::MemoryAllocateFlagsInfo).cast() } else { std::ptr::null() },
                 handle_type: MTLBUFFER,
                 handle: mtl,
             };

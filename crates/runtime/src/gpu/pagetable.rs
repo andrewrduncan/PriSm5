@@ -499,7 +499,7 @@ fn table() -> Option<&'static Table> {
             }
             // (The device address too: two starts' logs say whether the driver gave the same, issue #7.)
             crate::info!("gpu: guest page table made ({} MiB for {:#x}..{:#x}, {} KiB pages; device address {va:#x})", BYTES >> 20, PT_BASE, PT_END, PAGE >> 10);
-            Some(Table { buf, at, va, feedback: fptr as *mut u32 })
+            Some(Table { buf, at, va, feedback: ::platform::guestspace::host(fptr as u64) as *mut u32 })
         })
         .as_ref()
         .inspect(|_| {
@@ -902,7 +902,7 @@ fn record_pending(u: &mut Option<Updater>) -> Result<Option<(hal::CmdBuffer, Sta
     let mut regions = Vec::with_capacity(others.len());
     let mut at = 0u64;
     unsafe {
-        let words = from.ptr as *mut u64;
+        let words = ::platform::guestspace::host(from.ptr as u64) as *mut u64;
         for &(a, b) in &merged {
             std::ptr::copy_nonoverlapping(entries[a as usize..b as usize].as_ptr(), words.add(at as usize), (b - a) as usize);
             whole.push(hal::BufferCopy { src_offset: at * 8, dst_offset: t.at + a * 8, size: (b - a) * 8 });
@@ -1015,7 +1015,7 @@ fn peek_words(a: u64) -> Option<[u32; 16]> {
     use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let (mut w, mut n) = ([0u32; 16], 0usize);
-    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), a as *const core::ffi::c_void, w.as_mut_ptr() as *mut core::ffi::c_void, 64, &mut n) } != 0;
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), ::platform::guestspace::host(a as u64) as *const core::ffi::c_void, w.as_mut_ptr() as *mut core::ffi::c_void, 64, &mut n) } != 0;
     (ok && n == 64).then_some(w)
 }
 
@@ -1205,7 +1205,7 @@ pub fn read_entry(guest: u64) -> Option<u64> {
             }
             return None;
         }
-        let v = std::ptr::read_volatile(hp as *const u64);
+        let v = std::ptr::read_volatile(::platform::guestspace::host(hp as u64) as *const u64);
         hal::destroy_fence(fence);
         hal::destroy_cmd_pool(pool);
         hal::free_buffer(hb, hm);
@@ -1262,7 +1262,7 @@ pub fn audit_outside() -> String {
         let (hb, hm, hp) = hal::host_buffer(bytes, hal::BufUsage::TRANSFER_DST)?;
         let r = super::resident::one_off_now(|cmd| hal::Cmd::raw(cmd).copy_buffer(buf, hb, &[hal::BufferCopy { src_offset: at, dst_offset: 0, size: bytes }]));
         // SAFETY: `bytes` of host-visible memory, whose copy has ended.
-        let v = r.map(|_| unsafe { std::slice::from_raw_parts(hp as *const u64, (bytes / 8) as usize).to_vec() });
+        let v = r.map(|_| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(hp as u64) as *const u64, (bytes / 8) as usize).to_vec() });
         // SAFETY: nothing uses the buffer any more.
         unsafe { hal::free_buffer(hb, hm) };
         v.map_err(|e| format!("readback: {e}"))

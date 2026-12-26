@@ -1535,7 +1535,7 @@ fn init_inner() -> Result<(), String> {
         }
         if pbins {
             dci = dci.push_next(&mut m5);
-            pb_feat.p_next = dci.p_next as *mut std::ffi::c_void;
+            pb_feat.p_next = ::platform::guestspace::host(dci.p_next as u64) as *mut std::ffi::c_void;
             dci.p_next = &pb_feat as *const pbin::Features as *const std::ffi::c_void;
             // (The driver's own cache on beside the binaries since 2026-11-21 night: a binary the
             // driver refuses is compiled again, from that cache when it holds the pipeline;
@@ -3624,7 +3624,7 @@ impl Ctx {
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         unsafe {
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
+            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ::platform::guestspace::host(ptr as u64) as *const std::ffi::c_void, &mut props);
             if r != vk::Result::SUCCESS {
                 return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
             }
@@ -3646,7 +3646,7 @@ impl Ctx {
                 self.device.destroy_buffer(buf, None);
                 return Err(format!("vkAllocateMemory(import {size:#x}): {} (DS_SIM_HOST_MIB)", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
             }
-            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
+            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(::platform::guestspace::host(ptr as u64) as *mut std::ffi::c_void);
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp);
             let ai = if self.device_addresses { ai.push_next(&mut fl) } else { ai };
@@ -3697,7 +3697,7 @@ impl Ctx {
     unsafe fn bind_map(&self, buf: vk::Buffer, mem: vk::DeviceMemory, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         let r = unsafe { self.device.bind_buffer_memory(buf, mem, 0) }.map_err(|e| format!("bind buffer: {e}")).and_then(|_| unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("map: {e}")));
         match r {
-            Ok(p) => Ok((buf, mem, p as *mut u8)),
+            Ok(p) => Ok((buf, mem, ::platform::guestspace::host(p as u64) as *mut u8)),
             Err(e) => {
                 unsafe {
                     self.device.destroy_buffer(buf, None);

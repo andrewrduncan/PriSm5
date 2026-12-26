@@ -91,11 +91,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 unsafe fn rd(p: u64) -> u64 {
-    if p == 0 { 0 } else { unsafe { *(p as *const u64) } }
+    if p == 0 { 0 } else { unsafe { *(::platform::guestspace::host(p as u64) as *const u64) } }
 }
 
 unsafe fn cstr<'a>(p: *const u8) -> &'a [u8] {
-    if p.is_null() { b"" } else { unsafe { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_bytes() } }
+    if p.is_null() { b"" } else { unsafe { std::ffi::CStr::from_ptr(::platform::guestspace::host(p as u64) as *const std::ffi::c_char).to_bytes() } }
 }
 
 impl State {
@@ -112,8 +112,8 @@ impl State {
     fn construct(&mut self, obj: u64, val: Val, value: bool) {
         let id = self.tree.alloc(val, true);
         unsafe {
-            if value { std::ptr::write_bytes(obj as *mut u8, 0, VALUE_SIZE) }
-            *(obj as *mut u64) = handle(id);
+            if value { std::ptr::write_bytes(::platform::guestspace::host(obj as u64) as *mut u8, 0, VALUE_SIZE) }
+            *(::platform::guestspace::host(obj as u64) as *mut u64) = handle(id);
         }
     }
 
@@ -122,7 +122,7 @@ impl State {
         if self.tree.get(id).is_some_and(|n| n.owned) {
             self.tree.free(id);
         }
-        unsafe { *(obj as *mut u64) = 0 };
+        unsafe { *(::platform::guestspace::host(obj as u64) as *mut u64) = 0 };
     }
 
     fn block(&mut self, id: Id) -> u64 {
@@ -138,8 +138,8 @@ impl State {
     fn value_ref(&mut self, id: Id) -> u64 {
         let v = self.block(id) + BLOCK_VALUE;
         unsafe {
-            std::ptr::write_bytes(v as *mut u8, 0, VALUE_SIZE);
-            *(v as *mut u64) = handle(id);
+            std::ptr::write_bytes(::platform::guestspace::host(v as u64) as *mut u8, 0, VALUE_SIZE);
+            *(::platform::guestspace::host(v as u64) as *mut u64) = handle(id);
         }
         v
     }
@@ -147,7 +147,7 @@ impl State {
     /// A `String&`, `Array&` or `Object&` for a node.
     fn view_ref(&mut self, id: Id) -> u64 {
         let v = self.block(id) + BLOCK_VIEW;
-        unsafe { *(v as *mut u64) = handle(id) };
+        unsafe { *(::platform::guestspace::host(v as u64) as *mut u64) = handle(id) };
         v
     }
 
@@ -155,7 +155,7 @@ impl State {
     fn pair_ref(&mut self, key: Id, val: Id) -> u64 {
         let v = self.value_ref(val);
         let pair = v - BLOCK_VALUE;
-        unsafe { *(pair as *mut u64) = handle(key) };
+        unsafe { *(::platform::guestspace::host(pair as u64) as *mut u64) = handle(key) };
         pair
     }
 
@@ -205,7 +205,7 @@ impl State {
 
     /// Writes a scalar into a Value's slot and returns its address.
     fn scalar(&mut self, obj: u64, bits: u64) -> u64 {
-        unsafe { *((obj + 8) as *mut u64) = bits };
+        unsafe { *(::platform::guestspace::host(((obj + 8)) as u64) as *mut u64) = bits };
         obj + 8
     }
 
@@ -393,7 +393,7 @@ sysv! {
             let Val::Str(b) = &n.val else { return s.empty_cstr };
             let b = b.clone();
             let p = s.pool.alloc(b.len() as u64 + 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, b.len());
+            std::ptr::copy_nonoverlapping(b.as_ptr(), ::platform::guestspace::host(p as u64) as *mut u8, b.len());
             s.tree.get_mut(id).unwrap().cstr = p;
             p
         })
@@ -418,11 +418,11 @@ sysv! {
         })
     }
     /// `begin`/`end` of an array or object (returned through the hidden result pointer).
-    fn json_container_begin(ret: u64, this: u64) -> u64 { *(ret as *mut u64) = with(|s| s.iter(this, false)); ret }
-    fn json_container_end(ret: u64, this: u64) -> u64 { *(ret as *mut u64) = with(|s| s.iter(this, true)); ret }
+    fn json_container_begin(ret: u64, this: u64) -> u64 { *(::platform::guestspace::host(ret as u64) as *mut u64) = with(|s| s.iter(this, false)); ret }
+    fn json_container_end(ret: u64, this: u64) -> u64 { *(::platform::guestspace::host(ret as u64) as *mut u64) = with(|s| s.iter(this, true)); ret }
     fn json_iter_dtor(this: u64) {}
     fn json_iter_ne(this: u64, other: u64) -> u32 { (rd(this) != rd(other)) as u32 }
-    fn json_iter_inc(this: u64) -> u64 { *(this as *mut u64) = rd(this).wrapping_add(1); this }
+    fn json_iter_inc(this: u64) -> u64 { *(::platform::guestspace::host(this as u64) as *mut u64) = rd(this).wrapping_add(1); this }
     fn json_array_iter_deref(this: u64) -> u64 {
         with(|s| match s.at(rd(this)) { Some((_, v)) => s.value_ref(v), None => s.null_ref() })
     }
@@ -475,7 +475,7 @@ sysv! {
     /// reserved [3]}: the constructor clears it; the setters fill their fields (kept for the
     /// title to read back: values live in host memory, the allocator is not called).
     fn json_init_param2_ctor(this: *mut u64) -> *mut u64 {
-        if !this.is_null() { std::ptr::write_bytes(this as *mut u8, 0, 40); }
+        if !this.is_null() { std::ptr::write_bytes(::platform::guestspace::host(this as u64) as *mut u8, 0, 40); }
         this
     }
     fn json_init_param2_set_allocator(this: *mut u64, allocator: u64, user: u64) {
@@ -488,7 +488,7 @@ sysv! {
         if !this.is_null() { *(this.add(3) as *mut u32) = format; }
     }
     /// The base constructor: the derived class sets its own vtable after it.
-    fn json_mem_allocator_ctor(this: u64) { *(this as *mut u64) = 0; }
+    fn json_mem_allocator_ctor(this: u64) { *(::platform::guestspace::host(this as u64) as *mut u64) = 0; }
 }
 
 pub fn register(r: &mut Registry) {
@@ -530,7 +530,7 @@ pub fn register(r: &mut Registry) {
     cd("_ZN3sce4Json12MemAllocatorD2Ev", json_nop as _);
     drop(cd);
     for (name, addr) in [
-        ("_ZN3sce4Json5ValueaSERKS1_", json_value_assign as *const ()),
+        ("_ZN3sce4Json5ValueaSERKS1_", ::platform::guestspace::host(json_value_assign as u64) as *const ()),
         ("_ZN3sce4Json5Value3setERKS1_", json_value_set_copy as _),
         ("_ZN3sce4Json5Value3setERKNS0_6StringE", json_value_set_copy as _),
         ("_ZN3sce4Json5Value3setERKNS0_5ArrayE", json_value_set_copy as _),
@@ -594,9 +594,9 @@ pub fn register(r: &mut Registry) {
         r.func(L, name, addr as u64);
     }
     for nid in ["Xbl-LYVFNEE", "ukQodCmg99s", "bJWBpvGCIJU", "6tTbrt1O1SY"] {
-        r.func_nid(L, nid, &format!("sce::Json global callback setter ({nid}, inferred)"), json_initializer_set_callback as *const () as u64);
+        r.func_nid(L, nid, &format!("sce::Json global callback setter ({nid}, inferred)"), ::platform::guestspace::host(json_initializer_set_callback as u64) as *const () as u64);
     }
-    r.func_nid(L, "00oCq0RwSAY", "sce::Json::Initializer::setGlobalNullAccessCallback (00oCq0RwSAY, inferred)", json_initializer_set_null_callback as *const () as u64);
+    r.func_nid(L, "00oCq0RwSAY", "sce::Json::Initializer::setGlobalNullAccessCallback (00oCq0RwSAY, inferred)", ::platform::guestspace::host(json_initializer_set_null_callback as u64) as *const () as u64);
 }
 
 #[cfg(test)]

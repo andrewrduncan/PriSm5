@@ -211,7 +211,7 @@ fn dispatch(code: &[u32], init: &[u32]) -> Result<Vec<u32>, String> {
     unsafe {
         let (buf, mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
         (o.buf, o.mem) = (buf, mem);
-        std::ptr::copy_nonoverlapping(init.as_ptr(), ptr as *mut u32, init.len());
+        std::ptr::copy_nonoverlapping(init.as_ptr(), ::platform::guestspace::host(ptr as u64) as *mut u32, init.len());
         o.module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(|e| format!("module: {e}"))?;
         let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         o.set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None).map_err(|e| format!("set layout: {e}"))?;
@@ -247,7 +247,7 @@ fn dispatch(code: &[u32], init: &[u32]) -> Result<Vec<u32>, String> {
             std::mem::forget(o);
             return Err(format!("wait: {e}"));
         }
-        Ok(std::slice::from_raw_parts(ptr as *const u32, init.len()).to_vec())
+        Ok(std::slice::from_raw_parts(::platform::guestspace::host(ptr as u64) as *const u32, init.len()).to_vec())
     }
 }
 

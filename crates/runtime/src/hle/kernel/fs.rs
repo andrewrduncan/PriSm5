@@ -966,7 +966,7 @@ pub fn getdirentries(fd: i32, buf: *mut u8, nbytes: usize, basep: *mut i64) -> i
         unsafe {
             let p = buf.add(off);
             std::ptr::write_bytes(p, 0, reclen);
-            std::ptr::write_unaligned(p as *mut u32, (*pos as u32) + 1);
+            std::ptr::write_unaligned(::platform::guestspace::host(p as u64) as *mut u32, (*pos as u32) + 1);
             std::ptr::write_unaligned(p.add(4) as *mut u16, reclen as u16);
             *p.add(6) = if *is_dir { 4 } else { 8 };
             *p.add(7) = namlen as u8;
@@ -1060,7 +1060,7 @@ unsafe fn writev_fd(fd: i32, iov: *const [u64; 2], n: i32, off: Option<u64>) -> 
         if len == 0 {
             continue;
         }
-        let data = unsafe { std::slice::from_raw_parts(base as *const u8, len as usize) };
+        let data = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(base as u64) as *const u8, len as usize) };
         match pwrite_fd(fd, data, off.map(|o| o + done as u64)) {
             Ok(w) => {
                 done += w;

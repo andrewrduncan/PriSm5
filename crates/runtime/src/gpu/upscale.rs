@@ -421,7 +421,7 @@ fn check_signature(path: &Path, publisher: &str) -> Result<(), String> {
         data.dwStateAction = WTD_STATEACTION_VERIFY;
         data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        let r = WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data as *mut WINTRUST_DATA as *mut c_void);
+        let r = WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut ::platform::guestspace::host(data as u64) as *mut WINTRUST_DATA as *mut c_void);
         // (The signer: the first certificate of the first signer's chain.)
         let mut signer = String::new();
         if r == 0 {
@@ -439,7 +439,7 @@ fn check_signature(path: &Path, publisher: &str) -> Result<(), String> {
             }
         }
         data.dwStateAction = WTD_STATEACTION_CLOSE;
-        WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data as *mut WINTRUST_DATA as *mut c_void);
+        WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut ::platform::guestspace::host(data as u64) as *mut WINTRUST_DATA as *mut c_void);
         if r != 0 {
             return Err(format!("{} has no valid signature (WinVerifyTrust {:#x})", path.display(), r as u32));
         }
@@ -483,7 +483,7 @@ fn load_lib(path: &Path, publisher: &str) -> Result<HMODULE, LoadError> {
 fn export(h: HMODULE, path: &Path, name: &CStr) -> Result<*const c_void, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     match unsafe { GetProcAddress(h, name.as_ptr() as *const u8) } {
-        Some(p) => Ok(p as *const c_void),
+        Some(p) => Ok(::platform::guestspace::host(p as u64) as *const c_void),
         None => Err(format!("{} has no {}", path.display(), name.to_string_lossy())),
     }
 }
@@ -2492,7 +2492,7 @@ fn dlss_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             // (The title's frame as Streamline's index: frame generation's calls for this frame use
             // the same; else Streamline counts.)
             let index = frame.map(|f| f as u32);
-            let r = frame_token(&mut token, index.as_ref().map_or(std::ptr::null(), |i| i as *const u32));
+            let r = frame_token(&mut token, index.as_ref().map_or(std::ptr::null(), |i| ::platform::guestspace::host(i as u64) as *const u32));
             if r != SL_OK || token.is_null() {
                 warn_some(&N_TOKEN, "slGetNewFrameToken", r);
                 return;

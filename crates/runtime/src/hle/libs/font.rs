@@ -215,22 +215,22 @@ impl State {
 }
 
 unsafe fn rd64(a: u64) -> u64 {
-    unsafe { (a as *const u64).read_unaligned() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u64).read_unaligned() }
 }
 unsafe fn rd32(a: u64) -> u32 {
-    unsafe { (a as *const u32).read_unaligned() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const u32).read_unaligned() }
 }
 unsafe fn rdf(a: u64) -> f32 {
-    unsafe { (a as *const f32).read_unaligned() }
+    unsafe { (::platform::guestspace::host(a as u64) as *const f32).read_unaligned() }
 }
 unsafe fn wr64(a: u64, v: u64) {
-    unsafe { (a as *mut u64).write_unaligned(v) }
+    unsafe { (::platform::guestspace::host(a as u64) as *mut u64).write_unaligned(v) }
 }
 unsafe fn wr32(a: u64, v: u32) {
-    unsafe { (a as *mut u32).write_unaligned(v) }
+    unsafe { (::platform::guestspace::host(a as u64) as *mut u32).write_unaligned(v) }
 }
 unsafe fn wrf(a: u64, v: f32) {
-    unsafe { (a as *mut f32).write_unaligned(v) }
+    unsafe { (::platform::guestspace::host(a as u64) as *mut f32).write_unaligned(v) }
 }
 unsafe fn wr_out(p: *mut u64, v: u64) {
     if !p.is_null() {
@@ -292,7 +292,7 @@ sysv! {
         if mem == 0 {
             return E_INVALID_PARAMETER;
         }
-        std::ptr::write_bytes(mem as *mut u8, 0, 0x40);
+        std::ptr::write_bytes(::platform::guestspace::host(mem as u64) as *mut u8, 0, 0x40);
         wr32(mem + 4, size);
         wr64(mem + 8, region);
         wr64(mem + 0x10, mspace);
@@ -387,7 +387,7 @@ sysv! {
             return E_INVALID_LIBRARY;
         }
         let index = if params != 0 { rd32(params + 8) } else { 0 };
-        let data = std::slice::from_raw_parts(addr as *const u8, size as usize).to_vec();
+        let data = std::slice::from_raw_parts(::platform::guestspace::host(addr as u64) as *const u8, size as usize).to_vec();
         match fr::memory_chain(data, index) {
             Some(chain) => {
                 wr_out(out, new_font(chain, 0.0));
@@ -588,10 +588,10 @@ sysv! {
         if surf == 0 {
             return;
         }
-        std::ptr::write_bytes(surf as *mut u8, 0, 0x80);
+        std::ptr::write_bytes(::platform::guestspace::host(surf as u64) as *mut u8, 0, 0x80);
         wr64(surf, buf);
         wr32(surf + 8, width_byte as u32);
-        *((surf + 0xc) as *mut u8) = pixel_size as u8;
+        *(::platform::guestspace::host(((surf + 0xc)) as u64) as *mut u8) = pixel_size as u8;
         wr32(surf + 0x10, w.max(0) as u32);
         wr32(surf + 0x14, h.max(0) as u32);
         wr32(surf + 0x20, w.max(0) as u32);
@@ -631,7 +631,7 @@ unsafe fn render_glyph(font: u64, code: u32, surf: u64, x: f32, y: f32, metrics:
         write_metrics(metrics, &m);
         let buf = rd64(surf);
         let stride = rd32(surf + 8) as i64;
-        let ps = *((surf + 0xc) as *const u8) as i64;
+        let ps = *(::platform::guestspace::host(((surf + 0xc)) as u64) as *const u8) as i64;
         let (sw, sh) = (rd32(surf + 0x10) as i64, rd32(surf + 0x14) as i64);
         let x0 = (rd32(surf + 0x18) as i64).max(0);
         let y0 = (rd32(surf + 0x1c) as i64).max(0);
@@ -653,7 +653,7 @@ unsafe fn render_glyph(font: u64, code: u32, surf: u64, x: f32, y: f32, metrics:
         for py in cy0..cy1.max(cy0) {
             for px in cx0..cx1.max(cx0) {
                 let v = b.data[((py - gy) * b.w as i64 + (px - gx)) as usize];
-                let d = (buf as i64 + py * stride + px * ps) as *mut u8;
+                let d = ::platform::guestspace::host(((buf as i64 + py * stride + px * ps)) as u64) as *mut u8;
                 for c in 0..ps as usize {
                     let p = d.add(c);
                     *p = (*p).max(v);
@@ -661,12 +661,12 @@ unsafe fn render_glyph(font: u64, code: u32, surf: u64, x: f32, y: f32, metrics:
             }
         }
         if out != 0 {
-            std::ptr::write_bytes(out as *mut u8, 0, 0x40);
+            std::ptr::write_bytes(::platform::guestspace::host(out as u64) as *mut u8, 0, 0x40);
             let (rw, rh) = ((cx1 - cx0).max(0), (cy1 - cy0).max(0));
             let addr = if rw > 0 && rh > 0 { (buf as i64 + cy0 * stride + cx0 * ps) as u64 } else { 0 };
             wr64(out + 8, addr);
             wr32(out + 0x10, stride as u32);
-            *((out + 0x14) as *mut u8) = ps as u8;
+            *(::platform::guestspace::host(((out + 0x14)) as u64) as *mut u8) = ps as u8;
             for (i, v) in [cx0.max(0), cy0.max(0), rw, rh].into_iter().enumerate() {
                 wr32(out + 0x18 + 4 * i as u64, v as u32);
             }
@@ -692,7 +692,7 @@ sysv! {
         if source == 0 {
             return E_INVALID_PARAMETER;
         }
-        std::ptr::write_bytes(source as *mut u8, 0, 0x60);
+        std::ptr::write_bytes(::platform::guestspace::host(source as u64) as *mut u8, 0, 0x60);
         wr64(source + src::SYS, (FORM_DEFAULT as u64) << 32 | src::MAGIC as u64);
         wr64(source + src::START, text);
         wr64(source + src::END, if size != 0 { text + size as u64 } else { 0 });
@@ -759,7 +759,7 @@ sysv! {
                 wr64(p + ch::ORDER, c.order);
                 wr64(p + ch::FONT, c.font);
                 wr32(p + ch::CODE, c.code);
-                *((p + ch::SPAN) as *mut u8) = 1;
+                *(::platform::guestspace::host(((p + ch::SPAN)) as u64) as *mut u8) = 1;
             }
             s.add(Obj::Str(StrObj { chars: base, count: n as u32, terminate, form, render_last: 0 }))
         });
@@ -958,7 +958,7 @@ unsafe fn parse_utf8(source: u64, pos: u64, res: u64) -> i32 {
         let mut bytes = [0u8; 4];
         let mut n = 0;
         while n < avail {
-            bytes[n] = *((cur + n as u64) as *const u8);
+            bytes[n] = *(::platform::guestspace::host(((cur + n as u64)) as u64) as *const u8);
             if end == 0 && bytes[n] == 0 {
                 break;
             }
@@ -1017,7 +1017,7 @@ sysv! {
         }) else {
             return E_INVALID_STRING;
         };
-        std::ptr::write_bytes(w as *mut u8, 0, 0x100);
+        std::ptr::write_bytes(::platform::guestspace::host(w as u64) as *mut u8, 0, 0x100);
         wr32(w + wr::MAGIC, wr::MAGIC_VALUE);
         wr32(w + wr::MAGIC + 4, form);
         wr64(w + wr::STR, h);
@@ -1046,7 +1046,7 @@ sysv! {
         // baseline; the step keeps the glyph's own metrics.
         let (ax, ay) = (m.advance, 0.0);
         let step = w + wr::STEP;
-        std::ptr::write_bytes(step as *mut u8, 0, 0x48);
+        std::ptr::write_bytes(::platform::guestspace::host(step as u64) as *mut u8, 0, 0x48);
         wrf(step, px);
         wrf(step + 4, py);
         wrf(step + 8, ax);
@@ -1088,7 +1088,7 @@ sysv! {
 
     fn sceFontWritingRefersRenderStepCharacter(w: u64, letter: u64) -> u64 {
         if letter != 0 {
-            std::ptr::write_bytes(letter as *mut u8, 0, 0x40);
+            std::ptr::write_bytes(::platform::guestspace::host(letter as u64) as *mut u8, 0, 0x40);
         }
         if w == 0 || rd32(w + wr::MAGIC) != wr::MAGIC_VALUE {
             return 0;
@@ -1107,9 +1107,9 @@ sysv! {
             wr32(letter + 0x10, 1); // texts count
             wr32(letter + 0x14, 0); // text index in the letter
             wr32(letter + 0x18, 1); // glyphs count
-            *((letter + 0x20) as *mut u8) = 1; // base components
-            *((letter + 0x25) as *mut u8) = 1; // character texts
-            *((letter + 0x26) as *mut u8) = 1; // base texts
+            *(::platform::guestspace::host(((letter + 0x20)) as u64) as *mut u8) = 1; // base components
+            *(::platform::guestspace::host(((letter + 0x25)) as u64) as *mut u8) = 1; // character texts
+            *(::platform::guestspace::host(((letter + 0x26)) as u64) as *mut u8) = 1; // base texts
         }
         c
     }
@@ -1121,7 +1121,7 @@ sysv! {
         if rd32(w + wr::MAGIC) != wr::MAGIC_VALUE {
             return E_INVALID_WRITING;
         }
-        std::ptr::copy_nonoverlapping((w + wr::METRICS) as *const u8, out as *mut u8, 0x18);
+        std::ptr::copy_nonoverlapping(::platform::guestspace::host(((w + wr::METRICS)) as u64) as *const u8, ::platform::guestspace::host(out as u64) as *mut u8, 0x18);
         OK
     }
 }
@@ -1207,7 +1207,7 @@ sysv! {
             let o = l.orders[l.next];
             l.next += 1;
             let step = l.step;
-            std::ptr::write_bytes(step as *mut u8, 0, 0x30);
+            std::ptr::write_bytes(::platform::guestspace::host(step as u64) as *mut u8, 0, 0x30);
             let (x, y, ax, ay) = (pos, 0.0, o.advance, 0.0);
             wrf(step, x);
             wrf(step + 4, y);
@@ -1340,7 +1340,7 @@ mod tests {
                 wr32(res + 8, 0);
                 return 0;
             }
-            let b = *(cur as *const u8) as u32;
+            let b = *(::platform::guestspace::host(cur as u64) as *const u8) as u32;
             wr64(source + src::CURRENT, cur + 1);
             wr32(res + 8, b);
             if b == 0x0a {
@@ -1367,7 +1367,7 @@ mod tests {
             let text = b"Hi you\nok";
             let mut source = [0u64; 12];
             let sp = source.as_mut_ptr() as u64;
-            assert_eq!(sceFontTextSourceInit(sp, text.as_ptr() as u64, text.len() as u32, ascii_parser as *const () as u64, 0), OK);
+            assert_eq!(sceFontTextSourceInit(sp, text.as_ptr() as u64, text.len() as u32, ::platform::guestspace::host(ascii_parser as u64) as *const () as u64, 0), OK);
             assert_eq!(sceFontTextSourceSetWritingForm(sp, 0x11), OK);
             assert_eq!(sceFontTextSourceSetDefaultFont(sp, f), OK);
             let mut st = out();
