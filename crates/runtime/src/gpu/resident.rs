@@ -3716,6 +3716,27 @@ fn mark_words(m: &Mirror, w0: u64, w1: u64, flip: u32) {
     }
 }
 
+/// Bytes of the mirror's pages bound under [base, base + len), counting only whole placed ranges
+/// (0 when the range isn't in the mirror in one piece); for status lines, marks nothing.
+pub fn bound_bytes_in(base: u64, len: u64) -> u64 {
+    let Some(m) = MIRROR.get() else { return 0 };
+    if len == 0 || !placed_range(base, len) {
+        return 0;
+    }
+    let (Some(first), Some(last)) = (place_of(base), place_of(base + len - 1)) else { return 0 };
+    let (first, last) = (first / m.page, last / m.page);
+    let mut pages = 0u64;
+    let mut p = first;
+    while p <= last {
+        let w = (p / 64) as usize;
+        let (lo, hi) = (p % 64, if last / 64 == p / 64 { last % 64 } else { 63 });
+        let mask = (u64::MAX >> (63 - hi)) & (u64::MAX << lo);
+        pages += (m.backed[w].load(Ordering::Relaxed) & mask).count_ones() as u64;
+        p = (p / 64 + 1) * 64;
+    }
+    pages * m.page
+}
+
 pub fn backed_now(base: u64, len: u64) -> bool {
     let Some(m) = MIRROR.get() else { return false };
     if len == 0 || !placed_range(base, len) {
