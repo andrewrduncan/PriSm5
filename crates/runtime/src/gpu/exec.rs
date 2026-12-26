@@ -964,7 +964,7 @@ pub fn import_diag(guest: u64) -> String {
     )
 }
 /// Imports freed after remapping: [count, bytes].
-static SPANS_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static SPANS_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Per executor, SPAN_GEN when its oldest batch not yet submitted began
 /// (u64::MAX: none). Imports are looked up only while a batch records, so a
@@ -1554,6 +1554,8 @@ fn reap_dead_spans() {
         return;
     }
     for span in &free {
+        // (Nothing may lead into it now: GPUVM faults in freed imports, `DS_PT_FREE_CHECK`.)
+        super::pagetable::check_at_free(span.start, span.end, hal::buffer_address(span.buffer), span.end - span.start);
         hal::note_gpu_freed(span.buffer);
         let t = std::time::Instant::now();
         hal::free_buffer(span.buffer, span.mem);
