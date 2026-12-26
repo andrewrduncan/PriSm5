@@ -371,6 +371,17 @@ sysv! {
         crate::info!("scePadOpen user {user} type {kind} index {index} -> 1 (a controller {}; keyboard via window)", if crate::input::xinput_state().is_some() { "connected" } else { "not connected yet" });
         1
     }
+    /// Special controllers (wheels, sticks): none is connected.
+    fn scePadOpenExt(user: i32, kind: i32, index: i32, param: *const u8) -> i32 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::info!("scePadOpenExt user {user} type {kind} index {index}: no special controller connected");
+        }
+        0x80920007u32 as i32 // DEVICE_NOT_CONNECTED
+    }
+    fn scePadGetExtControllerInformation(h: i32, info: *mut u8) -> i32 {
+        0x80920003u32 as i32 // INVALID_HANDLE: OpenExt never gives one
+    }
     fn scePadReadState(h: i32, data: *mut PadData) -> i32 {
         if h != 1 || data.is_null() { return 0x80920003u32 as i32; }
         note_pad_buffer(data, "scePadReadState");
@@ -503,7 +514,7 @@ pub fn register(r: &mut Registry) {
         sceAudioOutInit, sceAudioOutOpen, sceAudioOutClose, sceAudioOutOutput, sceAudioOutSetVolume, sceAudioOutGetPortState,
     ]);
     reg!(r, "libScePad", [
-        scePadInit, scePadOpen, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
+        scePadInit, scePadOpen, scePadOpenExt, scePadGetExtControllerInformation, scePadClose, scePadReadState, scePadGetControllerInformation, scePadSetVibration,
         scePadRead, scePadGetHandle, scePadSetLightBar, scePadSetTriggerEffect, scePadGetTriggerEffectState, scePadSetMotionSensorState,
         scePadResetOrientation, scePadSetAngularVelocityDeadbandState, scePadSetTiltCorrectionState,
         scePadSetVibrationMode, scePadIsRemoteController, scePadDeviceClassGetExtendedInformation, scePadDeviceClassParseData, scePadResetLightBar,
