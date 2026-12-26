@@ -1483,3 +1483,95 @@ fn invariant_positions_are_compiled_as_such() {
     assert!(compile_options_for("struct main0_out\n{\n    float4 gl_Position [[position, invariant]];\n};").preserveInvariance());
     assert!(!compile_options_for("struct main0_out\n{\n    float4 gl_Position [[position]];\n};").preserveInvariance());
 }
+
+/// 64-bit unsigned maxima and minima on an image (a software rasterizer's visibility buffer: depth
+/// in the high dword, the triangle's id in the low one): 65536 lanes on four texels keep each
+/// texel's exact winner, and the program's plain loads and stores of the image move both dwords.
+/// Synthetic code, no title data.
+#[test]
+fn image_atomics_of_64_bits_are_whole() {
+    use rdna::translate::{self as tr, BindingKind as B};
+    if !super::super::texel_atomics64() {
+        eprintln!("skipped: no 64-bit texture atomics on this GPU (Apple8)");
+        return;
+    }
+    // (As the backend's start-up sets them on such a GPU.)
+    tr::set_image_int64_minmax(true);
+    tr::set_image_int64_atomics(true);
+    let op = |n: &str| rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+    let mimg = |n: &str, addr: u32, data: u32| [0x3C << 26 | op(n) << 18 | 3 << 8 | 1 << 3, addr | data << 8];
+    // Each lane's texel (v1, 0), its id (v4) and a depth that collides now and then (v5).
+    let race = |n: &str| {
+        let mut w: Vec<u32> = vec![
+            0x3602_0083, // v_and_b32 v1, 3, v0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E0C_0208, // v_mov_b32 v6, s8
+            0x340C_0C86, // v_lshlrev_b32 v6, 6, v6
+            0x4A08_0106, // v_add_nc_u32 v4, v6, v0
+            0xD569_0005, 0x0001_FF04, 0x9E37_79B1, // v_mul_lo_u32 v5, v4, 0x9E3779B1
+            0x2C0A_0A94, // v_lshrrev_b32 v5, 20, v5
+        ];
+        w.extend(mimg(n, 1, 4));
+        w.push(0xBF81_0000);
+        w
+    };
+    // Row 0 to row 1, in a program whose image is a 64-bit one (its maximum with 0 changes nothing).
+    let mut copy: Vec<u32> = vec![0x3602_0083, 0x7E04_0280, 0x7E06_0281, 0x7E08_0280, 0x7E0A_0280]; // v1 = v0 & 3; v2 = 0; v3 = 1; v4 = v5 = 0
+    copy.extend(mimg("image_atomic_umax", 1, 4));
+    copy.extend(mimg("image_load", 1, 8));
+    copy.push(0xBF8C_0000); // s_waitcnt 0
+    copy.push(0x7E04_0303); // v_mov_b32 v2, v3
+    copy.extend(mimg("image_store", 1, 8));
+    copy.push(0xBF81_0000);
+    let build = |w: &[u32]| {
+        let code = rdna::decode_program(w).unwrap();
+        let plan = rdna::analysis::analyze(&code, 8, 0);
+        let mut spec = lds_spec(0);
+        (spec.user_sgprs, spec.cs_rsrc2, spec.dump) = (8, 1 << 7, None);
+        spec.resources = plan.resources.iter().map(|_| tr::ResSpec::Image { dim: tr::ImageDim::D2, class: tr::NumClass::Uint, depth: false, order: 0 }).collect();
+        assert_eq!((tr::image_atomic64_res(&code, &plan, &spec), tr::atomic64_fallbacks(&code, &plan, &spec)), (1, [0; 3]));
+        let o = tr::translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        let kind = |k: &B| if matches!(k, B::StorageImage(_)) { DescKind::StorageImage } else { DescKind::StorageBuffer };
+        let bindings: Vec<BindingDesc> = o.bindings.iter().map(|b| BindingDesc { binding: b.binding, kind: kind(&b.kind), count: 1, stages: ShaderStages::COMPUTE }).collect();
+        let pc = [PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 }];
+        let push_constants: &[PushRange] = if o.sgpr_pc.is_some() { &pc } else { &[] };
+        let p = M::build_compute(&ComputeBuild { spirv: &o.spirv, bindings: &bindings, push_mode: true, push_constants, cache_key: None, program_hash: None, temporary: None }).unwrap();
+        (p, o)
+    };
+    let other = host(1 << 16);
+    {
+        let format = Format::R32G32_UINT;
+        for (name, start) in [("image_atomic_umax", 0u8), ("image_atomic_umin", 0xFF)] {
+            let img = image2d(format, 4, 2, 1, 1, ImageUsage::STORAGE);
+            let v = [crate::gpu::hal::image_binding(view(img, Format::R64_UINT, ViewUsage::Storage))];
+            let up = host(64);
+            bytes(&up).fill(start);
+            let rb = host(64);
+            let programs = [(build(&race(name)), 1024), (build(&copy), 1)];
+            one_shot(|c| {
+                M::copy_buffer_to_image(c, up.buffer, img, Layout::General, &[region(Aspects::COLOR, 4, 2, 1, 1)]);
+                for ((p, o), groups) in &programs {
+                    barrier(c);
+                    let bufs: Vec<(u32, DescKind, BufferRange)> = o.bindings.iter().filter(|b| !matches!(b.kind, B::StorageImage(_))).map(|b| (b.binding, DescKind::StorageBuffer, M::buffer_range(other.buffer, 0, other.size))).collect();
+                    let image = o.bindings.iter().find(|b| matches!(b.kind, B::StorageImage(_))).unwrap().binding;
+                    M::bind_pipeline(c, BindPoint::Compute, p.pipeline);
+                    M::push_bindings(c, BindPoint::Compute, p.layout, &bufs, &[(image, DescKind::StorageImage, &v)]);
+                    if o.sgpr_pc.is_some() {
+                        M::push_constants(c, p.layout, ShaderStages::COMPUTE, 0, &[0; 4]);
+                    }
+                    M::dispatch(c, *groups, 1, 1);
+                }
+                barrier(c);
+                M::copy_image_to_buffer(c, img, Layout::General, rb.buffer, &[region(Aspects::COLOR, 4, 2, 1, 1)]);
+            });
+            let got: Vec<u64> = u32s(&rb).chunks(2).map(|t| t[0] as u64 | (t[1] as u64) << 32).collect();
+            for x in 0..4u32 {
+                let all = (0..65536u32).filter(|i| i % 4 == x).map(|i| i as u64 | ((i.wrapping_mul(0x9E37_79B1) >> 20) as u64) << 32);
+                let want = if name == "image_atomic_umax" { all.max() } else { all.min() }.unwrap();
+                assert_eq!(got[x as usize], want, "{format:?} {name}: texel {x}");
+                assert_eq!(got[4 + x as usize], want, "{format:?} {name}: texel {x} loaded and stored");
+            }
+        }
+    }
+}

@@ -623,6 +623,39 @@ pub fn msl_variant(words: &[u32]) -> u32 {
     (if mesh { 32 } else { 0 }) | (if inline_precise() { 2 } else { 0 }) | (if pin_cross_lane_on() && has_cross_lane_ops(words) { 8 } else { 0 }) | 16
 }
 
+/// The 64-bit texel writes that stand for an atomic minimum or maximum
+/// (`rdna::translate::TEXEL_MAX64`) made that: `t.write(ulong4(v, MARK, 0ul, 0ul), c)` becomes
+/// `t.atomic_max(c, v)`.
+fn texel_atomics64(mut s: String) -> Result<String, String> {
+    const WRITE: &str = ".write(ulong4(";
+    let mut made = false;
+    for (mark, op) in [(rdna::translate::TEXEL_MIN64, "atomic_min"), (rdna::translate::TEXEL_MAX64, "atomic_max")] {
+        let mark = format!(", {mark}ul, 0ul, 0ul), ");
+        while let Some(m) = s.find(&mark) {
+            let w = s[..m].rfind(WRITE).ok_or("msl: a 64-bit texel atomic's write not found")?;
+            let at = m + mark.len();
+            let mut depth = 1;
+            let end = s[at..]
+                .find(|c| {
+                    depth += (c == '(') as i32 - (c == ')') as i32;
+                    depth == 0
+                })
+                .ok_or("msl: a 64-bit texel atomic's coordinates not found")?;
+            let new = format!(".{op}({}, {}", &s[at..at + end], &s[w + WRITE.len()..m]);
+            s.replace_range(w..at + end, &new);
+            made = true;
+        }
+        if s.contains(mark.trim_start_matches(", ").split(',').next().unwrap()) {
+            return Err("msl: a 64-bit texel atomic left as a write".into());
+        }
+    }
+    // (Only written, as SPIRV-Cross saw it: atomics need both.)
+    if made {
+        s = s.replace("<ulong, access::write>", "<ulong, access::read_write>");
+    }
+    Ok(s)
+}
+
 /// SPIR-V's `OpMemoryBarrier` (the translator's memory-only barriers: LDS ordering in divergent
 /// code).
 const OP_MEMORY_BARRIER: u32 = 225;
@@ -814,6 +847,7 @@ pub fn to_msl_with(words: &[u32], dispatch_base: bool) -> Result<Msl, String> {
     // plain multiply, which nothing contracts (the helpers are out of line, or under
     // `fp contract(off)`).
     let mut source = c.compile(&o).map_err(err)?.to_string().replace("return fma(l, r, T(0));", "return l * r;");
+    source = texel_atomics64(source)?;
     if inline_precise() {
         // SPIRV-Cross's helpers for NoContraction (spvFMul: fma(l, r, 0); spvFAdd: fma(1, l, r))
         // are `[[clang::optnone]]`, which also keeps them out of line: a call per float multiply

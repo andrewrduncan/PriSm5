@@ -680,7 +680,7 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
 
 fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     // (Translations made with 64-bit image atomics on, a device setting: kept apart.)
-    let wide = if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
+    let wide = if rdna::translate::image_int64_minmax() { "-i64m" } else if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
     // (And those made with Float64 on.)
     let f64s = if rdna::translate::float64() { "-f64" } else { "" };
     // (And with 64-bit buffer atomics on.)

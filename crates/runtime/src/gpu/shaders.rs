@@ -8190,9 +8190,9 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let mut out = out;
     let spirv_words = out.spirv.len();
     let packed = pack_spirv(&mut out);
-    let atomic64_res = rdna::translate::image_atomic64_res(insts, plan);
+    let atomic64_res = rdna::translate::image_atomic64_res(insts, plan, &key_spec);
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);
-    let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts);
+    let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts, plan, &key_spec);
     if atomic64_fallbacks != [0; 3] {
         note_atomic64_program(program_hash, atomic64_fallbacks);
     }
