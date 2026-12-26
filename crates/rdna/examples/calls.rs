@@ -53,7 +53,7 @@ fn main() {
                 .filter_map(|l| {
                     let t: Vec<_> = l.split_whitespace().collect();
                     let from = t.iter().position(|w| *w == "s1")?;
-                    Spec::from_words(&t[from..t.len() - 1].join(" ")).ok()
+                    Spec::from_words(&t[from..t.len() - 1].join(" "))
                 })
                 .collect();
             let Some(spec) = specs.first() else {
