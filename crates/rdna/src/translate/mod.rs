@@ -70,6 +70,7 @@ pub use alu::{native_f16, native_float, native_float_session, set_native_f16, se
 pub mod gs;
 pub mod mesh;
 mod mem;
+pub mod tess;
 pub mod native;
 pub(crate) mod relative;
 #[cfg(test)]
@@ -730,6 +731,16 @@ pub struct Spec {
     /// [`mesh::NGG_THREADS`] threads with its LDS in workgroup memory (`cs_rsrc2`'s LDS size,
     /// [`mesh::ngg_rsrc2`]).
     pub ngg_mesh: bool,
+    /// Vertex stage: the byte offset from the program's start of the back half of a fused pair
+    /// (sceAgcFuseShaderHalves: an export stage's front half and a geometry back half, its own
+    /// code linked in at that offset); 0 none. The front half ends with `s_setpc_b64 s[6:7]`, the
+    /// address the hardware gives merged stages (a text program), so s[6:7] start as the
+    /// back half's address.
+    pub fused_back: u32,
+    /// A pass of a tessellated draw ([`tess::Tess`] packed; 0: none): the merged LS-HS program
+    /// as a compute stage or the domain program as a vertex stage, with the console's input
+    /// registers for them.
+    pub tess: u64,
 }
 
 /// `Spec::pos_xform`: clip-space z from -w to w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear) moved
@@ -760,6 +771,20 @@ pub fn clip_bits(vs_out_cntl: u32) -> u32 {
         0 => 0,
         used => (used | vs_out_cntl & 0xE0_0000) << 8,
     }
+}
+
+/// `Spec::pos_xform`: the vertices choose their render target layer (PA_CL_VS_OUT_CNTL
+/// USE_VTX_RENDER_TARGET_INDX, bit 18, with the miscellaneous vector exported, bit 21). Set for a
+/// fused geometry stage alone (`Spec::fused_back`): its mesh stage writes each primitive's layer.
+pub const POS_LAYER: u32 = 1 << 26;
+
+/// `Spec::ps_input_addr` beside the register's bits: the ancillary input (bit 13) carries the layer
+/// drawn into (0 without the mark, as before 2026-12-22: no draw had chosen one).
+pub const PS_LAYER: u32 = 1 << 31;
+
+/// [`POS_LAYER`] and the vector it lies in, as PA_CL_VS_OUT_CNTL has them (0: no layer chosen).
+pub fn layer_bits(vs_out_cntl: u32) -> u32 {
+    if vs_out_cntl >> 18 & 1 != 0 && vs_out_cntl >> 21 & 1 != 0 { POS_LAYER | 1 << 29 } else { 0 }
 }
 
 /// [`clip_bits`] with the distances that cull made distances that clip, for devices that have
@@ -1435,6 +1460,14 @@ impl Spec {
         }
         if self.ngg_mesh {
             0x4E47_474Du32.hash(state);
+        }
+        if self.fused_back != 0 {
+            0x4655_5342u32.hash(state);
+            self.fused_back.hash(state);
+        }
+        if self.tess != 0 {
+            0x5445_5353u32.hash(state);
+            self.tess.hash(state);
         }
         if let Some(o) = self.sgpr_pc {
             0x5350_4330u32.hash(state);
@@ -2266,6 +2299,19 @@ pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
     learn_slot(learn).map_or(0, |k| (IMAGE_TABLE_LEN + 1) * layout(plan).all()[3 + k])
 }
 
+/// Where a tessellation pass's parameters start in its data when they are appended to it
+/// (`tess::Tess::appended`): after the scalar-load data and the learned tables' words. The data
+/// holds `Tess::params` more words then.
+pub fn tess_params_at(plan: &Plan, learn: Learn) -> u32 {
+    sgpr_data_dwords(plan) + learn_dwords(plan, learn)
+}
+
+/// The words a stage's data holds beyond `tess_params_at`: the appended parameters of a
+/// tessellation pass (`Spec::tess`), else none.
+pub fn tess_appended_dwords(spec: &Spec) -> u32 {
+    tess::Tess::unpack(spec.tess).filter(|t| t.appended).map_or(0, |t| t.params())
+}
+
 pub(crate) struct Types {
     pub bool_: Word,
     pub u32: Word,
@@ -2367,6 +2413,8 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     /// The clip and the cull distances (`clip_bits`), arrays of those in use.
     pub out_clip: [Option<Word>; 2],
+    /// The layer the vertex chooses ([`POS_LAYER`]).
+    pub out_layer: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
     /// `Output::guest_reads`: decided from the code before translation ([`guest_access`]).
@@ -5180,6 +5228,8 @@ impl Spec {
             outlier: None,
             pos_xform: 0,
             ngg_mesh: false,
+            fused_back: 0,
+            tess: 0,
         }
     }
 }
@@ -5249,7 +5299,9 @@ fn translate_as_set(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // stay within subgroups of 32 is made again asking for them, as a compute program's,
         // review C34. GTA VI's face programs read lanes 31 and 63 of a wave of vertices: one
         // eyelid, half a mouth moved.)
-        let sg64 = std::mem::take(&mut s.wave_sg64);
+        // (A fused pair keeps it: its geometry half counts its output with ballots, right only in
+        // real waves, `masked_waves`.)
+        let sg64 = if s.fused_back != 0 { false } else { std::mem::take(&mut s.wave_sg64) };
         let mut out = translate(code, plan, &s)?;
         let wrapped = out.warnings.iter().any(|w| w.contains("within the 32-lane subgroup"));
         // (Subgroups of 64, each lane for itself: `FORCE_WAVE_SG` 2.)
@@ -5413,8 +5465,8 @@ fn uses_pushed_bases(tr: &T) -> bool {
 }
 
 /// Declares the program's one push-constant block (an entry point may use one): a u32 at byte
-/// `word` when given; with pushed bases, a mesh stage's four draw words at
-/// [`mesh::NGG_PUSH_OFFSET`] (members 0-3, read by `mesh::ngg_to_mesh`, which keeps this block)
+/// `word` when given; with pushed bases, a mesh stage's words at
+/// [`mesh::NGG_PUSH_OFFSET`] (members 0-5, read by `mesh::ngg_to_mesh`, which keeps this block)
 /// and the block's address at [`BASE_PUSH_OFFSET`], loaded into `tr.base`. Returns the
 /// u32's value. Call in the entry block.
 fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
@@ -5430,7 +5482,7 @@ fn push_block(tr: &mut T, word: Option<u32>) -> R<Option<Word>> {
         members.push((u32t, w));
     }
     if ngg {
-        members.extend((0..4).map(|k| (u32t, mesh::NGG_PUSH_OFFSET + 4 * k)));
+        members.extend((0..mesh::NGG_PUSH_BYTES / 4).map(|k| (u32t, mesh::NGG_PUSH_OFFSET + 4 * k)));
     }
     let first_base = members.len() as u32;
     if bases {
@@ -5491,7 +5543,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     b.capability(Capability::ImageCubeArray);
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
-    let guest_access = guest_access(code, plan);
+    // (A hull pass reads its indexed draw's index buffer through the guest page table:
+    // `tess_hs_inputs`; a domain pass its patches' factors: `tess_ds_inputs`.)
+    let tess_reads = tess::Tess::unpack(spec.tess).is_some_and(|t| if t.mode == tess::MODE_HS { matches!(t.index_size, 2 | 4) } else { t.cull });
+    let guest_access = guest_access(code, plan) || tess_reads;
     let physical = spec.addresses || spec.gpu_res != 0 || guest_access;
     if physical {
         b.capability(Capability::PhysicalStorageBufferAddresses);
@@ -5556,7 +5611,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let sg = ranked.unwrap_or(sg);
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
     // A single wave in subgroups of 64 whose cross-lane operations they cover: no lockstep.
-    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
+    let wave_plan = if lockstep && (one_wave || native_waves()) && spec.wave_sg64 && !spec.partial && !(spec.ngg_mesh && spec.fused_back != 0) { wave_subgroup_plan(spec, code, structured, &sg.ballots).ok() } else { None };
     let lockstep = lockstep && wave_plan.is_none();
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
@@ -5567,8 +5622,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let needs_masks = || crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots) || crate::wavemask::lane_arith_exec(code) || crate::wavemask::lane_patterns(code, spec.wave64);
     // A workgroup of several waves that needs whole masks: each wave one subgroup (of 64 lanes
     // for a wave64, of the 32 every compute program has for a wave32).
-    // (A mesh stage's program opens by turning on its lanes: no mask read.)
-    let masked_waves = spec.stage == Stage::Compute && !spec.ngg_mesh && !one_wave && !exact_waves && needs_masks();
+    // (A mesh stage's program opens by turning on its lanes: no mask read. One that reads masks
+    // as values, a geometry half counting its output with ballots (a text program), runs in real
+    // waves where its subgroups are its waves of 64, `Spec::wave_sg64`.)
+    let masked_waves = spec.stage == Stage::Compute && (!spec.ngg_mesh || spec.wave_sg64 && spec.fused_back != 0) && !one_wave && !exact_waves && needs_masks();
     let masked_waves_why = if masked_waves { real_waves_refusal(spec, code, structured, one_wave) } else { None };
     // Without subgroups of 64: each wave a pair of subgroups of 32, where it can be.
     let (pair, pair_why) = match masked_waves_why {
@@ -5653,6 +5710,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         ngg: None,
         out_pos: None,
         out_clip: [None; 2],
+        out_layer: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
         guest_access,
@@ -5826,7 +5884,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan) + learn_dwords(plan, spec.learn);
+    let sgpr_dwords = tess_params_at(plan, spec.learn) + tess_appended_dwords(spec);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -6304,6 +6362,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
+    if spec.fused_back != 0 {
+        let (lo, hi) = pc_address(&mut tr, spec.fused_back)?;
+        tr.set_sreg(6, lo)?;
+        tr.set_sreg(7, hi)?;
+    }
     if spec.addresses || spec.gpu_res != 0 {
         mem::preload_addresses(&mut tr)?;
     } else if spec.bvh_hw && tr.guest_access && !spec.pt_linear && !tr.fresh_header && tr.base.is_none() {
@@ -6385,7 +6448,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     let starts = block_starts(code);
     if has_pc_ops(code) {
         // Jumps to addresses in SGPRs: only the dispatcher follows them.
-        tr.warn("dispatcher translation (calls or computed jumps)".into());
+        let ops: Vec<String> = code.iter().filter(|i| crate::pcflow::is_pc_op(i)).take(4).map(|i| format!("{:#x}: {}", i.pc, crate::disasm(i))).collect();
+        tr.warn(format!("dispatcher translation (calls or computed jumps: {})", ops.join(", ")));
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
         tr.page_runs = mem::page_runs(code.iter(), &|i| mem::run_load(&tr, i));
@@ -9237,6 +9301,8 @@ impl Spec {
             outlier,
             pos_xform,
             ngg_mesh,
+            fused_back,
+            tess,
         } = self;
         let flags = [
             *wave64,
@@ -9358,8 +9424,14 @@ impl Spec {
         if *ngg_mesh {
             w.push("n".into());
         }
+        if *tess != 0 {
+            w.push(format!("T{tess:x}"));
+        }
         if *tr_set != 0 {
             w.push(format!("t{tr_set}"));
+        }
+        if *fused_back != 0 {
+            w.push(format!("h{fused_back:x}"));
         }
         w.join(" ")
     }
@@ -9505,11 +9577,15 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>.)
-        let (mut pos_xform, mut ngg_mesh, mut tr_set) = (0, false, 0);
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, h<fused_back, hex>, T<tess, hex>.)
+        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut fused_back, mut tess) = (0, false, 0, 0, 0);
         for x in t {
-            if let Some(v) = x.strip_prefix('x') {
+            if let Some(v) = x.strip_prefix('T') {
+                tess = u64::from_str_radix(v, 16).ok()?;
+            } else if let Some(v) = x.strip_prefix('x') {
                 pos_xform = v.parse().ok()?;
+            } else if let Some(v) = x.strip_prefix('h') {
+                fused_back = u32::from_str_radix(v, 16).ok()?;
             } else if let Some(v) = x.strip_prefix('t') {
                 tr_set = v.parse().ok()?;
             } else if x == "n" {
@@ -9582,6 +9658,8 @@ impl Spec {
             outlier,
             pos_xform,
             ngg_mesh,
+            fused_back,
+            tess,
         })
     }
 }
@@ -12047,7 +12125,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A mesh stage with pushed bases keeps one push block, the draw's words at 16-31 and the
+    /// A mesh stage with pushed bases keeps one push block, its words at 8-31 and the
     /// block's address at 32-39, and stays valid.
     #[test]
     fn a_mesh_stage_takes_its_draw_words_and_the_bases_from_one_block() {
@@ -12063,7 +12141,7 @@ pub(crate) mod tests {
         let out = with_base_push(Some(BasePush { long_from_header: false }), || translate(&code, &plan, &spec)).unwrap();
         spirv_val(&out.spirv).unwrap();
         let n = mesh::NGG_PUSH_OFFSET;
-        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, BASE_PUSH_OFFSET]]);
+        assert_eq!(push_offsets(&out.spirv), [vec![n, n + 4, n + 8, n + 12, n + 16, n + 20, BASE_PUSH_OFFSET]]);
     }
 
     /// A primitive shader that makes its own primitive becomes a valid mesh stage, which takes the
@@ -12083,6 +12161,208 @@ pub(crate) mod tests {
         spec.ngg_mesh = true;
         let out = translate(&code, &plan, &spec).unwrap();
         spirv_val(&out.spirv).unwrap();
+    }
+
+    /// A fused pair (sceAgcFuseShaderHalves): the front half jumps to the back half's address in
+    /// s[6:7] (a text program). With the back half linked at its offset
+    /// (`pcflow::link_decoded`) and `Spec::fused_back`, the dispatcher has a case for it and the
+    /// program makes its own primitives: a valid mesh stage.
+    #[test]
+    fn fused_halves_jump_into_the_back_half() {
+        // Front: s_setpc_b64 s[6:7]; s_endpgm. Back (at +0x100): s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm.
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        assert_eq!(front[0].name(), Some("s_setpc_b64"));
+        assert_eq!(front[0].ssrc0(), 6);
+        assert!(!mesh::makes_primitives(&front));
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        assert_eq!(code[2].pc, 0x100);
+        assert!(mesh::makes_primitives(&code));
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.fused_back = 0x100;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(out.warnings.iter().all(|w| !w.contains("outside the dispatcher")), "{:?}", out.warnings);
+        // OpSwitch (251) with a case for the back half.
+        let mut k = 5;
+        let mut case = false;
+        while k < out.spirv.len() {
+            let (n, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+            if op == 251 {
+                case |= out.spirv[k + 3..k + n].chunks(2).any(|c| c[0] == 0x100);
+            }
+            k += n.max(1);
+        }
+        assert!(case, "no dispatcher case for the back half");
+        // The spec keeps the offset through its words.
+        let w = spec.to_words();
+        assert_eq!(Spec::from_words(&w).unwrap().fused_back, 0x100, "{w}");
+    }
+
+    /// A fused pair whose geometry stage chooses the layer (a colour table drawn slice by slice): the mesh stage
+    /// writes it, one per primitive, and only where PA_CL_VS_OUT_CNTL says that it is one.
+    #[test]
+    fn a_geometry_stage_chooses_the_layer() {
+        let front = crate::decode_program(&[0xBE80_2006, 0xBF81_0000]).unwrap();
+        // s_mov_b32 m0, 0x1003; s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3;
+        // exp pos1 off, off, v8, off done; s_endpgm
+        let back = crate::decode_program(&[0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0, 0xF80000CF, 0x0302_0100, 0xF80008D4, 0x0008_0000, 0xBF810000]).unwrap();
+        let code = crate::pcflow::link_decoded(&front, &[(0x100, &back[..])]).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        // Members decorated as the built-in Layer (9), with PerPrimitiveEXT (5271) beside it.
+        let layers = |cntl: u32| {
+            let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.user_base = 8;
+            spec.ngg_mesh = true;
+            spec.fused_back = 0x100;
+            spec.pos_xform = layer_bits(cntl);
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut layer, mut per_prim) = (5, 0, 0);
+            while k < out.spirv.len() {
+                let (n, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+                let w = &out.spirv[k..k + n];
+                layer += (op == 72 && w[3] == 11 && w[4] == 9) as u32;
+                per_prim += (op == 72 && w[2] == 1 && w[3] == 5271) as u32;
+                k += n;
+            }
+            (layer, per_prim)
+        };
+        assert_eq!(layers(1 << 18 | 1 << 21), (1, 1));
+        assert_eq!(layers(1 << 18), (0, 0), "chosen but not exported");
+        assert_eq!(layers(1 << 21 | 1 << 16), (0, 0), "a point size");
+    }
+
+    /// The ancillary input carries the layer where it is marked, and only there.
+    #[test]
+    fn a_pixel_stage_reads_its_layer() {
+        // v_lshrrev_b32 v0, 16, v2; exp mrt0 v0, v0, v0, v0 done vm; s_endpgm (v0, v1: i, j)
+        let code = crate::decode_program(&[0x2C00_0490, 0xF800_180F, 0, 0xBF81_0000]).unwrap();
+        assert_eq!(code[0].name(), Some("v_lshrrev_b32"));
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let has_layer = |addr: u32| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Fragment;
+            spec.ps_input_addr = addr;
+            spec.mrt[0] = MrtSpec { export_format: 4, ..Default::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut n) = (5, 0);
+            while k < out.spirv.len() {
+                let (len, op) = ((out.spirv[k] >> 16) as usize, out.spirv[k] & 0xFFFF);
+                n += (op == 71 && out.spirv[k + 2] == 11 && out.spirv[k + 3] == 9) as u32;
+                k += len;
+            }
+            n
+        };
+        assert_eq!((has_layer(0x2020 | PS_LAYER), has_layer(0x2020), has_layer(0x20 | PS_LAYER)), (1, 0, 0));
+    }
+
+    /// The passes of a tessellated draw: the hull pass reads the draw's indices, the domain pass
+    /// its patches' outer factors where it leaves out the discarded ones, four comparisons with
+    /// zero for a quad and three for a triangle. A stage whose user SGPRs fill the window (30 for a
+    /// hull stage, 32 for a domain stage) takes its parameters appended to its data, the same.
+    #[test]
+    fn tessellation_passes_translate() {
+        use tess::{Tess, DOMAIN_QUAD, DOMAIN_TRI, MODE_DS, MODE_HS};
+        let base = Tess { ppt: 4, in_cp: 4, out_cp: 1, domain: DOMAIN_QUAD, slot_log2: 15, tf_bytes: 24, param_sgpr: 12, ..Default::default() };
+        let run = |words: &[u32], stage: Stage, t: Tess| {
+            let code = crate::decode_program(words).unwrap();
+            // (Appended parameters: the stage's own user SGPRs only, here all of them.)
+            let users = if t.appended { if stage == Stage::Vertex { 32 } else { 30 } } else { (t.param_sgpr - 8 + t.params()) as u16 };
+            let plan = crate::analysis::analyze(&code, users, 8);
+            let mut spec = cs_spec([if stage == Stage::Vertex { 1 } else { t.threads(64) }, 1, 1]);
+            spec.stage = stage;
+            spec.wave64 = true;
+            spec.user_sgprs = users;
+            spec.user_base = 8;
+            spec.tess = t.pack();
+            let out = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&out.spirv).unwrap();
+            let (mut k, mut above_zero) = (5, 0);
+            while k < out.spirv.len() {
+                // OpFOrdGreaterThan
+                above_zero += (out.spirv[k] & 0xFFFF == 186) as u32;
+                k += (out.spirv[k] >> 16) as usize;
+            }
+            above_zero
+        };
+        // exp pos0 v5, v6, v5, v6 done; s_endpgm
+        let domain = [0xF800_08CF, 0x0605_0605, 0xBF81_0000];
+        let ds = Tess { mode: MODE_DS, ..base };
+        assert_eq!(run(&domain, Stage::Vertex, ds), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, ..ds }), 4);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, domain: DOMAIN_TRI, tf_bytes: 16, ..ds }), 3);
+        for index_size in [0, 2, 4] {
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, ..base });
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, instanced: true, ..base });
+        }
+        // Several instances: the factors read stay the same.
+        assert_eq!(run(&domain, Stage::Vertex, Tess { instanced: true, ..ds }), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds }), 4);
+        // A grid of cells at the hull stage's factors.
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, level: 9, ..ds }), 4);
+        // User SGPRs filling the window: the parameters appended to the data.
+        let full = Tess { appended: true, param_sgpr: 0, ..base };
+        let ds_full = Tess { mode: MODE_DS, ..full };
+        assert_eq!(run(&domain, Stage::Vertex, ds_full), 0);
+        assert_eq!(run(&domain, Stage::Vertex, Tess { cull: true, instanced: true, ..ds_full }), 4);
+        for index_size in [0, 2, 4] {
+            run(&[0xBF81_0000], Stage::Compute, Tess { mode: MODE_HS, index_size, instanced: true, ..full });
+        }
+        let t = Tess { mode: MODE_HS, instanced: true, ..full };
+        assert_eq!(Tess::unpack(t.pack()), Some(t));
+        assert_eq!(t.per_instance_param(), Some(tess::HS_PARAMS));
+    }
+
+    #[test]
+    fn mesh_input_primitives() {
+        use mesh::ngg_prims;
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|n| ngg_prims(n, 3, true)), [0, 0, 0, 1, 2, 3]);
+        assert_eq!([0, 2, 3, 5, 6].map(|n| ngg_prims(n, 3, false)), [0, 0, 1, 1, 2]);
+        assert_eq!((ngg_prims(7, 1, false), ngg_prims(7, 2, false)), (7, 3));
+    }
+
+    /// A fused pair's mesh stage whose program counts lanes with a ballot (a geometry half sizing its output,
+    /// a text program) runs in real waves where its subgroups are waves of 64 (`Spec::wave_sg64`): the
+    /// translation asks for them, so the count is the wave's and not 1 per thread.
+    #[test]
+    fn a_mesh_stage_counting_lanes_runs_in_real_waves() {
+        // v_cmp_lg_u32 vcc, 0, v0; s_bcnt1_i32_b64 s4, vcc; s_mov_b32 m0, 0x1003;
+        // s_sendmsg(GS_ALLOC_REQ); exp prim v0 done; exp pos0 v0-v3 done; s_endpgm
+        let words = [0x7D8A_0080, 0xBE84_106A, 0xBEFC03FF, 0x0000_1003, 0xBF900009, 0xF8000941, 0x0000_0000, 0xF80008CF, 0x0302_0100, 0xBF810000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(&names[..2], ["v_cmp_lg_u32", "s_bcnt1_i32_b64"], "{names:?}");
+        let plan = crate::analysis::analyze(&code, 8, 8);
+        let mut spec = cs_spec([mesh::NGG_THREADS, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.user_sgprs = 8;
+        spec.user_base = 8;
+        spec.ngg_mesh = true;
+        spec.wave64 = true;
+        spec.fused_back = 0x100;
+        spec.wave_sg64 = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        spirv_val(&out.spirv).unwrap();
+        assert!(asks_wave_subgroups(&out.spirv), "real waves: subgroups of 64 asked for");
+        // Without subgroups of 64: as before.
+        spec.wave_sg64 = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!asks_wave_subgroups(&out.spirv));
+        // A mesh stage that is no joined pair keeps its mode where subgroups of 64 are given.
+        spec.wave_sg64 = true;
+        spec.fused_back = 0;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(!asks_wave_subgroups(&out.spirv));
     }
 
     /// GLOBAL with a 64-bit VGPR address (SADDR off) and an s_load from an address only known when
