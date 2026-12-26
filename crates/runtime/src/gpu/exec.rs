@@ -7611,6 +7611,25 @@ fn barrier_queue() -> Option<&'static str> {
     Q.get_or_init(|| std::env::var("DS_BARRIER_QUEUE").ok().filter(|v| !v.is_empty())).as_deref()
 }
 
+/// `DS_QUEUE_SERIAL=1` (diagnosis): every submission of an immediate executor waits until every
+/// batch handed over before it, by any queue, has completed, and holds `QUEUE_SERIAL` from that
+/// wait to its own hand-over, so no two queues' batches run at once and they run in hand-over
+/// order. Each wait ends after 2 s (counted in `QUEUE_SERIAL_N[1]`): a batch waiting on the GPU
+/// for work not yet handed over cannot deadlock it.
+fn queue_serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_QUEUE_SERIAL").ok().as_deref() == Some("1");
+        if on {
+            crate::info!("gpu: DS_QUEUE_SERIAL=1: every submission waits for all earlier batches of every queue");
+        }
+        on
+    })
+}
+static QUEUE_SERIAL: Mutex<()> = Mutex::new(());
+/// `DS_QUEUE_SERIAL`: [waits, waits ended by the 2 s limit].
+static QUEUE_SERIAL_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// `DS_UNORDERED_DIAG`: the graphics queue's parallel workers' dispatches by program.
 static WORKER_PROGS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
@@ -21861,6 +21880,20 @@ impl Exec {
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             st.restart();
         }
+        let _serial = (queue_serial() && !self.deferred && !self.par_worker).then(|| {
+            let g = QUEUE_SERIAL.lock();
+            let n = QUEUE_SERIAL_N[0].fetch_add(1, Ordering::Relaxed);
+            if !wait_done_for(next_seq().saturating_sub(1), std::time::Duration::from_secs(2)) {
+                let t = QUEUE_SERIAL_N[1].fetch_add(1, Ordering::Relaxed);
+                if t < 20 {
+                    crate::warn!("gpu[{}]: DS_QUEUE_SERIAL: earlier batches not done after 2 s (done {}, next {}); submitted anyway", self.name, done_seq(), next_seq());
+                }
+            }
+            if n % 20000 == 0 {
+                crate::info!("gpu: DS_QUEUE_SERIAL: {} waits, {} ended by the limit", n + 1, QUEUE_SERIAL_N[1].load(Ordering::Relaxed));
+            }
+            g
+        });
         self.end_rendering();
         st.mark(1);
         st.mark(2);
