@@ -5747,7 +5747,7 @@ mod ps_interlock_tests {
 /// data of its image stores (debugging). An optional fourth field `:<n>`
 /// starts probing in the n-th frame (0-based) that uses the shader, e.g. to
 /// keep a reference frame intact.
-pub(crate) fn probe_for(addr: u64) -> Option<(u32, u32)> {
+pub(crate) fn probe_for(addr: u64) -> Option<[(u32, u32); 3]> {
     static USES: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((u64::MAX, 0));
     // Every stage preparation asks: the shared lock only while a probe is
     // set (it was ~1% of the recording threads' busy samples).
@@ -5760,7 +5760,7 @@ pub(crate) fn probe_for(addr: u64) -> Option<(u32, u32)> {
         return None;
     }
     let p = *PROBE.lock().get_or_insert_with(|| std::env::var("DS_PROBE").ok().and_then(|v| parse_probe(&v)));
-    let (a, pc, vg, from) = p?;
+    let (a, rgb, from) = p?;
     if a != addr {
         return None;
     }
@@ -5769,47 +5769,75 @@ pub(crate) fn probe_for(addr: u64) -> Option<(u32, u32)> {
     if u.0 != flip {
         *u = (flip, u.1 + 1);
     }
-    (u.1 > from).then_some((pc, vg))
+    (u.1 > from).then_some(rgb)
 }
 
 /// Probe setting (see `probe_for`): None until read from `DS_PROBE`.
-static PROBE: parking_lot::Mutex<Option<Option<(u64, u32, u32, u32)>>> = parking_lot::Mutex::new(None);
+static PROBE: parking_lot::Mutex<Option<Option<(u64, [(u32, u32); 3], u32)>>> = parking_lot::Mutex::new(None);
 /// A probe is set (PROBE holds one); `DS_PROBE` read once.
 static PROBE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROBE_FROM_ENV: std::sync::Once = std::sync::Once::new();
 
-/// `<shader>:<pc>:<register>[:<n>]`; the register is `v<k>` (or `<k>`) or
-/// `s<k>`, with a suffix `u` / `i` to show an unsigned / signed integer as
-/// a float.
-fn parse_probe(v: &str) -> Option<(u64, u32, u32, u32)> {
+/// `<shader>:<pc>:<register>[,<register>[,<register>]][:<n>]`; the register is `v<k>` (or
+/// `<k>`) or `s<k>`, with a suffix `u` / `i` to show an unsigned / signed integer as a float,
+/// and `@<pc>` to take it after another instruction. Three registers: red, green and blue of
+/// the colour; one: grey.
+fn parse_probe(v: &str) -> Option<(u64, [(u32, u32); 3], u32)> {
     use rdna::translate::{PROBE_SGPR, PROBE_SINT, PROBE_UINT};
     let mut it = v.split(':');
     let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
     let pc = u32::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
-    let r = it.next()?.trim();
-    let (r, conv) = match r.strip_suffix('u') {
-        Some(x) => (x, PROBE_UINT),
-        None => match r.strip_suffix('i') {
-            Some(x) => (x, PROBE_SINT),
-            None => (r, 0),
-        },
+    let reg = |r: &str| -> Option<u32> {
+        let (r, conv) = match r.strip_suffix('u') {
+            Some(x) => (x, PROBE_UINT),
+            None => match r.strip_suffix('i') {
+                Some(x) => (x, PROBE_SINT),
+                None => (r, 0),
+            },
+        };
+        let (r, file) = match r.strip_prefix('s') {
+            Some(x) => (x, PROBE_SGPR),
+            None => (r.strip_prefix('v').unwrap_or(r), 0),
+        };
+        let n: u32 = r.parse().ok()?;
+        (n < if file != 0 { 128 } else { 256 }).then_some(n | file | conv)
     };
-    let (r, file) = match r.strip_prefix('s') {
-        Some(x) => (x, PROBE_SGPR),
-        None => (r.strip_prefix('v').unwrap_or(r), 0),
-    };
-    let n: u32 = r.parse().ok()?;
-    if n >= if file != 0 { 128 } else { 256 } {
+    // (Up to three registers, red, green and blue, each after its own pc with `@<pc>`.)
+    let mut chans = Vec::new();
+    for r in it.next()?.split(',') {
+        let (r, at) = match r.trim().split_once('@') {
+            Some((r, p)) => (r, u32::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok()?),
+            None => (r.trim(), pc),
+        };
+        chans.push((at, reg(r)?));
+    }
+    if chans.is_empty() || chans.len() > 3 {
         return None;
     }
-    let vg = n | file | conv;
+    let first = chans[0];
+    let rgb = [first, chans.get(1).copied().unwrap_or(first), chans.get(2).copied().unwrap_or(first)];
     let from = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-    Some((a, pc, vg, from))
+    Some((a, rgb, from))
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use rdna::translate::{PROBE_SGPR, PROBE_UINT};
+
+    /// A probe names one register (grey) or three (red, green, blue), each after its own pc.
+    #[test]
+    fn a_probe_takes_one_register_or_three_each_after_its_pc() {
+        assert_eq!(super::parse_probe("80358e9b00:7c:v3"), Some((0x80358e9b00, [(0x7c, 3); 3], 0)));
+        assert_eq!(super::parse_probe("80358e9b00:7c:v3,v16@5c,s107u@88:2"), Some((0x80358e9b00, [(0x7c, 3), (0x5c, 16), (0x88, 107 | PROBE_SGPR | PROBE_UINT)], 2)));
+        assert_eq!(super::parse_probe("80358e9b00:7c:v3,v2"), Some((0x80358e9b00, [(0x7c, 3), (0x7c, 2), (0x7c, 3)], 0)));
+        assert_eq!(super::parse_probe("80358e9b00:7c:v3,v2,v1,v0"), None);
+        assert_eq!(super::parse_probe("80358e9b00:7c:v256"), None);
+    }
 }
 
 /// `probe <shader>:<pc>:<vgpr>[:<n>]` / `probe off` (control command).
 pub fn set_probe(v: &str) -> Result<(), String> {
-    let p = if v.trim() == "off" { None } else { Some(parse_probe(v).ok_or("usage: probe <hex shader>:<hex pc>:<v<k>|s<k>>[u|i][:<frames>] | off")?) };
+    let p = if v.trim() == "off" { None } else { Some(parse_probe(v).ok_or("usage: probe <hex shader>:<hex pc>:<v<k>|s<k>>[u|i][@<hex pc>][,<register>[@<hex pc>]]{0,2}[:<frames>] | off")?) };
     // The environment's setting is replaced (read first so that it cannot
     // come back).
     PROBE_FROM_ENV.call_once(|| {});

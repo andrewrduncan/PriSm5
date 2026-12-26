@@ -464,7 +464,9 @@ pub struct Spec {
     /// 1) as float), or (compute) the data of every image and buffer store.
     /// The register is a VGPR number, or an SGPR with PROBE_SGPR; with
     /// PROBE_UINT / PROBE_SINT its integer value is converted to float.
-    pub probe: Option<(u32, u32)>,
+    /// Three (pc, register): red, green and blue of the colour ((r, g, b, 1));
+    /// one value in grey repeats the first.
+    pub probe: Option<[(u32, u32); 3]>,
     /// Debugging (compute): (pc, workgroup id): after each execution of the
     /// instruction at pc, the invocations of that workgroup write their
     /// registers to the debug binding (see [`DUMP_STRIDE`]). Vertex stage:
@@ -2834,7 +2836,7 @@ pub(crate) struct T<'a> {
     pub mrt_mask: u32,
     pub pc_var: Word,
     /// Probe value (see `Spec::probe`).
-    pub probe_var: Option<Word>,
+    pub probe_var: Option<[Word; 3]>,
     /// Loop watchdog binding and this invocation's block counter (programs
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
@@ -4326,7 +4328,7 @@ impl<'a> T<'a> {
     /// Data VGPR of a store; a compute probe replaces it (see `Spec::probe`).
     pub fn store_vreg(&mut self, idx: u32) -> R<Word> {
         match (self.spec.stage, self.probe_var) {
-            (Stage::Compute, Some(pv)) => e(self.b.load(self.t.u32, None, pv, None, [])),
+            (Stage::Compute, Some(pv)) => e(self.b.load(self.t.u32, None, pv[0], None, [])),
             _ => self.vreg(idx),
         }
     }
@@ -6591,7 +6593,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     }
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
-        tr.probe_var = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+        let v = [(); 3].map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+        tr.probe_var = Some(v);
     }
     let mut table_pcs: Vec<u32> = tr.image_tables.values().chain(tr.plan.inst_tables.values()).copied().collect();
     table_pcs.sort();
@@ -9624,7 +9627,8 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
         }
         None => {}
     }
-    if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
+    for (ch, (pc, reg)) in tr.spec.probe.into_iter().flatten().enumerate() {
+        let Some(var) = tr.probe_var.map(|v| v[ch]) else { break };
         if ins.pc == pc {
             let n = reg & 0xFFF;
             let v = if reg & PROBE_SGPR != 0 { tr.sreg(n)? } else { tr.vreg(n)? };
@@ -10257,7 +10261,7 @@ pub(crate) mod tests {
             ResSpec::Global,
         ];
         s.binding_base = 5;
-        s.probe = Some((3, 9));
+        s.probe = Some([(3, 9); 3]);
         s.dump = Some((1, [2, 3, 4]));
         s.force_dispatcher = b();
         s.dispatcher_for_loops = b();
