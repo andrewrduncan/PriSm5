@@ -43,6 +43,15 @@ A failing test is never left failing in CI. Each one is fixed the same day, one 
    `cargo test -- --ignored` runs them where they can.
 4. **It tests nothing useful any more**: delete it.
 
+A test holds on every system it is built for. Take addresses, page sizes and the like from the
+host, not from one PC. Where systems reach the same end differently, share the check and split the
+setup. Only what a system does not have is left out there, with the reason:
+`#[cfg_attr(target_os = "macos", ignore = "<why>")]`. A test never skips itself silently.
+
+**On the Mac**: `scripts/test-mac.sh` runs every crate's tests, the Metal backend's on the GPU, and
+also fails when the GPU was restarted meanwhile (a fault hits other tests than the one that caused
+it). `release.yml` runs it on the self-hosted Mac before it packages.
+
 What a test needs from the machine belongs in CI's setup, not in the test: the translator's
 listing needs libLLVM 22 or 21 (`scripts/ci-llvm-linux.sh`), the game's crates SDL3
 (`scripts/ci-sdl3-linux.sh`).
