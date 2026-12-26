@@ -550,6 +550,7 @@ sysv! {
             // UserFx handlers are called with NGS2's lock given up: the title's handler may take a
             // lock of its own that another thread holds while it waits in an NGS2 call (the
             // console gives its lock up there too). Their voices are looked up again afterwards.
+            mx.ramp = crate::gpu::tune::ngs2_ramp();
             mx.user_fx = crate::gpu::tune::ngs2_user_fx().then(|| mx.user_fx.unwrap_or(call_user_fx as super::ngs2_mix::UserFxCall));
             let mut r = mx.begin(grain, &buffers);
             loop {

@@ -57,11 +57,14 @@ pub struct Port {
     pub input: u32,
     pub volume: f32,
     pub matrix: i32,
+    /// The volume heard at the end of the last grain mixed through it (NaN: none yet): a change
+    /// goes from it to `volume` across the next grain (`Mixer::ramp`).
+    pub heard: f32,
 }
 
 impl Default for Port {
     fn default() -> Port {
-        Port { dest: None, input: 0, volume: 1.0, matrix: -1 }
+        Port { dest: None, input: 0, volume: 1.0, matrix: -1, heard: f32::NAN }
     }
 }
 
@@ -618,6 +621,9 @@ pub struct Mixer {
     pub largest_step: f32,
     /// How UserFx handlers are called (None: they are not: `tune ngs2_user_fx` 0, or a test).
     pub user_fx: Option<UserFxCall>,
+    /// A port's volume change ramps across the grain from the volume heard last (`tune
+    /// ngs2_ramp`); false: it jumps at the grain's start.
+    pub ramp: bool,
 }
 
 /// A render buffer: {address, size in bytes, waveform type (0x12 i16, 0x18 f32, …), channels}.
@@ -631,7 +637,7 @@ pub struct Buffer {
 
 impl Mixer {
     pub fn new(rate: u32) -> Mixer {
-        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true, pitched_up: 0, largest_step: 0.0, user_fx: None }
+        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true, pitched_up: 0, largest_step: 0.0, user_fx: None, ramp: true }
     }
 
     /// One grain: every buffer is zeroed, then every mastering voice writes its buffer. UserFx
@@ -771,6 +777,7 @@ impl Mixer {
         let dc = v.channels.max(1);
         let mut acc = vec![0.0f32; dc as usize * grain];
         let mut any = false;
+        let mut heard: Vec<(u64, usize, f32)> = Vec::new();
         for &(s, k) in r.sends.get(&h).map(|x| x.as_slice()).unwrap_or(&[]) {
             let Some(src) = self.voices.get(&s) else { continue };
             if !src.rendered || src.out.is_empty() {
@@ -784,24 +791,44 @@ impl Mixer {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("ngs2: a patch into input {} of a voice: inputs other than 0 (a custom rack's buffers) are summed as input 0 (logged once)", port.input));
             }
-            if port.volume == 0.0 {
+            // The volume across the grain: from the one heard last to the one set (a jump without
+            // the ramp, or on the port's first grain).
+            let from = if self.ramp && port.heard.is_finite() { port.heard } else { port.volume };
+            heard.push((s, k, port.volume));
+            if port.volume == 0.0 && from == 0.0 {
                 continue;
             }
+            let ramp: Option<Vec<f32>> = (from != port.volume).then(|| (0..grain).map(|n| from + (port.volume - from) * (n + 1) as f32 / grain as f32).collect());
             let sc = (src.out.len() / grain) as u32;
             let m = usize::try_from(port.matrix).ok().and_then(|i| src.matrices.get(i)).filter(|m| !m.is_empty());
             let outs = m.map_or(dc, |m| dc.min((m.len() / sc.max(1) as usize) as u32));
             for d in 0..outs {
                 for c in 0..sc {
-                    let level = port.volume * m.map_or_else(|| default_level(sc, c, dc, d), |m| m[(d * sc + c) as usize]);
+                    let level = m.map_or_else(|| default_level(sc, c, dc, d), |m| m[(d * sc + c) as usize]);
                     if level == 0.0 {
                         continue;
                     }
                     let (o, i) = (d as usize * grain, c as usize * grain);
-                    for n in 0..grain {
-                        acc[o + n] += src.out[i + n] * level;
+                    match &ramp {
+                        Some(vol) => {
+                            for n in 0..grain {
+                                acc[o + n] += src.out[i + n] * level * vol[n];
+                            }
+                        }
+                        None => {
+                            let level = level * port.volume;
+                            for n in 0..grain {
+                                acc[o + n] += src.out[i + n] * level;
+                            }
+                        }
                     }
                     any = true;
                 }
+            }
+        }
+        for (s, k, vol) in heard {
+            if let Some(src) = self.voices.get_mut(&s) {
+                src.ports[k].heard = vol;
             }
         }
         let user_fx = self.user_fx.is_some();
@@ -1017,7 +1044,7 @@ mod tests {
         let mut s = Voice::new(Kind::Sampler);
         s.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
         s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 8, repeats: 0, skip: 0, samples: 4, user: 0 }]);
-        s.ports[0] = Port { dest: Some(3), input: 0, volume: 4.0, matrix: 0 };
+        s.ports[0] = Port { dest: Some(3), input: 0, volume: 4.0, matrix: 0, ..Port::default() };
         s.matrices[0] = vec![1.0, 0.0];
         let mut ma = Voice::new(Kind::Mastering);
         ma.channels = 2;
@@ -1030,6 +1057,41 @@ mod tests {
         unsafe { m.render(2, &b) };
         // left = ±0.5 × 4 = ±2.0, right 0: the mean ±1.0 → ±32767.
         assert_eq!(out, [32767, -32767]);
+    }
+
+    /// A port's volume change ramps across the next grain from the volume heard (the first grain
+    /// at its volume; the ramp's last frame at the new one), and jumps with the ramp off.
+    #[test]
+    fn a_volume_change_ramps_across_the_grain() {
+        let pcm = [16384i16; 12];
+        let run = |ramp: bool| {
+            let mut m = Mixer::new(48_000);
+            m.ramp = ramp;
+            let mut s = Voice::new(Kind::Sampler);
+            s.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+            s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 24, repeats: 0, skip: 0, samples: 12, user: 0 }]);
+            s.ports[0] = Port { dest: Some(3), matrix: 0, ..Port::default() };
+            s.matrices[0] = vec![1.0];
+            let mut ma = Voice::new(Kind::Mastering);
+            ma.channels = 1;
+            s.event(1);
+            ma.event(1);
+            m.voices.insert(1, s);
+            m.voices.insert(3, ma);
+            let mut out = [0.0f32; 4];
+            let b = [Buffer { at: out.as_mut_ptr() as usize, size: 16, ty: 0x18, channels: 1 }];
+            let mut got = Vec::new();
+            unsafe { m.render(4, &b) };
+            got.extend(out);
+            m.voices.get_mut(&1).unwrap().ports[0].volume = 0.0;
+            unsafe { m.render(4, &b) };
+            got.extend(out);
+            unsafe { m.render(4, &b) };
+            got.extend(out);
+            got
+        };
+        assert_eq!(run(true), [0.5, 0.5, 0.5, 0.5, 0.375, 0.25, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(run(false), [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     /// Repeats play a block again; a type not decoded here still takes its frames (silence).
