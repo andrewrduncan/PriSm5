@@ -297,7 +297,7 @@ fn deliver_here() {
     STATS[3].fetch_add(1, Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        ds_exc_capture(deliver_captured, ::platform::guestspace::host(t as u64) as *const GuestThread as u64)
+        ds_exc_capture(deliver_captured, t as *const GuestThread as u64)
     };
     #[cfg(not(target_arch = "x86_64"))]
     crate::hostarch::no_title_code("guest exception delivery");
