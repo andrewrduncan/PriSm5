@@ -160,60 +160,97 @@ pub(super) fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<
     Ok(tr.vec_view(var, n).map(VecAccess::View))
 }
 
+/// How a dword access treats the address's low two bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::translate) enum Bytes {
+    /// Dropped: the address is a multiple of 4 (proved, or as the access requires).
+    Never,
+    /// Byte by byte where the vector road (n = 2 or 4, aligned to it) is not taken: formats
+    /// that may be unaligned.
+    Always,
+    /// Every lane unaligned (proved): byte by byte, no check, no vector road.
+    Odd,
+    /// Each lane checks its address: aligned lanes take the dword road, the others the bytes.
+    Check,
+}
+
+impl Bytes {
+    /// A buffer dword access at `pc`: from what `crate::lowbits` proved of its address.
+    pub(in crate::translate) fn of(tr: &T, pc: u32) -> Bytes {
+        use crate::lowbits::Align;
+        if !crate::translate::unaligned_buffers() {
+            return Bytes::Never;
+        }
+        match tr.buf_align.get(&pc) {
+            Some(Align::Aligned) => Bytes::Never,
+            Some(Align::Unaligned) => Bytes::Odd,
+            _ => Bytes::Check,
+        }
+    }
+}
+
 /// Loads `n` dwords at byte address `addr`: one 8/16-byte access when the
-/// address is aligned to it (n = 2 or 4), else dword by dword (`bytes`:
-/// byte loads always; otherwise byte loads only in lanes whose address is not a
-/// multiple of 4, as the console's unaligned buffer loads read).
-pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
+/// address is aligned to it (n = 2 or 4), else dword by dword, the low bits as `bytes` says.
+/// (`Bytes::Odd` takes no vector road: every lane would leave it.)
+pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: Bytes) -> R<Vec<Word>> {
     let u = tr.t.u32;
-    let scalar = |tr: &mut T| -> R<Vec<Word>> {
+    let by_bytes = |tr: &mut T| -> R<Vec<Word>> {
         let mut v = Vec::new();
-        if bytes {
-            for k in 0..n {
-                let o = tr.u(4 * k);
-                let a = e(tr.b.i_add(u, None, addr, o))?;
-                v.push(load_bytes(tr, var, a, 4)?);
-            }
-        } else {
-            // A buffer load at an address that is not a multiple of 4 reads the bytes at that
-            // address (the unaligned access the console's buffer loads make), not the dword the
-            // low bits fall in: such a lane takes the dwords byte by byte. (MW4's cluster program
-            // loads at byte 20 + an odd offset and keeps 24 bits: with the low bits dropped every
-            // cluster began its local indices at 0, 2026-12-26.)
-            let three = tr.u(3);
-            let low = e(tr.b.bitwise_and(u, None, addr, three))?;
-            let z = tr.u(0);
-            let al = e(tr.b.i_equal(tr.t.bool_, None, low, z))?;
-            let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
-            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-            ok(tr.b.branch_conditional(al, then_b, else_b, []))?;
-            e(tr.b.begin_block(Some(then_b)))?;
-            let two = tr.u(2);
-            let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
-            let mut va = Vec::new();
-            for k in 0..n {
-                let kk = tr.u(k);
-                let i = e(tr.b.i_add(u, None, idx, kk))?;
-                va.push(load_dword(tr, var, i)?);
-            }
-            let then_end = tr.current_label()?;
-            ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(else_b)))?;
-            let mut vb = Vec::new();
-            for k in 0..n {
-                let o = tr.u(4 * k);
-                let a = e(tr.b.i_add(u, None, addr, o))?;
-                vb.push(load_bytes(tr, var, a, 4)?);
-            }
-            let else_end = tr.current_label()?;
-            ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(merge)))?;
-            for k in 0..n as usize {
-                v.push(e(tr.b.phi(u, None, [(va[k], then_end), (vb[k], else_end)]))?);
-            }
+        for k in 0..n {
+            let o = tr.u(4 * k);
+            let a = e(tr.b.i_add(u, None, addr, o))?;
+            v.push(load_bytes(tr, var, a, 4)?);
         }
         Ok(v)
     };
+    let by_dwords = |tr: &mut T| -> R<Vec<Word>> {
+        let mut v = Vec::new();
+        let two = tr.u(2);
+        let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+        for k in 0..n {
+            let kk = tr.u(k);
+            let i = e(tr.b.i_add(u, None, idx, kk))?;
+            v.push(load_dword(tr, var, i)?);
+        }
+        Ok(v)
+    };
+    let scalar = |tr: &mut T| -> R<Vec<Word>> {
+        match bytes {
+            Bytes::Always | Bytes::Odd => by_bytes(tr),
+            Bytes::Never => by_dwords(tr),
+            Bytes::Check => {
+                // A buffer load at an address that is not a multiple of 4 reads the bytes at
+                // that address (the console's unaligned access), not the dword the low bits
+                // fall in. (MW4's cluster program loads at byte 20 + an odd offset and keeps 24
+                // bits: with the low bits dropped every cluster began its local indices at 0,
+                // 2026-12-26.)
+                let three = tr.u(3);
+                let low = e(tr.b.bitwise_and(u, None, addr, three))?;
+                let z = tr.u(0);
+                let al = e(tr.b.i_equal(tr.t.bool_, None, low, z))?;
+                let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+                ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+                ok(tr.b.branch_conditional(al, then_b, else_b, []))?;
+                e(tr.b.begin_block(Some(then_b)))?;
+                let va = by_dwords(tr)?;
+                let then_end = tr.current_label()?;
+                ok(tr.b.branch(merge))?;
+                e(tr.b.begin_block(Some(else_b)))?;
+                let vb = by_bytes(tr)?;
+                let else_end = tr.current_label()?;
+                ok(tr.b.branch(merge))?;
+                e(tr.b.begin_block(Some(merge)))?;
+                let mut v = Vec::new();
+                for k in 0..n as usize {
+                    v.push(e(tr.b.phi(u, None, [(va[k], then_end), (vb[k], else_end)]))?);
+                }
+                Ok(v)
+            }
+        }
+    };
+    if bytes == Bytes::Odd {
+        return scalar(tr);
+    }
     let Some(how) = vec_access(tr, var, addr, n)? else { return scalar(tr) };
     let mask = tr.u(4 * n - 1);
     let low = e(tr.b.bitwise_and(u, None, addr, mask))?;
@@ -260,11 +297,20 @@ pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool
     Ok(out)
 }
 
-/// Stores dwords at byte address `addr` (one 8/16-byte store when aligned).
-pub(super) fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> R<()> {
+/// Stores dwords at byte address `addr` (one 8/16-byte store when aligned), the low bits as
+/// `bytes` says (`load_dwords`).
+pub(super) fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word], bytes: Bytes) -> R<()> {
     let u = tr.t.u32;
     let n = vals.len() as u32;
-    let scalar = |tr: &mut T| -> R<()> {
+    let by_bytes = |tr: &mut T| -> R<()> {
+        for (k, v) in vals.iter().enumerate() {
+            let o = tr.u(4 * k as u32);
+            let a = e(tr.b.i_add(u, None, addr, o))?;
+            store_dword_bytes(tr, var, a, *v)?;
+        }
+        Ok(())
+    };
+    let by_dwords = |tr: &mut T| -> R<()> {
         let two = tr.u(2);
         let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
         for (k, v) in vals.iter().enumerate() {
@@ -274,6 +320,32 @@ pub(super) fn store_dwords(tr: &mut T, var: Word, addr: Word, vals: &[Word]) -> 
         }
         Ok(())
     };
+    let scalar = |tr: &mut T| -> R<()> {
+        match bytes {
+            Bytes::Always | Bytes::Odd => by_bytes(tr),
+            Bytes::Never => by_dwords(tr),
+            Bytes::Check => {
+                let three = tr.u(3);
+                let low = e(tr.b.bitwise_and(u, None, addr, three))?;
+                let z = tr.u(0);
+                let al = e(tr.b.i_equal(tr.t.bool_, None, low, z))?;
+                let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+                ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+                ok(tr.b.branch_conditional(al, then_b, else_b, []))?;
+                e(tr.b.begin_block(Some(then_b)))?;
+                by_dwords(tr)?;
+                ok(tr.b.branch(merge))?;
+                e(tr.b.begin_block(Some(else_b)))?;
+                by_bytes(tr)?;
+                ok(tr.b.branch(merge))?;
+                e(tr.b.begin_block(Some(merge)))?;
+                Ok(())
+            }
+        }
+    };
+    if bytes == Bytes::Odd {
+        return scalar(tr);
+    }
     let Some(how) = vec_access(tr, var, addr, n)? else { return scalar(tr) };
     let mask = tr.u(4 * n - 1);
     let low = e(tr.b.bitwise_and(u, None, addr, mask))?;
@@ -424,6 +496,49 @@ pub(super) fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u3
             Some(c) => tr.guarded(c, &mut rmw),
             None => rmw(tr),
         }
+    })
+}
+
+/// Stores dword `v` at byte address `addr`, which need not be a multiple of 4: the bytes from
+/// `addr & 3` up of its dword, and, when that is not 0, the low bytes of the next (the same
+/// and/or pairs as `store_bytes`, whose mask stops short of 4 bytes).
+pub(super) fn store_dword_bytes(tr: &mut T, var: Word, addr: Word, v: Word) -> R<()> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let two = tr.u(2);
+    let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+    let k3 = tr.u(3);
+    let sub = e(tr.b.bitwise_and(u, None, addr, k3))?;
+    let sh = e(tr.b.shift_left_logical(u, None, sub, k3))?;
+    let ones = tr.u(u32::MAX);
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let sem = tr.u(0);
+    let rmw_at = |tr: &mut T, i: Word, keep: Word, put: Word| -> R<()> {
+        let (p, inr) = dword_ref(tr, var, i)?;
+        let mut rmw = |tr: &mut T| -> R<()> {
+            e(tr.b.atomic_and(u, None, p, scope, sem, keep))?;
+            e(tr.b.atomic_or(u, None, p, scope, sem, put))?;
+            Ok(())
+        };
+        match inr {
+            Some(c) => tr.guarded(c, &mut rmw),
+            None => rmw(tr),
+        }
+    };
+    let mask = e(tr.b.shift_left_logical(u, None, ones, sh))?;
+    let keep = e(tr.b.not(u, None, mask))?;
+    let lo = e(tr.b.shift_left_logical(u, None, v, sh))?;
+    rmw_at(tr, idx, keep, lo)?;
+    let z = tr.u(0);
+    let spills = e(tr.b.i_not_equal(bt, None, sub, z))?;
+    tr.guarded(spills, &mut |tr| {
+        let one = tr.u(1);
+        let next = e(tr.b.i_add(u, None, idx, one))?;
+        let k32 = tr.u(32);
+        let rest = e(tr.b.i_sub(u, None, k32, sh))?;
+        let hi = e(tr.b.shift_right_logical(u, None, v, rest))?;
+        let keep = e(tr.b.shift_left_logical(u, None, ones, rest))?;
+        rmw_at(tr, next, keep, hi)
     })
 }
 

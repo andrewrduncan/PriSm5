@@ -404,7 +404,7 @@ pub(super) fn all() -> Vec<Case> {
     v.extend([first_bit_of_a_number(false), first_bit_of_a_number(true)]);
     v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
     v.push(sum_of_a_wave_in_part());
-    v.push(unaligned_buffer_loads());
+    v.extend([unaligned_buffer_loads(), unaligned_buffer_stores()]);
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
     v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
@@ -413,9 +413,25 @@ pub(super) fn all() -> Vec<Case> {
     v
 }
 
+/// The input's bytes, and the dword at byte `b`.
+fn input_bytes(input: &[u32]) -> Vec<u8> {
+    input.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn dword_at(bytes: &[u8], b: usize) -> u32 {
+    u32::from_le_bytes([bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]])
+}
+
+/// Input words whose bytes all differ.
+fn distinct_words(n: u32) -> Vec<u32> {
+    (0..n).map(|i| 0x0403_0201u32.wrapping_mul(i + 1) ^ (i << 24)).collect()
+}
+
 /// A buffer dword load at an address that is not a multiple of 4 reads the four bytes at that
 /// address, as the console's buffer loads do (unaligned access): not the dword the low bits fall
-/// in. Each lane loads at byte lane * 5 + 1 + 20 (every alignment), a dword and a dwordx2.
+/// in. Lane l loads at byte l * 5 + 1 + 20 (a wave of every alignment, aligned lanes among them:
+/// the translation checks each lane), as x1, x2, x3 and x4; and at (l << 3) | 1, proved odd (the
+/// byte road without a check).
 fn unaligned_buffer_loads() -> Case {
     let lanes = 32;
     let mut a = Asm::new();
@@ -424,22 +440,59 @@ fn unaligned_buffer_loads() -> Case {
     a.vop2("v_add_u32", 3, I(1), 3); // v3 = lane * 5 + 1
     a.mubuf("buffer_load_dword", 4, 3, 0, I(0), 20, true, false);
     a.mubuf("buffer_load_dwordx2", 5, 3, 0, I(0), 24, true, false);
+    a.mubuf("buffer_load_dwordx3", 7, 3, 0, I(0), 2, true, false);
+    a.mubuf("buffer_load_dwordx4", 10, 3, 0, I(0), 3, true, false);
+    a.vop2("v_lshlrev_b32", 14, I(3), 0);
+    a.vop2("v_or_b32", 14, I(1), 14); // v14 = lane * 8 | 1
+    a.mubuf("buffer_load_dword", 15, 14, 0, I(0), 0, true, false);
     a.sopp("s_waitcnt", 0);
-    store(&mut a, 4, 0, lanes);
-    store(&mut a, 5, 1, lanes);
-    store(&mut a, 6, 2, lanes);
+    for (slot, v) in [4u16, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15].into_iter().enumerate() {
+        store(&mut a, v, slot as u32, lanes);
+    }
     a.end();
-    let input: Vec<u32> = (0..64u32).map(|i| 0x0403_0201u32.wrapping_mul(i + 1) ^ (i << 24)).collect();
-    let bytes: Vec<u8> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let at = |b: usize| u32::from_le_bytes([bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]);
-    let mut expect = unwritten(3, lanes);
+    let input = distinct_words(96);
+    let bytes = input_bytes(&input);
+    let mut expect = unwritten(11, lanes);
     for l in 0..lanes as usize {
         let b = l * 5 + 1;
-        expect[l] = at(b + 20);
-        expect[lanes as usize + l] = at(b + 24);
-        expect[2 * lanes as usize + l] = at(b + 28);
+        let at = [b + 20, b + 24, b + 28, b + 2, b + 6, b + 10, b + 3, b + 7, b + 11, b + 15, l * 8 + 1];
+        for (slot, &x) in at.iter().enumerate() {
+            expect[slot * lanes as usize + l] = dword_at(&bytes, x);
+        }
     }
     Case { name: "unaligned buffer dword loads read the bytes at the address".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
+}
+
+/// A buffer dword store at an address that is not a multiple of 4 writes the four bytes at that
+/// address and no others: lane l stores its input word at output byte l * 5 + 1 (every
+/// alignment in a wave, aligned lanes among them), and a dwordx2 at byte 200 + (l << 3 | 3),
+/// proved odd. The bytes no lane writes keep the output's.
+fn unaligned_buffer_stores() -> Case {
+    let lanes = 32;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop2("v_mul_u32_u24", 3, I(5), 0);
+    a.vop2("v_add_u32", 3, I(1), 3); // v3 = lane * 5 + 1
+    a.mubuf("buffer_store_dword", 2, 3, 4, I(0), 0, true, false);
+    a.vop2("v_lshlrev_b32", 4, I(3), 0);
+    a.vop2("v_or_b32", 4, I(3), 4); // v4 = lane * 8 | 3
+    a.vop2("v_xor_b32", 5, L(0xA5A5_5A5A), 2);
+    a.vop1("v_not_b32", 6, V(2));
+    a.mubuf("buffer_store_dwordx2", 5, 4, 4, I(0), 200, true, false);
+    a.end();
+    let input = distinct_words(lanes);
+    let slots = 4 + 512 / (4 * lanes);
+    let mut out: Vec<u8> = unwritten(slots, lanes).iter().flat_map(|w| w.to_le_bytes()).collect();
+    for l in 0..lanes as usize {
+        let x = input[l];
+        let b = l * 5 + 1;
+        out[b..b + 4].copy_from_slice(&x.to_le_bytes());
+        let b = 200 + (l * 8 | 3);
+        out[b..b + 4].copy_from_slice(&(x ^ 0xA5A5_5A5A).to_le_bytes());
+        out[b + 4..b + 8].copy_from_slice(&(!x).to_le_bytes());
+    }
+    let expect = out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    Case { name: "unaligned buffer dword stores write the bytes at the address".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 /// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)

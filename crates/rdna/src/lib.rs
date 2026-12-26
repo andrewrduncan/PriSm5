@@ -24,6 +24,7 @@ pub mod format;
 pub mod flat;
 mod laneloop;
 pub mod kernels;
+pub mod lowbits;
 pub mod pcflow;
 pub mod reenc;
 pub mod translate;

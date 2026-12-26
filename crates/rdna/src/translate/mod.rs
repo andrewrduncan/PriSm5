@@ -2434,6 +2434,9 @@ pub(crate) struct T<'a> {
     pub xchg_ctr: Option<Word>,
     /// Blocks every invocation of the workgroup executes alike (barriers allowed).
     pub uniformity: crate::uniform::Uniformity,
+    /// Buffer dword accesses by pc: address proved aligned, unaligned, or neither
+    /// (`crate::lowbits`).
+    pub buf_align: crate::HashMap<u32, crate::lowbits::Align>,
     /// Lockstep mode (see the module documentation).
     pub lockstep: bool,
     /// Lockstep ballots: workgroup u32[6] (three rotating (lo, hi) slots)
@@ -5684,6 +5687,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         xchg_first: None,
         xchg_ctr: None,
         uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec), starts_full(&spec)),
+        buf_align: if unaligned_buffers() { crate::lowbits::analyze(code) } else { crate::HashMap::default() },
         lockstep: false,
         fmt_table: None,
         rt_word3: None,
@@ -8091,6 +8095,23 @@ pub(crate) fn lane_fast(what: &str) -> bool {
 pub(crate) fn funnel_loads() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DS_FUNNEL_LOADS").ok().as_deref() == Some("1"))
+}
+
+/// `DS_UNALIGNED_BUFFERS` (default 1): a buffer dword access at an address that is not a
+/// multiple of 4 reads or writes the bytes at it, as the console's do (`crate::lowbits` proves
+/// which accesses are aligned and which are not; the others check in each lane). 0: the low
+/// address bits are dropped, as before.
+pub(crate) fn unaligned_buffers() -> bool {
+    if let Some(v) = UNALIGNED_BUFFERS_HERE.with(|c| c.get()) {
+        return v;
+    }
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_UNALIGNED_BUFFERS").ok().as_deref() != Some("0"))
+}
+
+thread_local! {
+    /// Tests: `unaligned_buffers` for this thread, the environment's when None.
+    pub(crate) static UNALIGNED_BUFFERS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn masked_skip_on() -> bool {

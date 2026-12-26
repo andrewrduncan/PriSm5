@@ -361,8 +361,11 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
         }
         let size = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0).map(|f| f.bytes());
         return tr.guarded(act, &mut |tr| {
-            store_formatted(tr, var, addr, &vals, fmt)?;
+            let how = Bytes::of(tr, ins.pc);
+            store_formatted(tr, var, addr, &vals, fmt, how)?;
             match size {
+                // (Unaligned bytes reach into a dword more: marked as bytes.)
+                Some(sz) if sz >= 4 && how != Bytes::Never => mark_bytes(tr, r, addr, sz),
                 Some(sz) if sz >= 4 => {
                     let two = tr.u(2);
                     let d0 = e(tr.b.shift_right_logical(tr.t.u32, None, addr, two))?;
@@ -394,7 +397,7 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
                     "dwordx3" => 3,
                     _ => 4,
                 };
-                let vals = load_dwords(tr, var, addr, n, false)?;
+                let vals = load_dwords(tr, var, addr, n, Bytes::of(tr, ins.pc))?;
                 for (k, v) in vals.into_iter().enumerate() {
                     tr.set_vreg(rdst + k as u32, v)?;
                 }
@@ -447,10 +450,17 @@ pub(super) fn mem_access(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word
                     }
                     // (The dword index before the store: the order of the
                     // modules the pipeline store holds since 2026-11-04.)
-                    let two = tr.u(2);
-                    let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
-                    store_dwords(tr, var, addr, &vals)?;
-                    mark_dwords(tr, r, d0, n)?;
+                    let how = Bytes::of(tr, ins.pc);
+                    if how == Bytes::Never {
+                        let two = tr.u(2);
+                        let d0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
+                        store_dwords(tr, var, addr, &vals, how)?;
+                        mark_dwords(tr, r, d0, n)?;
+                    } else {
+                        // (Unaligned bytes reach into a dword more: marked as bytes.)
+                        store_dwords(tr, var, addr, &vals, how)?;
+                        mark_bytes(tr, r, addr, 4 * n)?;
+                    }
                 }
                 "byte" | "short" | "byte_d16_hi" | "short_d16_hi" => {
                     let nb = if kind.starts_with("byte") { 1 } else { 2 };

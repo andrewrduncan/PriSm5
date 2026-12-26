@@ -150,7 +150,7 @@ pub(super) fn load_formatted(tr: &mut T, var: Word, addr: Word, fmt: u16) -> R<[
     let size = fm.bytes();
     let ndw = size.div_ceil(4);
     let dws = if size == 8 || size == 16 {
-        load_dwords(tr, var, addr, ndw, true)?
+        load_dwords(tr, var, addr, ndw, Bytes::Always)?
     } else {
         let mut dws = Vec::new();
         for k in 0..ndw {
@@ -286,7 +286,7 @@ pub(super) fn pack_component(tr: &mut T, v: Word, bits_: u32, num: Num) -> R<Wor
 }
 
 /// Packs `n` register values per format and stores the element.
-pub(super) fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], fmt: u16) -> R<()> {
+pub(super) fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], fmt: u16, bytes: Bytes) -> R<()> {
     let Some(fm) = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0) else {
         tr.warn(format!("formatted store of format {fmt} unsupported"));
         return Ok(());
@@ -309,7 +309,7 @@ pub(super) fn store_formatted(tr: &mut T, var: Word, addr: Word, vals: &[Word], 
         bo += bw;
     }
     if size >= 4 {
-        store_dwords(tr, var, addr, &dws)
+        store_dwords(tr, var, addr, &dws, bytes)
     } else {
         store_bytes(tr, var, addr, dws[0], size)
     }
@@ -432,7 +432,7 @@ pub(super) fn store_formatted_rt(tr: &mut T, var: Word, addr: Word, vals: &[Word
         let dw = dws;
         tr.guarded(at, &mut |tr| {
             if size >= 4 {
-                store_dwords(tr, var, addr, &dw[..(size / 4) as usize])?;
+                store_dwords(tr, var, addr, &dw[..(size / 4) as usize], Bytes::Never)?;
                 mark_dwords(tr, r, d0, size / 4)
             } else {
                 store_bytes(tr, var, addr, dw[0], size)?;
