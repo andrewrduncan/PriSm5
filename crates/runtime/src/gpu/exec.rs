@@ -30986,7 +30986,13 @@ impl Exec {
                             let view = match entries.get(k).copied().flatten() {
                                 // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
                                 // 2D textures and 2D arrays in the keyed view.)
-                                Some(t) => match im.view_as(&t, false, frame, table_view_dim(dim, &t)) {
+                                Some(t) => match {
+                                    // (Counted as a table's entry: `images::UPLOADED_FROM`.)
+                                    super::images::set_table_lookup(true);
+                                    let r = im.view_as(&t, false, frame, table_view_dim(dim, &t));
+                                    super::images::set_table_lookup(false);
+                                    r
+                                } {
                                     Ok((view, image)) => {
                                         bound.images.push(image);
                                         Some(view)
