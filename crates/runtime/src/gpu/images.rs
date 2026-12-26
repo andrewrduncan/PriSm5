@@ -23051,7 +23051,7 @@ mod dry_lookup_tests {
         const DEPTH: u64 = 0x5_0028_7000;
         const PLANE: u64 = 0x5_0048_5000;
         let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
-        let mut add = |key: ImageKey, raw: u64| {
+        fn add(im: &mut Images, key: ImageKey, raw: u64) -> UseStamp {
             let used = UseStamp::new(1);
             im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
                 source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
@@ -23061,11 +23061,11 @@ mod dry_lookup_tests {
             im.by_base.entry(key.base).or_default().push(key);
             im.gpu_bases.insert(key.base);
             used
-        };
+        }
         let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
         let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
-        let depth_drawn = add(depth, 1);
-        let view_stored = add(view, 2);
+        let depth_drawn = add(&mut im, depth, 1);
+        let view_stored = add(&mut im, view, 2);
         im.stencil_of.insert(PLANE, depth);
         // Neither written: the view (a plain texture's rule), nothing copied into it.
         assert_eq!(im.lookup(&view, false), Some((view, "exact")));
@@ -23089,7 +23089,7 @@ mod dry_lookup_tests {
         assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
         // A view of another size, or not R8 uint, is not the stencil's.
         let other = ImageKey { width: 32, ..view };
-        add(other, 3);
+        add(&mut im, other, 3);
         assert!(im.newer_stencil(&other).is_none() && im.stencil_copy_back(&other).is_none());
         assert!(im.stencil_copy_back(&ImageKey { format: hal::Format::R8_UNORM, ..view }).is_none());
     }
