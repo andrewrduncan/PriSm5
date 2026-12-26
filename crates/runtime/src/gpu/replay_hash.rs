@@ -47,6 +47,46 @@ pub const STAGING: u64 = 256 << 20;
 /// A binding's bytes copied at most (its first 4 MiB: marked "cut" in the report).
 pub const RANGE_MAX: u64 = 4 << 20;
 
+/// Each executor's staging buffer: `DS_REPLAY_HASH_STAGING_MIB` (default `STAGING`'s 256).
+pub fn staging_bytes() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_REPLAY_HASH_STAGING_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(STAGING, |m| m.clamp(16, 4096) << 20))
+}
+
+/// A draw's binding copied at most: `DS_REPLAY_HASH_DRAW_KIB` (default 64 KiB; the jump catcher).
+pub fn draw_max() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_REPLAY_HASH_DRAW_KIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(64, |k| k.clamp(1, 4096)) << 10)
+}
+
+/// `tune hash_draws` inside a hashed replay iteration (0 outside one): 1 every draw through the
+/// full path, 2 also the jump catcher's copies.
+pub fn draws() -> u64 {
+    if active() { super::tune::hash_draws() } else { 0 }
+}
+
+thread_local! {
+    /// The binding being made is a draw's vertex program's, whose inputs the catcher copies.
+    static VS_BIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub fn set_vs_bind(on: bool) {
+    VS_BIND.with(|c| c.set(on));
+}
+pub fn vs_bind() -> bool {
+    VS_BIND.with(|c| c.get())
+}
+
+/// Draws the catcher left out (on a parallel worker, held or deferred executor), and render passes
+/// it split: [before a draw that would have stayed in its pass, after each copied draw].
+static DRAWS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SPLITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub fn draw_skipped() {
+    DRAWS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+}
+pub fn split(after: bool) {
+    SPLITS[after as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 /// The programs hashed, by code hash (`DS_REPLAY_HASH_SET`, hex, comma-separated; the control
 /// line `hashset <hex,...>` changes it between replays). Empty: none (a set must be chosen:
 /// every dispatch of a frame is far more than the staging buffer holds).
@@ -103,6 +143,8 @@ pub struct Range {
     pub placement: String,
     pub cs: u64,
     pub code: u64,
+    /// A draw's pixel program (0: a dispatch).
+    pub ps: u64,
 }
 
 /// One executor's staging buffer (host-cached, persistently mapped) and its fill.
@@ -134,6 +176,13 @@ pub fn begin_iteration(i: u32) {
         return;
     }
     COUNTERS.lock().clear();
+    LAST.lock().clear();
+    if super::tune::hash_draws() >= 2 {
+        let ev = std::mem::take(&mut *EVENTS.lock());
+        *PREV_EVENTS.lock() = ev;
+        let de = std::mem::take(&mut *DRAW_EVENTS.lock());
+        *PREV_DRAW_EVENTS.lock() = de;
+    }
     ITERATION.store(i, Ordering::SeqCst);
     ACTIVE.store(true, Ordering::SeqCst);
 }
@@ -178,12 +227,12 @@ pub fn by_address(cs: u64, code: u64) {
 pub fn reserve(name: &str, len: u64) -> Result<Option<(super::hal::Buffer, u64)>, String> {
     let mut g = STAGINGS.lock();
     if !g.contains_key(name) {
-        let (buffer, _mem, ptr) = super::hal::host_buffer(STAGING, super::hal::BufUsage::TRANSFER_DST)?;
+        let (buffer, _mem, ptr) = super::hal::host_buffer(staging_bytes(), super::hal::BufUsage::TRANSFER_DST)?;
         g.insert(name.to_string(), Staging { buffer, ptr, used: 0, pending: Vec::new() });
     }
     let s = g.get_mut(name).unwrap();
     let at = s.used.next_multiple_of(256);
-    if at + len > STAGING {
+    if at + len > staging_bytes() {
         TOO_LARGE.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     }
@@ -225,10 +274,281 @@ pub fn drain(name: &str) {
     };
     let it = ITERATION.load(Ordering::SeqCst);
     let mut r = RESULTS.lock();
+    let mut d = DRAWS.lock();
+    let mut last = LAST.lock();
     for p in pending {
         let b = unsafe { std::slice::from_raw_parts(ptr.add(p.at as usize), p.len as usize) };
         let (h, s) = hashes(b);
+        if p.key.queue.ends_with(DRAWS_SUFFIX) {
+            let e = d.entry(p.key.clone()).or_default();
+            if e.it != it {
+                e.it = it;
+                e.cur.clear();
+                e.ranges.clear();
+            }
+            e.cur.push(h);
+            e.ranges.push(p.what.clone());
+            last.push((p, ptr as usize));
+            continue;
+        }
         r.entry(p.key).or_default().entry(it).or_default().push((p.what, h, s));
+    }
+}
+
+/// The key suffix of a draw's copies (`Key::queue` is the executor's name and this).
+pub const DRAWS_SUFFIX: &str = " draws";
+
+/// A draw's copied ranges in the current iteration (ordered hashes) and the value of the good
+/// iterations: `noisy` once two good iterations disagreed (left out of the catch).
+#[derive(Default)]
+struct DrawState {
+    it: u32,
+    cur: Vec<u64>,
+    ranges: Vec<Range>,
+    good: Option<Vec<u64>>,
+    noisy: bool,
+}
+impl DrawState {
+    /// A good iteration's value: the first sets it, a different one later makes the draw noisy.
+    fn settle_good(&mut self) {
+        match &self.good {
+            None => self.good = Some(self.cur.clone()),
+            Some(g) if *g != self.cur => self.noisy = true,
+            _ => {}
+        }
+    }
+
+    /// The ranges whose value differs from the good one (None: none differ, or no good value).
+    fn differing(&self) -> Option<Vec<usize>> {
+        let g = self.good.as_ref()?;
+        let diff: Vec<usize> = (0..self.cur.len().max(g.len())).filter(|&j| self.cur.get(j) != g.get(j)).collect();
+        (!diff.is_empty()).then_some(diff)
+    }
+}
+
+static DRAWS: Mutex<BTreeMap<Key, DrawState>> = Mutex::new(BTreeMap::new());
+/// This iteration's draw copies with their staging buffer's address (read until the next
+/// iteration begins: the catch takes its bytes from here).
+static LAST: Mutex<Vec<(Pending, usize)>> = Mutex::new(Vec::new());
+/// The draw command's place in `EVENTS`, by (key queue, index); the previous iteration's too.
+static DRAW_EVENTS: Mutex<BTreeMap<(String, u32), usize>> = Mutex::new(BTreeMap::new());
+static PREV_DRAW_EVENTS: Mutex<BTreeMap<(String, u32), usize>> = Mutex::new(BTreeMap::new());
+static PREV_EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+/// Good iterations seen (hashed with copies, no jump), jumps with no differing draw input.
+static GOOD_ITS: AtomicU32 = AtomicU32::new(0);
+static NO_INPUT_JUMPS: AtomicU32 = AtomicU32::new(0);
+
+/// The caught draw: its key, and per differing range its bytes in the jump iteration and guest
+/// memory's after it; completed with a good iteration's bytes.
+struct Catch {
+    key: Key,
+    parts: Vec<(usize, Range, Vec<u8>, Option<Vec<u8>>)>,
+    text: Vec<String>,
+    done: bool,
+}
+static CATCH: Mutex<Option<Catch>> = Mutex::new(None);
+
+pub fn draw_event(queue: &str, index: u32, ev: usize) {
+    DRAW_EVENTS.lock().insert((queue.to_string(), index), ev);
+}
+
+/// The n-th copied range of draw `key` in this iteration: its bytes.
+fn last_bytes(key: &Key, n: usize) -> Option<Vec<u8>> {
+    let last = LAST.lock();
+    let (p, ptr) = last.iter().filter(|(p, _)| &p.key == key).nth(n)?;
+    Some(unsafe { std::slice::from_raw_parts((*ptr as *const u8).add(p.at as usize), p.len as usize) }.to_vec())
+}
+
+fn range_text(r: &Range) -> String {
+    let what = if r.res == u32::MAX { "index buffer".to_string() } else { format!("res {}", r.res) };
+    format!("{} {what} {:#x}+{:#x} ({})", if r.after { "after" } else { "before" }, r.base, r.len, r.placement)
+}
+
+/// The events of `ev` up to `upto` (the draw's own) that wrote or uploaded over [a, a+n), the last
+/// 12; then from the last of them on, the write-backs and label writes of its queue and the
+/// waits of the draw's queue.
+fn writers(ev: &[Event], upto: usize, a: u64, n: u64, draw_queue: &str) -> Vec<String> {
+    let over = |x: u64, m: u64| x < a + n && a < x + m;
+    let end = upto.min(ev.len().saturating_sub(1));
+    let hits: Vec<usize> = (0..=end)
+        .filter(|&k| match &ev[k] {
+            Event::Command { writes, .. } => writes.iter().any(|&(x, m)| over(x, m)),
+            Event::Upload { a: x, e, .. } => over(*x, e - x),
+            _ => false,
+        })
+        .collect();
+    let mut out: Vec<String> = hits.iter().rev().take(12).rev().map(|&k| format!("  event {k}: {}", event_text(&ev[k]))).collect();
+    if let Some(&l) = hits.last() {
+        let wq = match &ev[l] {
+            Event::Command { queue, .. } | Event::Upload { queue, .. } => queue.clone(),
+            _ => String::new(),
+        };
+        for k in l + 1..=end {
+            let keep = match &ev[k] {
+                Event::Scatter { queue } => *queue == wq,
+                Event::Label { queue, kind, .. } => (*queue == wq && *kind == b'W') || (queue == draw_queue && *kind != b'W'),
+                _ => false,
+            };
+            if keep && out.len() < 40 {
+                out.push(format!("  event {k}: {}", event_text(&ev[k])));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("  (no write or upload of it among the iteration's events)".to_string());
+    }
+    out
+}
+
+fn event_text(e: &Event) -> String {
+    match e {
+        Event::Label { queue, kind, addr } => format!("{queue} label {} {addr:#x}", *kind as char),
+        Event::Command { queue, what, writes, .. } => format!("{queue} {what} writes {:x?}", writes.iter().take(4).collect::<Vec<_>>()),
+        Event::Upload { queue, a, e } => format!("{queue} front end 2 upload {a:#x}..{e:#x} (batch prologue)"),
+        Event::Scatter { queue } => format!("{queue} front end 2 write-back"),
+    }
+}
+
+/// After iteration `i`'s picture (`gpu::replay`): `jump` a counted jump in giant pieces. Good
+/// iterations set each draw's value (and mark it noisy where they disagree); the first jump after
+/// three good iterations names the first draw whose copied inputs differ from the good value
+/// (`replay-catch.txt`), and the next good iteration adds its bytes.
+pub fn picture(i: u32, jump: bool) {
+    if !enabled() || super::tune::hash_draws() < 2 {
+        return;
+    }
+    let mut d = DRAWS.lock();
+    let here = d.values().filter(|e| e.it == i).count();
+    if here == 0 {
+        return;
+    }
+    if !jump {
+        if i >= 2 {
+            for e in d.values_mut().filter(|e| e.it == i) {
+                e.settle_good();
+            }
+            GOOD_ITS.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(d);
+        complete_catch(i);
+        return;
+    }
+    if CATCH.lock().is_some() {
+        return;
+    }
+    let good_its = GOOD_ITS.load(Ordering::Relaxed);
+    if good_its < 3 {
+        crate::info!("replay catch: jump at iteration {i} after only {good_its} good iterations: not judged");
+        return;
+    }
+    let (mut noisy, mut no_good) = (0, 0);
+    let mut cands: Vec<(Key, Vec<usize>)> = Vec::new();
+    for (k, e) in d.iter().filter(|(_, e)| e.it == i) {
+        if e.noisy {
+            noisy += 1;
+            continue;
+        }
+        if e.good.is_none() {
+            no_good += 1;
+            continue;
+        }
+        if let Some(diff) = e.differing() {
+            cands.push((k.clone(), diff));
+        }
+    }
+    let good_draws = d.values().filter(|e| e.good.is_some()).count();
+    let mut text = vec![format!(
+        "replay catch: jump at iteration {i} ({good_its} good iterations before): {here} draws copied now, {good_draws} in the good iterations; {noisy} noisy (left out), {no_good} with no good value; {} differ",
+        cands.len()
+    )];
+    if cands.is_empty() {
+        let n = NO_INPUT_JUMPS.fetch_add(1, Ordering::Relaxed) + 1;
+        text.push(format!("replay catch: no draw's copied inputs differ from the good iterations (jump {n} so); the cause is not in the vertex inputs copied"));
+        text.iter().for_each(|t| crate::info!("{t}"));
+        return;
+    }
+    for (k, diff) in cands.iter().take(8) {
+        let e = &d[k];
+        let r0 = e.ranges.first();
+        let parts: Vec<String> = diff.iter().take(6).map(|&j| e.ranges.get(j).map_or(format!("range {j} (not in this iteration)"), range_text)).collect();
+        text.push(format!("  {} #{} vs {:#x} code {:016x} ps {:#x}: {}", k.queue, k.index, r0.map_or(0, |r| r.cs), r0.map_or(0, |r| r.code), r0.map_or(0, |r| r.ps), parts.join("; ")));
+    }
+    let (key, diff) = cands[0].clone();
+    let e = &d[&key];
+    let mut parts = Vec::new();
+    for &j in diff.iter().take(4) {
+        let Some(r) = e.ranges.get(j).cloned() else { continue };
+        let Some(bad) = last_bytes(&key, j) else { continue };
+        let guest = super::exec::guest_mapped(r.base, r.len).then(|| unsafe { std::slice::from_raw_parts(::platform::guestspace::host(r.base) as *const u8, r.len as usize) }.to_vec());
+        parts.push((j, r, bad, guest));
+    }
+    drop(d);
+    let draw_queue = key.queue.trim_end_matches(DRAWS_SUFFIX).to_string();
+    let ev = EVENTS.lock();
+    let at = DRAW_EVENTS.lock().get(&(key.queue.clone(), key.index)).copied();
+    let prev = PREV_EVENTS.lock();
+    let at_prev = PREV_DRAW_EVENTS.lock().get(&(key.queue.clone(), key.index)).copied();
+    for (j, r, _, _) in &parts {
+        text.push(format!("writers of range {j} ({}) before the draw (event {at:?}), this iteration:", range_text(r)));
+        text.extend(at.map_or(vec!["  (draw event not recorded)".to_string()], |at| writers(&ev, at, r.base, r.len, &draw_queue)));
+        text.push(format!("the same in the iteration before (draw event {at_prev:?}):"));
+        text.extend(at_prev.map_or(vec!["  (draw event not recorded)".to_string()], |at| writers(&prev, at, r.base, r.len, &draw_queue)));
+    }
+    drop((ev, prev));
+    for t in &text {
+        crate::info!("{t}");
+    }
+    write_catch(&text);
+    *CATCH.lock() = Some(Catch { key, parts, text, done: false });
+}
+
+/// A good iteration after the catch: the caught draw's bytes then, compared dword by dword with
+/// the jump's and guest memory's (`catch-<range>-{bad,good,guest}.bin` beside the text).
+fn complete_catch(i: u32) {
+    let mut g = CATCH.lock();
+    let Some(c) = g.as_mut().filter(|c| !c.done) else { return };
+    c.done = true;
+    c.text.push(format!("good bytes from iteration {i}:"));
+    let dir = crate::run_dir();
+    for (j, r, bad, guest) in &c.parts {
+        let Some(good) = last_bytes(&c.key, *j) else {
+            c.text.push(format!("  range {j}: not copied in iteration {i}"));
+            continue;
+        };
+        let dw = |b: &[u8], k: usize| b.get(4 * k..4 * k + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+        let n = bad.len().max(good.len()) / 4;
+        let differ: Vec<usize> = (0..n).filter(|&k| dw(bad, k) != dw(&good, k)).collect();
+        let guest_bad = guest.as_ref().map(|gb| (0..n).filter(|&k| dw(gb, k) == dw(bad, k)).count());
+        c.text.push(format!(
+            "  range {j} ({}): {} of {n} dwords differ{}",
+            range_text(r),
+            differ.len(),
+            guest_bad.map_or(" (guest memory not mapped)".to_string(), |m| format!("; guest memory after the jump equals the jump's bytes in {m} dwords"))
+        ));
+        if let (Some(&f), Some(&l)) = (differ.first(), differ.last()) {
+            c.text.push(format!("    first differing dword at +{:#x}, last at +{:#x}", 4 * f, 4 * l));
+        }
+        for &k in differ.iter().take(24) {
+            let hex = |v: Option<u32>| v.map_or("--------".to_string(), |v| format!("{v:08x}"));
+            c.text.push(format!("    +{:#06x}: jump {} good {} guest {}", 4 * k, hex(dw(bad, k)), hex(dw(&good, k)), hex(guest.as_ref().and_then(|gb| dw(gb, k)))));
+        }
+        if let Some(dir) = &dir {
+            let _ = std::fs::write(dir.join(format!("catch-{j}-bad.bin")), bad);
+            let _ = std::fs::write(dir.join(format!("catch-{j}-good.bin")), &good);
+            if let Some(gb) = guest {
+                let _ = std::fs::write(dir.join(format!("catch-{j}-guest.bin")), gb);
+            }
+        }
+    }
+    for t in c.text.iter().skip_while(|t| !t.starts_with("good bytes")) {
+        crate::info!("replay catch: {t}");
+    }
+    write_catch(&c.text);
+}
+
+fn write_catch(text: &[String]) {
+    if let Some(dir) = crate::run_dir() {
+        let _ = std::fs::write(dir.join("replay-catch.txt"), text.join("\n") + "\n");
     }
 }
 
@@ -281,6 +601,20 @@ pub fn report(iterations: u32) {
     for (q, f) in &first {
         crate::info!("replay hash: {q}: FIRST command with equal reads and differing writes: {f}");
     }
+    {
+        let d = DRAWS.lock();
+        crate::info!(
+            "replay catch: {} draws keyed, {} noisy across good iterations; {} good iterations; {} draws left out (worker, held, deferred); passes split for the copies: {} before a draw, {} after one; {} jumps with no differing draw input; caught: {}",
+            d.len(),
+            d.values().filter(|e| e.noisy).count(),
+            GOOD_ITS.load(Ordering::Relaxed),
+            DRAWS_SKIPPED.load(Ordering::Relaxed),
+            SPLITS[0].load(Ordering::Relaxed),
+            SPLITS[1].load(Ordering::Relaxed),
+            NO_INPUT_JUMPS.load(Ordering::Relaxed),
+            CATCH.lock().as_ref().map_or("none".to_string(), |c| format!("{} #{}{}", c.key.queue, c.key.index, if c.done { "" } else { " (no good iteration after it)" }))
+        );
+    }
     if first.is_empty() {
         crate::info!("replay hash: no command with equal reads and differing writes");
     }
@@ -315,11 +649,29 @@ static ACCESS_ON: AtomicBool = AtomicBool::new(false);
 enum Event {
     Label { queue: String, kind: u8, addr: u64 },
     Command { queue: String, what: String, reads: Vec<(u64, u64)>, writes: Vec<(u64, u64)> },
+    /// Front end 2's copy of guest [a, e) into the mirror in a batch's prologue (the catcher).
+    Upload { queue: String, a: u64, e: u64 },
+    /// Front end 2's write-back recorded (the catcher).
+    Scatter { queue: String },
 }
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
+/// Events are kept: the first iteration with `DS_REPLAY_ACCESS=1`, every hashed iteration with
+/// the catcher's copies (`tune hash_draws` 2; not both in one replay).
 pub fn access_on() -> bool {
-    ACCESS_ON.load(Ordering::Relaxed)
+    ACCESS_ON.load(Ordering::Relaxed) || draws() >= 2
+}
+
+pub fn access_upload(queue: &str, a: u64, e: u64) {
+    if access_on() {
+        EVENTS.lock().push(Event::Upload { queue: queue.to_string(), a, e });
+    }
+}
+
+pub fn access_scatter(queue: &str) {
+    if access_on() {
+        EVENTS.lock().push(Event::Scatter { queue: queue.to_string() });
+    }
 }
 
 /// The replay's first iteration starts / ended (every queue idle).
@@ -336,10 +688,13 @@ pub fn access_label(queue: &str, kind: u8, addr: u64) {
     }
 }
 
-pub fn access_command(queue: &str, what: String, reads: Vec<(u64, u64)>, writes: Vec<(u64, u64)>) {
+/// Notes a command's ranges; its place among the events.
+pub fn access_command(queue: &str, what: String, reads: Vec<(u64, u64)>, writes: Vec<(u64, u64)>) -> usize {
+    let mut ev = EVENTS.lock();
     if access_on() {
-        EVENTS.lock().push(Event::Command { queue: queue.to_string(), what, reads, writes });
+        ev.push(Event::Command { queue: queue.to_string(), what, reads, writes });
     }
+    ev.len().saturating_sub(1)
 }
 
 /// The pairs, after the first iteration: written to replay-access.txt, counted in the log.
@@ -402,6 +757,48 @@ mod tests {
         assert_eq!(hashes(&a).1, hashes(&b).1);
         assert_ne!(hashes(&a).0, hashes(&b).0);
         assert_ne!(hashes(&a).1, hashes(&c).1);
+    }
+
+    /// The catcher's draw state: good iterations agree or the draw is noisy; a later iteration
+    /// names the ranges that differ from the good value, a missing range included.
+    #[test]
+    fn a_draw_differs_only_from_an_agreeing_good_value() {
+        let mut e = DrawState { cur: vec![1, 2, 3], ..Default::default() };
+        assert_eq!(e.differing(), None, "no good value yet");
+        e.settle_good();
+        e.settle_good();
+        assert!(!e.noisy);
+        e.cur = vec![1, 9, 3];
+        assert_eq!(e.differing(), Some(vec![1]));
+        e.cur = vec![1, 2];
+        assert_eq!(e.differing(), Some(vec![2]), "a range gone counts");
+        e.cur = vec![1, 2, 3];
+        assert_eq!(e.differing(), None);
+        e.cur = vec![1, 2, 4];
+        e.settle_good();
+        assert!(e.noisy, "two good iterations that disagree make it noisy");
+    }
+
+    /// The writers of a range before the draw: commands that wrote it and uploads over it, then
+    /// the writer's later write-backs and label writes and the draw queue's waits.
+    #[test]
+    fn writers_list_the_last_writes_then_their_sync() {
+        let c = |q: &str, w: Vec<(u64, u64)>| Event::Command { queue: q.into(), what: "x".into(), reads: vec![], writes: w };
+        let ev = vec![
+            c("acb", vec![(0x1000, 0x100)]),
+            Event::Upload { queue: "gfx".into(), a: 0x1000, e: 0x2000 },
+            Event::Scatter { queue: "gfx".into() },
+            Event::Label { queue: "gfx".into(), kind: b'W', addr: 0x50 },
+            c("acb", vec![(0x9000, 0x100)]),
+            Event::Label { queue: "gfx".into(), kind: b'E', addr: 0x60 },
+            c("gfx", vec![]),
+        ];
+        let w = writers(&ev, 6, 0x1080, 0x10, "gfx");
+        assert!(w[0].contains("event 0") && w[1].contains("event 1: gfx front end 2 upload"), "{w:?}");
+        assert!(w.iter().any(|l| l.contains("event 2") && l.contains("write-back")));
+        assert!(w.iter().any(|l| l.contains("event 5") && l.contains("label E")), "the draw queue's wait: {w:?}");
+        assert!(!w.iter().any(|l| l.contains("event 4")), "a write elsewhere is not listed");
+        assert!(writers(&ev, 6, 0x7000, 4, "gfx")[0].contains("no write"));
     }
 
     #[test]

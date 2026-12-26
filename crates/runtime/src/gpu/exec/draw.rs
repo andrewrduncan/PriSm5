@@ -1299,7 +1299,7 @@ fn ps_dump(p: &Prepared) {
 /// Whether `skipvs`, `vslist`, `vsdump` or `psdump` is on: the repeat and GPU-append fast paths are then left
 /// out, so every draw reaches `draw_inner`'s check (`skipvs` missed most draws without it).
 fn diag_full_path() -> bool {
-    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed)
+    SKIP_VS_ANY.load(Ordering::Relaxed) || VS_LIST_ON.load(Ordering::Relaxed) || VS_DUMP_ANY.load(Ordering::Relaxed) || PS_DUMP_ANY.load(Ordering::Relaxed) || super::super::replay_hash::draws() >= 1
 }
 
 pub fn toggle_skip_vs(addr: u64) -> bool {
@@ -3877,7 +3877,8 @@ impl Exec {
             return Err(NEEDS_CPU_ARGS.into());
         }
         let direct = direct && !tri_mesh;
-        let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && hal::caps().draw_indirect_count && hal::caps().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
+        // (`tune hash_draws`: every draw bound on the CPU, one recorded draw each.)
+        let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && hal::caps().draw_indirect_count && hal::caps().device_addresses && super::super::replay_hash::draws() == 0 { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
                 return Ok(drawn);
@@ -4235,6 +4236,10 @@ impl Exec {
             }
         }
         let t_prep = since(t0);
+        // The jump catcher's index of this draw among the executor's copied draws, and the index
+        // buffer the draw binds (`tune hash_draws` 2).
+        let mut hash_k: Option<u32> = None;
+        let mut hash_ib: Option<(hal::Buffer, u64, u64, u64)> = None;
         // Buffer-delta draws (`tune buffer_delta`, RENDERER.md): a draw right
         // after a full draw of the same programs, images and samplers with
         // the same context state takes over that draw's texture sync,
@@ -4243,7 +4248,7 @@ impl Exec {
         let delta_mode = super::super::tune::buffer_delta();
         let mut sig = std::mem::take(&mut self.delta_sig);
         let keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
-        let has_sig = !fg_composite && delta_mode != 0 && !batched && gpu_pair.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
+        let has_sig = !fg_composite && delta_mode != 0 && !batched && gpu_pair.is_none() && super::super::replay_hash::draws() == 0 && image_sig([Some(&vs), ps.as_ref()], &mut sig);
         let mut delta = if has_sig { self.delta_check(delta_at, keys, &sig, a.index.is_some()) } else { None };
         if delta.is_some() && self.held {
             // A held executor's reads and its own clears and reloads, as the
@@ -4831,6 +4836,8 @@ impl Exec {
         let gens_hold = (delta.is_some() || expect.is_some()) && self.delta.bind_gens.is_some_and(|g| g == super::bind_gens());
         let mut reused = 0;
         for k in 0..2 {
+            // (The vertex program's inputs are kept for the jump catcher.)
+            super::super::replay_hash::set_vs_bind(k == 0 && super::super::replay_hash::draws() >= 2);
             let p: &mut Prepared = match k {
                 0 => &mut vs,
                 _ => match ps.as_mut() {
@@ -5043,13 +5050,28 @@ impl Exec {
                     *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
                 }
             }
-            if !same || feedback {
+            if super::super::replay_hash::draws() >= 2 {
+                super::super::replay_hash::set_vs_bind(false);
+                if self.deferred || self.par_worker || self.held {
+                    super::super::replay_hash::draw_skipped();
+                } else {
+                    hash_k = Some(super::super::replay_hash::next_index(&format!("{}{}", self.name, super::super::replay_hash::DRAWS_SUFFIX)));
+                }
+            }
+            // (The catcher's copies go outside the pass: one that would go on is split.)
+            if !same || feedback || hash_k.is_some() {
+                if same && !feedback {
+                    super::super::replay_hash::split(false);
+                }
                 if feedback {
                     self.end_rendering();
                 } else {
                     self.end_rendering();
                 }
                 self.barrier_if_wanted(true);
+                if let (Some(k), Some(b)) = (hash_k, bounds.first()) {
+                    self.replay_hash_draw_copy(&vs, ps_addr, b, k, false, None);
+                }
                 // Menu & HUD Size: the interface layer's scaled copy before the composite.
                 if let Some(job) = self.ui_job.take() {
                     super::super::uiscale::record(self.cmd(), job);
@@ -5065,7 +5087,10 @@ impl Exec {
                 let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
                 let reads: Vec<(u64, u64)> = bounds.iter().flat_map(|b| b.reads.iter().copied()).chain(ib).collect();
                 let writes: Vec<(u64, u64)> = bounds.iter().flat_map(|b| b.writes.iter().copied()).collect();
-                super::super::replay_hash::access_command(&self.name, format!("draw vs {:#x} ps {ps_addr:#x}", vs.addr), reads, writes);
+                let ev = super::super::replay_hash::access_command(&self.name, format!("draw vs {:#x} ps {ps_addr:#x}", vs.addr), reads, writes);
+                if let Some(k) = hash_k {
+                    super::super::replay_hash::draw_event(&format!("{}{}", self.name, super::super::replay_hash::DRAWS_SUFFIX), k, ev);
+                }
             }
             if super::job_census_on() {
                 let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
@@ -5429,6 +5454,7 @@ impl Exec {
                     super::INDEX_SNAP_BYTES.fetch_add(a.count as u64 * size as u64, Ordering::Relaxed);
                     let ty = if size == 4 { hal::IndexType::U32 } else { hal::IndexType::U16 };
                     hal::Cmd::raw(cmd).bind_index_buffer(sbuf, soff + sbias, ty);
+                    hash_ib = a.index.map(|(ad, sz)| (sbuf, soff + sbias, a.count as u64 * sz as u64, ad));
                     match gpu_args {
                         Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
                         None => hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance),
@@ -5445,6 +5471,7 @@ impl Exec {
                         self.submit_behind(s);
                     }
                     hal::Cmd::raw(cmd).bind_index_buffer(buffer, addr - start, ty);
+                    hash_ib = Some((buffer, addr - start, bytes, addr));
                     match gpu_args {
                         Some((buf, at, _)) => hal::Cmd::raw(cmd).draw_indexed_indirect(buf, at, 1, 4 * rdna::kernels::ARGS_RECORD),
                         None => hal::Cmd::raw(cmd).draw_indexed(a.count, a.instances, 0, base_vertex, a.first_instance),
@@ -5472,6 +5499,14 @@ impl Exec {
             // (The draws appended to its run use its programs and bindings.)
             if let Some(r) = self.draw_run.as_mut().filter(|r| r.fresh) {
                 r.unseen = why;
+            }
+        }
+        // The jump catcher: the vertex inputs again after the draw, and its index buffer.
+        if let Some(k) = hash_k {
+            self.end_rendering();
+            super::super::replay_hash::split(true);
+            if let Some(b) = bounds.first() {
+                self.replay_hash_draw_copy(&vs, ps_addr, b, k, true, hash_ib);
             }
         }
         #[cfg(unix)]

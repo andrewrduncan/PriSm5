@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 298] = [
+    static ALL: [Tunable; 299] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -351,6 +351,7 @@ pub mod tune {
         Tunable { name: "read_order", env: "DS_READ_ORDER", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fe2_take_all", env: "DS_FE2_TAKE_ALL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fe2_cpu_bytes", env: "DS_FE2_CPU_BYTES", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hash_draws", env: "DS_HASH_DRAWS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1074,6 +1075,7 @@ pub mod tune {
     const READ_ORDER: usize = 295;
     const FE2_TAKE_ALL: usize = 296;
     const FE2_CPU_BYTES: usize = 297;
+    const HASH_DRAWS: usize = 298;
     const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
@@ -1782,6 +1784,7 @@ pub mod tune {
         assert_eq!(ALL[READ_ORDER].name, "read_order");
         assert_eq!(ALL[FE2_TAKE_ALL].name, "fe2_take_all");
         assert_eq!(ALL[FE2_CPU_BYTES].name, "fe2_cpu_bytes");
+        assert_eq!(ALL[HASH_DRAWS].name, "hash_draws");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
@@ -1840,6 +1843,16 @@ pub mod tune {
     /// to guest memory are not overwritten. Turned off, the shadows are dropped.
     pub fn fe2_cpu_bytes() -> bool {
         get(FE2_CPU_BYTES) != 0
+    }
+
+    /// `DS_HASH_DRAWS` (live; diagnosis, sports/mw4-faultb, with `DS_REPLAY_HASH=1` and a frame
+    /// replay; acts only inside replay iterations): 1 sends every draw through the full path (no
+    /// buffer deltas, repeats, GPU-resolved pairs or appended runs), so each title draw is one
+    /// recorded draw; 2 also copies each draw's vertex-program inputs before it and again after it
+    /// (`replay_hash`, the jump catcher). 1 against 2 in one replay counts what the copies'
+    /// barriers change.
+    pub fn hash_draws() -> u64 {
+        get(HASH_DRAWS)
     }
 
     /// Dispatches ordered by the title's synchronization only.

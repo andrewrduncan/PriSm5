@@ -819,6 +819,9 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
                     if dark && counted {
                         block_dark[block] += 1;
                     }
+                    // The jump catcher (`tune hash_draws` 2): good iterations set each draw's value,
+                    // the first counted jump names the draw whose inputs differ.
+                    super::replay_hash::picture(i + 1, jump);
                     if (jump || (dark && !was_dark && counted)) && jump_pictures < 16 {
                         jump_pictures += 1;
                         let _ = crate::hle::libs::videoout::shown_picture(Some(&format!("jump-{}", i + 1)));

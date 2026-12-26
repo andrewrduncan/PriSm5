@@ -4402,6 +4402,12 @@ fn cp_store_from_import_or_fe2(src: u64, bytes: u64) -> bool {
 
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
+/// Whether guest [base, base + size) lies in imported, mapped memory (the jump catcher reads it
+/// after the replay's quiesce, `replay_hash::picture`).
+pub(super) fn guest_mapped(base: u64, size: u64) -> bool {
+    crate::mem::rg_readable(base, size) == Some(true) || span(base, size).is_some()
+}
+
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     revalidate_spans();
     // (A buffer a program does without, at address 0: nothing is mapped there, and asking took
@@ -9685,12 +9691,54 @@ impl Exec {
                             at,
                             len,
                             key: super::replay_hash::Key { queue: self.name.clone(), index },
-                            what: super::replay_hash::Range { res, base, len, after, placement: format!("{placement:?}"), cs: p.addr, code: p.code_hash },
+                            what: super::replay_hash::Range { res, base, len, after, placement: format!("{placement:?}"), cs: p.addr, code: p.code_hash, ps: 0 },
                         },
                     );
                 }
                 Ok(None) => {}
                 Err(e) => crate::warn!("replay hash: no staging buffer: {e}"),
+            }
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
+    }
+
+    /// The jump catcher (`tune hash_draws` 2): copies, on the card, the bindings draw `index`'s
+    /// vertex program reads (and, after the draw, those it writes and the index buffer) into this
+    /// executor's staging buffer, between barriers as `replay_hash_copy`. Recorded outside a render
+    /// pass: the caller ended it (`replay_hash::split`).
+    pub(super) fn replay_hash_draw_copy(&mut self, vs: &Prepared, ps: u64, bound: &Bound, index: u32, after: bool, ib: Option<(hal::Buffer, u64, u64, u64)>) {
+        let mut list: Vec<(u32, u64, u64, String, hal::BufferRange)> =
+            bound.hash_ranges.iter().filter(|r| r.3 || (after && r.4)).map(|r| (r.0, r.1, r.2, format!("{:?}", r.5), r.6)).collect();
+        if let Some((buffer, offset, bytes, guest)) = ib.filter(|_| after) {
+            let n = bytes.min(super::replay_hash::draw_max()) & !3;
+            if n > 0 {
+                list.push((u32::MAX, guest, n, "index buffer".to_string(), hal::BufferRange { buffer, offset, range: n }));
+            }
+        }
+        if list.is_empty() {
+            return;
+        }
+        let cmd = self.cmd();
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
+        let queue = format!("{}{}", self.name, super::replay_hash::DRAWS_SUFFIX);
+        for (res, base, len, placement, src) in list {
+            match super::replay_hash::reserve(&self.name, len) {
+                Ok(Some((sb, at))) => {
+                    hal::Cmd::raw(cmd).copy_buffer(src.buffer, sb, &[hal::BufferCopy { src_offset: src.offset, dst_offset: at, size: len }]);
+                    super::replay_hash::note(
+                        &self.name,
+                        super::replay_hash::Pending {
+                            at,
+                            len,
+                            key: super::replay_hash::Key { queue: queue.clone(), index },
+                            what: super::replay_hash::Range { res, base, len, after, placement, cs: vs.addr, code: vs.code_hash, ps },
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => crate::warn!("replay catch: no staging buffer: {e}"),
             }
         }
         let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
@@ -24197,6 +24245,7 @@ impl Exec {
                         } else {
                             self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: super::resident::mirror_at(cx), size: ce - cx }));
                         }
+                        super::replay_hash::access_upload(&self.name, cx, ce);
                         super::fe2::stamp_upload(cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
@@ -24230,6 +24279,7 @@ impl Exec {
                             return false;
                         }
                         super::fe2::note_memcpy(1);
+                        super::replay_hash::access_upload(&self.name, x, x + PAGE);
                         super::fe2::upload_census(x, x + PAGE);
                         if self.held {
                             // (Read now: checked when held work settles.)
@@ -24327,6 +24377,7 @@ impl Exec {
         // all later work after it: a full one for what follows.)
         if recorded {
             self.barrier_noted();
+            super::replay_hash::access_scatter(&self.name);
         }
         self.ops[OP_FE2_SCATTERS] += 1;
         if seg {
@@ -31222,13 +31273,16 @@ impl Exec {
                                 crate::info!("place: {:?} shader {:#x} resource {i} {base:#x}+{size:#x} ({what}){}: {placement:?}", p.stage, p.addr, if found.tr.plan.resources[i].written { " written" } else { "" });
                             }
                         }
-                        if super::replay_hash::active() && super::replay_hash::chosen(p.code_hash) {
+                        let hash_vs = super::replay_hash::vs_bind();
+                        if super::replay_hash::active() && (hash_vs || super::replay_hash::chosen(p.code_hash)) {
                             let pr = &found.tr.plan.resources[i];
+                            // (A draw's vertex inputs, for the jump catcher: at most `draw_max`.)
+                            let most = if hash_vs { super::replay_hash::draw_max() } else { super::replay_hash::RANGE_MAX };
                             if matches!(*res_i, Resolved::Global(_, None)) {
                                 super::replay_hash::by_address(p.addr, p.code_hash);
                             } else if info.buffer != fx.dummy && info.buffer != hal::Buffer::default() && bound_size > 0 && (pr.read || pr.written) {
-                                let len = bound_size.min(info.range.saturating_sub(bias)).min(super::replay_hash::RANGE_MAX) & !3;
-                                if bound_size > super::replay_hash::RANGE_MAX {
+                                let len = bound_size.min(info.range.saturating_sub(bias)).min(most) & !3;
+                                if bound_size > most {
                                     super::replay_hash::cut();
                                 }
                                 if len > 0 {
