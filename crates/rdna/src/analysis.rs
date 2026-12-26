@@ -664,6 +664,34 @@ pub enum ResKind {
     /// `dwords` is the table's V#, `Resource::table` the pc of the
     /// s_buffer_load_dwordx8 that reads the T#.
     ImageTable,
+    /// A T# only the running program knows (built from records a draw's data picks, partly
+    /// overwritten, or lost to the analysis), read and not written: the translation looks its
+    /// image up at run time in the heap of image views (`translate::RUNTIME_SET`) by the T#'s own
+    /// words (`set_runtime_images`; `dwords` as the analysis found them, for the log only).
+    RuntimeImage,
+}
+
+/// Images whose T# the analysis cannot resolve become run-time images (`ResKind::RuntimeImage`)
+/// instead of an error that drops the program (`DS_RUNTIME_IMAGES`; off: the error, as before).
+static RUNTIME_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns run-time images on or off (`ResKind::RuntimeImage`) for the analyses that follow.
+pub fn set_runtime_images(on: bool) {
+    RUNTIME_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether run-time images are on (`set_runtime_images`, or this thread's `runtime_images_here`).
+pub fn runtime_images() -> bool {
+    RUNTIME_IMAGES.load(std::sync::atomic::Ordering::Relaxed) || HERE.with(|h| h.get())
+}
+
+thread_local! {
+    static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run-time images on for this thread's analyses only (tests beside others that run at once).
+pub fn runtime_images_here(on: bool) {
+    HERE.with(|h| h.set(on));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -776,6 +804,9 @@ pub struct Plan {
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
     /// Native descriptor admission must not treat those words as proven constants.
     pub approximate_samplers: HashSet<usize>,
+    /// Of those, the samplers whose S# the program reads from memory as it runs (run-time images
+    /// on): looked up in the run-time heap by their words, the default S# until learned.
+    pub runtime_samplers: HashSet<usize>,
     /// s_buffer_load pc -> provenance of the V# it reads through.
     pub table_loads: HashMap<u32, Vec<Prov>>,
     /// Per such load: its immediate offset, its whole offset when constant, and a number its
@@ -2165,7 +2196,12 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 // constant-buffer value, merged by the analysis): a default S# (linear filters,
                 // wrap, the whole LOD range: the title's usual one) rather than refusing the
                 // program, which drops its draws. Filtering and addressing may differ.
-                plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                if runtime_images() && r.dwords.iter().all(|p| matches!(p, Prov::Table(..) | Prov::Unknown)) {
+                    plan.notes.push(format!("sampler resource {i} ({:?}): an S# only known when the program runs, looked up in the heap (a default linear, wrapping S# until learned)", r.dwords));
+                    plan.runtime_samplers.insert(i);
+                } else {
+                    plan.notes.push(format!("sampler resource {i} unresolvable ({:?}): a default linear, wrapping S# used", r.dwords));
+                }
                 plan.approximate_samplers.insert(i);
                 r.dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
                 continue;
@@ -2181,6 +2217,15 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 // base do; the resource stays as a run-time buffer nothing is bound for.
                 (r.kind, r.dwords, r.runtime) = (ResKind::Buffer, vec![Prov::Const(0); 4], true);
                 plan.inst_res.retain(|_, x| x.0 != i);
+                continue;
+            }
+            if matches!(r.kind, ResKind::Image | ResKind::ImageTable) && !r.written && runtime_images() {
+                // (Read through the heap of image views by its own words when the program
+                // runs: drawn, where the error below drops the program.)
+                // (An image table whose own V# is unknown: each instruction's T# is in its SGPRs
+                // all the same, as the table load left it.)
+                plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, looked up in the image heap ({:?})", r.kind, r.dwords));
+                (r.kind, r.table) = (ResKind::RuntimeImage, None);
                 continue;
             }
             plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));

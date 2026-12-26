@@ -13,7 +13,7 @@ mod buffer;
 mod components;
 mod export;
 mod global;
-mod image;
+pub(crate) mod image;
 mod inputs;
 mod interp;
 mod lds;

@@ -808,6 +808,7 @@ fn resource_extent(r: &rdna::analysis::Resource, d: Option<&[u32]>, bounded_buff
         (ResKind::Global, _) => Err("global pointer is unresolved"),
         (ResKind::Image, _) => Err("image backing has no raw extent"),
         (ResKind::ImageTable, _) => Err("image descriptor table has no raw extent"),
+        (ResKind::RuntimeImage, _) => Err("run-time image has no raw extent"),
         (ResKind::Sampler, _) => Err("sampler has no raw extent"),
     }
 }

@@ -257,11 +257,27 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let svar = tr.sampler_var(sidx, has_c && !manual_cmp && !get_lod)?;
-    let sampler = e(tr.b.load(tr.sampler_ty, None, svar, None, []))?;
+    let compare = has_c && !manual_cmp && !get_lod;
+    // An S# only known as the program runs: the heap's sampler its words name (comparing ones
+    // keep the default S#: the heap holds plain samplers).
+    let runtime_sampler = !compare && tr.plan.runtime_samplers.contains(&sidx);
+    let sampler = if runtime_sampler {
+        let arr = tr.runtime_sampler_heap();
+        let idx = super::image::runtime_slot(tr, ins, ins.mimg_ssamp() as u32, true, crate::translate::RUNTIME_SAMPLER_CLASS)?;
+        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, tr.sampler_ty);
+        let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
+        tr.b.decorate(p, Decoration::NonUniform, []);
+        let s = e(tr.b.load(tr.sampler_ty, None, p, None, []))?;
+        tr.b.decorate(s, Decoration::NonUniform, []);
+        s
+    } else {
+        let svar = tr.sampler_var(sidx, compare)?;
+        e(tr.b.load(tr.sampler_ty, None, svar, None, []))?
+    };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
-    if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {
+    let runtime_image = tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.runtime_images.contains_key(&r));
+    if runtime_sampler || runtime_image || tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {
         tr.b.decorate(simg, Decoration::NonUniform, []);
     }
     let mut ad = Addr { ins, next: 0 };

@@ -1445,7 +1445,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                     }
                 }
             }
-            ResKind::ImageTable => {
+            ResKind::ImageTable | ResKind::RuntimeImage => {
                 FAIL_AT[3].fetch_add(1, Ordering::Relaxed);
                 fail(resources, res_addrs);
                 return None;
