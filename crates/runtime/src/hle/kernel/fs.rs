@@ -579,8 +579,22 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         }
         Err(e) => {
             crate::warn!("open '{path}' -> {}: {e}", host.display());
+            if wants_write {
+                failed_change(path, &e);
+            }
             sce(io_errno(&e))
         }
+    }
+}
+
+/// A change to guest file or directory `path` failed: a real failure (not 'not found', 'exists'
+/// or 'not empty', which titles meet in normal use: a probe, O_EXCL, unlink if there) inside a save
+/// data transaction's staging copy keeps that transaction from being published
+/// (`savedata::note_failed_write`).
+fn failed_change(path: &str, e: &std::io::Error) {
+    use std::io::ErrorKind::{AlreadyExists, DirectoryNotEmpty, NotFound};
+    if !matches!(e.kind(), NotFound | AlreadyExists | DirectoryNotEmpty) {
+        crate::hle::libs::savedata::note_failed_write(path);
     }
 }
 
@@ -928,6 +942,11 @@ pub fn stat_path(path: &str, out: *mut Stat) -> i32 {
     }
 }
 
+/// The guest path open as `fd` (None: not open).
+pub fn fd_path(fd: i32) -> Option<String> {
+    get_fd(fd).map(|f| f.path.clone())
+}
+
 /// Whether `fd` is an open file, folder or console stream.
 pub fn is_open(fd: i32) -> bool {
     get_fd(fd).is_some()
@@ -999,7 +1018,10 @@ pub fn vfs_mkdir(path: &str) -> i32 {
     }
     match std::fs::create_dir(&p) {
         Ok(()) => 0,
-        Err(e) => sce(io_errno(&e)),
+        Err(e) => {
+            failed_change(path, &e);
+            sce(io_errno(&e))
+        }
     }
 }
 
@@ -1007,7 +1029,10 @@ pub fn vfs_rmdir(path: &str) -> i32 {
     match writable_target(path) {
         Ok(p) => match std::fs::remove_dir(&p) {
             Ok(()) => 0,
-            Err(e) => sce(io_errno(&e)),
+            Err(e) => {
+                failed_change(path, &e);
+                sce(io_errno(&e))
+            }
         },
         Err(e) => sce(e),
     }
@@ -1017,7 +1042,10 @@ pub fn vfs_unlink(path: &str) -> i32 {
     match writable_target(path) {
         Ok(p) => match std::fs::remove_file(&p) {
             Ok(()) => 0,
-            Err(e) => sce(io_errno(&e)),
+            Err(e) => {
+                failed_change(path, &e);
+                sce(io_errno(&e))
+            }
         },
         Err(e) => sce(e),
     }
@@ -1027,7 +1055,11 @@ pub fn vfs_rename(from: &str, to: &str) -> i32 {
     match (writable_target(from), writable_target(to)) {
         (Ok(a), Ok(b)) => match std::fs::rename(&a, &b) {
             Ok(()) => 0,
-            Err(e) => sce(io_errno(&e)),
+            Err(e) => {
+                failed_change(from, &e);
+                failed_change(to, &e);
+                sce(io_errno(&e))
+            }
         },
         (Err(e), _) | (_, Err(e)) => sce(e),
     }
