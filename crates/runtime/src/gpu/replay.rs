@@ -193,7 +193,7 @@ const JUMP_BLOCKS: usize = 8;
 const JUMP_LUMA: u8 = 24;
 /// An all-dark picture: the coarse blocks' mean luma below this (counted apart from jumps
 /// in giant pieces: a jump into or out of a dark picture is not one).
-const DARK_LUMA: u64 = 10;
+const DARK_LUMA: u64 = 13;
 
 fn sig_mean(sig: &[u8]) -> u64 {
     sig.iter().map(|&v| v as u64).sum::<u64>() / sig.len().max(1) as u64

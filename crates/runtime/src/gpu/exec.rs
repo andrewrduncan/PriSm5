@@ -7616,9 +7616,33 @@ fn barrier_queue() -> Option<&'static str> {
 /// wait to its own hand-over, so no two queues' batches run at once and they run in hand-over
 /// order. Each wait ends after 2 s (counted in `QUEUE_SERIAL_N[1]`): a batch waiting on the GPU
 /// for work not yet handed over cannot deadlock it.
+/// `tune queue_serial`: 1 every queue as above; 2 only the graphics queue, an asynchronous
+/// compute queue's id (32 = acb0x20, 40 = acb0x28, 82 = acb0x52) only that queue: its
+/// batches run alone (each waits for every earlier batch, and every other queue's submission
+/// waits for its latest one, `SERIAL_LAST`); the others overlap each other as usual.
 fn queue_serial() -> bool {
     super::tune::queue_serial()
 }
+
+/// Whether executor `name` is the queue `tune queue_serial` names (`queue_serial`).
+fn serial_queue_is(v: u64, name: &str) -> bool {
+    match v {
+        1 => true,
+        2 => name == "gpu-gfx",
+        id => name.strip_prefix("gpu-acb0x").and_then(|h| u64::from_str_radix(h, 16).ok()) == Some(id),
+    }
+}
+#[cfg(test)]
+#[test]
+fn serial_queue_names_one_queue() {
+    assert!(serial_queue_is(1, "gpu-acb0x52") && serial_queue_is(1, "gpu-gfx"));
+    assert!(serial_queue_is(2, "gpu-gfx") && !serial_queue_is(2, "gpu-acb0x28"));
+    assert!(serial_queue_is(0x28, "gpu-acb0x28") && !serial_queue_is(0x28, "gpu-acb0x20") && !serial_queue_is(0x28, "gpu-gfx"));
+}
+
+/// `queue_serial` naming one queue: the sequence number its latest batch was handed over
+/// with (as seen when it took `QUEUE_SERIAL`: no other queue hands over while it is held).
+static SERIAL_LAST: AtomicU64 = AtomicU64::new(0);
 static QUEUE_SERIAL: Mutex<()> = Mutex::new(());
 /// `DS_QUEUE_SERIAL`: [waits, waits ended by the 2 s limit].
 static QUEUE_SERIAL_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -21875,8 +21899,14 @@ impl Exec {
         }
         let _serial = (queue_serial() && !self.deferred && !self.par_worker).then(|| {
             let g = QUEUE_SERIAL.lock();
+            let v = super::tune::queue_serial_value();
+            let named = serial_queue_is(v, &self.name);
+            let upto = if named { next_seq().saturating_sub(1) } else { SERIAL_LAST.load(Ordering::Relaxed) };
+            if named && v != 1 {
+                SERIAL_LAST.store(next_seq(), Ordering::Relaxed);
+            }
             let n = QUEUE_SERIAL_N[0].fetch_add(1, Ordering::Relaxed);
-            if !wait_done_for(next_seq().saturating_sub(1), std::time::Duration::from_secs(2)) {
+            if !wait_done_for(upto, std::time::Duration::from_secs(2)) {
                 let t = QUEUE_SERIAL_N[1].fetch_add(1, Ordering::Relaxed);
                 if t < 20 {
                     crate::warn!("gpu[{}]: DS_QUEUE_SERIAL: earlier batches not done after 2 s (done {}, next {}); submitted anyway", self.name, done_seq(), next_seq());

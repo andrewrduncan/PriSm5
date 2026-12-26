@@ -1748,6 +1748,11 @@ pub mod tune {
         get(QUEUE_SERIAL) != 0
     }
 
+    /// `queue_serial`'s value (1 all queues, else the one queue it names: `exec::queue_serial`).
+    pub fn queue_serial_value() -> u64 {
+        get(QUEUE_SERIAL)
+    }
+
     /// Dispatches ordered by the title's synchronization only.
     #[inline]
     pub fn lazy_barriers() -> bool {
