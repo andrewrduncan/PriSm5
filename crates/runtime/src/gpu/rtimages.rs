@@ -27,7 +27,7 @@ use super::hal;
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{
-    runtime_heap_class, runtime_image_key, runtime_image_start, ImageDim, NumClass, RUNTIME_DIR_DWORDS, RUNTIME_SAMPLER_BINDING, RUNTIME_SAMPLER_CLASS, RUNTIME_GEN_BINDING, RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING,
+    runtime_heap_class, runtime_image_key, runtime_image_start, ImageDim, NumClass, RUNTIME_DIR_DWORDS, RUNTIME_SAMPLER_BINDING, RUNTIME_SAMPLER_CLASS, RUNTIME_GEN_BINDING, RUNTIME_GEN_SET, RUNTIME_SET, RUNTIME_DIR_ENTRIES, RUNTIME_DIR_HEADER, RUNTIME_DIR_NOTED, RUNTIME_DIR_PROBES, RUNTIME_DIR_RING, RUNTIME_HEAP_LEN, RUNTIME_NOTED, RUNTIME_RING,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -86,12 +86,13 @@ fn view_dim(dim: ImageDim) -> hal::ViewDim {
 }
 
 struct Heap {
-    layout: vk::DescriptorSetLayout,
-    set: vk::DescriptorSet,
+    /// The layouts of the views' set (`RUNTIME_SET`) and of the generation's (`RUNTIME_GEN_SET`).
+    layouts: [vk::DescriptorSetLayout; 2],
+    sets: [vk::DescriptorSet; 2],
     dir: *mut u32,
     /// The generation buffer's words (`GEN_STRIDE` apart).
     gens: *mut u32,
-    /// The generation of the entries learned last; batches recorded from now on take it.
+    /// The generation of the entries learned last (`learn` gives a command the one its images are of).
     generation: u32,
     /// (key low, key high, class) to its heap slot.
     slots: HashMap<(u32, u32, u32), u32>,
@@ -141,8 +142,8 @@ pub static COMMANDS: AtomicU64 = AtomicU64::new(0);
 pub static ADDED: AtomicU64 = AtomicU64::new(0);
 pub static LEARN_NS: AtomicU64 = AtomicU64::new(0);
 
-/// The heap's set layout, made with the heap at first use; None when off or it failed.
-pub fn layout() -> Option<vk::DescriptorSetLayout> {
+/// The heap's set layouts (sets 1 and 2 of a pipeline layout), made with the heap at first use; None when off or it failed.
+pub fn layout() -> Option<[vk::DescriptorSetLayout; 2]> {
     if !on() {
         return None;
     }
@@ -158,7 +159,7 @@ pub fn layout() -> Option<vk::DescriptorSetLayout> {
             }
         }
     }
-    g.as_ref().map(|h| h.layout)
+    g.as_ref().map(|h| h.layouts)
 }
 
 fn make() -> Result<Heap, String> {
@@ -174,16 +175,17 @@ fn make() -> Result<Heap, String> {
         }
         bindings.push(vk::DescriptorSetLayoutBinding::default().binding(RUNTIME_SAMPLER_BINDING).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(RUNTIME_HEAP_LEN).stage_flags(vk::ShaderStageFlags::ALL));
         flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING);
-        bindings.push(vk::DescriptorSetLayoutBinding::default().binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL));
-        flags.push(vk::DescriptorBindingFlags::empty());
         let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         let layout = c
             .device
             .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut bf), None)
             .map_err(|e| format!("set layout: {e}"))?;
+        // (The generation's set: a dynamic buffer may not stand in a layout whose bindings are
+        // updated after they are bound.)
+        let gen_binding = [vk::DescriptorSetLayoutBinding::default().binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)];
+        let gen_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&gen_binding), None).map_err(|e| format!("generation's set layout: {e}"))?;
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: 1 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: CLASSES * RUNTIME_HEAP_LEN },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: RUNTIME_HEAP_LEN },
         ];
@@ -192,6 +194,9 @@ fn make() -> Result<Heap, String> {
             .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes), None)
             .map_err(|e| format!("pool: {e}"))?;
         let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[layout])).map_err(|e| format!("set: {e}"))?[0];
+        let gen_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: 1 }];
+        let gen_pool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&gen_sizes), None).map_err(|e| format!("generation's pool: {e}"))?;
+        let gen_set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(gen_pool).set_layouts(&[gen_layout])).map_err(|e| format!("generation's set: {e}"))?[0];
         let bytes = 4 * RUNTIME_DIR_DWORDS as u64;
         let (buf, _mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         std::ptr::write_bytes(ptr, 0, bytes as usize);
@@ -201,31 +206,41 @@ fn make() -> Result<Heap, String> {
         let (gbuf, _gmem, gptr) = c.host_buffer(gbytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         std::ptr::write_bytes(gptr, 0, gbytes as usize);
         let ginfo = [vk::DescriptorBufferInfo { buffer: gbuf, offset: 0, range: 16 }];
-        c.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&ginfo)], &[]);
+        c.device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(gen_set).dst_binding(RUNTIME_GEN_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).buffer_info(&ginfo)], &[]);
         crate::info!("run-time images: heap of {CLASSES} classes x {RUNTIME_HEAP_LEN} views, directory of {RUNTIME_DIR_ENTRIES} entries ({} KiB)", bytes / 1024);
-        Ok(Heap { layout, set, dir: ptr as *mut u32, gens: gptr as *mut u32, generation: 0, slots: HashMap::new(), next: [1; CLASSES as usize + 1], zeros: false, learned: Vec::new(), samplers: 0, images: Vec::new(), frame: u64::MAX })
+        Ok(Heap { layouts: [layout, gen_layout], sets: [set, gen_set], dir: ptr as *mut u32, gens: gptr as *mut u32, generation: 0, slots: HashMap::new(), next: [1; CLASSES as usize + 1], zeros: false, learned: Vec::new(), samplers: 0, images: Vec::new(), frame: u64::MAX })
     }
 }
 
-/// A pipeline layout made with the heap's set (`layout`) as set 1.
+/// A pipeline layout made with the heap's sets (`layout`) as sets 1 and 2.
 pub fn note_layout(l: vk::PipelineLayout) {
     use ash::vk::Handle;
     LAYOUTS.lock().get_or_insert_with(HashSet::new).insert(l.as_raw());
 }
 
-/// Binds the heap's set where `layout` has it (after the command's own set 0).
-pub fn bind(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout) {
+/// The generation a command of these stages binds: the oldest of those `learn` gave them. Every
+/// stage keeps the images of its own, so what the oldest one's entries name is kept with the
+/// command. 0, whose entries are none, where no stage has one.
+pub fn oldest(stages: impl Iterator<Item = Option<u32>>) -> u32 {
+    stages.flatten().min().unwrap_or(0)
+}
+
+/// Binds the heap's sets where `layout` has them (after the command's own set 0). `generation`:
+/// the one `learn` gave with the images kept with the command (`oldest`), never the heap's own at
+/// this time: another recorder may have learned since, and what it learned is not kept with, nor
+/// ordered before, this command.
+pub fn bind(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout, generation: u32) {
     use ash::vk::Handle;
     if !on() || !LAYOUTS.lock().as_ref().is_some_and(|s| s.contains(&layout.as_raw())) {
         return;
     }
-    // (The batch's generation: the entries learned so far, none learned after.)
-    let Some((set, generation)) = HEAP.lock().as_ref().map(|h| (h.set, h.generation)) else { return };
+    let Some(sets) = HEAP.lock().as_ref().map(|h| h.sets) else { return };
     let offset = [(GEN_STRIDE * (generation % GENS) as u64) as u32];
+    const { assert!(RUNTIME_GEN_SET == RUNTIME_SET + 1) };
     unsafe { super::vk::ctx().device.cmd_bind_descriptor_sets(cmd, match at {
         hal::BindPoint::Graphics => vk::PipelineBindPoint::GRAPHICS,
         hal::BindPoint::Compute => vk::PipelineBindPoint::COMPUTE,
-    }, layout, rdna::translate::RUNTIME_SET, &[set], &offset) };
+    }, layout, RUNTIME_SET, &sets, &offset) };
 }
 
 /// After a batch completed: the ring's records into the pending list (those whose key is the
@@ -279,10 +294,11 @@ pub fn completed() {
 }
 
 /// Learns the pending T#s (the image cache's views of them, a slot and a directory entry each)
-/// and adds every learned image to `images` (the command's, prepared as bound ones are).
-pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::Image>) -> Result<(), String> {
+/// and adds every learned image to `images` (the command's, prepared as bound ones are). Returns
+/// the generation those images are of: what the command binds (`bind`).
+pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::Image>) -> Result<u32, String> {
     if !on() {
-        return Ok(());
+        return Ok(0);
     }
     let t0 = std::time::Instant::now();
     let r = learn_timed(im, frame, images);
@@ -291,18 +307,18 @@ pub fn learn(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::I
     r
 }
 
-fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::Image>) -> Result<(), String> {
+fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal::Image>) -> Result<u32, String> {
     let pending = std::mem::take(&mut *PENDING.lock());
     let mut g = HEAP.lock();
-    let Some(h) = g.as_mut() else { return Ok(()) };
+    let Some(h) = g.as_mut() else { return Ok(0) };
     let dev = &super::vk::ctx().device;
     let write = |h: &Heap, class: u32, slot: u32, view: hal::ImageView| {
         let info = [hal::image_binding(view)];
-        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
+        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.sets[0]).dst_binding(1 + class).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&info)], &[]) };
     };
     let write_sampler = |h: &Heap, slot: u32, s: hal::Sampler| {
         let info = [hal::sampler_binding(s)];
-        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.set).dst_binding(RUNTIME_SAMPLER_BINDING).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info)], &[]) };
+        unsafe { dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(h.sets[0]).dst_binding(RUNTIME_SAMPLER_BINDING).dst_array_element(slot).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info)], &[]) };
     };
     if !h.zeros {
         for c in 0..CLASSES {
@@ -413,7 +429,7 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
     }
     images.extend_from_slice(&h.images);
     ADDED.fetch_add(h.images.len() as u64, Ordering::Relaxed);
-    Ok(())
+    Ok(h.generation)
 }
 
 /// A new slot of `class` and a free directory entry within the probes the programs make for the
@@ -455,7 +471,9 @@ fn put_entry(dir: *mut u32, e: u32, key: (u32, u32), slot: u32, class: u32, gene
 }
 
 /// Makes entry `e` one no probe takes (its slot keeps its view: a batch recorded before may
-/// still read it, and the image it holds keeps it alive).
+/// still read it, and the image it holds keeps it alive). It takes effect at once, also for
+/// batches still running: their later reads of that image find no entry and give zeros, black
+/// for up to a frame where an image was made again.
 fn kill_entry(dir: *mut u32, e: u32) {
     DEAD_ENTRIES.fetch_add(1, Ordering::Relaxed);
     unsafe { std::ptr::write_volatile(dir.add(4 * e as usize + 3), DEAD) };
@@ -522,6 +540,12 @@ mod tests {
         assert_eq!(probe(&dir, 5).map(|x| dir[4 * x as usize + 2]), Some(7));
         // A batch recorded before the entry's generation doesn't take it.
         assert_eq!(probe(&dir, 4), None);
+        // Two recorders: the first learned up to generation 4, then the second learned this entry
+        // as 5, then the first binds. It binds what it was given, and does not see the entry.
+        assert_eq!(probe(&dir, oldest([Some(4)].into_iter())), None);
+        // Two stages, one prepared before and one after it: the older one's.
+        assert_eq!(probe(&dir, oldest([Some(5), None, Some(4)].into_iter())), None);
+        assert_eq!(oldest([None, None].into_iter()), 0);
         // A dead entry is taken by none, and its place stays taken.
         kill_entry(dir.as_mut_ptr(), e);
         assert_eq!(probe(&dir, 9), None);

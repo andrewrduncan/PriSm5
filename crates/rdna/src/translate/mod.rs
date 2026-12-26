@@ -1630,11 +1630,13 @@ pub const RUNTIME_DIR_PROBES: u32 = 8;
 /// runtime when it reads the ring), then `RUNTIME_NOTED` pairs (keys noted missed, against repeats),
 /// then the ring: `RUNTIME_RING` records of 12 dwords (the T#'s 8 words, its class, 3 unused).
 pub const RUNTIME_NOTED: u32 = 1024;
-/// Binding in `RUNTIME_SET` of the batch's generation (its first word, through a dynamic offset
-/// chosen when the batch binds the set): a directory entry's class word holds the class in bits
-/// 0-7 and the generation it was learned in above; a probe takes only entries not newer than
-/// its batch, so a batch never uses a slot written after it was recorded.
-pub const RUNTIME_GEN_BINDING: u32 = 16;
+/// Set and binding of the command's generation (its first word, through a dynamic offset chosen
+/// when the command binds it; a set of its own, as a layout with bindings updated after they are
+/// bound may have no dynamic buffer): a directory entry's class word holds the class in bits 0-7
+/// and the generation it was learned in above; a probe takes only entries not newer than its
+/// command's, so a command never uses a slot whose image is not kept with it.
+pub const RUNTIME_GEN_SET: u32 = 2;
+pub const RUNTIME_GEN_BINDING: u32 = 0;
 /// Run-time samplers (`Plan::runtime_samplers`): their array in `RUNTIME_SET` (`RUNTIME_HEAP_LEN`
 /// samplers, entry 0 the default S#'s), and the heap class their directory entries and ring
 /// records carry (the S#'s four words, then four zeros, keyed as a T#).
@@ -3613,8 +3615,8 @@ impl<'a> T<'a> {
         id
     }
 
-    /// The run-time heap's directory and generation variables (`RUNTIME_SET` bindings 0 and
-    /// `RUNTIME_GEN_BINDING`), declared at the first run-time image or sampler.
+    /// The run-time heap's directory and generation variables (`RUNTIME_SET` binding 0 and
+    /// `RUNTIME_GEN_SET`), declared at the first run-time image or sampler.
     pub fn runtime_directory(&mut self) {
         if self.runtime_dir.is_some() {
             return;
@@ -3625,7 +3627,7 @@ impl<'a> T<'a> {
         self.runtime_dir = Some(d);
         self.runtime_heaps |= 1;
         let g = self.sb_var();
-        self.b.decorate(g, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_SET)]);
+        self.b.decorate(g, Decoration::DescriptorSet, [Operand::LiteralBit32(RUNTIME_GEN_SET)]);
         self.b.decorate(g, Decoration::Binding, [Operand::LiteralBit32(RUNTIME_GEN_BINDING)]);
         self.runtime_gen = Some(g);
     }
