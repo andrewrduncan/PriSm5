@@ -336,7 +336,7 @@ pub mod tune {
         Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
@@ -1007,8 +1007,9 @@ pub mod tune {
 
     /// A depth image's stencil is fed from a GPU-written colour image at its stencil plane of
     /// its size, whose texels hold the samples' stencil bytes (`Exec::feed_stencil`): sample 0,
-    /// which our single-sampled rendering stands for. 0: the stencil keeps what was drawn into it
-    /// (comparison).
+    /// which our single-sampled rendering stands for. 0 (the default): the stencil keeps what was
+    /// drawn into it. Off since 2026-12-26: with it a title's shaded ground came out nearly black
+    /// in most starts (which feed does it is open); a title whose lighting needs it sets it to 1.
     #[inline]
     pub fn stencil_feed() -> bool {
         get(STENCIL_FEED) != 0
