@@ -162,7 +162,8 @@ pub(super) fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<
 
 /// Loads `n` dwords at byte address `addr`: one 8/16-byte access when the
 /// address is aligned to it (n = 2 or 4), else dword by dword (`bytes`:
-/// unaligned-safe byte loads instead of dword-truncated addresses).
+/// byte loads always; otherwise byte loads only in lanes whose address is not a
+/// multiple of 4, as the console's unaligned buffer loads read).
 pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool) -> R<Vec<Word>> {
     let u = tr.t.u32;
     let scalar = |tr: &mut T| -> R<Vec<Word>> {
@@ -174,12 +175,41 @@ pub(super) fn load_dwords(tr: &mut T, var: Word, addr: Word, n: u32, bytes: bool
                 v.push(load_bytes(tr, var, a, 4)?);
             }
         } else {
+            // A buffer load at an address that is not a multiple of 4 reads the bytes at that
+            // address (the unaligned access the console's buffer loads make), not the dword the
+            // low bits fall in: such a lane takes the dwords byte by byte. (MW4's cluster program
+            // loads at byte 20 + an odd offset and keeps 24 bits: with the low bits dropped every
+            // cluster began its local indices at 0, 2026-12-26.)
+            let three = tr.u(3);
+            let low = e(tr.b.bitwise_and(u, None, addr, three))?;
+            let z = tr.u(0);
+            let al = e(tr.b.i_equal(tr.t.bool_, None, low, z))?;
+            let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(al, then_b, else_b, []))?;
+            e(tr.b.begin_block(Some(then_b)))?;
             let two = tr.u(2);
             let idx = e(tr.b.shift_right_logical(u, None, addr, two))?;
+            let mut va = Vec::new();
             for k in 0..n {
                 let kk = tr.u(k);
                 let i = e(tr.b.i_add(u, None, idx, kk))?;
-                v.push(load_dword(tr, var, i)?);
+                va.push(load_dword(tr, var, i)?);
+            }
+            let then_end = tr.current_label()?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(else_b)))?;
+            let mut vb = Vec::new();
+            for k in 0..n {
+                let o = tr.u(4 * k);
+                let a = e(tr.b.i_add(u, None, addr, o))?;
+                vb.push(load_bytes(tr, var, a, 4)?);
+            }
+            let else_end = tr.current_label()?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(merge)))?;
+            for k in 0..n as usize {
+                v.push(e(tr.b.phi(u, None, [(va[k], then_end), (vb[k], else_end)]))?);
             }
         }
         Ok(v)

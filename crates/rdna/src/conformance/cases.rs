@@ -404,12 +404,42 @@ pub(super) fn all() -> Vec<Case> {
     v.extend([first_bit_of_a_number(false), first_bit_of_a_number(true)]);
     v.extend([lanes_of_both_halves(false), lanes_of_both_halves(true)]);
     v.push(sum_of_a_wave_in_part());
+    v.push(unaligned_buffer_loads());
     v.extend([spills_and_waterfall(false), spills_and_waterfall(true)]);
     v.extend([relative_reads(false), relative_reads(true), scalars_between(false), scalars_between(true)]);
     for waves in [1, 4] {
         v.extend([swaps_between_lanes(false, waves), swaps_between_lanes(true, waves)]);
     }
     v
+}
+
+/// A buffer dword load at an address that is not a multiple of 4 reads the four bytes at that
+/// address, as the console's buffer loads do (unaligned access): not the dword the low bits fall
+/// in. Each lane loads at byte lane * 5 + 1 + 20 (every alignment), a dword and a dwordx2.
+fn unaligned_buffer_loads() -> Case {
+    let lanes = 32;
+    let mut a = Asm::new();
+    prologue(&mut a);
+    a.vop2("v_mul_u32_u24", 3, I(5), 0); // v3 = lane * 5
+    a.vop2("v_add_u32", 3, I(1), 3); // v3 = lane * 5 + 1
+    a.mubuf("buffer_load_dword", 4, 3, 0, I(0), 20, true, false);
+    a.mubuf("buffer_load_dwordx2", 5, 3, 0, I(0), 24, true, false);
+    a.sopp("s_waitcnt", 0);
+    store(&mut a, 4, 0, lanes);
+    store(&mut a, 5, 1, lanes);
+    store(&mut a, 6, 2, lanes);
+    a.end();
+    let input: Vec<u32> = (0..64u32).map(|i| 0x0403_0201u32.wrapping_mul(i + 1) ^ (i << 24)).collect();
+    let bytes: Vec<u8> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let at = |b: usize| u32::from_le_bytes([bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]);
+    let mut expect = unwritten(3, lanes);
+    for l in 0..lanes as usize {
+        let b = l * 5 + 1;
+        expect[l] = at(b + 20);
+        expect[lanes as usize + l] = at(b + 24);
+        expect[2 * lanes as usize + l] = at(b + 28);
+    }
+    Case { name: "unaligned buffer dword loads read the bytes at the address".into(), wave64: false, waves: 1, lds: 0, code: a.words(), input, expect, slots: vec![] }
 }
 
 /// SCRATCH memory is each lane's own: dwords, bytes and shorts (signed, D16 into either half)
