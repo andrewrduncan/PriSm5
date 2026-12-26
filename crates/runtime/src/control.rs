@@ -92,7 +92,7 @@ pub const COMMANDS: &[&str] = &[
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
     "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
-    "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
+    "frametimes", "gputimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
     "vmas", "memscan", "panel", "fds", "peek", "quit",
 ];
@@ -973,6 +973,17 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // Intervals between presented flips since the last
                 // `frametimes` (`gpu::pacing`).
                 info!("frame times at flip {flip}: {}", gpu::pacing::report_and_reset());
+                Ok(())
+            }
+            "gputimes" => {
+                // `gputimes on`, `gputimes off`: the GPU's time by shader between the two, a table in
+                // the run's directory (`gpu::exec::gpu_times`).
+                if let Some(t) = gpu::exec::gpu_times(parts.next() != Some("off")) {
+                    info!("gpu times at flip {flip}: {}", t.lines().next().unwrap_or(""));
+                    if let Some(d) = crate::run_dir() {
+                        let _ = std::fs::write(d.join("gputimes.txt"), t);
+                    }
+                }
                 Ok(())
             }
             "traceclears" => {
