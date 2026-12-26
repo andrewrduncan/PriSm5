@@ -313,7 +313,8 @@ pub fn nav(n: crate::panel::Nav) -> CalOutcome {
                 CalOutcome::Same
             }
         }
-        Nav::Apply => {
+        // (Cross / A, as everywhere; Square / X and Enter too.)
+        Nav::Select | Nav::Apply => {
             c.step = match c.step {
                 Step::FullScreen => {
                     c.peak = c.peak.max(c.peak_min());

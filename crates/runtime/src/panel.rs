@@ -11,8 +11,10 @@
 //! (`dsconfig::panel_button`, `buttons`). While it is open the game gets neutral input (as while
 //! the system text box is open) and keeps running.
 //!
-//! Navigation: up and down choose a setting, left and right change its value, Cross / A (Enter)
-//! applies the changes, Circle / B (Esc) closes and drops changes not applied. The selected
+//! Navigation (as PriSm5 OS's): up and down choose a setting, left and right change its value,
+//! Cross / A selects (an action row such as Calibrate HDR, a Quit Game item), Square / X applies
+//! the changes, Circle / B closes and drops changes not applied. On the keyboard Enter selects
+//! on an action row and applies elsewhere, X applies, Esc closes. The selected
 //! setting's description (the catalog's tooltip) shows under the list.
 //!
 //! Tabs: Quit Game and Settings, L1 / R1 (LB / RB, Tab on the keyboard, or a click on the tab)
@@ -39,7 +41,7 @@ pub enum Values {
     Choice(Vec<String>),
     /// A number from `min` to `max` in steps of `step` (the value is its f32 bits).
     Slider { min: f32, max: f32, step: f32 },
-    /// No value: Cross / A (Enter) on the row does something (its text, shown as the value).
+    /// No value: Cross / A (Enter) selects it: the row does something (its text, shown as the value).
     Action(String),
 }
 
@@ -112,6 +114,9 @@ pub enum Nav {
     Down,
     Left,
     Right,
+    /// Cross / A: an action row's action, a Quit Game item.
+    Select,
+    /// Square / X: the changes waiting applied.
     Apply,
     Close,
     /// L1 / LB: the tab to the left (the tabs wrap round).
@@ -182,7 +187,7 @@ pub enum Outcome {
     Close,
     /// Quit Game confirmed: the session ends.
     Quit,
-    /// Cross / A on an action row with nothing to apply: its key.
+    /// Cross / A on an action row: its key.
     Action(String),
 }
 
@@ -230,12 +235,12 @@ impl Panel {
                 self.quit_sel = (self.quit_sel + 1) % QUIT_ITEMS;
                 Outcome::Moved
             }
-            Nav::Apply if self.confirm => Outcome::Quit,
-            Nav::Apply if self.quit_sel == 0 => {
+            Nav::Select if self.confirm => Outcome::Quit,
+            Nav::Select if self.quit_sel == 0 => {
                 self.confirm = true;
                 Outcome::Moved
             }
-            Nav::Apply => Outcome::Close,
+            Nav::Select => Outcome::Close,
             _ => Outcome::Same,
         }
     }
@@ -289,7 +294,13 @@ impl Panel {
                 r.pending = v;
                 Outcome::Moved
             }
-            Nav::Apply if self.pending() == 0 && matches!(self.rows[self.sel].values, Values::Action(_)) => Outcome::Action(self.rows[self.sel].key.clone()),
+            Nav::Select if matches!(self.rows[self.sel].values, Values::Action(_)) => Outcome::Action(self.rows[self.sel].key.clone()),
+            // (Cross on a value: where it is changed and applied, said.)
+            Nav::Select => {
+                let apply = if crate::input::pad_is_playstation() { "Square" } else { "X" };
+                self.status = format!("Left and right change it; {apply} applies the changes.");
+                Outcome::Moved
+            }
             Nav::Apply => Outcome::Apply(
                 self.rows
                     .iter()
@@ -594,6 +605,7 @@ fn commit(changes: Vec<Change>) {
 pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     const A: u32 = 1 << 0;
     const B: u32 = 1 << 1;
+    const X: u32 = 1 << 2;
     const LB: u32 = 1 << 4;
     const RB: u32 = 1 << 5;
     const VIEW: u32 = 1 << 10;
@@ -658,6 +670,8 @@ pub fn pad_input(phys: u32, lx: i16, ly: i16) -> bool {
     } else if pressed & RB != 0 {
         nav(Nav::NextTab, "pad");
     } else if pressed & A != 0 {
+        nav(Nav::Select, "pad");
+    } else if pressed & X != 0 {
         nav(Nav::Apply, "pad");
     } else if pressed & B != 0 {
         nav(Nav::Close, "pad");
@@ -739,7 +753,8 @@ pub const HOTKEY_VK: u8 = 0x71;
 
 /// A key pressed in the game's window (Windows' virtual-key code): true when the panel takes
 /// it (F2 always; every key while the panel is open). Up and Down (W, S) choose, Left and Right
-/// (A, D) change, Enter (Space, E) applies, Esc (Backspace) closes, Tab (Q, R) changes the tab.
+/// (A, D) change, Enter (Space, E) selects on an action row (Calibrate HDR, the Quit Game tab's
+/// items) and applies elsewhere, X applies, Esc (Backspace) closes, Tab (Q, R) changes the tab.
 pub fn key_down(vk: u8, repeat: bool) -> bool {
     if vk == HOTKEY_VK {
         if !repeat {
@@ -756,7 +771,8 @@ pub fn key_down(vk: u8, repeat: bool) -> bool {
         0x28 | 0x53 => Some(Nav::Down),
         0x25 | 0x41 => Some(Nav::Left),
         0x27 | 0x44 => Some(Nav::Right),
-        0x0D | 0x20 | 0x45 if !repeat => Some(Nav::Apply),
+        0x0D | 0x20 | 0x45 if !repeat => Some(if enter_selects() { Nav::Select } else { Nav::Apply }),
+        0x58 if !repeat => Some(Nav::Apply),
         0x1B | 0x08 if !repeat => Some(Nav::Close),
         0x09 | 0x52 if !repeat => Some(Nav::NextTab),
         0x51 if !repeat => Some(Nav::PrevTab),
@@ -766,6 +782,11 @@ pub fn key_down(vk: u8, repeat: bool) -> bool {
         nav(n, "keys");
     }
     true
+}
+
+/// Enter selects (on the Quit Game tab, on an action row) rather than applies.
+fn enter_selects() -> bool {
+    PANEL.lock().as_ref().is_some_and(|p| p.tab == Tab::Quit || p.rows.get(p.sel).is_some_and(|r| matches!(r.values, Values::Action(_))))
 }
 
 /// The mouse wheel over the window while the panel is open: `delta` in WM_MOUSEWHEEL's units
@@ -815,7 +836,7 @@ pub fn click(x: i32, y: i32, left: bool) {
             p.quit_sel = i;
             EDITS.fetch_add(1, Relaxed);
             drop(g);
-            nav(Nav::Apply, "click");
+            nav(Nav::Select, "click");
         }
         Some(Hit::Row(i, side)) => {
             let mut g = PANEL.lock();
@@ -846,7 +867,7 @@ pub fn click(x: i32, y: i32, left: bool) {
 }
 
 /// Control channel `panel ...` (tests without a controller): open, close, toggle, up, down,
-/// left, right, apply, back, prev-tab, next-tab, state.
+/// left, right, select, apply, back, prev-tab, next-tab, state.
 pub fn control(arg: &str) -> Result<(), String> {
     match arg {
         "open" => open("control"),
@@ -877,11 +898,12 @@ pub fn control(arg: &str) -> Result<(), String> {
                 "down" => Nav::Down,
                 "left" => Nav::Left,
                 "right" => Nav::Right,
+                "select" => Nav::Select,
                 "apply" => Nav::Apply,
                 "back" => Nav::Close,
                 "prev-tab" => Nav::PrevTab,
                 "next-tab" => Nav::NextTab,
-                _ => return Err(format!("panel: '{arg}': open, close, toggle, up, down, left, right, apply, back, prev-tab, next-tab or state")),
+                _ => return Err(format!("panel: '{arg}': open, close, toggle, up, down, left, right, select, apply, back, prev-tab, next-tab or state")),
             };
             if !nav(n, "control") {
                 return Err("panel: not open".into());
@@ -1018,13 +1040,13 @@ pub fn wrap(text: &str, max: f32, lines: usize, measure: impl Fn(&str) -> f32) -
 /// The panel's buttons and keys for what `p` shows, named as the controller in use shows them.
 fn hints(p: &Panel) -> [String; 2] {
     let ps = crate::input::pad_is_playstation();
-    let (ok, back) = if ps { ("Cross", "Circle") } else { ("A", "B") };
+    let (ok, back, x) = if ps { ("Cross", "Circle", "Square") } else { ("A", "B", "X") };
     let tabs = if ps { "L1/R1" } else { "LB/RB" };
     let menu = if cfg!(target_os = "macos") { "F2 or Cmd+," } else { "F2" };
     match (p.tab, p.confirm) {
         (Tab::Quit, true) => [format!("{ok} Quit    {back} Back"), "Keys: Enter quits, Esc goes back".into()],
         (Tab::Quit, false) => [format!("Up/Down Choose    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter selects, Esc closes, Tab changes tab; {menu} opens and closes")],
-        (Tab::Settings, _) => [format!("Up/Down Choose    Left/Right Change    {ok} Apply    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter applies, Esc closes, Tab changes tab; {menu} opens and closes")],
+        (Tab::Settings, _) => [format!("Up/Down Choose    Left/Right Change    {x} Apply    {ok} Select    {back} Close    {tabs} Tabs"), format!("Keys: arrows, Enter or X applies (Enter selects an action), Esc closes, Tab changes tab; {menu} opens and closes")],
     }
 }
 
@@ -1199,8 +1221,8 @@ fn render(p: &Panel, s: f32) -> (Vec<u8>, u32, u32, Geometry) {
     }
     let pending = p.pending();
     let (status, scolor) = if pending > 0 {
-        let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
-        let what = if pending == 1 { "1 change not applied: {ok} or Enter applies it, {back} or Esc drops it.".to_string() } else { format!("{pending} changes not applied: {{ok}} or Enter applies them, {{back}} or Esc drops them.") };
+        let (ok, back) = if crate::input::pad_is_playstation() { ("Square", "Circle") } else { ("X", "B") };
+        let what = if pending == 1 { "1 change not applied: {ok} applies it, {back} or Esc drops it.".to_string() } else { format!("{pending} changes not applied: {{ok}} applies them, {{back}} or Esc drops them.") };
         (what.replace("{ok}", ok).replace("{back}", back), CHANGED)
     } else {
         (p.status.clone(), GOOD)
@@ -1362,10 +1384,13 @@ mod tests {
         let mut p = Panel::new(rows);
         p.select(5);
         assert!(!p.rows[5].can_step(1));
-        assert_eq!(p.nav(Nav::Apply), Outcome::Action(CALIBRATE_KEY.into()));
-        // (A change waiting: Cross applies it, as anywhere in the list.)
+        assert_eq!(p.nav(Nav::Select), Outcome::Action(CALIBRATE_KEY.into()));
+        // (A change waiting: Square applies it, as anywhere in the list; Cross on a value
+        // doesn't.)
         p.select(2);
         assert_eq!(p.nav(Nav::Right), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Select), Outcome::Moved);
+        assert_eq!(p.pending(), 1);
         p.select(5);
         assert!(matches!(p.nav(Nav::Apply), Outcome::Apply(c) if c.len() == 1 && c[0].to == "1037 nits"));
     }
@@ -1477,17 +1502,17 @@ mod tests {
         let mut p = sample();
         p.show(Tab::Quit);
         assert_eq!(p.nav(Nav::Left), Outcome::Same, "no values on the Quit Game tab");
-        assert_eq!(p.nav(Nav::Apply), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Select), Outcome::Moved);
         assert!(p.confirm);
         assert_eq!(p.nav(Nav::Down), Outcome::Same, "the question holds the selection");
         assert_eq!(p.nav(Nav::Close), Outcome::Moved, "Circle while asked: back, not closed");
         assert!(!p.confirm);
-        assert_eq!(p.nav(Nav::Apply), Outcome::Moved);
-        assert_eq!(p.nav(Nav::Apply), Outcome::Quit);
+        assert_eq!(p.nav(Nav::Select), Outcome::Moved);
+        assert_eq!(p.nav(Nav::Select), Outcome::Quit);
         // A tab change drops the question.
         let mut p = sample();
         p.show(Tab::Quit);
-        p.nav(Nav::Apply);
+        p.nav(Nav::Select);
         p.nav(Nav::NextTab);
         p.nav(Nav::PrevTab);
         assert!(!p.confirm);
@@ -1500,7 +1525,7 @@ mod tests {
         p.show(Tab::Quit);
         assert_eq!(p.nav(Nav::Down), Outcome::Moved);
         assert_eq!(p.quit_sel, 1);
-        assert_eq!(p.nav(Nav::Apply), Outcome::Close);
+        assert_eq!(p.nav(Nav::Select), Outcome::Close);
         assert_eq!(p.nav(Nav::Up), Outcome::Moved);
         assert_eq!(p.quit_sel, 0);
     }
@@ -1582,7 +1607,7 @@ mod tests {
         let mut quit = sample();
         quit.show(Tab::Quit);
         let mut asked = quit.clone();
-        asked.nav(Nav::Apply);
+        asked.nav(Nav::Select);
         for (name, p) in [("settings", &p), ("quit", &quit), ("asked", &asked)] {
         for (pw, ph) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
             let s = scale_for(pw, ph);
