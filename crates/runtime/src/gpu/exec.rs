@@ -84,6 +84,30 @@ pub fn toggle_skip_cs(addr: u64) -> bool {
     listed
 }
 
+/// The control's `skipcsl`: the compute programs whose dispatches are dropped from now on, in place
+/// of the set before (`skipcs` toggles one; empty: none).
+pub fn set_skip_cs_list(v: Vec<u64>) {
+    let mut g = SKIP_CS.lock();
+    let s = g.get_or_insert_with(Default::default);
+    s.clear();
+    s.extend(v);
+    SKIP_CS_ANY.store(!s.is_empty(), Ordering::Release);
+}
+
+#[cfg(test)]
+mod skip_cs_list_tests {
+    #[test]
+    fn a_list_replaces_the_set_and_an_empty_one_clears_it() {
+        super::set_skip_cs_list(vec![0x80_0025_fb00, 0x80_0037_0400]);
+        assert!(super::toggle_skip_cs(0x80_0030_4500));
+        assert_eq!(super::SKIP_CS.lock().as_ref().map(|s| s.len()), Some(3));
+        super::set_skip_cs_list(vec![0x80_003f_3600]);
+        assert!(super::SKIP_CS.lock().as_ref().is_some_and(|s| s.len() == 1 && s.contains(&0x80_003f_3600)));
+        super::set_skip_cs_list(Vec::new());
+        assert!(!super::SKIP_CS_ANY.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 /// Logs the first skipped dispatch of each program (`DS_SKIP_CS`, `skipcs`).
 fn note_skip(a: u64) {
     static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);

@@ -676,6 +676,25 @@ pub enum ResKind {
 static RUNTIME_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Turns run-time images on or off (`ResKind::RuntimeImage`) for the analyses that follow.
+static UNRESOLVED_NULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Images analyses bound null under `set_unresolved_null` (one per image of a plan made).
+pub static UNRESOLVED_NULLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `DS_UNRESOLVED_NULL` (the runtime's, read at start): unresolved read-only images bound null
+/// rather than refusing their program, where run-time images are off (`heap_images`).
+pub fn set_unresolved_null(on: bool) {
+    UNRESOLVED_NULL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    static NULL_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `set_unresolved_null` for this thread's analyses only (tests beside others that run at once).
+pub fn unresolved_null_here(on: bool) {
+    NULL_HERE.with(|h| h.set(on));
+}
+
 pub fn set_runtime_images(on: bool) {
     RUNTIME_IMAGES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2288,9 +2307,22 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
 /// later run resolves, or finds in a table, is bound as it is with the switch off.)
 /// An image table whose own V# is unknown goes the same way: each instruction's T# is in its SGPRs
 /// all the same, as the table load left it.
+/// Without run-time images and with `set_unresolved_null` (`DS_UNRESOLVED_NULL=1`), each goes
+/// null instead: bound as a zero T#, which reads 0 as on the hardware, so the program runs with
+/// its other resources (a decal pass whose one texture sits behind two pointers a lane's value
+/// names) rather than being refused whole; counted in `UNRESOLVED_NULLED`.
 fn heap_images(plan: &mut Plan) {
     let images = std::mem::take(&mut plan.unresolved_images);
     if !runtime_images() {
+        if UNRESOLVED_NULL.load(std::sync::atomic::Ordering::Relaxed) || NULL_HERE.with(|h| h.get()) {
+            for (i, e) in images {
+                plan.errors.retain(|x| *x != e);
+                let r = &mut plan.resources[i];
+                plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, bound null (`DS_UNRESOLVED_NULL`) ({:?})", r.kind, r.dwords));
+                (r.kind, r.table, r.dwords) = (ResKind::Image, None, vec![Prov::Const(0); 8]);
+                UNRESOLVED_NULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         return;
     }
     for (i, e) in images {
@@ -4312,6 +4344,26 @@ mod tests {
         }
         let heap = on(32, false);
         assert!(heap.errors.is_empty(), "{:?}", heap.errors);
+        assert!(heap.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
+    }
+
+    /// Without run-time images, `DS_UNRESOLVED_NULL` binds the image no run resolves as a zero T#
+    /// (it reads 0) instead of refusing the program; run-time images, where on, still come first.
+    #[test]
+    fn unresolved_images_go_null_when_asked() {
+        let code = crate::decode_program(&material_program()).unwrap();
+        let refused = analyze_opts(&code, 32, 0, false, false);
+        assert!(!refused.errors.is_empty());
+        let zero = |p: &Plan| p.resources.iter().filter(|r| r.kind == ResKind::Image && r.dwords == vec![Prov::Const(0); 8]).count();
+        unresolved_null_here(true);
+        let null = analyze_opts(&code, 32, 0, false, false);
+        runtime_images_here(true);
+        let heap = analyze_opts(&code, 32, 0, false, false);
+        runtime_images_here(false);
+        unresolved_null_here(false);
+        assert!(null.errors.is_empty(), "{:?}", null.errors);
+        assert!(zero(&null) > zero(&refused), "{} {}", zero(&null), zero(&refused));
+        assert!(!null.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
         assert!(heap.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
     }
 

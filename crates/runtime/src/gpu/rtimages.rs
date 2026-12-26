@@ -62,6 +62,11 @@ pub fn set_supported(yes: bool) {
     let on = yes && wanted();
     ON.store(on, Ordering::Relaxed);
     rdna::analysis::set_runtime_images(on);
+    let null = std::env::var("DS_UNRESOLVED_NULL").is_ok_and(|v| v == "1");
+    rdna::analysis::set_unresolved_null(null);
+    if null && !on {
+        crate::info!("unresolved images: bound null where run-time images would look them up (`DS_UNRESOLVED_NULL=1`)");
+    }
     if wanted() {
         crate::info!("run-time images: {}", if on { "on" } else { "asked for, but the device lacks partially bound update-after-bind sampled images: off" });
     }

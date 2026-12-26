@@ -90,7 +90,7 @@ pub const COMMANDS: &[&str] = &[
     "press", "gamestep", "walktest", "itemcensus", "turntest", "pcset", "rsize", "uielems", "uinodes", "uistack",
     "convars", "convar", "bench", "shot", "framewatch", "burst", "dump", "aliases", "breaklog", "loglevel", "ime", "overlay", "eqbias", "find", "fmat", "note", "camdump",
     "cam", "wshot", "window", "fscan", "find32", "stick", "poke", "findstr", "key", "watch",
-    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipps", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
+    "watchwrites", "emucheck", "probe", "csdump", "skipcs", "skipcsl", "skipps", "skipvs", "vsdump", "psdump", "vslist", "capture", "gpucapture", "textreset", "engine", "profile", "replay", "timeline", "labels",
     "stacks", "cpusample", "status", "waits", "iostat", "wbs", "ptaudit", "cardmem", "decalwait", "maskwait", "c4", "armbehind", "c4arm", "c5", "wbb", "audio",
     "frametimes", "peek", "mem", "fillimg", "upscaler", "upjitter", "mfxflags", "mfxsharpen", "wsinfo", "wstrim", "pcstate", "devicelost", "taadump", "imgpng",
     "imgprobe", "skiprw", "atprobe", "atlasprobe", "metamap", "metadrop", "imgstat", "tune", "tiny", "texcheck", "reupload", "clearimg",
@@ -669,6 +669,25 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     gpu::exec::request_vs_dump(&addrs, n);
                     info!("control: vsdump {} shader(s), {n} draw(s) each", addrs.len());
                     Ok(())
+                }
+            }
+            "skipcsl" => {
+                // Diagnosis: `skipcsl <hex cs>[,<hex cs>...]` drops the dispatches of those
+                // compute programs in place of the set before (`skipcs` toggles one);
+                // `skipcsl none` runs them all again.
+                match parts.next() {
+                    Some("none") => {
+                        gpu::exec::set_skip_cs_list(Vec::new());
+                        info!("control: no compute program left out");
+                        Ok(())
+                    }
+                    Some(l) => {
+                        let v = gpu::exec::parse_addrs(l);
+                        info!("control: dispatches of {} compute programs left out: {v:x?}", v.len());
+                        gpu::exec::set_skip_cs_list(v);
+                        Ok(())
+                    }
+                    None => Err("usage: skipcsl <hex cs>[,...] | none".into()),
                 }
             }
             "skipps" => {
