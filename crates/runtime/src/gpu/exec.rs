@@ -19281,6 +19281,9 @@ pub struct Exec {
     /// Diagnosis (`gpu::parstale`): the same by program, and what a run's part wrote.
     pub stale_reads: Vec<super::parstale::Read>,
     pub stale_writes: Vec<super::parstale::Write>,
+    /// The buffer copies this chunk took while no batch was known that may store anywhere
+    /// (dispatches', draws'; `unlisted::missed`, taken at the chunk's turn).
+    pub unlisted_copies: [u32; 2],
     /// The main command processor's executor: where its batches' writes are noted for the
     /// chunks of the parallel run it last planned (`par::Run::writes`).
     pub par_writes: Option<std::sync::Arc<Mutex<super::ranges::Ranges>>>,
@@ -21191,6 +21194,7 @@ impl Exec {
                 chunk_slot_reads: Vec::new(),
                 stale_reads: Vec::new(),
                 stale_writes: Vec::new(),
+                unlisted_copies: [0; 2],
                 past_stale: Vec::new(),
                 past_stale_err: false,
                 repair: false,
@@ -30519,6 +30523,9 @@ impl Exec {
                         let pre = if read_only && !in_place && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || super::tune::pre_cs()) { self.pre_copy(base, size) } else { None };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
+                        }
+                        if self.deferred && !unlisted && read_only && imm.is_none() && (snap.is_some() || pre.is_some()) && super::tune::unlisted_reads() != 0 {
+                            self.unlisted_copies[!allow_shadow as usize] += 1;
                         }
                         if unlisted && read_only && imm.is_none() && mirrored.is_none() && home.is_none() {
                             use super::unlisted::{note, COPIED_AT_START, COPIED_NOW, IN_PLACE};

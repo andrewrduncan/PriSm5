@@ -4738,6 +4738,11 @@ impl Cp {
         self.exec.as_ref().map(|e| e.closed_writes()).unwrap_or_default()
     }
 
+    /// The copies `Exec::unlisted_copies` counted since the last chunk.
+    pub fn take_unlisted_copies(&mut self) -> [u32; 2] {
+        self.exec.as_mut().map(|e| std::mem::take(&mut e.unlisted_copies)).unwrap_or_default()
+    }
+
     /// Why the chunk this worker recorded cannot run after work that writes `writes`: its batches
     /// copy such pages into the mirror or read them from copies made at their start, or the CPU read
     /// them for it (`par::commit`).

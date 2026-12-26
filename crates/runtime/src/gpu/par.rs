@@ -1007,6 +1007,10 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
     if let (Some(why), true) = (stale, super::parstale::on()) {
         cp.worker_note_stale(why, &run.stale_writes.lock());
     }
+    let copies = cp.take_unlisted_copies();
+    if granted && !failed && stale.is_none() && copies != [0; 2] && run.writes.lock().overlaps(super::unlisted::PLACE.0, super::unlisted::PLACE.1) {
+        super::unlisted::missed(copies, false);
+    }
     let up = if granted && (failed || stale.is_some()) { cp.worker_uploads() } else { Vec::new() };
     if !granted || failed || stale.is_some() {
         // Cancelled before its turn or failed (the main command processor
@@ -1064,12 +1068,16 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
 fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<Place>, failed: bool, state: Box<ChunkState>, held: super::exec::HeldChunk, worker: usize) {
     let mut t = std::time::Instant::now();
     let cancelled = run.cancelled.load(Ordering::SeqCst);
+    let copies = cp.take_unlisted_copies();
     if failed || cancelled {
         let keep = cp.closed_count().saturating_sub(held.batches);
         cp.discard_closed_tail(keep);
         if cancelled {
             return;
         }
+    }
+    if !failed {
+        super::unlisted::missed(copies, true);
     }
     let done = if failed {
         Done { stopped, state: *state, last: None, why: "failed", image: 0, costs: Vec::new(), writes: Default::default(), held: None, worker, up: Vec::new() }
