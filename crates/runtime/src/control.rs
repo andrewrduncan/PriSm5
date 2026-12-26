@@ -277,6 +277,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 // toggle|up|down|left|right|apply|back|state` (`crate::panel::control`).
                 crate::panel::control(parts.next().unwrap_or("state"))
             }
+            "hdrmeta" => {
+                // The HDR10 metadata while the calibration shows: `hdrmeta <nits>` (max, MaxCLL
+                // and MaxFALL), `hdrmeta keep` (the usual values), `hdrmeta auto` (10,000 nits,
+                // or DS_HDR_CAL_METADATA) (`crate::hdr::set_cal_metadata`).
+                crate::hdr::set_cal_metadata(parts.next().unwrap_or("auto"))
+            }
             "overlay" => {
                 // Tests: `overlay test on|off` shows a sample system-dialog box over the picture.
                 let on = line.split_whitespace().nth(2) != Some("off");

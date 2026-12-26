@@ -464,10 +464,41 @@ fn mix_into(out: &mut [f32], frames: usize, och: usize) {
             capture(&st);
         }
     }
+    add_tick(out, frames, och);
     for v in out[..och * frames].iter_mut() {
         *v = soft_knee(*v);
     }
     PLAYED_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
+}
+
+/// The UI tick's place: frames since it began (`TICK_FRAMES` or more: none playing).
+static TICK_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The UI tick's length in frames: 8 ms.
+const TICK_FRAMES: u64 = 384;
+
+/// A short tick from PriSm5's own screens (a value stepped: `crate::hdr`'s calibration), mixed
+/// over the game's sound at the next mix; a tick still sounding starts again.
+pub fn ui_tick() {
+    TICK_AT.store(0, Ordering::Relaxed);
+}
+
+/// The tick (`ui_tick`) into the front left and right of the mix, after any capture: a 2.4 kHz
+/// tone dying away over its 8 ms, quiet.
+fn add_tick(out: &mut [f32], frames: usize, och: usize) {
+    let at = TICK_AT.load(Ordering::Relaxed);
+    if at >= TICK_FRAMES {
+        return;
+    }
+    let n = ((TICK_FRAMES - at) as usize).min(frames);
+    for f in 0..n {
+        let t = (at + f as u64) as f32 / RATE as f32;
+        let v = 0.18 * (-t * 600.0).exp() * (std::f32::consts::TAU * 2400.0 * t).sin();
+        for c in 0..och.min(2) {
+            out[och * f + c] += v;
+        }
+    }
+    // (Only if no new tick began meanwhile.)
+    let _ = TICK_AT.compare_exchange(at, at + n as u64, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 /// A soft knee above 0.8 instead of clipping at full scale (loud transients
