@@ -516,13 +516,17 @@ mod tests {
     /// The peak can't be moved below the full-screen brightness, and is brought up to it.
     #[test]
     fn peak_stays_above_full_screen() {
-        let full = FULL_SCREEN.choices.iter().position(|c| c.key == "1000").unwrap();
+        // (The full-screen grid runs through 600, the peak's through 1000: their steps differ.)
+        let key = dsconfig::hdr::nearest(&FULL_SCREEN, 1000.0);
+        let full = FULL_SCREEN.choices.iter().position(|c| c.key == key).unwrap();
+        let full_nits = nits_of(&FULL_SCREEN, full);
         let mut c = Cal { step: Step::Peak, peak: 0, full, black: 0 };
         c.peak = c.peak.max(c.peak_min());
-        assert_eq!(nits_of(&PEAK, c.peak), 1000.0);
+        let lowest = nits_of(&PEAK, c.peak);
+        assert!(lowest >= full_nits && nits_of(&PEAK, c.peak - 1) < full_nits, "{lowest} for {full_nits}");
         assert!(!c.step_value(-1));
         assert!(c.step_value(1));
-        assert!(nits_of(&PEAK, c.peak) > 1000.0);
+        assert!(nits_of(&PEAK, c.peak) > lowest);
     }
 
     /// Without a file the values are the old defaults, and so are the metadata.
