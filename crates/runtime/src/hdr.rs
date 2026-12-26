@@ -11,17 +11,18 @@
 //! start, and some never ask (none of the Galactic Racer or Demon's Souls logs show the call):
 //! the panel says a change takes effect at the next start. HDR Off takes effect within 2 s.
 //!
-//! **Calibration.** Three steps, each "adjust until barely visible", after a page of advice (the
-//! TV's HGIG mode, the room's light): the peak (a black screen, a patch of a tenth of its area at
-//! 10,000 nits, a symbol in it at the value), the full-screen brightness (the whole picture at
-//! 10,000 nits, the symbol at the value) and the black level (a black screen, the symbol at the
-//! value). The patches are PQ codes written directly (`dsconfig::hdr::pq_code`, 8 bits: the
-//! overlays are BGRA8), not `textbox::to_pq`'s 203-nit white. Offered only while the frame shown
-//! is HDR10 (`note_frame_hdr`). While it is open the HDR10 metadata says 10,000 nits
-//! (`Metadata::calibration`), so a TV or compositor that tone-maps by the metadata leaves the
-//! patches alone; the values come back when it closes. (`DS_HDR_CAL_METADATA=keep` keeps the
-//! usual metadata during the test: a comparison.) The values are kept when the last step is
-//! confirmed; closing drops them.
+//! **Calibration.** HGIG's three screens after a page of advice (the TV's HGIG mode, the room's
+//! light), each adjusted until the squares at the value just disappear: the full-screen
+//! brightness (a checkerboard over the whole picture, 10,000-nit squares and squares at the
+//! value), the peak (the same in a patch of a tenth of the picture on a 1-nit background) and
+//! the black level (0-nit squares and squares at the value in the patch). The peak is held at or
+//! above the full-screen brightness. The patches are PQ codes written directly
+//! (`dsconfig::hdr::pq_code`, 8 bits: the overlays are BGRA8; HGIG's screens use 12), not
+//! `textbox::to_pq`'s 203-nit white. Offered only while the frame shown is HDR10
+//! (`note_frame_hdr`). While it is open the HDR10 metadata says 10,000 nits
+//! (`Metadata::calibration`); `hdrmeta` (the control channel) or `DS_HDR_CAL_METADATA=keep`
+//! changes that, for comparisons: a compositor may tone-map by it (KWin does) and spoil the
+//! patches. The values are kept when the last step is confirmed; closing drops them.
 
 use dsconfig::hdr::{BLACK, FULL_SCREEN, HDR, Metadata, PEAK, Values};
 use dsconfig::advanced::Setting;
@@ -165,12 +166,12 @@ pub fn metadata() -> Metadata {
 // ---------------------------------------------------------------------------
 // The calibration screen
 
-/// The calibration's pages.
+/// The calibration's pages, in HGIG's order (MaxFFTML, MaxTML, MinTML).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
     Intro,
-    Peak,
     FullScreen,
+    Peak,
     Black,
 }
 
@@ -194,18 +195,18 @@ impl Cal {
         }
     }
 
-    /// The largest place of the full-screen brightness: not above the peak.
-    fn full_max(&self) -> usize {
-        let peak = nits_of(&PEAK, self.peak);
-        FULL_SCREEN.choices.iter().rposition(|c| c.key.parse::<f32>().is_ok_and(|n| n <= peak)).unwrap_or(0)
+    /// The smallest place of the peak: not below the full-screen brightness (found first).
+    fn peak_min(&self) -> usize {
+        let full = nits_of(&FULL_SCREEN, self.full);
+        PEAK.choices.iter().position(|c| c.key.parse::<f32>().is_ok_and(|n| n >= full)).unwrap_or(PEAK.choices.len() - 1)
     }
 
     /// The value moved `by` steps; false at an end.
     fn step_value(&mut self, by: i32) -> bool {
-        let full_max = self.full_max();
+        let peak_min = self.peak_min();
         let Some((s, at)) = self.slot() else { return false };
-        let max = if s.id == FULL_SCREEN.id { full_max } else { s.choices.len() - 1 };
-        let to = (*at as i64 + by as i64).clamp(0, max as i64) as usize;
+        let min = if s.id == PEAK.id { peak_min } else { 0 };
+        let to = (*at as i64 + by as i64).clamp(min as i64, s.choices.len() as i64 - 1) as usize;
         let moved = to != *at;
         *at = to;
         moved
@@ -260,16 +261,14 @@ pub fn why_not() -> Option<&'static str> {
     }
 }
 
-/// Opens the calibration on its advice page, from the values in force (the black level from the
-/// top of its range while it is at 0, so that the symbol shows to begin with).
+/// Opens the calibration on its advice page, from the values in force (HGIG: the calibration
+/// starts from the values the console has).
 pub fn start() -> Result<(), &'static str> {
     if let Some(why) = why_not() {
         return Err(why);
     }
     let at = |s: &Setting| index(s) as usize;
-    let black = if values().black > 0.0 { at(&BLACK) } else { BLACK.choices.len() - 1 };
-    let mut c = Cal { step: Step::Intro, peak: at(&PEAK), full: at(&FULL_SCREEN), black };
-    c.full = c.full.min(c.full_max());
+    let c = Cal { step: Step::Intro, peak: at(&PEAK), full: at(&FULL_SCREEN), black: at(&BLACK) };
     *CAL.lock() = Some(c);
     CAL_OPEN.store(true, Relaxed);
     CAL_EDITS.fetch_add(1, Relaxed);
@@ -305,12 +304,12 @@ pub fn nav(n: crate::panel::Nav) -> CalOutcome {
         }
         Nav::Apply => {
             c.step = match c.step {
-                Step::Intro => Step::Peak,
-                Step::Peak => {
-                    c.full = c.full.min(c.full_max());
-                    Step::FullScreen
+                Step::Intro => Step::FullScreen,
+                Step::FullScreen => {
+                    c.peak = c.peak.max(c.peak_min());
+                    Step::Peak
                 }
-                Step::FullScreen => Step::Black,
+                Step::Peak => Step::Black,
                 Step::Black => {
                     let done = (nits_of(&PEAK, c.peak), nits_of(&FULL_SCREEN, c.full), nits_of(&BLACK, c.black));
                     let keep = [(&PEAK, c.peak), (&FULL_SCREEN, c.full), (&BLACK, c.black)];
@@ -337,9 +336,9 @@ pub fn nav(n: crate::panel::Nav) -> CalOutcome {
                     cancel("Circle on its first page");
                     return CalOutcome::Cancelled;
                 }
-                Step::Peak => Step::Intro,
-                Step::FullScreen => Step::Peak,
-                Step::Black => Step::FullScreen,
+                Step::FullScreen => Step::Intro,
+                Step::Peak => Step::FullScreen,
+                Step::Black => Step::Peak,
             };
             CalOutcome::Moved
         }
@@ -398,45 +397,60 @@ fn fill(px: &mut [u8], pw: u32, r: (u32, u32, u32, u32), v: u8) {
     }
 }
 
-/// The symbol: a plus sign `size` pixels across centred at (cx, cy), in grey `v`.
-fn symbol(px: &mut [u8], pw: u32, (cx, cy): (u32, u32), size: u32, v: u8) {
-    let (half, bar) = (size / 2, (size / 4).max(2));
-    fill(px, pw, (cx - half, cy - bar / 2, size, bar), v);
-    fill(px, pw, (cx - bar / 2, cy - half, bar, size), v);
+/// HGIG's test patch: a checkerboard of `cols` x `rows` squares over the rectangle `r`, the
+/// first square (top left) and every other one `a`, the rest `b`.
+fn checker(px: &mut [u8], pw: u32, r: (u32, u32, u32, u32), (cols, rows): (u32, u32), a: u8, b: u8) {
+    for j in 0..rows {
+        for i in 0..cols {
+            let (x0, x1) = (r.0 + r.2 * i / cols, r.0 + r.2 * (i + 1) / cols);
+            let (y0, y1) = (r.1 + r.3 * j / rows, r.1 + r.3 * (j + 1) / rows);
+            fill(px, pw, (x0, y0, x1 - x0, y1 - y0), if (i + j) % 2 == 0 { a } else { b });
+        }
+    }
 }
 
-/// The calibration's page as BGRA8 PQ codes at `w` x `h`: the test picture, then the advice or
-/// the instruction in the system box (`textbox`) at the bottom, its white dim (100 nits; 40 on
-/// the black level's page, so as not to light the room's dark).
+/// The calibration's page as BGRA8 PQ codes at `w` x `h`, HGIG's three screens: the full-screen
+/// brightness a checkerboard over the whole picture of 10,000-nit squares and squares at the
+/// value; the peak the same in a patch of a tenth of the picture on a 1-nit background; the black
+/// level a patch of 0-nit squares and squares at the value on the 1-nit background. Each is
+/// adjusted until the squares at the value just disappear. Then the advice or the instruction in
+/// the system box (`textbox`) at the bottom, its white dim (100 nits; 40 on the black level's
+/// page, so as not to light the room's dark).
 fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
-    let (black, white) = (0u8, code(10000.0));
-    let mut px = [black, black, black, 255].repeat((w * h) as usize);
-    let centre = (w / 2, h * 2 / 5);
+    let (white, one, zero) = (code(10000.0), code(1.0), 0u8);
+    let mut px = [one, one, one, 255].repeat((w * h) as usize);
+    // HGIG's patches: 4 x 8 squares, a tenth of the area (in the picture's shape) above the box.
+    let patch = {
+        let (pw, ph) = ((w as f64 * 0.1f64.sqrt()) as u32, (h as f64 * 0.1f64.sqrt()) as u32);
+        ((w - pw) / 2, (h * 2 / 5).saturating_sub(ph / 2), pw, ph)
+    };
     let (value_nits, step_no, what, how) = match c.step {
-        Step::Intro => (0.0, 0, "", ""),
-        Step::Peak => {
-            // A square of a tenth of the picture's area at 10,000 nits; the symbol at the value.
-            let side = (((w as f64 * h as f64) * 0.1).sqrt() as u32).min(h * 3 / 5);
-            fill(&mut px, w, (centre.0 - side / 2, centre.1 - side / 2, side, side), white);
-            symbol(&mut px, w, centre, side * 2 / 5, code(nits_of(&PEAK, c.peak)));
-            (nits_of(&PEAK, c.peak), 1, "Peak brightness", "Raise the value until the symbol in the bright square is barely visible.")
+        Step::Intro => {
+            fill(&mut px, w, (0, 0, w, h), zero);
+            (0.0, 0, "", "")
         }
         Step::FullScreen => {
-            fill(&mut px, w, (0, 0, w, h), white);
-            symbol(&mut px, w, centre, h / 5, code(nits_of(&FULL_SCREEN, c.full)));
-            (nits_of(&FULL_SCREEN, c.full), 2, "Full-screen brightness", "Raise the value until the symbol is barely visible.")
+            let v = nits_of(&FULL_SCREEN, c.full);
+            checker(&mut px, w, (0, 0, w, h), (8, 4), white, code(v));
+            (v, 1, "Full-screen brightness", "Raise the value until the grey squares just disappear.")
+        }
+        Step::Peak => {
+            let v = nits_of(&PEAK, c.peak);
+            checker(&mut px, w, patch, (8, 4), white, code(v));
+            (v, 2, "Peak brightness", "Raise the value until the grey squares just disappear.")
         }
         Step::Black => {
-            symbol(&mut px, w, centre, h / 5, code(nits_of(&BLACK, c.black)));
-            (nits_of(&BLACK, c.black), 3, "Black level", "Lower the value until the symbol is barely visible.")
+            let v = nits_of(&BLACK, c.black);
+            checker(&mut px, w, patch, (8, 4), zero, code(v));
+            (v, 3, "Black level", "Lower the value until the grey squares just disappear.")
         }
     };
     let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
     let rows = if c.step == Step::Intro {
         vec![
             ("Turn on your TV's HGIG mode, if it has one".to_string(), String::new(), "On an LG TV it is under Dynamic Tone Mapping. It lets the TV show the values as sent.".to_string()),
-            ("Calibrate in the light you play in".to_string(), String::new(), "Three steps: peak brightness, full-screen brightness, black level.".to_string()),
-            ("For each, adjust until the symbol is barely visible".to_string(), String::new(), "Only games that ask for these values use them, from their next start.".to_string()),
+            ("Calibrate in the light you play in".to_string(), String::new(), "Three steps: full-screen brightness, peak brightness, black level.".to_string()),
+            ("For each, adjust until the grey squares just disappear".to_string(), String::new(), "Only games that ask for these values use them, from their next start.".to_string()),
         ]
     } else {
         let value = if value_nits < 1.0 { format!("{value_nits} nits") } else { format!("{value_nits:.0} nits") };
@@ -475,32 +489,40 @@ fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// The patches are the PQ codes themselves: 10,000 nits is 255, the symbol at its value.
+    /// The patches are the PQ codes themselves: 10,000 nits is 255, a 1-nit background, the
+    /// checkerboard's other squares at the value.
     #[test]
     fn patches_are_pq_codes() {
         assert_eq!(code(10000.0), 255);
         assert_eq!(code(0.0), 0);
         assert_eq!(code(1000.0), (769.0f32 * 255.0 / 1023.0).round() as u8);
-        let c = Cal { step: Step::Peak, peak: PEAK.choices.iter().position(|c| c.key == "1000").unwrap(), full: 0, black: 0 };
         let (w, h) = (320, 180);
-        let px = render(&c, w, h);
-        let at = |x: u32, y: u32| px[((y * w + x) * 4) as usize];
-        assert_eq!(at(2, 2), 0);
-        assert_eq!(at(w / 2, h * 2 / 5), code(1000.0));
-        let side = ((w as f64 * h as f64 * 0.1).sqrt()) as u32;
-        assert_eq!(at(w / 2 - side / 2 + 1, h * 2 / 5 - side / 2 + 1), 255);
+        let peak = PEAK.choices.iter().position(|c| c.key == "1000").unwrap();
+        let px = render(&Cal { step: Step::Peak, peak, full: 0, black: 0 }, w, h);
+        let at = |px: &[u8], x: u32, y: u32| px[((y * w + x) * 4) as usize];
+        assert_eq!(at(&px, 2, 2), code(1.0));
+        let (pw, ph) = ((w as f64 * 0.1f64.sqrt()) as u32, (h as f64 * 0.1f64.sqrt()) as u32);
+        let (x0, y0) = ((w - pw) / 2, h * 2 / 5 - ph / 2);
+        assert_eq!(at(&px, x0 + 1, y0 + 1), 255);
+        assert_eq!(at(&px, x0 + pw / 8 + 1, y0 + 1), code(1000.0));
+        let full = FULL_SCREEN.choices.iter().position(|c| c.key == "600").unwrap();
+        let px = render(&Cal { step: Step::FullScreen, peak, full, black: 0 }, w, h);
+        assert_eq!((at(&px, 1, 1), at(&px, w / 8 + 1, 1)), (255, code(600.0)));
+        let black = BLACK.choices.iter().position(|c| c.key == "0.1").unwrap();
+        let px = render(&Cal { step: Step::Black, peak, full, black }, w, h);
+        assert_eq!((at(&px, 2, 2), at(&px, x0 + 1, y0 + 1), at(&px, x0 + pw / 8 + 1, y0 + 1)), (code(1.0), 0, code(0.1)));
     }
 
-    /// The full-screen brightness can't be moved above the peak, and is brought down to it.
+    /// The peak can't be moved below the full-screen brightness, and is brought up to it.
     #[test]
-    fn full_screen_stays_under_the_peak() {
-        let peak = PEAK.choices.iter().position(|c| c.key == "420").unwrap();
-        let mut c = Cal { step: Step::FullScreen, peak, full: FULL_SCREEN.choices.len() - 1, black: 0 };
-        c.full = c.full.min(c.full_max());
-        assert_eq!(nits_of(&FULL_SCREEN, c.full), 420.0);
-        assert!(!c.step_value(1));
-        assert!(c.step_value(-1));
-        assert!(nits_of(&FULL_SCREEN, c.full) < 420.0);
+    fn peak_stays_above_full_screen() {
+        let full = FULL_SCREEN.choices.iter().position(|c| c.key == "1000").unwrap();
+        let mut c = Cal { step: Step::Peak, peak: 0, full, black: 0 };
+        c.peak = c.peak.max(c.peak_min());
+        assert_eq!(nits_of(&PEAK, c.peak), 1000.0);
+        assert!(!c.step_value(-1));
+        assert!(c.step_value(1));
+        assert!(nits_of(&PEAK, c.peak) > 1000.0);
     }
 
     /// Without a file the values are the old defaults, and so are the metadata.

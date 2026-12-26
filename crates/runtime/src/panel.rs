@@ -1327,13 +1327,13 @@ mod tests {
         ])
     }
 
-    /// The HDR rows are the HDR settings at their defaults (no file: HDR Automatic, 1000, 1000,
-    /// 0 nits), then Calibrate HDR, whose Cross is its action when nothing waits to be applied.
+    /// The HDR rows are the HDR settings at their defaults (no file: HDR Automatic, 1000, 600,
+    /// 0.1 nits: HGIG's defaults), then Calibrate HDR, whose Cross is its action when nothing waits to be applied.
     #[test]
     fn hdr_rows_and_the_calibrate_action() {
         let rows = hdr_rows();
         let text: Vec<String> = rows.iter().map(|r| r.text(r.value)).collect();
-        assert_eq!(text, ["Automatic", "1000 nits", "1000 nits", "0 nits", "Start"]);
+        assert_eq!(text, ["Automatic", "1000 nits", "600 nits", "0.1 nits", "Start"]);
         assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["hdr:hdr", "hdr:hdr_peak", "hdr:hdr_full_screen", "hdr:hdr_black", CALIBRATE_KEY]);
         let mut p = Panel::new(rows);
         p.select(4);
