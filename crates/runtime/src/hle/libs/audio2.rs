@@ -1253,6 +1253,67 @@ mod port_tests {
 }
 
 #[cfg(test)]
+mod level_tests {
+    use super::*;
+
+    /// NBA's five NGS2 channels as it pans them (#57): each one's place (x right, y front, from
+    /// its calls to 1hdjgLpYoY0), our field gains for it into the 36 object ports, and our render
+    /// of that field: what reaches left and right, in dB, for a steady signal of amplitude 1.
+    fn levels(layout: crate::spatial::Layout) -> Vec<(&'static str, f32, f32)> {
+        let s3 = 3f32.sqrt();
+        let places = [("L", -1.0, s3), ("R", 1.0, s3), ("C", 0.0, 2.0), ("Ls", -s3, -1.0), ("Rs", s3, -1.0)];
+        let n = 4800;
+        places
+            .iter()
+            .map(|&(name, x, y)| {
+                let g = crate::spatial::encode5(field_azimuth(x, y), 0.0);
+                let chans: Vec<Vec<f32>> = (0..crate::spatial::CHANNELS).map(|k| vec![g[k]; n]).collect();
+                let acn: [Option<&[f32]>; crate::spatial::CHANNELS] = std::array::from_fn(|k| Some(chans[k].as_slice()));
+                let mut out = vec![0f32; n * 2];
+                crate::spatial::Renderer::new(layout).render(&acn, n, &mut out);
+                // The last tenth, the filters settled.
+                let rms = |c: usize| ((n * 9 / 10..n).map(|f| out[2 * f + c] * out[2 * f + c]).sum::<f32>() / (n / 10) as f32).sqrt();
+                let db = |v: f32| 20.0 * v.max(1e-9).log10();
+                (name, db(rms(0)), db(rms(1)))
+            })
+            .collect()
+    }
+
+    fn table(t: &[(&str, f32, f32)]) -> String {
+        t.iter().map(|(n, l, r)| format!("{n}: left {l:.2} dB, right {r:.2} dB")).collect::<Vec<_>>().join("; ")
+    }
+
+    /// Stereo speakers, the answers named before measuring (our renderer's design, ITU-style):
+    /// C -3 dB into both; L and R 0 dB into their side, -12 dB into the other (the far channel's
+    /// floor); Ls and Rs folded forward at -3 dB into their side, -15 dB into the other, so 3 dB
+    /// below the fronts (not equally loud wherever placed). Mirror images equal.
+    #[test]
+    fn nbas_five_channels_reach_stereo_at_the_named_levels() {
+        let t = levels(crate::spatial::Layout::Stereo);
+        eprintln!("stereo: {}", table(&t));
+        let want = [("L", 0.0, -12.0), ("R", -12.0, 0.0), ("C", -3.0, -3.0), ("Ls", -3.0, -15.0), ("Rs", -15.0, -3.0)];
+        for ((n, l, r), (_, wl, wr)) in t.iter().zip(want) {
+            assert!((l - wl).abs() <= 1.0 && (r - wr).abs() <= 1.0, "{n} off the named levels ({wl} / {wr} dB); stereo: {}", table(&t));
+        }
+        assert!((t[0].1 - t[1].2).abs() < 0.05 && (t[3].1 - t[4].2).abs() < 0.05, "mirror images differ; stereo: {}", table(&t));
+    }
+
+    /// Headphones: C equal in both ears; each side louder in its own ear; the five equally loud
+    /// within 3 dB (a head model, not panning: no fold-down).
+    #[test]
+    fn nbas_five_channels_reach_headphones_balanced() {
+        let t = levels(crate::spatial::Layout::Headphones);
+        eprintln!("headphones: {}", table(&t));
+        let power = |l: f32, r: f32| 10.0 * (10f32.powf(l / 10.0) + 10f32.powf(r / 10.0)).log10();
+        assert!((t[2].1 - t[2].2).abs() < 0.1, "C unbalanced; headphones: {}", table(&t));
+        assert!(t[0].1 > t[0].2 && t[3].1 > t[3].2 && t[1].2 > t[1].1, "a side not louder in its own ear; headphones: {}", table(&t));
+        let p: Vec<f32> = t.iter().map(|&(_, l, r)| power(l, r)).collect();
+        let (lo, hi) = p.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(hi - lo <= 3.0, "loudness differs by {:.2} dB across places; headphones: {}", hi - lo, table(&t));
+    }
+}
+
+#[cfg(test)]
 mod stretch_tests {
     use super::Stretch;
     use std::time::{Duration, Instant};
