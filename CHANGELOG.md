@@ -9,9 +9,10 @@ NBA 2K27 has sound, a repaired arena and a much better frame rate. Games also ma
 Open **Settings > Updates**, choose the **Stable** channel and select **Check now**. Settings and
 saves stay where they are.
 
-**The first start of each game after this update is slow.** PriSm5 has to prepare the game's shaders again. On Windows
-the picture can stand still for a minute or two at a time, most of all in NBA 2K27, while the sound goes on. Let it
-finish: what it has prepared is kept for the next start.
+**The first two starts of a game after this update are slower.** PriSm5 has to prepare the game's shaders again. In
+NBA 2K27 on Windows the picture can stand still for up to a minute or so while the sound goes on; a small box in the
+corner shows that shaders are being prepared. Let it finish: what is prepared is kept, and in our test the third start
+ran without a stop longer than three seconds.
 
 ### New games that start
 
@@ -30,8 +31,8 @@ finish: what it has prepared is kept for the next start.
 
 - A small box in the corner shows when PriSm5 is preparing shaders and how far along it is, also while the picture waits
   for one. **Shader progress** in the settings turns it off.
-- Later starts no longer prepare again what an earlier start had already prepared. In NBA 2K27 on Windows this could stop
-  the picture for minutes in every start.
+- Later starts no longer prepare the same shaders again. In NBA 2K27 on Windows this stopped the picture for more than
+  ten minutes in all, in every start.
 - Uses video memory better. Astro Bot sometimes ran at half its speed because of this: in those starts it went from
   about 18 to 36 frames per second on a Radeon RX 9070 XT.
 - Linux: about 700 MB more video memory for images on a 16 GB card.
