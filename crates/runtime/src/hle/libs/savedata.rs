@@ -127,15 +127,59 @@ fn is_mounted(mounts: &[Option<Mounted>; 16], path: &Path) -> bool {
     mounts.iter().flatten().any(|m| m.dir == path)
 }
 
-/// Unmounts slot `i`, discarding uncommitted writes.
-fn unmount_slot(mounts: &mut [Option<Mounted>; 16], i: usize, mp: &str) -> bool {
-    let Some(m) = mounts[i].take() else { return false };
+/// Staging copies (`sceSaveDataPrepare`) a write into failed: never published.
+static FAILED_STAGING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A write or truncation of guest file `path` failed: where it lies in a mount's staging copy, that
+/// transaction keeps its old save (`unmount_slot`).
+pub fn note_failed_write(path: &str) {
+    let Some(rest) = path.strip_prefix("/savedata") else { return };
+    let Some(i) = rest.split('/').next().and_then(|n| n.parse::<usize>().ok()) else { return };
+    let mounts = MOUNTS.lock();
+    if let Some(Some(Mounted { staging: Some((staging, resource)), dir, .. })) = mounts.get(i) {
+        crate::warn!("savedata: a write to '{path}' failed: the transaction of '{}' (resource {resource}) will not be published", dir_label(dir));
+        FAILED_STAGING.lock().push(staging.clone());
+    }
+}
+
+/// sceSaveDataUmount2's modes: the save backed up as it is unmounted (BACKUP, BACKUP_FORCE), or a
+/// prepared transaction's writes dropped (INVALIDATE).
+const UMOUNT_BACKUP: u32 = 1 << 16;
+const UMOUNT_BACKUP_FORCE: u32 = 1;
+const UMOUNT_INVALIDATE: u32 = 2;
+
+/// Unmounts slot `i`. A prepared transaction (`sceSaveDataPrepare`) still open there is published
+/// as a commit would (`publish`: an unmount without INVALIDATE: titles finish a transaction so,
+/// Mount3 + Prepare + writes + Umount2 with no Commit call), else its writes are dropped. One never
+/// unmounted (a crash, a quit mid-write) never lands (`recover`). None: nothing mounted there;
+/// else what the unmount returns to the title: ERR_INTERNAL when publishing failed (the old save
+/// stays, `commit_dir`, and the staging copy is removed: nothing of it lands later), 0 otherwise
+/// (a transaction dropped for a failed write returns 0: that write returned its error).
+fn unmount_slot(mounts: &mut [Option<Mounted>; 16], i: usize, mp: &str, publish: bool) -> Option<i32> {
+    let Some(m) = mounts[i].take() else { return None };
     crate::hle::kernel::fs::unmount(mp);
     if let Some((staging, resource)) = m.staging {
-        let _ = std::fs::remove_dir_all(&staging);
-        crate::info!("savedata: {mp} unmounted without commit: staged writes of '{}' (resource {resource}) discarded", dir_label(&m.dir));
+        let failed = {
+            let mut f = FAILED_STAGING.lock();
+            let had = f.contains(&staging);
+            f.retain(|p| p != &staging);
+            had
+        };
+        if failed {
+            let _ = std::fs::remove_dir_all(&staging);
+            crate::warn!("savedata: {mp} unmounted: staged writes of '{}' (resource {resource}) dropped, one of them failed; the old save stays", dir_label(&m.dir));
+        } else if !publish {
+            let _ = std::fs::remove_dir_all(&staging);
+            crate::info!("savedata: {mp} unmounted with INVALIDATE: staged writes of '{}' (resource {resource}) dropped", dir_label(&m.dir));
+        } else if let Err(e) = commit_dir(&staging, &m.dir) {
+            let _ = std::fs::remove_dir_all(&staging);
+            crate::error!("savedata: {mp} unmounted: publishing the staged writes of '{}' (resource {resource}) failed: {e}; the old save stays, the title gets ERR_INTERNAL", dir_label(&m.dir));
+            return Some(ERR_INTERNAL);
+        } else {
+            crate::info!("savedata: {mp} unmounted: staged writes of '{}' (resource {resource}) published", dir_label(&m.dir));
+        }
     }
-    true
+    Some(0)
 }
 
 fn dir_label(dir: &Path) -> String {
@@ -171,19 +215,56 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
     Ok(n)
 }
 
+/// Makes `to` hold exactly `from`'s tree: what `to` has and `from` lacks removed first (files a
+/// title deleted, or added in a staging copy being undone), then `from` copied over it. For the
+/// copies of a commit by copying (`commit_by_copy`, `recover`).
+fn mirror_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
+    if to.is_dir() {
+        for e in std::fs::read_dir(to)? {
+            let e = e?;
+            let src = from.join(e.file_name());
+            let is_dir = e.file_type()?.is_dir();
+            if is_dir && src.is_dir() {
+                continue;
+            }
+            if !src.exists() || is_dir != src.is_dir() {
+                if is_dir { std::fs::remove_dir_all(e.path())? } else { std::fs::remove_file(e.path())? }
+            }
+        }
+    }
+    std::fs::create_dir_all(to)?;
+    let mut n = 0;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            n += mirror_dir(&e.path(), &target)?;
+        } else {
+            std::fs::copy(e.path(), &target)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Makes `staging` the content of `dir`: dir -> old, staging -> dir, old
 /// removed. Renaming a directory fails on Windows while a file in it is
 /// open; then the files are copied over instead (not atomic, logged).
 fn commit_dir(staging: &Path, dir: &Path) -> std::io::Result<()> {
     let old = old_path(dir);
+    if copying_path(dir).exists() {
+        // An earlier commit by copying stopped part way: `old` is the only whole save. It goes
+        // back first; if it cannot, nothing is committed over it.
+        mirror_dir(&old, dir)?;
+        std::fs::remove_file(copying_path(dir))?;
+        crate::warn!("savedata: '{}': an interrupted commit by copying was undone before this commit", dir_label(dir));
+    }
     let _ = std::fs::remove_dir_all(&old);
     let had_dir = dir.exists();
     if had_dir {
         if let Err(e) = std::fs::rename(dir, &old) {
-            crate::warn!("savedata: commit of '{}' could not rename ({e}); copying the files instead (not atomic)", dir_label(dir));
-            copy_dir(staging, dir)?;
-            let _ = std::fs::remove_dir_all(staging);
-            return Ok(());
+            crate::warn!("savedata: commit of '{}' could not rename ({e}); copying the files instead (not atomic: a copy of the old save first, `copying_path`)", dir_label(dir));
+            return commit_by_copy(staging, dir, &old);
         }
     }
     if let Err(e) = std::fs::rename(staging, dir) {
@@ -196,11 +277,56 @@ fn commit_dir(staging: &Path, dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The marker of a commit by copying (`commit_by_copy`): while it exists, `dir` may be part old,
+/// part new, and `old_path` holds the whole old save.
+fn copying_path(dir: &Path) -> PathBuf {
+    let mut p = staging_path(dir).into_os_string();
+    p.push(".copying");
+    PathBuf::from(p)
+}
+
+/// `commit_dir` where `dir` cannot be renamed: the old save copied to `old`, a marker made, `dir`
+/// made a mirror of the staging copy (`mirror_dir`: files the title deleted go too), then marker,
+/// `old` and `staging` removed. A failure before the
+/// marker changes nothing in `dir`; one after it copies `old` back (and a crash leaves the marker:
+/// `recover` copies `old` back). Errors return with the old save in place.
+fn commit_by_copy(staging: &Path, dir: &Path, old: &Path) -> std::io::Result<()> {
+    let marker = copying_path(dir);
+    copy_dir(dir, old)?;
+    std::fs::write(&marker, b"")?;
+    if let Err(e) = mirror_dir(staging, dir) {
+        let back = mirror_dir(old, dir);
+        if back.is_ok() {
+            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_dir_all(old);
+        }
+        crate::error!("savedata: commit of '{}' by copying failed ({e}); old save copied back: {}", dir_label(dir), back.as_ref().map_or_else(|b| format!("no ({b}; marker kept for the next mount)"), |_| "yes".into()));
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_dir_all(old);
+    let _ = std::fs::remove_dir_all(staging);
+    Ok(())
+}
+
 /// Finishes or rolls back a commit a crash interrupted (see `commit_dir`)
 /// and drops staged writes that were never committed. Not for mounted
 /// directories.
 fn recover(dir: &Path) {
     let (staging, old) = (staging_path(dir), old_path(dir));
+    let marker = copying_path(dir);
+    if marker.exists() {
+        // A commit by copying stopped part way: the old save, copied before, goes back whole.
+        let back = old.exists() && mirror_dir(&old, dir).is_ok();
+        if back {
+            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_dir_all(&old);
+        }
+        crate::warn!("savedata: a commit of '{}' by copying was interrupted: old save copied back: {}", dir_label(dir), if back { "yes" } else { "NO (marker and copy kept)" });
+        if !back {
+            return;
+        }
+    }
     if !dir.exists() && old.exists() {
         // Between the two renames: the staging copy was complete.
         let new = staging.exists() && std::fs::rename(&staging, dir).is_ok();
@@ -629,8 +755,7 @@ sysv! {
     }
     fn sceSaveDataUmount(mp: *const u8) -> i32 {
         let Some(i) = mount_point_index(mp) else { return ERR_PARAMETER };
-        if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp)) { return ERR_NOT_MOUNTED; }
-        0
+        unmount_slot(&mut MOUNTS.lock(), i, cstr(mp), true).unwrap_or(ERR_NOT_MOUNTED)
     }
     fn sceSaveDataDirNameSearch(cond: *const u8, result: *mut u8) -> i32 {
         if cond.is_null() || result.is_null() { return ERR_PARAMETER; }
@@ -905,14 +1030,17 @@ sysv! {
         if mp.is_null() { return ERR_PARAMETER; }
         let Some(i) = mount_point_index(mp) else { return ERR_NOT_FOUND };
         let dir = MOUNTS.lock()[i].as_ref().map(|m| m.dir.clone());
-        if !unmount_slot(&mut MOUNTS.lock(), i, cstr(mp)) { return ERR_NOT_FOUND; }
+        if mode & !(UMOUNT_BACKUP | UMOUNT_BACKUP_FORCE | UMOUNT_INVALIDATE) != 0 {
+            crate::warn!("sceSaveDataUmount2 {}: unknown mode bits {mode:#x} (unmounted as without them)", cstr(mp));
+        }
+        let Some(r) = unmount_slot(&mut MOUNTS.lock(), i, cstr(mp), mode & UMOUNT_INVALIDATE == 0) else { return ERR_NOT_FOUND };
         crate::debug!("sceSaveDataUmount2 {} mode {mode:#x}", cstr(mp));
-        // UMOUNT_MODE_BACKUP (1 << 16): the save backed up as it is unmounted, an event at the end.
-        if mode & (1 << 16) != 0 {
+        // BACKUP / BACKUP_FORCE: the save backed up as it is unmounted, an event at the end.
+        if mode & (UMOUNT_BACKUP | UMOUNT_BACKUP_FORCE) != 0 {
             let r = dir.map_or(ERR_INTERNAL, |d| system_backup(&d));
             queue_event(EVENT_UMOUNT_BACKUP_END, r, 0, std::ptr::null(), std::ptr::null());
         }
-        0
+        r
     }
     /// SaveDataBackup {i32 user, pad, title id* @8, dir name* @16, fingerprint* @24, reserved}:
     /// the save copied as the system's backup, an event at the end.
@@ -984,6 +1112,11 @@ sysv! {
             let Some(m) = slot.as_mut() else { continue };
             let Some((staging, r)) = m.staging.clone() else { continue };
             if r != resource { continue; }
+            // (A write into it failed: not published; it stays open, and its unmount drops it.)
+            if FAILED_STAGING.lock().contains(&staging) {
+                crate::warn!("sceSaveDataCommit: '{}': one of its writes failed: not committed, the old save stays", dir_label(&m.dir));
+                return ERR_INTERNAL;
+            }
             if let Err(e) = commit_dir(&staging, &m.dir) {
                 crate::error!("sceSaveDataCommit: '{}': {e}", dir_label(&m.dir));
                 return ERR_INTERNAL;
@@ -1737,6 +1870,134 @@ mod tests {
         recover(&dir);
         assert_eq!(std::fs::read_to_string(dir.join("USR-DATA")).unwrap(), "newer");
         assert!(!staging.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A prepared transaction lands when its mount is unmounted without INVALIDATE and not with it.
+    #[test]
+    fn unmount_publishes_a_prepared_transaction_unless_invalidated() {
+        let base = std::env::temp_dir().join(format!("dsport-savedata-umount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("save");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("progress"), "old").unwrap();
+        for (publish, want) in [(true, "new"), (false, "new")] {
+            let staging = staging_path(&dir);
+            copy_dir(&dir, &staging).unwrap();
+            std::fs::write(staging.join("progress"), if publish { "new" } else { "dropped" }).unwrap();
+            let mut mounts: [Option<Mounted>; 16] = Default::default();
+            mounts[3] = Some(Mounted { dir: dir.clone(), writable: false, staging: Some((staging.clone(), 5)) });
+            assert_eq!(unmount_slot(&mut mounts, 3, "/savedata3", publish), Some(0));
+            assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), want, "publish {publish}");
+            assert!(!staging.exists() && mounts[3].is_none());
+        }
+        // One of its writes failed: the old save stays.
+        let staging = staging_path(&dir);
+        copy_dir(&dir, &staging).unwrap();
+        std::fs::write(staging.join("progress"), "half").unwrap();
+        FAILED_STAGING.lock().push(staging.clone());
+        let mut mounts: [Option<Mounted>; 16] = Default::default();
+        mounts[2] = Some(Mounted { dir: dir.clone(), writable: false, staging: Some((staging.clone(), 6)) });
+        assert_eq!(unmount_slot(&mut mounts, 2, "/savedata2", true), Some(0));
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "new");
+        assert!(!staging.exists() && FAILED_STAGING.lock().is_empty());
+        // Without a transaction an unmount changes nothing.
+        let mut mounts: [Option<Mounted>; 16] = Default::default();
+        mounts[0] = Some(Mounted { dir: dir.clone(), writable: true, staging: None });
+        assert_eq!(unmount_slot(&mut mounts, 0, "/savedata0", true), Some(0));
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "new");
+        assert_eq!(unmount_slot(&mut mounts, 0, "/savedata0", true), None, "nothing mounted there any more");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Publishing at the unmount fails (the save's directory, its parent and the staging side not
+    /// writable: no rename, no copy of the old save, no copy over it): the title
+    /// gets ERR_INTERNAL, the old save is intact and whole, and nothing of the staging copy stays to
+    /// land later; the next mount's `recover` changes nothing. Then a commit by copying that a crash
+    /// stopped part way (the marker left): `recover` copies the old save back.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_publish_returns_an_error_and_keeps_the_old_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dsport-savedata-failpub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("root");
+        let dir = parent.join("save");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("progress"), "old").unwrap();
+        std::fs::write(dir.join("extra"), "kept").unwrap();
+        let staging = staging_path(&dir);
+        copy_dir(&dir, &staging).unwrap();
+        std::fs::write(staging.join("progress"), "new").unwrap();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        for f in ["progress", "extra"] {
+            mode(&dir.join(f), 0o444);
+        }
+        mode(&dir, 0o555);
+        let side = staging.parent().unwrap().to_path_buf();
+        mode(&side, 0o555);
+        mode(&parent, 0o555);
+        // (Root writes regardless of the bits: then there is nothing to test.)
+        let probe = std::fs::write(parent.join("probe"), b"");
+        if probe.is_ok() {
+            let _ = std::fs::remove_file(parent.join("probe"));
+        } else {
+            let mut mounts: [Option<Mounted>; 16] = Default::default();
+            mounts[4] = Some(Mounted { dir: dir.clone(), writable: false, staging: Some((staging.clone(), 7)) });
+            assert_eq!(unmount_slot(&mut mounts, 4, "/savedata4", true), Some(ERR_INTERNAL));
+            assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "old");
+            assert_eq!(std::fs::read_to_string(dir.join("extra")).unwrap(), "kept");
+            mode(&parent, 0o755);
+            mode(&side, 0o755);
+            assert!(!old_path(&dir).exists() && !copying_path(&dir).exists());
+            // (The staging copy lies beside the save: its removal needed the parent writable;
+            // gone or not, the next mount's recover removes it and keeps the old save.)
+            recover(&dir);
+            assert!(!staging.exists());
+            assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "old");
+        }
+        mode(&parent, 0o755);
+        mode(&side, 0o755);
+        mode(&dir, 0o755);
+        for f in ["progress", "extra"] {
+            mode(&dir.join(f), 0o644);
+        }
+        // A commit by copying stopped after part of the copy (a file the staging copy added
+        // already there): the marker and the old copy left. recover copies the old save back
+        // exactly: the added file goes.
+        copy_dir(&dir, &old_path(&dir)).unwrap();
+        std::fs::write(copying_path(&dir), b"").unwrap();
+        std::fs::write(dir.join("progress"), "half").unwrap();
+        std::fs::write(dir.join("added"), "new file").unwrap();
+        recover(&dir);
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "old");
+        assert!(!dir.join("added").exists(), "a file the interrupted copy added is gone");
+        assert!(!copying_path(&dir).exists() && !old_path(&dir).exists());
+        // The same state met by a new commit instead of a mount: the old save goes back before
+        // anything (it is the only whole one), then the new staging copy lands whole.
+        copy_dir(&dir, &old_path(&dir)).unwrap();
+        std::fs::write(copying_path(&dir), b"").unwrap();
+        std::fs::write(dir.join("progress"), "half").unwrap();
+        std::fs::write(dir.join("added"), "new file").unwrap();
+        let staging = staging_path(&dir);
+        let _ = std::fs::remove_dir_all(&staging);
+        copy_dir(old_path(&dir).as_path(), &staging).unwrap();
+        std::fs::write(staging.join("progress"), "next").unwrap();
+        commit_dir(&staging, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("progress")).unwrap(), "next");
+        assert_eq!(std::fs::read_to_string(dir.join("extra")).unwrap(), "kept");
+        assert!(!dir.join("added").exists());
+        assert!(!copying_path(&dir).exists() && !old_path(&dir).exists() && !staging.exists());
+        // A mirror removes what the source lacks, in sub-folders too, and copies the rest.
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::write(a.join("sub/x"), "1").unwrap();
+        std::fs::create_dir_all(b.join("sub")).unwrap();
+        std::fs::write(b.join("sub/y"), "2").unwrap();
+        std::fs::write(b.join("z"), "3").unwrap();
+        mirror_dir(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("sub/x")).unwrap(), "1");
+        assert!(!b.join("sub/y").exists() && !b.join("z").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
