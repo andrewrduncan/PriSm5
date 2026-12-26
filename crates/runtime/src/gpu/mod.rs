@@ -1042,7 +1042,6 @@ pub mod tune {
 
     const STENCIL_FEED: usize = 283;
     const FILL_FORMATS: usize = 287;
-    const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
