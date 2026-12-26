@@ -360,6 +360,7 @@ pub fn remap_status() -> String {
 }
 
 pub use ::platform::guestmem::MAP_GEN;
+pub use ::platform::guestmem::changes_between;
 #[cfg(test)]
 use ::platform::guestmem::CHANGES_KEEP;
 #[cfg(test)]
@@ -397,6 +398,14 @@ pub type MappingRead = ::platform::guestmem::MappingRead<'static, RuntimeMemoryH
 #[inline]
 pub fn mapping_read() -> MappingRead {
     MappingRead::new(MEM.lock())
+}
+
+/// `mapping_read` beside other readers (`memlock::Lock::read`), for a thread that holds nothing of
+/// the table.
+#[track_caller]
+#[inline]
+pub fn shared_mapping_read() -> MappingRead {
+    MappingRead::shared(MEM.read())
 }
 
 #[track_caller]

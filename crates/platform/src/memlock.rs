@@ -43,6 +43,14 @@ impl<T> Lock<T> {
         self.acquire(|| self.0.try_write(), || self.0.write(), Location::caller())
     }
 
+    /// Shared: beside other readers, not beside `lock`. Not for a thread that holds it already
+    /// (a writer waiting in between stops the second one).
+    #[track_caller]
+    #[inline]
+    pub fn read(&self) -> ReadGuard<'_, T> {
+        self.acquire(|| self.0.try_read(), || self.0.read(), Location::caller())
+    }
+
     #[track_caller]
     #[inline]
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
