@@ -1208,9 +1208,6 @@ pub fn mark_runs() -> bool {
     tr_set_says(tr_set::MARK_RUNS).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_MARK_RUNS").ok().as_deref() == Some("1")))
 }
 
-/// Translation variable ([`tr_set::INFO_ONCE`] of a given set; off otherwise): the words about
-/// its resources (bounds, addresses, mark words) that a program reads from its data are loaded
-/// once, at its start (`T::info_word`). Part of every spec's hash.
 /// TEST ONLY, NOT EXACT (tr_set [`tr_set::MADS_FUSED`], default off): the multiply-adds the
 /// console rounds twice (v_mad_f32, v_mac_f32, v_madak_f32, v_madmk_f32) are made fused, as
 /// v_fma_f32 is (one rounding: last-bit differences), in pixel and compute programs only, and not
@@ -1232,6 +1229,9 @@ pub fn mads_fused_here(stage: Stage, code: &[Inst]) -> bool {
     }
 }
 
+/// Translation variable ([`tr_set::INFO_ONCE`] of a given set; off otherwise): the words about
+/// its resources (bounds, addresses, mark words) that a program reads from its data are loaded
+/// once, at its start (`T::info_word`). Part of every spec's hash.
 pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
