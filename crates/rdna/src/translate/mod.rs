@@ -1959,6 +1959,12 @@ pub fn image_atomic_float_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
 }
 
 pub const LOOP_LIMIT: u32 = 1 << 16;
+/// How long a loop that reads the clock (`s_memrealtime`) runs, in its ticks of 10 ns: 1 s. Such
+/// a loop waits for a time, in as many rounds as fit, so that a count of rounds would end it
+/// early; its rounds don't count for the program's other loops.
+pub const CLOCK_LOOP_TICKS: u32 = 100_000_000;
+/// The rounds that end such a loop all the same (a clock that stands still).
+pub const CLOCK_LOOP_ROUNDS: u32 = 1 << 26;
 /// The limit translations use: LOOP_LIMIT unless set (`set_loop_limit`;
 /// diagnosis of device losses, `DS_LOOP_LIMIT`: a lower limit names a
 /// shader whose every invocation loops long instead of losing the device).
@@ -8644,9 +8650,26 @@ fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
 }
 
 /// The loop with header `h` over blocks `lo..hi`: repeats while the next
-/// address is `h` (counted by the loop watchdog).
+/// address is `h` (counted by the loop watchdog; timed, where the loop reads the clock:
+/// [`CLOCK_LOOP_TICKS`]).
 fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo: usize, hi: usize, h: u32) -> R<()> {
     let (head, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    // (A loop that waits for a time: the clock and the count of rounds before it. A limit set
+    // for diagnosis counts rounds in every loop.)
+    let end = starts.get(hi).copied().unwrap_or(u32::MAX);
+    let waits = loop_limit() == LOOP_LIMIT && code.iter().any(|i| (starts[lo]..end).contains(&i.pc) && i.name() == Some("s_memrealtime"));
+    let timed = match tr.loop_ctr {
+        Some(ctr) if waits => match mem::real_time(tr)? {
+            Some([t0, _]) => {
+                let rounds = e(tr.b.load(tr.t.u32, None, ctr, None, []))?;
+                let z = tr.u(0);
+                ok(tr.b.store(ctr, z, None, []))?;
+                Some((ctr, t0, rounds))
+            }
+            None => None,
+        },
+        _ => None,
+    };
     ok(tr.b.branch(head))?;
     e(tr.b.begin_block(Some(head)))?;
     ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
@@ -8664,9 +8687,21 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         let one = tr.u(1);
         let n = e(tr.b.i_add(tr.t.u32, None, n, one))?;
         ok(tr.b.store(ctr, n, None, []))?;
-        let n = watchdog_join(tr, n)?;
-        let lim = tr.u(loop_limit());
-        let over = e(tr.b.u_greater_than_equal(bt, None, n, lim))?;
+        let now = if timed.is_some() { mem::real_time(tr)? } else { None };
+        let over = match (timed, now) {
+            (Some((_, t0, _)), Some([t, _])) => {
+                let ticks = e(tr.b.i_sub(tr.t.u32, None, t, t0))?;
+                let (most, rounds) = (tr.u(CLOCK_LOOP_TICKS), tr.u(CLOCK_LOOP_ROUNDS));
+                let late = e(tr.b.u_greater_than_equal(bt, None, ticks, most))?;
+                let many = e(tr.b.u_greater_than_equal(bt, None, n, rounds))?;
+                e(tr.b.logical_or(bt, None, late, many))?
+            }
+            _ => {
+                let n = watchdog_join(tr, n)?;
+                let lim = tr.u(loop_limit());
+                e(tr.b.u_greater_than_equal(bt, None, n, lim))?
+            }
+        };
         // Stopped: no block runs any more (the record follows at the end).
         let stop = e(tr.b.logical_and(bt, None, again, over))?;
         let ks = tr.u(PC_STOPPED);
@@ -8682,6 +8717,9 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     }
     ok(tr.b.branch_conditional(again, head, merge, []))?;
     e(tr.b.begin_block(Some(merge)))?;
+    if let Some((ctr, _, rounds)) = timed {
+        ok(tr.b.store(ctr, rounds, None, []))?;
+    }
     Ok(())
 }
 
@@ -11325,6 +11363,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// A loop that waits for a time is ended by the clock after 1 s, not by the count of its
+    /// rounds; a loop that reads no clock, and any loop on a device without one, by the count.
+    #[test]
+    fn a_loop_that_reads_the_clock_is_timed() {
+        // s_memrealtime s[14:15] ; s_cmp_lt_u32 s14, s0 ; s_cbranch_scc1 (back to the start) ; s_endpgm
+        let waits = [0xf494_0380, 0xfa00_0000, 0xbf0a_000e, 0xbf85_fffc, 0xbf81_0000];
+        // s_add_u32 s14, s14, s0 ; s_cmp_lt_u32 s14, s0 ; s_cbranch_scc1 (back) ; s_endpgm
+        let counts = [0x800e_000e, 0xbf0a_000e, 0xbf85_fffd, 0xbf81_0000];
+        let clock = CLOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // (Clock reads, whether the time and whether the count is among the constants.)
+        let look = |words: &[u32], div: u32| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze(&code, 1, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.user_sgprs = 1;
+            set_shader_clock_div(div);
+            let out = translate(&code, &plan, &spec);
+            set_shader_clock_div(0);
+            let out = out.unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let constant = |v: u32| m.types_global_values.iter().any(|i| i.class.opcode == spirv::Op::Constant && i.operands == [rspirv::dr::Operand::LiteralBit32(v)]);
+            (m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ReadClockKHR).count(), constant(CLOCK_LOOP_TICKS), constant(LOOP_LIMIT))
+        };
+        // (Before the loop, in it, and at the end of each round.)
+        assert_eq!(look(&waits, 1), (3, true, false));
+        assert_eq!(look(&waits, 0), (0, false, true));
+        assert_eq!(look(&counts, 1), (0, false, true));
+        drop(clock);
+    }
+
+    /// The device clock's divisor is one for the process: tests that set it take turns.
+    static CLOCK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// s_memrealtime reads the device's clock, again at each execution: a program that waits for a
     /// time (Ratchet & Clank's `s_memrealtime; v_cmp_lt_u64; s_cbranch`) ends.
     #[test]
@@ -11337,9 +11410,11 @@ pub(crate) mod tests {
         let mut spec = cs_spec([1, 1, 1]);
         spec.user_sgprs = 4;
         spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0 }; plan.resources.len()];
+        let clock = CLOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         set_shader_clock_div(10);
         let out = translate(&code, &plan, &spec);
         set_shader_clock_div(0);
+        drop(clock);
         let out = out.unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
         spirv_val(&out.spirv).unwrap();

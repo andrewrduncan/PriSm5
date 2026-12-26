@@ -22,6 +22,7 @@ mod paging;
 mod runs;
 mod sample;
 mod smem;
+pub(super) use smem::real_time;
 
 use access::*;
 use atomics::*;
