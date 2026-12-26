@@ -116,6 +116,21 @@ fn unknown(what: &str, id: u32, size: u32) {
     }
 }
 
+/// The raw words of the first 4 params of an id not handled here (to read their layout).
+unsafe fn raw_once(id: u32, p: *const u8, size: usize) {
+    static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let mut g = SEEN.lock();
+    let n = match g.iter_mut().find(|(i, _)| *i == id) {
+        Some((_, n)) => { *n += 1; *n }
+        None => { g.push((id, 1)); 1 }
+    };
+    drop(g);
+    if n <= 4 {
+        let words: Vec<String> = std::slice::from_raw_parts(p, size.clamp(8, 64)).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+        crate::info!("ngs2: param {id:#010x} #{n} raw (u32 words): {}", words.join(" "));
+    }
+}
+
 impl Mix {
     fn voice(&mut self, h: u64) -> Option<&mut Voice> {
         let sys = *self.voices.get(&h)?;
@@ -425,6 +440,7 @@ sysv! {
             let (size, next, id) = ((p as *const u16).read_unaligned(), (p.add(2) as *const i16).read_unaligned(), (p.add(4) as *const u32).read_unaligned());
             if !apply_param(v, id, p, size as u32) {
                 unknown("param", id, size as u32);
+                raw_once(id, p, size as usize);
             }
             if next <= 0 { break; }
             p = p.offset(next as isize);
@@ -505,6 +521,10 @@ sysv! {
         if work.is_null() { return ERR_INVALID_PAN_WORK; }
         if params.is_null() { return ERR_INVALID_PAN_PARAM; }
         if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::info!("ngs2: PanGetVolumeMatrix: {num} input(s), output format {format}, speakers {} (a zero matrix here: the panner is not implemented)", (*work).speakers);
+        }
         let r = pan_check(&*work, num, format);
         if r == 0 {
             std::ptr::write_bytes(out, 0, (num * format) as usize);

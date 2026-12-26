@@ -1133,10 +1133,26 @@ sysv! {
     /// The memory a speaker array (a layout of speakers the title's 3D audio pans over) takes:
     /// 1hdjgLpYoY0 (unnamed), as NBA 2K27 calls it: (a constant description, 36 floats out, two
     /// float arguments) for each of its five NGS2 channels: a direction's gains in the 5th-order
-    /// field. No sound comes from NGS2 here, so the gains are 0.
-    fn ds_audio_out2_field_gains(desc: *const u8, out: *mut f32) -> i32 {
+    /// field, the title's NGS2 channels panned into its 36 object ports with them.
+    /// Read here (#57, to be confirmed by its arguments, logged for the first 24 calls): the two
+    /// floats are azimuth and elevation, radians (degrees when the azimuth is beyond a turn), in
+    /// the decoder's convention; the gains are `spatial::encode5`'s (ACN, SN3D).
+    fn ds_audio_out2_field_gains(desc: *const u8, out: *mut f32, a: f32, b: f32) -> i32 {
         if out.is_null() { return ERR_INVALID_PARAM; }
-        std::ptr::write_bytes(out, 0, 36);
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) < 24 {
+            let hex = if desc.is_null() { String::from("-") } else {
+                std::slice::from_raw_parts(desc, 64).chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]))).collect::<Vec<_>>().join(" ")
+            };
+            crate::info!("AudioOut2 field gains: a {a} b {b} (bits {:08x} {:08x}); description's first 64 bytes: {hex}", a.to_bits(), b.to_bits());
+        }
+        let (az, el) = if a.abs() > std::f32::consts::TAU + 0.01 || b.abs() > std::f32::consts::TAU + 0.01 {
+            (a.to_radians(), b.to_radians())
+        } else {
+            (a, b)
+        };
+        let g = if az.is_finite() && el.is_finite() { crate::spatial::encode5(az, el) } else { [0.0; crate::spatial::ENCODE_CHANNELS] };
+        std::ptr::copy_nonoverlapping(g.as_ptr(), out, 36);
         0
     }
     /// GTA 6 asks for 8 speakers and allocates this much before `sceAudioOut2SpeakerArrayCreate`.

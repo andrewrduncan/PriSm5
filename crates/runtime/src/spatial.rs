@@ -62,6 +62,43 @@ pub fn sh(x: f32, y: f32, z: f32) -> [f32; CHANNELS] {
     ]
 }
 
+/// The title's field order (36 ACN channels, the object ports it renders into).
+pub const ENCODE_ORDER: usize = 5;
+pub const ENCODE_CHANNELS: usize = (ENCODE_ORDER + 1) * (ENCODE_ORDER + 1);
+
+/// A direction's gains in the field up to order 5: real spherical harmonics in the decoder's
+/// convention (ACN order, SN3D, no Condon-Shortley phase, AmbiX axes: azimuth counterclockwise
+/// from the front, elevation up; radians). Channels 0..16 equal `sh` at the same direction.
+pub fn encode5(az: f32, el: f32) -> [f32; ENCODE_CHANNELS] {
+    let (az, el) = (az as f64, el as f64);
+    let (t, ct) = (el.sin(), el.cos());
+    // Associated Legendre functions P_l^m(t), no Condon-Shortley phase, by the usual recurrences.
+    let mut p = [[0f64; ENCODE_ORDER + 1]; ENCODE_ORDER + 1];
+    p[0][0] = 1.0;
+    for m in 1..=ENCODE_ORDER {
+        p[m][m] = p[m - 1][m - 1] * (2 * m - 1) as f64 * ct;
+    }
+    for m in 0..ENCODE_ORDER {
+        p[m + 1][m] = (2 * m + 1) as f64 * t * p[m][m];
+    }
+    for m in 0..=ENCODE_ORDER {
+        for l in m + 2..=ENCODE_ORDER {
+            p[l][m] = ((2 * l - 1) as f64 * t * p[l - 1][m] - (l + m - 1) as f64 * p[l - 2][m]) / (l - m) as f64;
+        }
+    }
+    let fact = |n: usize| (1..=n).map(|k| k as f64).product::<f64>();
+    let mut out = [0f32; ENCODE_CHANNELS];
+    for l in 0..=ENCODE_ORDER {
+        for m in -(l as i32)..=(l as i32) {
+            let am = m.unsigned_abs() as usize;
+            let n = ((if am == 0 { 1.0 } else { 2.0 }) * fact(l - am) / fact(l + am)).sqrt();
+            let trig = if m >= 0 { (am as f64 * az).cos() } else { (am as f64 * az).sin() };
+            out[l * l + (l as i32 + m) as usize] = (n * p[l][am] * trig) as f32;
+        }
+    }
+    out
+}
+
 fn order_of(acn: usize) -> usize {
     (acn as f32).sqrt() as usize
 }
@@ -428,6 +465,36 @@ fn pan_ring(ring: &[(f32, usize)], a: f32, n: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    /// The order-5 encoder agrees with `sh` on orders 0..3, and through the decoder a source on
+    /// the left stays on the left, the right on the right, with the same energy (both ways).
+    #[test]
+    fn the_order_5_encoder_matches_the_decoder_both_ways() {
+        for &(az, el) in &[(0.3f32, 0.2f32), (-2.0, -0.7), (1.5708, 0.0), (3.0, 1.2)] {
+            let e = encode5(az, el);
+            let (x, y, z) = unit(az, el);
+            let d = sh(x, y, z);
+            for k in 0..CHANNELS {
+                assert!((e[k] - d[k]).abs() < 1e-4, "ACN {k} at ({az}, {el}): {} vs {}", e[k], d[k]);
+            }
+        }
+        let side = |az: f32| {
+            let e = encode5(az, 0.0);
+            let n = 64;
+            let ch: Vec<Vec<f32>> = (0..CHANNELS).map(|k| vec![e[k]; n]).collect();
+            let acn: [Option<&[f32]>; CHANNELS] = std::array::from_fn(|k| Some(ch[k].as_slice()));
+            let mut r = Renderer::new(Layout::Stereo);
+            let mut out = vec![0f32; 2 * n];
+            r.render(&acn, n, &mut out);
+            let (l, rr) = (out[2 * (n - 1)], out[2 * (n - 1) + 1]);
+            (l, rr)
+        };
+        let (ll, lr) = side(std::f32::consts::FRAC_PI_2);
+        let (rl, rr) = side(-std::f32::consts::FRAC_PI_2);
+        assert!(ll > 2.0 * lr.abs(), "left stays left: {ll} vs {lr}");
+        assert!(rr > 2.0 * rl.abs(), "right stays right: {rr} vs {rl}");
+        assert!(((ll * ll + lr * lr) - (rl * rl + rr * rr)).abs() < 1e-3 * (ll * ll + lr * lr), "the same energy both ways");
+    }
+
     use super::*;
 
     fn plane(az_deg: f32) -> [Vec<f32>; CHANNELS] {
