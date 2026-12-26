@@ -13320,13 +13320,14 @@ mod span_lookup_tests {
         assert!(super::enabled(), "no GPU execution");
         let (len, small) = (super::FILL_HOME_MIN, 0x1_0000u64.next_multiple_of(PAGE));
         let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
-        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len + 4 * small, PAGE, 3).unwrap();
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len + 5 * small, PAGE, 3).unwrap();
         let list = 0x80_3000_0000u64;
         let (table, code, out) = (list - 0x2000_0000, list + 0x1000_0000, list + 0x2000_0000);
-        // (The table goes on past a hole: from its second preparation on it is read by address.)
-        let behind = table + 2 * small;
+        // (The table goes on past a hole: from its second preparation on it is read by address. Its
+        // middle piece goes later: what lies behind it, and the list, is in the page table by then.)
+        let (hole, behind) = (table + small, table + 2 * small);
         MEM.lock().map(list, len, VmaKind::Direct, prot, phys, 0, "home and table test").unwrap();
-        for (k, a) in [table, behind, code, out].into_iter().enumerate() {
+        for (k, a) in [table, behind, code, out, hole].into_iter().enumerate() {
             MEM.lock().map(a, small, VmaKind::Direct, prot, phys + len + k as u64 * small, 0, "home and table test").unwrap();
         }
         // As in `a_table_over_4_gib_with_a_hole_is_read`: four words of a table of 32-byte records, the
@@ -13343,8 +13344,8 @@ mod span_lookup_tests {
         for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
             cp.write_reg(Space::Sh, r, v);
         }
-        let mut read = |exec: &mut super::Exec, bytes: u64| {
-            let v = [table as u32, (table >> 32) as u32 | 32 << 16, (bytes / 32) as u32, 0x1204];
+        let mut read = |exec: &mut super::Exec, at: u64, bytes: u64| {
+            let v = [at as u32, (at >> 32) as u32 | 32 << 16, (bytes / 32) as u32, 0x1204];
             let o = [out as u32, (out >> 32) as u32, small as u32, 3 << 28 | 20 << 12 | 0xFAC];
             for (k, v) in v.into_iter().chain(o).enumerate() {
                 cp.write_reg(Space::Sh, 0x240 + k as u32, v);
@@ -13360,20 +13361,25 @@ mod span_lookup_tests {
         exec.compute_cp = true;
         super::super::tune::set("fill_homes", 0);
         put(list, 0x4444);
-        for (bytes, last) in [(before, 0), (over, 0x4444)] {
+        // Bound, the list and the table; then the table with its hole.
+        let whole = [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, 0];
+        for (k, (at, bytes, want)) in [(list, 4 * small, [0x4444, 0x4444, 0, 0]), (table, 3 * small, whole), (table, before, whole), (table, over, [whole[0], whole[1], whole[2], 0x4444])].into_iter().enumerate() {
+            if k == 2 {
+                assert_eq!(super::super::holes::at(code), 0, "a hole noted where there is none");
+                MEM.lock().unmap_range(hole, hole + small);
+            }
             let t0 = std::time::Instant::now();
-            let want = [0x1234_5678, 0x1234_5678, 0x9ABC_DEF0, last];
             loop {
                 (0..4).for_each(|k| put(out + 4 * k, 0xDEAD));
                 exec.begin();
-                read(&mut exec, bytes);
+                read(&mut exec, at, bytes);
                 exec.submit_for("home and table test");
                 exec.wait_own();
                 let got = [0, 1, 2, 3].map(|k| get(out + 4 * k));
                 if got == want {
                     break;
                 }
-                assert!(t0.elapsed().as_secs() < 20, "never read, {bytes:#x} bytes: {got:x?}");
+                assert!(t0.elapsed().as_secs() < 20, "step {k}, never read, {bytes:#x} bytes: {got:x?}");
             }
         }
         assert_ne!(super::super::holes::at(code), 0, "the table is not read by address");
@@ -13388,7 +13394,7 @@ mod span_lookup_tests {
                 assert!(exec.fill_in_place(list, len, fill).unwrap());
                 exec.note_write(list, len);
                 assert!(exec.fill_home.is_some());
-                read(&mut exec, bytes);
+                read(&mut exec, table, bytes);
                 assert_eq!(exec.fill_home.is_some(), lives, "round {round}, table of {bytes:#x} bytes");
                 let now = [7, 8].map(|i| super::FILL_HOMES[i].load(std::sync::atomic::Ordering::Relaxed));
                 assert_eq!([now[0] - was[0], now[1] - was[1]], [!lives as u64, lives as u64]);
