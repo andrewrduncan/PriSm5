@@ -774,6 +774,42 @@ mod clear_tests {
         ImageKey { base, format: hal::Format::R8_UNORM, width: 512, height: 512, layers: 1, levels: 1, ty3d: false, cube: false }
     }
 
+    /// A stale tail view: the 64x64 view of a title-screen texture's
+    /// tail block, packed on the GPU and copied into that texture, is still at the address when a
+    /// CPU-written BC6H texture of another size comes there. Its blocks are refused both for the
+    /// other texture and once the CPU has written over the bytes; the texture it was made for, its
+    /// guest bytes as they were, still takes them, and so does a view never copied anywhere.
+    #[test]
+    fn stale_tail_view_blocks_are_refused() {
+        let tex = |format, w| ImageKey { base: 0x5000_0000, format, width: w, height: w, layers: 1, levels: 1, ty3d: false, cube: false };
+        let old = tex(hal::Format::BC7_UNORM_BLOCK, 2048);
+        let new = tex(hal::Format::BC6H_UFLOAT_BLOCK, 512);
+        // Packed at generation 5 and copied into the old texture then.
+        let packed = Pack { guest: Some(7), size: 64 * 64 * 16, frame: 1, into: Some(((old.format, old.width, old.height), 5)) };
+        assert_eq!(pack_verdict(&packed, &old, 5, || 7), None);
+        assert_eq!(pack_verdict(&packed, &new, 5, || 7), Some("its blocks were made for another texture"));
+        assert_eq!(pack_verdict(&packed, &old, 5, || 8), Some("the CPU wrote there since the GPU packed them"));
+        // Packed anew (generation 6, its guest bytes noted again): the blocks may be the new
+        // texture's.
+        assert_eq!(pack_verdict(&packed, &new, 6, || 7), None);
+        // The same memory sampled as sRGB: the same texture.
+        assert_eq!(pack_verdict(&packed, &ImageKey { format: hal::Format::BC7_SRGB_BLOCK, ..old }, 5, || 7), None);
+        let fresh = Pack { into: None, ..packed };
+        assert_eq!(pack_verdict(&fresh, &new, 5, || 7), None);
+        assert_eq!(pack_verdict(&fresh, &new, 5, || 9), Some("the CPU wrote there since the GPU packed them"));
+        assert_eq!(pack_verdict(&Pack::default(), &new, 5, || unreachable!()), None);
+        // Only tiled 8- or 16-byte-texel 2D storage images are noted as possible block views.
+        let mut t = Tsharp::decode(&[0; 8]);
+        t.sw_mode = 9;
+        let view = |format| ImageKey { base: 0x5000_0000, format, width: 64, height: 64, layers: 1, levels: 1, ty3d: false, cube: false };
+        assert!(may_be_block_view(&view(hal::Format::R32G32B32A32_UINT), &t));
+        assert!(may_be_block_view(&view(hal::Format::R32G32_UINT), &t));
+        assert!(!may_be_block_view(&view(hal::Format::R32_UINT), &t));
+        assert!(!may_be_block_view(&view(hal::Format::BC6H_UFLOAT_BLOCK), &t));
+        t.sw_mode = 0;
+        assert!(!may_be_block_view(&view(hal::Format::R32G32B32A32_UINT), &t));
+    }
+
     #[test]
     fn metadata_claim_controls_separate_colour_and_depth() {
         for (mask, colour, depth) in [(0, false, false), (1, true, false), (2, false, true), (3, true, true)] {
@@ -3542,8 +3578,29 @@ pub struct BlockCopy {
     /// Texels of `src` per block and side (4: it is block-compressed itself).
     pub scale: u32,
     from: Option<ImageKey>,
+    /// The tail block's view (`tail`).
+    tail_from: Option<ImageKey>,
+    /// The views' formats and whether their blocks were made for this texture before (the log
+    /// line of the first copy at an address).
+    pub note: String,
     seq: u64,
 }
+
+/// A block copy refused (`Images::pack_refusal`): texture, view, the view's write generation,
+/// the texture its blocks were made for and why.
+struct PackRefusal {
+    key: ImageKey,
+    view: ImageKey,
+    seq: u64,
+    made_for: Option<(hal::Format, u32, u32)>,
+    why: &'static str,
+}
+
+/// Block copies refused (`Images::take_block_copies`), all launch: the first 32 are logged.
+pub static PACK_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Possible block views' guest bytes noted (`Images::mark_pack`), all launch: times, and ns.
+static PACK_MARKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A block view whose blocks were copied into a texture of the same size (`Images::copied`): from
 /// its next store on it can be a view of that texture, once the copy is behind that store.
@@ -8200,6 +8257,66 @@ pub struct Images {
     /// Overwritten images whose last covering write was a recognised single-colour pass (`tune
     /// single_clears` 3): any later one takes its entry out.
     single_later: HashMap<ImageKey, SingleLater>,
+    /// Possible block views: what `block_copies` checks before it copies their blocks into a
+    /// texture at their address (`Pack`).
+    packs: HashMap<ImageKey, Pack>,
+    /// Block copies refused (`Images::pack_refusal`), by (texture, view, the view's write
+    /// generation): reported once, and not looked at again until the view is written anew.
+    pack_refused: std::collections::HashSet<(ImageKey, ImageKey, u64)>,
+}
+
+/// A possible block view's state (`Images::packs`). Block views are matched to the texture at
+/// their address by size alone, so a view packed for one texture is still there when another
+/// texture comes to that address: its blocks are copied only while they are still that
+/// texture's. Two marks tell:
+/// - `guest`: a sampled hash of the view's guest bytes at its last storage write. Its blocks
+///   never reach guest memory (tiled, not written back), so those bytes change only if the CPU
+///   writes there: if they differ now, what lies there is newer than the GPU's blocks.
+/// - `into`: the format and size of the texture its blocks were last copied into, and the view's
+///   write generation then: while the view is not written again, its blocks are that texture's,
+///   and blocks made for another format read as noise in this one (an earlier
+///   texture's packed tail blocks copied into a later CPU-written BC6H texture at the same
+///   address, saturated red and blue lines through the bloom).
+#[derive(Clone, Copy, Default)]
+struct Pack {
+    guest: Option<u64>,
+    /// The guest bytes `guest` covers (from the view's address), and the frame it was taken (at
+    /// most once a frame).
+    size: u64,
+    frame: u64,
+    into: Option<((hal::Format, u32, u32), u64)>,
+}
+
+/// Why a view in state `p`, written last at `view_gen`, must not give its blocks to texture `k`,
+/// if so (`Pack`); `guest_now`:
+/// the sampled hash of the view's guest bytes now, asked only when there is one to compare.
+fn pack_verdict(p: &Pack, k: &ImageKey, view_gen: u64, guest_now: impl FnOnce() -> u64) -> Option<&'static str> {
+    if p.into.is_some_and(|((f, w, h), g)| g >= view_gen && (unorm_of(f), w, h) != (unorm_of(k.format), k.width, k.height)) {
+        return Some("its blocks were made for another texture");
+    }
+    if p.guest.is_some_and(|g| guest_now() != g) {
+        return Some("the CPU wrote there since the GPU packed them");
+    }
+    None
+}
+
+/// UNORM equivalent of an sRGB format, block-compressed ones too (`storage_format`): an sRGB and a
+/// UNORM key of one memory are one texture's (`pack_verdict`).
+fn unorm_of(f: hal::Format) -> hal::Format {
+    match f {
+        hal::Format::BC1_RGBA_SRGB_BLOCK => hal::Format::BC1_RGBA_UNORM_BLOCK,
+        hal::Format::BC2_SRGB_BLOCK => hal::Format::BC2_UNORM_BLOCK,
+        hal::Format::BC3_SRGB_BLOCK => hal::Format::BC3_UNORM_BLOCK,
+        hal::Format::BC7_SRGB_BLOCK => hal::Format::BC7_UNORM_BLOCK,
+        x => storage_format(x),
+    }
+}
+
+/// Whether storage image `k` (described by `t`) can be a block view (`Images::block_copies`): one
+/// uncompressed 8- or 16-byte texel per block, 2D, and tiled (a linear image may be written back
+/// to guest memory, and then its guest bytes don't tell a CPU write: `Pack::guest`).
+fn may_be_block_view(k: &ImageKey, t: &Tsharp) -> bool {
+    !is_compressed(k.format) && !k.ty3d && matches!(texel_bytes(k.format), 8 | 16) && t.sw_mode != 0
 }
 
 unsafe impl Send for Images {}
@@ -13922,7 +14039,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -16422,7 +16539,20 @@ impl Images {
     pub fn take_block_copies(&mut self, keys: &[ImageKey]) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
-        let out = self.block_copies(keys);
+        let mut refused = Vec::new();
+        let out = self.block_copies_noting(keys, &mut refused);
+        for r in refused {
+            if self.pack_refused.insert((r.key, r.view, r.seq)) {
+                let n = PACK_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 32 {
+                    let made = r.made_for.map_or(String::new(), |(f, w, h)| format!(" (made for a {w}x{h} {f:?})"));
+                    crate::info!("images: {:#x} {}x{} {:?}: blocks of its GPU-written {}x{} {:?} view{made} not copied in: {}; it keeps its guest bytes", r.key.base, r.key.width, r.key.height, r.key.format, r.view.width, r.view.height, r.view.format, r.why);
+                }
+                if traced_image(r.key.base) {
+                    trace_image_event(&r.key, format_args!("block copy from the {}x{} {:?} view refused: {}", r.view.width, r.view.height, r.view.format, r.why));
+                }
+            }
+        }
         // (A copy took the source's sequence number: the next store there is no repeat.)
         for c in &out {
             self.last_store.remove(&c.key.base);
@@ -16440,6 +16570,11 @@ impl Images {
             self.note_array_copy(c);
             if traced_key(c.key.base, c.key.width) {
                 trace_image_event(&c.key, format_args!("block copy into it, mips {:?} layers {}", c.mips, c.layers));
+            }
+            // The views' blocks are this texture's from now on (`Pack::into`).
+            for v in [c.from.filter(|_| !c.mips.is_empty()), c.tail_from].into_iter().flatten() {
+                let g = self.map.get(&v).map_or(0, |i| i.write_gen);
+                self.packs.entry(v).or_default().into = Some(((c.key.format, c.key.width, c.key.height), g));
             }
             if let Some(i) = self.map.get_mut(&c.key) {
                 i.block_gen = c.seq;
@@ -16878,7 +17013,7 @@ impl Images {
     /// The mip tail of block-compressed texture `k` stored through a view
     /// of the tail block (`BlockCopy::tail`), newer than its last copy: the
     /// view, its write generation and the tail mips with whole blocks.
-    fn tail_blocks(&self, k: &ImageKey, dst: &Image, bytes: u32) -> Option<(hal::Image, u64, Vec<(u32, u32, u32, u32, u32)>)> {
+    fn tail_blocks(&self, k: &ImageKey, dst: &Image, bytes: u32, refused: &mut Vec<PackRefusal>) -> Option<(ImageKey, hal::Image, u64, Vec<(u32, u32, u32, u32, u32)>)> {
         let t = dst.layout.as_ref()?;
         let el = elem_log2(t.format)?;
         let lay = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, true)?;
@@ -16900,12 +17035,54 @@ impl Images {
             .filter_map(|kk| self.map.get(kk))
             .filter(|i| i.gpu_written && !is_compressed(i.key.format) && !i.key.ty3d && i.key.levels == 1)
             .filter(|i| texel_bytes(i.key.format) == bytes && i.key.width == lay.block_w && i.key.height == lay.block_h && i.write_gen > dst.block_gen)
+            .filter(|i| self.pack_ok(i, k, refused))
             .max_by_key(|i| i.write_gen)?;
-        Some((src.image, src.write_gen, regions))
+        Some((src.key, src.image, src.write_gen, regions))
+    }
+
+    /// Storage image `k` (a possible block view) is written now: its guest bytes are noted
+    /// (`Pack::guest`), at most once a frame.
+    fn mark_pack(&mut self, k: &ImageKey, t: &Tsharp, frame: u64) {
+        let p = self.packs.entry(*k).or_default();
+        if p.guest.is_some() && p.frame == frame {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let size = guest_size(t).unwrap_or(k.width as u64 * k.height as u64 * texel_bytes(k.format) as u64).max(1);
+        p.guest = Some(sampled_hash(k.base, size));
+        p.size = size;
+        p.frame = frame;
+        PACK_MARKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PACK_MARKS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Why view `src`'s blocks are not texture `k`'s (`Pack`), if they aren't.
+    fn pack_refusal(&self, src: &Image, k: &ImageKey) -> Option<&'static str> {
+        let p = self.packs.get(&src.key)?;
+        pack_verdict(p, k, src.write_gen, || sampled_hash(src.key.base, p.size))
+    }
+
+    /// Whether view `src`'s blocks may go into texture `k`; a refusal is added to `refused`.
+    fn pack_ok(&self, src: &Image, k: &ImageKey, refused: &mut Vec<PackRefusal>) -> bool {
+        if self.pack_refused.contains(&(*k, src.key, src.write_gen)) {
+            return false;
+        }
+        match self.pack_refusal(src, k) {
+            None => true,
+            Some(why) => {
+                refused.push(PackRefusal { key: *k, view: src.key, seq: src.write_gen, made_for: self.packs.get(&src.key).and_then(|p| p.into).map(|i| i.0), why });
+                false
+            }
+        }
     }
 
     /// The block copies `take_block_copies` would take (nothing marked).
     pub fn block_copies(&self, keys: &[ImageKey]) -> Vec<BlockCopy> {
+        self.block_copies_noting(keys, &mut Vec::new())
+    }
+
+    /// `block_copies`, with the views refused (`pack_refusal`) added to `refused`.
+    fn block_copies_noting(&self, keys: &[ImageKey], refused: &mut Vec<PackRefusal>) -> Vec<BlockCopy> {
         #[cfg(target_os = "linux")]
         if reserved_image_access(keys) { return Vec::new(); }
         let mut out: Vec<BlockCopy> = Vec::new();
@@ -16927,8 +17104,9 @@ impl Images {
                 .filter_map(|kk| self.map.get(kk))
                 .filter(|i| i.gpu_written && !is_compressed(i.key.format) && !i.key.ty3d)
                 .filter(|i| texel_bytes(i.key.format) == bytes && i.key.width == bw && i.key.height == bh && i.write_gen > dst.block_gen)
+                .filter(|i| self.pack_ok(i, k, refused))
                 .max_by_key(|i| i.write_gen);
-            let tail = if super::tune::block_tails() { self.tail_blocks(k, dst, bytes) } else { None };
+            let tail = if super::tune::block_tails() { self.tail_blocks(k, dst, bytes, refused) } else { None };
             if src.is_none() && tail.is_none() {
                 continue;
             }
@@ -16942,7 +17120,7 @@ impl Images {
             // soldier's face had stale bytes from mip 4 on.)
             let whole = |m: u32| (k.width >> m) > 0 && (k.height >> m) > 0 && (k.width >> m) % 4 == 0 && (k.height >> m) % 4 == 0;
             let main_gen = |m: u32| src.filter(|s| m < s.key.levels).map_or(0, |s| s.mip_gens.get(m as usize).copied().unwrap_or(0));
-            let tail_gen = tail.as_ref().map_or(0, |t| t.1);
+            let tail_gen = tail.as_ref().map_or(0, |t| t.2);
             let mut mips: Vec<u32> = Vec::new();
             let mut tail_mips: Vec<u32> = Vec::new();
             let mut seq = 0;
@@ -16951,7 +17129,7 @@ impl Images {
                 if g > dst.block_gen {
                     mips.push(m);
                     seq = seq.max(g);
-                } else if tail_gen > dst.block_gen && tail.as_ref().is_some_and(|t| t.2.iter().any(|r| r.0 == m)) {
+                } else if tail_gen > dst.block_gen && tail.as_ref().is_some_and(|t| t.3.iter().any(|r| r.0 == m)) {
                     tail_mips.push(m);
                     seq = seq.max(tail_gen);
                 }
@@ -16964,7 +17142,12 @@ impl Images {
             let only = super::tune::store_arrays();
             let parts = mips.iter().flat_map(|&m| runs_of(layers, |l| !only || src.is_none_or(|s| s.layer_gen(m, l) > dst.block_gen)).into_iter().map(move |(f, n)| (m, f, n))).collect();
             let place = src.and_then(|s| self.placed.get(&s.key)).filter(|p| self.map.get(&p.0).is_some_and(|d| d.image == p.1));
-            let tail = tail.filter(|_| !tail_mips.is_empty()).map(|(img, _, r)| (img, r.into_iter().filter(|x| tail_mips.contains(&x.0)).collect::<Vec<_>>()));
+            let tail_from = tail.as_ref().filter(|_| !tail_mips.is_empty()).map(|t| t.0);
+            let tail = tail.filter(|_| !tail_mips.is_empty()).map(|(_, img, _, r)| (img, r.into_iter().filter(|x| tail_mips.contains(&x.0)).collect::<Vec<_>>()));
+            // (Said with the copy: the views' formats, and whether they were made for this
+            // texture before or are copied in for the first time, `Pack`.)
+            let says = |v: Option<ImageKey>| v.map(|v| format!("{:?} view, {}", v.format, if self.packs.get(&v).is_some_and(|p| p.into.is_some_and(|(_, g)| self.map.get(&v).is_some_and(|i| g >= i.write_gen))) { "made for this texture" } else { "first copied" }));
+            let note = [says(src.filter(|_| !mips.is_empty()).map(|s| s.key)), says(tail_from).map(|t| format!("tail: {t}"))].into_iter().flatten().collect::<Vec<_>>().join("; ");
             out.push(BlockCopy {
                 key: *k,
                 // (A view placed in another texture: its blocks are there.)
@@ -16979,6 +17162,8 @@ impl Images {
                 layers,
                 parts,
                 tail,
+                tail_from,
+                note,
                 seq,
             });
         }
@@ -22128,6 +22313,9 @@ impl Images {
                 }
             }
         }
+        if mark_storage && may_be_block_view(&key, t) {
+            self.mark_pack(&key, t, frame);
+        }
         let img = self.map.get_mut(&key).unwrap();
         let mut again = false;
         if mark_storage {
@@ -22559,7 +22747,7 @@ impl Images {
         let o: Vec<u64> = REFRESH_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let f: Vec<u64> = FIRST_OUT.iter().map(|c| c.load(Relaxed)).collect();
         let gpu = if o[0] + o[3] + f[0] > 0 {
-            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
+            format!("{gpu}; re-uploads detiled after the lock: {} ({} recorded, {} dropped: their image gone or GPU-written meanwhile; {} ms outside the lock), first uploads detiled after the lock: {} ({} recorded, {} dropped, {} failed; {} ms outside the lock), bindings that waited for one {} ({} ms); after mapping changes in the background (`DS_REMAP_ASYNC`): {} handed over, {} done, {} failed, {} ms; textures hashed after their uploads {} ({} ms in readability checks, {} ms reading); uploads whose parts the readability map alone answered {}; block views' guest bytes noted {} times ({} ms), block copies refused {}", o[0], o[1], o[2], o[4] / 1_000_000, f[0], f[1], f[2], f[3], f[4] / 1_000_000, o[3], o[5] / 1_000_000, REMAP_BG[0].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[1].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[2].load(std::sync::atomic::Ordering::Relaxed), REMAP_BG[3].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[0].load(std::sync::atomic::Ordering::Relaxed), HASH_NS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, HASH_NS[2].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, MAP_ONLY_PARTS.load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[0].load(std::sync::atomic::Ordering::Relaxed), PACK_MARKS[1].load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, PACK_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)) + &refresh_causes()
         } else {
             gpu
         };
