@@ -11,18 +11,20 @@
 //! start, and some never ask (none of the Galactic Racer or Demon's Souls logs show the call):
 //! the panel says a change takes effect at the next start. HDR Off takes effect within 2 s.
 //!
-//! **Calibration.** HGIG's three screens after a page of advice (the TV's HGIG mode, the room's
-//! light), each adjusted until the squares at the value just disappear: the full-screen
-//! brightness (a checkerboard over the whole picture, 10,000-nit squares and squares at the
-//! value), the peak (the same in a patch of a tenth of the picture on a 1-nit background) and
-//! the black level (0-nit squares and squares at the value in the patch). The peak is held at or
-//! above the full-screen brightness. The patches are PQ codes written directly
+//! **Calibration.** HGIG's three values in its order, on pages laid out as a PS5's Adjust HDR
+//! (title and page number, instruction, a framed square holding a sun symbol, a Next button; the
+//! first page also gives the advice: the TV's HGIG mode, the room's light). Each is adjusted
+//! until the symbol is barely visible: the full-screen brightness (the whole picture at 10,000
+//! nits, the symbol at the value), the peak (a square of a tenth of the picture at 10,000 nits on
+//! a 1-nit background, the symbol at the value) and the black level (the square at 0 nits, the
+//! symbol at the value). The peak is held at or above the full-screen brightness. The fields are
+//! PQ codes written directly
 //! (`dsconfig::hdr::pq_code`, 8 bits: the overlays are BGRA8; HGIG's screens use 12), not
 //! `textbox::to_pq`'s 203-nit white. Offered only while the frame shown is HDR10
 //! (`note_frame_hdr`). While it is open the HDR10 metadata says 10,000 nits
 //! (`Metadata::calibration`); `hdrmeta` (the control channel) or `DS_HDR_CAL_METADATA=keep`
 //! changes that, for comparisons: a compositor may tone-map by it (KWin does) and spoil the
-//! patches. The values are kept when the last step is confirmed; closing drops them.
+//! fields. The values are kept when the last step is confirmed; closing drops them.
 
 use dsconfig::hdr::{BLACK, FULL_SCREEN, HDR, Metadata, PEAK, Values};
 use dsconfig::advanced::Setting;
@@ -169,7 +171,6 @@ pub fn metadata() -> Metadata {
 /// The calibration's pages, in HGIG's order (MaxFFTML, MaxTML, MinTML).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    Intro,
     FullScreen,
     Peak,
     Black,
@@ -188,7 +189,6 @@ impl Cal {
     /// The setting and place the page changes.
     fn slot(&mut self) -> Option<(&'static Setting, &mut usize)> {
         match self.step {
-            Step::Intro => None,
             Step::Peak => Some((&PEAK, &mut self.peak)),
             Step::FullScreen => Some((&FULL_SCREEN, &mut self.full)),
             Step::Black => Some((&BLACK, &mut self.black)),
@@ -261,14 +261,14 @@ pub fn why_not() -> Option<&'static str> {
     }
 }
 
-/// Opens the calibration on its advice page, from the values in force (HGIG: the calibration
+/// Opens the calibration on its first page, from the values in force (HGIG: the calibration
 /// starts from the values the console has).
 pub fn start() -> Result<(), &'static str> {
     if let Some(why) = why_not() {
         return Err(why);
     }
     let at = |s: &Setting| index(s) as usize;
-    let c = Cal { step: Step::Intro, peak: at(&PEAK), full: at(&FULL_SCREEN), black: at(&BLACK) };
+    let c = Cal { step: Step::FullScreen, peak: at(&PEAK), full: at(&FULL_SCREEN), black: at(&BLACK) };
     *CAL.lock() = Some(c);
     CAL_OPEN.store(true, Relaxed);
     CAL_EDITS.fetch_add(1, Relaxed);
@@ -288,15 +288,16 @@ pub fn cancel(how: &str) {
     crate::info!("hdr: calibration closed ({how}), nothing kept (metadata {:?})", metadata());
 }
 
-/// A navigation step: left and right change the value, Cross / A the next page (on the last,
+/// A navigation step: left and right (up and down) change the value, Cross / A the next page (on the last,
 /// the values kept), Circle / B the page before (on the first, closed).
 pub fn nav(n: crate::panel::Nav) -> CalOutcome {
     use crate::panel::Nav;
     let mut g = CAL.lock();
     let Some(c) = g.as_mut() else { return CalOutcome::Same };
     let out = match n {
-        Nav::Left | Nav::Right => {
-            if c.step_value(if n == Nav::Left { -1 } else { 1 }) {
+        // (Up and down too, as on a PS5: up brighter.)
+        Nav::Left | Nav::Right | Nav::Up | Nav::Down => {
+            if c.step_value(if matches!(n, Nav::Left | Nav::Down) { -1 } else { 1 }) {
                 CalOutcome::Moved
             } else {
                 CalOutcome::Same
@@ -304,7 +305,6 @@ pub fn nav(n: crate::panel::Nav) -> CalOutcome {
         }
         Nav::Apply => {
             c.step = match c.step {
-                Step::Intro => Step::FullScreen,
                 Step::FullScreen => {
                     c.peak = c.peak.max(c.peak_min());
                     Step::Peak
@@ -331,12 +331,11 @@ pub fn nav(n: crate::panel::Nav) -> CalOutcome {
         }
         Nav::Close => {
             c.step = match c.step {
-                Step::Intro => {
+                Step::FullScreen => {
                     drop(g);
                     cancel("Circle on its first page");
                     return CalOutcome::Cancelled;
                 }
-                Step::FullScreen => Step::Intro,
                 Step::Peak => Step::FullScreen,
                 Step::Black => Step::Peak,
             };
@@ -397,120 +396,152 @@ fn fill(px: &mut [u8], pw: u32, r: (u32, u32, u32, u32), v: u8) {
     }
 }
 
-/// HGIG's test patch: a checkerboard of `cols` x `rows` squares over the rectangle `r`, the
-/// first square (top left) and every other one `a`, the rest `b`.
-fn checker(px: &mut [u8], pw: u32, r: (u32, u32, u32, u32), (cols, rows): (u32, u32), a: u8, b: u8) {
-    for j in 0..rows {
-        for i in 0..cols {
-            let (x0, x1) = (r.0 + r.2 * i / cols, r.0 + r.2 * (i + 1) / cols);
-            let (y0, y1) = (r.1 + r.3 * j / rows, r.1 + r.3 * (j + 1) / rows);
-            fill(px, pw, (x0, y0, x1 - x0, y1 - y0), if (i + j) % 2 == 0 { a } else { b });
+/// The calibration's sun: a ring and eight rays (squares on the axes, diamonds between) in a
+/// box `side` pixels square centred at (cx, cy), in grey `v` (no smoothing: every pixel of it
+/// is the value tested).
+fn sun(px: &mut [u8], pw: u32, (cx, cy): (u32, u32), side: u32, v: u8) {
+    let s = side as f32;
+    let (r_out, r_in, ray_at, ray) = (0.23 * s, 0.15 * s, 0.36 * s, 0.035 * s);
+    let k = ray_at * std::f32::consts::FRAC_1_SQRT_2;
+    let reach = (ray_at + ray * 1.5) as i32;
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let (x, y) = (dx as f32 + 0.5, dy as f32 + 0.5);
+            let d = (x * x + y * y).sqrt();
+            let ring = d <= r_out && d >= r_in;
+            let axis = [(ray_at, 0.0), (-ray_at, 0.0), (0.0, ray_at), (0.0, -ray_at)].iter().any(|(ax, ay)| (x - ax).abs() <= ray && (y - ay).abs() <= ray);
+            let diag = [(k, k), (-k, k), (k, -k), (-k, -k)].iter().any(|(ax, ay)| (x - ax).abs() + (y - ay).abs() <= ray * 1.45);
+            if ring || axis || diag {
+                let at = (((cy as i32 + dy) as u32 * pw + (cx as i32 + dx) as u32) * 4) as usize;
+                px[at..at + 3].copy_from_slice(&[v, v, v]);
+            }
         }
     }
 }
 
-/// The calibration's page as BGRA8 PQ codes at `w` x `h`, HGIG's three screens: the full-screen
-/// brightness a checkerboard over the whole picture of 10,000-nit squares and squares at the
-/// value; the peak the same in a patch of a tenth of the picture on a 1-nit background; the black
-/// level a patch of 0-nit squares and squares at the value on the 1-nit background. Each is
-/// adjusted until the squares at the value just disappear. Then the advice or the instruction in
-/// the system box (`textbox`) at the bottom, its white dim (100 nits; 40 on the black level's
-/// page, so as not to light the room's dark).
+/// The calibration's page as BGRA8 PQ codes at `w` x `h`, laid out as a PS5's Adjust HDR pages
+/// (a title with the page's number, the instruction, a framed square holding the symbol, a
+/// Next button; no controller picture) over HGIG's test fields: the full-screen brightness a
+/// picture at 10,000 nits with the symbol at the value; the peak a square of a tenth of the
+/// picture at 10,000 nits on a 1-nit background, the symbol in it at the value; the black level
+/// the square at 0 nits on the 1-nit background, the symbol at the value. Each is adjusted until
+/// the symbol is barely visible. The words are dark on the bright page, dim on the dark ones.
 fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
     let (white, one, zero) = (code(10000.0), code(1.0), 0u8);
-    let mut px = [one, one, one, 255].repeat((w * h) as usize);
-    // HGIG's patches: 4 x 8 squares, a tenth of the area (in the picture's shape) above the box.
-    let patch = {
-        let (pw, ph) = ((w as f64 * 0.1f64.sqrt()) as u32, (h as f64 * 0.1f64.sqrt()) as u32);
-        ((w - pw) / 2, (h * 2 / 5).saturating_sub(ph / 2), pw, ph)
+    let (back, square, value, ink, line) = match c.step {
+        Step::FullScreen => (white, white, code(nits_of(&FULL_SCREEN, c.full)), code(20.0), code(60.0)),
+        Step::Peak => (one, white, code(nits_of(&PEAK, c.peak)), code(80.0), code(40.0)),
+        Step::Black => (one, zero, code(nits_of(&BLACK, c.black)), code(30.0), code(15.0)),
     };
-    let (value_nits, step_no, what, how) = match c.step {
-        Step::Intro => {
-            fill(&mut px, w, (0, 0, w, h), zero);
-            (0.0, 0, "", "")
-        }
-        Step::FullScreen => {
-            let v = nits_of(&FULL_SCREEN, c.full);
-            checker(&mut px, w, (0, 0, w, h), (8, 4), white, code(v));
-            (v, 1, "Full-screen brightness", "Raise the value until the grey squares just disappear.")
-        }
-        Step::Peak => {
-            let v = nits_of(&PEAK, c.peak);
-            checker(&mut px, w, patch, (8, 4), white, code(v));
-            (v, 2, "Peak brightness", "Raise the value until the grey squares just disappear.")
-        }
-        Step::Black => {
-            let v = nits_of(&BLACK, c.black);
-            checker(&mut px, w, patch, (8, 4), zero, code(v));
-            (v, 3, "Black level", "Lower the value until the grey squares just disappear.")
-        }
+    let mut px = [back, back, back, 255].repeat((w * h) as usize);
+    // The square: a tenth of the picture's area, centred a little above the middle.
+    let side = (((w as f64 * h as f64) * 0.1).sqrt() as u32).min(h * 9 / 20);
+    let (sx, sy) = ((w - side) / 2, (h * 19 / 40).saturating_sub(side / 2));
+    fill(&mut px, w, (sx, sy, side, side), square);
+    sun(&mut px, w, (sx + side / 2, sy + side / 2), side, value);
+    let (n, title) = match c.step {
+        Step::FullScreen => (1, "Full-screen brightness"),
+        Step::Peak => (2, "Peak brightness"),
+        Step::Black => (3, "Black level"),
     };
-    let (ok, back) = if crate::input::pad_is_playstation() { ("Cross", "Circle") } else { ("A", "B") };
-    let rows = if c.step == Step::Intro {
-        vec![
-            ("Turn on your TV's HGIG mode, if it has one".to_string(), String::new(), "On an LG TV it is under Dynamic Tone Mapping. It lets the TV show the values as sent.".to_string()),
-            ("Calibrate in the light you play in".to_string(), String::new(), "Three steps: full-screen brightness, peak brightness, black level.".to_string()),
-            ("For each, adjust until the grey squares just disappear".to_string(), String::new(), "Only games that ask for these values use them, from their next start.".to_string()),
-        ]
-    } else {
-        let value = if value_nits < 1.0 { format!("{value_nits} nits") } else { format!("{value_nits:.0} nits") };
-        vec![(format!("{step_no} of 3: {what}"), value, how.to_string())]
+    let lines: &[&str] = match c.step {
+        Step::FullScreen => &[
+            "Turn on your TV's HGIG mode if it has one (on LG TVs, under Dynamic Tone Mapping), and adjust in the light you play in.",
+            "Press left and right to adjust the brightness until the symbol is barely visible.",
+        ],
+        _ => &["Press left and right to adjust the brightness until the symbol is barely visible."],
     };
-    let hint = match c.step {
-        Step::Intro => [format!("{ok} Start    {back} Cancel"), "Keys: Enter starts, Esc cancels".to_string()],
-        Step::Black => [format!("Left/Right Adjust    {ok} Save    {back} Back"), "Keys: arrows adjust, Enter saves the three values, Esc goes back".to_string()],
-        _ => [format!("Left/Right Adjust    {ok} Next    {back} Back"), "Keys: arrows adjust, Enter goes on, Esc goes back".to_string()],
-    };
+    let button = if c.step == Step::Black { "Done" } else { "Next" };
+    draw_words(&mut px, w, h, (sx, sy, side), &format!("Adjust HDR    {n}/3"), title, lines, button, (ink, line, back));
+    px
+}
+
+/// The page's words and frames (`render`): the title, the step's name, the instruction lines,
+/// a frame round the square (`sq`: x, y, side) and the button, in `ink` and `line` on `back`.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, sq: (u32, u32, u32), title: &str, step: &str, lines: &[&str], button: &str, (ink, line, back): (u8, u8, u8)) {
+    use crate::platform::text::{Align, Canvas};
+    let s = h as f32 / 1080.0;
+    let dw = w as f32 / s;
+    let mut c = Canvas { pixels: std::mem::take(px), w: w as usize, h: h as usize, scale: s };
+    let (ink, line, back) = ([ink; 3], [line; 3], [back; 3]);
+    c.label(title, (0.0, 70.0, dw, 70.0), 54.0, ink, Align::Center);
+    c.label(step, (0.0, 140.0, dw, 40.0), 28.0, line, Align::Center);
+    let block = 1320.0f32.min(dw - 80.0);
+    for (i, l) in lines.iter().enumerate() {
+        c.label(l, ((dw - block) / 2.0, 200.0 + i as f32 * 40.0, block, 40.0), 26.0, ink, Align::Left);
+    }
+    // The frame: a fine line just outside the square.
+    let (x, y, side) = (sq.0 as f32 / s, sq.1 as f32 / s, sq.2 as f32 / s);
+    for r in [(x - 4.0, y - 4.0, side + 8.0, 2.0), (x - 4.0, y + side + 2.0, side + 8.0, 2.0), (x - 4.0, y - 4.0, 2.0, side + 8.0), (x + side + 2.0, y - 4.0, 2.0, side + 8.0)] {
+        c.fill(r, line);
+    }
+    // The button: an outlined pill.
+    let b = ((dw - 520.0) / 2.0, 940.0, 520.0, 72.0);
+    c.fill_round(b, 36.0, line);
+    c.fill_round((b.0 + 3.0, b.1 + 3.0, b.2 - 6.0, b.3 - 6.0), 33.0, back);
+    c.label(button, b, 30.0, ink, Align::Center);
+    *px = c.pixels;
+}
+
+/// Windows: the words in the system box at the bottom (`textbox`, GDI), dim.
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, _sq: (u32, u32, u32), title: &str, step: &str, lines: &[&str], button: &str, _colours: (u8, u8, u8)) {
     let content = crate::textbox::Content {
-        title: "HDR Calibration".into(),
+        title: title.into(),
         text: String::new(),
         placeholder: String::new(),
         max_len: 0,
         caret: false,
-        hint: hint.join("\n"),
+        hint: format!("{}\n{button}", lines.join(" ")),
         keys: None,
-        list: Some(crate::textbox::List { rows, selected: usize::MAX, above: false, below: false, position: if step_no > 0 { format!("{step_no} / 3") } else { String::new() } }),
+        list: Some(crate::textbox::List { rows: vec![(step.to_string(), String::new(), String::new())], selected: usize::MAX, above: false, below: false, position: String::new() }),
     };
     let (bw, bh) = crate::textbox::size_for(h, &content);
-    if bw <= w && bh <= h {
-        let (mut bpx, bw, bh) = crate::textbox::render(&content, h);
-        crate::textbox::to_pq(&mut bpx, if c.step == Step::Black { 40.0 } else { 100.0 });
-        let (x0, y0) = ((w - bw) / 2, h.saturating_sub(bh + h / 24));
-        for y in 0..bh {
-            let src = (y * bw * 4) as usize;
-            let dst = (((y0 + y) * w + x0) * 4) as usize;
-            px[dst..dst + (bw * 4) as usize].copy_from_slice(&bpx[src..src + (bw * 4) as usize]);
-        }
+    if bw > w || bh > h {
+        return;
     }
-    px
+    let (mut bpx, bw, bh) = crate::textbox::render(&content, h);
+    crate::textbox::to_pq(&mut bpx, 60.0);
+    let (x0, y0) = ((w - bw) / 2, h.saturating_sub(bh + h / 24));
+    for y in 0..bh {
+        let src = (y * bw * 4) as usize;
+        let dst = (((y0 + y) * w + x0) * 4) as usize;
+        px[dst..dst + (bw * 4) as usize].copy_from_slice(&bpx[src..src + (bw * 4) as usize]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The patches are the PQ codes themselves: 10,000 nits is 255, a 1-nit background, the
-    /// checkerboard's other squares at the value.
+    /// The test fields are the PQ codes themselves: 10,000 nits is 255, a 1-nit background, the
+    /// symbol at the value in the square.
     #[test]
-    fn patches_are_pq_codes() {
+    fn fields_are_pq_codes() {
         assert_eq!(code(10000.0), 255);
         assert_eq!(code(0.0), 0);
         assert_eq!(code(1000.0), (769.0f32 * 255.0 / 1023.0).round() as u8);
-        let (w, h) = (320, 180);
-        let peak = PEAK.choices.iter().position(|c| c.key == "1000").unwrap();
-        let px = render(&Cal { step: Step::Peak, peak, full: 0, black: 0 }, w, h);
+        let (w, h) = (640, 360);
+        let side = ((w as f64 * h as f64 * 0.1).sqrt() as u32).min(h * 9 / 20);
+        let (sx, sy) = ((w - side) / 2, h * 19 / 40 - side / 2);
         let at = |px: &[u8], x: u32, y: u32| px[((y * w + x) * 4) as usize];
-        assert_eq!(at(&px, 2, 2), code(1.0));
-        let (pw, ph) = ((w as f64 * 0.1f64.sqrt()) as u32, (h as f64 * 0.1f64.sqrt()) as u32);
-        let (x0, y0) = ((w - pw) / 2, h * 2 / 5 - ph / 2);
-        assert_eq!(at(&px, x0 + 1, y0 + 1), 255);
-        assert_eq!(at(&px, x0 + pw / 8 + 1, y0 + 1), code(1000.0));
+        // (The ring's middle, right of the centre; the square's corner, inside the frame; a point
+        // of the background beside the square, below the words.)
+        let ring = (sx + side / 2 + (0.19 * side as f32) as u32, sy + side / 2);
+        let corner = (sx + 4, sy + 4);
+        let outside = (sx / 2, sy + side / 2);
+        let peak = PEAK.choices.iter().position(|c| c.key == "1000").unwrap();
         let full = FULL_SCREEN.choices.iter().position(|c| c.key == "600").unwrap();
-        let px = render(&Cal { step: Step::FullScreen, peak, full, black: 0 }, w, h);
-        assert_eq!((at(&px, 1, 1), at(&px, w / 8 + 1, 1)), (255, code(600.0)));
         let black = BLACK.choices.iter().position(|c| c.key == "0.1").unwrap();
+        let px = render(&Cal { step: Step::Peak, peak, full, black }, w, h);
+        assert_eq!((at(&px, outside.0, outside.1), at(&px, corner.0, corner.1), at(&px, ring.0, ring.1)), (code(1.0), 255, code(1000.0)));
+        let px = render(&Cal { step: Step::FullScreen, peak, full, black }, w, h);
+        assert_eq!((at(&px, outside.0, outside.1), at(&px, corner.0, corner.1), at(&px, ring.0, ring.1)), (255, 255, code(600.0)));
         let px = render(&Cal { step: Step::Black, peak, full, black }, w, h);
-        assert_eq!((at(&px, 2, 2), at(&px, x0 + 1, y0 + 1), at(&px, x0 + pw / 8 + 1, y0 + 1)), (code(1.0), 0, code(0.1)));
+        assert_eq!((at(&px, outside.0, outside.1), at(&px, corner.0, corner.1), at(&px, ring.0, ring.1)), (code(1.0), 0, code(0.1)));
     }
 
     /// The peak can't be moved below the full-screen brightness, and is brought up to it.
