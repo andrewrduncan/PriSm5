@@ -128,6 +128,14 @@ unsafe fn raw_once(id: u32, p: *const u8, size: usize) {
     if n <= 4 {
         let words: Vec<String> = std::slice::from_raw_parts(p, size.clamp(8, 64)).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
         crate::info!("ngs2: param {id:#010x} #{n} raw (u32 words): {}", words.join(" "));
+        // Its first 8-byte field read as a pointer: 64 bytes there, if mapped.
+        if size >= 16 {
+            let at = (p.add(8) as *const u64).read_unaligned() as usize;
+            if guest_readable(at, 64) {
+                let there: Vec<String> = std::slice::from_raw_parts(at as *const u8, 64).chunks(4).map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+                crate::info!("ngs2: param {id:#010x} #{n}: 64 bytes at {at:#x}: {}", there.join(" "));
+            }
+        }
     }
 }
 
