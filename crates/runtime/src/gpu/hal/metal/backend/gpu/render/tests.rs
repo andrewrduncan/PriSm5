@@ -1133,3 +1133,32 @@ fn refusals() {
     }
     assert!(lost().is_ok());
 }
+
+/// The pipelines a run could not make (`METAL_SPV_IN=<METAL_SPV_DUMP's folder>`: its
+/// `failures.txt` and stages) made again.
+#[test]
+fn captured_failures_build() {
+    let Ok(dir) = std::env::var("METAL_SPV_IN") else { return };
+    let Ok(list) = std::fs::read_to_string(format!("{dir}/failures.txt")) else { return };
+    let mut sets: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("g ")?.split_once(':').map(|x| x.0)).collect();
+    sets.sort_unstable();
+    sets.dedup();
+    let (mut made, mut failed) = (0, Vec::new());
+    for set in sets {
+        let Ok(stages) = set.split(',').map(|n| std::fs::read(format!("{dir}/{n}.spv")).map(|b| (n, words(&b)))).collect::<Result<Vec<_>, _>>() else { continue };
+        let kind = |w: &[u32]| match rspirv::dr::load_words(w).unwrap().entry_points[0].operands[0] {
+            Operand::ExecutionModel(rspirv::spirv::ExecutionModel::Vertex) => StageKind::Vertex,
+            Operand::ExecutionModel(rspirv::spirv::ExecutionModel::Geometry) => StageKind::Geometry,
+            Operand::ExecutionModel(rspirv::spirv::ExecutionModel::MeshEXT) => StageKind::Mesh,
+            _ => StageKind::Fragment,
+        };
+        let st: Vec<GfxStage> = stages.iter().map(|(n, w)| GfxStage { kind: kind(w), spirv: w, name: n.to_string() }).collect();
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+        match compile(&b) {
+            Ok(_) => made += 1,
+            Err(e) => failed.push(format!("{set}: {}", e.lines().take(3).collect::<Vec<_>>().join(" | "))),
+        }
+    }
+    eprintln!("captured failures: {made} made, {} failed", failed.len());
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

@@ -86,6 +86,9 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
 
     // ---- the interface variables, then private -------------------------------------------
     let mut vars: Vec<Var> = Vec::new();
+    // The lane and the subgroup's size: a mesh stage has them too (its threads' subgroups; a
+    // vertex stage's are as much the driver's packing).
+    let mut lanes: Vec<(u32, u32)> = Vec::new();
     let deco = |m: &dr::Module, id: u32, d: Decoration| -> Option<Vec<Operand>> {
         m.annotations.iter().find(|a| a.class.opcode == Op::Decorate && a.operands[0].unwrap_id_ref() == id && a.operands[1] == Operand::Decoration(d)).map(|a| a.operands[2..].to_vec())
     };
@@ -99,6 +102,10 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
         let pointee = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).map(|p| p.operands[1].unwrap_id_ref()).ok_or("mesh: variable without pointer type")?;
         let kind = if let Some(b) = deco(&m, id, Decoration::BuiltIn) {
             match b[0] {
+                Operand::BuiltIn(BuiltIn::SubgroupLocalInvocationId | BuiltIn::SubgroupSize) => {
+                    lanes.push((id, pointee));
+                    continue;
+                }
                 Operand::BuiltIn(BuiltIn::VertexIndex) => Kind::VertexIndex,
                 Operand::BuiltIn(BuiltIn::InstanceIndex) => Kind::InstanceIndex,
                 Operand::BuiltIn(BuiltIn::BaseInstance) => Kind::BaseInstance,
@@ -184,6 +191,12 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
         b.module_mut().types_global_values.push(dr::Instruction::new(Op::Variable, Some(p), Some(id), vec![Operand::StorageClass(sc)]));
         id
     };
+    for &(id, ty) in &lanes {
+        let p = b.type_pointer(None, StorageClass::Input, ty);
+        let g = &mut b.module_mut().types_global_values;
+        g.retain(|i| i.result_id != Some(id));
+        g.push(dr::Instruction::new(Op::Variable, Some(p), Some(id), vec![Operand::StorageClass(StorageClass::Input)]));
+    }
     let mut new_iface: Vec<u32> = Vec::new();
 
     // Built-in inputs.
