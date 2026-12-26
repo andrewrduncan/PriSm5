@@ -18,8 +18,10 @@
 //! **Steps.** Evenly spaced in PQ (SMPTE ST 2084), not in nits: one step is 1/255 of the PQ
 //! range, one code of the 8-bit test picture the calibration draws. The grids are anchored at the
 //! defaults (exact) and end exactly at the ranges' ends: HGIG's sliders span the PQ range, and
-//! its display categories run from 600 to 10,000 nits peak and 0.1 to 0 nits black, so peak and
-//! full screen go from 100 to 10,000 nits and the black level from 0 to 1 nit.
+//! its display categories run from 600 to 10,000 nits peak and 0.1 to 0 nits black. 10,000 is
+//! the PQ signal's limit, not a display's: the brightest TVs reach a few thousand nits in a small
+//! window, and HDR is mastered at 1000 or 4000. So peak and full screen go from 100 to [`TOP`]
+//! (4000) nits, HGIG's category 3, and the black level from 0 to 1 nit.
 
 use crate::advanced::{Choice, Setting};
 use std::path::Path;
@@ -167,11 +169,15 @@ pub struct Metadata {
     pub max_fall: f32,
 }
 
+/// The brightest value the settings offer, and the calibration's reference white: 4000 nits.
+pub const TOP: f64 = 4000.0;
+
 impl Metadata {
-    /// While the calibration screen is open: a 10,000-nit mastering display and content, so that
+    /// While the calibration screen is open: a [`TOP`]-nit mastering display and content, so that
     /// a screen tone-maps nothing on account of the metadata and the test patches show as sent.
     pub fn calibration(min_luminance: f32) -> Self {
-        Metadata { max_luminance: 10000.0, min_luminance, max_cll: 10000.0, max_fall: 10000.0 }
+        let top = TOP as f32;
+        Metadata { max_luminance: top, min_luminance, max_cll: top, max_fall: top }
     }
 }
 
@@ -207,7 +213,7 @@ pub fn legacy_off(pcsettings: &str, file: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Peak brightness (MaxTML)'s values (`grid`), in nits: 128.
+/// Peak brightness (MaxTML)'s values (`grid`), in nits: 103.
 const PEAK_CHOICES: &[Choice] = &[
     c!("100"), c!("101"), c!("105"), c!("109"), c!("113"), c!("118"), c!("122"), c!("127"),
     c!("132"), c!("137"), c!("142"), c!("148"), c!("154"), c!("160"), c!("166"), c!("172"),
@@ -221,13 +227,10 @@ const PEAK_CHOICES: &[Choice] = &[
     c!("1382"), c!("1433"), c!("1485"), c!("1539"), c!("1596"), c!("1654"), c!("1715"), c!("1778"),
     c!("1843"), c!("1910"), c!("1980"), c!("2053"), c!("2128"), c!("2206"), c!("2287"), c!("2371"),
     c!("2458"), c!("2548"), c!("2642"), c!("2739"), c!("2840"), c!("2945"), c!("3053"), c!("3166"),
-    c!("3283"), c!("3404"), c!("3530"), c!("3660"), c!("3796"), c!("3936"), c!("4082"), c!("4234"),
-    c!("4391"), c!("4554"), c!("4724"), c!("4900"), c!("5082"), c!("5272"), c!("5469"), c!("5674"),
-    c!("5886"), c!("6107"), c!("6336"), c!("6574"), c!("6821"), c!("7078"), c!("7345"), c!("7622"),
-    c!("7911"), c!("8210"), c!("8521"), c!("8845"), c!("9181"), c!("9531"), c!("9894"), c!("10000"),
+    c!("3283"), c!("3404"), c!("3530"), c!("3660"), c!("3796"), c!("3936"), c!("4000"),
 ];
 
-/// Full-screen brightness (MaxFFTML)'s values (`grid`), in nits: 127.
+/// Full-screen brightness (MaxFFTML)'s values (`grid`), in nits: 102.
 const FULL_CHOICES: &[Choice] = &[
     c!("100"), c!("104"), c!("108"), c!("112"), c!("117"), c!("121"), c!("126"), c!("131"),
     c!("136"), c!("142"), c!("147"), c!("153"), c!("159"), c!("165"), c!("171"), c!("178"),
@@ -241,10 +244,7 @@ const FULL_CHOICES: &[Choice] = &[
     c!("1424"), c!("1476"), c!("1530"), c!("1587"), c!("1645"), c!("1705"), c!("1767"), c!("1832"),
     c!("1899"), c!("1969"), c!("2041"), c!("2116"), c!("2193"), c!("2274"), c!("2357"), c!("2444"),
     c!("2534"), c!("2627"), c!("2723"), c!("2824"), c!("2928"), c!("3036"), c!("3148"), c!("3264"),
-    c!("3384"), c!("3509"), c!("3639"), c!("3774"), c!("3913"), c!("4059"), c!("4209"), c!("4365"),
-    c!("4528"), c!("4696"), c!("4871"), c!("5053"), c!("5241"), c!("5437"), c!("5640"), c!("5851"),
-    c!("6071"), c!("6298"), c!("6535"), c!("6781"), c!("7036"), c!("7301"), c!("7577"), c!("7863"),
-    c!("8161"), c!("8470"), c!("8792"), c!("9126"), c!("9474"), c!("9835"), c!("10000"),
+    c!("3384"), c!("3509"), c!("3639"), c!("3774"), c!("3913"), c!("4000"),
 ];
 
 /// Black level (MinTML)'s values (`grid`), in nits: 40.
@@ -279,7 +279,7 @@ mod tests {
     /// defaults (exact), from the range's start to its end (exact).
     #[test]
     fn steps_are_even_in_pq() {
-        for (s, lo, d, hi) in [(&PEAK, 100.0, 1000.0, 10000.0), (&FULL_SCREEN, 100.0, 600.0, 10000.0), (&BLACK, 0.0, 0.1, 1.0)] {
+        for (s, lo, d, hi) in [(&PEAK, 100.0, 1000.0, TOP), (&FULL_SCREEN, 100.0, 600.0, TOP), (&BLACK, 0.0, 0.1, 1.0)] {
             let g = grid(lo, d, hi);
             assert_eq!(g.len(), s.choices.len(), "{}", s.id);
             let keys: Vec<f64> = s.choices.iter().map(|c| c.key.parse().unwrap()).collect();
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn nearest_step() {
         assert_eq!(nearest(&PEAK, 1000.0), "1000");
-        assert_eq!(nearest(&PEAK, 999_999.0), "10000");
+        assert_eq!(nearest(&PEAK, 999_999.0), "4000");
         assert_eq!(nearest(&BLACK, 0.0), "0");
         assert_eq!(nearest(&BLACK, 0.1), "0.1");
         assert_eq!(nearest(&FULL_SCREEN, 600.0), "600");
