@@ -22170,6 +22170,13 @@ impl Exec {
     /// recorded, else the batch keeps it).
     pub(super) fn home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(hal::Buffer, u64, u64, Option<std::sync::Arc<super::homes::HomeBuf>>)> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::BufferLookup);
+        // (What the mirror's pages it places are for: `resident::kinds_line`.)
+        let _kind = super::resident::PlaceKind::new(match kind {
+            HomeUse::Index => super::resident::place::INDEX,
+            _ if written => super::resident::place::WRITTEN,
+            HomeUse::Unbounded => super::resident::place::POINTER,
+            HomeUse::Sized => super::resident::place::SHADER_READ,
+        });
         if size == 0 {
             return None;
         }
@@ -22745,6 +22752,13 @@ impl Exec {
         }
         res::served((hi - lo) / res::PAGE);
         Some((mbuf, res::mirror_at(base), hi - base))
+    }
+
+    /// `fe2_place` for a placement of `kind` (`resident::place`: what the mirror's pages it
+    /// places are for, `resident::kinds_line`).
+    fn fe2_place_as(&mut self, kind: u8, base: u64, size: u64, written: bool) -> Option<(hal::Buffer, u64, u64)> {
+        let _kind = super::resident::PlaceKind::new(kind);
+        self.fe2_place(base, size, written)
     }
 
     /// Mirror mode (`DS_RESIDENT=2`; RENDERER.md "Mirror mode"): binds the
@@ -23541,7 +23555,7 @@ impl Exec {
                     mine += 1;
                     continue;
                 }
-                if self.fe2_place(a, b - a, false).is_none() {
+                if self.fe2_place_as(super::resident::place::SHADER_READ, a, b - a, false).is_none() {
                     return Err(F3_PLACE);
                 }
                 if self.f3_placed.len() < F3_PLACED_MAX {
@@ -25077,7 +25091,7 @@ impl Exec {
             if g.counter.is_none() {
                 return no(3);
             }
-            match self.fe2_place(g.meta, n, false) {
+            match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, g.meta, n, false) {
                 Some((b, at, got)) if got >= n && !self.stopped => from.push((b, at)),
                 _ => return no(3),
             }
@@ -25675,7 +25689,7 @@ impl Exec {
                     _ => return no(11),
                 }
             } else {
-                match self.fe2_place(r.base, r.size, false) {
+                match self.fe2_place_as(super::resident::place::IMAGE_SOURCE, r.base, r.size, false) {
                     Some((buf, at, n)) if n >= r.size && !self.stopped => from.push((buf, at)),
                     _ => return no(4),
                 }
@@ -26452,7 +26466,7 @@ impl Exec {
     pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
         let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
-        let (_, off, _) = self.fe2_place(a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
+        let (_, off, _) = self.fe2_place_as(super::resident::place::INDIRECT, a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
         let src = super::resident::mirror_address() + off;
         let each = 4 * rdna::kernels::ARGS_RECORD as u64;
         let (buf, va) = match self.args_buf {
@@ -26576,7 +26590,7 @@ impl Exec {
             return false;
         }
         let from = if super::fe2::on() {
-            match self.fe2_place(src, bytes, false) {
+            match self.fe2_place_as(super::resident::place::CP, src, bytes, false) {
                 Some((b, at, n)) if n >= bytes && !self.stopped => (b, at),
                 _ => return false,
             }
@@ -27847,7 +27861,7 @@ impl Exec {
                 Some((b, st, end)) if end >= src + bytes => Some((b, src - st)),
                 _ => return false,
             },
-            CpData::Copy(src) => match self.fe2_place(src, bytes, false) {
+            CpData::Copy(src) => match self.fe2_place_as(super::resident::place::CP, src, bytes, false) {
                 Some((b, off, len)) if len >= bytes => Some((b, off)),
                 _ => return false,
             },
@@ -30222,7 +30236,7 @@ impl Exec {
                                 }
                             }
                             self.fe2_unsized = matches!(*res_i, Resolved::Global(_, None));
-                            let r = self.fe2_place(base, size, found.tr.plan.resources[i].written);
+                            let r = self.fe2_place_as(if found.tr.plan.resources[i].written { super::resident::place::WRITTEN } else { super::resident::place::SHADER_READ }, base, size, found.tr.plan.resources[i].written);
                             self.fe2_unsized = false;
                             r
                         } else if read_only && super::resident::enabled() {
@@ -31509,7 +31523,7 @@ impl Exec {
             }
             self.join_breads.push((base, size));
             self.fe2_unsized = false;
-            let placed = self.fe2_place(base, size, false);
+            let placed = self.fe2_place_as(super::resident::place::SHADER_READ, base, size, false);
             if self.stopped {
                 return Err(STOPPED.into());
             }
@@ -33059,7 +33073,7 @@ impl Exec {
                 SHADOW_ARGS.fetch_add(1, Ordering::Relaxed);
                 self.resident_args(a)
             }
-            Some(a) if super::fe2::on() && super::fe2::in_span(a, 12) => match self.fe2_place(a, 12, false) {
+            Some(a) if super::fe2::on() && super::fe2::in_span(a, 12) => match self.fe2_place_as(super::resident::place::INDIRECT, a, 12, false) {
                 Some((buffer, off, _)) => Some((buffer, off)),
                 None => return Err(format!("cs {:#x}: indirect arguments {a:#x} are not mapped GPU memory (dispatch skipped)", p.addr)),
             },
@@ -33704,6 +33718,7 @@ pub fn status() -> String {
         + &hal::memory_status_lines()[2]
         + &super::resident::spare_line()
         + &super::resident::fill_line()
+        + &super::resident::kinds_line()
         + &fill_partial_line()
         + &stencil_feed_line()
         + &relay_line()
