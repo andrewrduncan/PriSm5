@@ -370,6 +370,14 @@ pub unsafe fn image_object(i: Image) -> Option<&'static ProtocolObject<dyn MTLTe
     unsafe { IMAGES.object(i.0) }
 }
 
+/// The depth plane of each target view of a 3D texture (`create_view`).
+static VIEW_PLANES: parking_lot::Mutex<std::collections::BTreeMap<u64, u32>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// The depth plane target view `v` stands for (0 for other views').
+pub fn view_plane(v: ImageView) -> usize {
+    VIEW_PLANES.lock().get(&v.0).map_or(0, |&p| p as usize)
+}
+
 /// # Safety
 /// `v` must stay alive while the reference is used.
 pub unsafe fn view_object(v: ImageView) -> Option<&'static ProtocolObject<dyn MTLTexture>> {
@@ -754,7 +762,19 @@ impl Backend for Metal {
         let tex = unsafe { IMAGES.object(image.0) }.ok_or("view of a null or destroyed image")?;
         let r = d.range;
         let levels = range(r.base_level, r.levels, info.levels, "levels")?;
-        let slices = range(r.base_layer, r.layers, info.layers, "layers")?;
+        // A depth slice of a 3D texture as a target (Vulkan's 2D-array view of one, which Metal
+        // refuses): a 3D view, attached at its plane (`view_plane`).
+        let is3d = info.ty == MTLTextureType::Type3D;
+        let plane = if is3d && matches!(d.usage, ViewUsage::ColorTarget) && matches!(d.dim, ViewDim::D2 | ViewDim::D2Array) {
+            Some(range(r.base_layer, r.layers, (tex.depth() as u32 >> r.base_level).max(1), "planes")?.location as u32)
+        } else {
+            None
+        };
+        if plane.is_none() && is3d != (d.dim == ViewDim::D3) {
+            return Err(format!("Metal has no {:?} view of a {:?} texture", d.dim, info.ty));
+        }
+        let slices = if is3d { NSRange::new(0, 1) } else { range(r.base_layer, r.layers, info.layers, "layers")? };
+        let ty = if is3d { MTLTextureType::Type3D } else { view_type(d.dim) };
         let (ipf, _) = pixel_format(info.format).ok_or("image format")?;
         let (pf, alpha_one) = if is_depth_stencil(ipf) {
             if r.aspects.contains(Aspects::STENCIL) && !r.aspects.contains(Aspects::DEPTH) {
@@ -778,13 +798,18 @@ impl Backend for Metal {
         };
         let swizzle = MTLTextureSwizzleChannels { red: state::swizzle(sw[0]), green: state::swizzle(sw[1]), blue: state::swizzle(sw[2]), alpha: state::swizzle(sw[3]) };
         // `min_lod`: Metal views have none (`Caps::view_min_lod` is false).
-        let view = unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(pf, view_type(d.dim), levels, slices, swizzle) }
+        let view = unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(pf, ty, levels, slices, swizzle) }
             .ok_or_else(|| format!("Metal refused the view {d:?} of {info:?}"))?;
         let rid = view.gpuResourceID().to_raw();
-        VIEWS.insert(view, [rid, image.0]).map(ImageView).map_err(|_| "too many views".to_string())
+        let v = VIEWS.insert(view, [rid, image.0]).map(ImageView).map_err(|_| "too many views".to_string())?;
+        if let Some(p) = plane {
+            VIEW_PLANES.lock().insert(v.0, p);
+        }
+        Ok(v)
     }
 
     fn destroy_view(v: ImageView) {
+        VIEW_PLANES.lock().remove(&v.0);
         drop(VIEWS.remove(v.0));
     }
 

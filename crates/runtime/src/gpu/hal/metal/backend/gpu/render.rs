@@ -711,6 +711,8 @@ fn scissor(r: &Rect, w: usize, h: usize) -> MTLScissorRect {
 struct Att {
     tex: Mtl<dyn MTLTexture>,
     load: MTLLoadAction,
+    /// The depth plane of a 3D texture's view.
+    plane: usize,
 }
 
 /// A begun render pass.
@@ -763,7 +765,7 @@ pub(super) fn begin(r: &mut Rec, d: &RenderingDesc<ImageView>) {
             load = MTLLoadAction::Load;
             area_clears.push(ClearAttachment::Color { index: i as u32, value: c.clear });
         }
-        colors.push(Some(Att { tex, load }));
+        colors.push(Some(Att { tex, load, plane: super::super::view_plane(c.view) }));
     }
     let mut depth = None;
     if let Some(a) = d.depth {
@@ -778,7 +780,7 @@ pub(super) fn begin(r: &mut Rec, d: &RenderingDesc<ImageView>) {
                     _ => ClearAttachment::Stencil(a.clear_stencil),
                 });
             }
-            depth = Some((Att { tex, load }, a.depth, a.stencil));
+            depth = Some((Att { tex, load, plane: 0 }, a.depth, a.stencil));
         }
     }
     let (width, height) = size.unwrap_or(((d.area.x.max(0) as u32 + d.area.width) as usize, (d.area.y.max(0) as u32 + d.area.height) as usize));
@@ -865,6 +867,7 @@ fn open(r: &mut Rec) -> Option<Mtl<dyn MTL4RenderCommandEncoder>> {
         let Some(c) = c else { continue };
         let a = unsafe { rp.colorAttachments().objectAtIndexedSubscript(i) };
         a.setTexture(Some(&c.tex));
+        a.setDepthPlane(c.plane);
         a.setLoadAction(if first { c.load } else { MTLLoadAction::Load });
         a.setStoreAction(MTLStoreAction::Store);
         a.setClearColor(p.clear_colors[i]);

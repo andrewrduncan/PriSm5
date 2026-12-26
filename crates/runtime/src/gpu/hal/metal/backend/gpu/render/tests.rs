@@ -1095,6 +1095,33 @@ fn ngg_indexed_triangles() {
     }
 }
 
+/// A pass over one depth slice of a 3D texture (a 2D-array view of it, as the core asks): that
+/// slice is cleared, the others are not; a sampled view of that kind is refused, not fatal.
+#[test]
+fn slice_of_a_3d_target() {
+    let d = ImageDesc { format: Format::R8G8B8A8_UNORM, dim: ImageDim::D3, width: 4, height: 4, depth_or_layers: 4, levels: 1, usage: ImageUsage::COLOR_TARGET | ImageUsage::TRANSFER_SRC | ImageUsage::SAMPLED, cube: false, mutable_format: false, block_views: false };
+    let (image, _, _) = M::create_image(&d, false).unwrap();
+    let vd = |layer, usage| ViewDesc { format: d.format, dim: ViewDim::D2Array, swizzle: [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A], range: Subresources { aspects: Aspects::COLOR, base_level: 0, levels: 1, base_layer: layer, layers: 1 }, usage, min_lod: 0.0 };
+    assert!(M::create_view(image, &vd(0, ViewUsage::Sampled)).is_err());
+    assert!(M::create_view(image, &vd(4, ViewUsage::ColorTarget)).is_err());
+    let b = host(4 * 4 * 4 * 4);
+    one_shot(|c| {
+        for (z, clear) in [(0, GREEN), (1, GREEN), (2, RED), (3, GREEN)] {
+            let t = Target { image, view: M::create_view(image, &vd(z, ViewUsage::ColorTarget)).unwrap(), format: d.format, w: 4, h: 4 };
+            color_pass(c, &t, clear, None);
+            M::end_rendering(c);
+        }
+        M::barrier(c, Stages::ALL, Stages::ALL, &[], &[]);
+        let r = BufferImageCopy { image_subresource: ImageLayers { aspect_mask: Aspects::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }, image_extent: Extent3D { width: 4, height: 4, depth: 4 }, image_offset: Offset3D::default(), ..Default::default() };
+        M::copy_image_to_buffer(c, image, Layout::General, b.buffer, &[r]);
+    });
+    let v = read::<u8>(&b);
+    for z in 0..4 {
+        let want = if z == 2 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+        assert!((0..16).all(|i| v[(z * 16 + i) * 4..][..4] == want), "slice {z}");
+    }
+}
+
 #[test]
 fn refusals() {
     let vs = words(DRAW_VS);
