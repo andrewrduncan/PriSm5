@@ -1,5 +1,7 @@
 //! libSceJpegDec: JPEG streams decoded on the host (zune-jpeg). The parameter blocks, checks and
-//! results are the console module's; its work memory only holds our handle.
+//! results are the console module's; its work memory only holds our handle. The stream is the title's:
+//! it is copied once, so that a header read is the header decoded, and one that is broken gives the
+//! console's error, tested with every cut and with bytes changed.
 
 use crate::hle::Registry;
 use crate::{reg, sysv};
@@ -276,7 +278,7 @@ sysv! {
         if p.jpeg_size == 0 { return INVALID_SIZE; }
         if !scale_ok(p.mode, p.down_scale) { return INVALID_PARAM; }
         if !ok_out(info, size_of::<ImageInfo>() as u64) || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
-        let b = std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize);
+        let b = &std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize).to_vec()[..];
         let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
         std::ptr::write_unaligned(info as *mut ImageInfo, i);
         0
@@ -293,7 +295,7 @@ sysv! {
             return INVALID_PARAM;
         };
         if p.image % texel as u64 != 0 || !ok(p.jpeg, p.jpeg_size as u64) { return INVALID_ADDR; }
-        let b = std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize);
+        let b = &std::slice::from_raw_parts(p.jpeg as *const u8, p.jpeg_size as usize).to_vec()[..];
         let Some(i) = parse(b, p.down_scale) else { return INVALID_DATA };
         let pitch = match fit(&i, &p, texel, c.max_width) { Ok(n) => n, Err(e) => return e };
         if !ok_out(p.image, pitch * i.out_height as u64) { return INVALID_ADDR; }
@@ -370,6 +372,37 @@ mod tests {
         assert!(near(&px[..4], &[30, 30, 200, 0xff]), "{:?}", &px[..4]);
         let g = parse(GREY, 8).unwrap();
         assert!(near(&decode(GREY, &g, 8, 11, 0).unwrap(), &[40, 200]));
+    }
+
+    /// A stream cut anywhere, or with a byte changed, is decoded or refused: no panic, and what is
+    /// decoded has the size the header gave.
+    #[test]
+    fn a_broken_stream_is_an_error() {
+        let try_it = |b: &[u8]| {
+            for scale in [1, 8] {
+                let Some(i) = parse(b, scale) else { continue };
+                // (A changed size can be valid, up to 65535 a side: not worth decoding here.)
+                if i.width as u64 * i.height as u64 > 1 << 20 {
+                    continue;
+                }
+                if let Ok(px) = decode(b, &i, scale as u32, 0, 255) {
+                    assert_eq!(px.len(), i.out_width as usize * i.out_height as usize * 4);
+                }
+            }
+        };
+        for whole in [GREY, COLOUR] {
+            for n in 0..whole.len() {
+                try_it(&whole[..n]);
+                for v in [0, 1, 0x7f, 0x80, 0xff, whole[n] ^ 1, whole[n] ^ 0x10] {
+                    let mut b = whole.to_vec();
+                    b[n] = v;
+                    try_it(&b);
+                }
+            }
+        }
+        let i = parse(GREY, 1).unwrap();
+        assert_eq!(decode(b"no picture", &i, 1, 0, 255), Err(DECODE_ERROR));
+        assert_eq!(decode(&GREY[..0x60], &i, 1, 0, 255), Err(DECODE_ERROR), "cut before its picture");
     }
 
     #[test]

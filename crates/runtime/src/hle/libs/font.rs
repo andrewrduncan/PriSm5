@@ -340,6 +340,7 @@ sysv! {
         }
     }
 
+    /// As the console: the library is gone and its handle zero.
     fn sceFontDestroyLibrary(p: *mut u64) -> i32 {
         if p.is_null() {
             return E_INVALID_PARAMETER;
@@ -573,8 +574,8 @@ sysv! {
         }
     }
 
-    /// Kerning between two characters: none (the fonts' kerning tables are not read); the four
-    /// floats of the result zero.
+    /// Kerning between two characters: the console's from the font's table; none here (the fonts'
+    /// kerning tables are not read): success, the four floats of the result zero.
     fn sceFontGetKerning(font: u64, pre: u32, code: u32, out: u64) -> i32 {
         if out == 0 {
             return E_INVALID_PARAMETER;

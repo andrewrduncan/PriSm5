@@ -1,5 +1,5 @@
 //! libSceUsbd (libusb-like): no USB devices are attached. Init succeeds, the device list is
-//! empty, event handling waits out its timeout (wheel libraries poll it in a loop), and
+//! empty (the console's: each attached device), event handling waits out its timeout (wheel libraries poll it in a loop), and
 //! every per-device call answers that there is no such device.
 
 use crate::hle::Registry;
@@ -49,7 +49,7 @@ sysv! {
     fn sceUsbdFreeConfigDescriptor(cfg: u64) {}
     fn sceUsbdGetDeviceAddress(dev: u64) -> i32 { 0 }
     fn sceUsbdGetBusNumber(dev: u64) -> i32 { 0 }
-    /// Transfers: none can be made without a device.
+    /// Transfers: the console gives a transfer's address; none (0) here, as there is no device for one.
     fn sceUsbdAllocTransfer(iso: i32) -> u64 { 0 }
     fn sceUsbdFreeTransfer(t: u64) {}
     fn sceUsbdSubmitTransfer(t: u64) -> i32 { ERROR_NO_DEVICE }

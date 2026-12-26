@@ -805,6 +805,7 @@ sysv! {
         crate::hle::write_cstr(dst, size as usize, &s);
         dst
     }
+    /// The console: the other end's address. Here no socket exists, so as for any wrong one: -1.
     fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32 { no_socket(fd) }
     /// 1: written; 0: not an address of that family.
     fn inet_pton(af: i32, src: *const u8, dst: *mut u8) -> i32 {

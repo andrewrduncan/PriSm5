@@ -729,7 +729,7 @@ sysv! {
     /// libSceVideoOutVrrStatus export LibwuIonIBw (name not known): a setter, called as
     /// (object, value, 0) in a row of such calls on one object made by the title just after
     /// opening the port, its result not read. Presentation is at
-    /// a fixed rate, so there is nothing to set: accepted, and the first call is logged with its
+    /// a fixed rate here, so there is nothing to set: 0 (what the console returns isn't known), and the first call is logged with its
     /// arguments so that a title that does read the result shows what it asked for.
     fn videoout_vrr_status_set(obj: u64, value: u64, extra: u64) -> i32 {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
