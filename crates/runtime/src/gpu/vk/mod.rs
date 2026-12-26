@@ -1356,9 +1356,10 @@ fn init_inner() -> Result<(), String> {
         let runtime_images = crate::gpu::rtimages::wanted()
             && nonuniform
             && f12_supported.descriptor_binding_partially_bound != 0
-            && f12_supported.descriptor_binding_sampled_image_update_after_bind != 0;
+            && f12_supported.descriptor_binding_sampled_image_update_after_bind != 0
+            && f12_supported.descriptor_binding_update_unused_while_pending != 0;
         if runtime_images {
-            f12 = f12.descriptor_binding_partially_bound(true).descriptor_binding_sampled_image_update_after_bind(true);
+            f12 = f12.descriptor_binding_partially_bound(true).descriptor_binding_sampled_image_update_after_bind(true).descriptor_binding_update_unused_while_pending(true);
         }
         crate::gpu::rtimages::set_supported(runtime_images);
         rdna::translate::set_buffer_int64_atomics(buffer64);

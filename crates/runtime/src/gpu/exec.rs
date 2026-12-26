@@ -7563,7 +7563,7 @@ fn bind_descriptors(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::Pipeli
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
     // (The run-time image heap's set, where the layout has it: `rtimages`.)
     #[cfg(gpu_vulkan)]
-    super::rtimages::bind(cmd, at, layout);
+    super::rtimages::bind(cmd, at, layout, super::rtimages::oldest(bounds.iter().map(|b| b.runtime_gen)));
     match set {
         Some(set) => {
             note_pushed(1);
@@ -9901,6 +9901,9 @@ struct Bound {
     marked_writes: Vec<(u64, u64)>,
     /// Images it samples or stores to.
     images: Vec<hal::Image>,
+    /// The generation of the run-time images among them (`rtimages::learn`), of a program that
+    /// looks images up.
+    runtime_gen: Option<u32>,
     /// Those it stores to, and those it samples through an R8_UINT view
     /// (the stencil aspect of a depth image; other views of one read depth).
     stored: Vec<hal::Image>,
@@ -24700,6 +24703,7 @@ impl Exec {
         b.sized_writes.clear();
         b.marked_writes.clear();
         b.images.clear();
+        b.runtime_gen = None;
         b.stored.clear();
         b.linear_stores.clear();
         b.stencil_views.clear();
@@ -30926,7 +30930,8 @@ impl Exec {
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
         let mut cause = LockedBind::View;
-        let memo = {
+        // (Not for a program that looks images up: the memos have no list of the learned ones.)
+        let memo = found.tr.out.runtime_heaps == 0 && {
             let mut all = true;
             let tables = super::tune::table_views();
             // (A command's tables: each T# looked up once, a table listing the same entries as one
@@ -31052,7 +31057,7 @@ impl Exec {
             // (Run-time images: those learned, kept with the command; `rtimages`.)
             #[cfg(gpu_vulkan)]
             if found.tr.out.runtime_heaps != 0 {
-                super::rtimages::learn(im, frame, &mut bound.images)?;
+                bound.runtime_gen = Some(super::rtimages::learn(im, frame, &mut bound.images)?);
             }
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
