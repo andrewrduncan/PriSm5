@@ -235,7 +235,10 @@ fn store_on() -> bool {
 /// lines; anything else (torn, old, foreign) is none.
 fn parse_store(text: &str) -> HashMap<u64, u64> {
     let mut lines: Vec<&str> = text.lines().collect();
-    let (Some(&STORE_HEAD), Some(end)) = (lines.first(), lines.pop()) else { return HashMap::new() };
+    let Some(end) = lines.pop() else { return HashMap::new() };
+    if lines.first() != Some(&STORE_HEAD) {
+        return HashMap::new();
+    }
     let body = &lines[1..];
     let mut m = HashMap::new();
     for l in body {
