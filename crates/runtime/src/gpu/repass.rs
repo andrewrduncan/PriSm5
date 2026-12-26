@@ -58,10 +58,12 @@ impl Drop for Recording {
 
 fn add(list: &Mutex<Vec<(&'static Location<'static>, u64)>>, at: &'static Location<'static>) {
     let mut g = list.lock();
-    match g.iter_mut().find(|x| x.0 == at) {
-        Some(x) => x.1 += 1,
-        None if g.len() < 32 => g.push((at, 1)),
-        None => {}
+    if let Some(x) = g.iter_mut().find(|x| x.0 == at) {
+        x.1 += 1;
+        return;
+    }
+    if g.len() < 32 {
+        g.push((at, 1));
     }
 }
 
