@@ -30337,6 +30337,7 @@ impl Exec {
                                 // program reads it through the page table from its next
                                 // preparation on, `holes`.)
                                 if read_only && end > base && i < 64 && !super::holes::known(p.addr, p.code_hash, i)
+                                    && found.tr.spec.gpu_res & (1 << i) == 0
                                     && matches!(res_i, Resolved::Buffer(_))
                                     && found.tr.plan.resources.get(i).is_some_and(|r| r.kind == rdna::analysis::ResKind::Buffer && !r.written && !r.runtime)
                                     && super::pagetable::address() != 0
@@ -30346,6 +30347,9 @@ impl Exec {
                                     // translation then loads the table's address itself. Keeping
                                     // those bound up to the hole left people missing, joint-n2.)
                                     super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
+                                    // (And for the next starts, by plan: no address, `holes::keep`.)
+                                    let ts = &found.tr.spec;
+                                    super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, i);
                                 }
                                 if end > base {
                                     size = end - base;

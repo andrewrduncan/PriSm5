@@ -211,18 +211,164 @@ pub fn guest_mapped_behind(run_end: u64, end: u64, generation: (u64, u64)) -> bo
 }
 
 /// Status line part ("" while none).
+/// Hole bits kept across starts (`DS_HOLES_STORE=0`: not): which bits a start gets depends on
+/// which pieces of the title's tables are committed when a draw meets them, so two starts noted
+/// them in different orders and made masks the pipeline store didn't hold (NBA on Windows, second
+/// start: ps 5,586 instructions with resources 0 and 51 where the first had 0 alone, a driver
+/// compile of minutes each). The file (`holes.txt` in the translation store, so one per
+/// translator version) holds a plan key (code hash, user-data layout, plan mode: no address)
+/// and its bits; a preparation takes the bits every earlier start noted from its first one on
+/// (`shaders::stored_holes`), the precompiler too, so the masks settle after one start. Loaded
+/// once: what this start notes reaches the next start, not this one (its own notes do, `bits`).
+static STORED: std::sync::OnceLock<HashMap<u64, u64>> = std::sync::OnceLock::new();
+/// The file, and everything to write to it (the loaded bits and this start's).
+static STORE: std::sync::OnceLock<(std::path::PathBuf, Mutex<(HashMap<u64, u64>, bool)>, parking_lot::Condvar)> = std::sync::OnceLock::new();
+/// Plan keys prepared with bits from the file this start, and those bits' count (status line).
+static FROM_STORE: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+const STORE_HEAD: &str = "DSHOLES1";
+
+fn store_on() -> bool {
+    std::env::var("DS_HOLES_STORE").ok().as_deref() != Some("0")
+}
+
+/// The file's bits: a head, a line per plan key, an end line with the count and a hash of the
+/// lines; anything else (torn, old, foreign) is none.
+fn parse_store(text: &str) -> HashMap<u64, u64> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let (Some(&STORE_HEAD), Some(end)) = (lines.first(), lines.pop()) else { return HashMap::new() };
+    let body = &lines[1..];
+    let mut m = HashMap::new();
+    for l in body {
+        let mut w = l.split(' ');
+        let (Some(k), Some(b), None) = (w.next(), w.next(), w.next()) else { return HashMap::new() };
+        let (Ok(k), Ok(b)) = (u64::from_str_radix(k, 16), u64::from_str_radix(b, 16)) else { return HashMap::new() };
+        m.insert(k, b);
+    }
+    if end != format!("end {} {:016x}", body.len(), store_hash(body.iter().copied())) {
+        return HashMap::new();
+    }
+    m
+}
+
+fn store_hash<'a>(lines: impl Iterator<Item = &'a str>) -> u64 {
+    lines.flat_map(|l| l.bytes().chain([b'\n'])).fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+fn encode_store(m: &HashMap<u64, u64>) -> String {
+    let mut keys: Vec<_> = m.iter().filter(|e| *e.1 != 0).collect();
+    keys.sort_unstable();
+    let body: Vec<String> = keys.iter().map(|(k, b)| format!("{k:016x} {b:016x}")).collect();
+    format!("{STORE_HEAD}\n{}end {} {:016x}\n", body.iter().map(|l| format!("{l}\n")).collect::<String>(), body.len(), store_hash(body.iter().map(|l| l.as_str())))
+}
+
+/// Opens the file in the translation store `dir` (once, at startup).
+pub fn open_store(dir: &std::path::Path) {
+    if !store_on() {
+        return;
+    }
+    let path = dir.join("holes.txt");
+    let m = std::fs::read_to_string(&path).map(|t| parse_store(&t)).unwrap_or_default();
+    if !m.is_empty() {
+        crate::info!("gpu: hole bits of earlier starts: {} programs, {} buffers ({})", m.len(), m.values().map(|b| b.count_ones()).sum::<u32>(), path.display());
+    }
+    let _ = STORED.set(m.clone());
+    if STORE.set((path, Mutex::new((m, false)), parking_lot::Condvar::new())).is_ok() {
+        let _ = std::thread::Builder::new().name("holes-store".into()).spawn(store_writer);
+    }
+}
+
+/// Writes the file whenever bits were added: a new file renamed over the old one, off the
+/// drawing threads.
+fn store_writer() {
+    let Some((path, m, cv)) = STORE.get() else { return };
+    loop {
+        let text = {
+            let mut g = m.lock();
+            while !g.1 {
+                cv.wait(&mut g);
+            }
+            g.1 = false;
+            encode_store(&g.0)
+        };
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        // (At most one write a second.)
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// Bits earlier starts noted for the plan `plan_key` (the file as loaded).
+pub fn stored(plan_key: u64) -> u64 {
+    STORED.get().and_then(|m| m.get(&plan_key).copied()).unwrap_or(0)
+}
+
+/// Keeps resource `r` of plan `plan_key` for the next starts.
+pub fn keep(plan_key: u64, r: usize) {
+    let Some((_, m, cv)) = STORE.get() else { return };
+    if r >= 64 {
+        return;
+    }
+    let mut g = m.lock();
+    let b = g.0.entry(plan_key).or_insert(0);
+    if *b & 1 << r == 0 {
+        *b |= 1 << r;
+        g.1 = true;
+        cv.notify_one();
+    }
+}
+
+/// A preparation of plan `plan_key` took `bits` from the file that it didn't have otherwise.
+pub fn note_stored(plan_key: u64, bits: u64) {
+    FROM_STORE.lock().get_or_insert_with(HashMap::new).insert(plan_key, bits);
+}
+
 pub fn line() -> String {
     let [p, r, n, first, misfit] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
-    if r == 0 {
+    if r == 0 && FROM_STORE.lock().is_none() {
         return String::new();
     }
     let misfit = if misfit > 0 { format!("; {misfit} preparations left bits out that their plan doesn't read as buffers") } else { String::new() };
-    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){misfit}\n")
+    let stored = FROM_STORE.lock().as_ref().map_or(String::new(), |m| format!("; from earlier starts: {} buffers in {} programs", m.values().map(|b| b.count_ones()).sum::<u32>(), m.len()));
+    format!("    buffers past a hole in the guest's mappings, read through the page table: {r} in {p} programs ({first} in programs that read nothing else through it), {n} stage preparations (front end 2's mirror off for them){misfit}{stored}\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file: what was written is read back; torn, old or foreign text is none, never an
+    /// error. Two starts that meet the holes in opposite order leave the same file, so the next
+    /// start prepares the same masks; a plan key no start noted (other code at the same address
+    /// has another) takes nothing.
+    #[test]
+    fn hole_bits_kept_across_starts_do_not_depend_on_the_order_they_were_met_in() {
+        let notes = [(0xaaaa_0000_0000_0001u64, 0usize), (0xaaaa_0000_0000_0001, 51), (0xbbbb_0000_0000_0002, 21), (0xbbbb_0000_0000_0002, 0)];
+        let start = |order: &mut dyn Iterator<Item = &(u64, usize)>| {
+            let mut m: HashMap<u64, u64> = HashMap::new();
+            for &(k, r) in order {
+                *m.entry(k).or_insert(0) |= 1 << r;
+            }
+            encode_store(&m)
+        };
+        let (a, b) = (start(&mut notes.iter()), start(&mut notes.iter().rev()));
+        assert_eq!(a, b, "the order of the notes shows in the file");
+        let m = parse_store(&a);
+        assert_eq!(m.get(&0xaaaa_0000_0000_0001), Some(&(1 | 1 << 51)));
+        assert_eq!(m.get(&0xbbbb_0000_0000_0002), Some(&(1 | 1 << 21)));
+        assert_eq!(m.get(&0xcccc_0000_0000_0003), None, "other code takes nothing");
+        assert_eq!(m.len(), 2);
+        // (Torn at every byte, or with a line changed: none.)
+        for cut in 0..a.len() - 1 {
+            assert!(parse_store(&a[..cut]).is_empty(), "a file torn at {cut} was taken");
+        }
+        assert!(parse_store(&a.replace("0008000000000001", "0008000000000003")).is_empty(), "a changed line was taken");
+        assert!(parse_store("DSHOLES0\nend 0 cbf29ce484222325\n").is_empty());
+        assert!(parse_store("").is_empty());
+        assert_eq!(parse_store(&encode_store(&HashMap::new())), HashMap::new());
+    }
 
     /// A thread's copy of the found programs takes in a note made after it was taken, on that
     /// thread and on another that asked before.
