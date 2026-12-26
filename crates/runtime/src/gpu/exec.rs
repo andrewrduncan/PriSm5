@@ -7644,7 +7644,8 @@ fn compute_id(name: &str) -> Option<u64> {
 /// sequence its own batch gets. 1: every earlier batch; 2 or a compute queue's id: that queue
 /// alone (it waits for every earlier batch, the others for its latest). One direction only:
 /// `0x100 | q` the graphics queue waits for compute queue q's latest batch (q 0: every compute
-/// queue's), `0x200 | q` compute queue q (0: every one) waits for the graphics queue's latest.
+/// queue's), `0x200 | q` compute queue q (0: every one) waits for the graphics queue's latest,
+/// `0x300 | q` both; `0x400` the graphics queue waits for its own latest batch only.
 /// (Completion is counted in order: waiting for a batch waits for every batch before it too.)
 fn serial_wait_for(v: u64, name: &str, last: &std::collections::BTreeMap<String, u64>, next: u64) -> u64 {
     let gfx = name == "gpu-gfx";
@@ -7652,7 +7653,9 @@ fn serial_wait_for(v: u64, name: &str, last: &std::collections::BTreeMap<String,
     match v & !0xFF {
         0x100 if gfx => last.iter().filter(|(n, _)| compute_id(n).is_some_and(|id| q == 0 || id == q)).map(|(_, &s)| s).max().unwrap_or(0),
         0x200 if compute_id(name).is_some_and(|id| q == 0 || id == q) => last.get("gpu-gfx").copied().unwrap_or(0),
-        0x100 | 0x200 => 0,
+        0x300 => serial_wait_for(0x100 | q, name, last, next).max(serial_wait_for(0x200 | q, name, last, next)),
+        0x400 if gfx => last.get("gpu-gfx").copied().unwrap_or(0),
+        0x100 | 0x200 | 0x400 => 0,
         _ if serial_queue_is(v, name) => next.saturating_sub(1),
         _ => {
             let named = last.iter().filter(|(n, _)| serial_queue_is(v, n)).map(|(_, &s)| s).max().unwrap_or(0);
@@ -7675,6 +7678,10 @@ fn serial_queue_names_one_queue() {
     assert_eq!(serial_wait_for(0x252, "gpu-acb0x52", &last, 12), 10);
     assert_eq!(serial_wait_for(0x252, "gpu-acb0x28", &last, 12), 0);
     assert_eq!(serial_wait_for(0x200, "gpu-gfx", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x300, "gpu-gfx", &last, 12), 9);
+    assert_eq!(serial_wait_for(0x300, "gpu-acb0x28", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x400, "gpu-gfx", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x400, "gpu-acb0x28", &last, 12), 0);
 }
 
 /// `queue_serial`: each queue's latest batch, by executor name (the sequence its submission
