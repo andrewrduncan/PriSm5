@@ -63,6 +63,26 @@ impl Drop for HomeBuf {
     }
 }
 
+/// A buffer of `n` bytes for a home that one batch alone uses (`Exec::fill_home`), within the
+/// homes' budget; None: refused quietly, as before.
+pub fn batch_buffer(n: u64) -> Option<Arc<HomeBuf>> {
+    if n > MAX || USED.load(Ordering::Relaxed) + n > hal::budget_share(8, BUDGET) {
+        return None;
+    }
+    let usage = hal::BufUsage::STORAGE | hal::BufUsage::INDEX | hal::BufUsage::INDIRECT | hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST;
+    let (buf, mem, va) = hal::device_buffer_addressed(n, usage).ok()?;
+    hal::note_gpu_range(buf, va, n, || format!("a batch's home of {n:#x} bytes"));
+    USED.fetch_add(n, Ordering::Relaxed);
+    Some(Arc::new(HomeBuf { buf, mem, size: n }))
+}
+
+impl HomeBuf {
+    /// Its size in bytes.
+    pub fn len(&self) -> u64 {
+        self.size
+    }
+}
+
 /// The windows a write-watched home's checks for CPU writes are made per.
 const CHECK_WIN: u64 = 2 << 20;
 

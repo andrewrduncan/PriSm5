@@ -9835,6 +9835,75 @@ pub static UNORDERED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// an example (`tune race_checks`).
 static UNORDERED_BY: Mutex<Option<HashMap<(u64, u8), (u64, String)>>> = Mutex::new(None);
 
+/// The smallest fill that makes a home for its batch (`tune fill_homes`): under it, the shadows'
+/// size, the bus costs less than the copy's barriers.
+const FILL_HOME_MIN: u64 = 16 << 20;
+
+/// `tune fill_homes`: [homes made, fills left in guest memory (a held stretch, a parallel chunk,
+/// the second queue, the mirror's span), no video memory for one, reading bindings, writing
+/// bindings, copies back, their bytes].
+static FILL_HOMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The video-memory home a fill made for the batch being recorded (`Exec::fill_home_born`).
+struct FillHome {
+    base: u64,
+    len: u64,
+    buf: std::sync::Arc<super::homes::HomeBuf>,
+    /// It holds words guest memory does not have yet.
+    stale: bool,
+    /// A binding of the dispatch being prepared uses it: it cannot end before that is recorded.
+    bound: bool,
+    /// To end once the dispatch is recorded (`Exec::fill_home_wrote`).
+    ends: bool,
+}
+
+/// How a binding lies to a home.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HomeReach {
+    Apart,
+    /// Wholly in it, its size known.
+    Inside,
+    /// Partly, or it may read on past its size.
+    Across,
+}
+
+/// How a binding of `b` (base, size) lies to the home `h`; `sized`: it reaches no further.
+fn fill_home_use(h: (u64, u64), b: (u64, u64), sized: bool) -> HomeReach {
+    if b.0 >= h.0 + h.1 || h.0 >= b.0.saturating_add(b.1) {
+        HomeReach::Apart
+    } else if sized && h.0 <= b.0 && b.0 + b.1 <= h.0 + h.1 {
+        HomeReach::Inside
+    } else {
+        HomeReach::Across
+    }
+}
+
+/// Status line of `tune fill_homes`; empty while none was made or refused.
+fn fill_homes_line() -> String {
+    let [made, left, full, reads, writes, backs, bytes] = [0, 1, 2, 3, 4, 5, 6].map(|i| FILL_HOMES[i].load(Ordering::Relaxed));
+    if made + left + full == 0 {
+        return String::new();
+    }
+    format!(
+        "    homes in video memory made by a batch's large fill (`tune fill_homes` {}): {made} made, {reads} reading and {writes} writing bindings in them, {backs} copies back ({} MiB); {left} fills left in guest memory, {full} for want of video memory\n",
+        super::tune::fill_homes() as u32,
+        bytes >> 20
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_binding_across_a_batchs_home_does_not_use_it() {
+    let h = (0x1000, 0x4000);
+    assert_eq!(fill_home_use(h, (0x1000, 0x4000), true), HomeReach::Inside);
+    assert_eq!(fill_home_use(h, (0x2000, 0x10), true), HomeReach::Inside);
+    assert_eq!(fill_home_use(h, (0x2000, 0x10), false), HomeReach::Across);
+    assert_eq!(fill_home_use(h, (0x4ff0, 0x20), true), HomeReach::Across);
+    assert_eq!(fill_home_use(h, (0xff0, 0x20), true), HomeReach::Across);
+    assert_eq!(fill_home_use(h, (0x5000, 0x20), true), HomeReach::Apart);
+    assert_eq!(fill_home_use(h, (0xff0, 0x10), false), HomeReach::Apart);
+}
+
 /// How a binding uses guest memory that a video-memory home may hold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum HomeUse {
@@ -12984,6 +13053,121 @@ mod span_lookup_tests {
         reads("through the page table");
         for a in [table, behind, code, out] {
             MEM.lock().unmap_range(a, a + len);
+        }
+    }
+
+    /// A batch's home (`tune fill_homes`): programs read the fill and each other's stores in it, guest
+    /// memory has them behind a CP write and behind the batch, a binding past its end finds them in
+    /// guest memory, and it is made on a compute queue alone, with the switch on.
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_batchs_home_reaches_guest_memory_before_its_label() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        // (As a title's start does: front end 2 and its mirror with it.)
+        super::default_on();
+        assert!(super::enabled(), "no GPU execution");
+        let (len, small) = (super::FILL_HOME_MIN, 0x1_0000u64.next_multiple_of(PAGE));
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len + 3 * small, PAGE, 3).unwrap();
+        let list = 0x80_3000_0000u64;
+        let (code, out) = (list + 0x1000_0000, list + 0x2000_0000);
+        // (Mapped a little past the list, for the binding across its end.)
+        MEM.lock().map(list, len + small, VmaKind::Direct, prot, phys, 0, "batch home test").unwrap();
+        MEM.lock().map(code, small, VmaKind::Direct, prot, phys + len + small, 0, "batch home test").unwrap();
+        MEM.lock().map(out, small, VmaKind::Direct, prot, phys + len + 2 * small, 0, "batch home test").unwrap();
+        assert!(!super::super::fe2::in_span(list, len), "the list lies in the mirror's span");
+        // buffer_load_dword v1, off, s[0:3], 0; s_waitcnt 0; buffer_store_dword v1, off, s[4:7], 0; s_endpgm
+        for (k, w) in [0xE030_0000u32, 0x8000_0100, 0xBF8C_0000, 0xE070_0000, 0x8001_0100, 0xBF81_0000].into_iter().enumerate() {
+            unsafe { (code as *mut u32).add(k).write_volatile(w) };
+        }
+        let mut cp = super::super::cp::Cp::new("batch-home", true);
+        for (r, v) in [(0x20C, (code >> 8) as u32), (0x20D, (code >> 40) as u32), (0x212, 0), (0x213, 8 << 1), (0x207, 1), (0x208, 1), (0x209, 1)] {
+            cp.write_reg(Space::Sh, r, v);
+        }
+        let raw = |a: u64, bytes: u64| [a as u32, (a >> 32) as u32, bytes as u32, 3 << 28 | 20 << 12 | 0xFAC];
+        let mut copy = |exec: &mut super::Exec, from: (u64, u64), to: u64| {
+            for (k, v) in raw(from.0, from.1).into_iter().chain(raw(to, 4)).enumerate() {
+                cp.write_reg(Space::Sh, 0x240 + k as u32, v);
+            }
+            // (The title's own wait between a program and the one that reads what it stored.)
+            exec.note_sync();
+            exec.dispatch(&cp, [1, 1, 1], 1 | 1 << 15);
+        };
+        let get = |a: u64| unsafe { (a as *const u32).read_volatile() };
+        let put = |a: u64, v: u32| unsafe { (a as *mut u32).write_volatile(v) };
+        let mut exec = super::Exec::new("batch-home").unwrap();
+        exec.compute_cp = true;
+        // Until its pipeline is made.
+        let t0 = std::time::Instant::now();
+        put(out + 0x100, 0x5151_5151);
+        while get(out + 0x104) != 0x5151_5151 {
+            assert!(t0.elapsed().as_secs() < 20, "the program never ran");
+            exec.begin();
+            copy(&mut exec, (out + 0x100, 4), out + 0x104);
+            exec.submit_for("batch home test");
+            exec.wait_own();
+        }
+        for round in 0..6u32 {
+            let on = round != 5;
+            super::super::tune::set("fill_homes", on as u64);
+            let (fill, word) = (0x2200_0000 + round, 0x7700_0000 + round);
+            let last = list + len - 4;
+            (0..len / 4096).for_each(|k| put(list + 4096 * k, 0xDEAD));
+            (0..16).for_each(|k| put(out + 4 * k, 0xDEAD));
+            put(last + 4, 0xBEEF);
+            put(out + 0x100, word);
+            exec.begin();
+            assert!(exec.fill_in_place(list, len, fill).unwrap());
+            exec.note_write(list, len);
+            assert_eq!(exec.fill_home.as_ref().map(|h| h.stale), on.then_some(true));
+            // The fill, then a program's own word, read in it.
+            copy(&mut exec, (list + 64, 4), out);
+            copy(&mut exec, (out + 0x100, 4), list + 128);
+            copy(&mut exec, (list + 128, 4), out + 4);
+            // A CP write: guest memory has all of it by then; a second store after it as well.
+            assert!(exec.gpu_cp_write(out + 0x200, &[round], None, false));
+            assert_eq!(exec.fill_home.as_ref().map(|h| h.stale), on.then_some(false), "copied back before the CP write");
+            copy(&mut exec, (out + 0x100, 4), last);
+            assert_eq!(exec.fill_home.as_ref().map(|h| h.stale), on.then_some(true), "a store after it");
+            // Across its end: guest memory, with the store, and no home any more.
+            copy(&mut exec, (last, 8), out + 8);
+            assert!(exec.fill_home.is_none(), "a binding past its end leaves it bound");
+            exec.submit_for("batch home test");
+            exec.wait_own();
+            assert_eq!([get(out), get(out + 4), get(out + 8), get(out + 0x200)], [fill, word, word, round], "round {round}: what the programs read");
+            assert_eq!([get(list), get(list + 128), get(last), get(last + 4)], [fill, word, word, 0xBEEF], "round {round}: guest memory");
+            assert!((1..len / 4096).all(|k| get(list + 4096 * k) == fill), "round {round}: the fill in guest memory");
+        }
+        // A batch that ends with a store in the home; what the title writes after it is read by the next.
+        super::super::tune::set("fill_homes", 1);
+        exec.begin();
+        assert!(exec.fill_in_place(list, len, 9).unwrap());
+        exec.note_write(list, len);
+        copy(&mut exec, (out + 0x100, 4), list + 4096);
+        exec.submit_for("batch home test");
+        assert!(exec.fill_home.is_none());
+        exec.wait_own();
+        assert_eq!([get(list), get(list + 4096), get(list + len - 4)], [9, 0x7700_0005, 9]);
+        put(list, 0x1234);
+        exec.begin();
+        copy(&mut exec, (list, 4), out);
+        exec.submit_for("batch home test");
+        exec.wait_own();
+        assert_eq!(get(out), 0x1234, "the title's own word after the batch");
+        // The graphics queue makes none.
+        let mut gfx = super::Exec::new("batch-home-gfx").unwrap();
+        gfx.begin();
+        assert!(gfx.fill_in_place(list, len, 3).unwrap());
+        assert!(gfx.fill_home.is_none());
+        gfx.submit_for("batch home test");
+        gfx.wait_own();
+        assert_eq!([get(list), get(list + len - 4)], [3, 3]);
+        for (a, n) in [(list, len + small), (code, small), (out, small)] {
+            MEM.lock().unmap_range(a, a + n);
         }
     }
 
@@ -19035,6 +19219,10 @@ pub struct Exec {
     /// Shadows of this batch whose working copies hold newer data than
     /// guest memory (see Shadow).
     resident: Vec<Shadow>,
+    /// The home of the batch being recorded, when a fill made one (`tune fill_homes`), and its
+    /// buffer kept for the next one.
+    fill_home: Option<FillHome>,
+    fill_home_spare: Option<std::sync::Arc<super::homes::HomeBuf>>,
     /// The shaders whose reads the next `sync_for` checks (wait traces).
     sync_readers: [u64; 2],
     /// The read a traced wait collided with (the caller explains it).
@@ -21000,6 +21188,8 @@ impl Exec {
                 pool_use: [0; 6],
                 shadow_used: 0,
                 resident: Vec::new(),
+                fill_home: None,
+                fill_home_spare: None,
                 sync_readers: [0; 2],
                 sync_culprit: None,
                 waited_on: None,
@@ -21593,6 +21783,7 @@ impl Exec {
         note_seg_use(self.deferred, self.compute_cp, self.shadow_used, 0);
         self.shadow_used = 0;
         self.resident.clear();
+        self.fill_home_gone();
         // Segments smaller than the executor now wants, or more than twice
         // that, are made again at their first use in this batch (the slot
         // is free here).
@@ -21686,6 +21877,7 @@ impl Exec {
         if let Err(e) = self.flush_resident(None) {
             self.report(format!("shadow write-back: {e}"));
         }
+        self.fill_home_end();
         st.mark(0);
         if self.submit_after > done_seq() {
             // Deferred CP writes that this work may read come first.
@@ -22125,6 +22317,7 @@ impl Exec {
         self.shared_kept.clear();
         self.batch_shaders.clear(); self.batch_disp.clear();
         self.resident.clear();
+        self.fill_home_gone();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
         self.fe2_spans.clear();
@@ -22159,6 +22352,142 @@ impl Exec {
         self.pres.clear();
     }
 
+    /// Makes the fill of [base, base+len) with `v` in a video-memory buffer that the rest of the
+    /// batch binds for the range (`tune fill_homes`). The fill defines every byte, so nothing is
+    /// brought up; guest memory gets the range back before anything else can read it
+    /// (`fill_home_back`, from `flush_resident` as the batch's shadows are). False: not here.
+    fn fill_home_born(&mut self, base: u64, len: u64, v: u32) -> Result<bool, String> {
+        if !super::tune::fill_homes() || len < FILL_HOME_MIN {
+            return Ok(false);
+        }
+        // (Compute queues alone: a draw's bindings are remembered from one to the next. A stretch
+        // that may be dropped, a parallel chunk and the second queue keep to guest memory; so does
+        // whatever compares guest memory with what the kernel stores.)
+        if !self.compute_cp || self.held || self.deferred || self.batch_c || !super::fe2::on() || super::fe2::in_span(base, len) || verify::enabled() || self.profile_skips_homes() {
+            FILL_HOMES[1].fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.begin();
+        if !self.recording {
+            return Ok(false);
+        }
+        // (An earlier home of the batch ends, unless it is this range's: the fill makes it anew.)
+        let again = self.fill_home.as_ref().is_some_and(|h| h.base == base && h.len == len);
+        if !again {
+            self.fill_home_end();
+            let Some(buf) = self.fill_home_spare.take().filter(|b| b.len() == len).or_else(|| super::homes::batch_buffer(len)) else {
+                FILL_HOMES[2].fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            };
+            self.slots[self.cur].homes.push(buf.clone());
+            self.fill_home = Some(FillHome { base, len, buf, stale: true, bound: false, ends: false });
+        }
+        self.end_rendering_then_barrier();
+        self.barrier_wanted = false;
+        self.dispatched = false;
+        let h = self.fill_home.as_mut().unwrap();
+        h.stale = true;
+        let buf = h.buf.buf;
+        hal::Cmd::raw(self.cmd()).fill_buffer(buf, 0, len, v);
+        self.ops[OP_FILLS] += 1;
+        self.ops[OP_FILL_BYTES] += len;
+        self.last_fill = Some((base, len, self.batch_shaders.len()));
+        self.note_copied(base, len);
+        if !lazy_barriers() {
+            self.barrier();
+        }
+        FILL_HOMES[0].fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// (`DS_PROFILE_GPU_STAMPS=seg` times fills apart as ever; nothing else keeps a home away.)
+    fn profile_skips_homes(&self) -> bool {
+        super::census::on() || super::smalltrack::on() || super::resident::mirror_mode()
+    }
+
+    /// The batch's home for a binding of [base, base+size): (buffer, offset, bytes to its end).
+    /// One that only partly lies in it, or whose size nobody knows, ends the home first.
+    fn fill_home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(hal::Buffer, u64, u64)> {
+        let h = self.fill_home.as_mut()?;
+        match fill_home_use((h.base, h.len), (base, size), kind != HomeUse::Unbounded) {
+            HomeReach::Apart => None,
+            HomeReach::Inside => {
+                h.bound = true;
+                FILL_HOMES[if written { 4 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                Some((h.buf.buf, base - h.base, h.base + h.len - base))
+            }
+            HomeReach::Across if h.bound => {
+                // (Another binding of this dispatch has it already: what is there now, and it
+                // ends behind the dispatch.)
+                h.ends = true;
+                self.fill_home_back(None);
+                None
+            }
+            HomeReach::Across => {
+                self.fill_home_end();
+                None
+            }
+        }
+    }
+
+    /// A dispatch that stores into `writes` has been recorded: the home is newer than guest memory
+    /// from here on if it was among them (not from its binding on: a copy back recorded between
+    /// the two would not have the words).
+    fn fill_home_wrote(&mut self, writes: &[(u64, u64)]) {
+        let Some(h) = self.fill_home.as_mut() else { return };
+        h.stale |= std::mem::take(&mut h.bound) && writes.iter().any(|&(a, n)| a < h.base + h.len && h.base < a + n);
+        if h.ends {
+            self.fill_home_end();
+        }
+    }
+
+    /// Copies the batch's home back into guest memory where that is older, in order after the work
+    /// recorded so far, when it overlaps `only` (None: in any case). The home stays.
+    fn fill_home_back(&mut self, only: Option<&[(u64, u64)]>) {
+        let Some(h) = self.fill_home.as_mut() else { return };
+        if !h.stale || only.is_some_and(|rs| !rs.iter().any(|&(a, n)| a < h.base + h.len && h.base < a + n)) {
+            return;
+        }
+        h.stale = false;
+        let (base, len, buf) = (h.base, h.len, h.buf.buf);
+        self.end_rendering_then_barrier();
+        let cmd = self.cmd();
+        let mut lost = len;
+        for (dst, dst_off, ga, n) in guest_pieces(base, len) {
+            hal::Cmd::raw(cmd).copy_buffer(buf, dst, &[hal::BufferCopy { src_offset: ga - base, dst_offset: dst_off, size: n }]);
+            super::zk::clear(cmd, ga, n);
+            lost -= n;
+        }
+        if lost != 0 {
+            // (Unmapped since the fill, whose import existed.)
+            crate::warn!("gpu[{}]: {lost:#x} bytes of a batch's home {base:#x}+{len:#x} have no guest memory to go back to", self.name);
+        }
+        self.ops[OP_WRITE_BACK_BYTES] += len;
+        self.note_copied(base, len);
+        self.barrier();
+        self.barrier_wanted = false;
+        self.dispatched = false;
+        FILL_HOMES[5].fetch_add(1, Ordering::Relaxed);
+        FILL_HOMES[6].fetch_add(len, Ordering::Relaxed);
+    }
+
+    /// Ends the batch's home: copied back where guest memory is older; later bindings use guest
+    /// memory again. (Also at a wait of the queue: the title may write the range from there on.)
+    fn fill_home_end(&mut self) {
+        if self.fill_home.is_some() {
+            self.fill_home_back(None);
+            self.fill_home_gone();
+        }
+    }
+
+    /// The home is no longer bound; its buffer waits for the next one (its last user's batch comes
+    /// before the next on the same queue).
+    fn fill_home_gone(&mut self) {
+        if let Some(h) = self.fill_home.take() {
+            self.fill_home_spare = Some(h.buf);
+        }
+    }
+
     /// The home of guest [base, base+size) for a binding (see `homes`):
     /// (buffer, offset of `base`, bytes from `base` to the home's end). The
     /// copies in the home needs are recorded first. A written binding too
@@ -22188,6 +22517,11 @@ impl Exec {
         // Front end 2: the mirror, inside its span.
         if super::fe2::on() && super::fe2::in_span(base, size) {
             return self.fe2_place(base, size, written).map(|(b, o, a)| (b, o, a, None));
+        }
+        if self.fill_home.is_some() {
+            if let Some((b, o, a)) = self.fill_home_bind(base, size, written, kind) {
+                return Some((b, o, a, None));
+            }
         }
         if !super::tune::homes() && super::homes::any() {
             self.homes_evict_all();
@@ -24755,6 +25089,12 @@ impl Exec {
         // Resident shadows holding newer data of the range go back first:
         // their merge would undo the fill.
         self.flush_resident(Some(&[(base, len)]))?;
+        if guest.is_none() && self.fill_home_born(base, len, v)? {
+            return Ok(true);
+        }
+        if self.fill_home.as_ref().is_some_and(|h| base < h.base + h.len && h.base < base + len) {
+            self.fill_home_end();
+        }
         self.begin();
         if !self.recording {
             return Ok(false);
@@ -25070,7 +25410,7 @@ impl Exec {
                 if super::homes::overlaps(g.meta, n) {
                     return no(9);
                 }
-                if self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
+                if (self.fill_home.is_some() || self.resident.iter().any(|s| s.guest < g.meta + n && g.meta < s.guest + s.range)) && (self.flush_resident(Some(&[(g.meta, n)])).is_err() || self.stopped) {
                     return no(5);
                 }
                 let (hit, any) = self.cpu_write_to_come_at(g.meta, n);
@@ -25672,7 +26012,7 @@ impl Exec {
                 if r.wants_write_back() {
                     return no(9);
                 }
-                if self.resident.iter().any(|s| s.guest < r.base + r.size && r.base < s.guest + s.range) && (self.flush_resident(Some(&[(r.base, r.size)])).is_err() || self.stopped) {
+                if (self.fill_home.is_some() || self.resident.iter().any(|s| s.guest < r.base + r.size && r.base < s.guest + s.range)) && (self.flush_resident(Some(&[(r.base, r.size)])).is_err() || self.stopped) {
                     return no(10);
                 }
                 let (hit, any) = self.cpu_write_to_come_at(r.base, r.size);
@@ -26804,6 +27144,8 @@ impl Exec {
     /// at `a` (`wide`: 8 bytes), which an unfinished compute batch may have
     /// stored (it promised that value, or its shaders write the label).
     pub fn xq_label(&mut self, a: u64, wide: bool, v: u64) {
+        // (Past a wait the title may have written the range: guest memory is right again.)
+        self.fill_home_end();
         if !xq_tracking() {
             return;
         }
@@ -27810,6 +28152,12 @@ impl Exec {
 
     fn gpu_cp_store(&mut self, a: u64, bytes: u64, what: CpData, label: Option<(u64, u8)>, end_of_pipe: bool) -> bool {
         self.write_late_labels();
+        if self.fill_home.as_ref().is_some_and(|h| a < h.base + h.len && h.base < a + bytes) {
+            self.fill_home_end();
+        } else {
+            // (Whoever sees this write may read what the work before it left.)
+            self.fill_home_back(None);
+        }
         let data = match what {
             CpData::Words(w) => w,
             CpData::Fill(_) | CpData::Copy(_) | CpData::Gds(_) | CpData::Counters(_) => &[],
@@ -28243,6 +28591,7 @@ impl Exec {
     /// guest memory: the dwords their dispatches changed within the
     /// resources' own bytes (see Shadow), between barriers.
     pub(super) fn flush_resident(&mut self, only: Option<&[(u64, u64)]>) -> Result<(), String> {
+        self.fill_home_back(only);
         let hit = |r: &Shadow| only.is_none_or(|rs| rs.iter().any(|&(a, n)| a < r.guest + r.range && r.guest < a + n));
         if !self.resident.iter().any(hit) {
             return Ok(());
@@ -30006,6 +30355,14 @@ impl Exec {
                 // (What it reads is known only to the program: guest memory gets the data of every
                 // shadow still kept for the batch first. A buffer's binding does so for its range.
                 // Not where it reads the mirror alone: shadows are of memory outside it.)
+                // (A program that may write by address ends the batch's home, one that reads gets it back first.)
+                if reaches && self.fill_home.is_some() {
+                    if found.tr.writes_unbound {
+                        self.fill_home_end();
+                    } else {
+                        self.fill_home_back(None);
+                    }
+                }
                 if reaches && !found.tr.spec.pt_linear && !self.resident.is_empty() {
                     let all = !(super::tune::title_order() && self.compute_cp) || found.tr.writes_unbound;
                     let due = ordered_before(self.resident.iter().map(|r| r.ordered), self.title_orders, all);
@@ -31595,7 +31952,7 @@ impl Exec {
         if batch != self.batch_count || uses != self.cmd_uses.get() || !self.recording || self.held || initiator & (1 << 5) != 0 || groups[1] != 1 || groups[2] != 1 || groups[0] == 0 || run_groups + groups[0] > BATCH_MAX_GROUPS || (0x204..0x207).any(|x| cp.reg(Space::Sh, x) != 0) {
             return refuse(1);
         }
-        if (!self.cpw_open.is_empty() && !cpw_lazy_here()) || self.barrier_wanted || !self.resident.is_empty() || super::tune::race_checks() || verify::enabled() || profiling() || !super::fe2::on() {
+        if (!self.cpw_open.is_empty() && !cpw_lazy_here()) || self.barrier_wanted || !self.resident.is_empty() || self.fill_home.is_some() || super::tune::race_checks() || verify::enabled() || profiling() || !super::fe2::on() {
             return refuse(2);
         }
         if self.fe2_want(super::precache::epoch() as u32) > j.fe2_want {
@@ -31744,7 +32101,7 @@ impl Exec {
         if r.batch != self.batch_count || r.uses != self.cmd_uses.get() || !self.recording || self.held || initiator & (1 << 5) != 0 || groups[1] != 1 || groups[2] != 1 || groups[0] == 0 || r.groups + groups[0] > BATCH_MAX_GROUPS || !start_zero {
             return refuse(1);
         }
-        if (!self.cpw_open.is_empty() && !cpw_lazy_here()) || self.barrier_wanted || !self.resident.is_empty() || super::tune::race_checks() || verify::enabled() || profiling() || !super::fe2::on() {
+        if (!self.cpw_open.is_empty() && !cpw_lazy_here()) || self.barrier_wanted || !self.resident.is_empty() || self.fill_home.is_some() || super::tune::race_checks() || verify::enabled() || profiling() || !super::fe2::on() {
             let kind = if !self.cpw_open.is_empty() && !cpw_lazy_here() {
                 12
             } else if self.barrier_wanted {
@@ -33422,6 +33779,7 @@ impl Exec {
                 self.resident.push(Shadow { reused: false, ..*sh });
             }
         }
+        self.fill_home_wrote(&writes_here);
         // Writes of this dispatch in place (not through one of its shadows)
         // into a resident window.
         if !self.resident.is_empty() {
@@ -33722,6 +34080,7 @@ pub fn status() -> String {
         + &fill_partial_line()
         + &stencil_feed_line()
         + &relay_line()
+        + &fill_homes_line()
         + &single_clears_line()
         + &super::track::status()
         + &crate::mem::remap_status()
