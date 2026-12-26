@@ -661,6 +661,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         if digest_enabled() {
             super::replay_guest::begin();
         }
+        let (e0, em0) = (super::holes::MAPPED_EXTENT[0].load(Ordering::Relaxed), super::holes::MAPPED_EXTENT[1].load(Ordering::Relaxed));
         let (b0, f0, fb0) = (super::exec::next_seq(), super::exec::FILL_SKIPS[0].load(Ordering::Relaxed), super::exec::FILL_SKIPS[1].load(Ordering::Relaxed));
         let s0 = sample();
         for (q, bufs, _) in &frame {
@@ -668,6 +669,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         }
         let done = quiesce(Duration::from_secs(60));
         let s1 = sample();
+        let (e1, em1) = (super::holes::MAPPED_EXTENT[0].load(Ordering::Relaxed), super::holes::MAPPED_EXTENT[1].load(Ordering::Relaxed));
         let (b1, f1, fb1) = (super::exec::next_seq(), super::exec::FILL_SKIPS[0].load(Ordering::Relaxed), super::exec::FILL_SKIPS[1].load(Ordering::Relaxed));
         if digest_enabled() {
             super::replay_guest::end(i + 1, done, i + 1 == iterations);
@@ -704,7 +706,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             s1.packets - s0.packets,
             if gpu > 0 { format!("; GPU in batches {:.1} ms", gpu as f64 / 1e6) } else { String::new() },
             format!("; waits passed on CPU-written labels {}, forced {}, passed as forced before {}", s1.cpu_passed - s0.cpu_passed, s1.forced - s0.forced, s1.passed - s0.passed),
-            format!("; batches {}, zero fills left out {} ({} KiB)", b1 - b0, f1 - f0, (fb1 - fb0) >> 10),
+            format!("; batches {}, zero fills left out {} ({} KiB); mapped_extent {} (misses {})", b1 - b0, f1 - f0, (fb1 - fb0) >> 10, e1 - e0, em1 - em0),
         );
         runs.push(r);
     }
