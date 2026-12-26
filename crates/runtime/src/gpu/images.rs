@@ -3033,6 +3033,8 @@ pub struct GatedClear {
     pub clear: [u32; 2],
     /// `meta` is its CMASK.
     pub cmask: bool,
+    /// The run of a layered surface's layers it clears, how many (None: the whole image).
+    pub run: Option<u32>,
     /// The value of the fill the writes may have replaced.
     pub kept: Option<u32>,
     /// The counter of its metadata's page in the write-back's record (buffer, byte offset) and
@@ -15820,7 +15822,13 @@ impl Images {
 
     /// The HTILE blocks of depth target `key` to mark expanded now (once after each clear).
     pub fn htile_to_expand(&mut self, key: &ImageKey) -> Vec<(u64, u64)> {
-        let blocks = self.htile_cleared.take(key);
+        let mut blocks = self.htile_cleared.take(key);
+        // (Of the HTILE bound with it now: another's memory may hold anything since.)
+        if let Some(meta) = self.meta_bound(*key) {
+            let layer = meta_layer_bytes(key).unwrap_or_else(|| htile_bytes(key.width, key.height));
+            let end = meta + layer * key.layers.max(1) as u64;
+            blocks.retain(|b| b.0 >= meta && b.0 < end);
+        }
         HTILE_WAITS.store(!self.htile_cleared.0.is_empty(), std::sync::atomic::Ordering::Relaxed);
         blocks
     }
@@ -15924,7 +15932,7 @@ impl Images {
                         views.push((self.attachment_view(*k, k.format, level, layer).ok()?, (k.width >> level).max(1), (k.height >> level).max(1)));
                     }
                 }
-                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, kept, counter, before });
+                out.push(GatedClear { key: *k, views, meta: meta + skip, clear, cmask, run: (layers != 0).then_some(count), kept, counter, before });
             }
         }
         Some(out)
@@ -15938,6 +15946,11 @@ impl Images {
             // (It may hold clear codes again: marked drawn at the next draw, as after a clear.)
             if g.cmask {
                 self.cmask_cleared(g.meta);
+            } else if is_depth(g.key.format) {
+                // (A clear's code left in the HTILE a draw went over reads as a second clear at the
+                // title's own rewrite of it: `Exec::expand_htile`. Whether the gate opened isn't
+                // known here; the next draw's tiles are no clear's either way.)
+                self.htile_applied(g.key, g.meta, g.run);
             }
             self.clears_gated += 1;
             self.pending_change += 1;
