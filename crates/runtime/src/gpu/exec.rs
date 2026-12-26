@@ -13989,7 +13989,6 @@ fn journal_note_one(w: (u64, u64), who: &str) {
     }
 }
 
-/// Kinds of the CPU reads of held recording (`Exec::note_held_reads`).
 /// Held reads' values compared at their stretch's settle (`tune past_cpu_check`): [stretches
 /// compared, bytes compared, stretches with a value changed, reads not compared (over
 /// READ_SUM_MAX or unreadable)].
@@ -14047,6 +14046,7 @@ fn a_held_reads_value_changes_with_any_byte() {
     assert_eq!(read_sum(crate::mem::GUEST_BASE, READ_SUM_MAX + 1), None);
 }
 
+/// Kinds of the CPU reads of held recording (`Exec::note_held_reads`).
 pub const HELD_READ_KINDS: [&str; 7] = ["shared copy", "texture", "binding", "CP label poll", "CP read", "register pairs", "snapshot"];
 
 thread_local! {
@@ -27770,6 +27770,13 @@ impl Exec {
 
     /// The value the recording batch writes last to label `a` on the GPU
     /// (`gpu_cp_write`) and its size.
+    /// Whether the batch being recorded or a held one writes a label of its own (`past_any` 2/3's
+    /// guard, `Cp::held_wait`: a label gone over may be written by work that waits for one of
+    /// these, held until the stretch settles).
+    pub fn holds_own_writes(&self) -> bool {
+        !self.pending_promises.is_empty() || !self.held_promises.is_empty()
+    }
+
     pub fn open_promise(&self, a: u64) -> Option<(u64, u8)> {
         let find = |v: &[(u64, u64, u8)]| v.iter().rev().find(|p| p.0 == a).map(|p| (p.1, p.2));
         find(&self.pending_promises).or_else(|| find(&self.held_promises))
