@@ -9400,6 +9400,41 @@ impl Exec {
         }
     }
 
+    /// `DS_REPLAY_HASH`: copies, on the card, the buffer bindings of dispatch `index` the plan
+    /// marks read (`after` false: recorded before the dispatch) or written (true: after it) from
+    /// the buffers the bindings use into this executor's staging buffer, between barriers that
+    /// order them after all earlier work and before all later work and the host's read
+    /// (`replay_hash`).
+    fn replay_hash_copy(&mut self, p: &Prepared, bound: &Bound, index: u32, after: bool) {
+        let list: Vec<_> = bound.hash_ranges.iter().filter(|r| if after { r.4 } else { r.3 }).cloned().collect();
+        if list.is_empty() {
+            return;
+        }
+        let cmd = self.cmd();
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
+        for (res, base, len, _, _, placement, src) in list {
+            match super::replay_hash::reserve(&self.name, len) {
+                Ok(Some((sb, at))) => {
+                    hal::Cmd::raw(cmd).copy_buffer(src.buffer, sb, &[hal::BufferCopy { src_offset: src.offset, dst_offset: at, size: len }]);
+                    super::replay_hash::note(
+                        &self.name,
+                        super::replay_hash::Pending {
+                            at,
+                            len,
+                            key: super::replay_hash::Key { queue: self.name.clone(), index },
+                            what: super::replay_hash::Range { res, base, len, after, placement: format!("{placement:?}"), cs: p.addr, code: p.code_hash },
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => crate::warn!("replay hash: no staging buffer: {e}"),
+            }
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
+    }
+
     /// `DS_SNAP`: one snapshot of the window's first 64 KiB, named by `what`.
     pub(super) fn snap(&mut self, what: &str) {
         let Some((s, _, _)) = snap_spec() else { return };
@@ -9951,6 +9986,9 @@ struct Bound {
     /// The stage's SGPR data offset as pushed (`Spec::sgpr_pc`): (byte
     /// offset in the push constants, dword offset in the ring).
     sgpr_base: Option<(u32, u32)>,
+    /// `DS_REPLAY_HASH` while a replay iteration runs: each buffer binding as (resource, guest
+    /// base, bytes, read, written, placement, the bound buffer's range of those bytes).
+    hash_ranges: Vec<(u32, u64, u64, bool, bool, Placement, hal::BufferRange)>,
     /// The binding of its SGPR data when that is a uniform buffer
     /// (`BindingKind::SgprUniform`); its other buffers are storage buffers.
     ubo: Option<u32>,
@@ -30901,6 +30939,17 @@ impl Exec {
                                 crate::info!("place: {:?} shader {:#x} resource {i} {base:#x}+{size:#x} ({what}){}: {placement:?}", p.stage, p.addr, if found.tr.plan.resources[i].written { " written" } else { "" });
                             }
                         }
+                        if super::replay_hash::active() {
+                            let pr = &found.tr.plan.resources[i];
+                            if matches!(*res_i, Resolved::Global(_, None)) {
+                                super::replay_hash::by_address(p.addr, p.code_hash);
+                            } else if info.buffer != fx.dummy && info.buffer != hal::Buffer::default() && bound_size > 0 && (pr.read || pr.written) {
+                                let len = bound_size.min(info.range.saturating_sub(bias)).min(super::replay_hash::RANGE_MAX) & !3;
+                                if len > 0 {
+                                    bound.hash_ranges.push((i as u32, base, len, pr.read, pr.written, placement, hal::BufferRange { buffer: info.buffer, offset: info.offset + bias, range: len }));
+                                }
+                            }
+                        }
                         // `Spec::hw_bounds`: loads past the binding's range read 0 on
                         // the device. An empty or unmapped resource binds a null
                         // descriptor (the dummy buffer may hold data); a buffer whose
@@ -32435,6 +32484,12 @@ impl Exec {
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::tune::prep_memo();
         let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
+        let hash_here = super::replay_hash::active() && !self.deferred && !self.par_worker && !self.held;
+        if hash_here && super::replay_hash::needs_flush(&self.name) {
+            self.submit_for("replay-hash");
+            self.wait_own();
+            super::replay_hash::drain(&self.name);
+        }
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,
@@ -33077,6 +33132,25 @@ impl Exec {
         let qp = self.slots[self.cur].queries;
         let ti = self.batch_shaders.len() as u32;
         let batched = p.tr.out.batched;
+        if super::replay_hash::access_on() {
+            let mut reads = bound.reads.clone();
+            if let Some(ia) = indirect {
+                reads.push((ia, 12));
+            }
+            super::replay_hash::access_command(&self.name, format!("cs {:#x}", p.addr), reads, writes_here.clone());
+        }
+        let hash_index = if super::replay_hash::active() {
+            if hash_here && !batched {
+                let k = super::replay_hash::next_index(&self.name);
+                self.replay_hash_copy(&p, &bound, k, false);
+                Some(k)
+            } else {
+                super::replay_hash::skipped();
+                None
+            }
+        } else {
+            None
+        };
         let stamped = !batched && stamp_worth(indirect.map_or(Some(groups[0] as u64 * groups[1] as u64 * groups[2] as u64), |_| None), 256);
         // Counted as a use only when stamps are recorded (an open batched
         // dispatch takes more commands while nothing was recorded since).
@@ -33613,6 +33687,9 @@ impl Exec {
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
             self.tap_args(p.addr, buf, off);
+        }
+        if let Some(k) = hash_index {
+            self.replay_hash_copy(&p, &bound, k, true);
         }
         self.snap_program(&p);
         if snap_spec().is_some() && p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if Self::snap_hits(v.base, v.extent().max(1), false))) {
