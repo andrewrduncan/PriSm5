@@ -9,6 +9,12 @@
 //! calls: the driver itself keeps such views at hand while it records. Null descriptors are allowed (`nullDescriptor`): only
 //! counted.
 //!
+//! Counted by binding, no fault by themselves (a program may not read them): null descriptors, and
+//! bindings of a bound set nobody wrote since the set was given out.
+//!
+//! `DS_NAMES_CHECK=2`: the first submission that names something gone is not made; the program ends
+//! there, before the card reads anything of it.
+//!
 //! What it does not see: memory freed under a live object, and addresses handed to programs as
 //! numbers.
 
@@ -49,6 +55,9 @@ struct Set {
     pool: u64,
     names: HashMap<(u32, u32), Name>,
     writes: u64,
+    /// Its layout's bindings with their counts, and which elements were written, whatever with.
+    bindings: Vec<(u32, u32)>,
+    written: std::collections::HashSet<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -62,6 +71,11 @@ struct State {
     pools: HashMap<u64, Vec<u64>>,
     /// Command buffers freed since from a pool, and given out again by another (`SPARED`).
     former: HashMap<u64, Vec<u64>>,
+    /// Each set layout's bindings: (binding, count), without those whose samplers it holds itself.
+    layouts: HashMap<u64, Vec<(u32, u32)>>,
+    /// Null descriptors by (pushed, binding), and bindings never written in a submitted set.
+    nulls: HashMap<(bool, u32), u64>,
+    unwritten: HashMap<u32, u64>,
     /// Named though not there (reported by `with`, outside the lock).
     late: Vec<(Name, &'static str)>,
 }
@@ -116,6 +130,21 @@ impl State {
             Some(n) => s.names.insert(at, n),
             None => s.names.remove(&at),
         };
+        if raw == 0 {
+            NULLS.fetch_add(1, Ordering::Relaxed);
+            *self.nulls.entry((false, at.0)).or_default() += 1;
+        }
+    }
+
+    /// Element `at` of a set is written, of whatever type.
+    fn wrote(&mut self, set: u64, at: (u32, u32)) {
+        self.sets.entry(set).or_default().written.insert(at);
+    }
+
+    /// The bindings of `cb`'s sets with an element nobody wrote.
+    fn never_written(&self, cb: u64) -> Vec<u32> {
+        let sets = self.cbs.get(&cb).into_iter().flat_map(|r| r.sets.keys()).filter_map(|s| self.sets.get(s));
+        sets.flat_map(|s| s.bindings.iter().filter(|(b, n)| (0..*n).any(|i| !s.written.contains(&(*b, i)))).map(|(b, _)| *b)).collect()
     }
 
     fn bind_set(&mut self, cb: u64, set: u64) {
@@ -193,6 +222,8 @@ impl State {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static NEXT: OnceLock<ash::Device> = OnceLock::new();
+/// `DS_NAMES_CHECK=2`.
+static ENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NULLS: AtomicU64 = AtomicU64::new(0);
 /// Recorded command buffers, not submitted yet, that a reset of the pool they once came from left
 /// alone: each would have been reported as reset had they still counted as that pool's.
@@ -210,11 +241,19 @@ pub fn found() -> u64 {
 
 /// The status line ("": off).
 pub fn status() -> String {
-    if STATE.get().is_none() {
-        return String::new();
-    }
+    let Some(s) = STATE.get() else { return String::new() };
     let c = CHECKED.each_ref().map(|c| c.load(Ordering::Relaxed));
-    format!("    names check (`DS_NAMES_CHECK`): {} command buffers checked at their submission, {} named something gone; {} objects destroyed while named by one not submitted yet, or named once gone; {} null descriptors named; {} waiting command buffers left alone by the reset of a pool they were freed from\n", c[0], c[1], EARLY.load(Ordering::Relaxed), NULLS.load(Ordering::Relaxed), SPARED.load(Ordering::Relaxed))
+    let by_binding = {
+        let s = s.lock();
+        let most = |mut v: Vec<(u64, String)>| {
+            v.sort_unstable_by(|a, b| b.cmp(a));
+            v.iter().take(8).map(|(n, b)| format!("{b}: {n}")).collect::<Vec<_>>().join(", ")
+        };
+        let nulls = most(s.nulls.iter().map(|((pushed, b), n)| (*n, format!("{}{b}", if *pushed { "pushed " } else { "" }))).collect());
+        let unwritten = most(s.unwritten.iter().map(|(b, n)| (*n, b.to_string())).collect());
+        format!("    names check, by binding: null descriptors [{nulls}]; never written in a submitted set [{unwritten}]\n")
+    };
+    by_binding + &format!("    names check (`DS_NAMES_CHECK`): {} command buffers checked at their submission, {} named something gone; {} objects destroyed while named by one not submitted yet, or named once gone; {} null descriptors named; {} waiting command buffers left alone by the reset of a pool they were freed from\n", c[0], c[1], EARLY.load(Ordering::Relaxed), NULLS.load(Ordering::Relaxed), SPARED.load(Ordering::Relaxed))
 }
 
 fn with(f: impl FnOnce(&mut State)) {
@@ -244,7 +283,14 @@ fn next() -> &'static ash::Device {
 /// Notes descriptors pushed into `cb` (`Ctx::push_descriptors`: an extension's function).
 pub fn pushed(cb: vk::CommandBuffer, writes: &[vk::WriteDescriptorSet<'_>]) {
     if STATE.get().is_some() {
-        with(|s| each_named(writes, |_, _, kind, raw| s.note(cb.as_raw(), kind, raw, "a pushed descriptor")));
+        with(|s| {
+            each_named(writes, |w, _, kind, raw| {
+                if raw == 0 {
+                    *s.nulls.entry((true, w.dst_binding)).or_default() += 1;
+                }
+                s.note(cb.as_raw(), kind, raw, "a pushed descriptor")
+            })
+        });
     }
 }
 
@@ -269,10 +315,11 @@ fn each_named(writes: &[vk::WriteDescriptorSet<'_>], mut f: impl FnMut(&vk::Writ
 
 /// `device` with the functions noted here, everything else as it is (off: `device`).
 pub fn install(device: ash::Device) -> ash::Device {
-    if !std::env::var("DS_NAMES_CHECK").is_ok_and(|v| v.trim() == "1") {
+    if !std::env::var("DS_NAMES_CHECK").is_ok_and(|v| matches!(v.trim(), "1" | "2")) {
         return device;
     }
     let _ = NEXT.set(device.clone());
+    ENDS.store(std::env::var("DS_NAMES_CHECK").is_ok_and(|v| v.trim() == "2"), Ordering::Relaxed);
     let _ = STATE.set(Mutex::new(State::default()));
     let (mut f0, mut f3) = (device.fp_v1_0().clone(), device.fp_v1_3().clone());
     f0.create_buffer = create_buffer;
@@ -283,6 +330,7 @@ pub fn install(device: ash::Device) -> ash::Device {
     f0.destroy_image_view = destroy_image_view;
     f0.create_sampler = create_sampler;
     f0.destroy_sampler = destroy_sampler;
+    f0.create_descriptor_set_layout = create_descriptor_set_layout;
     f0.allocate_descriptor_sets = allocate_descriptor_sets;
     f0.reset_descriptor_pool = reset_descriptor_pool;
     f0.update_descriptor_sets = update_descriptor_sets;
@@ -329,12 +377,26 @@ object!(create_image, destroy_image, ImageCreateInfo, Image, Kind::Image, |_| No
 object!(create_image_view, destroy_image_view, ImageViewCreateInfo, ImageView, Kind::View, |i| Some(i.image.as_raw()));
 object!(create_sampler, destroy_sampler, SamplerCreateInfo, Sampler, Kind::Sampler, |_| None);
 
+// (A layout's handle given out again replaces what was known of the old one.)
+unsafe extern "system" fn create_descriptor_set_layout(d: vk::Device, i: *const vk::DescriptorSetLayoutCreateInfo<'_>, a: Alloc<'_>, out: *mut vk::DescriptorSetLayout) -> vk::Result {
+    let r = unsafe { (next().fp_v1_0().create_descriptor_set_layout)(d, i, a, out) };
+    if r == vk::Result::SUCCESS {
+        with(|s| unsafe {
+            let all = (0..(*i).binding_count as usize).map(|k| &*(*i).p_bindings.add(k));
+            let bindings = all.filter(|b| b.p_immutable_samplers.is_null()).map(|b| (b.binding, b.descriptor_count)).collect();
+            s.layouts.insert((*out).as_raw(), bindings);
+        });
+    }
+    r
+}
+
 unsafe extern "system" fn allocate_descriptor_sets(d: vk::Device, i: *const vk::DescriptorSetAllocateInfo<'_>, out: *mut vk::DescriptorSet) -> vk::Result {
     let r = unsafe { (next().fp_v1_0().allocate_descriptor_sets)(d, i, out) };
     if r == vk::Result::SUCCESS {
         with(|s| unsafe {
             for k in 0..(*i).descriptor_set_count as usize {
-                s.sets.insert((*out.add(k)).as_raw(), Set { pool: (*i).descriptor_pool.as_raw(), ..Default::default() });
+                let bindings = s.layouts.get(&(*(*i).p_set_layouts.add(k)).as_raw()).cloned().unwrap_or_default();
+                s.sets.insert((*out.add(k)).as_raw(), Set { pool: (*i).descriptor_pool.as_raw(), bindings, ..Default::default() });
             }
         });
     }
@@ -349,7 +411,20 @@ unsafe extern "system" fn reset_descriptor_pool(d: vk::Device, p: vk::Descriptor
 unsafe extern "system" fn update_descriptor_sets(d: vk::Device, n: u32, w: *const vk::WriteDescriptorSet<'_>, cn: u32, c: *const vk::CopyDescriptorSet<'_>) {
     if n > 0 {
         let list = unsafe { std::slice::from_raw_parts(w, n as usize) };
-        with(|s| each_named(list, |w, i, kind, raw| s.write_set(w.dst_set.as_raw(), (w.dst_binding, w.dst_array_element + i), kind, raw)));
+        with(|s| {
+            for w in list {
+                (0..w.descriptor_count).for_each(|i| s.wrote(w.dst_set.as_raw(), (w.dst_binding, w.dst_array_element + i)));
+            }
+            each_named(list, |w, i, kind, raw| s.write_set(w.dst_set.as_raw(), (w.dst_binding, w.dst_array_element + i), kind, raw))
+        });
+    }
+    if cn > 0 {
+        let list = unsafe { std::slice::from_raw_parts(c, cn as usize) };
+        with(|s| {
+            for c in list {
+                (0..c.descriptor_count).for_each(|i| s.wrote(c.dst_set.as_raw(), (c.dst_binding, c.dst_array_element + i)));
+            }
+        });
     }
     unsafe { (next().fp_v1_0().update_descriptor_sets)(d, n, w, cn, c) }
 }
@@ -429,6 +504,9 @@ unsafe extern "system" fn queue_submit2(q: vk::Queue, n: u32, infos: *const vk::
             for c in 0..i.command_buffer_info_count as usize {
                 let cb = (*i.p_command_buffer_infos.add(c)).command_buffer.as_raw();
                 let w = s.check(cb);
+                for b in s.never_written(cb) {
+                    *s.unwritten.entry(b).or_default() += 1;
+                }
                 if let Some(r) = s.cbs.get_mut(&cb) {
                     r.submitted = true;
                 }
@@ -451,6 +529,10 @@ unsafe extern "system" fn queue_submit2(q: vk::Queue, n: u32, infos: *const vk::
         if new {
             crate::error!("names check: command buffer {cb:#x} is submitted and names what is gone ({} in all): {}", w.len(), w.iter().take(6).cloned().collect::<Vec<_>>().join("; "));
         }
+        if ENDS.load(Ordering::Relaxed) {
+            crate::error!("names check: that submission is not made, the program ends here (DS_NAMES_CHECK=2)");
+            crate::fatal_exit(1, "names check: a command buffer names something gone (DS_NAMES_CHECK=2)");
+        }
     }
     unsafe { (next().fp_v1_3().queue_submit2)(q, n, infos, fence) }
 }
@@ -458,6 +540,22 @@ unsafe extern "system" fn queue_submit2(q: vk::Queue, n: u32, infos: *const vk::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bound set's binding nobody wrote is counted, no fault; a null one was written.
+    #[test]
+    fn a_binding_never_written_is_told_from_a_null_one() {
+        let mut s = State::default();
+        s.sets.insert(5, Set { pool: 1, bindings: vec![(0, 1), (1, 2), (2, 1)], ..Default::default() });
+        s.wrote(5, (0, 0));
+        s.write_set(5, (0, 0), Kind::View, 0);
+        s.wrote(5, (1, 1));
+        s.begin(9);
+        s.bind_set(9, 5);
+        s.cbs.get_mut(&9).unwrap().ended = true;
+        assert_eq!(s.never_written(9), vec![1, 2]);
+        assert_eq!(s.nulls.get(&(false, 0)), Some(&1));
+        assert!(s.check(9).is_empty());
+    }
 
     /// What a waiting command buffer names, gone in each way before it is submitted, is found; what is
     /// still there, or gone after a new recording, is not.
