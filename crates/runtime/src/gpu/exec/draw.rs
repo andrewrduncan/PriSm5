@@ -2945,6 +2945,19 @@ impl Exec {
     /// Executes a draw with the graphics state of `cp`; returns what
     /// happened (frame captures).
     pub fn draw(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
+        // (`DS_SNAP`: the window before and after an indexed draw whose indices lie in it.)
+        let snap = args.index.filter(|&(a, size)| Self::snap_hits(a, args.count as u64 * size as u64)).map(|(a, _)| format!("draw-i{a:x}-n{}", args.count));
+        if let Some(w) = &snap {
+            self.snap(&format!("before-{w}"));
+        }
+        let r = self.draw_inner(cp, args);
+        if let Some(w) = &snap {
+            self.snap(&format!("after-{w}"));
+        }
+        r
+    }
+
+    fn draw_inner(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         if super::ballast_progs().is_empty() {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());

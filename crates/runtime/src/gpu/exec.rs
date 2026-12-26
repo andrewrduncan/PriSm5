@@ -9262,6 +9262,104 @@ impl Exec {
     }
 }
 
+/// `DS_SNAP=<hex address>:<hex window>:<flip>` (diagnosis): in that one flip, the first 64 KiB
+/// at the address as the GPU holds them (front end 2's mirror where it holds the range, else the
+/// imported guest memory) copied after every dispatch that binds a buffer overlapping
+/// [address, address + window) and before and after every indexed draw whose indices lie there;
+/// written 4 flips later as `snap-<order>-<queue>-b<batch>-<what>.bin` in the run directory,
+/// with a log line per snapshot.
+fn snap_spec() -> Option<(u64, u64, u64)> {
+    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let v = std::env::var("DS_SNAP").ok()?;
+        let mut it = v.split(':');
+        let hex = |x: Option<&str>| x.and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
+        Some((hex(it.next())?, hex(it.next())?, it.next()?.trim().parse().ok()?))
+    })
+}
+
+/// `DS_SNAP`: the host buffer of 64 KiB slots, the snapshots not written yet (slot, name).
+struct SnapTap {
+    buf: hal::Buffer,
+    ptr: *mut u8,
+    next: u64,
+    pending: Vec<(u64, String)>,
+}
+unsafe impl Send for SnapTap {}
+static SNAP_TAP: Mutex<Option<SnapTap>> = Mutex::new(None);
+const SNAP_SLOT: u64 = 64 << 10;
+const SNAP_SLOTS: u64 = 512;
+
+/// The flip being recorded (as `csdump` names it).
+fn snap_flip() -> u64 {
+    crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1
+}
+
+impl Exec {
+    /// `DS_SNAP`: whether [a, a + n) overlaps the window in the snapshot flip.
+    pub(super) fn snap_hits(a: u64, n: u64) -> bool {
+        snap_spec().is_some_and(|(s, w, f)| snap_flip() == f && a < s + w && s < a.saturating_add(n))
+    }
+
+    /// `DS_SNAP`: records the copy of the window's first 64 KiB, named by `what`.
+    pub(super) fn snap(&mut self, what: &str) {
+        let Some((s, _, _)) = snap_spec() else { return };
+        self.begin();
+        if !self.recording {
+            return;
+        }
+        let mirror = super::fe2::in_span(s, SNAP_SLOT) && super::resident::backed_now(s, SNAP_SLOT);
+        let src = if mirror { super::resident::mirror_buffer().map(|(b, _)| (b, super::resident::mirror_at(s))) } else { span(s, SNAP_SLOT).map(|(b, st, _)| (b, st)) };
+        let Some((sb, so)) = src else {
+            crate::warn!("snap: {s:#x} has no GPU buffer ({what})");
+            return;
+        };
+        let mut g = SNAP_TAP.lock();
+        if g.is_none() {
+            match hal::host_buffer(SNAP_SLOT * SNAP_SLOTS, hal::BufUsage::TRANSFER_DST) {
+                Ok((b, _mem, ptr)) => *g = Some(SnapTap { buf: b, ptr, next: 0, pending: Vec::new() }),
+                Err(e) => {
+                    crate::warn!("snap: no host buffer ({e})");
+                    return;
+                }
+            }
+        }
+        let t = g.as_mut().unwrap();
+        if t.next >= SNAP_SLOTS {
+            return;
+        }
+        let slot = t.next;
+        t.next += 1;
+        self.end_rendering();
+        let cmd = self.cmd();
+        self.barrier();
+        hal::Cmd::raw(cmd).copy_buffer(sb, t.buf, &[hal::BufferCopy { src_offset: so, dst_offset: slot * SNAP_SLOT, size: SNAP_SLOT }]);
+        self.barrier();
+        let name = format!("snap-{slot:03}-{}-b{}-{what}.bin", self.name, self.batch_count);
+        crate::info!("snap: {name} ({}, flip {})", if mirror { "mirror" } else { "guest import" }, snap_flip());
+        t.pending.push((slot, name));
+    }
+}
+
+/// `DS_SNAP`: writes the snapshots once 4 flips passed the snapshot flip.
+pub(super) fn snap_flush() {
+    let Some((_, _, f)) = snap_spec() else { return };
+    if snap_flip() < f + 4 {
+        return;
+    }
+    let mut g = SNAP_TAP.lock();
+    let Some(t) = g.as_mut() else { return };
+    if t.pending.is_empty() {
+        return;
+    }
+    let Some(dir) = crate::run_dir() else { return };
+    for (slot, name) in std::mem::take(&mut t.pending) {
+        let b = unsafe { std::slice::from_raw_parts(t.ptr.add((slot * SNAP_SLOT) as usize), SNAP_SLOT as usize) };
+        let _ = std::fs::write(dir.join(&name), b);
+    }
+    crate::info!("snap: written");
+}
+
 /// `DS_TAP_ARGS` (diagnosis): a host buffer of 16-byte slots the indirect dispatches' arguments are
 /// copied into, and the copies not logged yet (slot, program, flip).
 struct ArgsTap {
@@ -33392,6 +33490,11 @@ impl Exec {
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
             self.tap_args(p.addr, buf, off);
+        }
+        snap_flush();
+        if snap_spec().is_some() && p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if Self::snap_hits(v.base, v.extent().max(1)))) {
+            let kind = p.resources.first().and_then(|r| match r { Resolved::Buffer(v) if super::cp::guest_readable(v.base, 8) => Some(unsafe { std::ptr::read_unaligned((v.base + 4) as *const u32) }), _ => None });
+            self.snap(&format!("after-cs-{:x}-r0w1-{}", p.addr, kind.map_or("x".to_string(), |k| k.to_string())));
         }
         if cs_dump_sync() && cs_dump_wanted(p.addr) {
             if self.deferred || self.par_worker || self.held {
