@@ -259,6 +259,13 @@ impl Voice {
         if self.play_pending { 1 } else { self.play as u32 }
     }
 
+    /// Every port's volume heard forgotten (a new sound: its first grain is at the volume set).
+    pub fn forget_heard(&mut self) {
+        for p in self.ports.iter_mut() {
+            p.heard = f32::NAN;
+        }
+    }
+
     /// Events: 1 play, 2 stop, 4 and 8 kill, 16 pause, 32 resume. False for another id.
     pub fn event(&mut self, id: u32) -> bool {
         match id {
@@ -268,6 +275,8 @@ impl Voice {
             1 => {
                 if matches!(self.play, Play::Empty | Play::Stopped) {
                     self.play = Play::Playing;
+                    // A new sound: its ports' volumes are not ramped in from the last one's.
+                    self.forget_heard();
                 }
                 self.play_pending = true;
                 self.phase = 0.0;
@@ -296,6 +305,7 @@ impl Voice {
 
     /// A sampler's setup: its format; the blocks and the position start over.
     pub fn setup(&mut self, f: Format) {
+        self.forget_heard();
         // The title's numbers unchecked would make the read-ahead giant: 1 Hz..768 kHz, 1..8 channels.
         let f = Format { rate: f.rate.clamp(1, 768_000), channels: f.channels.clamp(1, 8), ..f };
         self.format = f;
@@ -780,11 +790,13 @@ impl Mixer {
         let mut heard: Vec<(u64, usize, f32)> = Vec::new();
         for &(s, k) in r.sends.get(&h).map(|x| x.as_slice()).unwrap_or(&[]) {
             let Some(src) = self.voices.get(&s) else { continue };
-            if !src.rendered || src.out.is_empty() {
-                continue;
-            }
             let port = src.ports[k];
             if port.dest != Some(h) {
+                continue;
+            }
+            if !src.rendered || src.out.is_empty() {
+                // Silent: a change meanwhile is heard as set when its sound comes.
+                heard.push((s, k, port.volume));
                 continue;
             }
             if port.input != 0 {
@@ -1092,6 +1104,32 @@ mod tests {
         };
         assert_eq!(run(true), [0.5, 0.5, 0.5, 0.5, 0.375, 0.25, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(run(false), [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// The volume heard is forgotten when a voice starts a new sound (a PLAY that starts it, a
+    /// setup), and while its source is silent it follows the volume set.
+    #[test]
+    fn a_new_sound_ramps_from_nothing_and_silence_follows_the_volume() {
+        let mut v = Voice::new(Kind::Sampler);
+        v.ports[0].heard = 0.3;
+        assert!(v.event(1));
+        assert!(v.ports[0].heard.is_nan(), "PLAY starting the voice");
+        v.ports[0].heard = 0.3;
+        assert!(v.event(1));
+        assert_eq!(v.ports[0].heard, 0.3, "a PLAY while it plays starts nothing new");
+        v.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+        assert!(v.ports[0].heard.is_nan(), "setup");
+        let mut m = Mixer::new(48_000);
+        v.ports[0] = Port { dest: Some(3), volume: 0.5, heard: 1.0, ..Port::default() };
+        let mut ma = Voice::new(Kind::Mastering);
+        ma.channels = 1;
+        ma.event(1);
+        m.voices.insert(1, v);
+        m.voices.insert(3, ma);
+        let mut out = [0.0f32; 4];
+        let b = [Buffer { at: out.as_mut_ptr() as usize, size: 16, ty: 0x18, channels: 1 }];
+        unsafe { m.render(4, &b) };
+        assert_eq!(m.voices[&1].ports[0].heard, 0.5, "a silent source's port follows its volume");
     }
 
     /// Repeats play a block again; a type not decoded here still takes its frames (silence).

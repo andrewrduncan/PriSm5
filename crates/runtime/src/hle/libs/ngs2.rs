@@ -99,7 +99,7 @@ unsafe fn call_user_fx(handler: u64, ctx: *mut super::ngs2_mix::UserFxContext) -
     unsafe { crate::hle::support::call_guest(handler, &[ctx as u64]) as i32 }
 }
 
-/// UserFx params taken (logged for the first ones: which submixer, which handler).
+/// UserFx settings made (a new handler or data; logged for the first ones: which submixer, which handler).
 static USER_FX_SET: AtomicU64 = AtomicU64::new(0);
 
 /// Grains rendered, the time they took (ns), and the longest one.
@@ -234,8 +234,13 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
             0x0000_0003 if u(0) < ports => v.ports[u(0) as usize].matrix = u(1) as i32,
             0x0000_0004 => {}
             0x0000_0005 if u(0) < ports => {
-                let d = q(1);
-                v.ports[u(0) as usize].dest = (d != 0).then_some(d);
+                let d = (q(1) != 0).then_some(q(1));
+                let port = &mut v.ports[u(0) as usize];
+                if port.dest != d {
+                    // Another destination: no ramp from the volume heard at the last one.
+                    port.heard = f32::NAN;
+                }
+                port.dest = d;
                 v.ports[u(0) as usize].input = u(1);
             }
             0x0000_0006 => {
@@ -267,10 +272,14 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
             0x3000_0005 if v.kind == Kind::Mastering => v.output_id = u(0),
             0x2000_0004 if v.kind == Kind::Submixer => {
                 let (handler, data) = (q(0), [q(1), q(2), q(3)]);
-                let serial = super::ngs2_mix::USER_FX_SERIAL.fetch_add(1, Ordering::Relaxed);
-                v.user_fx = (handler != 0).then_some(super::ngs2_mix::UserFx { handler, data, first: true, serial });
-                if USER_FX_SET.fetch_add(1, Ordering::Relaxed) < 16 {
-                    crate::info!("ngs2: submixer {:#x}: UserFx handler {handler:#x}, data {:#x} {:#x} {:#x}", v.handle, data[0], data[1], data[2]);
+                // The same handler and data set again (a title may set them every frame) stay the
+                // same setting: not first again, and a call under way keeps its result.
+                if !v.user_fx.is_some_and(|f| f.handler == handler && f.data == data) {
+                    let serial = super::ngs2_mix::USER_FX_SERIAL.fetch_add(1, Ordering::Relaxed);
+                    v.user_fx = (handler != 0).then_some(super::ngs2_mix::UserFx { handler, data, first: true, serial });
+                    if USER_FX_SET.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::info!("ngs2: submixer {:#x}: UserFx handler {handler:#x}, data {:#x} {:#x} {:#x}", v.handle, data[0], data[1], data[2]);
+                    }
                 }
             }
             _ => return false,
@@ -786,6 +795,31 @@ mod tests {
             assert_eq!(DATA.load(Ordering::Relaxed), 0x1234_0000_5678 ^ 2 << 56, "user data 0 and two channels");
             assert!(b.iter().all(|&x| x == 0.0), "a silent bus stays silent");
             assert_eq!(sceNgs2SystemDestroy(sys, std::ptr::null_mut()), 0);
+        }
+    }
+
+    /// The same UserFx set again is the same setting (not first again, its number kept); other
+    /// data make a new one. A port's new destination forgets the volume heard.
+    #[test]
+    fn a_user_fx_set_again_stays_and_a_new_destination_forgets_the_volume() {
+        let mut v = super::super::ngs2_mix::Voice::new(Kind::Submixer);
+        let fx = |d: u32| param(0x2000_0004, &[1, 0, d, 0, 0, 0, 0, 0], true);
+        unsafe {
+            assert!(apply_param(&mut v, 0x2000_0004, fx(7).as_ptr(), 40));
+            let first = v.user_fx.unwrap();
+            assert!(first.first);
+            v.user_fx.as_mut().unwrap().first = false;
+            assert!(apply_param(&mut v, 0x2000_0004, fx(7).as_ptr(), 40));
+            assert_eq!(v.user_fx.map(|f| (f.first, f.serial)), Some((false, first.serial)), "the same setting");
+            assert!(apply_param(&mut v, 0x2000_0004, fx(8).as_ptr(), 40));
+            assert!(v.user_fx.is_some_and(|f| f.first && f.serial != first.serial), "other data: a new setting");
+            v.ports[0].heard = 0.4;
+            v.ports[0].dest = Some(5);
+            let to = |d: u32| param(0x0000_0005, &[0, 0, d, 0], true);
+            assert!(apply_param(&mut v, 0x0000_0005, to(5).as_ptr(), 24));
+            assert_eq!(v.ports[0].heard, 0.4, "the same destination keeps it");
+            assert!(apply_param(&mut v, 0x0000_0005, to(6).as_ptr(), 24));
+            assert!(v.ports[0].heard.is_nan(), "another destination forgets it");
         }
     }
 
