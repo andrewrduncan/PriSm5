@@ -85,6 +85,16 @@ static GRAIN_NS: AtomicU64 = AtomicU64::new(0);
 static GRAIN_MAX_NS: AtomicU64 = AtomicU64::new(0);
 /// Voices playing at the last render: samplers, submixers, mastering (a mixer voice renders only
 /// after a PLAY, as in the library; without one its sources are not heard).
+static PITCHED_UP: AtomicU64 = AtomicU64::new(0);
+static LARGEST_STEP: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NGS2_MIX=0`: no mixing, every render buffer silent (as before the mixer): the other side
+/// of a speed pair.
+fn mixing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NGS2_MIX").as_deref() != Ok("0"))
+}
+
 static PLAYING: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The status line: grains, the mean and longest time a grain took, voices playing.
@@ -94,14 +104,17 @@ pub fn status() -> String {
         return String::new();
     }
     format!(
-        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; playing at the last: {} sampler, {} submixer, {} mastering voice(s); {} block read(s) not mapped\n",
+        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; playing at the last: {} sampler, {} submixer, {} mastering voice(s), {} sampler(s) pitched up (largest step {:.3}); {} block read(s) not mapped{}\n",
         n,
         GRAIN_NS.load(Ordering::Relaxed) as f64 / n as f64 / 1e6,
         GRAIN_MAX_NS.load(Ordering::Relaxed) as f64 / 1e6,
         PLAYING[0].load(Ordering::Relaxed),
         PLAYING[1].load(Ordering::Relaxed),
         PLAYING[2].load(Ordering::Relaxed),
-        super::ngs2_mix::UNREADABLE.load(Ordering::Relaxed)
+        PITCHED_UP.load(Ordering::Relaxed),
+        f32::from_bits(LARGEST_STEP.load(Ordering::Relaxed) as u32),
+        super::ngs2_mix::UNREADABLE.load(Ordering::Relaxed),
+        if mixing() { "" } else { " (DS_NGS2_MIX=0: not mixed, silent)" }
     )
 }
 
@@ -379,6 +392,8 @@ sysv! {
             let w = option.add(8 + 64 + 32 + 4) as *const u32;
             (w.add(1).read_unaligned().clamp(64, 1024) as usize, w.add(2).read_unaligned().clamp(8_000, 192_000))
         };
+        // The resampler's kernel is made here, not in a grain.
+        super::ngs2_mix::kernel();
         let mut mx = Mixer::new(rate);
         mx.readable = guest_readable;
         MIX.lock().systems.insert(*out, (mx, grain));
@@ -587,7 +602,15 @@ sysv! {
         let mut m = MIX.lock();
         let Some((mx, grain)) = m.systems.get_mut(&system) else { return ERR_INVALID_SYSTEM_HANDLE };
         let grain = *grain;
-        mx.render(grain, &buffers);
+        if mixing() {
+            mx.render(grain, &buffers);
+        } else {
+            for b in &buffers {
+                if b.at != 0 { std::ptr::write_bytes(b.at as *mut u8, 0, b.size); }
+            }
+        }
+        PITCHED_UP.store(mx.pitched_up as u64, Ordering::Relaxed);
+        LARGEST_STEP.store(mx.largest_step.to_bits() as u64, Ordering::Relaxed);
         for (k, kind) in [Kind::Sampler, Kind::Submixer, Kind::Mastering].into_iter().enumerate() {
             PLAYING[k].store(mx.voices.values().filter(|v| v.kind == kind && v.play == Play::Playing).count() as u64, Ordering::Relaxed);
         }
