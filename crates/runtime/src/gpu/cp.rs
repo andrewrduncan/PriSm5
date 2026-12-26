@@ -11302,7 +11302,9 @@ mod tests {
         assert!(writer_gone_past(&q(x50), false) && writer_gone_past(&q(x50), true));
         assert!(!writer_gone_past("gpu-gfx-par3", true) && !writer_gone_past("cpu", true));
         // Why not, by writer (no executor in a test: the first condition past the writer's).
-        let gfx = Cp::new("gpu-gfx", false);
+        // (At the title's own command buffer, depth 1, as a wait gone past is.)
+        let mut gfx = Cp::new("gpu-gfx", false);
+        gfx.depth = 1;
         assert_eq!(gfx.past_wait_not(own), Some(("gpu-gfx".to_string(), "not a compute queue's label")));
         let relayed_why = gfx.past_wait_not(relayed).unwrap();
         assert_eq!(relayed_why.0, "gpu-acb0x30");
