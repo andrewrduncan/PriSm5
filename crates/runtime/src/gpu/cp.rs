@@ -4236,6 +4236,10 @@ impl Cp {
             // one of queue 0x50's workers, 2026-11-01 night).
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to.0)));
+                // (`tune draw_ahead`: the chunk's draws from this one queued first.)
+                if !matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::tune::draw_ahead() {
+                    self.draw_ahead_scan(f.base, cur, to.0);
+                }
             }
             let node = ir::decode(cur, h, n, &p);
             self.multi_to = if cur == to.0 { to.1 } else { u32::MAX };
@@ -6719,16 +6723,7 @@ impl Cp {
         let (cmds, why, ns) = self.scan_commands(&f, from, end, Some(written), true);
         let found = cmds.len();
         super::compile::note_scan_end(true, why, found);
-        let draws: Vec<_> = cmds
-            .into_iter()
-            .filter_map(|c| {
-                let [vs, ps] = c.stages;
-                match (vs, c.gfx) {
-                    (Some(vs), Some(g)) if vs.regs().kind == super::shaders::StageKind::Vertex => Some((vs, ps, g)),
-                    _ => None,
-                }
-            })
-            .collect();
+        let draws = scanned_draws(cmds);
         // (`DS_COMPILE_TRACE=1`: the first scans, what they found and why they ended.)
         if super::exec::compile_trace_on() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -6738,6 +6733,25 @@ impl Cp {
         }
         super::compile::submit_draws(draws, ns);
         true
+    }
+
+    /// `tune draw_ahead`: the draws of the buffer at `base` from its first draw at `at` (that draw
+    /// included) to `end` scanned before that draw runs, and their missing pipelines queued for
+    /// the background workers (`compile::submit_draws`): its new pipelines are made side by side
+    /// while the first is, instead of one after another as each draw meets its own on this
+    /// thread. Once a buffer address, again after news or `compile::DRAW_AHEAD_FLIPS` flips
+    /// (`compile::draw_ahead_due`).
+    fn draw_ahead_scan(&self, base: u64, at: u64, end: u64) {
+        if !super::compile::draw_ahead_due(base) {
+            return;
+        }
+        let f = Fetched { base, words: Vec::new(), live: false };
+        let written = |a: u64, n: u64| self.exec.as_ref().is_some_and(|e| e.writes_unfinished(a, n));
+        let (cmds, why, ns) = self.scan_commands(&f, at, end, Some(&written), true);
+        let found = cmds.len();
+        super::compile::note_scan_end(true, why, found);
+        let handed = super::compile::submit_draws(scanned_draws(cmds), ns);
+        super::compile::draw_ahead_done(base, found, handed);
     }
 
     /// Direct dispatches of program `addr` of 1 to `small` workgroups right
@@ -8678,6 +8692,10 @@ impl Cp {
             // (And a draw whose pipeline turns out missing and waits for it: `prefetch_gfx`.)
             if command && !f.live && ((dispatch && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, end)));
+                // (`tune draw_ahead`: the buffer's draws from this one queued first.)
+                if !dispatch && super::tune::draw_ahead() {
+                    self.draw_ahead_scan(f.base, cur, end);
+                }
             }
             let node = ir::decode(cur, h, n, &p);
             if self.held.is_some() {
@@ -12055,4 +12073,17 @@ mod ir_check_tests {
         cp.ir_check.as_mut().unwrap().begin(ir::decode(0x1000, 3 << 30 | 4 << 16 | op::DRAW_INDEX_2 << 8, 5, &read), &read);
         cp.draw(crate::gpu::exec::DrawArgs { count: 5, instances: 1, index: Some((0x1_0000_5000, 4)), base_vertex: None, first_instance: 0, base_inst: None, gpu: None });
     }
+}
+
+/// A scan's draws as `compile::submit_draws` takes them: those with a vertex stage and baked state.
+fn scanned_draws(cmds: Vec<AheadCmd>) -> Vec<(Arc<super::ahead::Slot>, Option<Arc<super::ahead::Slot>>, super::exec::GfxRegs)> {
+    cmds.into_iter()
+        .filter_map(|c| {
+            let [vs, ps] = c.stages;
+            match (vs, c.gfx) {
+                (Some(vs), Some(g)) if vs.regs().kind == super::shaders::StageKind::Vertex => Some((vs, ps, g)),
+                _ => None,
+            }
+        })
+        .collect()
 }

@@ -277,9 +277,66 @@ const MAX_DRAW_JOBS: usize = 128;
 /// recording nothing, not prepared, over the per-scan limit, scan ns].
 static GFX: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// `tune draw_ahead`: each buffer address's last scan at its first draw: the flip, and whether
+/// it handed new draws over (emptied at `DRAW_AHEAD_BASES`); [scans, draws found, handed over,
+/// buffers not scanned (scanned lately, nothing new)].
+static DRAW_AHEAD_SEEN: Mutex<Option<std::collections::HashMap<u64, (u64, bool)>>> = Mutex::new(None);
+pub static DRAW_AHEAD_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const DRAW_AHEAD_BASES: usize = 65_536;
+/// Flips after which a buffer address whose last scan found nothing new is scanned again: a
+/// ring holds new commands at the same address.
+const DRAW_AHEAD_FLIPS: u64 = 30;
+
+/// Whether a buffer address with this last scan (flip, new draws) is scanned at `flip`.
+fn draw_ahead_due_at(last: Option<(u64, bool)>, flip: u64) -> bool {
+    last.is_none_or(|(f, new)| new || flip.saturating_sub(f) >= DRAW_AHEAD_FLIPS)
+}
+
+#[test]
+fn a_buffer_is_scanned_again_after_news_or_thirty_flips() {
+    assert!(draw_ahead_due_at(None, 5));
+    assert!(draw_ahead_due_at(Some((5, true)), 6));
+    assert!(!draw_ahead_due_at(Some((5, false)), 34));
+    assert!(draw_ahead_due_at(Some((5, false)), 35));
+}
+
+/// Whether the buffer at `base` is to be scanned at its first draw now (`Cp::draw_ahead_scan`).
+pub fn draw_ahead_due(base: u64) -> bool {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let due = draw_ahead_due_at(DRAW_AHEAD_SEEN.lock().as_ref().and_then(|m| m.get(&base).copied()), flip);
+    if !due {
+        DRAW_AHEAD_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    due
+}
+
+/// The scan of the buffer at `base` found `found` draws and handed `handed` over.
+pub fn draw_ahead_done(base: u64, found: usize, handed: usize) {
+    let flip = super::FRAMES.load(Ordering::Relaxed);
+    let mut g = DRAW_AHEAD_SEEN.lock();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() >= DRAW_AHEAD_BASES {
+        m.clear();
+    }
+    m.insert(base, (flip, handed > 0));
+    DRAW_AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    DRAW_AHEAD_STATS[1].fetch_add(found as u64, Ordering::Relaxed);
+    DRAW_AHEAD_STATS[2].fetch_add(handed as u64, Ordering::Relaxed);
+}
+
+/// The `tune draw_ahead` line ("" while off and never on).
+pub fn draw_ahead_line() -> String {
+    let s = DRAW_AHEAD_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    if s[0] == 0 && !super::tune::draw_ahead() {
+        return String::new();
+    }
+    format!("    graphics pipelines ahead at a buffer's first draw (`draw_ahead`): {} scans, {} draws found, {} handed over; {} buffers not scanned (scanned lately, nothing new)\n", s[0], s[1], s[2], s[3])
+}
+
 /// Hands the draws of a scan at a draw that waits (`Cp::prefetch_gfx`, after `ns` of
-/// scanning) to the workers: each (programs, state) once.
-pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRegs)>, ns: u64) {
+/// scanning), or at a buffer's first draw (`Cp::draw_ahead_scan`), to the workers: each
+/// (programs, state) once. Returns how many it handed over.
+pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRegs)>, ns: u64) -> usize {
     GFX[0].fetch_add(1, Ordering::Relaxed);
     GFX[1].fetch_add(draws.len() as u64, Ordering::Relaxed);
     GFX[9].fetch_add(ns, Ordering::Relaxed);
@@ -291,17 +348,21 @@ pub fn submit_draws(draws: Vec<(Arc<Slot>, Option<Arc<Slot>>, super::exec::GfxRe
             regs: (regs_hash(vs.regs()), ps.as_ref().map_or(0, |p| regs_hash(p.regs()))),
         })
         .collect();
-    let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, MAX_DRAW_JOBS);
+    // (`tune draw_ahead`: no limit worth keeping while fewer jobs wait than there are workers.)
+    let max = if super::tune::draw_ahead() && POOL.jobs.lock().len() < WORKERS.load(Ordering::Relaxed).max(1) { MAX_DRAW_JOBS * 8 } else { MAX_DRAW_JOBS };
+    let (picked, over) = DRAWS_SEEN.lock().get_or_insert_with(Default::default).pick(&keys, max);
     GFX[8].fetch_add(over as u64, Ordering::Relaxed);
     let mut draws: Vec<_> = draws.into_iter().map(Some).collect();
     let jobs: Vec<Job> = picked.into_iter().filter_map(|i| draws[i].take()).map(|d| Job::Draw(Box::new(d))).collect();
     if jobs.is_empty() {
-        return;
+        return 0;
     }
-    GFX[2].fetch_add(jobs.len() as u64, Ordering::Relaxed);
+    let n = jobs.len();
+    GFX[2].fetch_add(n as u64, Ordering::Relaxed);
     ensure_workers();
     POOL.jobs.lock().extend(jobs);
     POOL.cv.notify_all();
+    n
 }
 
 /// A scanned draw: its stages prepared from the registers the scan saw, then its pipeline
