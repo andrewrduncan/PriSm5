@@ -1372,6 +1372,9 @@ impl Spec {
         if no_per_vertex() {
             if pv_derivatives() { 0x9e7b_0a12_u32 } else { 0x9e7b_0a14_u32 }.hash(state);
         }
+        if wait_idle() > 0 {
+            (0x1d1e_u32, wait_idle()).hash(state);
+        }
         // (Only when set: translations without one keep their keys.)
         if self.pos_xform != 0 {
             (0x7057_0000_u32 | self.pos_xform & 0xFF).hash(state);
