@@ -829,7 +829,7 @@ impl super::Exec {
     fn draw_triangle_subgroups(&mut self, cp: &Cp, cmd: hal::CmdBuffer, layout: hal::PipelineLayout, a: &DrawArgs, base_vertex: i32, prim: u32, snap: Option<(hal::Buffer, u64, u64)>, vs: u64) -> Result<(), String> {
         use rdna::translate::mesh;
         let tris = if prim == 4 { a.count / 3 } else { a.count.saturating_sub(2) };
-        if tris == 0 || a.instances == 0 {
+        if a.gpu.is_none() && (tris == 0 || a.instances == 0) {
             return Ok(());
         }
         let ge = cp.reg(Space::Uc, 0x25B);
@@ -874,7 +874,16 @@ impl super::Exec {
         // (All of the block: the index words hold the address, the draw words nothing.)
         let bytes: Vec<u8> = [va as u32, (va >> 32) as u32, 0, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
         super::push_translated_at(cmd, layout, hal::ShaderStages::MESH, mesh::NGG_PUSH_OFFSET, &bytes);
-        hal::Cmd::raw(cmd).draw_mesh_tasks(tris.div_ceil(group), a.instances, 1);
+        match a.gpu {
+            Some(args) => {
+                // (The counts, and the record's, by the batch's prologue.)
+                use rdna::kernels::{ARGS_RECORD, ARGS_TRIS, ARGS_TRIS_INDEXED};
+                let (kind, indices) = if size == 0 { (ARGS_TRIS, 0) } else { (ARGS_TRIS_INDEXED, a.count) };
+                let (buf, at, _) = self.args_record(args, kind, group, indices, (size | ((prim == 4) as u32) << 8, va))?;
+                hal::Cmd::raw(cmd).draw_mesh_tasks_indirect(buf, at, 1, 4 * ARGS_RECORD);
+            }
+            None => hal::Cmd::raw(cmd).draw_mesh_tasks(tris.div_ceil(group), a.instances, 1),
+        }
         Ok(())
     }
 }
@@ -2657,10 +2666,48 @@ fn async_gfx_worker() {
     }
 }
 
+/// Pipelines that could not be made: why, how often, and when to try again (`gfx_pipe_with`).
+static GFX_FAILED: Mutex<Option<HashMap<u64, (String, u32, std::time::Instant)>>> = Mutex::new(None);
+
+/// How long a pipeline that failed `times` times is not tried again: 1 s, doubling up to about
+/// 17 minutes. Its key names its code and state, so the same fails again, but for a passing want
+/// of memory. (Astro Bot's vertex stages with wave operations, which Metal has not, were built
+/// anew at every draw: 95% of the graphics queue's time, 2 frames a second.)
+fn failed_for(times: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1 << (times.max(1) - 1).min(10))
+}
+
 fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     if let Some(x) = gfx_pipe(hkey) {
         return Ok(x);
     }
+    if let Some((why, _, _)) = GFX_FAILED.lock().as_ref().and_then(|m| m.get(&hkey)).filter(|f| std::time::Instant::now() < f.2) {
+        return Err(why.clone());
+    }
+    let r = gfx_pipe_once(key, hkey, vs, ps, push_mode, created);
+    let mut failed = GFX_FAILED.lock();
+    match &r {
+        Err(why) => {
+            let e = failed.get_or_insert_with(HashMap::new).entry(hkey).or_insert_with(|| (String::new(), 0, std::time::Instant::now()));
+            *e = (why.clone(), e.1 + 1, std::time::Instant::now() + failed_for(e.1 + 1));
+        }
+        Ok(_) => {
+            if let Some(m) = failed.as_mut() {
+                m.remove(&hkey);
+            }
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn a_pipeline_that_failed_is_tried_less_and_less() {
+    assert_eq!([1, 2, 3, 11, 40].map(|n| failed_for(n).as_secs()), [1, 2, 4, 1024, 1024]);
+}
+
+/// Makes it, or waits for the thread that is making it.
+fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     let (mine, flight) = {
         let mut g = GFX_FLIGHTS.lock();
         let m = g.get_or_insert_with(HashMap::new);
@@ -3953,8 +4000,8 @@ impl Exec {
         let fused = shaders::draws_fused(cp);
         let tri_mesh = !fused && matches!(prim, 4..=6) && shaders::culls_primitives(vs_addr);
         let mesh_draw = tri_mesh || mesh_draws(prim, fused, a.index.is_some(), a.gpu.is_some());
-        if tri_mesh && a.base_inst.is_some() {
-            // (The start instance in its register: a mesh stage has no base instance.)
+        if cfg!(gpu_metal) && mesh_draw && !tri_mesh && a.base_inst.is_some() {
+            // (The start instance in its register: only a subgroup of triangles is given it.)
             shaders::note_cpu_args_program(vs_addr);
             return Err(NEEDS_CPU_ARGS.into());
         }
@@ -4904,9 +4951,11 @@ impl Exec {
         // Arguments the GPU takes: checked in this batch's prologue.
         let mesh_group = mesh_group(cp.reg(Space::Uc, 0x25B), mesh_vpp(prim, fused).unwrap_or(1));
         let gpu_args = match a.gpu {
-            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, mesh_group, 0)?),
-            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, 0, a.count)?),
-            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, 0, 0)?),
+            // (With the draw's record: `draw_triangle_subgroups`.)
+            Some(_) if tri_mesh => None,
+            Some(at) if vs.tr.spec.ngg_mesh => Some(self.args_record(at, rdna::kernels::ARGS_MESH, mesh_group, 0, (0, 0))?),
+            Some(at) if a.index.is_some() => Some(self.args_record(at, rdna::kernels::ARGS_INDEXED, 0, a.count, (0, 0))?),
+            Some(at) => Some(self.args_record(at, rdna::kernels::ARGS_PLAIN, 0, 0, (0, 0))?),
             None => None,
         };
         // Indices in guest memory that a resident shadow holds newer data for.

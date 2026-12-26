@@ -210,21 +210,43 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
             let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
+            let locked = tr.lds_wide;
             if lds_dwords > 0 && tr.spec.lds_device {
                 if lds_dwords > crate::translate::LDS_SLICE_DWORDS {
                     tr.warn(format!("LDS of {lds_dwords} dwords: slices hold {}", crate::translate::LDS_SLICE_DWORDS));
                 }
                 crate::translate::lds_device_setup(tr, idx, w)?;
+                if locked && lds_dwords + LDS_LOCKS <= crate::translate::LDS_SLICE_DWORDS {
+                    tr.lds_locks = Some(lds_dwords);
+                }
             } else if lds_dwords > 0 {
                 let n = lds_dwords.min(12288);
                 if n < lds_dwords {
                     tr.warn(format!("LDS of {lds_dwords} dwords clamped to {n}"));
                 }
-                let len = tr.u(n);
+                // (32 KiB: what Metal has a workgroup, and most of the others.)
+                let locks = locked && n + LDS_LOCKS <= 8192;
+                let len = tr.u(if locks { n + LDS_LOCKS } else { n });
                 let arr = tr.b.type_array(tr.t.u32, len);
                 let pt = tr.b.type_pointer(None, StorageClass::Workgroup, arr);
                 let v = tr.global_var(pt, StorageClass::Workgroup);
                 tr.lds = Some(v);
+                tr.lds_locks = locks.then_some(n);
+            }
+            if let Some(base) = tr.lds_locks {
+                // The locks open (workgroup memory starts undefined), before any is taken.
+                let lanes = tr.spec.cs_local_size.iter().product::<u32>().max(1);
+                let z = tr.u(0);
+                for first in (0..LDS_LOCKS).step_by(lanes as usize) {
+                    let (k, m, b) = (tr.u(first), tr.u(LDS_LOCKS - 1), tr.u(base));
+                    let k = e(tr.b.i_add(tr.t.u32, None, idx, k))?;
+                    let k = e(tr.b.bitwise_and(tr.t.u32, None, k, m))?;
+                    let k = e(tr.b.i_add(tr.t.u32, None, k, b))?;
+                    let p = tr.lds_ptr(k)?;
+                    let scope = tr.u(spirv::Scope::Workgroup as u32);
+                    ok(tr.b.atomic_store(p, scope, z, z))?;
+                }
+                tr.workgroup_barrier(crate::translate::Why::Init)?;
             }
             if tr.spec.ngg_mesh {
                 ngg_inputs(tr, idx)?;
@@ -313,6 +335,15 @@ pub(super) fn ngg_inputs(tr: &mut T, idx: Word) -> R<()> {
     let s2 = e(tr.b.bitwise_or(u, None, nv, np))?;
     tr.set_sreg(2, s2)?;
     if let Some([_, v0, v1, prim]) = tri {
+        let inst = match tr.spec.base_instance_sgpr {
+            // (As a vertex stage's: the start instance in its register, the instances from 0.)
+            Some(k) => {
+                let base = word(tr, 7)?;
+                tr.set_sreg(k as u32, base)?;
+                e(tr.b.i_sub(u, None, inst, base))?
+            }
+            None => inst,
+        };
         for (k, v) in [(0, v0), (1, v1), (2, prim), (3, z), (4, z), (6, z), (7, z), (5, first), (8, inst)] {
             tr.set_vreg_raw(k, v)?;
         }

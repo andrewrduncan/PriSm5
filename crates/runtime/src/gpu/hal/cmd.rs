@@ -552,6 +552,9 @@ pub fn bar_room() -> Option<u64> {
 pub fn host_budget() -> Option<(u64, u64)> {
     G::host_budget()
 }
+pub fn host_budget_counts_imports() -> bool {
+    G::HOST_BUDGET_COUNTS_IMPORTS
+}
 pub fn shared_memory(mem: Memory) -> Option<(u64, u64)> {
     G::shared_memory(mem)
 }

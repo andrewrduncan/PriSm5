@@ -68,6 +68,7 @@ mod alu;
 mod bvh;
 pub use alu::{native_f16, native_float, native_float_session, set_native_f16, set_native_float};
 pub mod gs;
+pub mod link;
 pub mod mesh;
 mod mem;
 pub mod tess;
@@ -2014,21 +2015,44 @@ pub fn image_int64_atomics() -> bool {
     IMAGE_INT64_ATOMICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the device's 64-bit image atomics are Metal's: an unsigned minimum or maximum that
+/// returns nothing (Apple8 and later), the others on the texel's low 32 bits as without any.
+/// The runtime sets it once, with [`set_image_int64_atomics`].
+static IMAGE_INT64_MINMAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_image_int64_minmax(on: bool) {
+    IMAGE_INT64_MINMAX.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn image_int64_minmax() -> bool {
+    image_int64_atomics() && IMAGE_INT64_MINMAX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// With [`image_int64_minmax`], the second component of the 64-bit texel write that stands for a
+/// minimum or a maximum of the first: SPIRV-Cross takes no 64-bit atomic, so the Metal backend
+/// makes the atomic of the write in the MSL.
+pub const TEXEL_MIN64: u64 = 0xA70A_1C64_0000_0001;
+pub const TEXEL_MAX64: u64 = 0xA70A_1C64_0000_0002;
+
+/// Whether the device has 64-bit image atomic `i` as such.
+fn has_image_atomic64(i: &Inst) -> bool {
+    image_int64_atomics() && (!image_int64_minmax() || matches!(i.name(), Some("image_atomic_umin" | "image_atomic_umax")) && !i.glc())
+}
+
 /// `code`'s 64-bit atomics this device has no instruction for, by how they are translated:
 /// [on buffers, as a read and a write of two dwords that other waves' atomics can come between;
 /// through flat or global memory, left out (a warning); on images, on the texel's low 32 bits].
 /// All zero where the device has 64-bit buffer and image atomics (`buffer_int64_atomics`,
-/// `image_int64_atomics`; Metal has neither).
-pub fn atomic64_fallbacks(code: &[Inst]) -> [u32; 3] {
+/// `image_int64_atomics`; Metal has the images' minimum and maximum alone, `image_int64_minmax`).
+pub fn atomic64_fallbacks(code: &[Inst], plan: &Plan, spec: &Spec) -> [u32; 3] {
+    let wide = image_atomic64_res(code, plan, spec);
     let mut n = [0u32; 3];
-    let (buffers, images) = (buffer_int64_atomics(), image_int64_atomics());
+    let buffers = buffer_int64_atomics();
     for i in code {
         let Some(name) = i.name() else { continue };
         if name.starts_with("buffer_atomic_") && name.ends_with("_x2") && !buffers {
             n[0] += 1;
         } else if (name.starts_with("global_atomic_") || name.starts_with("flat_atomic_")) && name.ends_with("_x2") && !buffers {
             n[1] += 1;
-        } else if name.starts_with("image_atomic_") && is_image_atomic64(i) && !images {
+        } else if name.starts_with("image_atomic_") && is_image_atomic64(i) && !plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri < 64 && wide & (1 << ri) != 0) {
             n[2] += 1;
         }
     }
@@ -2045,12 +2069,21 @@ pub fn is_image_atomic64(i: &Inst) -> bool {
 }
 
 /// Image resources (bit n: resource n) that `code`'s 64-bit image atomics use,
-/// declared R64 when [`image_int64_atomics`] (bound through an R64 view).
-pub fn image_atomic64_res(code: &[Inst], plan: &Plan) -> u64 {
+/// declared R64 when [`image_int64_atomics`] (bound through an R64 view). Not one that also takes
+/// an atomic the device lacks ([`image_int64_minmax`]), and there only an unsigned one: Metal has
+/// them on textures made RG32Uint, none on RG32Float or RG32Sint.
+pub fn image_atomic64_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
     if !image_int64_atomics() {
         return 0;
     }
-    code.iter().filter(|i| is_image_atomic64(i)).filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri)).filter(|&ri| ri < 64).fold(0, |m, ri| m | 1 << ri)
+    let of = |has: bool| {
+        code.iter()
+            .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")) && (is_image_atomic64(i) && has_image_atomic64(i)) == has)
+            .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
+            .filter(|&ri| ri < 64 && (!image_int64_minmax() || matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Uint, .. }))))
+            .fold(0u64, |m, ri| m | 1 << ri)
+    };
+    if image_int64_minmax() { of(true) & !of(false) } else { of(true) }
 }
 
 /// Image resources (bit n: resource n) of float images that 32-bit image atomics use: declared
@@ -2061,10 +2094,11 @@ pub fn image_atomic64_res(code: &[Inst], plan: &Plan) -> u64 {
 /// need device extensions (add, min / max): through an integer view they are integer atomics,
 /// the float ones compare-exchange loops (`atomic_emulated`).
 pub fn image_atomic_float_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
+    let wide = image_atomic64_res(code, plan, spec);
     code.iter()
-        .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")) && !(image_int64_atomics() && is_image_atomic64(i)))
+        .filter(|i| i.name().is_some_and(|n| n.starts_with("image_atomic_")))
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
-        .filter(|&ri| ri < 64 && matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Float, .. })))
+        .filter(|&ri| ri < 64 && wide & (1 << ri) == 0 && matches!(spec.resources.get(ri), Some(ResSpec::Image { class: NumClass::Float, .. })))
         .fold(0, |m, ri| m | 1 << ri)
 }
 
@@ -2628,6 +2662,11 @@ pub(crate) struct T<'a> {
     /// after the start's barrier), its first dword in `lds` (a storage buffer then), and whether
     /// the slot was taken (freed at the end, `emit_return`).
     pub lds_dev: Option<LdsDevice>,
+    /// The first dword of the locks after the program's LDS that its 64-bit atomics take
+    /// (`mem::atomics::lds_locked_x2`), where it has such atomics and there is room.
+    pub lds_locks: Option<u32>,
+    /// The program has such atomics.
+    pub lds_wide: bool,
     /// Register spills of stages without LDS (`spill_var`).
     pub spill: Option<Word>,
     /// Per-lane scratch memory (`scratch_var`).
@@ -6053,6 +6092,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         frag_coord: None,
         lds: None,
         lds_dev: None,
+        lds_locks: None,
+        lds_wide: code.iter().any(|i| i.enc == Enc::Ds && !i.ds_gds() && i.name().is_some_and(mem::needs_lds_locks)),
         spill: None,
         scratch: None,
         gds: None,
@@ -6276,7 +6317,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
         .collect();
     // Images with 64-bit atomics: declared R64 (`image_int64_atomics`).
-    let atomic64 = image_atomic64_res(code, plan);
+    let atomic64 = image_atomic64_res(code, plan, spec);
     let atomic_float = image_atomic_float_res(code, plan, spec);
     // Images with atomics: declared R32 (a texel pointer needs a 32-bit format).
     let atomic_res: BTreeSet<usize> = code
@@ -14444,11 +14485,11 @@ pub(crate) mod tests {
         let _switch = INT64_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         set_image_int64_atomics(true);
         let o = translate(&code, &plan, &spec);
-        let mask = image_atomic64_res(&code, &plan);
-        let native = atomic64_fallbacks(&code);
+        let mask = image_atomic64_res(&code, &plan, &spec);
+        let native = atomic64_fallbacks(&code, &plan, &spec);
         set_image_int64_atomics(false);
         // (Counted where the device lacks them: the three atomics, not the load and store.)
-        assert_eq!((native, atomic64_fallbacks(&code)), ([0; 3], [0, 0, 3]));
+        assert_eq!((native, atomic64_fallbacks(&code, &plan, &spec)), ([0; 3], [0, 0, 3]));
         let o = o.unwrap();
         assert_ne!(mask, 0);
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
@@ -14463,6 +14504,49 @@ pub(crate) mod tests {
         assert!(caps.contains(&(rspirv::spirv::Capability::Int64ImageEXT as u32)));
         spirv_val(&o.spirv).unwrap();
         gaps_dump("image_atomics64.spv", &o);
+    }
+
+    /// Metal's 64-bit image atomics (`image_int64_minmax`): a maximum that returns nothing is one
+    /// marked 64-bit write; one that returns the old value, or shares its image with an exchange,
+    /// or is on a float image, stays on the low 32 bits and is counted.
+    #[test]
+    fn image_atomic64_minmax_only() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |n: &str| MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mimg = |n: &str, glc: u32| [(0x3C << 26) | (op(n) << 18) | (glc << 13) | (3 << 8) | (1 << 3), 4 << 8];
+        let run = |insts: &[[u32; 2]], class: NumClass| {
+            let mut words: Vec<u32> = insts.iter().flatten().copied().collect();
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Image { dim: ImageDim::D2, class, depth: false, order: 0 }).collect();
+            let o = translate(&code, &plan, &spec).unwrap();
+            spirv_val(&o.spirv).unwrap();
+            let (mut writes, mut atomics, mut i) = (0, 0, 5);
+            while i < o.spirv.len() {
+                let op = o.spirv[i] & 0xFFFF;
+                writes += (op == Op::ImageWrite as u32) as u32;
+                atomics += (op == Op::AtomicUMax as u32 || op == Op::AtomicExchange as u32) as u32;
+                i += ((o.spirv[i] >> 16) as usize).max(1);
+            }
+            (image_atomic64_res(&code, &plan, &spec), atomic64_fallbacks(&code, &plan, &spec)[2], writes, atomics)
+        };
+        let _switch = INT64_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        set_image_int64_minmax(true);
+        set_image_int64_atomics(true);
+        let max = run(&[mimg("image_atomic_umax", 0)], NumClass::Uint);
+        let float = run(&[mimg("image_atomic_umax", 0)], NumClass::Float);
+        let returned = run(&[mimg("image_atomic_umax", 1)], NumClass::Uint);
+        let shared = run(&[mimg("image_atomic_umax", 0), mimg("image_atomic_swap", 0)], NumClass::Uint);
+        set_image_int64_atomics(false);
+        set_image_int64_minmax(false);
+        assert_eq!(max, (1, 0, 1, 0));
+        assert_eq!(float, (0, 1, 0, 1));
+        assert_eq!(returned, (0, 1, 0, 1));
+        assert_eq!(shared, (0, 2, 0, 2));
     }
 
     /// A 64-bit umax on a float image (32_32_FLOAT: motion vectors kept by a depth in the high
@@ -14634,7 +14718,8 @@ pub(crate) mod tests {
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         let ds = |opc: u32, addr: u32, data: u32, vdst: u32| [(0x36 << 26) | (opc << 18) | 16, addr | data << 8 | vdst << 24];
         let mut words = Vec::new();
-        for n in ["ds_add_u64", "ds_sub_u64", "ds_or_b64", "ds_and_b64", "ds_xor_b64", "ds_add_rtn_u64", "ds_or_rtn_b64"] {
+        let locked = ["ds_min_u64", "ds_max_rtn_u64", "ds_min_rtn_i64", "ds_max_i64", "ds_wrxchg_rtn_b64", "ds_cmpst_b64", "ds_cmpst_rtn_b64"];
+        for n in ["ds_add_u64", "ds_sub_u64", "ds_or_b64", "ds_and_b64", "ds_xor_b64", "ds_add_rtn_u64", "ds_or_rtn_b64"].into_iter().chain(locked) {
             words.extend(ds(op(DS, n), 0, 2, 4));
         }
         words.push(0xBF81_0000);
@@ -14643,7 +14728,9 @@ pub(crate) mod tests {
         let plan = crate::analysis::analyze(&code, 0, 0);
         let mut spec = cs_spec([64, 1, 1]);
         spec.cs_rsrc2 = 16 << 15;
-        for dev in [false, true] {
+        // (The last: no room for the locks.)
+        for (dev, size) in [(false, 16), (true, 16), (false, 64)] {
+            spec.cs_rsrc2 = size << 15;
             spec.lds_device = dev;
             let o = translate(&code, &plan, &spec).unwrap();
             assert!(o.warnings.is_empty(), "{:?}", o.warnings);

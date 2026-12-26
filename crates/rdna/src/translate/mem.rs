@@ -78,3 +78,8 @@ fn set_d16_load_results(tr: &mut T, vd: u32, halves: &[Word]) -> R<()> {
     }
     Ok(())
 }
+
+/// Whether LDS instruction `name` is done under a lock (`atomics::lds_locked_x2`).
+pub(super) fn needs_lds_locks(name: &str) -> bool {
+    lds::lds_x2_locked(name).is_some()
+}

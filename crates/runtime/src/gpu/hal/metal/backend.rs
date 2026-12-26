@@ -444,6 +444,11 @@ fn is_depth_stencil(p: MTLPixelFormat) -> bool {
     matches!(p, MTLPixelFormat::Depth16Unorm | MTLPixelFormat::Depth32Float | MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::Stencil8)
 }
 
+/// Whether the GPU has 64-bit minimum and maximum on textures (Apple8).
+fn texel_atomics64() -> bool {
+    device().caps.apple_family >= 8
+}
+
 fn texture_usage(u: ImageUsage) -> MTLTextureUsage {
     let mut m = MTLTextureUsage::empty();
     if u.intersects(ImageUsage::SAMPLED | ImageUsage::STORAGE | ImageUsage::TRANSFER_SRC) {
@@ -507,8 +512,13 @@ impl Backend for Metal {
         // (`gpu::vk::init`): the loop watchdog's limit, and f32 -> f16 conversions as the device's
         // own (MSL's float to half rounds to nearest even, keeps denormals and overflows to
         // infinity, as V_CVT_F16_F32 does; the fp16 conformance cases check it). Metal has no
-        // f64 arithmetic, no 64-bit image atomics but min and max, and no device clock in
-        // shaders, so those stay off.
+        // f64 arithmetic and no device clock in shaders, so those stay off; of 64-bit image atomics
+        // it has the unsigned minimum and maximum (Apple8), what a visibility buffer needs.
+        // `DS_IMAGE_INT64=0`: on the low 32 bits, as on Apple7.
+        let wide = texel_atomics64() && std::env::var("DS_IMAGE_INT64").ok().as_deref() != Some("0");
+        rdna::translate::set_image_int64_minmax(wide);
+        rdna::translate::set_image_int64_atomics(wide);
+        crate::info!("metal: 64-bit image minimum and maximum: {wide}");
         if let Some(n) = std::env::var("DS_WAIT_IDLE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
             rdna::translate::set_wait_idle(n);
             crate::info!("gpu: waves leave a loop that waits for others after {n} idle passes (DS_WAIT_IDLE)");
@@ -560,7 +570,8 @@ impl Backend for Metal {
             view_min_lod: false,
             sparse: false,
             host_query_reset: true,
-            draw_parameters: false,
+            // (The start instance as a stage's `[[base_instance]]`: DS_DRAW_PARAMETERS=1 while it is tried.)
+            draw_parameters: std::env::var("DS_DRAW_PARAMETERS").is_ok_and(|v| v == "1"),
             max_uniform_range: 1 << 27,
             robust_null: false,
             barycentric: false,
@@ -699,6 +710,10 @@ impl Backend for Metal {
         if d.usage.contains(ImageUsage::STORAGE) && matches!(pf, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint) {
             usage |= MTLTextureUsage::ShaderAtomic;
         }
+        // (64-bit minimum and maximum of its two dwords, through an R64 view: RG32Uint alone.)
+        if d.usage.contains(ImageUsage::STORAGE) && pf == MTLPixelFormat::RG32Uint && texel_atomics64() {
+            usage |= MTLTextureUsage::ShaderAtomic;
+        }
         td.setUsage(usage);
         td.setStorageMode(MTLStorageMode::Private);
         td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
@@ -797,7 +812,15 @@ impl Backend for Metal {
                 (ipf, false)
             }
         } else {
-            let (p, sub) = pixel_format(d.format).ok_or_else(|| format!("view format {:?} has no Metal format", d.format))?;
+            // (An image's 64-bit atomics: Metal's 64-bit texels are RG32Uint's.)
+            let wide = matches!(d.format, Format::R64_UINT | Format::R64_SINT);
+            if wide && ipf != MTLPixelFormat::RG32Uint {
+                // (The memory's image was made for another format of 8-byte texels.)
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("metal: 64-bit atomics on a {:?} image, which Metal does not define", info.format));
+            }
+            let format = if wide { Format::R32G32_UINT } else { d.format };
+            let (p, sub) = pixel_format(format).ok_or_else(|| format!("view format {:?} has no Metal format", d.format))?;
             (p, sub == Substitute::AlphaOne)
         };
         let identity = [Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A];

@@ -7665,6 +7665,40 @@ fn no_texture_of(inst: ImageDim, t: ImageDim) -> bool {
     }
 }
 
+/// Whether instructions that address `inst` address a texture of dimension `t` as it is: cubes by
+/// cubes, 3D by 3D, the flat ones by each other.
+fn addressable(inst: ImageDim, t: ImageDim) -> bool {
+    use ImageDim::*;
+    let kind = |d: ImageDim| match d {
+        Cube | CubeArray => 3,
+        D3 | D3OrD2 => 2,
+        _ => 1,
+    };
+    kind(inst) == kind(t)
+}
+
+/// A table of cubes whose first record is a 2D placeholder (RE Requiem's reflection probes: what an
+/// empty probe names): the cubes are bound and the placeholder is none, for a program that samples
+/// cubes. One that samples 2D textures gets the placeholder, and a table with none of the
+/// instructions' kind is led by its first texture.
+#[test]
+fn a_placeholder_does_not_lead_a_table_of_cubes() {
+    let flat = Tsharp::decode(&[0x2214_c000, 0x0380_0000, 0, 0x9090_0fac, 0, 0x0070_0000, 0, 0]);
+    let cube = Tsharp::decode(&[0x23f4_4980, 0xcb30_0000, 0x003f_c03f, 0xb054_03ac, 5, 0x0070_0040, 0, 0]);
+    assert_eq!((flat.dim(), cube.dim()), (Some(ImageDim::D2), Some(ImageDim::Cube)));
+    let run = |read: &[Option<Tsharp>], inst, stop| {
+        let facts = ImageFacts { keyed: None, sampled: true, dim: inst, mixed: false };
+        let (e, first) = table_picks_of(read.to_vec(), 0, facts, stop);
+        (e.iter().map(|t| t.map(|t| t.base)).collect::<Vec<_>>(), first.map(|f| f.0))
+    };
+    let (f, c) = (Some(flat), Some(cube));
+    let (fb, cb) = (Some(flat.base), Some(cube.base));
+    assert_eq!(run(&[f, c, None, c], ImageDim::Cube, false), (vec![None, cb, None, cb], Some(ImageDim::Cube)));
+    assert_eq!(run(&[f, c, c], ImageDim::D2, false), (vec![fb, None, None], Some(ImageDim::D2)));
+    assert_eq!(run(&[f, f], ImageDim::Cube, false), (vec![fb, fb], Some(ImageDim::D2)));
+    assert_eq!(run(&[c, c, f, c], ImageDim::Cube, true), (vec![cb, cb], Some(ImageDim::Cube)));
+}
+
 #[test]
 fn shapes_no_instruction_means() {
     use ImageDim::*;
@@ -8196,9 +8230,9 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     let mut out = out;
     let spirv_words = out.spirv.len();
     let packed = pack_spirv(&mut out);
-    let atomic64_res = rdna::translate::image_atomic64_res(insts, plan);
+    let atomic64_res = rdna::translate::image_atomic64_res(insts, plan, &key_spec);
     let atomic_float_res = rdna::translate::image_atomic_float_res(insts, plan, &key_spec);
-    let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts);
+    let atomic64_fallbacks = rdna::translate::atomic64_fallbacks(insts, plan, &key_spec);
     if atomic64_fallbacks != [0; 3] {
         note_atomic64_program(program_hash, atomic64_fallbacks);
     }
@@ -9290,25 +9324,57 @@ pub(super) fn table_shape(res: &rdna::analysis::Resource, w: &[u32; 8]) -> Table
     TableShape { tbase, n, stop, cut }
 }
 
+/// The entries of a table's T#s `read` (None: no texture) that its view can hold, the others as
+/// none, and the dimension and format that lead it. `res_dim`: `Resource::dim`; `stop`: as
+/// `TableShape::stop`.
+fn table_picks_of(read: Vec<Option<Tsharp>>, res_dim: u8, facts: ImageFacts, stop: bool) -> (Vec<Option<Tsharp>>, Option<(ImageDim, u16)>) {
+    let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
+    let want_class = sampled.then_some(rdna::translate::NumClass::Float);
+    // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
+    // 2D ones): this resource's instructions take theirs, the others' stay null here.
+    let of_kind = |d: ImageDim| match res_dim {
+        3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
+        2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
+        _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
+    };
+    let fits = |t: &Tsharp| {
+        let dim = t.dim();
+        match keyed {
+            Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
+            None => (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
+        }
+    };
+    let candidates = || read.iter().flatten().filter(|t| fits(t) && want_class.is_none_or(|c| num_class(t.format) == c)).map(|t| (t.dim().unwrap(), t.format));
+    // The entry whose dimension and class the view takes: the first one the instructions can
+    // address, else the first. (RE Requiem's reflection probes are cubes, picked from a table
+    // whose record 0, what an empty probe names, is a 2D texture of one texel: led by that one,
+    // every probe was bound as none.)
+    let first: Option<(ImageDim, u16)> = candidates().find(|&(d, _)| addressable(inst, d)).or_else(|| candidates().next());
+    let mut entries = Vec::with_capacity(read.len());
+    for t in read {
+        let usable = t.as_ref().is_some_and(|t| {
+            let Some((fd, ff)) = first else { return false };
+            fits(t) && (keyed.is_some() || t.dim() == Some(fd)) && num_class(t.format) == want_class.unwrap_or(num_class(ff))
+        });
+        if !usable && stop && !(mixed && t.is_some()) {
+            break;
+        }
+        entries.push(t.filter(|_| usable));
+    }
+    (entries, first)
+}
+
 /// A read-only image table's entries, from `tbase` (`picked`: at those offsets, else `n` from
 /// `tstride` apart) as `prepare` binds them, and the dimension and number class of its view: one
 /// loop for the full path and the lean lane (the same reads in the same order).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: usize, tbase: u64, tstride: u64, n: u64, stop: bool, cut: bool, picked: Option<&[u32]>, facts: ImageFacts, addr: u64, stage: Stage) -> Result<(Vec<Option<Tsharp>>, ImageDim, rdna::translate::NumClass), String> {
-    let mut entries = Vec::with_capacity(n as usize);
-    let mut first: Option<(ImageDim, u16)> = None;
+    let mut read = Vec::with_capacity(n as usize);
     let mut null = true;
     // (Keyed by its instructions where they address it only as 2D or only as a 2D
     // array, `table_keyed`: 2D textures and 2D arrays both serve, in the keyed view.)
     let ImageFacts { keyed, sampled, dim: inst, mixed } = facts;
     let want_class = sampled.then_some(rdna::translate::NumClass::Float);
-    // `mixed`: a table read in several dimensions (lights' projected textures, cubes and
-    // 2D ones): this resource's instructions take theirs, the others' stay null here.
-    let of_kind = |d: ImageDim| match res.dim {
-        3 => matches!(d, ImageDim::Cube | ImageDim::CubeArray),
-        2 => matches!(d, ImageDim::D3 | ImageDim::D3OrD2),
-        _ => !matches!(d, ImageDim::Cube | ImageDim::CubeArray | ImageDim::D3 | ImageDim::D3OrD2),
-    };
     for k in 0..n {
         let a = match &picked {
             // (The second T# of a load of two, `TableLayout::of`.)
@@ -9322,26 +9388,13 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
         if ok {
             super::lodstats::note(&t.raw);
         }
-        let dim = t.dim();
-        let fits = match keyed {
-            Some(_) => matches!(dim, Some(ImageDim::D2 | ImageDim::D2Array)),
-            None => first.is_none_or(|(fd, _)| Some(fd) == dim) && (!mixed || dim.is_some_and(of_kind)) && !(odd_null() && dim.is_some_and(|d| no_texture_of(inst, d))),
-        };
-        let class_fits = match (want_class, first) {
-            (Some(c), _) => num_class(t.format) == c,
-            (None, Some((_, f))) => num_class(t.format) == num_class(f),
-            (None, None) => true,
-        };
-        let image = ok && t.has_address() && super::images::vk_format(t.format).is_some() && dim.is_some();
-        let usable = image && fits && class_fits;
-        if !usable && stop && !(mixed && image) {
+        let image = ok && t.has_address() && super::images::vk_format(t.format).is_some() && t.dim().is_some();
+        if !image && stop {
             break;
         }
-        if usable && first.is_none() {
-            first = Some((dim.unwrap(), t.format));
-        }
-        entries.push(usable.then_some(t));
+        read.push(image.then_some(t));
     }
+    let (mut entries, first) = table_picks_of(read, res.dim, facts, stop);
     // An index past the bound entries reads 0 and not the last one's texture. (GTA VI's
     // people, with entry 63 of its array a depth image of two channels, had yellow
     // arms.)

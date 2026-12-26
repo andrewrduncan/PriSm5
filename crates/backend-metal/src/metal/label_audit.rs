@@ -164,7 +164,7 @@ impl Audit {
                         }
                         None
                     }
-                    ResKind::Global | ResKind::ImageTable | ResKind::Sampler => None,
+                    ResKind::Global | ResKind::ImageTable | ResKind::RuntimeImage | ResKind::Sampler => None,
                 };
                 if let Some((address, bytes)) = range {
                     record(queue, address, bytes, Writer::SkippedShader {

@@ -1406,6 +1406,16 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
     bury(v, false);
 }
 
+/// The smallest copy of guest memory looked at for images in it (`Exec::follow_images`): a tiled
+/// image is at least one 64 KiB block.
+const COPIED_IMAGE_MIN: u64 = 64 << 10;
+
+/// `DS_COPIED_IMAGES=0`: copies of guest memory leave the images in it behind (comparison).
+fn copied_images_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_COPIED_IMAGES").map_or(true, |v| v != "0"))
+}
+
 /// The same for one that uploads recorded just now copy from or into (counted apart, no more).
 pub(crate) fn bury_copied(img: super::images::Evicted) {
     bury(vec![img], true);
@@ -5081,6 +5091,20 @@ fn give_back_guest() {
     }
 }
 
+/// Whether imports are to be dropped for want of host memory: `used` within `room` of `budget`,
+/// and counting them (`counted`, `hal::host_budget_counts_imports`).
+fn imports_short(counted: bool, used: u64, room: u64, budget: u64) -> bool {
+    counted && used.saturating_add(room) > budget
+}
+
+#[test]
+fn imports_go_for_want_of_memory_only_where_that_frees_some() {
+    const G: u64 = 1 << 30;
+    assert!(imports_short(true, 15 * G, 2 * G, 16 * G) && !imports_short(true, 13 * G, 2 * G, 16 * G));
+    // (Over the budget by any amount: a drop would leave the use as it is.)
+    assert!(!imports_short(false, 15 * G, 2 * G, 16 * G) && !imports_short(false, 40 * G, 2 * G, 16 * G));
+}
+
 /// Every second while this process's use of the host heap is within `HOST_ROOM` of its budget: the
 /// listed imports unused for `EVICT_MIN_FLIPS` or more are dropped, the coldest first, until the
 /// use is `HOST_TARGET` below the budget, as a remap drops them (`revalidate_spans`, its guest
@@ -5122,7 +5146,11 @@ fn evict_cold_imports() {
     let listed = if cap != 0 { spans_read().iter().filter(|s| s.valid).count() } else { 0 };
     let over_count = if cap != 0 && listed > cap { listed - cap * 3 / 4 } else { 0 };
     let (room, target, urgent) = host_margins(budget);
-    let short = used.saturating_add(room) > budget;
+    // (Only where the heap's use counts the imports: elsewhere no drop ever ends the shortage, and
+    // the windows went one after another each second, those programs read through the page table
+    // too, which no use stamps: a street in Resident Evil Requiem lost its walls for a frame a
+    // second on Metal, 2026-12-26.)
+    let short = imports_short(hal::host_budget_counts_imports(), used, room, budget);
     let trim = import_trim_flips();
     if trim != 0 {
         forget_unmapped_reads();
@@ -10323,6 +10351,11 @@ fn own_waits_line(flips: u64) -> String {
     format!("    own writes waited for per flip, reader for writer: {}\n", parts.join(", "))
 }
 
+/// The status line for indirect draws' arguments (`ARGS_ON_GPU`, `ARGS_REFUSED`).
+pub fn draw_args_line() -> String {
+    format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh, {} of culled triangles; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?}), triangles the program culls {:?}\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), ARGS_ON_GPU[3].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair), pair(&ARGS_REFUSED[5]))
+}
+
 fn flush_for_line(flips: u64) -> String {
     let g = FLUSH_FOR.lock();
     let Some(m) = g.as_ref() else { return String::new() };
@@ -10337,7 +10370,7 @@ fn flush_for_line(flips: u64) -> String {
             format!("{} for {who} {:.2} ms ({:.2}; last {:#x}+{:#x})", if why.is_empty() { "sync" } else { why }, per(x[1]) / 1e6, per(x[0]), x[2], x[3])
         })
         .collect();
-    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line() + &format!("    indirect draws with arguments taken on the GPU: {} plain, {} indexed, {} mesh; CPU reads of them that waited [count, us] by why not on the GPU: registers take its words {:?}, an instance offset slot {:?}, capture or check {:?}, no index size {:?}, the executor {:?} (held / past a label wait / batch_c / off or outside the mirror / a deferred run's batch {:?})\n", ARGS_ON_GPU[0].load(Ordering::Relaxed), ARGS_ON_GPU[1].load(Ordering::Relaxed), ARGS_ON_GPU[2].load(Ordering::Relaxed), pair(&ARGS_REFUSED[0]), pair(&ARGS_REFUSED[1]), pair(&ARGS_REFUSED[2]), pair(&ARGS_REFUSED[3]), pair(&ARGS_REFUSED[4]), ARGS_REFUSED_BY.each_ref().map(pair))
+    format!("    waits for own batches per flip by what for: {}\n", parts.join(", ")) + &span_import_line()
 }
 
 fn flush_site_lines(flips: u64) -> String {
@@ -11730,13 +11763,13 @@ fn clamp_pipe() -> Result<&'static MergePipe, String> {
 
 /// Draw argument records an executor uses in turn (`Exec::args_record`): more than its unfinished batches draw with.
 const ARGS_SLOTS: u64 = 1 << 15;
-/// Indirect draws that took their arguments on the GPU: plain, indexed, mesh.
-pub(super) static ARGS_ON_GPU: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// Single indirect draws whose CPU read of their arguments waited for GPU work (profiled runs only),
+/// Indirect draws that took their arguments on the GPU: plain, indexed, mesh, culled triangles.
+pub(super) static ARGS_ON_GPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Single indirect draws whose CPU read of their arguments waited for GPU work,
 /// [count, microseconds] by why they did not take them on the GPU: the draw's registers take words
 /// of them (`p(1)`), its vertex shader has an instance offset slot, a capture or argument check, no
-/// index size, the executor (split in `ARGS_REFUSED_BY`).
-pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// index size, the executor (split in `ARGS_REFUSED_BY`), triangles its program culls.
+pub(super) static ARGS_REFUSED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
 /// Of those the executor refused: held, past a label wait, a batch_c batch, the path off or outside
 /// the mirror, a deferred run's batch (open, or closed and not submitted).
 pub(super) static ARGS_REFUSED_BY: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
@@ -11751,7 +11784,18 @@ fn pair(c: &[AtomicU64; 2]) -> [u64; 2] {
 }
 
 fn args_on_gpu() -> bool {
-    super::tune::draw_args_gpu() && super::fe2::on() && super::resident::mirror_address() != 0 && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
+    super::tune::draw_args_gpu() && (args_in_place() || super::fe2::on() && super::resident::mirror_address() != 0) && !verify::enabled() && !sync_mode() && !DEVICE_LOST.load(Ordering::Relaxed)
+}
+
+/// Draw arguments are read where they are in guest memory, not in front end 2's mirror: Metal,
+/// whose GPU shares the memory (`Exec::guest_import_place`).
+fn args_in_place() -> bool {
+    cfg!(gpu_metal) && !super::fe2::on()
+}
+
+/// Whether the GPU can read draw arguments at [a, a + n) (`args_in_place`, or the mirror).
+fn args_reach(a: u64, n: u64) -> bool {
+    a % 4 == 0 && !super::homes::overlaps(a, n) && if args_in_place() { span(a, n).is_some_and(|(_, s, e)| s <= a && a + n <= e) } else { super::fe2::in_span(a, n) }
 }
 
 /// The pipeline of `rdna::kernels::draw_args`.
@@ -22638,6 +22682,74 @@ impl Exec {
         }
     }
 
+    /// A copy of guest bytes [src, src + bytes) to `dst` is about to be recorded: the GPU's images
+    /// it moves whole (`Images::copied_images`) are copied into images at the destination, in the
+    /// command stream. The destination's images, whose marks of this write are to be taken again.
+    /// An executor that records ahead of its turn stops where there is something to copy.
+    fn follow_images(&mut self, src: u64, dst: u64, bytes: u64) -> Vec<super::images::ImageKey> {
+        let found = super::images::with(|im| im.copied_images(src, dst, bytes));
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let ahead = self.held || self.deferred;
+        let own = |k: &super::images::ImageKey| self.held_clears.contains_key(k) || self.held_over.contains(k);
+        if ahead && found.iter().any(|c| !c.current || own(&c.src) || own(&c.dst)) {
+            self.stop("images moved by a copy of their memory");
+            return Vec::new();
+        }
+        let sources: Vec<_> = found.iter().filter(|c| !c.current).map(|c| c.src).collect();
+        if !sources.is_empty() {
+            self.xq_image_work();
+            self.resolve_fast_clears(&sources);
+            if self.stopped {
+                return Vec::new();
+            }
+            self.begin();
+            self.end_rendering();
+        }
+        let mut out = Vec::new();
+        for c in &found {
+            if c.current {
+                out.push(c.dst);
+                continue;
+            }
+            let (k, from, to) = match super::images::with(|im| im.follow_copy(c)) {
+                Ok(x) => x,
+                Err(e) => {
+                    crate::warn!("images: {:#x} not copied with its memory to {:#x}: {e}", c.src.base, c.dst.base);
+                    continue;
+                }
+            };
+            let levels: Vec<hal::ImageCopy> = (0..c.src.levels.max(1))
+                .map(|l| {
+                    let layers = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: l, base_array_layer: 0, layer_count: if c.src.ty3d { 1 } else { c.src.layers.max(1) } };
+                    let depth = if c.src.ty3d { (c.src.layers >> l).max(1) } else { 1 };
+                    hal::ImageCopy {
+                        src_subresource: layers,
+                        src_offset: hal::Offset3D::default(),
+                        dst_subresource: layers,
+                        dst_offset: hal::Offset3D::default(),
+                        extent: hal::Extent3D { width: (c.src.width >> l).max(1), height: (c.src.height >> l).max(1), depth },
+                    }
+                })
+                .collect();
+            let cmd = self.cmd();
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+            hal::Cmd::raw(cmd).copy_image(from, hal::Layout::General, to, hal::Layout::General, &levels);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            static SEEN: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+            let mut seen = SEEN.lock();
+            let seen = seen.get_or_insert_with(HashSet::new);
+            if seen.len() < 64 && seen.insert((c.src.base, c.dst.base)) {
+                crate::info!("images: {:#x} {}x{}x{} {:?} copied to {:#x} with its memory (logged once)", c.src.base, c.src.width, c.src.height, c.src.layers, c.src.format, k.base);
+            }
+            out.push(k);
+        }
+        out
+    }
+
     /// Writes the write-watched argument homes' GPU-written parts back and
     /// drops the homes (the main command processor when it plans a parallel
     /// run: no worker records).
@@ -26586,13 +26698,19 @@ impl Exec {
     /// Whether the GPU can take indirect draws' arguments at `reads` itself (`args_record`): what
     /// `flush_if_writes` would wait for is submitted, not waited for.
     pub fn submit_args(&mut self, reads: &[(u64, u64)]) -> bool {
-        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !super::fe2::in_span(a, n) || super::homes::overlaps(a, n)) {
+        if self.deferred || self.held || self.past_grow || !args_on_gpu() || reads.iter().any(|&(a, n)| !args_reach(a, n)) {
             return false;
         }
         if self.pending.overlaps_any(reads) {
             self.submit_for("draw arguments");
         }
-        true
+        !reads.iter().any(|&(a, n)| self.args_from_cpu(a, n))
+    }
+
+    /// Whether a write of ours that the CPU has still to make reaches the draw arguments at
+    /// [a, a + n), and could land after the GPU read them in place.
+    fn args_from_cpu(&self, a: u64, n: u64) -> bool {
+        args_in_place() && self.cpu_write_to_come_at(a, n).0
     }
 
     /// Whether an indirect draw's arguments at [a, a + n) are still to be written by submitted
@@ -26607,7 +26725,7 @@ impl Exec {
             1
         } else if self.batch_c {
             2
-        } else if !args_on_gpu() || !super::fe2::in_span(a, n) || super::homes::overlaps(a, n) {
+        } else if !args_on_gpu() || !args_reach(a, n) {
             3
         } else {
             4
@@ -26627,16 +26745,27 @@ impl Exec {
             }
             self.submit_for("draw arguments");
         }
+        if self.args_from_cpu(a, n) {
+            ARGS_WHY.with(|c| c.set(3));
+            return false;
+        }
         true
     }
 
     /// A record `rdna::kernels::draw_args` makes, in this batch's prologue, of the indirect
     /// arguments at guest `a`: the buffer, its offset there and its device address.
-    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32) -> Result<(hal::Buffer, u64, u64), String> {
+    /// `tris`: for a draw of triangles its index size (| 256: a list) and its record's address.
+    pub(super) fn args_record(&mut self, a: u64, kind: u32, group: u32, indices: u32, tris: (u32, u64)) -> Result<(hal::Buffer, u64, u64), String> {
         args_pipe()?;
-        let bytes = if kind == rdna::kernels::ARGS_INDEXED { 20 } else { 16 };
-        let (_, off, _) = self.fe2_place_as(super::resident::place::INDIRECT, a, bytes, false).ok_or_else(|| format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)"))?;
-        let src = super::resident::mirror_address() + off;
+        let bytes = if matches!(kind, rdna::kernels::ARGS_INDEXED | rdna::kernels::ARGS_TRIS_INDEXED) { 20 } else { 16 };
+        let unmapped = || format!("indirect arguments {a:#x} are not mapped GPU memory (draw skipped)");
+        let src = if args_in_place() {
+            let (buf, start, _) = span(a, bytes).ok_or_else(unmapped)?;
+            hal::buffer_address(buf) + (a - start)
+        } else {
+            let (_, off, _) = self.fe2_place_as(super::resident::place::INDIRECT, a, bytes, false).ok_or_else(unmapped)?;
+            super::resident::mirror_address() + off
+        };
         let each = 4 * rdna::kernels::ARGS_RECORD as u64;
         let (buf, va) = match self.args_buf {
             Some(b) => b,
@@ -26649,8 +26778,8 @@ impl Exec {
         self.args_next += 1;
         let dst = va + at;
         let _ = self.open_pre();
-        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, 0]);
-        ARGS_ON_GPU[kind as usize].fetch_add(1, Ordering::Relaxed);
+        self.pre_args.push([src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, tris.0, tris.1 as u32, (tris.1 >> 32) as u32]);
+        ARGS_ON_GPU[(kind as usize).min(3)].fetch_add(1, Ordering::Relaxed);
         Ok((buf, at, dst))
     }
 
@@ -32644,6 +32773,18 @@ impl Exec {
         cull_census(&p);
         pcopy_census(&p, groups, indirect.is_some());
         lap.mark(1);
+        // A copy of memory that GPU images lie in moves those images too.
+        let mut followed = Vec::new();
+        if indirect.is_none() && (0x204..0x207).all(|r| cp.reg(Space::Sh, r) == 0) {
+            let local = [0x207, 0x208, 0x209].map(|r| cp.reg(Space::Sh, r) & 0xFFFF);
+            let whole = initiator & (1 << 5) == 0;
+            if let Some((src, dst, bytes)) = verify::word_copy(&p, groups, local).filter(|c| whole && c.2 >= COPIED_IMAGE_MIN && copied_images_on()) {
+                followed = self.follow_images(src, dst, bytes);
+                if self.stopped {
+                    return Err(STOPPED.into());
+                }
+            }
+        }
         // `tune join`: a later command of the open batched run, recorded as its data alone
         // (2: only predicted here, and compared where the full path appends it).
         let mut join_pred: Option<Vec<u32>> = None;
@@ -33032,6 +33173,15 @@ impl Exec {
                 }
                 None => im.note_writes(&writes_here, &sized_here, &marked_here),
             });
+        }
+        if !followed.is_empty() {
+            // (The copy's own write covers them in guest memory: their content is not there.)
+            for k in &followed {
+                self.held_over.remove(k);
+            }
+            if !self.held {
+                super::images::with(|im| followed.iter().for_each(|k| im.clear_supersedes_overwrite(k)));
+            }
         }
         if let Some((base, bytes, element)) = &block_pass {
             self.single_clear_pass(*base, *bytes, element);
