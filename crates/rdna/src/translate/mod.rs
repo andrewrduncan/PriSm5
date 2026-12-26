@@ -1254,8 +1254,18 @@ pub fn info_once() -> bool {
 /// spec's hash. Without a given set: `DS_READ_ORDER=1`.
 pub fn read_order() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (Diagnosis, sports/mw4-faultb: the bit alone, without `GIVEN`, turns it on and leaves every
+    // other switch to the environment: the runtime's live `tune read_order`.)
+    let s = tr_set_now();
+    if s & tr_set::GIVEN == 0 && s & tr_set::READ_ORDER != 0 {
+        return true;
+    }
     tr_set_says(tr_set::READ_ORDER).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_READ_ORDER").ok().as_deref() == Some("1")))
 }
+
+/// Programs translated, by whether `read_order` was on for them [off, on] (diagnosis: a replay
+/// block's translations under the other setting).
+pub static READ_ORDER_TRANSLATED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Programs translated with acquire waits (`read_order`), their waits, and the first programs'
 /// code hashes (FNV-1a over the words; for the status line).
@@ -5835,7 +5845,11 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         lds_fences: 0,
         sync_starts: Vec::new(),
         sync_steps: None,
-        acquire_waits: if read_order() { read_order::acquire_waits(code) } else { BTreeSet::new() },
+        acquire_waits: {
+            let ro = read_order();
+            READ_ORDER_TRANSLATED[ro as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ro { read_order::acquire_waits(code) } else { BTreeSet::new() }
+        },
         lds_state: 0,
         lane_guard: false,
         masked_skips: 0,

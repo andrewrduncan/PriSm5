@@ -737,6 +737,13 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                     _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>]".into()),
                 }
             }
+            "hashset" => {
+                // `hashset <hex code hashes, comma-separated>`: the programs the next replay's
+                // `DS_REPLAY_HASH` copies and hashes (`gpu::replay_hash`).
+                let n = gpu::replay_hash::set_programs(parts.next().unwrap_or(""));
+                info!("control: replay hash set: {n} programs");
+                Ok(())
+            }
             "timeline" => {
                 // `timeline <flips>`: spans of command processing and GPU
                 // batches over the next flips (`gpu::timeline`).

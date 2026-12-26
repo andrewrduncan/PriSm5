@@ -3045,6 +3045,19 @@ impl Exec {
     /// Executes a draw with the graphics state of `cp`; returns what
     /// happened (frame captures).
     pub fn draw(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
+        // (`DS_SNAP`: the window before and after an indexed draw whose indices lie in it.)
+        let snap = args.index.filter(|&(a, size)| Self::snap_hits(a, args.count as u64 * size as u64, true)).map(|(a, _)| format!("draw-i{a:x}-n{}", args.count));
+        if let Some(w) = &snap {
+            self.snap(&format!("before-{w}"));
+        }
+        let r = self.draw_snapped(cp, args);
+        if let Some(w) = &snap {
+            self.snap(&format!("after-{w}"));
+        }
+        r
+    }
+
+    fn draw_snapped(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         if super::ballast_progs().is_empty() {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());
@@ -5047,6 +5060,12 @@ impl Exec {
             }
             if super::super::tune::race_checks() {
                 self.note_unordered(&bounds, &[vs.addr, ps_addr], true);
+            }
+            if super::super::replay_hash::access_on() {
+                let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
+                let reads: Vec<(u64, u64)> = bounds.iter().flat_map(|b| b.reads.iter().copied()).chain(ib).collect();
+                let writes: Vec<(u64, u64)> = bounds.iter().flat_map(|b| b.writes.iter().copied()).collect();
+                super::super::replay_hash::access_command(&self.name, format!("draw vs {:#x} ps {ps_addr:#x}", vs.addr), reads, writes);
             }
             if super::job_census_on() {
                 let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));

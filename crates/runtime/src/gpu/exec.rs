@@ -45,6 +45,20 @@ pub fn request_cs_dump(addr: u64) {
     CS_DUMP.store(addr, Ordering::Release);
 }
 
+/// `DS_CSDUMP_SYNC=1` (diagnosis): a `csdump` first submits what the queue recorded (the dispatch
+/// itself included) and waits for it, so the dump holds what the GPU left in guest memory: what
+/// the dispatch read, apart from what it writes itself. Not in parallel workers or deferred
+/// executors, which say so in the dump's line.
+fn cs_dump_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_CSDUMP_SYNC").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the asked dump (`csdump`) is for `addr`.
+fn cs_dump_wanted(addr: u64) -> bool {
+    CS_DUMP.load(Ordering::Relaxed) == addr
+}
+
 /// The asked dump (`csdump`): each buffer resource's guest bytes (its stride times its records,
 /// up to 64 MiB) as `cs-<program>-res<N>-<base>.bin`, with a log line naming them. Guest memory
 /// as it stands when the dispatch is recorded: GPU-written ranges hold what was written back
@@ -1505,7 +1519,7 @@ pub(crate) fn reap_images_now() -> usize {
 const REAP_IMAGE_BYTES: u64 = 256 << 20;
 
 fn reap_dead_spans() {
-    if GRAVEYARD_LEN.load(Ordering::Acquire) == 0 {
+    if GRAVEYARD_LEN.load(Ordering::Acquire) == 0 || super::tune::keep_dead() {
         return;
     }
     backlog_watch(oldest_open_gen());
@@ -7652,6 +7666,97 @@ fn barrier_queue() -> Option<&'static str> {
     Q.get_or_init(|| std::env::var("DS_BARRIER_QUEUE").ok().filter(|v| !v.is_empty())).as_deref()
 }
 
+/// `DS_QUEUE_SERIAL=1` (diagnosis): every submission of an immediate executor waits until every
+/// batch handed over before it, by any queue, has completed, and holds `QUEUE_SERIAL` from that
+/// wait to its own hand-over, so no two queues' batches run at once and they run in hand-over
+/// order. Each wait ends after 2 s (counted in `QUEUE_SERIAL_N[1]`): a batch waiting on the GPU
+/// for work not yet handed over cannot deadlock it.
+/// `tune queue_serial`: 1 every queue as above; 2 only the graphics queue, an asynchronous
+/// compute queue's id (32 = acb0x20, 40 = acb0x28, 82 = acb0x52) only that queue: its
+/// batches run alone (each waits for every earlier batch, and every other queue's submission
+/// waits for its latest one); the others overlap each other as usual. One direction only: see
+/// `serial_wait_for`.
+fn queue_serial() -> bool {
+    super::tune::queue_serial()
+}
+
+/// Whether executor `name` is the queue `tune queue_serial` names (`queue_serial`).
+fn serial_queue_is(v: u64, name: &str) -> bool {
+    match v {
+        1 => true,
+        2 => name == "gpu-gfx",
+        id => compute_id(name) == Some(id),
+    }
+}
+
+/// An asynchronous compute queue's id from its executor's name (`gpu-acb0x28` → 0x28).
+fn compute_id(name: &str) -> Option<u64> {
+    name.strip_prefix("gpu-acb0x").and_then(|h| u64::from_str_radix(h, 16).ok())
+}
+
+/// `tune queue_serial`: the sequence number executor `name`'s submission waits for (all
+/// batches up to it completed; 0: none), from each queue's latest batch `last`, `next` the
+/// sequence its own batch gets. 1: every earlier batch; 2 or a compute queue's id: that queue
+/// alone (it waits for every earlier batch, the others for its latest). One direction only:
+/// `0x100 | q` the graphics queue waits for compute queue q's latest batch (q 0: every compute
+/// queue's), `0x200 | q` compute queue q (0: every one) waits for the graphics queue's latest,
+/// `0x300 | q` both; `0x400` the graphics queue waits for its own latest batch only, and
+/// `0x400 | k` only before a replayed frame's (k+1)-th graphics batch (the caller's: one join).
+/// (Completion is counted in order: waiting for a batch waits for every batch before it too.)
+fn serial_wait_for(v: u64, name: &str, last: &std::collections::BTreeMap<String, u64>, next: u64) -> u64 {
+    let gfx = name == "gpu-gfx";
+    let q = v & 0xFF;
+    match v & !0xFF {
+        0x100 if gfx => last.iter().filter(|(n, _)| compute_id(n).is_some_and(|id| q == 0 || id == q)).map(|(_, &s)| s).max().unwrap_or(0),
+        0x200 if compute_id(name).is_some_and(|id| q == 0 || id == q) => last.get("gpu-gfx").copied().unwrap_or(0),
+        0x300 => serial_wait_for(0x100 | q, name, last, next).max(serial_wait_for(0x200 | q, name, last, next)),
+        0x400 if gfx => last.get("gpu-gfx").copied().unwrap_or(0),
+        0x100 | 0x200 | 0x400 => 0,
+        _ if serial_queue_is(v, name) => next.saturating_sub(1),
+        _ => {
+            let named = last.iter().filter(|(n, _)| serial_queue_is(v, n)).map(|(_, &s)| s).max().unwrap_or(0);
+            if v == 1 { 0 } else { named }
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn serial_queue_names_one_queue() {
+    assert!(serial_queue_is(1, "gpu-acb0x52") && serial_queue_is(1, "gpu-gfx"));
+    assert!(serial_queue_is(2, "gpu-gfx") && !serial_queue_is(2, "gpu-acb0x28"));
+    assert!(serial_queue_is(0x28, "gpu-acb0x28") && !serial_queue_is(0x28, "gpu-acb0x20") && !serial_queue_is(0x28, "gpu-gfx"));
+    let last = std::collections::BTreeMap::from([("gpu-gfx".to_string(), 10), ("gpu-acb0x28".to_string(), 7), ("gpu-acb0x52".to_string(), 9)]);
+    assert_eq!(serial_wait_for(1, "gpu-gfx", &last, 12), 11);
+    assert_eq!(serial_wait_for(2, "gpu-acb0x28", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x100, "gpu-gfx", &last, 12), 9);
+    assert_eq!(serial_wait_for(0x128, "gpu-gfx", &last, 12), 7);
+    assert_eq!(serial_wait_for(0x128, "gpu-acb0x28", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x252, "gpu-acb0x52", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x252, "gpu-acb0x28", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x200, "gpu-gfx", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x300, "gpu-gfx", &last, 12), 9);
+    assert_eq!(serial_wait_for(0x300, "gpu-acb0x28", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x400, "gpu-gfx", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x400, "gpu-acb0x28", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x403, "gpu-acb0x28", &last, 12), 0, "one join: graphics only");
+}
+
+/// `queue_serial` `0x400 | k`: graphics batches handed over since the replayed frame began
+/// (`serial_frame_begin`), and the most in one frame.
+static SERIAL_GFX_IN_FRAME: AtomicU64 = AtomicU64::new(0);
+static SERIAL_GFX_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// A replayed frame begins (`replay`): `queue_serial` `0x400 | k` counts its graphics batches.
+pub(super) fn serial_frame_begin() {
+    SERIAL_GFX_IN_FRAME.store(0, Ordering::Relaxed);
+}
+
+/// `queue_serial`: each queue's latest batch, by executor name (the sequence its submission
+/// saw as next while holding the lock: no other queue hands over while it is held).
+static QUEUE_SERIAL: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
+/// `DS_QUEUE_SERIAL`: [waits, waits ended by the 2 s limit].
+static QUEUE_SERIAL_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// `DS_UNORDERED_DIAG`: the graphics queue's parallel workers' dispatches by program.
 static WORKER_PROGS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
@@ -9374,6 +9479,163 @@ impl Exec {
     }
 }
 
+/// `DS_SNAP=<hex address>:<hex window>:<flip>` (diagnosis): in one flip, the first 64 KiB at the
+/// address after every dispatch that binds a buffer overlapping [address, address + window) and
+/// before and after every indexed draw whose indices lie there. The flip is the one after the
+/// first such draw from `<flip>` on (the frame counter alone says nothing of where a title is:
+/// loading runs fast). Nothing is recorded for it: the queue submits what it recorded and waits
+/// (`snap_bytes`), and the host reads guest memory, which the GPU writes in place there; where
+/// front end 2's mirror holds the range instead, nothing is read (logged). Written as
+/// `snap-<order>-<queue>-b<batch>-<what>.bin` in the run directory, a log line each.
+fn snap_spec() -> Option<(u64, u64, u64)> {
+    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let v = std::env::var("DS_SNAP").ok()?;
+        let mut it = v.split(':');
+        let hex = |x: Option<&str>| x.and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
+        Some((hex(it.next())?, hex(it.next())?, it.next()?.trim().parse().ok()?))
+    })
+}
+
+/// `DS_SNAP_CS=<hex code hash>[,...]` (diagnosis, with `DS_SNAP`): in the snapshot flip, after
+/// each dispatch of a program with one of those code hashes (`Prepared::code_hash`, as the
+/// store's code file names them), every buffer resource (up to 4 MiB each) read as `snap_bytes`
+/// reads, as `snap-<order>-<queue>-b<batch>-cs<program>-h<hash>-w<wave>-res<n>-<base>.bin`.
+fn snap_cs() -> &'static [u64] {
+    static S: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::env::var("DS_SNAP_CS").unwrap_or_default().split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// `DS_SNAP`: the flip snapshots are taken in (0: none chosen yet), and how many were taken.
+static SNAP_AT: AtomicU64 = AtomicU64::new(0);
+static SNAP_N: AtomicU64 = AtomicU64::new(0);
+const SNAP_BYTES: u64 = 64 << 10;
+const SNAP_MAX: u64 = 512;
+
+/// The flip being recorded (as `csdump` names it).
+fn snap_flip() -> u64 {
+    crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1
+}
+
+impl Exec {
+    /// `DS_SNAP`: whether [a, a + n) overlaps the window in the snapshot flip; a draw's (`draw`)
+    /// from the armed flip on chooses the snapshot flip, the next one.
+    pub(super) fn snap_hits(a: u64, n: u64, draw: bool) -> bool {
+        let Some((s, w, f)) = snap_spec() else { return false };
+        if !(a < s + w && s < a.saturating_add(n)) {
+            return false;
+        }
+        let now = snap_flip();
+        if draw && now >= f && SNAP_AT.load(Ordering::Relaxed) == 0 {
+            SNAP_AT.store(now + 1, Ordering::Relaxed);
+            crate::info!("snap: armed by a draw at flip {now}: snapshots in flip {}", now + 1);
+        }
+        SNAP_AT.load(Ordering::Relaxed) == now
+    }
+
+    /// Guest [a, a + n) after all this queue recorded so far completed on the GPU: submitted and
+    /// waited for, then read by the host. None: a parallel worker or held executor (which
+    /// may not submit), front end 2's mirror holds the range (guest memory is not what the GPU
+    /// holds), or it can't be read.
+    pub(super) fn snap_bytes(&mut self, a: u64, n: u64) -> Result<Vec<u8>, &'static str> {
+        if self.deferred || self.held {
+            return Err("parallel worker or held executor");
+        }
+        if super::fe2::in_span(a, n) && super::resident::backed_now(a, n) {
+            return Err("the mirror holds it");
+        }
+        self.submit_for("snap");
+        self.wait_own();
+        if !super::cp::guest_readable(a, n) {
+            return Err("not readable");
+        }
+        Ok(unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) }.to_vec())
+    }
+
+    /// `DS_SNAP_CS`: a listed program's buffers after its dispatch, in the snapshot flip.
+    pub(super) fn snap_program(&mut self, p: &Prepared) {
+        if snap_spec().is_none() || !snap_cs().contains(&p.code_hash) || SNAP_AT.load(Ordering::Relaxed) != snap_flip() {
+            return;
+        }
+        let order = SNAP_N.fetch_add(1, Ordering::Relaxed);
+        if order >= SNAP_MAX {
+            return;
+        }
+        let w = if p.tr.spec.wave64 { 64 } else { 32 };
+        for (i, r) in p.resources.iter().enumerate() {
+            let Resolved::Buffer(v) = r else { continue };
+            let n = (v.stride.max(4) as u64 * v.num_records as u64).min(4 << 20) & !3;
+            if n == 0 {
+                continue;
+            }
+            let name = format!("snap-{order:03}-{}-b{}-cs{:x}-h{:016x}-w{w}-res{i}-{:x}.bin", self.name, self.batch_count, p.addr, p.code_hash, v.base);
+            match self.snap_bytes(v.base, n) {
+                Ok(b) => {
+                    if let Some(dir) = crate::run_dir() {
+                        let _ = std::fs::write(dir.join(&name), b);
+                    }
+                    crate::info!("snap: {name} (flip {})", snap_flip());
+                }
+                Err(why) => crate::warn!("snap: {name} not taken: {why}"),
+            }
+        }
+    }
+
+    /// `DS_REPLAY_HASH`: copies, on the card, the buffer bindings of dispatch `index` the plan
+    /// marks read (`after` false: recorded before the dispatch) or written (true: after it) from
+    /// the buffers the bindings use into this executor's staging buffer, between barriers that
+    /// order them after all earlier work and before all later work and the host's read
+    /// (`replay_hash`).
+    fn replay_hash_copy(&mut self, p: &Prepared, bound: &Bound, index: u32, after: bool) {
+        let list: Vec<_> = bound.hash_ranges.iter().filter(|r| if after { r.4 } else { r.3 }).cloned().collect();
+        if list.is_empty() {
+            return;
+        }
+        let cmd = self.cmd();
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
+        for (res, base, len, _, _, placement, src) in list {
+            match super::replay_hash::reserve(&self.name, len) {
+                Ok(Some((sb, at))) => {
+                    hal::Cmd::raw(cmd).copy_buffer(src.buffer, sb, &[hal::BufferCopy { src_offset: src.offset, dst_offset: at, size: len }]);
+                    super::replay_hash::note(
+                        &self.name,
+                        super::replay_hash::Pending {
+                            at,
+                            len,
+                            key: super::replay_hash::Key { queue: self.name.clone(), index },
+                            what: super::replay_hash::Range { res, base, len, after, placement: format!("{placement:?}"), cs: p.addr, code: p.code_hash },
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => crate::warn!("replay hash: no staging buffer: {e}"),
+            }
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
+    }
+
+    /// `DS_SNAP`: one snapshot of the window's first 64 KiB, named by `what`.
+    pub(super) fn snap(&mut self, what: &str) {
+        let Some((s, _, _)) = snap_spec() else { return };
+        let order = SNAP_N.fetch_add(1, Ordering::Relaxed);
+        if order >= SNAP_MAX {
+            return;
+        }
+        let name = format!("snap-{order:03}-{}-b{}-{what}.bin", self.name, self.batch_count);
+        match self.snap_bytes(s, SNAP_BYTES) {
+            Ok(b) => {
+                if let Some(dir) = crate::run_dir() {
+                    let _ = std::fs::write(dir.join(&name), b);
+                }
+                crate::info!("snap: {name} (flip {})", snap_flip());
+            }
+            Err(why) => crate::warn!("snap: {name} not taken: {why}"),
+        }
+    }
+}
+
 /// `DS_TAP_ARGS` (diagnosis): a host buffer of 16-byte slots the indirect dispatches' arguments are
 /// copied into, and the copies not logged yet (slot, program, flip).
 struct ArgsTap {
@@ -9905,6 +10167,9 @@ struct Bound {
     /// The stage's SGPR data offset as pushed (`Spec::sgpr_pc`): (byte
     /// offset in the push constants, dword offset in the ring).
     sgpr_base: Option<(u32, u32)>,
+    /// `DS_REPLAY_HASH` while a replay iteration runs: each buffer binding as (resource, guest
+    /// base, bytes, read, written, placement, the bound buffer's range of those bytes).
+    hash_ranges: Vec<(u32, u64, u64, bool, bool, Placement, hal::BufferRange)>,
     /// The binding of its SGPR data when that is a uniform buffer
     /// (`BindingKind::SgprUniform`); its other buffers are storage buffers.
     ubo: Option<u32>,
@@ -13031,6 +13296,35 @@ mod span_lookup_tests {
         let words = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(meta as u64) as *const u32, len as usize / 4) };
         assert!(words.iter().all(|&w| w == u32::MAX), "every quad drawn");
         MEM.lock().unmap_range(meta, meta + size);
+    }
+
+    /// `DS_SNAP`'s read (`Exec::snap_bytes`): what the GPU work recorded before it left in guest
+    /// memory, and none of what is recorded after it; recording goes on after it as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_snapshot_holds_the_work_before_it_and_none_after() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let len = (64u64 << 10).next_multiple_of(PAGE);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let at = crate::mem::MMAP_BASE + 0x7400_0000;
+        MEM.lock().map(at, len, VmaKind::Direct, prot, phys, 0, "snap test").unwrap();
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xab, len as usize) };
+        let mut exec = super::Exec::new("snap").unwrap();
+        exec.begin();
+        assert!(exec.fill_in_place(at, len, 0x1111_1111).unwrap(), "the first fill is recorded");
+        let first = exec.snap_bytes(at, len).unwrap();
+        assert!(first.iter().all(|&b| b == 0x11), "the snapshot holds the fill recorded before it");
+        exec.begin();
+        assert!(exec.fill_in_place(at, len / 2, 0x2222_2222).unwrap(), "recording goes on after it");
+        assert!(first.iter().all(|&b| b == 0x11), "a snapshot taken is a copy");
+        let second = exec.snap_bytes(at, len).unwrap();
+        assert!(second[..len as usize / 2].iter().all(|&b| b == 0x22) && second[len as usize / 2..].iter().all(|&b| b == 0x11), "the second holds both fills, each where it went");
+        MEM.lock().unmap_range(at, at + len);
     }
 
     /// A table of 4 GiB and more that goes on past a hole in the guest's mappings is read through the
@@ -21828,6 +22122,29 @@ impl Exec {
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             st.restart();
         }
+        let _serial = (queue_serial() && !self.deferred && !self.par_worker).then(|| {
+            let mut g = QUEUE_SERIAL.lock();
+            let mut v = super::tune::queue_serial_value();
+            if v & !0xFF == 0x400 && v & 0xFF != 0 && self.name == "gpu-gfx" {
+                // One join only: before the frame's (k+1)-th graphics batch.
+                let n = SERIAL_GFX_IN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+                SERIAL_GFX_MOST.fetch_max(n, Ordering::Relaxed);
+                v = if n == (v & 0xFF) + 1 { 0x400 } else { 0 };
+            }
+            let upto = serial_wait_for(v, &self.name, &g, next_seq());
+            g.insert(self.name.clone(), next_seq());
+            let n = QUEUE_SERIAL_N[0].fetch_add(1, Ordering::Relaxed);
+            if !wait_done_for(upto, std::time::Duration::from_secs(2)) {
+                let t = QUEUE_SERIAL_N[1].fetch_add(1, Ordering::Relaxed);
+                if t < 20 {
+                    crate::warn!("gpu[{}]: DS_QUEUE_SERIAL: earlier batches not done after 2 s (done {}, next {}); submitted anyway", self.name, done_seq(), next_seq());
+                }
+            }
+            if n % 20000 == 0 {
+                crate::info!("gpu: DS_QUEUE_SERIAL: {} waits, {} ended by the limit; at most {} graphics batches in a replayed frame", n + 1, QUEUE_SERIAL_N[1].load(Ordering::Relaxed), SERIAL_GFX_MOST.load(Ordering::Relaxed));
+            }
+            g
+        });
         self.end_rendering();
         st.mark(1);
         st.mark(2);
@@ -30816,6 +31133,20 @@ impl Exec {
                                 crate::info!("place: {:?} shader {:#x} resource {i} {base:#x}+{size:#x} ({what}){}: {placement:?}", p.stage, p.addr, if found.tr.plan.resources[i].written { " written" } else { "" });
                             }
                         }
+                        if super::replay_hash::active() && super::replay_hash::chosen(p.code_hash) {
+                            let pr = &found.tr.plan.resources[i];
+                            if matches!(*res_i, Resolved::Global(_, None)) {
+                                super::replay_hash::by_address(p.addr, p.code_hash);
+                            } else if info.buffer != fx.dummy && info.buffer != hal::Buffer::default() && bound_size > 0 && (pr.read || pr.written) {
+                                let len = bound_size.min(info.range.saturating_sub(bias)).min(super::replay_hash::RANGE_MAX) & !3;
+                                if bound_size > super::replay_hash::RANGE_MAX {
+                                    super::replay_hash::cut();
+                                }
+                                if len > 0 {
+                                    bound.hash_ranges.push((i as u32, base, len, pr.read, pr.written, placement, hal::BufferRange { buffer: info.buffer, offset: info.offset + bias, range: len }));
+                                }
+                            }
+                        }
                         // `Spec::hw_bounds`: loads past the binding's range read 0 on
                         // the device. An empty or unmapped resource binds a null
                         // descriptor (the dummy buffer may hold data); a buffer whose
@@ -32350,6 +32681,7 @@ impl Exec {
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::tune::prep_memo();
         let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
+        let hash_here = super::replay_hash::active() && !self.deferred && !self.par_worker && !self.held;
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,
@@ -32992,6 +33324,25 @@ impl Exec {
         let qp = self.slots[self.cur].queries;
         let ti = self.batch_shaders.len() as u32;
         let batched = p.tr.out.batched;
+        if super::replay_hash::access_on() {
+            let mut reads = bound.reads.clone();
+            if let Some(ia) = indirect {
+                reads.push((ia, 12));
+            }
+            super::replay_hash::access_command(&self.name, format!("cs {:#x}", p.addr), reads, writes_here.clone());
+        }
+        let hash_index = if super::replay_hash::active() && super::replay_hash::chosen(p.code_hash) {
+            if hash_here && !batched {
+                let k = super::replay_hash::next_index(&self.name);
+                self.replay_hash_copy(&p, &bound, k, false);
+                Some(k)
+            } else {
+                super::replay_hash::skipped();
+                None
+            }
+        } else {
+            None
+        };
         let stamped = !batched && stamp_worth(indirect.map_or(Some(groups[0] as u64 * groups[1] as u64 * groups[2] as u64), |_| None), 256);
         // Counted as a use only when stamps are recorded (an open batched
         // dispatch takes more commands while nothing was recorded since).
@@ -33528,6 +33879,23 @@ impl Exec {
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
             self.tap_args(p.addr, buf, off);
+        }
+        if let Some(k) = hash_index {
+            self.replay_hash_copy(&p, &bound, k, true);
+        }
+        self.snap_program(&p);
+        if snap_spec().is_some() && p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if Self::snap_hits(v.base, v.extent().max(1), false))) {
+            let kind = p.resources.first().and_then(|r| match r { Resolved::Buffer(v) if super::cp::guest_readable(v.base, 8) => Some(unsafe { std::ptr::read_unaligned((v.base + 4) as *const u32) }), _ => None });
+            self.snap(&format!("after-cs-{:x}-r0w1-{}", p.addr, kind.map_or("x".to_string(), |k| k.to_string())));
+        }
+        if cs_dump_sync() && cs_dump_wanted(p.addr) {
+            if self.deferred || self.par_worker || self.held {
+                crate::info!("csdump: cs {:#x}: not synchronized (deferred {}, parallel worker {}, held {})", p.addr, self.deferred, self.par_worker, self.held);
+            } else {
+                self.submit_for("csdump");
+                self.wait_own();
+                crate::info!("csdump: cs {:#x}: synchronized (the queue's work up to and with this dispatch completed)", p.addr);
+            }
         }
         cs_dump(&p);
         stamp(2);

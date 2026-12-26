@@ -2936,6 +2936,7 @@ const LABEL_LOG_CAP: usize = 1 << 15;
 
 fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, packet: u64) {
     let a = addr & !7;
+    super::replay_hash::access_label(queue, kind, a);
     if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains_key(&a)) {
         return;
     }

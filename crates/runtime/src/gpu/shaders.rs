@@ -5089,8 +5089,10 @@ fn tr_set_in_force() -> u32 {
     use rdna::translate::tr_set as bit;
     let asked = super::tune::tr_set();
     let set = set_in_force(asked);
+    // (Diagnosis, sports/mw4-faultb: `tune read_order` puts its bit into every spec made now.)
+    let ro = if super::tune::read_order() { bit::READ_ORDER } else { 0 };
     if set == 0 {
-        return 0;
+        return ro;
     }
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let pair = (asked as u64) << 32 | set as u64;
@@ -5104,7 +5106,7 @@ fn tr_set_in_force() -> u32 {
         };
         crate::info!("translation set: tr_set {asked} asked for, {set} in force ({floats}{})", if set != asked { "; bit 128 (once the fixed addresses) means nothing now" } else { "" });
     }
-    set
+    set | ro
 }
 
 /// [`tr_set_in_force`]'s rule: a set without its `GIVEN` bit is none, a given one loses the retired

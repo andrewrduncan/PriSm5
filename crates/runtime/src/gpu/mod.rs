@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 296] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,9 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "keep_dead", env: "DS_KEEP_DEAD", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "read_order", env: "DS_READ_ORDER", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1063,6 +1066,10 @@ pub mod tune {
 
     const STENCIL_FEED: usize = 283;
     const LFE_FOLD: usize = 284;
+    // (Diagnosis only, sports/mw4-faultb: past main's slots.)
+    const QUEUE_SERIAL: usize = 293;
+    const KEEP_DEAD: usize = 294;
+    const READ_ORDER: usize = 295;
     const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
@@ -1766,6 +1773,9 @@ pub mod tune {
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
+        assert_eq!(ALL[QUEUE_SERIAL].name, "queue_serial");
+        assert_eq!(ALL[KEEP_DEAD].name, "keep_dead");
+        assert_eq!(ALL[READ_ORDER].name, "read_order");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
@@ -1781,6 +1791,32 @@ pub mod tune {
     #[inline]
     pub fn promises() -> bool {
         get(PROMISES) != 0
+    }
+
+    /// `DS_QUEUE_SERIAL=1` (diagnosis, live): every submission waits for all earlier
+    /// batches of every queue (`exec::queue_serial`).
+    pub fn queue_serial() -> bool {
+        get(QUEUE_SERIAL) != 0
+    }
+
+    /// `queue_serial`'s value (1 all queues, else the one queue it names: `exec::queue_serial`).
+    pub fn queue_serial_value() -> u64 {
+        get(QUEUE_SERIAL)
+    }
+
+    /// `DS_KEEP_DEAD=1` (diagnosis, live): dropped import windows are never freed while it is
+    /// on (`exec::reap_dead_spans`): a card address that outlives its window still reads the
+    /// window's last contents instead of memory reused since. Pins their host memory.
+    pub fn keep_dead() -> bool {
+        get(KEEP_DEAD) != 0
+    }
+
+    /// `DS_READ_ORDER=1` (live; diagnosis, sports/mw4-faultb): specs made from then on carry
+    /// `rdna::translate::tr_set::READ_ORDER` (`shaders::tr_set_in_force`), so they are hashed and
+    /// translated with NATIVE's `read_order` whatever the set: a spec keeps the setting it was made
+    /// under, translated whenever.
+    pub fn read_order() -> bool {
+        get(READ_ORDER) != 0
     }
 
     /// Dispatches ordered by the title's synchronization only.
@@ -3800,6 +3836,7 @@ pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
 mod replay_guest;
+pub mod replay_hash;
 pub mod retire;
 pub mod threadcpu;
 

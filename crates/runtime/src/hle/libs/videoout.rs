@@ -526,6 +526,7 @@ fn vblank_thread() {
             if let Some(a) = attr {
                 crate::gpu::capture::note_display_size(a.width, a.height);
             }
+            *LAST_SHOWN.lock() = Some((b.addr, b.set));
             maybe_screenshot(&b, n);
             #[cfg(windows)]
             crate::gpu::present::shown_flip(n as u64);
@@ -932,6 +933,44 @@ pub fn register(r: &mut Registry) {
 /// the title's SDR format 0x8100000022000000 has none, its HDR one 0x8100070422000000).
 fn is_hdr_format(f: u64) -> bool {
     (f >> 32) & 0xFFFF != 0
+}
+
+/// The display buffer shown last (address, attribute set): what a frame replay renders into
+/// again (`shown_picture`).
+static LAST_SHOWN: Mutex<Option<(u64, i32)>> = Mutex::new(None);
+
+/// The display buffer shown last, read back as RGBA8 and hashed (FNV-1a over the pixels),
+/// with its size and a coarse signature (the mean luma of each of 32 x 18 blocks, row by
+/// row); written as `<name>.png` in the run directory when a name is given (diagnosis:
+/// `DS_REPLAY_PICTURE`, `gpu::replay`).
+pub(crate) fn shown_picture(name: Option<&str>) -> Result<(u64, u32, u32, Vec<u8>), String> {
+    let (addr, set) = (*LAST_SHOWN.lock()).ok_or("no buffer shown yet")?;
+    let readback = crate::gpu::present::read_guest_buffer(addr, || display_size(set), display_red_high(set))?;
+    let (rgba, w, h) = readback.rgba8(display_hdr(set))?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in &rgba {
+        hash = (hash ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    let (bw, bh) = (32usize, 18usize);
+    let mut sum = vec![0u64; bw * bh];
+    let mut cnt = vec![0u64; bw * bh];
+    if w > 0 && h > 0 {
+        for y in 0..h as usize {
+            let by = y * bh / h as usize;
+            for x in 0..w as usize {
+                let p = (y * w as usize + x) * 4;
+                let l = (rgba[p] as u64 * 54 + rgba[p + 1] as u64 * 183 + rgba[p + 2] as u64 * 19) >> 8;
+                let i = by * bw + x * bw / w as usize;
+                sum[i] += l;
+                cnt[i] += 1;
+            }
+        }
+    }
+    let sig: Vec<u8> = sum.iter().zip(&cnt).map(|(s, c)| (s / (*c).max(1)) as u8).collect();
+    if let (Some(n), Some(dir)) = (name, crate::run_dir()) {
+        std::fs::write(dir.join(format!("{n}.png")), crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())?;
+    }
+    Ok((hash, w, h, sig))
 }
 
 /// The size display buffer `b` is registered with (its set's attribute).
