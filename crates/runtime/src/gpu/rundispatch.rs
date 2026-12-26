@@ -827,13 +827,13 @@ mod tests {
         crate::gpu::tune::set("tr_set", 0);
         for (lane, &o) in offs.iter().enumerate() {
             let o = o as usize;
-            if o + 4 <= LEN {
+            // (The old way's bytes at an aligned offset are the data's; at an unaligned one they
+            // are what the translator makes of it, which one walk must not change.)
+            if o % 4 == 0 && o + 4 <= LEN {
                 let want = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
                 assert_eq!(old[lane], want, "old way, lane {lane}, offset {o}");
-                assert_eq!(new[lane], want, "one walk, lane {lane}, offset {o}");
-            } else {
-                assert_eq!(new[lane], old[lane], "past the buffer, lane {lane}, offset {o}");
             }
+            assert_eq!(new[lane], old[lane], "one walk against the old way, lane {lane}, offset {o}");
         }
     }
 
