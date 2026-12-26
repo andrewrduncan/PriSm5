@@ -1973,6 +1973,17 @@ pub fn loop_limit() -> u32 {
         n => n,
     }
 }
+/// Consecutive idle passes (none of the loops inside went round) after which a wave leaves a loop
+/// that waits for others (`waits_on_others`); 0: it stays for as long as the program lets it. For
+/// titles whose idle waves hold no work and have nothing left to do after the loop: on a GPU that
+/// runs fewer waves at once than the console they take the time of those that work.
+static WAIT_IDLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn set_wait_idle(n: u32) {
+    WAIT_IDLE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn wait_idle() -> u32 {
+    WAIT_IDLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Past this many blocks an invocation of a looping program also stops when
 /// another invocation has been stopped (the watchdog record's count, which the
 /// runtime clears after each batch), checking every [`WATCHDOG_JOIN_EVERY`]
@@ -2637,6 +2648,8 @@ pub(crate) struct T<'a> {
     /// Passes of the outermost loops that wait for other waves (`waits_on_others`); `loop_ctr`
     /// then counts from the last of them on, and no wave stops because another did.
     pub wait_ctr: Option<Word>,
+    /// Their consecutive idle passes (with `wait_idle`).
+    pub idle_ctr: Option<Word>,
     /// Function u32: the header of the loop the watchdog stopped (structured
     /// loops; the record's address of where an invocation stopped).
     pub stop_at: Option<Word>,
@@ -5818,6 +5831,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         watchdog: None,
         loop_ctr: None,
         wait_ctr: None,
+        idle_ctr: None,
         stop_at: None,
         dump_buf: None,
         lod_stats_var: None,
@@ -6174,6 +6188,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             let loops = loop_ranges(code, &block_starts(code)).unwrap_or_default();
             if loops.iter().any(|&l| waits_on_others(code, &loops, l)) {
                 tr.wait_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+                if wait_idle() > 0 {
+                    tr.idle_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+                }
             }
         }
     }
@@ -8686,7 +8703,7 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         let waits = tr.wait_ctr.filter(|_| loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l)));
         let count = waits.unwrap_or(ctr);
         let n = e(tr.b.load(tr.t.u32, None, count, None, []))?;
-        let one = tr.u(1);
+        let (z0, one) = (tr.u(0), tr.u(1));
         let n = e(tr.b.i_add(tr.t.u32, None, n, one))?;
         ok(tr.b.store(count, n, None, []))?;
         let n = if waits.is_some() {
@@ -8710,6 +8727,26 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
         }
         let go = e(tr.b.logical_not(bt, None, over))?;
         again = e(tr.b.logical_and(bt, None, again, go))?;
+        if let Some(idle) = tr.idle_ctr {
+            let i = e(tr.b.load(tr.t.u32, None, idle, None, []))?;
+            if waits.is_some() {
+                let i = e(tr.b.i_add(tr.t.u32, None, i, one))?;
+                ok(tr.b.store(idle, i, None, []))?;
+                // The program ends there, not stopped (no record).
+                let max = tr.u(wait_idle());
+                let idles = e(tr.b.u_greater_than_equal(bt, None, i, max))?;
+                let leaves = e(tr.b.logical_and(bt, None, again, idles))?;
+                let pc = e(tr.b.load(tr.t.u32, None, tr.pc_var, None, []))?;
+                let end = tr.u(PC_EXIT);
+                let npc = e(tr.b.select(tr.t.u32, None, leaves, end, pc))?;
+                ok(tr.b.store(tr.pc_var, npc, None, []))?;
+                let stays = e(tr.b.logical_not(bt, None, leaves))?;
+                again = e(tr.b.logical_and(bt, None, again, stays))?;
+            } else {
+                let i = e(tr.b.select(tr.t.u32, None, again, z0, i))?;
+                ok(tr.b.store(idle, i, None, []))?;
+            }
+        }
     }
     ok(tr.b.branch_conditional(again, head, merge, []))?;
     e(tr.b.begin_block(Some(merge)))?;

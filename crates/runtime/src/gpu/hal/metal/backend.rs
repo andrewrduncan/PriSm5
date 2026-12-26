@@ -509,6 +509,10 @@ impl Backend for Metal {
         // infinity, as V_CVT_F16_F32 does; the fp16 conformance cases check it). Metal has no
         // f64 arithmetic, no 64-bit image atomics but min and max, and no device clock in
         // shaders, so those stay off.
+        if let Some(n) = std::env::var("DS_WAIT_IDLE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
+            rdna::translate::set_wait_idle(n);
+            crate::info!("gpu: waves leave a loop that waits for others after {n} idle passes (DS_WAIT_IDLE)");
+        }
         if let Some(n) = std::env::var("DS_LOOP_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
             rdna::translate::set_loop_limit(n);
             crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
