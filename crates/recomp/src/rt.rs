@@ -374,3 +374,89 @@ pub unsafe fn fix_unaligned(ctx: *mut libc::c_void) -> bool {
     }
     ok
 }
+
+/// Thunk room found in a module's blob (`translate::THUNK_WORDS` after each island's stubs):
+/// (blob's address, [(next free word's address, room's end)]).
+static THUNK_ROOM: std::sync::Mutex<Vec<(u64, Vec<(u64, u64)>)>> = std::sync::Mutex::new(Vec::new());
+/// Accesses patched to reach relocated memory, and those that could not be.
+pub static RELOCATED_ACCESSES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The thunk rooms of the blob at `code` (`code_len` bytes): each island's, found by its marks.
+fn thunk_rooms(code: u64, code_len: u64) -> Vec<(u64, u64)> {
+    use crate::translate::{THUNK_MARK, THUNK_WORDS};
+    let word = |a: u64| unsafe { std::ptr::read((a) as *const u32) };
+    let end = code + code_len;
+    let mut out = Vec::new();
+    let mut at = code;
+    while at + 4 * THUNK_WORDS as u64 <= end {
+        // (The next run of marks: the room is whole, `THUNK_WORDS` of them.)
+        while at < end && word(at) != THUNK_MARK {
+            at += 4;
+        }
+        if at + 4 * THUNK_WORDS as u64 > end {
+            break;
+        }
+        out.push((at, at + 4 * THUNK_WORDS as u64));
+        // (Islands are `ISLAND_WORDS` apart at least: the next one's stubs come after that.)
+        at += 4 * ((1u64 << 24) - 4096).max(THUNK_WORDS as u64);
+    }
+    out
+}
+
+/// A fault at guest address `addr`, in relocated memory (`platform::guestspace`), by translated
+/// code: the access at the fault's pc patched to reach the memory where it lives (`reloc`), and
+/// the code continued at the patched instruction. False if the address isn't relocated, the
+/// pc isn't a translation's access, or there is no room for its thunk near it.
+///
+/// # Safety
+/// `ctx` is the `ucontext_t` a signal handler was given.
+pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
+    if !platform::guestspace::relocated(addr) {
+        return false;
+    }
+    // ucontext_t.uc_mcontext (offset 48) -> mcontext64.__ss: pc at 272.
+    let mc = unsafe { *((ctx as *const u8).add(48) as *const *mut u8) };
+    let pc = unsafe { *(mc.add(272) as *const u64) };
+    let Ok(mods) = MODULES.try_read() else { return false };
+    let Some(m) = mods.iter().find(|m| pc >= m.code && pc < m.code + m.code_len) else { return false };
+    let w = unsafe { std::ptr::read(pc as *const u32) };
+    // (Another thread patched it meanwhile: run it again.)
+    if crate::reloc::is_branch(w) {
+        return true;
+    }
+    let Some(acc) = crate::reloc::decode(w) else {
+        RELOCATED_ACCESSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    };
+    let (code, code_len) = (m.code, m.code_len);
+    drop(mods);
+    let mut rooms = THUNK_ROOM.lock().unwrap();
+    if !rooms.iter().any(|r| r.0 == code) {
+        rooms.push((code, thunk_rooms(code, code_len)));
+    }
+    let list = &mut rooms.iter_mut().find(|r| r.0 == code).unwrap().1;
+    // (Words enough for any thunk: the longest is about 20.)
+    const MOST: u64 = 4 * 32;
+    let reach = |a: u64| crate::reloc::branch(pc, a).is_some() && crate::reloc::branch(a + MOST, pc + 4).is_some();
+    let Some(room) = list.iter_mut().filter(|r| r.1 - r.0 >= MOST && reach(r.0)).min_by_key(|r| r.0.abs_diff(pc)) else {
+        RELOCATED_ACCESSES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let s = format!("recomp: no thunk room within reach of {pc:#x} for an access to relocated memory\n");
+        unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+        return false;
+    };
+    let at = room.0;
+    let words = crate::reloc::thunk(&acc, at, pc + 4, platform::guestspace::table(), platform::guestspace::base_shift());
+    room.0 += (4 * words.len() as u64).next_multiple_of(16);
+    unsafe {
+        // (The thunk first: a thread that sees the branch finds it whole.)
+        write_code(at, &words);
+        write_code(pc, &[crate::reloc::branch(pc, at).unwrap()]);
+    }
+    let n = RELOCATED_ACCESSES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 16 || n.is_power_of_two() {
+        let g = guest_pc(pc).unwrap_or(0);
+        let s = format!("recomp: the access at {pc:#x} (guest {g:#x}) reached relocated memory at {addr:#x}: patched ({} so far)\n", n + 1);
+        unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+    }
+    true
+}

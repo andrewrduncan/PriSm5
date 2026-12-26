@@ -27,6 +27,12 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32, kind
         // A window the host kept cannot be given, and the title named the address: refused here,
         // whatever the kind (a reservation too), with nothing under the range unmapped.
         if let Some(v) = st.vmas_over(hint, hint + size).find(|v| v.host_hole()) {
+            // (Relocated where the host allows (`mem::relocate_held`): the title keeps the
+            // address, its memory goes to the base view. `map_common` takes the windows out of
+            // the map's holes.)
+            if mem::relocate_held(hint, size) {
+                return Ok(hint);
+            }
             mem::note_left_out(v.start);
             return Err(ENOMEM);
         }
@@ -144,7 +150,14 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
         },
     );
     let addr = match chosen {
-        Ok(a) => a,
+        Ok(a) => {
+            // (Relocated windows the map still holds as the host's: the mapping's range now
+            // the title's.)
+            if flags & MAP_FIXED != 0 && ::platform::guestspace::relocated(a) {
+                st.forget_host_holes(a, a + len);
+            }
+            a
+        }
         Err(e) => {
             let at = if flags & MAP_FIXED != 0 { st.find(hint).map(|v| format!("{:?} {:#x}+{:#x} '{}'", v.kind, v.start, v.size, v.name)) } else { None };
             crate::warn!("map {kind:?} '{name}' {hint:#x}+{len:#x} flags {flags:#x} refused (errno {e}); at the address: {}", at.as_deref().unwrap_or("nothing"));

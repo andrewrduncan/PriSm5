@@ -18,7 +18,7 @@
 //! The guest's stack pointer is also stored in its `Cpu` while the host function runs, so a
 //! call back into guest code from it ([`call`]) runs below the caller's frame.
 
-use crate::a64::{Asm, Label, Size, SP};
+use crate::a64::{Asm, Label, Shift, Size, SP};
 use crate::state::{Cpu, host, off};
 use std::sync::Mutex;
 
@@ -70,6 +70,24 @@ fn put(b: &mut Bridges, words: &[u32]) -> u64 {
     at
 }
 
+/// `d` = the host address of the guest address in `g` (`platform::guestspace`: a table entry
+/// per window says whether it is relocated), with `t` as scratch (d, t distinct from g unless
+/// d is g). Just a copy when relocation is off. `t` must not be `d`.
+pub fn host_address(a: &mut Asm, d: u32, g: u32, t: u32) {
+    let table = platform::guestspace::table();
+    if table == 0 {
+        if d != g {
+            a.mov(true, d, g);
+        }
+        return;
+    }
+    use platform::guestspace::{ADDRESS_BITS, WINDOW_SHIFT};
+    a.mov_imm(true, t, table);
+    a.ubfx(true, d, g, WINDOW_SHIFT, ADDRESS_BITS - WINDOW_SHIFT);
+    a.ldr_reg(Size::B, d, t, d, false);
+    a.add_sh(true, d, g, d, Shift::Lsl, platform::guestspace::base_shift());
+}
+
 /// The shared bridge: x16 = the host function. Entered as a guest function is (`dispatch`
 /// branched here; the call's host-stack pair on top, lr its host return address).
 fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
@@ -92,9 +110,10 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     a.str(Size::X, rsp, cpu, (off::GPR + 8 * 4) as i64);
     // (The guest's stack arguments: the 7th and 8th go in x6 and x7, the rest on the host's
     // stack.)
-    a.mov(true, 20, rsp);
+    // (x20: the guest stack's host address, `host_address`.)
+    host_address(&mut a, 20, rsp, 17);
     for k in 0..4 {
-        a.ldp(17, 19, rsp, 24 + 16 * k);
+        a.ldp(17, 19, 20, 24 + 16 * k);
         a.stp(17, 19, SP, 16 * k);
     }
     a.mov(true, 19, 16);
@@ -132,7 +151,9 @@ fn shared(ret_miss: u64, key: u64) -> Vec<u32> {
     a.add_imm(true, SP, SP, 144);
     // ret: the guest return address popped, then the host-stack pair.
     let miss: Label = a.label();
-    a.ldr_post(Size::X, 16, rsp, 8);
+    host_address(&mut a, 16, rsp, 17);
+    a.ldr(Size::X, 16, 16, 0);
+    a.add_imm(true, rsp, rsp, 8);
     a.ldp_post(17, 30, SP, 16);
     a.eor(true, 17, 17, 16);
     a.cbnz(true, 17, miss);
@@ -195,7 +216,7 @@ pub fn call_with(cpu: &mut Cpu, entry: u64, args: &[u64], run: impl FnOnce(&mut 
     }
     // (A 16-byte-aligned frame, as at a call: the return address below it.)
     let rsp = (cpu.gpr[4] & !15) - 8;
-    unsafe { *(rsp as *mut u64) = GUEST_EXIT };
+    unsafe { *(platform::guestspace::host(rsp) as *mut u64) = GUEST_EXIT };
     cpu.gpr[4] = rsp;
     cpu.rip = entry;
     cpu.rflags &= !(1 << 10);

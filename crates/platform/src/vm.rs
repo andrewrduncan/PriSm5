@@ -129,7 +129,7 @@ pub fn protect(va: u64, n: u64, prot: u32) -> Result<u32, u32> {
 #[inline]
 pub fn protect_direct(va: u64, n: u64, writable: bool) -> bool {
     let native = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
-    unsafe { libc::mprotect(va as _, n as usize, native) == 0 }
+    unsafe { libc::mprotect(crate::guestspace::host(va) as _, n as usize, native) == 0 }
 }
 
 /// What the host has at an address (`query`): the region from `base` for `size` bytes with the

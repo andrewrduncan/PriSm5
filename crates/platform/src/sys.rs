@@ -235,6 +235,7 @@ unsafe extern "C" {
 /// `mprotect` without libc's wrapper on Linux (a raw syscall, as the shared code did).
 #[inline]
 pub unsafe fn mprotect(a: u64, len: u64, prot: i32) -> i32 {
+    let a = crate::guestspace::host(a);
     #[cfg(target_os = "linux")]
     {
         unsafe { libc::syscall(libc::SYS_mprotect, a, len, prot) as i32 }

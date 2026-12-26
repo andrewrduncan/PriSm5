@@ -25,15 +25,16 @@ impl Reservation {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned or overflowing reservation"));
         }
         let fixed = if address == 0 { 0 } else { crate::sys::fixed_noreplace(address, address + size) };
-        let p = unsafe { libc::mmap(address as *mut _, size, NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | fixed, -1, 0) };
+        let host = crate::guestspace::host(address as u64) as usize;
+        let p = unsafe { libc::mmap(host as *mut _, size, NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | fixed, -1, 0) };
         if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
-        if address != 0 && p as usize != address {
+        if address != 0 && p as usize != host {
             // Kernels predating MAP_FIXED_NOREPLACE can ignore the flag. Never accept a hint
             // being relocated, and never fall back to destructive MAP_FIXED.
             unsafe { libc::munmap(p, size) };
             return Err(io::Error::other("kernel did not honor MAP_FIXED_NOREPLACE"));
         }
-        Ok(Self { base: p as usize, size })
+        Ok(Self { base: if address != 0 { address } else { p as usize }, size })
     }
 
     pub fn base(&self) -> usize { self.base }
@@ -43,7 +44,8 @@ impl Reservation {
         if size == 0 || offset % PAGE != 0 || size % PAGE != 0 || offset.checked_add(size).is_none_or(|e| e > self.size) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "range outside reservation or not page aligned"));
         }
-        Ok((self.base + offset) as *mut _)
+        // (The host address: `guestspace`.)
+        Ok(crate::guestspace::host((self.base + offset) as u64) as *mut _)
     }
 
     /// Commits anonymous zero-fill-on-demand pages, or changes their access. A guard page is
@@ -112,7 +114,7 @@ pub(crate) unsafe fn zero_kept_pages(p: *mut libc::c_void, len: usize) {
 pub(crate) unsafe fn zero_kept_pages(_p: *mut libc::c_void, _len: usize) {}
 
 impl Drop for Reservation {
-    fn drop(&mut self) { unsafe { libc::munmap(self.base as *mut _, self.size) }; }
+    fn drop(&mut self) { unsafe { libc::munmap(crate::guestspace::host(self.base as u64) as *mut _, self.size) }; }
 }
 
 #[cfg(test)]

@@ -366,8 +366,18 @@ pub unsafe fn fix_fault(sig: i32, ctx: *mut libc::c_void) -> bool {
         && let Some(m) = recomp::rt::take_miss()
     {
         // (Before the fatal report: what dispatch found no translation for.)
-        let s = format!("translated code reached {m:#x}, which has no translation\n");
+        // (An import stub's: which import, when the loader made it.)
+        let what = crate::loader::STUBS.try_lock().and_then(|st| st.describe(m)).map(|d| format!(" ({d})")).unwrap_or_default();
+        let s = format!("translated code reached {m:#x}{what}, which has no translation\n");
         unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+    }
+    // (An access to relocated guest memory (`platform::guestspace`): patched to reach it.)
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && ::platform::guestspace::table() != 0 {
+        let uc = ctx.cast::<libc::ucontext_t>();
+        let far = unsafe { (*(*uc).uc_mcontext).__es.__far };
+        if unsafe { recomp::rt::relocate_fault(far, ctx) } {
+            return true;
+        }
     }
     sig == libc::SIGBUS && unsafe { recomp::rt::fix_unaligned(ctx) }
 }

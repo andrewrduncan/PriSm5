@@ -2918,6 +2918,7 @@ dependencies = [
  "dsconfig",
  "iced-x86",
  "libc",
+ "platform",
  "sce-elf",
  "title-packs",
 ]

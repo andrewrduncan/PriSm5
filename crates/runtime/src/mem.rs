@@ -142,7 +142,7 @@ fn park(va: u64, phys: u64, size: u64) {
     let mut g = PARKED.lock();
     let mut off = 0;
     while off < size {
-        let page = unsafe { std::slice::from_raw_parts((va + off) as *const u64, (PARK_PAGE / 8) as usize) };
+        let page = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va + off) as *const u64, (PARK_PAGE / 8) as usize) };
         let key = phys + off;
         if page.iter().all(|&w| w == 0) {
             if g.remove(&key).is_some() {
@@ -152,7 +152,7 @@ fn park(va: u64, phys: u64, size: u64) {
         } else if PARK_STATS[4].load(Relaxed) + PARK_PAGE > PARK_CAP && !g.contains_key(&key) {
             PARK_STATS[5].fetch_add(1, Relaxed);
         } else {
-            let bytes = unsafe { std::slice::from_raw_parts((va + off) as *const u8, PARK_PAGE as usize) };
+            let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(va + off) as *const u8, PARK_PAGE as usize) };
             if g.insert(key, bytes.into()).is_none() {
                 PARK_STATS[4].fetch_add(PARK_PAGE, Relaxed);
             }
@@ -179,7 +179,7 @@ fn unpark(va: u64, phys: u64, size: u64, prot: u32) {
     }
     for k in keys {
         if let Some(b) = g.remove(&k) {
-            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (va + (k - phys)) as *mut u8, PARK_PAGE as usize) };
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), ::platform::guestspace::host(va + (k - phys)) as *mut u8, PARK_PAGE as usize) };
             PARK_STATS[4].fetch_sub(PARK_PAGE, Relaxed);
             PARK_STATS[2].fetch_add(1, Relaxed);
         }
@@ -811,6 +811,9 @@ pub fn reserve_guest_range_early() {
         reserve_guest_range_once();
         if RESERVED_EARLY.load(std::sync::atomic::Ordering::Acquire) {
             cuda_guard_start();
+            // (After the guest range and what goes with it (sections' alias slots): the view
+            // goes where none of that is.)
+            relocation_start();
             return;
         }
     }
@@ -1018,6 +1021,80 @@ fn starters_claim(which: usize, at: u64, size: u64) -> bool {
 pub fn claim_taken() -> (bool, bool) {
     use std::sync::atomic::Ordering::Relaxed;
     (CLAIM_TAKEN[0].load(Relaxed), CLAIM_TAKEN[1].load(Relaxed))
+}
+
+/// Guest address relocation (`platform::guestspace`) turned on, or why not: native Apple
+/// silicon macOS, unless `DS_RELOCATE=0`. Once, right after the guest range is reserved (before
+/// anything is mapped in it).
+static RELOCATION: std::sync::OnceLock<Result<::platform::guestspace::Layout, &'static str>> = std::sync::OnceLock::new();
+
+fn relocation_start() {
+    RELOCATION.get_or_init(|| {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err("guest addresses are the host's here");
+        }
+        if env_is("DS_RELOCATE", "0") {
+            return Err("off (DS_RELOCATE=0)");
+        }
+        #[cfg(unix)]
+        return ::platform::guestspace::init(GUEST_BASE, GUEST_END);
+        #[cfg(not(unix))]
+        Err("not on this host")
+    });
+}
+
+/// Whether guest address relocation is on (`relocation_start`).
+pub fn relocation_on() -> bool {
+    RELOCATION.get().is_some_and(|r| r.is_ok())
+}
+
+/// One line for the log: relocation's layout, or why it is off.
+pub fn relocation_status() -> String {
+    match RELOCATION.get() {
+        Some(Ok(l)) => format!("guest relocation: on, base {:#x} (view {:#x}..{:#x}), {} window(s) of {} MiB relocated", l.base, l.view.0, l.view.1, ::platform::guestspace::relocated_windows(), ::platform::guestspace::WINDOW >> 20),
+        Some(Err(e)) => format!("guest relocation: {e}"),
+        None => "guest relocation: not started".into(),
+    }
+}
+
+/// A fixed mapping over windows the host held at the start (`MIXED_HOLES`): each such window
+/// of [a, a+n) relocated (`platform::guestspace`), reserved again in the base view and no longer
+/// left out, so the mapping goes on as anywhere else. The title keeps its addresses; its memory
+/// lives at the base view's. False, nothing changed: relocation is off, or the range also
+/// covers windows that are the host's own addresses (a mapping is relocated whole or not at
+/// all).
+pub fn relocate_held(a: u64, n: u64) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if !relocation_on() || n == 0 || a < GUEST_BASE || a + n > GUEST_END {
+        return false;
+    }
+    let win = mixed_window();
+    let (s, e) = (a & !(win - 1), (a + n).next_multiple_of(win));
+    let _g = MIXED_LOCK.lock();
+    if (s..e).step_by(win as usize).any(|w| !mixed_hole(w) && !::platform::guestspace::relocated(w)) {
+        return false;
+    }
+    for w in (s..e).step_by(win as usize) {
+        if !mixed_hole(w) {
+            continue;
+        }
+        #[cfg(unix)]
+        if !::platform::guestspace::relocate(w, win) {
+            return false;
+        }
+        let r = if mixed() { vm::reserve_placeholder(w, win) } else { vm::reserve(w, win).map(|_| ()) };
+        if let Err(err) = r {
+            crate::warn!("mem: relocating the window {w:#x}: its base view at {:#x} could not be reserved (error {err})", ::platform::guestspace::host(w));
+            return false;
+        }
+        let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
+        MIXED_HOLES[i / 64].fetch_and(!(1 << (i % 64)), AcqRel);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, Relaxed) < 8 {
+            crate::info!("mem: the window {w:#x}+{win:#x}, held by the host, is relocated to {:#x} (the title's fixed mapping {a:#x}+{n:#x})", ::platform::guestspace::host(w));
+        }
+    }
+    true
 }
 
 /// One attempt at the whole range (`reserve_guest_range_early`).

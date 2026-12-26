@@ -10,5 +10,6 @@ rust-version.workspace = true
 dsconfig = { path = "../dsconfig" }
 sce-elf = { path = "../sce-elf" }
 title-packs = { path = "../title-packs" }
+platform = { path = "../platform" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "code_asm", "instr_info", "fast_fmt"] }
 libc = "0.2"

@@ -49,12 +49,12 @@ fn enter(cpu: &mut Cpu, emms: bool) {
 
 fn read_mem(a: u64, bytes: usize) -> u64 {
     let mut b = [0u8; 8];
-    unsafe { std::ptr::copy_nonoverlapping(a as *const u8, b.as_mut_ptr(), bytes) };
+    unsafe { std::ptr::copy_nonoverlapping(platform::guestspace::host(a) as *const u8, b.as_mut_ptr(), bytes) };
     u64::from_le_bytes(b)
 }
 
 fn write_mem(a: u64, v: u64, bytes: usize) {
-    unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), a as *mut u8, bytes) };
+    unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), platform::guestspace::host(a) as *mut u8, bytes) };
 }
 
 /// Lane-wise `f` over `bits`-wide lanes of two 64-bit values.
