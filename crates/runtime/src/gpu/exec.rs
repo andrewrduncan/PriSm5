@@ -32162,6 +32162,7 @@ impl Exec {
                 } else {
                     None
                 };
+                watch_note(|| format!("{} fill of {base:#x}+{len:#x}: skip {skip}, guest parts stored {}, GPU-written images over it [{}]", self.name, match &parts { None => "all".to_string(), Some(p) => format!("{:x?}", p) }, super::images::with(|im| im.covering_report(base, 16))), base, len);
                 if skip || self.fill_in_place_parts(base, len, v, parts.as_deref())? {
                     let zeroed = if self.held {
                         self.held_fill(base, len, v)
