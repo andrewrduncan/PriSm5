@@ -4775,6 +4775,16 @@ fn an_image_moves_only_while_no_batch_can_name_it() {
     assert!(images_free(u64::MAX, true, 9, 9));
 }
 
+/// Runs `f` as if an executor had a batch open.
+#[cfg(test)]
+pub(crate) fn with_a_batch_open(f: impl FnOnce()) {
+    let open = std::sync::Arc::new(AtomicU64::new(0));
+    EXEC_GENS.lock().push(open.clone());
+    assert!(!no_batch_open());
+    f();
+    EXEC_GENS.lock().retain(|g| !std::sync::Arc::ptr_eq(g, &open));
+}
+
 /// SPAN_GEN when the oldest batch not yet submitted began, of every executor (u64::MAX: none).
 fn oldest_open_gen() -> u64 {
     EXEC_GENS.lock().iter().map(|g| g.load(Ordering::SeqCst)).min().unwrap_or(u64::MAX)
@@ -33243,6 +33253,7 @@ pub fn status() -> String {
         + &super::fe2::unimported_line()
         + &hal::memory_status_lines()[2]
         + &super::resident::spare_line()
+        + &super::resident::fill_line()
         + &fill_partial_line()
         + &super::track::status()
         + &crate::mem::remap_status()
@@ -33354,7 +33365,7 @@ pub fn status() -> String {
             )
         }
         + &format!(
-            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy{}\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
             super::images::RETIRED[0].load(Ordering::Relaxed),
             super::images::RETIRED[1].load(Ordering::Relaxed) >> 20,
             super::images::NEW_ZEROS[0].load(Ordering::Relaxed),
@@ -33362,6 +33373,7 @@ pub fn status() -> String {
             super::images::PLACED[0].load(Ordering::Relaxed),
             super::images::PLACED[1].load(Ordering::Relaxed),
             super::images::PLACED[2].load(Ordering::Relaxed),
+            super::images::empty_views_part(),
             BLOCK_COPIES.load(Ordering::Relaxed),
             BLOCK_TAIL_COPIES.load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[0].load(Ordering::Relaxed),
