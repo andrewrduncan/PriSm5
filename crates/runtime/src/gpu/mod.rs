@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 279] = [
+    static ALL: [Tunable; 280] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -332,6 +332,7 @@ pub mod tune {
         Tunable { name: "hole_keep", env: "DS_HOLE_KEEP", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_ahead", env: "DS_DRAW_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "flight_wait", env: "DS_FLIGHT_WAIT", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "past_any", env: "DS_PAST_ANY", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -717,6 +718,16 @@ pub mod tune {
         get(FLIGHT_WAIT) != 0
     }
 
+    /// The graphics command processor records past a wait on a label any compute queue wrote
+    /// last (`cp::writer_gone_past`), not only queue 0x50's (NBA's frame-end wait is on queue
+    /// 0x30's label, which only relays the graphics queue's own end: ~4.5 ms a flip waited
+    /// with the card busy, NBA-CHAIN.md). 0: queue 0x50's only, as before. Live (read at each
+    /// wait that does not pass at once).
+    #[inline]
+    pub fn past_any() -> bool {
+        get(PAST_ANY) != 0
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -1034,6 +1045,7 @@ pub mod tune {
     const HOLE_KEEP: usize = 276;
     const DRAW_AHEAD: usize = 277;
     const FLIGHT_WAIT: usize = 278;
+    const PAST_ANY: usize = 279;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1669,6 +1681,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[DRAW_AHEAD].name, "draw_ahead");
         assert_eq!(ALL[FLIGHT_WAIT].name, "flight_wait");
+        assert_eq!(ALL[PAST_ANY].name, "past_any");
     }
 
     #[cfg(test)]
