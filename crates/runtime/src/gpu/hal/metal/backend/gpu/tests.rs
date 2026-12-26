@@ -1473,3 +1473,10 @@ fn subgroup_votes_match_workgroup_votes() {
         }
     }
 }
+
+/// Metal honours `[[position, invariant]]` only in libraries built to preserve it.
+#[test]
+fn invariant_positions_are_compiled_as_such() {
+    assert!(compile_options_for("struct main0_out\n{\n    float4 gl_Position [[position, invariant]];\n};").preserveInvariance());
+    assert!(!compile_options_for("struct main0_out\n{\n    float4 gl_Position [[position]];\n};").preserveInvariance());
+}

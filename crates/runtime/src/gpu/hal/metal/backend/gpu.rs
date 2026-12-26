@@ -787,8 +787,15 @@ fn compile_options_for(source: &str) -> Retained<MTLCompileOptions> {
     o.setLanguageVersion(if shader::language_version(source) == (3, 2) { MTLLanguageVersion::Version3_2 } else { MTLLanguageVersion::Version3_1 });
     // SPIR-V's float semantics (NaN, infinities, signed zeros): no fast math.
     o.setMathMode(MTLMathMode::Safe);
+    // (`[[position, invariant]]` does nothing without it: a pass that tests depth EQUAL against
+    // a prepass drawn by another pipeline lost whole surfaces at some of the title's 16 jitter
+    // offsets, a frame each: Resident Evil Requiem's street, 2026-12-26.)
+    o.setPreserveInvariance(source.contains(POSITION_INVARIANT));
     o
 }
+
+/// What SPIRV-Cross writes for a position decorated `Invariant` (every one the translator makes).
+pub(super) const POSITION_INVARIANT: &str = "[[position, invariant]]";
 
 fn compile_compute(spirv: &[u32], dispatch_base: bool) -> Result<Arc<Compiled>, String> {
     static CACHE: Mutex<Option<HashMap<u64, Arc<Compiled>>>> = Mutex::new(None);
