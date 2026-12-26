@@ -525,22 +525,14 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // (A V# only in the program's registers has no binding, so no address entry either: the
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
-    // (The dword holding the access's first byte, `T::dword_of` k = 0 at the checked offset: on
-    // the lookup's page always.)
-    let aligned = matches!((tr.fetch_page, tr.dword_of), (Some((_, _, _, at, _)), Some((addr, 0))) if at == addr);
     let (dev, mapped) = match tr.fetch_page {
         // (At the very offset the lookup was made for, as an aligned load's one access is: its
         // result, with no branch.)
         Some((_, _, mapped, at, dev)) if at == off => (dev, mapped),
-        // (The dword holding the checked byte, `(at >> 2) << 2`: on the same page always, so the
-        // lookup's page with no branch.)
-        Some((_, dev0, mapped, _, _)) if aligned => {
-            let o = e(tr.b.u_convert(u64t, None, off))?;
-            let ga = e(tr.b.i_add(u64t, None, v.base, o))?;
-            let low_mask = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - 1);
-            let low = e(tr.b.bitwise_and(u64t, None, ga, low_mask))?;
-            (e(tr.b.i_add(u64t, None, dev0, low))?, mapped)
-        }
+        // (Every other access, the dword holding the checked byte too: with a V# base that is
+        // not 4-byte aligned that dword starts up to 3 bytes before the checked byte, on the page
+        // before when the byte is among its page's first three: the lookup's page when it lies on
+        // it, its own lookup otherwise.)
         Some((first, dev0, mapped, _, _)) => on_fetch_page(tr, (first, dev0, mapped), ga, bytes, entry)?,
         None => pt_translate(tr, ga, entry)?,
     };
