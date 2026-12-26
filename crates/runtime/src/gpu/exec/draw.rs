@@ -1465,6 +1465,13 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     );
 }
 
+/// Whether a draw uses its depth target's stencil: tests or writes it (DB_DEPTH_CONTROL
+/// .STENCIL_ENABLE, bit 0) or clears it (DB_RENDER_CONTROL.STENCIL_CLEAR_ENABLE, bit 1). Only
+/// such a draw takes a stencil feed that is due; others leave it due.
+pub(crate) fn uses_stencil(dctl: u32, db_render: u32) -> bool {
+    dctl & 1 != 0 || db_render & 2 != 0
+}
+
 /// DS_ZTEST_ALWAYS_PS=<hex>[,..] (diagnosis): draws with those pixel programs pass the depth
 /// test always (do their fragments reach the depth test at all?); Some(true) with
 /// DS_ZTEST_ALWAYS_WRITE=1: they also write depth (what depth do they make?).
@@ -4580,7 +4587,13 @@ impl Exec {
                         Some(p) => super::image_hazards(&[&vs, p], &mut used),
                         None => super::image_hazards(&[&vs], &mut used),
                     };
-                let pending = self.held_hit(&used) || pending;
+                // A stencil feed due for the depth target counts only for a draw that uses its
+                // stencil (DB_DEPTH_CONTROL.STENCIL_ENABLE) or clears it; others leave it due.
+                let stencil_on = uses_stencil(reg(0x28800), reg(0x28000));
+                let feed_due = stencil_on
+                    && images::STENCIL_DUE_N.load(Ordering::Relaxed) != 0
+                    && depth.as_ref().is_some_and(|d| images::with(|im| im.stencil_feed_due(&d.key)));
+                let pending = self.held_hit(&used) || pending || feed_due;
                 if pending && expect.is_some() {
                     delta_mismatch(2, vs.addr, ps_addr);
                 }
@@ -4594,7 +4607,7 @@ impl Exec {
                     self.resolve_overwrites(&used);
                     self.sync_block_textures(&used);
                     self.sync_depth_views(&used);
-                    if let Some(d) = depth.as_ref().filter(|d| images::has_stencil(d.key.format)) {
+                    if let Some(d) = depth.as_ref().filter(|d| stencil_on && images::has_stencil(d.key.format)) {
                         if clear_s {
                             // (A stencil clear by this draw comes after the view's write.)
                             images::with(|im| im.stencil_cleared(&d.key, false));
@@ -6600,5 +6613,17 @@ mod window_tests {
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 2 << 8), 1);
         assert_eq!(fill_of(1 << 3 | 1 << 5 | 1), 2);
         assert_eq!(fill_of(1 << 3 | 2 << 5 | 2 << 8), 0);
+    }
+}
+
+#[cfg(test)]
+mod stencil_use_tests {
+    #[test]
+    fn only_draws_that_test_write_or_clear_the_stencil_take_its_feed() {
+        // GR's and MW4's own registers: depth test and write on, stencil off.
+        assert!(!super::uses_stencil(0x0070_0766, 0));
+        assert!(!super::uses_stencil(0x0000_0076, 1)); // a depth clear only
+        assert!(super::uses_stencil(0x0000_0201, 0)); // stencil test EQUAL
+        assert!(super::uses_stencil(0, 2)); // a stencil clear
     }
 }

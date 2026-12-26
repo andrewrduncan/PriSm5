@@ -15075,7 +15075,7 @@ fn image_hazards_inner(stages: &[&Prepared], v: &mut Vec<super::images::ImageKey
                 }
             }
         }
-        im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (super::tune::depth_views() && im.depth_feed_possible(v)) || im.stencil_feeds_due(v)
+        im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (super::tune::depth_views() && im.depth_feed_possible(v))
     })
 }
 
@@ -25918,7 +25918,8 @@ impl Exec {
     /// colour view of its plane written since (`Images::take_stencil_feed`): byte 0 of each texel,
     /// sample 0's stencil, which our single-sampled rendering stands for, packed by
     /// `rdna::kernels::stencil_pick` through the depth-copy buffer into the STENCIL aspect, in
-    /// bands of rows. Before the draw that tests or writes it. False: stopped (the copy must come
+    /// bands of rows (1-byte texels copied straight). Before the draw that tests or writes it:
+    /// a draw with the stencil test off leaves the feed due (`draw`). False: stopped (the copy must come
     /// in program order: the immediate executor records it).
     pub(crate) fn feed_stencil(&mut self, depth: &super::images::Target, samples: u32) -> bool {
         // (Nothing due anywhere: no look under the image cache's lock.)
@@ -25947,7 +25948,14 @@ impl Exec {
         const PACKED_AT: u64 = (DEPTH_COPY_BYTES / 4 * 3) & !255;
         let (w, h) = (depth.width, depth.height);
         let row = w as u64 * tb as u64;
-        let band = ((PACKED_AT / row.max(1)) as u32).min(((DEPTH_COPY_BYTES - PACKED_AT) / (w as u64).max(1)) as u32).clamp(1, h.max(1));
+        // 1-byte texels are already the STENCIL aspect's buffer layout: copied straight through
+        // the whole buffer, no pick.
+        let straight = tb == 1;
+        let band = if straight {
+            ((DEPTH_COPY_BYTES / (w as u64).max(1)) as u32).clamp(1, h.max(1))
+        } else {
+            ((PACKED_AT / row.max(1)) as u32).min(((DEPTH_COPY_BYTES - PACKED_AT) / (w as u64).max(1)) as u32).clamp(1, h.max(1))
+        };
         let mut y = 0;
         while y < h {
             let bh = band.min(h - y);
@@ -25965,6 +25973,11 @@ impl Exec {
             };
             hal::Cmd::raw(cmd).copy_image_to_buffer(src, hal::Layout::General, buf, &[region(hal::Aspects::COLOR, 0)]);
             self.barrier();
+            if straight {
+                hal::Cmd::raw(cmd).copy_buffer_to_image(buf, depth.image, hal::Layout::General, &[region(hal::Aspects::STENCIL, 0)]);
+                y += bh;
+                continue;
+            }
             let words = (w * bh).div_ceil(4);
             let packed = va + PACKED_AT;
             let pc = [va as u32, (va >> 32) as u32, packed as u32, (packed >> 32) as u32, words, tb];

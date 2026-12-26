@@ -16373,11 +16373,6 @@ impl Images {
         self.stencil_due.keys().filter(|k| self.map.get(k).is_some_and(|i| i.image == image)).copied().collect()
     }
 
-    /// Whether any of `keys` has a stencil feed due (a draw's hazard check).
-    pub fn stencil_feeds_due(&self, keys: &[ImageKey]) -> bool {
-        !self.stencil_due.is_empty() && keys.iter().any(|k| self.stencil_due.contains_key(k))
-    }
-
     /// Whether a feed is due for `depth` (quick: nothing due, nothing looked at).
     pub fn stencil_feed_due(&self, depth: &ImageKey) -> bool {
         !self.stencil_due.is_empty() && self.stencil_due.contains_key(depth)
@@ -22412,6 +22407,31 @@ mod promote_tests {
         feed(2);
         assert_eq!(fed(2), r0 + 1, "refused: sample count");
         assert!(stencil().iter().all(|&x| x == 0x40), "a refused feed changes nothing");
+        // 1-byte texels (one sample, GR's 4K stencil): copied straight, every byte as it is.
+        let r8 = ImageKey { base: 0x7700_0000, format: hal::Format::R8_UINT, ..rk };
+        with(|im| {
+            let (image, mem, bytes) = im.create_in(r8, false).unwrap();
+            im.to_general(image, r8.format);
+            im.map_insert(r8, Image { image, key: r8, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 1, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: n as u64, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(0) });
+            im.stencil_of.insert(r8.base, dk);
+        });
+        let want: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        unsafe { std::slice::from_raw_parts_mut(at as *mut u8, n) }.copy_from_slice(&want);
+        with(|im| {
+            let r = im.map[&r8].image;
+            im.one_shot(|cmd| {
+                let cmd = hal::Cmd::raw(cmd);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+                cmd.copy_buffer_to_image(buf, r, hal::Layout::General, &[whole(hal::Aspects::COLOR)]);
+                cmd.barrier(hal::Stages::ALL, hal::Stages::ALL, &[all], &[]);
+            });
+            im.note_stencil_view_write(&r8);
+        });
+        let f1 = fed(0);
+        feed(1);
+        assert_eq!(fed(0), f1 + 1, "fed from 1-byte texels");
+        let s = stencil();
+        assert!(s == want, "1-byte texels copied straight: first difference at {:?}", s.iter().zip(&want).position(|(a, b)| a != b));
     }
 
     /// Targets cleared as a pass begins (the driver's fast clear, its compression kept) and drawn on
