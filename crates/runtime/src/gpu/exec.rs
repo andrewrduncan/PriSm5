@@ -13226,6 +13226,7 @@ mod span_lookup_tests {
             assert!((1..len / 4096).all(|k| get(list + 4096 * k) == fill), "round {round}: the fill in guest memory");
         }
         // Ended when guest memory has it all already (a wait passed): no command, yet no open run goes on.
+        super::super::tune::set("fill_homes", 1);
         exec.begin();
         assert!(exec.fill_in_place(list, len, 8).unwrap());
         exec.note_write(list, len);
@@ -13237,7 +13238,6 @@ mod span_lookup_tests {
         exec.submit_for("batch home test");
         exec.wait_own();
         // A batch that ends with a store in the home; what the title writes after it is read by the next.
-        super::super::tune::set("fill_homes", 1);
         exec.begin();
         assert!(exec.fill_in_place(list, len, 9).unwrap());
         exec.note_write(list, len);
