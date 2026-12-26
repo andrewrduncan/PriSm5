@@ -588,6 +588,7 @@ impl<'a> Lifter<'a> {
             M::Sete | M::Setne | M::Setb | M::Setae | M::Setbe | M::Seta | M::Sets | M::Setns | M::Setl | M::Setge | M::Setle | M::Setg | M::Seto | M::Setno | M::Setp | M::Setnp => self.setcc(i),
             M::Shl | M::Sal | M::Shr | M::Sar => self.shift(i),
             M::Rol | M::Ror => self.rotate(i),
+            M::Shld | M::Shrd => self.double_shift(i),
             M::Shlx | M::Shrx | M::Sarx => self.shiftx(i),
             M::Rorx => self.rorx(i),
             M::Imul => self.imul(i),
@@ -1227,6 +1228,82 @@ impl<'a> Lifter<'a> {
                 }
                 self.a.rmif(T3, 0, 3);
             }
+            self.set_pf(T2, 0);
+            if self.live(flag::AF) {
+                self.a.bfi(true, PFAF, ZR, 4, 1);
+            }
+        }
+        self.write(i, 0, ad, T2)?;
+        self.a.bind(skip);
+        Ok(())
+    }
+
+    /// shld / shrd (32 and 64 bits): the destination shifted, the bits it lets in from the
+    /// source register. The count (immediate or cl) is masked to the width; 0 changes nothing,
+    /// not even the flags. CF is the last bit shifted out of the destination; OF (defined for
+    /// a count of 1) whether the sign changed; SF, ZF, PF from the result; AF cleared.
+    fn double_shift(&mut self, i: &Instruction) -> R<()> {
+        let bits = Self::op_bits(i, 0);
+        if bits != 32 && bits != 64 {
+            return unsupported(i, "16-bit double shift");
+        }
+        let x64 = bits == 64;
+        let left = i.mnemonic() == Mnemonic::Shld;
+        let ad = self.mem_addr_if_any(i)?;
+        let v = self.read(i, 0, ad, T0)?;
+        let src = gpr(i.op_register(1)).ok_or_else(|| Unsupported("double shift source".into()))?;
+        let s = self.read_reg(src, T5);
+        let cmask = bits - 1;
+        let skip = self.a.label();
+        if i.op_kind(2) == OpKind::Immediate8 {
+            let n = (i.immediate(2) as u32) & cmask;
+            if n == 0 {
+                if bits == 32 && i.op_kind(0) == OpKind::Register {
+                    self.write(i, 0, ad, v)?;
+                }
+                return Ok(());
+            }
+            self.a.mov_imm(false, T1, n as u64);
+        } else {
+            self.a.and_imm(false, T1, host::gpr(1), cmask as u64);
+            if bits == 32 && i.op_kind(0) == OpKind::Register {
+                self.write(i, 0, ad, v)?;
+            }
+            self.a.cbz(false, T1, skip);
+        }
+        // T3 = bits - count (as a shift count: -count, taken modulo the width).
+        self.a.neg(x64, T3, T1);
+        if left {
+            self.a.lslv(x64, T2, v, T1);
+            self.a.lsrv(x64, T4, s, T3);
+        } else {
+            self.a.lsrv(x64, T2, v, T1);
+            self.a.lslv(x64, T4, s, T3);
+        }
+        self.a.orr(x64, T2, T2, T4);
+        if self.live & flag::ARITH != 0 {
+            // T4 = CF: shld bit (bits - count) of the destination, shrd bit (count - 1).
+            if left {
+                self.a.lsrv(x64, T4, v, T3);
+            } else {
+                self.a.sub_imm(false, T4, T1, 1);
+                self.a.lsrv(x64, T4, v, T4);
+            }
+            self.a.and_imm(false, T4, T4, 1);
+            // OF: shld MSB(result) ^ CF; shrd MSB(result) ^ MSB(destination).
+            if left {
+                self.a.lsr_imm(x64, T3, T2, bits - 1);
+                self.a.eor(false, T3, T3, T4);
+            } else {
+                self.a.eor(x64, T3, T2, v);
+                self.a.lsr_imm(x64, T3, T3, bits - 1);
+            }
+            self.a.and_imm(false, T3, T3, 1);
+            // N, Z from the result; then C = !CF and V = OF (`rmif`: C from bit 1, V bit 0).
+            self.a.tst(x64, T2, T2);
+            self.a.eor_imm(false, T4, T4, 1);
+            self.a.orr_sh(false, T3, T3, T4, Shift::Lsl, 1);
+            self.a.rmif(T3, 0, 3);
             self.set_pf(T2, 0);
             if self.live(flag::AF) {
                 self.a.bfi(true, PFAF, ZR, 4, 1);
