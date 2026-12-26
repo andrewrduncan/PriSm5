@@ -234,6 +234,14 @@ impl DrawsSeen {
         }
         let mut picked = ranked.concat();
         let over = picked.len().saturating_sub(max);
+        if over > 0 && super::exec::compile_trace_on() {
+            let mut g = OVER.lock();
+            let s = g.get_or_insert_with(Default::default);
+            if s.len() >= OVER_MAX {
+                s.clear();
+            }
+            s.extend(picked[max..].iter().map(|&i| keys[i].programs));
+        }
         picked.truncate(max);
         // (Those over the limit are not marked, so a later scan hands them over.)
         for k in picked.iter().map(|&i| &keys[i]) {
@@ -243,6 +251,16 @@ impl DrawsSeen {
         }
         (picked, over)
     }
+}
+
+/// `DS_COMPILE_TRACE`: the program pairs of draws a scan left over its limit (emptied at
+/// `OVER_MAX`), for the count of pipelines built at a draw (`exec::draw::INLINE_WHY`).
+static OVER: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+const OVER_MAX: usize = 65_536;
+
+/// Whether a scan left a draw of these programs (vertex, pixel address) over its limit.
+pub fn over_limit(pair: (u64, u64)) -> bool {
+    OVER.lock().as_ref().is_some_and(|s| s.contains(&pair))
 }
 
 /// A stage snapshot's registers by hash (`DRAWS_SEEN`).

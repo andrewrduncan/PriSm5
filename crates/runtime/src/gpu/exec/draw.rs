@@ -2084,6 +2084,88 @@ pub(crate) fn queue_gfx_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>)
 #[allow(clippy::type_complexity)]
 static AHEAD_GFX: parking_lot::Mutex<Option<HashMap<(u64, u64), Vec<(GfxKey, rdna::translate::Spec, Option<rdna::translate::Spec>)>>>> = parking_lot::Mutex::new(None);
 
+/// `DS_COMPILE_TRACE`: graphics pipelines a command thread built itself at a draw, by why no
+/// scan had them ahead (`inline_why`): [queued, no worker on it yet; scanned with this key, not
+/// queued yet; scanned with another key; over a scan's limit (`compile::over_limit`); the draw
+/// started a scan itself; in no scan], each with its ns (DRAW-PIPES-AHEAD.md).
+pub(crate) static INLINE_WHY: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+/// Of those scanned with another key, the parts in which the closest key made ahead differs:
+/// [vertex spec, pixel spec, color formats, blend or write masks, depth format, topology, depth
+/// clamp or fill, the rectangle stage].
+pub(crate) static INLINE_DIFF: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Why a pipeline the draw's thread builds itself was not ahead (`INLINE_WHY`'s index);
+/// `scanned_here`: the draw scanned the commands after it.
+fn inline_why(key: &GfxKey, hkey: u64, vs: &Prepared, ps: Option<&Prepared>, scanned_here: bool) -> usize {
+    if ASYNC_GFX.lock().as_ref().is_some_and(|s| s.pending.contains(&hkey)) {
+        return 0;
+    }
+    let pair = (vs.addr, ps.map_or(0, |p| p.addr));
+    {
+        let g = AHEAD_GFX.lock();
+        if let Some(v) = g.as_ref().and_then(|m| m.get(&pair)).filter(|v| !v.is_empty()) {
+            if v.iter().any(|(k, _, _)| k == key) {
+                return 1;
+            }
+            if let Some(best) = closest_parts(v.iter().map(|(k, _, _)| k), key) {
+                for (i, _) in best.iter().enumerate().filter(|(_, b)| **b) {
+                    INLINE_DIFF[i].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return 2;
+        }
+    }
+    if crate::gpu::compile::over_limit(pair) {
+        3
+    } else if scanned_here {
+        4
+    } else {
+        5
+    }
+}
+
+/// The parts (`INLINE_DIFF`'s order) in which `key` differs from the closest of `ahead`, the
+/// one differing in the fewest (None: none).
+fn closest_parts<'a>(ahead: impl Iterator<Item = &'a GfxKey>, key: &GfxKey) -> Option<[bool; 7]> {
+    let parts = |k: &GfxKey| {
+        [
+            k.vs != key.vs,
+            k.ps != key.ps,
+            k.colors != key.colors,
+            k.blend != key.blend || k.masks != key.masks,
+            k.depth != key.depth,
+            k.topology_class != key.topology_class || k.depth_clamp != key.depth_clamp || k.fill != key.fill,
+            k.rect_gs != key.rect_gs,
+        ]
+    };
+    ahead.map(parts).min_by_key(|p| p.iter().filter(|&&b| b).count())
+}
+
+#[test]
+fn a_first_uses_key_is_set_against_the_closest_made_ahead() {
+    let k = GfxKey { vs: 1, ps: 2, rect_gs: None, colors: [0; MAX_RT], blend: [0; MAX_RT], masks: [0; MAX_RT], depth: 0, topology_class: 0, depth_clamp: 0, fill: 0 };
+    // (One ahead differs in its pixel spec and depth format, one in its color formats alone.)
+    let far = GfxKey { ps: 3, depth: 5, ..k };
+    let mut near = k;
+    near.colors[0] = 44;
+    let p = closest_parts([far, near].iter(), &k).unwrap();
+    assert_eq!(p, [false, false, true, false, false, false, false]);
+    assert!(closest_parts([].iter(), &k).is_none());
+}
+
+/// The `INLINE_WHY` line (`DS_COMPILE_TRACE` only).
+pub(crate) fn inline_why_line() -> String {
+    if !compile_trace() {
+        return String::new();
+    }
+    let w = INLINE_WHY.each_ref().map(|c| (c[0].load(Ordering::Relaxed), c[1].load(Ordering::Relaxed) / 1_000_000));
+    let d = INLINE_DIFF.each_ref().map(|c| c.load(Ordering::Relaxed));
+    format!(
+        "    graphics pipelines built on the command threads, by why none was ahead (count, ms): queued, no worker on it yet {:?}; scanned with this key, not queued yet {:?}; scanned with another key {:?} (differing from the closest: vertex spec {}, pixel spec {}, color formats {}, blend or masks {}, depth format {}, topology/clamp/fill {}, rectangle stage {}); over a scan's limit {:?}; started a scan itself {:?}; in no scan {:?}\n",
+        w[0], w[1], w[2], d[0], d[1], d[2], d[3], d[4], d[5], d[6], w[3], w[4], w[5]
+    )
+}
+
 /// What differs between a first use's key and the closest key a scan made ahead for the same
 /// programs (None: none made for them, or one equal).
 fn ahead_gfx_diff(key: &GfxKey, vs: &Prepared, ps: Option<&Prepared>) -> Option<String> {
@@ -4470,16 +4552,19 @@ impl Exec {
                                     // The draws after this one: their pipelines queued
                                     // meanwhile (`Cp::prefetch_gfx`).
                                     if crate::gpu::compile::gfx_ahead() {
-                                        cp.prefetch_gfx(&|a, n| self.writes_unfinished(a, n));
+                                        let _ = cp.prefetch_gfx(&|a, n| self.writes_unfinished(a, n));
                                     }
                                 }
                             }
                         }
                         // Waiting by default (`async_gfx` 0): the draws after this one queue
                         // their missing pipelines first, made in parallel while this one is.
+                        let mut scanned_here = false;
                         if inline_made.is_none() && super::super::tune::async_gfx() == 0 && crate::gpu::compile::gfx_ahead() {
-                            cp.prefetch_gfx(&|a, n| self.writes_unfinished(a, n));
+                            scanned_here = cp.prefetch_gfx(&|a, n| self.writes_unfinished(a, n));
                         }
+                        // (`DS_COMPILE_TRACE`: why this draw's pipeline was not ahead, if it builds it.)
+                        let why = (inline_made.is_none() && compile_trace()).then(|| inline_why(&key, hkey, &vs, ps.as_ref(), scanned_here));
                         let t = std::time::Instant::now();
                         let created = std::cell::Cell::new(inline_made.is_some());
                         let p = match inline_made {
@@ -4494,6 +4579,10 @@ impl Exec {
                         }
                         GFX_FIRST_USES[0].fetch_add(1, Ordering::Relaxed);
                         GFX_FIRST_USES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if let (Some(w), true) = (why, created.get()) {
+                            INLINE_WHY[w][0].fetch_add(1, Ordering::Relaxed);
+                            INLINE_WHY[w][1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                         p
                     }
                 };
