@@ -5692,7 +5692,9 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         gpu_res: 0,
         pt_linear: false,
         lds_device: false,
-        pops_interlock: false,
+        // (The device's pixel interlock: a pixel program with POPS waits runs ordered. apply_modes,
+        // which sets it too, runs for compute programs only.)
+        pops_interlock: crate::gpu::hal::translation().pixel_interlock,
         wave_sg64: false,
         pair_waves: false,
         partial: false,
@@ -5724,6 +5726,18 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         super::holes::HOLES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     spec
+}
+
+#[cfg(test)]
+mod ps_interlock_tests {
+    /// A pixel program's spec takes the device's pixel interlock (800bf5fab set it only in
+    /// apply_modes, which pixel programs never pass: every POPS program ran unordered, Yōtei ya6).
+    #[test]
+    fn a_pixel_programs_spec_takes_the_devices_pixel_interlock() {
+        let s = super::ps_spec(0, 0, &|_| 0, 0);
+        assert_eq!(s.stage, rdna::translate::Stage::Fragment);
+        assert_eq!(s.pops_interlock, crate::gpu::hal::translation().pixel_interlock);
+    }
 }
 
 /// `DS_PROBE=<shader address>:<pc>:<vgpr>` (hex address and pc, decimal
