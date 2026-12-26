@@ -12894,25 +12894,30 @@ mod span_lookup_tests {
         super::super::owed::reset_for_test();
         // The fill stored [at + 0x2_0000, end) and left [at, at + 0x2_0000) out under an image.
         let left = super::super::owed::left_out(at, len, false, Some(&[(at + 0x2_0000, at + len)]));
-        assert!(super::super::owed::owe(&left, 0));
+        let h = super::super::owed::guest_hash;
+        assert!(super::super::owed::owe(&left, 0, h));
         // A later CP write of 16 bytes at the start is a store of them: settled, not overwritten.
-        super::super::owed::settle(at, 16);
+        super::super::owed::settle(at, 16, h);
+        // The CPU writes 8 bytes into the third page after the fill (nothing announces it).
+        unsafe { std::ptr::write_bytes((at + 0x2100) as *mut u8, 0x55, 8) };
         let mut exec = super::Exec::new("owed-fill").unwrap();
         exec.begin();
-        // A binding over [at, at + 0x1_0000): that part is stored first.
-        let owed = super::super::owed::take(at, 0x1_0000);
-        assert_eq!(owed.len(), 1);
-        assert_eq!((owed[0].base, owed[0].end), (at + 16, at + 0x1_0000));
-        exec.store_owed(&owed).unwrap();
+        // A binding over [at, at + 0x1_0000): that part is stored first, but for the written page.
+        exec.pay_owed(at, 0x1_0000).unwrap();
         exec.submit_for("owed fill test");
         exec.wait_own();
         let b = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
         assert!(b[..16].iter().all(|&x| x == 0xab), "a later store's bytes stay");
-        assert!(b[16..0x1_0000].iter().all(|&x| x == 0), "the bound part holds the fill's zeros");
+        assert!(b[16..0x2000].iter().all(|&x| x == 0), "the bound part holds the fill's zeros");
+        assert!(b[0x2000..0x2100].iter().all(|&x| x == 0xab) && b[0x2100..0x2108].iter().all(|&x| x == 0x55) && b[0x2108..0x3000].iter().all(|&x| x == 0xab), "the page the CPU wrote keeps its bytes, the write and the rest");
+        assert!(b[0x3000..0x1_0000].iter().all(|&x| x == 0), "the bound part holds the fill's zeros");
         assert!(b[0x1_0000..].iter().all(|&x| x == 0xab), "the rest is not stored by this binding (still owed or stored by the fill on the card)");
-        assert_eq!(super::super::owed::snapshot_for_test().len(), 1, "the part not bound stays owed");
-        super::super::owed::reset_for_test();
+        assert_eq!(super::super::owed::snapshot_for_test(), vec![super::super::owed::Owed { base: at + 0x1_0000, end: at + 0x2_0000, v: 0 }], "the part not bound stays owed");
+        // Unmapped and mapped anew: nothing owed there any more (the mapping change drops it).
         MEM.lock().unmap_range(at, at + len);
+        super::super::track::remapped(at, len, super::super::track::REMAP_DECOMMIT);
+        assert!(!super::super::owed::overlaps(at, len), "nothing owed after a mapping change");
+        super::super::owed::reset_for_test();
     }
 
     /// A table of 4 GiB and more that goes on past a hole in the guest's mappings is read through the
@@ -22382,7 +22387,7 @@ impl Exec {
             }
             hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, dst, &[region(dst_off)]);
             super::zk::clear(cmd, a, ls.bytes);
-            super::owed::settle(a, ls.bytes);
+            super::owed::settle(a, ls.bytes, super::owed::guest_hash);
             if let Some((mbuf, _)) = mirror {
                 if res::holds_range(a, ls.bytes) && res::back(a, ls.bytes).is_ok() {
                     hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(res::mirror_at(a))]);
@@ -24574,8 +24579,8 @@ impl Exec {
         }
         // (What a fill stores is owed no longer: `owed`.)
         match guest {
-            Some(parts) => parts.iter().for_each(|&(x, e)| super::owed::settle(x, e.saturating_sub(x))),
-            None => super::owed::settle(base, len),
+            Some(parts) => parts.iter().for_each(|&(x, e)| super::owed::settle(x, e.saturating_sub(x), super::owed::guest_hash)),
+            None => super::owed::settle(base, len, super::owed::guest_hash),
         }
         if let Some(p) = zk_pipe {
             // The next dispatch binds its own pipeline and descriptors.
@@ -27499,14 +27504,14 @@ impl Exec {
         // (A copy's source owed by a fill is stored first; what this stores whole is owed no
         // longer: `owed`.)
         if super::owed::any() {
+            // (Copies are refused held or in a parallel worker before this: `gpu_cp_copy`.)
             if let CpData::Copy(src) = what {
-                let owed = super::owed::take(src, bytes);
-                if self.store_owed(&owed).is_err() {
+                if self.pay_owed(src, bytes).is_err() {
                     return false;
                 }
             }
             if !matches!(what, CpData::Counters(_)) {
-                super::owed::settle(a, bytes);
+                super::owed::settle(a, bytes, super::owed::guest_hash);
             }
         }
         let from = match what {
@@ -28446,6 +28451,33 @@ impl Exec {
         self.copied.insert(a, n);
     }
 
+    /// What fills owe guest [base, base + len) (`owed`) stored before this executor uses it as a
+    /// buffer. Only an executor recording in program order takes and stores: a parallel worker's
+    /// or held executor's chunk that meets owed bytes stops before the command (`STOPPED`), which
+    /// the command processor then records in order. (Taken at recording by a worker, the zeros
+    /// would land in a later batch than an earlier chunk's use of the memory, which saw nothing
+    /// owed.)
+    pub(super) fn pay_owed(&mut self, base: u64, len: u64) -> Result<(), String> {
+        if len == 0 || !super::owed::any() {
+            return Ok(());
+        }
+        if !self.owes_here() {
+            if super::owed::overlaps(base, len) {
+                self.stop("owed fill bytes");
+                return Err(STOPPED.into());
+            }
+            return Ok(());
+        }
+        let owed = super::owed::take(base, len, super::owed::guest_hash);
+        self.store_owed(&owed)
+    }
+
+    /// Whether this executor records in program order, so that fills may owe bytes and bindings
+    /// take them (`owed`): not a parallel worker, not held.
+    fn owes_here(&self) -> bool {
+        !self.deferred && !self.held
+    }
+
     /// Stores what fills owed guest memory (`owed::take`) before a buffer binding or copy uses it,
     /// between barriers: into guest memory only (front end 2's mirror got the whole fill). Where
     /// nothing can be recorded the ranges stay owed.
@@ -28456,7 +28488,7 @@ impl Exec {
         self.begin();
         if !self.recording || DEVICE_LOST.load(Ordering::Relaxed) {
             for o in owed {
-                super::owed::owe(&[(o.base, o.end)], o.v);
+                super::owed::owe(&[(o.base, o.end)], o.v, super::owed::guest_hash);
             }
             return Ok(());
         }
@@ -28464,11 +28496,11 @@ impl Exec {
             let l = format!("{} owed fill bytes ({})", self.name, owed.len());
             self.label(&l);
         }
-        // (The fill's range is whole dwords: rounded outward the pieces stay in it.)
         self.end_rendering_then_barrier();
         let cmd = self.cmd();
         for o in owed {
-            let (a, e) = (o.base & !3, o.end.next_multiple_of(4));
+            // (Whole dwords, rounded inward: an edge dword's other bytes were stored since.)
+            let Some((a, e)) = super::owed::dwords(o) else { continue };
             for (dst, dst_off, ga, len) in guest_pieces(a, e - a) {
                 hal::Cmd::raw(cmd).fill_buffer(dst, dst_off, len, o.v);
                 super::zk::clear(cmd, ga, len);
@@ -29793,8 +29825,7 @@ impl Exec {
                         // (Bytes a fill owes this memory stored first, before the binding's
                         // placement copies or reads it: `owed`.)
                         if size > 0 && super::owed::any() {
-                            let owed = super::owed::take(base, size);
-                            self.store_owed(&owed)?;
+                            self.pay_owed(base, size)?;
                         }
                         if size > 0 && !found.tr.plan.resources[i].written {
                             bound.reads.push((base, size));
@@ -32339,9 +32370,14 @@ impl Exec {
                 // before a buffer binding or copy uses them; refused, they are stored now.)
                 let mut parts = parts;
                 let mut skip = skip;
-                if super::tune::fill_owed() {
+                // (Owed only by an executor recording in program order: a parallel worker's or held
+                // executor's fill stores all its bytes, `owes_here`.)
+                if super::tune::fill_owed() && (skip || parts.is_some()) && !self.owes_here() {
+                    parts = None;
+                    skip = false;
+                } else if super::tune::fill_owed() {
                     let left = super::owed::left_out(base, len, skip, parts.as_deref());
-                    if !left.is_empty() && !super::owed::owe(&left, v) {
+                    if !left.is_empty() && !super::owed::owe(&left, v, super::owed::guest_hash) {
                         parts = None;
                         skip = false;
                     }
@@ -32720,8 +32756,7 @@ impl Exec {
         let start = [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)];
         // (Indirect arguments a fill owes guest memory stored first: `owed`.)
         if let Some(a) = indirect.filter(|_| super::owed::any()) {
-            let owed = super::owed::take(a, 12);
-            self.store_owed(&owed)?;
+            self.pay_owed(a, 12)?;
         }
         let args = match indirect {
             // Still held by a resident shadow (binding and batch changes since

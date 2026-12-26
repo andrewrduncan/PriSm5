@@ -746,6 +746,8 @@ impl Drop for HostWrite {
 /// writable while the returned guard lives.
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     note_event("host write", base, len);
+    // (What a fill owes there is owed no longer: these bytes are newer, `owed`.)
+    super::owed::settle(base, len, super::owed::guest_hash);
     super::precache::invalidate(base, len);
     super::resident::host_write_begin(base, len);
     super::fe2::host_write_begin(base, len);
@@ -895,6 +897,8 @@ pub const REMAP_PROTECT: u8 = 2;
 pub fn remapped(base: u64, len: u64, op: u8) {
     note_event(["commit", "decommit", "protection"][(op as usize).min(2)], base, len);
     super::exec::note_remap_over_imports(base, len, op);
+    // (Owed fill bytes go: they must not land in the next owner's memory, `owed`.)
+    super::owed::forget(base, len);
     super::precache::invalidate(base, len);
     super::homes::remapped(base, len);
     // Page states are reset by `resident::settled` after the change, under

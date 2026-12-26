@@ -5926,8 +5926,7 @@ impl Exec {
                 self.flush_resident(Some(&[(addr, bytes)]))?;
                 // (Index bytes a fill owes guest memory stored first: `owed`.)
                 if super::super::owed::any() {
-                    let owed = super::super::owed::take(addr, bytes);
-                    self.store_owed(&owed)?;
+                    self.pay_owed(addr, bytes)?;
                 }
                 let snap = h.as_ref().map(|h| (h.0, h.1, 0)).or_else(|| self.pre_copy(addr, bytes).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index())));
                 let (b, o) = match snap {
