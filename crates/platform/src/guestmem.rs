@@ -445,6 +445,16 @@ pub fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool 
     true
 }
 
+/// The ranges the mapping changes after generation `from` up to `to` touched, for what a thread
+/// keeps over them; None when they are not all known any more.
+pub fn changes_between(from: u64, to: u64) -> Option<Vec<(u64, u64)>> {
+    let c = CHANGES.read();
+    if from == u64::MAX || from > to || c.front().is_none_or(|&(g, _, _)| g > from + 1) {
+        return None;
+    }
+    Some(c.iter().rev().take_while(|c| c.0 > from).filter(|c| c.0 <= to).map(|c| (c.1, c.2)).collect())
+}
+
 /// Bulk readers of guest memory on our threads (texture uploads) hold this
 /// shared while they check that pages are mapped and read them; decommits and
 /// protection changes take it exclusively. A title thread unmapped a layer of

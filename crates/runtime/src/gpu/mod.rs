@@ -334,8 +334,8 @@ pub mod tune {
         Tunable { name: "reserved_278", env: "DS_RESERVED_278", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_279", env: "DS_RESERVED_279", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_280", env: "DS_RESERVED_280", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "extent_shared", env: "DS_EXTENT_SHARED", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "extent_kept", env: "DS_EXTENT_KEPT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
@@ -718,6 +718,22 @@ pub mod tune {
         get(SINGLE_CLEARS)
     }
 
+    /// `holes::mapped_extent` reads the mapping table beside other readers instead of alone: it
+    /// changes nothing, and every recording thread asks after a mapping change. 0: alone. Live.
+    #[inline]
+    pub fn extent_shared() -> bool {
+        get(EXTENT_SHARED) != 0
+    }
+
+    /// How far a table is mapped (`holes::mapped_extent`), kept over mapping changes that can't
+    /// alter it, instead of asked again by every recording thread, under the mapping table's lock,
+    /// after a change anywhere. 0: asked again; 2: both, compared (the status line counts
+    /// differences). Live.
+    #[inline]
+    pub fn extent_kept() -> u64 {
+        get(EXTENT_KEPT)
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -1022,6 +1038,8 @@ pub mod tune {
     const LOCKFREE_DUE: usize = 271;
     const FILL_INDEX: usize = 272;
     const SCRUB_STEPS: usize = 273;
+    const EXTENT_SHARED: usize = 281;
+    const EXTENT_KEPT: usize = 282;
 
     /// The own memory of a block view stored in its texture for `EMPTY_AFTER` flips is given back
     /// (`Images::empty_placed`); made again when the two are parted.
@@ -1725,6 +1743,8 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[EXTENT_SHARED].name, "extent_shared");
+        assert_eq!(ALL[EXTENT_KEPT].name, "extent_kept");
     }
 
     #[cfg(test)]
@@ -5227,6 +5247,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
+    s.push_str(&holes::extents_line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());

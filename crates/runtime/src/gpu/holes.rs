@@ -142,24 +142,99 @@ pub fn mapped_len(base: u64, size: u64, mappings: impl IntoIterator<Item = (u64,
     mappings.into_iter().rev().find(|&(s, e, usable)| usable && s < end && e > base).map_or(0, |(_, e, _)| e.min(end) - base)
 }
 
+/// A thread's `mapped_extent` answers over mapping changes (`tune extent_kept`): (base, size) to
+/// `mapped_len`'s. An answer is the end of the last usable mapping in its range, so a change that
+/// ends before that end, or lies outside the range, can't alter it.
+struct Extents {
+    generation: u64,
+    kept: HashMap<(u64, u64), u64>,
+}
+
+impl Extents {
+    const MAX: usize = 4096;
+
+    /// The answer for `range` at `generation`: the one kept, else `ask`'s. `changes`: the ranges
+    /// changed between two generations, None when not known.
+    fn get(&mut self, generation: u64, range: (u64, u64), changes: impl FnOnce(u64, u64) -> Option<Vec<(u64, u64)>>, ask: impl FnOnce() -> u64) -> (u64, bool) {
+        if self.generation != generation {
+            match changes(self.generation, generation) {
+                Some(c) => self.kept.retain(|&(base, size), &mut n| !c.iter().any(|&(s, e)| e > base && e >= base + n && s < base.saturating_add(size))),
+                None => self.kept.clear(),
+            }
+            self.generation = generation;
+        }
+        if let Some(&n) = self.kept.get(&range) {
+            return (n, true);
+        }
+        if self.kept.len() >= Self::MAX {
+            self.kept.clear();
+        }
+        let n = ask();
+        self.kept.insert(range, n);
+        (n, false)
+    }
+}
+
+/// `mapped_extent`: answers kept, looked up while answers are kept, (2) kept ones that differed
+/// from the table; look-ups beside other readers (`tune extent_shared`).
+static EXTENTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Status line part ("" while none).
+pub fn extents_line() -> String {
+    let [kept, asked, wrong, shared] = std::array::from_fn(|k| EXTENTS[k].load(Ordering::Relaxed));
+    if kept + asked + shared == 0 {
+        return String::new();
+    }
+    format!("    how far tables are mapped (`tune extent_kept`): {kept} answers kept, {asked} looked up, {wrong} kept ones differed; {shared} looked up beside other readers\n")
+}
+
 thread_local! {
+    /// (`tune extent_kept`.)
+    static EXTENTS_KEPT: std::cell::RefCell<Extents> = std::cell::RefCell::new(Extents { generation: u64::MAX, kept: HashMap::new() });
     /// `mapped_extent`'s results by (base, size) while the mappings (`generation`) stand: one per
     /// table a thread binds, not only the last (a draw binds several, each a miss in turn).
     static EXTENT: std::cell::RefCell<((u64, u64), HashMap<(u64, u64), u64>)> = std::cell::RefCell::new(((u64::MAX, 0), HashMap::new()));
 }
 
+/// A mapping as `mapped_len` takes it.
+fn usable(v: &crate::mem::Vma) -> (u64, u64, bool) {
+    (v.start, v.end(), v.kind != crate::mem::VmaKind::Reserved && v.prot != 0)
+}
+
 /// `mapped_len` from the guest's mapping table, for the CP-write wait of a GPU-resolved buffer's
 /// draw-time snapshot; kept per thread while the mappings (`generation`) stand.
 pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
+    // (Its callers hold nothing of the table: taken alone here, it would have stopped them.)
+    let read = || {
+        if super::tune::extent_shared() {
+            EXTENTS[3].fetch_add(1, Ordering::Relaxed);
+            crate::mem::shared_mapping_read()
+        } else {
+            crate::mem::mapping_read()
+        }
+    };
+    let mode = super::tune::extent_kept();
+    if mode != 0 {
+        let look = || {
+            let st = read();
+            let first = st.find(base).map(usable);
+            mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)))
+        };
+        let (n, kept) = EXTENTS_KEPT.with(|c| c.borrow_mut().get(generation.0, (base, size), crate::mem::changes_between, look));
+        EXTENTS[!kept as usize].fetch_add(1, Ordering::Relaxed);
+        // (A change meanwhile makes the two answers ones of different times.)
+        if mode == 2 && kept && look() != n && crate::mem::MAP_GEN.load(Ordering::SeqCst) == generation.0 {
+            EXTENTS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        return n;
+    }
     if let Some(v) = EXTENT.with(|c| {
         let c = c.borrow();
         if c.0 == generation { c.1.get(&(base, size)).copied() } else { None }
     }) {
         return v;
     }
-    use crate::mem::VmaKind;
-    let st = crate::mem::mapping_read();
-    let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
+    let st = read();
     let first = st.find(base).map(usable);
     let n = mapped_len(base, size, first.into_iter().chain(st.starting_in(base, base.saturating_add(size)).map(usable)));
     drop(st);
@@ -295,6 +370,65 @@ mod tests {
         assert!(k.get((1, 1), (range.0, range.1 + 0x4000), || true), "another range is its own question");
         assert!(k.get((2, 1), range, || true), "memory mapped behind it since");
         assert!(!k.get((2, 2), range, || false), "a view changed");
+    }
+
+    /// Kept over changes, an answer is always the table's: 20,000 changes of pages at random (map,
+    /// reserve, protect, several between two questions) against the full look-up, and a change that
+    /// can't alter it isn't a reason to ask.
+    #[test]
+    fn an_extent_kept_over_changes_is_the_tables() {
+        const P: u64 = 0x4000;
+        let base = 0x87f_0000_0000u64;
+        let mut pages = [0u8; 96]; // 0 none, 1 reserved, 2 and 3 usable
+        let runs = |pages: &[u8; 96]| {
+            let mut v: Vec<(u64, u64, bool)> = Vec::new();
+            for (i, &k) in pages.iter().enumerate().filter(|p| *p.1 != 0) {
+                let s = base + i as u64 * P;
+                match v.last_mut() {
+                    Some(l) if l.1 == s && pages[i - 1] == k => l.1 = s + P,
+                    _ => v.push((s, s + P, k > 1)),
+                }
+            }
+            v
+        };
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut c = Extents { generation: 0, kept: HashMap::new() };
+        let (mut log, mut generation, mut kept) = (Vec::<(u64, u64)>::new(), 0u64, 0);
+        for _ in 0..20_000 {
+            for _ in 0..rnd(4) {
+                let (a, k) = (rnd(96), rnd(4) as u8);
+                let e = (a + 1 + rnd(12)).min(96);
+                pages[a as usize..e as usize].fill(k);
+                log.push((base + a * P, base + e * P));
+                generation += 1;
+            }
+            let range = (base + rnd(6) * 7 * P, (1 + rnd(5)) * 17 * P);
+            let v = runs(&pages);
+            let ask = || mapped_len(range.0, range.1, v.iter().copied().filter(|m| m.1 > range.0 && m.0 < range.0 + range.1));
+            let (n, was) = c.get(generation, range, |f, t| Some(log[f as usize..t as usize].to_vec()), ask);
+            assert_eq!(n, ask());
+            kept += was as u32;
+        }
+        assert!(kept > 2_000, "{kept} kept");
+        // Streaming before a table's end: kept. Up to its end or behind it, or not known: asked.
+        let r = (base, 64 * P);
+        let mut c = Extents { generation: 0, kept: HashMap::new() };
+        let at = |c: &mut Extents, g, ch: Option<(u64, u64)>, n| c.get(g, r, |_, _| ch.map(|x| vec![x]), || n);
+        let n = 41 * P;
+        assert_eq!(at(&mut c, 1, None, n), (n, false));
+        assert_eq!(at(&mut c, 2, Some((base, base + 40 * P)), 0), (n, true));
+        assert_eq!(at(&mut c, 3, Some((base + 64 * P, base + 70 * P)), 0), (n, true));
+        assert_eq!(at(&mut c, 4, Some((base + 63 * P, base + 64 * P)), n), (n, false));
+        assert_eq!(at(&mut c, 5, Some((base, base + 41 * P)), 0), (0, false), "its last page went");
+        assert_eq!(at(&mut c, 6, Some((base - P, base)), n), (0, true), "nothing mapped, and still nothing");
+        assert_eq!(at(&mut c, 7, Some((base, base + P)), P), (P, false));
+        assert_eq!(at(&mut c, 8, None, n), (n, false));
     }
 
     /// A hole that appears after the first bind (the title reserves and commits as it goes): the
