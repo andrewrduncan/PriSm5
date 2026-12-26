@@ -92,8 +92,17 @@ pub struct Gamepad {
     /// The first finger on the touch pad: its X (0-1919 across the pad), where the report carries
     /// it and a finger is on the pad. The game tells a touch pad click's half by it (`input`).
     pub touch_x: Option<u16>,
-    /// That finger whole: its contact id (7 bits, new with each touch), X and Y (0-1079 down).
+    /// That finger whole: its contact id (7 bits, new with each touch), X and Y in the game's units
+    /// (`input::TOUCH_SIZE`: 0-942 down; `touch_y`).
     pub touch: Option<(u8, u16, u16)>,
+}
+
+/// A finger's Y from the report (the DualSense's 0-1079 down, the DUALSHOCK 4's 0-942) in the game's
+/// units (`input::TOUCH_SIZE`: 943 down, as the information the game reads gives it).
+fn touch_y(model: Model, y: u16) -> u16 {
+    let h = crate::input::TOUCH_SIZE.1 as u32;
+    let own = if model == Model::DualShock4 { h } else { 1080 };
+    ((y as u32 * h / own) as u16).min(h as u16 - 1)
 }
 
 /// A stick's X (0-255, 128 the centre) in XInput's range, so that the pad layer's scale (`v *
@@ -166,7 +175,7 @@ pub fn parse_report(model: Model, bluetooth: bool, r: &[u8]) -> Option<Gamepad> 
     let touch_x = (d.len() > at + 2 && (full || model == Model::DualShock4) && d[at] & 0x80 == 0).then(|| d[at + 1] as u16 | ((d[at + 2] as u16 & 0x0F) << 8));
     // (Y in the next 12 bits: the high half of that byte, then a byte; the contact's id in the
     // contact byte's low 7 bits.)
-    let touch = touch_x.filter(|_| d.len() > at + 3).map(|x| (d[at] & 0x7F, x, (d[at + 2] as u16 >> 4) | ((d[at + 3] as u16) << 4)));
+    let touch = touch_x.filter(|_| d.len() > at + 3).map(|x| (d[at] & 0x7F, x, touch_y(model, (d[at + 2] as u16 >> 4) | ((d[at + 3] as u16) << 4))));
     Some(Gamepad { buttons: w, lt: l2, rt: r2, lx: axis_x(d[0]), ly: axis_y(d[1]), rx: axis_x(d[2]), ry: axis_y(d[3]), touch_x, touch })
 }
 
@@ -816,10 +825,13 @@ mod tests {
         r[34] = (1500 & 0xFF) as u8;
         r[35] = 0x50 | (1500 >> 8) as u8;
         assert_eq!(parse_report(Model::DualSense, false, &r).unwrap().touch_x, Some(1500));
-        // Its Y in the next 12 bits (that byte's high half, then a byte): 0x20 << 4 | 5 = 517;
-        // the contact id 3.
+        // Its Y in the next 12 bits (that byte's high half, then a byte): 0x20 << 4 | 5 = 517 of the
+        // pad's 1080, 451 of the game's 943; the contact id 3. The bottom row (1079) is 942.
         r[36] = 0x20;
-        assert_eq!(parse_report(Model::DualSense, false, &r).unwrap().touch, Some((3, 1500, 517)));
+        assert_eq!(parse_report(Model::DualSense, false, &r).unwrap().touch, Some((3, 1500, 451)));
+        r[35] = (r[35] & 0x0F) | ((1079 & 0x0F) << 4) as u8;
+        r[36] = (1079 >> 4) as u8;
+        assert_eq!(parse_report(Model::DualSense, false, &r).unwrap().touch, Some((3, 1500, 942)));
         // The DUALSHOCK 4 over USB: a finger at X 300 (the left half), two bytes further on.
         let mut r4 = vec![0u8; 64];
         r4[0] = 0x01;

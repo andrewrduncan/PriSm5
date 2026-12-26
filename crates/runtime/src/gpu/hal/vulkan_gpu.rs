@@ -466,7 +466,7 @@ impl GpuBackend for Vulkan {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: a.clear_depth, stencil: a.clear_stencil } })
         });
-        let mut ri = vk::RenderingInfo::default().render_area(rect(d.area)).layer_count(1).color_attachments(&colors);
+        let mut ri = vk::RenderingInfo::default().render_area(rect(d.area)).layer_count(d.layers.max(1)).color_attachments(&colors);
         if let (Some(da), Some(a)) = (depth.as_ref(), d.depth) {
             if a.depth {
                 ri = ri.depth_attachment(da);
@@ -757,9 +757,15 @@ fn build_compute(b: &ComputeBuild) -> Result<Built<vk::Pipeline, vk::PipelineLay
         let n: u32 = bindings.iter().map(|x| x.descriptor_count).sum();
         let (push, flags) = if b.push_mode && n <= c.max_push { (true, vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR) } else { (false, vk::DescriptorSetLayoutCreateFlags::empty()) };
         let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
-        let layouts = [set_layout];
+        // (With the run-time image heap's set as set 1 where the program has it.)
+        let runtime = rdna::translate::uses_runtime_set(b.spirv);
+        let heap = if runtime { Some(crate::gpu::rtimages::layout().ok_or("run-time images are off")?) } else { None };
+        let layouts: Vec<vk::DescriptorSetLayout> = [set_layout].into_iter().chain(heap.into_iter().flatten()).collect();
         let ranges: Vec<vk::PushConstantRange> = b.push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        if runtime {
+            crate::gpu::rtimages::note_layout(layout);
+        }
         let code = crate::gpu::exec::module_code(b.spirv);
         let tm = std::time::Instant::now();
         let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("shader module: {e}"))?;
@@ -885,9 +891,14 @@ fn build_graphics_checked(
         let n: u32 = bindings.iter().map(|x| x.descriptor_count).sum();
         let (push, flags) = if b.push_mode && n <= c.max_push { (true, vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR) } else { (false, vk::DescriptorSetLayoutCreateFlags::empty()) };
         let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
-        let layouts = [set_layout];
+        let runtime = b.stages.iter().any(|s| rdna::translate::uses_runtime_set(s.spirv));
+        let heap = if runtime { Some(crate::gpu::rtimages::layout().ok_or("run-time images are off")?) } else { None };
+        let layouts: Vec<vk::DescriptorSetLayout> = [set_layout].into_iter().chain(heap.into_iter().flatten()).collect();
         let ranges: Vec<vk::PushConstantRange> = b.push_constants.iter().map(|r| vk::PushConstantRange { stage_flags: shader_stages(r.stages), offset: r.offset, size: r.size }).collect();
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
+        if runtime {
+            crate::gpu::rtimages::note_layout(layout);
+        }
         let module = |code: &[u32]| {
             let t = std::time::Instant::now();
             let m = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&crate::gpu::exec::module_code(code)), None).map_err(|e| format!("shader module: {e}"));

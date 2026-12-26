@@ -6565,7 +6565,7 @@ fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &s
 /// difference in any of them read "code_base only").
 pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> String {
     let mut d: Vec<String> = Vec::new();
-    let rdna::translate::Spec { stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, resources, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh } = a;
+    let rdna::translate::Spec { stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, resources, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, pops_interlock, partial, outlier, pos_xform, ngg_mesh, fused_back, tess } = a;
     macro_rules! fields {
         ($($f:ident),*) => {
             $(if *$f != b.$f {
@@ -6573,7 +6573,7 @@ pub(crate) fn spec_diff(a: &rdna::translate::Spec, b: &rdna::translate::Spec) ->
             })*
         };
     }
-    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, partial, outlier, pos_xform, ngg_mesh);
+    fields!(stage, user_sgprs, user_base, code_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, cs_local_size, cs_rsrc2, binding_base, probe, dump, force_dispatcher, dispatcher_for_loops, dom_nest, reg_vars, lane_guards, mip_views, lod_stats, lod_lean, learn, early_tests, early_ok, depth_side, per_lane, lane_votes, lockstep_off, tr_set, sg_waves, sg_appends, known_active, hw_bounds, bvh_miss, bvh_hw, base_instance_sgpr, sgpr_pc, addresses, batched, write_marks, marks_untouched, touch_test, mark_twice, touch_twice, part_twice, dep_loads, marks_part, marks_held, marks_lean, sgpr_ubo, gpu_loads, gpu_res, pt_linear, lds_device, wave_sg64, pair_waves, pops_interlock, partial, outlier, pos_xform, ngg_mesh, fused_back, tess);
     if resources.len() != b.resources.len() {
         d.push(format!("resources {:?} -> {:?}", resources, b.resources));
     } else {
@@ -7558,6 +7558,14 @@ fn cpw_lazy_here() -> bool {
     super::tune::cpw_lazy() && super::fe2::on()
 }
 
+/// Status line of the run-time images ("" before any miss).
+fn rtimages_line() -> String {
+    #[cfg(gpu_vulkan)]
+    return super::rtimages::line();
+    #[cfg(not(gpu_vulkan))]
+    String::new()
+}
+
 /// Status line of the lazy CP-write barriers ("" before any).
 pub(super) fn cpw_lazy_line() -> String {
     let l: Vec<u64> = CPW_LAZY.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -7573,6 +7581,9 @@ pub(super) fn cpw_lazy_line() -> String {
 /// (the push then writes every binding).
 fn bind_descriptors(cmd: hal::CmdBuffer, at: hal::BindPoint, layout: hal::PipelineLayout, set: Option<hal::DescSet>, bounds: &[Bound], state: &mut PushedSet, rebound: bool) {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Descriptors);
+    // (The run-time image heap's set, where the layout has it: `rtimages`.)
+    #[cfg(gpu_vulkan)]
+    super::rtimages::bind(cmd, at, layout, super::rtimages::oldest(bounds.iter().map(|b| b.runtime_gen)));
     match set {
         Some(set) => {
             note_pushed(1);
@@ -10298,6 +10309,9 @@ struct Bound {
     marked_writes: Vec<(u64, u64)>,
     /// Images it samples or stores to.
     images: Vec<hal::Image>,
+    /// The generation of the run-time images among them (`rtimages::learn`), of a program that
+    /// looks images up.
+    runtime_gen: Option<u32>,
     /// Those it stores to, and those it samples through an R8_UINT view
     /// (the stencil aspect of a depth image; other views of one read depth).
     stored: Vec<hal::Image>,
@@ -15542,6 +15556,8 @@ fn completion_thread() {
         after_completion();
         check_races(b.seq);
         super::forward::completed(b.seq);
+        #[cfg(gpu_vulkan)]
+        super::rtimages::completed();
     }
 }
 
@@ -19508,6 +19524,9 @@ pub struct Exec {
     args_read: bool,
     /// A dispatch ran since the last full barrier (draws wait for it).
     dispatched: bool,
+    /// The last dispatch was refused (its program could not be prepared): a tessellated draw's
+    /// domain pass is then not drawn (`Cp::draw_tess`).
+    pub(super) dispatch_refused: bool,
     reported: HashMap<String, u64>,
     /// Bindings read as zeros that the log names ([`zeros_key`]).
     zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
@@ -21533,6 +21552,7 @@ impl Exec {
                 barrier_wanted: false,
                 args_read: false,
                 dispatched: false,
+                dispatch_refused: false,
                 reported: HashMap::new(),
                 zeros_told: Default::default(),
                 name: name.to_string(),
@@ -23060,6 +23080,7 @@ impl Exec {
                             for k in im.stencil_due_of_image(c.image) {
                                 im.stencil_cleared(&k, false);
                             }
+                            im.stencil_written_by_image(c.image);
                         });
                     }
                     hal::Cmd::raw(cmd).clear_depth_stencil_image(c.image, hal::Layout::General, c.depth, c.stencil, &[c.range]);
@@ -25160,6 +25181,7 @@ impl Exec {
         b.sized_writes.clear();
         b.marked_writes.clear();
         b.images.clear();
+        b.runtime_gen = None;
         b.stored.clear();
         b.linear_stores.clear();
         b.stencil_views.clear();
@@ -25795,6 +25817,7 @@ impl Exec {
                         colors: if depth { &[] } else { &color },
                         depth: depth.then(|| hal::DepthAttachment { view, load: hal::LoadOp::Load, depth: true, stencil: super::images::has_stencil(g.key.format), clear_depth: 0.0, clear_stencil: 0 }),
                         area,
+                        layers: 1,
                     });
                     cmd.clear_attachments(&[c.2], &[area]);
                     cmd.end_rendering();
@@ -26083,6 +26106,7 @@ impl Exec {
                     im.htile_applied(k, c.meta, run.map(|r| r.1));
                     if aspects.contains(hal::Aspects::STENCIL) {
                         im.stencil_cleared(&k, true);
+                        im.stencil_written(&k);
                     }
                 });
                 format!("{}{}", if zc { format!("depth {depth} ") } else { String::new() }, if sc { format!("stencil {stencil}") } else { String::new() })
@@ -26725,8 +26749,10 @@ impl Exec {
             if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
                 continue;
             }
-            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM)) else { continue };
-            let Some((copy, clear)) = super::images::with(|im| im.depth_copy_back(&feed)) else { continue };
+            let Some(feed) = super::images::Images::key_of(t).filter(|k| !k.ty3d && matches!(k.format, hal::Format::R32_SFLOAT | hal::Format::R16_UNORM | hal::Format::R8_UINT)) else { continue };
+            // (An R8 uint view of a stencil plane takes the stencil: `Images::stencil_copy_back`.)
+            let back = |im: &mut super::images::Images| if feed.format == hal::Format::R8_UINT { im.stencil_copy_back(&feed) } else { im.depth_copy_back(&feed) };
+            let Some((copy, clear)) = super::images::with(back) else { continue };
             if self.deferred || self.held {
                 // (In program order, as the copies the other way.)
                 self.stop("depth copy");
@@ -26875,7 +26901,6 @@ impl Exec {
 
     /// Records depth plane copies (`sync_depth_views`): color view to depth image, or `back`.
     fn copy_depth_planes(&mut self, copies: &[super::images::DepthCopy], back: bool) {
-        let (from, to) = if back { (hal::Aspects::DEPTH, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, hal::Aspects::DEPTH) };
         self.xq_image_work();
         let Some((buf, va)) = depth_copy_buffer() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -26888,6 +26913,9 @@ impl Exec {
         let transfer = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE | hal::Access::TRANSFER_READ, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
         let mut first = true;
         for d in copies {
+            // (A stencil plane's copy: the STENCIL aspect, 1-byte texels, `DepthCopy::stencil`.)
+            let plane = if d.stencil.is_some() { hal::Aspects::STENCIL } else { hal::Aspects::DEPTH };
+            let (from, to) = if back { (plane, hal::Aspects::COLOR) } else { (hal::Aspects::COLOR, plane) };
             // (16-bit depth held as floats: the buffer's first third takes the unorm texels, the
             // rest the floats, and a dispatch converts between them.)
             let pipe = match d.convert.then(depth16_pipe) {
@@ -31402,7 +31430,8 @@ impl Exec {
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
         let mut cause = LockedBind::View;
-        let memo = {
+        // (Not for a program that looks images up: the memos have no list of the learned ones.)
+        let memo = found.tr.out.runtime_heaps == 0 && {
             let mut all = true;
             let tables = super::tune::table_views();
             // (A command's tables: each T# looked up once, a table listing the same entries as one
@@ -31525,6 +31554,11 @@ impl Exec {
         let mut seen_in_lock = SeenViews::default();
         super::images::defer_refreshes(p.stage == rdna::translate::Stage::Compute);
         let r: Result<(), String> = super::images::with(|im| {
+            // (Run-time images: those learned, kept with the command; `rtimages`.)
+            #[cfg(gpu_vulkan)]
+            if found.tr.out.runtime_heaps != 0 {
+                bound.runtime_gen = Some(super::rtimages::learn(im, frame, &mut bound.images)?);
+            }
             for b in &found.tr.out.bindings {
                 match (b.kind, b.kind_resource().and_then(|i| found.resources.get(i))) {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
@@ -31841,6 +31875,8 @@ impl Exec {
 
     /// Executes a dispatch of `groups` thread groups with the compute state of `cp`.
     pub fn dispatch(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
+        // (Until it is recorded or appended below: every exit before that leaves it out.)
+        self.dispatch_refused = true;
         // `DS_SKIP_CS=<hex program address>,...` (diagnosis): those programs' dispatches are
         // dropped (what reads their output then sees what was there before).
         static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
@@ -31904,7 +31940,8 @@ impl Exec {
             return;
         }
         let t_prog = prog_census().then(std::time::Instant::now);
-        if matches!(super::tune::gpu_chains(), 1 | 2) && self.gpu_append(cp, groups, initiator) {
+        if matches!(super::tune::gpu_chains(), 1 | 2) && shaders::tess_pass() == 0 && self.gpu_append(cp, groups, initiator) {
+            self.dispatch_refused = false;
             if let Some(t) = t_prog {
                 prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
             }
@@ -31916,6 +31953,7 @@ impl Exec {
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
+        self.dispatch_refused = r.as_ref().is_err_and(|e| e != STOPPED);
         if let Err(e) = r {
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -32770,7 +32808,9 @@ impl Exec {
         // Runs of direct dispatches of one program make it batchable (one
         // with a pipeline already once its batched one is made:
         // `shaders::mark_batchable`).
-        if super::tune::batch_cs() && indirect.is_none() && groups.iter().map(|&g| g as u64).product::<u64>() <= BATCH_SMALL {
+        // (A pass of a tessellated draw, `shaders::with_tess_pass`, is prepared as itself each time.)
+        let tess = shaders::tess_pass() != 0;
+        if super::tune::batch_cs() && !tess && indirect.is_none() && groups.iter().map(|&g| g as u64).product::<u64>() <= BATCH_SMALL {
             let a = cs_addr(cp);
             let pend = |cp: &Cp| super::compile::submit_batched(super::shaders::StageRegs::capture(super::shaders::StageKind::Compute, cp), initiator & (1 << 15) == 0);
             if self.cs_streak.0 == a {
@@ -32805,12 +32845,13 @@ impl Exec {
         let _indirect_laps = shaders::IndirectLaps::new(indirect.is_some());
         // Prepared ahead by the workers (`gpu::ahead`) when it still holds.
         let [pre, _] = cp.take_ahead();
+        let pre = if tess { None } else { pre };
         // `tune join` 1: a later command of the open batched run without its full
         // preparation (3: only predicted here, and compared with the join after the full
         // preparation below).
         let join_mode = super::tune::join();
         let mut fast_pred: Option<Vec<u32>> = None;
-        if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() {
+        if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() && !tess {
             if let Some(mut run) = self.cs_run.take() {
                 match self.join_fast(&mut run, cp, groups, initiator) {
                     Ok(Some(bound)) => {
@@ -32847,7 +32888,7 @@ impl Exec {
         }
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::tune::prep_memo();
-        let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
+        let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx()) && !tess;
         let hash_here = super::replay_hash::active() && !self.deferred && !self.par_worker && !self.held;
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
@@ -34303,6 +34344,17 @@ pub fn pool_chain_line() -> String {
     )
 }
 
+/// `shaders::refused`'s translations with writes through a V# only known when the program runs:
+/// run, and refused.
+fn runtime_writes_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [run, refused] = [0, 1].map(|i| super::shaders::RUNTIME_WRITES[i].load(Relaxed));
+    if run + refused == 0 {
+        return String::new();
+    }
+    format!("    programs writing through a descriptor only known when they run: {run} translations run (barriers kept around them), {refused} refused (`DS_RUNTIME_BUFFER_WRITES`)\n")
+}
+
 /// Status line of the buffers over a whole heap read through the guest page table
 /// (`rdna::translate::HEAP_WINDOWS`), empty without any.
 fn heap_window_line() -> String {
@@ -34311,6 +34363,16 @@ fn heap_window_line() -> String {
         return String::new();
     }
     format!("    buffers over a whole heap read through the guest page table: {b} in {p} programs translated\n")
+}
+
+/// Status line of the tessellated draws (`Cp::draw_tess`, `DS_TESS`), empty without any.
+fn tess_line() -> String {
+    use super::cp::{TESS_APPENDED, TESS_DRAWS, TESS_FEWER, TESS_HULL_REFUSED, TESS_INSTANCED, TESS_LAYOUT_UNKNOWN, TESS_REFUSED, TESS_UNCULLED};
+    let [draws, instanced, unculled, appended, refused, fewer, unknown, hull_refused] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_APPENDED, &TESS_REFUSED, &TESS_FEWER, &TESS_LAYOUT_UNKNOWN, &TESS_HULL_REFUSED].map(|c| c.load(Ordering::Relaxed));
+    if draws + refused == 0 {
+        return String::new();
+    }
+    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data; {fewer} with fewer patches a workgroup than a threadgroup, to fit the off-chip slot, {unknown} whose slot layout was not followed), {refused} skipped or drawn for one instance alone, {hull_refused} passes whose hull program was refused and whose domain pass was left out\n")
 }
 
 /// Status line of the vertex-stage first-lane reads translated as the lane's own value
@@ -34324,7 +34386,7 @@ fn own_lane_line() -> String {
 }
 
 pub fn status() -> String {
-    own_lane_line() + &heap_window_line() + &format!(
+    tess_line() + &own_lane_line() + &heap_window_line() + &runtime_writes_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),
@@ -34420,6 +34482,7 @@ pub fn status() -> String {
         + &async_line()
         + &super::shaders::fmt_line()
         + &cpw_lazy_line()
+        + &rtimages_line()
         + &xq_line()
         + &super::cp::past_wait_status()
         + &held_own_line()

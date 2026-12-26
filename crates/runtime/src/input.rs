@@ -297,35 +297,76 @@ struct Swipe {
     /// The stroke's number: each is a contact of its own.
     stroke: u32,
     start: std::time::Instant,
+    /// The time to go along the path; the finger then rests `SWIPE_REST` on its last point.
     dur: std::time::Duration,
-    from: (u16, u16),
-    to: (u16, u16),
+    /// The path's points (`n` of them, at least 2), in order, the finger down all the way.
+    points: [(u16, u16); SWIPE_POINTS],
+    n: usize,
 }
+
+/// The most points one `swipe` path holds.
+pub const SWIPE_POINTS: usize = 32;
+
+/// How long a swipe's finger rests on its last point before it lifts: a stroke the game reads
+/// as written to its end (names written on the pad: a stroke's bending tail did not count, 2026-12-26).
+const SWIPE_REST: std::time::Duration = std::time::Duration::from_millis(100);
 
 static SWIPE: parking_lot::Mutex<Option<Swipe>> = parking_lot::Mutex::new(None);
 
-/// The touch surface's size in the pad's own units (scePadGetControllerInformation).
-pub const TOUCH_SIZE: (u16, u16) = (1920, 1080);
+/// The touch surface's size as the game is told it (scePadGetControllerInformation's touch pad
+/// resolution, 1920x943 as the console's pad library reports it): every finger the game reads is
+/// in these units, 0..1919 across and 0..942 down. A DualSense's own units (1080 down) are scaled
+/// into them (`pspad::touch_y`); a finger past 942 is off the surface the game maps (a stroke on
+/// the pad's lower part was out of place, 2026-12-26).
+pub const TOUCH_SIZE: (u16, u16) = (1920, 943);
 
-/// Control channel `swipe`: a finger touches the pad at `from` and moves in a straight line to
-/// `to` in `dur`, then lifts; no click. (Yōtei has the player write names on the pad.)
-pub fn swipe(from: (u16, u16), to: (u16, u16), dur: std::time::Duration) {
+/// Control channel `swipe`: a finger touches the pad at the path's first point and moves along
+/// its straight pieces, at one speed (equal time per length), through the others in `dur`, rests
+/// `SWIPE_REST` on the last and lifts; no click; points in `TOUCH_SIZE` units, at most
+/// `SWIPE_POINTS` (more are dropped), fewer than 2 draw nothing. (A title has the player write names
+/// on the pad; a curved stroke is a path of several points.)
+pub fn swipe(path: &[(u16, u16)], dur: std::time::Duration) {
     static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let on = |p: (u16, u16)| (p.0.min(TOUCH_SIZE.0 - 1), p.1.min(TOUCH_SIZE.1 - 1));
+    if path.len() < 2 {
+        return;
+    }
+    let mut points = [(0, 0); SWIPE_POINTS];
+    let n = path.len().min(SWIPE_POINTS);
+    for (p, q) in points.iter_mut().zip(path) {
+        *p = (q.0.min(TOUCH_SIZE.0 - 1), q.1.min(TOUCH_SIZE.1 - 1));
+    }
     note_device(DEVICE_PAD);
     let stroke = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *SWIPE.lock() = Some(Swipe { stroke, start: std::time::Instant::now(), dur, from: on(from), to: on(to) });
+    *SWIPE.lock() = Some(Swipe { stroke, start: std::time::Instant::now(), dur, points, n });
 }
 
 /// Where the finger of `s` is at `now`; None once it has lifted.
 fn finger_at(s: &Swipe, now: std::time::Instant) -> Option<(u32, u16, u16)> {
     let t = now.saturating_duration_since(s.start);
-    if t >= s.dur {
+    let pts = &s.points[..s.n];
+    let last = *pts.last()?;
+    if t >= s.dur + SWIPE_REST {
         return None;
     }
-    let part = t.as_secs_f32() / s.dur.as_secs_f32();
-    let along = |a: u16, b: u16| (a as f32 + (b as f32 - a as f32) * part).round() as u16;
-    Some((s.stroke, along(s.from.0, s.to.0), along(s.from.1, s.to.1)))
+    if t >= s.dur {
+        return Some((s.stroke, last.0, last.1));
+    }
+    let len = |a: (u16, u16), b: (u16, u16)| (a.0 as f32 - b.0 as f32).hypot(a.1 as f32 - b.1 as f32);
+    let total: f32 = pts.windows(2).map(|w| len(w[0], w[1])).sum();
+    if total == 0.0 {
+        return Some((s.stroke, last.0, last.1));
+    }
+    let mut d = total * (t.as_secs_f32() / s.dur.as_secs_f32());
+    for w in pts.windows(2) {
+        let l = len(w[0], w[1]);
+        if d <= l && l > 0.0 {
+            let part = d / l;
+            let along = |a: u16, b: u16| (a as f32 + (b as f32 - a as f32) * part).round() as u16;
+            return Some((s.stroke, along(w[0].0, w[1].0), along(w[0].1, w[1].1)));
+        }
+        d -= l;
+    }
+    Some((s.stroke, last.0, last.1))
 }
 
 /// The finger on the touch pad now (stroke, x, y), without a click: a control channel swipe's
@@ -1376,15 +1417,15 @@ mod tests {
     /// place in the touch surface's units, the far edges inside.
     #[test]
     fn a_real_pads_finger_reaches_the_touch_pad_as_a_contact_of_its_own() {
-        assert_eq!(touch_units(0.5, 0.5), (960, 540));
-        assert_eq!(touch_units(1.0, 1.0), (1919, 1079));
-        assert_eq!(touch_units(-0.2, 2.0), (0, 1079));
+        assert_eq!(touch_units(0.5, 0.5), (960, 471));
+        assert_eq!(touch_units(1.0, 1.0), (1919, 942));
+        assert_eq!(touch_units(-0.2, 2.0), (0, 942));
         pad_touch(true, Some((0.25, 0.5)));
         let a = PAD_FINGER.lock().unwrap();
-        assert!(a.0 & PAD_CONTACTS != 0 && (a.1, a.2) == (480, 540));
+        assert!(a.0 & PAD_CONTACTS != 0 && (a.1, a.2) == (480, 471));
         pad_touch(false, Some((0.75, 0.25)));
         let b = PAD_FINGER.lock().unwrap();
-        assert_eq!(b, (a.0, 1440, 270), "a move keeps its contact");
+        assert_eq!(b, (a.0, 1440, 235), "a move keeps its contact");
         pad_touch(false, None);
         assert_eq!(*PAD_FINGER.lock(), None);
         pad_touch(true, Some((0.5, 0.5)));
@@ -1392,14 +1433,38 @@ mod tests {
         pad_touch(false, None);
     }
 
-    /// A swipe's finger goes from one end to the other and lifts.
+    fn path(stroke: u32, start: std::time::Instant, dur: std::time::Duration, p: &[(u16, u16)]) -> Swipe {
+        let mut points = [(0, 0); SWIPE_POINTS];
+        points[..p.len()].copy_from_slice(p);
+        Swipe { stroke, start, dur, points, n: p.len() }
+    }
+
+    /// A swipe's finger goes from one end to the other, rests on it and lifts.
     #[test]
     fn a_finger_moves_across_the_touch_pad() {
         let (start, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
-        let s = Swipe { stroke: 7, start, dur: ms(400), from: (400, 900), to: (1200, 100) };
+        let s = path(7, start, ms(400), &[(400, 900), (1200, 100)]);
         assert_eq!(finger_at(&s, start), Some((7, 400, 900)));
         assert_eq!(finger_at(&s, start + ms(200)), Some((7, 800, 500)));
-        assert_eq!(finger_at(&s, start + ms(400)), None);
+        assert_eq!(finger_at(&s, start + ms(400)), Some((7, 1200, 100)), "resting on the last point");
+        assert_eq!(finger_at(&s, start + ms(499)), Some((7, 1200, 100)));
+        assert_eq!(finger_at(&s, start + ms(500)), None);
+    }
+
+    /// A path of three points: equal time per length (a piece of 300 then one of 100: three
+    /// quarters of the time on the first), through the corner, the finger down all the way.
+    #[test]
+    fn a_finger_follows_a_bent_path() {
+        let (start, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
+        let s = path(3, start, ms(400), &[(1000, 100), (1000, 400), (900, 400)]);
+        assert_eq!(finger_at(&s, start + ms(150)), Some((3, 1000, 250)));
+        assert_eq!(finger_at(&s, start + ms(300)), Some((3, 1000, 400)));
+        assert_eq!(finger_at(&s, start + ms(350)), Some((3, 950, 400)));
+        assert_eq!(finger_at(&s, start + ms(450)), Some((3, 900, 400)));
+        assert_eq!(finger_at(&s, start + ms(500)), None);
+        // A path that stays in place rests on its point.
+        let still = path(4, start, ms(100), &[(5, 5), (5, 5)]);
+        assert_eq!(finger_at(&still, start + ms(50)), Some((4, 5, 5)));
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 300] = [
+    static ALL: [Tunable; 304] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -347,6 +347,10 @@ pub mod tune {
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tess", env: "DS_TESS", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: if cfg!(gpu_metal) { 0 } else { 1 }, value: AtomicU64::new(UNSET) },
         Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_dead", env: "DS_KEEP_DEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "read_order", env: "DS_READ_ORDER", default: 0, value: AtomicU64::new(UNSET) },
@@ -1071,12 +1075,12 @@ pub mod tune {
     const STENCIL_FEED: usize = 283;
     const LFE_FOLD: usize = 284;
     // (Diagnosis only, sports/mw4-faultb: past main's slots.)
-    const QUEUE_SERIAL: usize = 294;
-    const KEEP_DEAD: usize = 295;
-    const READ_ORDER: usize = 296;
-    const FE2_TAKE_ALL: usize = 297;
-    const FE2_CPU_BYTES: usize = 298;
-    const HASH_DRAWS: usize = 299;
+    const QUEUE_SERIAL: usize = 298;
+    const KEEP_DEAD: usize = 299;
+    const READ_ORDER: usize = 300;
+    const FE2_TAKE_ALL: usize = 301;
+    const FE2_CPU_BYTES: usize = 302;
+    const HASH_DRAWS: usize = 303;
     const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
@@ -1148,6 +1152,28 @@ pub mod tune {
     }
 
     const NGS2_RAMP: usize = 278;
+
+    /// Tessellated draws (a patch list with the hull stage on) are drawn: the hull half as a
+    /// dispatch, the domain half as a mesh over its patches (`Cp::draw_tess`). 0 (Metal, which has
+    /// not run it): such a draw is skipped (its primitive type has no plain form), as it is on a
+    /// device without mesh shaders. Read once, at the first draw.
+    pub fn tess() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| get(TESS) != 0)
+    }
+
+    const TESS: usize = 296;
+
+    /// Draws with a geometry stage run its program joined with the front half's
+    /// (`shaders::fused_back_addr`), as a mesh stage. 0 (Metal, which has not run it): the front
+    /// half alone, as on a device without mesh shaders. Read once: images made for layered drawing
+    /// and translated programs depend on it.
+    pub fn gs_mesh() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| get(GS_MESH) != 0)
+    }
+
+    const GS_MESH: usize = 297;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1755,6 +1781,8 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
+        assert_eq!((ALL[TESS].name, ALL[GS_MESH].name), ("tess", "gs_mesh"));
+        assert_eq!((ALL[TESS].default, ALL[GS_MESH].default), if cfg!(gpu_metal) { (0, 0) } else { (1, 1) });
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
@@ -3812,6 +3840,7 @@ pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;
 pub mod rundispatch;
+mod rundraw;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;
@@ -3913,6 +3942,8 @@ pub mod scatter_check;
 pub mod hal;
 #[cfg(gpu_vulkan)]
 pub mod vk;
+#[cfg(gpu_vulkan)]
+pub mod rtimages;
 /// The game window and its input (SDL on Unix, Win32 on Windows).
 #[cfg_attr(unix, path = "../platform/unix/window.rs")]
 #[cfg_attr(windows, path = "vk/window.rs")]
@@ -5093,6 +5124,7 @@ pub fn profile_report() -> String {
     }
     s.push_str(&exec::async_line());
     s.push_str(&shaders::fmt_line());
+    s.push_str(&shaders::call_sites_status());
     s.push_str(&present::watch_line());
     s.push_str(&exec::worker_progs_line());
     s.push_str(&crate::displayclock::status_line());

@@ -13,7 +13,7 @@ mod buffer;
 mod components;
 mod export;
 mod global;
-mod image;
+pub(crate) mod image;
 mod inputs;
 mod interp;
 mod lds;
@@ -22,6 +22,7 @@ mod paging;
 mod runs;
 mod sample;
 mod smem;
+pub(super) use smem::real_time;
 
 use access::*;
 use atomics::*;

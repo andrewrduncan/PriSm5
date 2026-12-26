@@ -235,6 +235,29 @@ pub(super) fn lod_count_slot(tr: &mut T) -> R<Word> {
     e(tr.b.bitwise_and(u, None, h, km))
 }
 
+/// The components of `v` (along x, y, z) divided by the size of `image`'s largest level: texels to
+/// the 0..1 Vulkan's samplers take.
+fn texels_to_unit(tr: &mut T, image: Word, rdim: ImageDim, v: &mut [Word]) -> R<()> {
+    let (f, i32t) = (tr.t.f32, tr.t.i32);
+    let (sty, axes) = match rdim {
+        ImageDim::D3 => (tr.t.v3i, 3),
+        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (tr.t.v3i, 2),
+        _ => (tr.t.v2i, 2),
+    };
+    let size = if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
+        e(tr.b.image_query_size(sty, None, image))?
+    } else {
+        let z = tr.i(0);
+        e(tr.b.image_query_size_lod(sty, None, image, z))?
+    };
+    for (j, c) in v.iter_mut().take(axes).enumerate() {
+        let s = e(tr.b.composite_extract(i32t, None, size, [j as u32]))?;
+        let s = e(tr.b.convert_s_to_f(f, None, s))?;
+        *c = e(tr.b.f_div(f, None, *c, s))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Option<usize>, idim: ImageDim, rdim: ImageDim, depth: bool, res_ty: Word, write_result: &dyn Fn(&mut T, Word) -> R<()>) -> R<()> {
     let f = tr.t.f32;
@@ -248,8 +271,11 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     let has_l = has("l");
     let has_b = has("b");
     let has_cl = has("cl");
-    let has_lz = has("lz");
     let Some(sidx) = si else { return Err(format!("{:#x}: sample without sampler", ins.pc)) };
+    // Coordinates in texels (the S#'s FORCE_UNNORMALIZED, the instruction's UNRM): of the view's
+    // largest level, which is the one sampled unless the instruction names another.
+    let texels = !matches!(rdim, ImageDim::Cube | ImageDim::CubeArray) && (ins.mimg_unorm() || matches!(tr.spec.resources.get(sidx), Some(ResSpec::TexelSampler)));
+    let has_lz = has("lz") || texels;
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
@@ -257,11 +283,27 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let svar = tr.sampler_var(sidx, has_c && !manual_cmp && !get_lod)?;
-    let sampler = e(tr.b.load(tr.sampler_ty, None, svar, None, []))?;
+    let compare = has_c && !manual_cmp && !get_lod;
+    // An S# only known as the program runs: the heap's sampler its words name (comparing ones
+    // keep the default S#: the heap holds plain samplers).
+    let runtime_sampler = !compare && tr.plan.runtime_samplers.contains(&sidx);
+    let sampler = if runtime_sampler {
+        let arr = tr.runtime_sampler_heap();
+        let idx = super::image::runtime_slot(tr, ins, ins.mimg_ssamp() as u32, true, crate::translate::RUNTIME_SAMPLER_CLASS)?;
+        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, tr.sampler_ty);
+        let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
+        tr.b.decorate(p, Decoration::NonUniform, []);
+        let s = e(tr.b.load(tr.sampler_ty, None, p, None, []))?;
+        tr.b.decorate(s, Decoration::NonUniform, []);
+        s
+    } else {
+        let svar = tr.sampler_var(sidx, compare)?;
+        e(tr.b.load(tr.sampler_ty, None, svar, None, []))?
+    };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
-    if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {
+    let runtime_image = tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.runtime_images.contains_key(&r));
+    if runtime_sampler || runtime_image || tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {
         tr.b.decorate(simg, Decoration::NonUniform, []);
     }
     let mut ad = Addr { ins, next: 0 };
@@ -318,6 +360,19 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     }
     let lod_or_clamp = if has_l || has_cl { Some(take_c(tr, &mut ad, &mut half)?) } else { None };
     let cube = matches!(rdim, ImageDim::Cube | ImageDim::CubeArray);
+    // Vulkan's own samplers for texels take no level of detail from the pixels around, no offset and
+    // no array: divided here instead. (A title's glyphs were sampled 23 images to the right.)
+    if texels {
+        let space = match idim {
+            ImageDim::D1 | ImageDim::D1Array => 1,
+            ImageDim::D3 | ImageDim::Cube => 3,
+            _ => 2,
+        };
+        let n = space.min(cs.len());
+        texels_to_unit(tr, image, rdim, &mut cs[..n])?;
+    }
+    // (Gradients choose no level then.)
+    let mut derivs = derivs.filter(|_| !texels);
     let coord = if cube {
         if idim != ImageDim::Cube {
             tr.warn(format!("{:#x}: cube image sampled with dim {:?}", ins.pc, idim));
@@ -398,7 +453,6 @@ pub(super) fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Wo
     }
     // A sample with gradients and a finest level (the clamp: the mips loaded so far): both
     // gradients grow by what takes their level up to it, which keeps the ratio of the two.
-    let mut derivs = derivs;
     if let (Some((dx, dy)), Some(c), true, false) = (&mut derivs, lod_or_clamp, has_cl, cube) {
         let c = tr.to_f(c)?;
         let lod = grad_lod(tr, image, rdim, dx, dy)?;

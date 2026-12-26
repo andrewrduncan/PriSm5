@@ -63,7 +63,7 @@ struct Buffer {
 /// Fresh guest memory for one request. Never freed: each request gets addresses no earlier one
 /// used, so nothing kept by address (decoded programs, translations, GPU-side copies) can serve
 /// one request another's state. A suite run uses a few hundred MiB of guest address space.
-fn guest(len: u64, name: &str) -> Result<u64, String> {
+pub(super) fn guest(len: u64, name: &str) -> Result<u64, String> {
     let prot = mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
     mem::MEM.lock().alloc_internal(len.max(mem::PAGE), prot, name).map_err(|e| format!("guest memory for {name}: {e:?}"))
 }
@@ -144,7 +144,7 @@ pub const RSRC1_TITLE: u32 = 0x3F | 0xF << 6 | 0xC0 << 12 | 1 << 21;
 static SPLIT_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Waits for the end-of-pipe write of 1 to `label`.
-fn wait_label(label: u64, cb_mem: u64, dwords: u32) -> Result<(), String> {
+pub(super) fn wait_label(label: u64, cb_mem: u64, dwords: u32) -> Result<(), String> {
     let t0 = Instant::now();
     while unsafe { std::ptr::read_volatile(::platform::guestspace::host(label as u64) as *const u32) } != 1 {
         if t0.elapsed() > Duration::from_secs(30) {
@@ -196,6 +196,11 @@ impl Dispatch {
 
     /// `run`, with the guest address each buffer was placed at.
     pub fn run_placed(&self) -> Result<(Vec<Vec<u8>>, Vec<u64>), String> {
+        self.send(&self.place()?)
+    }
+
+    /// The buffers and, last, the program in fresh guest memory.
+    fn place(&self) -> Result<Vec<Buffer>, String> {
         if self.user.len() > 16 {
             return Err(format!("{} user-data dwords (USER_DATA holds 16)", self.user.len()));
         }
@@ -209,8 +214,15 @@ impl Dispatch {
         let code_at = guest(self.code.len() as u64 * 4, "run-dispatch program")?;
         unsafe { std::ptr::copy_nonoverlapping(self.code.as_ptr(), ::platform::guestspace::host(code_at as u64) as *mut u32, self.code.len()) };
         bufs.push(Buffer { orig: self.code_orig, len: self.code.len() as u64 * 4, at: code_at });
+        Ok(bufs)
+    }
+
+    /// Dispatches the program over its placed memory (`place`; more than once for programs that
+    /// find something of an earlier dispatch): the buffers' contents after it, and where they are.
+    fn send(&self, bufs: &[Buffer]) -> Result<(Vec<Vec<u8>>, Vec<u64>), String> {
+        let code_at = bufs.last().ok_or("no program placed")?.at;
         let mut user = self.user.clone();
-        rebase(&mut user, &bufs);
+        rebase(&mut user, bufs);
 
         let label = guest(mem::PAGE, "run-dispatch label")?;
         unsafe { std::ptr::write_volatile(::platform::guestspace::host(label as u64) as *mut u32, 0) };
@@ -244,7 +256,7 @@ impl Dispatch {
             if super::pagetable::address() == 0 {
                 return Err("no guest page table".into());
             }
-            for b in &bufs {
+            for b in bufs {
                 for page in (b.at..b.at + b.len).step_by(0x1000) {
                     super::exec::import_missed(page);
                 }
@@ -322,8 +334,103 @@ pub fn conformance() -> i32 {
             }
         }
     }
-    println!("conformance: {} of {} cases pass", cases.len() - failed, cases.len());
+    let stored = stored_images();
+    for (name, r) in &stored {
+        match r {
+            Ok(()) => println!("PASS {name}"),
+            Err(e) => {
+                failed += 1;
+                println!("FAIL {name}: {e}");
+            }
+        }
+    }
+    let (bad, draws) = super::rundraw::conformance();
+    failed += bad;
+    let n = cases.len() + stored.len() + draws;
+    println!("conformance: {} of {n} cases pass", n - failed);
     (failed != 0) as i32
+}
+
+/// Image stores to the formats the host holds in another channel order (`images::HostLayout`): a
+/// program stores a colour and loads it back through the same T#, then another reads the texel
+/// through a sampled view, in the T#'s order and in memory's. (What a load gives: the stored
+/// value in the format's bits, one for a constant.)
+fn stored_images() -> Vec<(String, Result<(), String>)> {
+    // DST_SEL: memory's order, the same with a constant 1, and both with X and Z swapped.
+    const XYZW: u32 = 0xFAC;
+    const XYZ1: u32 = 0x3AC;
+    const ZYXW: u32 = 0xF2E;
+    const ZYX1: u32 = 0x32E;
+    const OUT: u64 = 0x7000_0000_0000;
+    let v_mov = |vd: u32, src: u32| 0x3F << 25 | vd << 17 | 1 << 9 | src;
+    // (2D, unnormalised, all four components; the address in v4 and v5, the T# in s0 to s7.)
+    let mimg = |op: u32, vdata: u32| [0x3C << 26 | op << 18 | 1 << 12 | 0xF << 8 | 1 << 3, 4 | vdata << 8];
+    // buffer_store_dwordx4 v8 to the V# in s8 to s11.
+    let out = [0x38 << 26 | 0x1E << 18, 8 << 8 | 2 << 16 | 0x80 << 24];
+    let ends = |body: &[u32]| [&[v_mov(4, 0x80), v_mov(5, 0x80)], body, &out, &[0xBF81_0000]].concat();
+    let load = ends(&mimg(0, 8));
+    let colour: Vec<u32> = (0..4).map(|k| v_mov(k, 12 + k)).collect();
+    let store = ends(&[&colour[..], &mimg(8, 0), &mimg(0, 8)].concat());
+    let run = |code: &[u32], at: u64, format: u32, sel: u32, value: [u32; 4]| -> Result<[u32; 4], String> {
+        // 64x64, 64 KiB tiles (R_X).
+        let t = [(at >> 8) as u32, (at >> 40) as u32 | format << 20 | 3 << 30, 63 >> 2 | 63 << 14, sel | 27 << 20 | 9 << 28, 0, 0, 0, 0];
+        let v = [OUT as u32, (OUT >> 32) as u32, 16, XYZW | 22 << 12 | 1 << 24 | 3 << 28];
+        let d = Dispatch {
+            wave64: false,
+            rsrc1: RSRC1_TITLE,
+            rsrc2: 16 << 1,
+            threads: [1, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 1 << 60,
+            code: code.to_vec(),
+            user: [&t[..], &v, &value].concat(),
+            buffers: vec![(OUT, vec![0xEE; 16])],
+            computes_addresses: false,
+            from: None,
+        };
+        Ok(words(&d.run()?[0]).try_into().unwrap())
+    };
+    let mut done = Vec::new();
+    for (format, name, wide) in [(43, "11_11_10 float", false), (44, "10_10_10_2 unorm", true), (48, "10_10_10_2 uint", true), (133, "5_6_5", false), (134, "1_5_5_5", true), (135, "5_5_5_1", true), (136, "4_4_4_4", true)] {
+        let uint = format == 48;
+        // (Values each format holds apart from the others, in whichever channel they land.)
+        let value: [u32; 4] = if uint { [3, 2, 1, 0] } else { [1.0f32, 0.5, 0.25, 0.0].map(f32::to_bits) };
+        let one = if uint { 1 } else { 1.0f32.to_bits() };
+        let same = |got: [u32; 4], want: [u32; 4]| {
+            // (Half and a quarter are not in the unorm formats; one bit makes a quarter 0.)
+            let near = |g: u32, w: u32, k: usize| {
+                let one_bit = matches!((format, k), (134, 3) | (135, 0 | 2));
+                g == w || !uint && (f32::from_bits(g) - f32::from_bits(w)).abs() <= if one_bit { 0.3 } else { 0.17 }
+            };
+            (0..4).all(|k| near(got[k], want[k], k))
+        };
+        for swapped in [false, true] {
+            let (sel, memory) = match (wide, swapped) {
+                (true, false) => (XYZW, XYZW),
+                (true, true) => (ZYXW, XYZW),
+                (false, false) => (XYZ1, XYZ1),
+                (false, true) => (ZYX1, XYZ1),
+            };
+            let w = if wide { value[3] } else { one };
+            let own = [value[0], value[1], value[2], w];
+            let plain = if swapped { [value[2], value[1], value[0], w] } else { own };
+            let check = || {
+                let at = guest(0x3_0000, "stored image")?.next_multiple_of(0x1_0000);
+                let show = |v: [u32; 4]| if uint { format!("{v:?}") } else { format!("{:?}", v.map(f32::from_bits)) };
+                for (what, code, sel, want) in [("loaded by the program", &store, sel, own), ("sampled", &load, sel, own), ("sampled in memory's order", &load, memory, plain)] {
+                    let got = run(code, at, format, sel, value)?;
+                    if !same(got, want) {
+                        return Err(format!("{what}: {} for {}", show(got), show(want)));
+                    }
+                }
+                Ok(())
+            };
+            done.push((format!("stores to {name} images{}", if swapped { ", X and Z swapped" } else { "" }), check()));
+        }
+    }
+    done
 }
 
 /// Rays per dispatch of `bvh_check`.
@@ -712,6 +819,102 @@ mod tests {
             crate::gpu::pagetable::read_entry(at),
             crate::gpu::exec::window_of(at),
         )
+    }
+
+    /// A run-time image (`rtimages`): its T# lies in a table at an index the program reads from
+    /// memory. The first dispatch to meet a T# reads zeros and notes it, the next one reads the
+    /// image's texels, for each T# and also once it goes back to the first; whole T#s and 128-bit
+    /// ones (R128, other data in the table's upper halves).
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn a_run_time_image_is_read_once_it_is_learned() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_IMAGES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::rtimages::on(), "the device has run-time images");
+        let [table, index_at, out, a, b]: [u64; 5] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000];
+        const SIDE: u32 = 64;
+        let bytes = |w: Vec<u32>| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let texel = |image: u32, i: u32| (image + 1) << 16 | i;
+        for r128 in [false, true] {
+            let buffer = |at: u64, len: u32| rdna::conformance::raw_buffer(at, len);
+            let d = super::Dispatch {
+                wave64: false,
+                rsrc1: super::RSRC1_TITLE,
+                rsrc2: 12 << 1,
+                threads: [SIDE, 1, 1],
+                groups: [1, 1, 1],
+                sized: None,
+                lds: 0,
+                code_orig: 0,
+                code: vec![
+                    0x7E02_0283,                                     // v_mov_b32 v1, 3
+                    0xE030_0000, 0x8001_0200,                        // buffer_load_dword v2, s[4:7]
+                    0xBF8C_0000,                                     // s_waitcnt 0
+                    0x7E18_0502,                                     // v_readfirstlane_b32 s12, v2
+                    0x8F0C_850C,                                     // s_lshl_b32 s12, s12, 5
+                    0x800C_0C00,                                     // s_add_u32 s12, s0, s12
+                    0x820D_8001,                                     // s_addc_u32 s13, s1, 0
+                    0xF40C_0406, 0xFA00_0000,                        // s_load_dwordx8 s[16:23], s[12:13], 0
+                    0xBF8C_0000,                                     // s_waitcnt 0
+                    0xF000_0108 | (r128 as u32) << 15, 0x0004_0400,  // image_load v4, v[0:1], s[16:23], 2D
+                    0xBF8C_0000,                                     // s_waitcnt 0
+                    0x3406_0082,                                     // v_lshlrev_b32 v3, 2, v0
+                    0xE070_1000, 0x8002_0403,                        // buffer_store_dword v4, v3, s[8:11] offen
+                    0xBF81_0000,                                     // s_endpgm
+                ],
+                user: [table as u32, 0, 0, 0].into_iter().chain(buffer(index_at, 4)).chain(buffer(out, 4 * SIDE)).collect(),
+                buffers: vec![
+                    (table, vec![0; 64]),
+                    (index_at, vec![0; 4]),
+                    (out, vec![0; 4 * SIDE as usize]),
+                    (a, bytes((0..SIDE * SIDE).map(|i| texel(0, i)).collect())),
+                    (b, bytes((0..SIDE * SIDE).map(|i| texel(1, i)).collect())),
+                ],
+                computes_addresses: true,
+                from: Some(rdna::translate::PT_BASE + (1 << 30)),
+            };
+            let placed = d.place().unwrap();
+            // SAFETY: each buffer placed above, dwords inside it.
+            let put = |k: usize, i: usize, w: u32| unsafe { (::platform::guestspace::host(placed[k].at) as *mut u32).add(i).write_volatile(w) };
+            for image in 0..2 {
+                let at = placed[3 + image].at;
+                let (w, h) = (SIDE - 1, SIDE - 1);
+                let upper = if r128 { 0xDEAD_BEEF } else { 0 };
+                // FORMAT 20 (32_UINT), linear, one level, 2D, the channels as they are.
+                let t = [(at >> 8) as u32, (at >> 40) as u32 & 0xFF | 20 << 20 | (w & 3) << 30, w >> 2 | h << 14, 0xFAC | 9 << 28, upper, upper, upper, upper];
+                let seen = crate::gpu::desc::Tsharp::decode(&t);
+                assert_eq!((seen.base, seen.width, seen.height, seen.format, seen.ty, seen.sw_mode, seen.last_level), (at, SIDE, SIDE, 20, 9, 0, 0));
+                t.iter().enumerate().for_each(|(i, &w)| put(0, 8 * image + i, w));
+            }
+            let row = |image: u32| (0..SIDE).map(|x| texel(image, 3 * SIDE + x)).collect::<Vec<u32>>();
+            let zeros = vec![0; SIDE as usize];
+            for (step, index, new) in [(0, 0, true), (1, 1, true), (2, 0, false)] {
+                put(1, 0, index);
+                let run = || {
+                    (0..SIDE as usize).for_each(|i| put(2, i, 0xDEAD));
+                    super::words(&d.send(&placed).unwrap().0[2])
+                };
+                let mut got = run();
+                assert_eq!(got, if new { zeros.clone() } else { row(index) }, "R128 {r128}, step {step}: the first dispatch with T# {index}{}", crate::gpu::rtimages::line());
+                // (The ring is read once the batch is known to be done, on another thread: until
+                // then all is zeros, never a part of the image or the other one.)
+                for _ in 0..100 {
+                    if got != zeros {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    got = run();
+                }
+                assert_eq!(got, row(index), "R128 {r128}, step {step}: T# {index} learned{}", crate::gpu::rtimages::line());
+            }
+        }
     }
 
     #[test]
