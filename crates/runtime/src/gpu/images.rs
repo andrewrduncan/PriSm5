@@ -6521,10 +6521,21 @@ const SLICES: usize = 8;
 /// write tracking (`no_write_tracking`).
 static PAGE_HASHES: parking_lot::Mutex<std::collections::BTreeMap<(u64, u64), Vec<u64>>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
-/// A page's sampled hash: its first 256 bytes (as `slice_hash` samples each page).
-fn page_hash(base: u64, size: u64, page: usize) -> u64 {
+/// The largest linear texture whose pages are hashed whole (`page_hash`): an eighth of it a frame.
+const WHOLE_PAGES: u64 = 16 << 20;
+
+/// Whether a texture's pages are hashed whole. A tiled page is a compact block of the picture: what
+/// changes in it mostly changes its first 256 bytes too. A linear one is a few whole rows, and the
+/// title's CPU writes small pieces of such textures: Resident Evil Requiem's font atlases (1024x1024
+/// R8) get their glyphs one by one, and only those in columns 0-255 of every fourth row were seen.
+fn whole_pages(sw_mode: u32, size: u64) -> bool {
+    sw_mode == 0 && size <= WHOLE_PAGES
+}
+
+/// A page's hash: of its first 256 bytes (as `slice_hash` samples each page), or `whole`.
+fn page_hash(base: u64, size: u64, page: usize, whole: bool) -> u64 {
     let a = base + 4096 * page as u64;
-    let n = 256.min(base + size - a) as usize;
+    let n = if whole { 4096 } else { 256 }.min(base + size - a) as usize;
     if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
 }
 
@@ -18089,18 +18100,23 @@ impl Images {
             let mut changed_pages: Vec<(u64, u64)> = Vec::new();
             let changed = if pages_mode {
                 let npages = n.div_ceil(4096) as usize;
+                let whole = whole_pages(t.sw_mode as u32, n);
                 let mut map = PAGE_HASHES.lock();
                 let fresh = !map.contains_key(&(b, n));
-                let ph = map.entry((b, n)).or_insert_with(|| (0..npages).map(|p| page_hash(b, n, p)).collect());
-                if !fresh {
+                let ph = map.entry((b, n)).or_insert_with(|| (0..npages).map(|p| page_hash(b, n, p, whole)).collect());
+                if fresh && whole {
+                    // (Written since the upload, perhaps, before there was a hash to tell: uploaded
+                    // once more, as these hashes have it.)
+                    changed_pages.push((b, n));
+                } else if !fresh {
                     // This frame's slice tells whether the texture changed; once it did, every page
                     // is compared, so the upload covers all of the change (a movie frame rewrites
                     // most pages: the slice alone left the rest of the frame stale, blocks of the
                     // last frame over the new one).
-                    let sampled = (s..npages).step_by(SLICES).any(|p| page_hash(b, n, p) != ph[p]);
+                    let sampled = (s..npages).step_by(SLICES).any(|p| page_hash(b, n, p, whole) != ph[p]);
                     if sampled {
                         for p in 0..npages {
-                            let h = page_hash(b, n, p);
+                            let h = page_hash(b, n, p, whole);
                             if h != ph[p] {
                                 ph[p] = h;
                                 changed_pages.push((b + 4096 * p as u64, 4096.min(b + n - (b + 4096 * p as u64))));
