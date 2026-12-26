@@ -339,7 +339,7 @@ pub mod tune {
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fuse_in_place", env: "DS_FUSE_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
@@ -1044,7 +1044,17 @@ pub mod tune {
         get(STENCIL_FEED) != 0
     }
 
+    /// `DS_FUSE_IN_PLACE` (live, default 1): a fused group (`submit_fuse`) plays each batch's
+    /// prologue right before its own commands, every barrier kept (`exec::fused_in_place`).
+    /// 0: all the group's prologues first, the barriers between them cut
+    /// (`exec::seamless_replay`), which let a later batch's uploads, fills and copies run ahead
+    /// of earlier batches' commands: whole frames drawn dark in one game (2026-12-26).
+    pub fn fuse_in_place() -> bool {
+        get(FUSE_IN_PLACE) != 0
+    }
+
     const STENCIL_FEED: usize = 283;
+    const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
@@ -1741,6 +1751,8 @@ pub mod tune {
         assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");
         assert_eq!(ALL[NGS2_RAMP].name, "ngs2_ramp");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
+        assert_eq!(ALL[FUSE_IN_PLACE].name, "fuse_in_place");
+        assert_eq!(ALL[FUSE_IN_PLACE].default, 1);
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
