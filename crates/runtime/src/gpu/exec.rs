@@ -8764,31 +8764,40 @@ pub(super) fn explain_wait(queue: &str, c: (u64, u64), stages: &[&Prepared]) {
     }
 }
 
+thread_local! {
+    /// The buffer tap being recorded: its phase, binding, queue and batch (`tap_cs`).
+    static TAP_TAG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 /// `DS_TAP_CS=<hex>:<resource>[:<bytes>][,...]` (diagnosis): after each dispatch of that compute
 /// program, the first 64 bytes (or the given count, at most 2048) of its buffer resource as bound
 /// (what the GPU holds there after the dispatch) are copied to a host buffer, and logged 32 taps
 /// later beside the guest memory's bytes when the dispatch was recorded and the flip it belongs
-/// to (`tap cs` lines). `DS_TAP_FROM=<flip>`: only dispatches from that flip on.
+/// to (`tap cs` lines). `DS_TAP_FROM=<flip>`: only dispatches from that flip on. A fourth field
+/// `b` copies right BEFORE the dispatch instead (what it starts from; not for a dispatch appended to
+/// an earlier batched one). Each line names the resource's guest base, the bound buffer and offset,
+/// the queue and its batch.
 struct Tap {
     buf: hal::Buffer,
     ptr: *mut u8,
     next: u64,
-    pending: std::collections::VecDeque<(u64, u64, usize, u64, u64, Vec<u32>)>,
+    pending: std::collections::VecDeque<(u64, u64, usize, u64, u64, Vec<u32>, String)>,
 }
 unsafe impl Send for Tap {}
 static TAP: Mutex<Option<Tap>> = Mutex::new(None);
 const TAP_SLOTS: u64 = 256;
 const TAP_SLOT: u64 = 2048;
 
-fn tap_list() -> &'static [(u64, usize, u64)] {
-    static L: std::sync::OnceLock<Vec<(u64, usize, u64)>> = std::sync::OnceLock::new();
+fn tap_list() -> &'static [(u64, usize, u64, bool)] {
+    static L: std::sync::OnceLock<Vec<(u64, usize, u64, bool)>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         std::env::var("DS_TAP_CS").unwrap_or_default().split([',', ';']).filter_map(|v| {
             let mut it = v.split(':');
             let a = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
             let r = it.next()?.trim().parse().ok()?;
             let n = it.next().and_then(|x| x.trim().parse::<u64>().ok()).unwrap_or(64).clamp(4, TAP_SLOT) & !3;
-            Some((a, r, n))
+            let before = it.next().is_some_and(|x| x.trim() == "b");
+            Some((a, r, n, before))
         }).collect()
     })
 }
@@ -8933,13 +8942,13 @@ fn a_fill_covers_every_metadata_inside_it() {
 }
 
 impl Exec {
-    fn tap_cs(&mut self, p: &Prepared, bound: &Bound) {
+    fn tap_cs(&mut self, p: &Prepared, bound: &Bound, before: bool) {
         let list = tap_list();
         if list.is_empty() {
             return;
         }
-        for &(addr, res, want) in list {
-            if addr != p.addr {
+        for &(addr, res, want, at_start) in list {
+            if addr != p.addr || at_start != before {
                 continue;
             }
             if crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1 < tap_from() {
@@ -8968,6 +8977,8 @@ impl Exec {
                         continue;
                     }
                     let n = info.range.min(want);
+                    let tag = format!("{} guest base {:#x}, bound {:?}+{:#x}, {} batch {}", if before { "before" } else { "after" }, v.base, info.buffer, info.offset, self.name, self.batch_count);
+                    TAP_TAG.with(|t| *t.borrow_mut() = tag);
                     let mut cpu: Vec<u32> = (0..n / 4).map(|k| v.base + 4 * k).map(|a| if super::cp::guest_readable(a, 4) { unsafe { std::ptr::read_volatile(a as *const u32) } } else { 0xdead_beef }).collect();
                     // `DS_TAP_RECHECK=1` (diagnosis): the previous tap of this resource read again
                     // from guest memory now (about a frame later) and compared with the words it
@@ -9051,9 +9062,10 @@ impl Exec {
             };
             t.next += 1;
             let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
-            t.pending.push_back((slot, addr, res, flip, n | (kind as u64) << 32, cpu));
+            let tag = TAP_TAG.with(|t| std::mem::take(&mut *t.borrow_mut()));
+            t.pending.push_back((slot, addr, res, flip, n | (kind as u64) << 32, cpu, tag));
             while t.pending.len() > 32 {
-                let (s, a, r, f, nk, cpu) = t.pending.pop_front().unwrap();
+                let (s, a, r, f, nk, cpu, tag) = t.pending.pop_front().unwrap();
                 let (n, kind) = (nk & 0xFFFF_FFFF, nk >> 32);
                 let at = |k: u64| unsafe { std::ptr::read_volatile(t.ptr.add((s * TAP_SLOT + k) as usize) as *const u32) };
                 if kind == 0 {
@@ -9061,7 +9073,7 @@ impl Exec {
                     let fmt = |w: &[u32]| w.iter().map(|&x| { let f = f32::from_bits(x); if f.is_finite() && f != 0.0 && f.abs() < 1e7 && f.abs() > 1e-7 { format!("{f}") } else { format!("#{x:08x}") } }).collect::<Vec<_>>().join(" ");
                     let (head, stats) = cpu.split_at(((n / 4) as usize).min(cpu.len()));
                     let stats = if let [pm, last, nz] = stats { format!("; guest buffer {}.{}% nonzero ({nz} words, the last at word {last})", (pm & 0xFFFF) / 10, (pm & 0xFFFF) % 10) } else { String::new() };
-                    crate::info!("tap cs {a:#x} res {r} for flip {f}: gpu [{}] guest [{}]{stats}", fmt(&gpu), fmt(head));
+                    crate::info!("tap cs {a:#x} res {r} for flip {f} ({tag}): gpu [{}] guest [{}]{stats}", fmt(&gpu), fmt(head));
                 } else if kind == 3 {
                     // Volume texels along the depth: (r, g, b, a) each.
                     let base = ((cpu.get(3).copied().unwrap_or(0) as u64) << 48) | ((cpu.get(2).copied().unwrap_or(0) as u64) << 16);
@@ -24515,6 +24527,7 @@ impl Exec {
             super::smalltrack::cp_write(base, len, true);
         }
         let Some((buffer, start, _)) = span(base, len) else { return Ok(false) };
+        watch_note(|| format!("{} fill in place into {buffer:?}+{:#x}, batch {}", self.name, base - start, self.batch_count), base, len);
         // Resident shadows holding newer data of the range go back first:
         // their merge would undo the fill.
         self.flush_resident(Some(&[(base, len)]))?;
@@ -32924,6 +32937,7 @@ impl Exec {
             }
             let wbase = bound.window.unwrap_or(0);
             let ring_ptr = self.slots[self.cur].rings[which].map(|r| r.1);
+            self.tap_cs(&p, &bound, true);
             unsafe {
                 let cmd = self.cmd();
                 let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
@@ -33033,6 +33047,7 @@ impl Exec {
         }
         if !batched {
         {
+            self.tap_cs(&p, &bound, true);
             let cmd = self.cmd();
             let rebound = !super::tune::lean_cmd() || self.dyncache.cs_pipeline != pipeline;
             if rebound {
@@ -33073,7 +33088,7 @@ impl Exec {
         }
         self.unseen.recorded(why);
         trace_cs_images(&self.name, &p, &bound);
-        self.tap_cs(&p, &bound);
+        self.tap_cs(&p, &bound, false);
         self.tap_recs(&p, &bound);
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
