@@ -199,6 +199,47 @@ impl MrtSpec {
     /// `class` bit of MRT1 marking it as target 0's second blend source (`apply_dual_source`).
     pub const SOURCE1: u8 = 4;
 
+    /// `class` bits holding how many targets past its own number the export goes
+    /// ([`MrtSpec::targets`]; 0, and keys as they were, for all but programs that skip a target).
+    const SHIFT: u32 = 3;
+
+    /// The colour target each MRT export goes to. The hardware packs exports: the n-th format of
+    /// SPI_SHADER_COL_FORMAT belongs to the n-th target CB_SHADER_MASK enables, so a program that
+    /// leaves target 0 alone still exports from MRT0 on (Resident Evil Requiem's wet-ground
+    /// decals: formats 0x44, mask 0xff0; the colour went to target 0, which the draw left out, and
+    /// the normal into the albedo, yellow). Where the two do not count the same, its own number.
+    pub fn targets(col_format: u32, shader_mask: u32) -> [u8; 8] {
+        let set = |v: u32| (0..8u8).filter(move |i| v >> (4 * i) & 0xF != 0);
+        let mut to: [u8; 8] = std::array::from_fn(|i| i as u8);
+        if set(col_format).count() == set(shader_mask).count() {
+            for (e, t) in set(col_format).zip(set(shader_mask)) {
+                // (Never below its own number while the formats have no holes.)
+                if t < e {
+                    return std::array::from_fn(|i| i as u8);
+                }
+                to[e as usize] = t;
+            }
+        }
+        to
+    }
+
+    /// SPI_SHADER_COL_FORMAT with each format at the target its export goes to.
+    pub fn formats_by_target(col_format: u32, shader_mask: u32) -> u32 {
+        let to = Self::targets(col_format, shader_mask);
+        (0..8).filter(|&e| col_format >> (4 * e) & 0xF != 0).fold(0, |f, e| f | (col_format >> (4 * e) & 0xF) << (4 * to[e as usize] as u32))
+    }
+
+    /// The spec of MRT export `from` going to target `to` (`targets`).
+    pub fn sent_to(mut self, from: u8, to: u8) -> Self {
+        self.class |= (to - from) << Self::SHIFT;
+        self
+    }
+
+    /// The target MRT export `from` goes to.
+    pub fn target(&self, from: u32) -> u32 {
+        from + (self.class >> Self::SHIFT & 7) as u32
+    }
+
     /// The render target number type: 0 float, 1 sint, 2 uint (`class` without its flags).
     pub fn num_class(&self) -> u8 {
         self.class & 3
@@ -12532,6 +12573,29 @@ pub(crate) mod tests {
             assert_eq!(out, vec![want], "perm {perm:?}");
         }
         assert_eq!(MrtSpec::pack_perm([0, 1, 2, 3]), 0);
+    }
+
+    /// Exports go to the targets the shader mask enables, in order; nothing changes where the
+    /// numbers agree or the counts do not.
+    #[test]
+    fn exports_go_to_the_enabled_targets() {
+        let own: [u8; 8] = std::array::from_fn(|i| i as u8);
+        for (f, m) in [(0x44, 0xff), (0x6444, 0xffff), (0x44, 0xf), (0x4, 0), (0, 0xf), (0x404, 0xf0f), (0x404, 0xff)] {
+            assert_eq!((MrtSpec::targets(f, m), MrtSpec::formats_by_target(f, m)), (own, f), "{f:#x} {m:#x}");
+        }
+        let to = MrtSpec::targets(0x94, 0xff0);
+        assert_eq!((to[0], to[1], MrtSpec::formats_by_target(0x94, 0xff0)), (1, 2, 0x940));
+        assert_eq!(MrtSpec::formats_by_target(0x64, 0xf0f), 0x604);
+        let s = MrtSpec { export_format: 4, class: 2, swizzle: 0 }.sent_to(1, 2);
+        assert_eq!((s.target(1), s.num_class(), s.source1()), (2, 2, false));
+        // The program's outputs: `exp mrt0` and `exp mrt1` at locations 1 and 2.
+        let insts = crate::decode_program(&[0xf800_000f, 0x0302_0100, 0xf800_181f, 0x0302_0100, 0xbf81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&insts, 0, 0);
+        let mut spec = ps_spec(&[]);
+        for k in 0..2u8 {
+            spec.mrt[k as usize] = MrtSpec { export_format: 9, class: 0, swizzle: 0 }.sent_to(k, k + 1);
+        }
+        assert_eq!(translate(&insts, &plan, &spec).unwrap().mrt_mask, 0b110);
     }
 
     /// Dual-source blending (`MrtSpec::SOURCE1`): the MRT1 export is the output at location 0,

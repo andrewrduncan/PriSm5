@@ -2686,7 +2686,7 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
-        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
+        let mut ps_ctx: Vec<u32> = vec![SPI_PS_IN_CONTROL, SPI_PS_INPUT_ADDR, SPI_BARYC_CNTL, SPI_SHADER_COL_FORMAT, CB_SHADER_MASK, DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, DB_ALPHA_TO_MASK];
         ps_ctx.extend((0..32).map(|n| SPI_PS_INPUT_CNTL_0 + 4 * n));
         ps_ctx.extend((0..8).map(|m| CB_COLOR0_INFO + 0x3C * m));
         // (Target 0's blend, which `MrtSpec::apply_dual_source` reads: without it a pixel stage
@@ -4988,6 +4988,7 @@ const DB_STENCILREFMASK: u32 = 0x28430;
 const DB_STENCILREFMASK_BF: u32 = 0x28434;
 const DB_ALPHA_TO_MASK: u32 = 0x28B70;
 const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
+const CB_SHADER_MASK: u32 = 0x2823C;
 const CB_COLOR0_INFO: u32 = 0x28C70;
 const CB_BLEND0_CONTROL: u32 = 0x28780;
 
@@ -5300,6 +5301,9 @@ fn ps_key<R: RegRead + ?Sized>(cp: &R, k: &mut [u32; PS_KEY_MAX]) -> usize {
     let mut n = 1 + ni;
     k[n] = cp.ctx(SPI_SHADER_COL_FORMAT);
     n += 1;
+    // (The targets its exports go to, not the mask itself: `MrtSpec::targets`.)
+    k[n] = MrtSpec::formats_by_target(k[n - 1], cp.ctx(CB_SHADER_MASK));
+    n += 1;
     for m in 0..8u32 {
         // FORMAT, NUMBER_TYPE and COMP_SWAP: the class and the channel order of its exports
         // (`MrtSpec::swizzle`, `images::cb_perm`). (Checked: with the number type alone, GTA VI's
@@ -5532,15 +5536,16 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
     }
     let col = ctx(SPI_SHADER_COL_FORMAT);
     let mut mrt = [MrtSpec::default(); 8];
+    let to = MrtSpec::targets(col, ctx(CB_SHADER_MASK));
     for (m, slot) in mrt.iter_mut().enumerate() {
-        let info = ctx(CB_COLOR0_INFO + 0x3C * m as u32);
+        let info = ctx(CB_COLOR0_INFO + 0x3C * to[m] as u32);
         let class = match (info >> 8) & 7 {
             4 => 2,
             5 => 1,
             _ => 0,
         };
         // (The target's channel order: COMP_SWAP and the host format's, `images::cb_layout`.)
-        *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swizzle: MrtSpec::pack_perm(super::images::cb_perm(info)) };
+        *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swizzle: MrtSpec::pack_perm(super::images::cb_perm(info)) }.sent_to(m as u8, to[m]);
     }
     // Dual-source blending (target 0's blend reads source 1, the MRT1 export): see
     // `MrtSpec::apply_dual_source`. Target 1 is then not bound (`Output::mrt_mask`).

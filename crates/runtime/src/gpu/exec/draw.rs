@@ -1968,6 +1968,7 @@ pub(crate) struct GfxRegs {
     /// DB_RENDER_OVERRIDE.
     db_override: u32,
     su_mode: u32,
+    /// SPI_SHADER_COL_FORMAT by target (`MrtSpec::formats_by_target`).
     col_format: u32,
     target_mask: u32,
     zinfo: u32,
@@ -1995,7 +1996,7 @@ impl GfxRegs {
             clip: ctx(0x28810),
             db_override: ctx(0x2800C),
             su_mode: ctx(0x28814),
-            col_format: ctx(0x28714),
+            col_format: rdna::translate::MrtSpec::formats_by_target(ctx(0x28714), ctx(0x2823C)),
             target_mask: ctx(0x28238) & ctx(0x2823C),
             zinfo: ctx(0x28040),
             sinfo: ctx(0x28044),
@@ -4277,7 +4278,7 @@ impl Exec {
                 // Color targets: enabled in CB_TARGET_MASK and CB_SHADER_MASK,
                 // exported by the pixel shader with a non-zero export format.
                 let mrt_mask = ps.as_ref().map(|p| p.tr.out.mrt_mask).unwrap_or(0);
-                let col_format = reg(0x28714);
+                let col_format = rdna::translate::MrtSpec::formats_by_target(reg(0x28714), reg(0x2823C));
                 let target_mask = reg(0x28238) & reg(0x2823C);
                 let mut colors: [Option<Target>; MAX_RT] = [None; MAX_RT];
                 // Each colour target's metadata and clear words as bound now (`claim_meta`).

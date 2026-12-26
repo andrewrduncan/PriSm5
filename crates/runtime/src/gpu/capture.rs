@@ -472,7 +472,7 @@ fn dump_inputs(flip: u64, event: u64, addr: u64, p: &super::shaders::Prepared, s
         // (Buffers as the program found or left them, for lists as the images name them: a
         // visibility buffer's cluster numbers.)
         if let super::shaders::Resolved::Buffer(v) = r {
-            if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 16 << 20 && super::cp::guest_readable(v.base, n)) {
+            if let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 128 << 20 && super::cp::guest_readable(v.base, n)) {
                 let name = format!("{flip}_{event:04}_{i:02}_{:010x}_s{}.bin", v.base, v.stride);
                 let bytes = unsafe { std::slice::from_raw_parts(::platform::guestspace::host(v.base as u64) as *const u8, n as usize) };
                 let _ = std::fs::write(dir.join(&name), bytes);

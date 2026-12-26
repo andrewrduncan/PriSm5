@@ -66,13 +66,13 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 Some(&x) => x,
                 None => {
                     let ty = mrt_type(tr, mrt);
-                    let v = if source1 { tr.output_indexed(ty, 0, 1) } else { tr.output(ty, None, Some(tgt)) };
+                    let v = if source1 { tr.output_indexed(ty, 0, 1) } else { tr.output(ty, None, Some(mrt.target(tgt))) };
                     tr.out_mrt.insert(tgt, (ty, v));
                     (ty, v)
                 }
             };
             if !source1 {
-                tr.mrt_mask |= 1 << tgt;
+                tr.mrt_mask |= 1 << mrt.target(tgt);
             }
             // Target 0's blend reads source 1, and no MRT1 export came first: zeros there until one
             // does (a program that exports none leaves the hardware's second source undefined; the

@@ -53,6 +53,11 @@ impl Table {
         Learn::Tables(self.growth).len() as usize - 1
     }
 
+    /// Whether another entry takes none's place.
+    fn spare(&self) -> bool {
+        self.at.len() < self.kept() || self.growth < self.most
+    }
+
     /// Adds the entry at `off`; false when there is no room for it now.
     fn add(&mut self, off: u32, now: Instant) -> bool {
         if self.at.binary_search_by_key(&off, |e| e.0).is_ok() {
@@ -207,7 +212,12 @@ pub fn collect() {
         }
         let learned = whole && {
             let e = &mut t.all[n as usize - 1];
-            off as u64 + 32 <= e.room && names_texture(e.base + off as u64) && e.add(off, now)
+            let at = e.base + off as u64;
+            // (One that names no texture yet is bound too while that takes no other's place: it
+            // reads empty, and as what the title puts there from then on. Left out, its lanes note
+            // it in every frame, and an offset of the same slot whose lanes come earlier in the
+            // frame is never seen: a texture that stays black for as long as the view stands still.)
+            off as u64 + 32 <= e.room && (names_texture(at) || e.spare() && super::cp::guest_readable(at, 32)) && e.add(off, now)
         };
         if learned || !whole {
             word(2 + 2 * s).store(0, Ordering::Release);
@@ -286,7 +296,7 @@ mod tests {
         let t0 = Instant::now();
         let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 1, given: 0, turn: t0, watched: 0 };
         assert!((0..255).all(|k| t.add(k * 32, t0)));
-        assert_eq!((t.growth, t.at.len()), (1, 255));
+        assert_eq!((t.growth, t.at.len(), t.spare()), (1, 255, false));
         assert!(!t.add(9000 * 32, t0));
         let mut t = Table { base: 0, room: 1 << 20, at: seeds(1 << 20, 200, |k| Some(k as u32 * 32)), growth: 0, most: 1, given: 0, turn: t0, watched: 0 };
         assert!((100..163).all(|k| t.add(k * 32, t0)));
