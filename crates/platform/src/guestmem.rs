@@ -495,8 +495,6 @@ impl<O: VmObserver> Drop for ReadersOut<'_, O> {
     }
 }
 
-/// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
-/// holder (a decommit or protection change): [count, total us].
 /// `DS_PROTECT_SAME=1` (default off; MAPPING-COST.md design 2): a guest protection change over
 /// [start, end) that changes nothing (every mapping there has that protection already, and no
 /// mapping crosses start or end, so nothing would be split) returns at once: no split, no
@@ -520,6 +518,8 @@ pub fn protect_changes_nothing(vmas: &std::collections::BTreeMap<u64, Vma>, star
     start < end && !crosses(start) && !crosses(end) && vmas.range(start..end).all(|(_, v)| v.kind == VmaKind::Reserved || v.prot == prot)
 }
 
+/// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
+/// holder (a decommit or protection change): [count, total us].
 pub static GUEST_READER_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// `GUEST_READERS` shared, its wait counted and put on the timeline.
