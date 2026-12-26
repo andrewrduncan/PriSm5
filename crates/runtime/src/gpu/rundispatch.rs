@@ -1138,7 +1138,8 @@ mod tests {
         assert!(decoded.iter().any(|i| i.name() == Some("s_load_dwordx8")));
         let plan = rdna::analysis::analyze(&decoded, 8, 0);
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-        assert!(plan.resources.iter().any(|r| r.runtime && r.written) && plan.resources.iter().any(|r| r.runtime && !r.written), "{:?}", plan.resources);
+        // (One table, so one resource for what is loaded from and what is stored to.)
+        assert!(plan.resources.iter().any(|r| r.runtime && r.written && r.read && r.formatted), "{:?}", plan.resources);
         let [table, out, stored, data]: [u64; 4] = [0x10_0000, 0x1000_0000, 0x2000_0000, 0x3000_0000];
         let bytes: Vec<u8> = (0..DATA / 4).flat_map(|_| draw().to_le_bytes()).collect();
         let d = super::Dispatch {
