@@ -33283,7 +33283,7 @@ pub fn status() -> String {
             )
         }
         + &format!(
-            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
+            "    targets retired once others were written over their memory: {} ({} MiB)\n    new images begun as zeros, their guest bytes zeros under GPU-written images: {} ({} MiB not uploaded)\n    block views stored in their textures: {} made so, {} split again, {} uses with nothing to copy{}\n    images: {} block-compressed refreshes from GPU-written views ({} with the mip tail from the tail block's view; at re-uploads {} of their (mip, layer)s checked, {} left as the GPU wrote them, {} uploaded: guest bytes changed; as they were stored {} parts' bytes hashed in {} ms, {} hashes held), {} depth planes from GPU-written color views, {} storage bindings one view per mip level, {} draws without attachments\n",
             super::images::RETIRED[0].load(Ordering::Relaxed),
             super::images::RETIRED[1].load(Ordering::Relaxed) >> 20,
             super::images::NEW_ZEROS[0].load(Ordering::Relaxed),
@@ -33291,6 +33291,7 @@ pub fn status() -> String {
             super::images::PLACED[0].load(Ordering::Relaxed),
             super::images::PLACED[1].load(Ordering::Relaxed),
             super::images::PLACED[2].load(Ordering::Relaxed),
+            super::images::empty_views_part(),
             BLOCK_COPIES.load(Ordering::Relaxed),
             BLOCK_TAIL_COPIES.load(Ordering::Relaxed),
             super::images::GPU_PARTS_KEPT[0].load(Ordering::Relaxed),

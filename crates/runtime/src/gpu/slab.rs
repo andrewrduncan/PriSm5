@@ -41,8 +41,19 @@ const NO_TYPE: u32 = u32::MAX;
 const SYS: u32 = u32::MAX - 1;
 /// From here on up to `SYS`: a range of a piece of system memory (`sysstock`), by its number.
 const STOCK: u32 = 1 << 24;
+/// No memory: an image without any (`Images::empty_placed`).
+const NOTHING: u32 = u32::MAX - 2;
 
 impl Mem {
+    /// The memory of an image that has none.
+    pub(super) fn nothing() -> Self {
+        Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: NOTHING, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 }
+    }
+
+    pub fn is_nothing(&self) -> bool {
+        self.slab == NOTHING
+    }
+
     #[cfg(test)]
     pub(super) fn test_empty() -> Self {
         Self { memory: ash::vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: NO_TYPE, export_id: 0, export_handle: vk::ExternalMemoryHandleTypeFlags::empty(), export_alignment: 0 }
@@ -55,7 +66,7 @@ impl Mem {
 
     /// The piece of system memory it is a range of, if any (`sysstock`).
     fn stock(&self) -> Option<u32> {
-        (self.slab >= STOCK && self.slab < SYS).then(|| self.slab - STOCK)
+        (self.slab >= STOCK && self.slab < NOTHING).then(|| self.slab - STOCK)
     }
 
     /// The slab it is a range of, if any.
@@ -872,6 +883,9 @@ fn helper() {
 
 /// Frees an image's memory (its batches are done).
 pub fn free(m: Mem) {
+    if m.is_nothing() {
+        return;
+    }
     if let Some(i) = m.stock() {
         super::sysstock::give(i, m.offset, m.size);
         return;
