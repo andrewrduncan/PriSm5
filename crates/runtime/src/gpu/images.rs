@@ -740,6 +740,33 @@ pub fn uniform_word(words: &[u32]) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod comeback_tests {
+    /// Textures back within 10 s are named by kind, the most bytes first, at most 10.
+    #[test]
+    fn comebacks_are_listed_by_kind_the_most_bytes_first() {
+        use super::hal::Format;
+        let mut m: super::HashMap<super::ComebackKey, [u64; 2]> = Default::default();
+        m.insert((Format::BC1_RGBA_SRGB_BLOCK, 2048, 2048, 1, 12, false), [3, 9 << 20]);
+        m.insert((Format::BC7_UNORM_BLOCK, 4096, 4096, 1, 13, false), [1, 21 << 20]);
+        m.insert((Format::R8G8B8A8_UNORM, 256, 256, 6, 1, true), [2, 3 << 20]);
+        for i in 0..12u32 {
+            m.insert((Format::R8_UNORM, 64 + i, 64, 1, 1, false), [1, 1 << 10]);
+        }
+        let t = super::comebacks_text(&m);
+        assert!(t.starts_with("15 kinds, 33 MiB; the top 10 33 MiB: 1 x BC7_UNORM_BLOCK 4096x4096 13 mips 21 MiB, 3 x BC1_RGBA_SRGB_BLOCK 2048x2048 12 mips 9 MiB, 2 x R8G8B8A8_UNORM 256x256x6 1 mips cube 3 MiB"), "{t}");
+        assert_eq!(t.matches(" mips").count(), 10, "{t}");
+    }
+
+    /// Images at one address: counted with all their bytes and those past the largest there; an
+    /// address with one image is not.
+    #[test]
+    fn images_sharing_an_address_are_counted_past_the_largest() {
+        let t = super::shared_of([(0x1000, 10, false), (0x1000, 4, true), (0x1000, 2, false), (0x2000, 7, false), (0x3000, 5, true), (0x3000, 5, false)].into_iter());
+        assert_eq!(t, [2, 5, 26, 11, 9]);
+    }
+}
+
+#[cfg(test)]
 mod clear_tests {
     use super::*;
 
@@ -4459,6 +4486,57 @@ static EVICTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// uses, and the age, not the mark, is wrong (MB-28).
 static EVICTED_AGAIN: [[std::sync::atomic::AtomicU64; 2]; AGAIN_SECS.len()] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; AGAIN_SECS.len()];
 const AGAIN_SECS: [u64; 3] = [10, 30, 120];
+
+/// Textures `evict` let go and made again within `AGAIN_SECS[0]` (10 s), by kind (format, width,
+/// height, layers, levels, cube): [count, bytes] (`memory_line`'s top 10 by bytes).
+type ComebackKey = (hal::Format, u32, u32, u32, u32, bool);
+static COMEBACKS: Mutex<Option<HashMap<ComebackKey, [u64; 2]>>> = Mutex::new(None);
+
+fn note_comeback(k: &ImageKey, bytes: u64) {
+    let mut g = COMEBACKS.lock();
+    let e = g.get_or_insert_with(Default::default).entry((k.format, k.width, k.height, k.layers, k.levels, k.cube)).or_insert([0; 2]);
+    e[0] += 1;
+    e[1] += bytes;
+}
+
+/// The textures back within 10 s, the 10 kinds of the most bytes: "N x FORMAT WxH[xL] M mips
+/// (cube) X MiB", and their share of all such bytes.
+fn comebacks_text(m: &HashMap<ComebackKey, [u64; 2]>) -> String {
+    let mut v: Vec<(&ComebackKey, &[u64; 2])> = m.iter().collect();
+    v.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.1[0].cmp(&b.1[0])));
+    let all: u64 = m.values().map(|x| x[1]).sum();
+    let top: u64 = v.iter().take(10).map(|x| x.1[1]).sum();
+    let parts: Vec<String> = v
+        .iter()
+        .take(10)
+        .map(|((f, w, h, l, mips, cube), c)| format!("{} x {f:?} {w}x{h}{} {mips} mips{} {} MiB", c[0], if *l > 1 { format!("x{l}") } else { String::new() }, if *cube { " cube" } else { "" }, c[1] >> 20))
+        .collect();
+    format!("{} kinds, {} MiB; the top 10 {} MiB: {}", m.len(), all >> 20, top >> 20, parts.join(", "))
+}
+
+/// `Images::shared_bases` over (address, bytes, GPU-written) of each cached image.
+fn shared_of(images: impl Iterator<Item = (u64, u64, bool)>) -> [u64; 5] {
+    let mut by: HashMap<u64, (u64, u64, u64, u64)> = HashMap::default();
+    for (base, bytes, written) in images {
+        let e = by.entry(base).or_default();
+        e.0 += 1;
+        e.1 += bytes;
+        if bytes > e.2 {
+            e.2 = bytes;
+        }
+        e.3 += if written { bytes } else { 0 };
+    }
+
+    let mut t = [0u64; 5];
+    for (n, all, largest, written) in by.into_values().filter(|e| e.0 > 1) {
+        t[0] += 1;
+        t[1] += n;
+        t[2] += all;
+        t[3] += all - largest;
+        t[4] += written.min(all - largest);
+    }
+    t
+}
 
 /// Which of `AGAIN_SECS` a texture made again `secs` after its eviction counts in.
 fn again_class(secs: u64) -> Option<usize> {
@@ -13883,6 +13961,9 @@ impl Images {
             if let Some(c) = again_class(at.elapsed().as_secs()) {
                 EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 EVICTED_AGAIN[c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
+                if c == 0 {
+                    note_comeback(&key, *bytes);
+                }
             }
         }
         r
@@ -19266,6 +19347,25 @@ impl Images {
 
     /// The image cache's long-lived maps by size: one that only grows over a session is a cost
     /// every lookup or walk pays more of (a title's timer events, a846a3843). A status line.
+    /// Images at an address another image holds (other format, size, levels or layers): by
+    /// address with two or more, [addresses, images, bytes of all of them, bytes past the largest
+    /// at each address (what one image an address would hold), of those GPU-written].
+    fn shared_bases(&self) -> [u64; 5] {
+        shared_of(self.map.iter().map(|(k, i)| (k.base, i.bytes, i.gpu_written)))
+    }
+    /// The memory census's line (`tune` none; always): textures back within 10 s by kind (top 10
+    /// by bytes) and the images sharing an address.
+    fn memory_line(&self) -> String {
+        let back = COMEBACKS.lock().as_ref().map_or_else(|| "none".to_string(), comebacks_text);
+        let [a, n, all, past, written] = self.shared_bases();
+        format!(
+            "    textures back within 10 s of their eviction, by format, size, layers and levels: {back}; images at an address another image holds: {n} images at {a} addresses, {} MiB, {} MiB past the largest at each (of them GPU-written at most {} MiB)\n",
+            all >> 20,
+            past >> 20,
+            written >> 20
+        )
+    }
+
     fn maps_line(&self) -> String {
         let n = [
             ("images", self.map.len()),
@@ -22489,7 +22589,7 @@ impl Images {
             let c = [0, 1, 2, 3, 4].map(|i| ARRAY_COPIES[i].load(Relaxed));
             let t = [0, 1, 2].map(|i| ARRAY_GROW_NS[i].load(Relaxed) as f64 / 1e6);
             format!("    block copies out of arrays: {} ({} layers); {} of them missed {} layers newer in other views; arrays grown for a store {} ({:.1} ms, {:.1} of them waiting for the work before; the longest {:.2})\n", c[0], c[1], c[3], c[2], c[4], t[0], t[2], t[1])
-        } + &windows_made_line() + &large_later_line() + &self.maps_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
+        } + &windows_made_line() + &large_later_line() + &self.maps_line() + &self.memory_line() + &self.textures_back_line() + &empty_slabs_line() + &zero_census_line() + &reloads_line() + &super::exec::reload_rows_line() + &format!("    textures read while GPU work wrote their memory: {} borrowed for the GPU, {} given back after CPU writes, {} kept as targets or storage images, {} now\n", BORROWS[0].load(std::sync::atomic::Ordering::Relaxed), BORROWS[1].load(std::sync::atomic::Ordering::Relaxed), BORROWS[2].load(std::sync::atomic::Ordering::Relaxed), BORROWED_NOW.load(std::sync::atomic::Ordering::Relaxed)) + &format!("    textures taken over for the GPU while their memory was being written (`tune adopt_written`): {:?} (and left: their kind, not mapped, cached otherwise, a parallel recorder)\n    images read after a fast clear and no draw (`tune cleared_reads`): {:?} (and left: no fill of their metadata known, another code, cached otherwise; taken with the metadata's value in doubt)\n    overwritten GPU-owned images: {} reloads left out for a whole-surface fast clear; {} reloaded in the command stream (`tune image_reload_gpu`; left to the CPU: {:?} for marked writes, depth, layout, mapping); uploaded again, by image: {}; {}\n    fast clears pending by marked writes alone, at their use: {:?} (nothing stored in the metadata: dropped, a fill's clear stood; stored there; not told); decided in the command stream (`tune clear_gpu`) {}, uses left to the CPU {:?} (parallel recorder, compute queue, off, layers or levels, unmarked writes)\n", ADOPTED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), CLEARED_READS.each_ref().map(|c| c.load(Relaxed)), self.overwrite_superseded, OVERWRITE_IN_STREAM.load(std::sync::atomic::Ordering::Relaxed), RELOAD_REFUSED.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)), Images::overwrite_census(), super::fe2::written_line(), self.meta_told, self.clears_gated, CLEARS_LEFT.each_ref().map(|c| c.load(Relaxed)))
     }
 }
 

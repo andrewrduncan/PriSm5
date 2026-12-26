@@ -2716,6 +2716,55 @@ struct Mirror {
     /// Per word of `backed` (64 pages): the last flip a placement covered
     /// any of its pages (`back_in`; `cold_mib`).
     used: Box<[std::sync::atomic::AtomicU32]>,
+    /// Per word of `backed`: what its placements were for (`place`'s bits, OR'd: `mark_words`;
+    /// `kinds_line`).
+    kinds: Box<[std::sync::atomic::AtomicU8]>,
+}
+
+/// What a placement of mirror pages is for (`PlaceKind`, `kinds_line`): bits.
+pub mod place {
+    /// A buffer descriptor's range a shader reads.
+    pub const SHADER_READ: u8 = 1;
+    /// A range the card writes (a shader's written buffer).
+    pub const WRITTEN: u8 = 2;
+    /// A draw's index buffer.
+    pub const INDEX: u8 = 4;
+    /// Indirect draw or dispatch arguments.
+    pub const INDIRECT: u8 = 8;
+    /// The command processor's own reads (copies, data, GDS loads).
+    pub const CP: u8 = 16;
+    /// The source of an image made or cleared on the card (a reload or clear from guest bytes).
+    pub const IMAGE_SOURCE: u8 = 32;
+    /// An unbounded pointer a shader reads through (the window up to the mapping's end).
+    pub const POINTER: u8 = 64;
+    /// Any other placement.
+    pub const OTHER: u8 = 128;
+    pub const NAMES: [&str; 8] = ["shader-read buffer", "written by the card", "index", "indirect arguments", "command processor", "image source", "unbounded pointer", "other"];
+}
+
+thread_local! {
+    static PLACE_KIND: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// While it lives, this thread's placements are for `bits` (`place`); the kind before it comes
+/// back at its drop. Placements outside any (the helper backing ahead) mark no kind.
+pub struct PlaceKind(u8);
+
+impl PlaceKind {
+    pub fn new(bits: u8) -> PlaceKind {
+        PlaceKind(PLACE_KIND.with(|c| c.replace(bits)))
+    }
+}
+
+impl Drop for PlaceKind {
+    fn drop(&mut self) {
+        PLACE_KIND.with(|c| c.set(self.0));
+    }
+}
+
+/// The kind of this thread's placements now (`PlaceKind`; 0: none named).
+fn place_kind() -> u8 {
+    PLACE_KIND.with(|c| c.get())
 }
 
 /// A mirror's backing state (`Mirror::blocks`): one thread at a time binds
@@ -3521,7 +3570,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     let words = pages.div_ceil(64);
     let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
     super::vk::defer::digest::register_guest_buffer(buf, "mirror", MIRROR_BASE, held, None);
-    let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() };
+    let m = Mirror { buf, page: req.alignment, mem_type, type_bits: req.memory_type_bits, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() };
     note(&format!("mirror: at address {va:#x}; giving the zero page and the page table memory"));
     if let Err(e) = back_tail(&m, va, note) {
         unsafe { c.device.destroy_buffer(buf, None) };
@@ -3574,7 +3623,7 @@ fn make_mirror(_note: &dyn Fn(&str)) -> Result<Mirror, String> {
     crate::info!("resident: mirror of guest {MIRROR_BASE:#x}..{MIRROR_END:#x} ({} GiB, a placement-sparse buffer, pages of {} KiB; device address {va:#x})", size >> 30, page >> 10);
     let words = pages.div_ceil(64);
     let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), free: FreePages::default(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None, system: Vec::new() });
-    Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
+    Ok(Mirror { buf, page, mem_type: 0, type_bits: 0, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), kinds: (0..words).map(|_| std::sync::atomic::AtomicU8::new(0)).collect() })
 }
 
 /// Binds device memory to the mirror's pages over guest [base, base+len)
@@ -3597,6 +3646,23 @@ pub fn back(base: u64, len: u64) -> Result<(), String> {
 /// stamped as `back` stamps it (front end 2's lean placement, `Exec::fe2_place_quick`). False:
 /// `back` binds what is missing.
 #[inline]
+/// Words [w0, w1] of the mirror placed now: the flip (`Mirror::used`) and this thread's kind
+/// (`Mirror::kinds`, `PlaceKind`), each stored only when it changes, so the threads placing the
+/// same ranges mostly read the line.
+fn mark_words(m: &Mirror, w0: u64, w1: u64, flip: u32) {
+    let kind = place_kind();
+    for w in w0..=w1 {
+        let u = &m.used[w as usize];
+        if u.load(Ordering::Relaxed) != flip {
+            u.store(flip, Ordering::Relaxed);
+        }
+        let k = &m.kinds[w as usize];
+        if kind != 0 && k.load(Ordering::Relaxed) & kind != kind {
+            k.fetch_or(kind, Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn backed_now(base: u64, len: u64) -> bool {
     let Some(m) = MIRROR.get() else { return false };
     if len == 0 || !placed_range(base, len) {
@@ -3606,12 +3672,7 @@ pub fn backed_now(base: u64, len: u64) -> bool {
     let first = mirror_at(base) / m.page;
     let last = mirror_at(base + len - 1) / m.page;
     let flip = super::FRAMES.load(Ordering::Relaxed) as u32;
-    for w in (first / 64)..=(last / 64) {
-        let u = &m.used[w as usize];
-        if u.load(Ordering::Relaxed) != flip {
-            u.store(flip, Ordering::Relaxed);
-        }
-    }
+    mark_words(m, first / 64, last / 64, flip);
     (first..=last).all(|p| m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0)
 }
 
@@ -3734,12 +3795,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     // (The flip each word was last placed in: stored only when it moves, so
     // the threads placing the same ranges mostly read the line.)
     let flip = super::FRAMES.load(Ordering::Relaxed) as u32;
-    for w in (first / 64)..=(last / 64) {
-        let u = &m.used[w as usize];
-        if u.load(Ordering::Relaxed) != flip {
-            u.store(flip, Ordering::Relaxed);
-        }
-    }
+    mark_words(m, first / 64, last / 64, flip);
     // Backed already (most calls): no lock; whole words of 64 pages (4 MiB
     // with 64 KiB pages) at a time.
     let backed = |p: u64| m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0;
@@ -4040,6 +4096,49 @@ pub fn cold_mib(flips: u32) -> u64 {
         }
     }
     (pages * m.page) >> 20
+}
+
+/// Status line: the mirror's bound pages by what their placements were for (`place`; per word
+/// of 64 pages, a word's kinds OR'd since it was first placed) and by its last placement: MiB of
+/// each kind alone and of mixes (the 8 largest), and of those placed within the last 60 flips.
+pub fn kinds_line() -> String {
+    let Some(m) = MIRROR.get() else { return String::new() };
+    let now = super::FRAMES.load(Ordering::Relaxed) as u32;
+    let words = m.backed.iter().zip(m.used.iter()).zip(m.kinds.iter()).map(|((b, u), k)| (b.load(Ordering::Relaxed).count_ones() as u64, now.wrapping_sub(u.load(Ordering::Relaxed)) <= 60, k.load(Ordering::Relaxed)));
+    kinds_text(kinds_by(words), m.page)
+}
+
+fn kinds_text(by: Vec<(u8, (u64, u64))>, page: u64) -> String {
+    if by.is_empty() {
+        return String::new();
+    }
+    let mib = |pages: u64| (pages * page) >> 20;
+    let parts: Vec<String> = by.iter().take(8).map(|(k, (all, hot))| format!("{} {} MiB ({} within 60 flips)", kind_name(*k), mib(*all), mib(*hot))).collect();
+    let (all, hot) = by.iter().fold((0, 0), |(a, h), (_, (x, y))| (a + x, h + y));
+    format!("    the mirror's bound pages by what placed them (per 4 MiB of it): {} MiB, {} MiB placed within 60 flips; {}\n", mib(all), mib(hot), parts.join(", "))
+}
+
+/// Bound pages by kinds (`kinds_line`): (kinds, (pages, pages placed lately)), the most first.
+fn kinds_by(words: impl Iterator<Item = (u64, bool, u8)>) -> Vec<(u8, (u64, u64))> {
+    let mut by: std::collections::HashMap<u8, (u64, u64)> = std::collections::HashMap::new();
+    for (pages, hot, kinds) in words.filter(|w| w.0 != 0) {
+        let e = by.entry(kinds).or_default();
+        e.0 += pages;
+        e.1 += if hot { pages } else { 0 };
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(&b.0)));
+    v
+}
+
+/// A word's kinds by name: "x only", "x + y", or "none named" (placed only outside a named kind).
+fn kind_name(k: u8) -> String {
+    let names: Vec<&str> = (0..8).filter(|i| k & (1 << i) != 0).map(|i| place::NAMES[i]).collect();
+    match names.len() {
+        0 => "none named".to_string(),
+        1 => format!("{} only", names[0]),
+        _ => names.join(" + "),
+    }
 }
 
 /// The mirror's blocks of video memory made (`take_page`), all launch: with `UNBACKED`'s blocks
@@ -6849,5 +6948,32 @@ mod tests {
         assert_eq!(page(a + PAGE), Page::Upload);
         disarm_range(a, a + n);
         unsafe { VirtualFree(a as _, n as usize, MEM_DECOMMIT) };
+    }
+}
+
+#[cfg(test)]
+mod kinds_tests {
+    /// The mirror's bound pages are counted by their words' kinds, the largest first, with those
+    /// placed lately; empty words are left out; a mix is named by its parts.
+    #[test]
+    fn bound_pages_are_counted_by_what_placed_them() {
+        use super::place::*;
+        let words = vec![(64u64, true, SHADER_READ), (32, false, SHADER_READ), (0, true, INDEX), (64, false, IMAGE_SOURCE | SHADER_READ), (10, true, 0)];
+        let by = super::kinds_by(words.into_iter());
+        assert_eq!(by, vec![(SHADER_READ, (96, 64)), (IMAGE_SOURCE | SHADER_READ, (64, 0)), (0, (10, 10))]);
+        let line = super::kinds_text(by, 64 << 10);
+        assert!(line.contains("shader-read buffer only 6 MiB (4 within 60 flips)"), "{line}");
+        assert!(line.contains("shader-read buffer + image source 4 MiB (0 within 60 flips)"), "{line}");
+        assert!(line.contains("none named 0 MiB"), "{line}");
+        // The kind comes back when a placement's scope ends.
+        {
+            let _a = super::PlaceKind::new(INDEX);
+            {
+                let _b = super::PlaceKind::new(CP);
+                assert_eq!(super::place_kind(), CP);
+            }
+            assert_eq!(super::place_kind(), INDEX);
+        }
+        assert_eq!(super::place_kind(), 0);
     }
 }
