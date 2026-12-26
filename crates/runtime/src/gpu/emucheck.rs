@@ -361,7 +361,8 @@ fn interpret(cp: &Cp, groups: [u32; 3], initiator: u32) -> Option<Pending> {
         lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
         code_base: addr,
         float_mode: (sh(0x212) >> 12) & 0xFF,
-        probe: super::shaders::probe_for(addr),
+        // (The interpreter shows the first register: compute probes store one value.)
+        probe: super::shaders::probe_for(addr).map(|p| p[0]),
     };
     let n = (c.groups as u64).min(total).max(1);
     let mut env = Env { writes: BTreeMap::new(), images: HashMap::new(), texels: HashMap::new(), written_images: HashMap::new(), unmapped: 0, missing_images: 0 };

@@ -118,11 +118,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             }
             let mut v = e(tr.b.composite_construct(ty, None, cs))?;
             if let Some(pv) = tr.probe_var {
-                let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
+                let pu = e(tr.b.load(tr.t.u32, None, pv[0], None, []))?;
                 v = if ty == tr.t.v4f {
-                    let pf = tr.to_f(pu)?;
+                    let [g, b] = [pv[1], pv[2]].map(|x| e(tr.b.load(tr.t.u32, None, x, None, [])));
+                    let (pf, gf, bf) = (tr.to_f(pu)?, tr.to_f(g?)?, tr.to_f(b?)?);
                     let one = tr.f(1.0);
-                    e(tr.b.composite_construct(ty, None, [pf, pf, pf, one]))?
+                    e(tr.b.composite_construct(ty, None, [pf, gf, bf, one]))?
                 } else {
                     // Integer targets: the raw bits in every channel.
                     let pc = if ty == tr.t.v4i { tr.to_i(pu)? } else { pu };

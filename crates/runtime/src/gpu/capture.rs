@@ -269,6 +269,10 @@ pub(crate) fn scan_to_endpgm(a: u64) -> usize {
     0x10000
 }
 
+/// The largest constant buffer a capture prints in full, in bytes (larger ones with
+/// `DS_CAPTURE_BUFFERS=1`, saved).
+const CONSTANTS_SHOWN: u64 = 1024;
+
 fn sh_addr(cp: &Cp, lo: u32) -> u64 {
     ((cp.reg(Space::Sh, lo) as u64) << 8) | (((cp.reg(Space::Sh, lo + 1) & 0xFF) as u64) << 40)
 }
@@ -1095,10 +1099,11 @@ pub fn draw(cp: &Cp, what: &str) {
                     }
                 }
                 // Small constant buffers (per-draw data such as a decal's
-                // transform), as floats.
+                // transform), as floats: in full up to 1 KiB (an object's block of
+                // 19 records, its transforms and texture scales, is 304 bytes).
                 for (i, r) in p.resources.iter().enumerate() {
                     let super::shaders::Resolved::Buffer(v) = r else { continue };
-                    let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= 256) else { continue };
+                    let Some(n) = v.byte_size().filter(|&n| n > 0 && n <= CONSTANTS_SHOWN) else { continue };
                     if !crate::gpu::cp::guest_readable(v.base, n) {
                         continue;
                     }
@@ -1121,7 +1126,7 @@ pub fn draw(cp: &Cp, what: &str) {
                             continue;
                         }
                         let super::shaders::Resolved::Buffer(v) = r else { continue };
-                        let Some(n) = v.byte_size().filter(|&n| n > 256 && n <= 2 << 20) else { continue };
+                        let Some(n) = v.byte_size().filter(|&n| n > CONSTANTS_SHOWN && n <= 2 << 20) else { continue };
                         if let Some(path) = save_buffer(v.base, n) {
                             let _ = writeln!(s, "      {name} {i} buffer {:#x} ({n} bytes) saved: {}", v.base, path.display());
                         }

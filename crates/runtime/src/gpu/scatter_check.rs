@@ -76,7 +76,7 @@ pub fn run(input: &Path, output: &Path) -> Result<(), String> {
         let probe = if fields[1] == "-" && fields[2] == "-" {
             None
         } else {
-            Some((fields[1].parse::<u32>().map_err(err)?, fields[2].parse::<u32>().map_err(err)?))
+            Some([(fields[1].parse::<u32>().map_err(err)?, fields[2].parse::<u32>().map_err(err)?); 3])
         };
         if name == "normal" || name == "normal-half" {
             baselines += 1;
