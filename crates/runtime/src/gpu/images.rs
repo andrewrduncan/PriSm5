@@ -2023,6 +2023,9 @@ pub struct DepthCopy {
     /// The depth image holds 16-bit depth as 32-bit floats (`is_depth16`): converted on the way.
     pub convert: bool,
     pub seq: u64,
+    /// A stencil plane's copy (the depth image's STENCIL aspect and its R8 uint view at this
+    /// address, 1-byte texels), not depth (`Images::stencil_copy_back`).
+    pub stencil: Option<u64>,
 }
 
 /// How a guest colour layout is held in a host format. The gfx10 names list components from
@@ -16504,6 +16507,9 @@ impl Images {
                 if let Some(k) = self.newer_depth(key) {
                     return Some((k, "depth of"));
                 }
+                if let Some(k) = self.newer_stencil(key) {
+                    return Some((k, "stencil of"));
+                }
             }
             return Some((*key, "exact"));
         }
@@ -16577,6 +16583,21 @@ impl Images {
             .filter(|i| i.gpu_written && !i.key.ty3d && depth_feed_format(&i.key) == Some(key.format) && i.key.width == key.width && i.key.height == key.height && i.key.layers >= key.layers && i.block_gen >= f.write_gen)
             .max_by_key(|i| i.block_gen)
             .map(|i| i.key)
+    }
+
+    /// The depth image reads of stencil view `key` take (an R8 uint image GPU work stored to, over
+    /// a depth surface's stencil plane of its size): the depth image, when it was written after
+    /// the view's last stores; else the view itself. On the hardware both are the same memory. A
+    /// deferred renderer's class pass binds the stencil read-write, so the view became an image of
+    /// its own and every later lookup found it 'exact': the lighting passes read it, never the
+    /// stencil the G-buffer draws wrote, and every pixel was one material class (Ghost of Yōtei's
+    /// skin unlit, 2026-12-26; the 23 Dec line's 22b39e17a, here by the images' write stamps).
+    fn newer_stencil(&self, key: &ImageKey) -> Option<ImageKey> {
+        if key.format != hal::Format::R8_UINT || key.ty3d || self.stencil_of.is_empty() || !super::tune::depth_views() {
+            return None;
+        }
+        let d = self.depth_alias(key)?;
+        self.written_last(&d, key, key).then_some(d)
     }
 
     /// Block copies pending for the block-compressed textures among `keys`:
@@ -17013,6 +17034,7 @@ impl Images {
                 texel: if feed == hal::Format::R32_SFLOAT { 4 } else { 2 },
                 convert: feed == hal::Format::R16_UNORM && k.format == hal::Format::D32_SFLOAT_S8_UINT,
                 seq: src.write_gen,
+                stencil: None,
             });
         }
         out
@@ -17046,7 +17068,29 @@ impl Images {
         if f.write_gen > d.block_gen && !known {
             return None;
         }
-        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen };
+        let copy = DepthCopy { key: d.key, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: d.key.layers.min(feed.layers).max(1), texel: if feed.format == hal::Format::R32_SFLOAT { 4 } else { 2 }, convert: feed.format == hal::Format::R16_UNORM && d.key.format == hal::Format::D32_SFLOAT_S8_UINT, seq: f.write_gen, stencil: None };
+        #[cfg(target_os = "linux")]
+        if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
+        Some((copy, pending.is_some()))
+    }
+
+    /// The copy of the stencil plane into its R8 uint view `feed` before GPU work binds the view
+    /// as storage (`depth_copy_back`'s counterpart): when the depth image was written after the
+    /// view's last stores, or a clear of known value waits for it. The class pass reads the
+    /// stencil through the view it stores to; the copy and whether a clear is to be made first.
+    pub fn stencil_copy_back(&self, feed: &ImageKey) -> Option<(DepthCopy, bool)> {
+        if feed.ty3d || feed.format != hal::Format::R8_UINT || self.stencil_of.is_empty() || !super::tune::depth_views() {
+            return None;
+        }
+        let f = self.map.get(feed).filter(|i| i.gpu_written)?;
+        let dk = self.depth_alias(feed)?;
+        let d = self.map.get(&dk)?;
+        let pending = self.pending_clears.get(&dk);
+        let known = pending.is_some_and(|p| p.1.is_some());
+        if !self.written_last(&dk, feed, feed) && !known {
+            return None;
+        }
+        let copy = DepthCopy { key: dk, dst: f.image, src: d.image, width: feed.width, height: feed.height, layers: dk.layers.min(feed.layers).max(1), texel: 1, convert: false, seq: f.write_gen, stencil: Some(feed.base) };
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[copy.src, copy.dst]) { return None; }
         Some((copy, pending.is_some()))
@@ -17056,7 +17100,9 @@ impl Images {
     pub fn depth_copied_back(&mut self, c: &DepthCopy, feed: &ImageKey) {
         #[cfg(target_os = "linux")]
         if reserved_image_handles(&[c.src, c.dst]) { return; }
-        if let Some(i) = self.map.get_mut(&c.key) {
+        if c.stencil.is_none()
+            && let Some(i) = self.map.get_mut(&c.key)
+        {
             i.block_gen = i.block_gen.max(c.seq);
         }
         // The copied color feed is written outside its storage-bind generation.
@@ -22404,7 +22450,7 @@ impl Images {
         if place.is_none() {
             self.fill_empty(&key)?;
         }
-        if mark_storage && self.newer_depth(&key).is_some() {
+        if mark_storage && (self.newer_depth(&key).is_some() || self.newer_stencil(&key).is_some()) {
             // (Reads are of this view again, until the depth image takes these writes.)
             depth_side_changed(key.base);
         }
@@ -22993,6 +23039,59 @@ mod dry_lookup_tests {
         assert_eq!(im.lookup(&read, true), Some((color, "alias")));
         // An image of the very format read gives way only to a depth image drawn after it.
         assert!(!depth_written_last(Some(5), Some(5), true) && depth_written_last(Some(6), Some(5), true) && !depth_written_last(None, Some(5), false));
+    }
+
+    /// A stencil plane's R8 uint view a dispatch stores to (a deferred renderer's class pass):
+    /// reads take the depth image's stencil while the depth image was written after the view's
+    /// last stores, the view itself after them; a store binding first takes the stencil into the
+    /// view (`stencil_copy_back`: STENCIL aspect, 1-byte texels), not when the view is newer. Before,
+    /// every read of the stored view was 'exact': the lighting never saw the drawn stencil.
+    #[test]
+    fn a_stored_stencil_view_reads_the_newer_side() {
+        const DEPTH: u64 = 0x5_0028_7000;
+        const PLANE: u64 = 0x5_0048_5000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let mut add = |key: ImageKey, raw: u64| {
+            let used = UseStamp::new(1);
+            im.map.insert(key, Image { image: <hal::Image as hal::AsRaw>::from_raw(raw), key, views: HashMap::default(), gpu_written: true,
+                source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1,
+                write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None,
+                mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, mem: super::super::slab::Mem::test_empty(), bytes: 0, used });
+            im.by_base.entry(key.base).or_default().push(key);
+            im.gpu_bases.insert(key.base);
+            used
+        };
+        let depth = ImageKey { base: DEPTH, format: hal::Format::D32_SFLOAT_S8_UINT, width: 64, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+        let view = ImageKey { base: PLANE, format: hal::Format::R8_UINT, ..depth };
+        let depth_drawn = add(depth, 1);
+        let view_stored = add(view, 2);
+        im.stencil_of.insert(PLANE, depth);
+        // Neither written: the view (a plain texture's rule), nothing copied into it.
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        assert!(im.stencil_copy_back(&view).is_none());
+        // The G-buffer draws write the stencil: reads take it; a store binding copies it out first.
+        depth_drawn.stamp_drawn(10);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        assert_eq!(im.lookup(&view, true), Some((view, "exact")));
+        let (back, clear) = im.stencil_copy_back(&view).expect("the stencil copied into the view");
+        assert_eq!((back.key, back.stencil, back.texel, back.convert, clear), (depth, Some(PLANE), 1, false, false));
+        assert_eq!((back.src, back.dst), (<hal::Image as hal::AsRaw>::from_raw(1), <hal::Image as hal::AsRaw>::from_raw(2)));
+        // The stencil's copy leaves the depth plane's generation (`block_gen`) alone.
+        im.depth_copied_back(&back, &view);
+        assert_eq!(im.map[&depth].block_gen, 0);
+        // The class pass stores in the same frame: the view is the newer side.
+        view_stored.stamp_drawn(10);
+        assert_eq!(im.lookup(&view, false), Some((view, "exact")));
+        assert!(im.stencil_copy_back(&view).is_none());
+        // Drawn again in a later frame: the stencil once more.
+        depth_drawn.stamp_drawn(11);
+        assert_eq!(im.lookup(&view, false), Some((depth, "stencil of")));
+        // A view of another size, or not R8 uint, is not the stencil's.
+        let other = ImageKey { width: 32, ..view };
+        add(other, 3);
+        assert!(im.newer_stencil(&other).is_none() && im.stencil_copy_back(&other).is_none());
+        assert!(im.stencil_copy_back(&ImageKey { format: hal::Format::R8_UNORM, ..view }).is_none());
     }
 
     #[test]
