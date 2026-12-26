@@ -41,7 +41,7 @@ use objc2_metal::{
     MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer, MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder, MTL4RenderPassDescriptor,
     MTL4VisibilityOptions, MTLBuffer, MTLClearColor, MTLCompileOptions, MTLDevice, MTLDrawable, MTLEvent, MTLLanguageVersion, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
     MTLRegion, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLRenderStages, MTLResidencySet, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLSharedEvent, MTLStages, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLStages, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -240,7 +240,7 @@ fn args(sw: u32, sh: u32, w: u32, h: u32, srgb: bool) -> Args {
 /// Records, in `cb`, `src` scaled into `dst` at `rect` (x, y, w, h) with black around it, after
 /// all work earlier on the queue. `args_at`: 32 bytes of shared memory for the arguments, `table`
 /// the argument table to bind them with.
-fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn MTL4ArgumentTable>, args_at: (&ProtocolObject<dyn MTLBuffer>, usize), src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<dyn MTLTexture>, rect: (u32, u32, u32, u32), overlays: &[(&ProtocolObject<dyn MTLTexture>, (u32, u32, u32, u32))]) -> Result<(), String> {
+fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn MTL4ArgumentTable>, args_at: (&ProtocolObject<dyn MTLBuffer>, usize), src: &ProtocolObject<dyn MTLTexture>, srgb: bool, dst: &ProtocolObject<dyn MTLTexture>, rect: (u32, u32, u32, u32), overlays: &[(&ProtocolObject<dyn MTLTexture>, (u32, u32, u32, u32), Vec<(u32, u32, u32, u32)>)]) -> Result<(), String> {
     let p = pipeline(dst.pixelFormat())?;
     let a = args(src.width() as u32, src.height() as u32, rect.2, rect.3, srgb);
     unsafe { args_at.0.contents().as_ptr().cast::<u8>().add(args_at.1).cast::<Args>().write_unaligned(a) };
@@ -266,7 +266,7 @@ fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn
     // The overlays (`crate::overlay`) over it at 1:1, each with arguments of its own after the
     // frame's (32 bytes apiece in the slot's 256); the table's bindings are taken at each draw.
     let one = Args { footprint: [1.0, 1.0], taps: [1, 1], srgb: 0, sharpen: 0.0, pad: [0; 2] };
-    for (k, (tex, (x, y, w, h))) in overlays.iter().enumerate().take(OVERLAY_MAX) {
+    for (k, (tex, (x, y, w, h), spans)) in overlays.iter().enumerate().take(OVERLAY_MAX) {
         let at = args_at.1 + 32 * (k + 1);
         unsafe {
             args_at.0.contents().as_ptr().cast::<u8>().add(at).cast::<Args>().write_unaligned(one);
@@ -274,7 +274,11 @@ fn encode(cb: &ProtocolObject<dyn MTL4CommandBuffer>, table: &ProtocolObject<dyn
             table.setAddress_atIndex(args_at.0.gpuAddress() + at as u64, 1);
         }
         e.setViewport(MTLViewport { originX: *x as f64, originY: *y as f64, width: *w as f64, height: *h as f64, znear: 0.0, zfar: 1.0 });
-        unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        // (A layer with round corners: drawn clipped to each of its spans, `overlay::spans`.)
+        for &(sx, sy, sw, sh) in spans {
+            e.setScissorRect(MTLScissorRect { x: (x + sx) as usize, y: (y + sy) as usize, width: sw as usize, height: sh as usize });
+            unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        }
     }
     e.endEncoding();
     Ok(())
@@ -557,9 +561,9 @@ impl Presenter {
         if added {
             super::backend::commit_residency();
         }
-        let draws: Vec<(&ProtocolObject<dyn MTLTexture>, (u32, u32, u32, u32))> = layers
+        let draws: Vec<(&ProtocolObject<dyn MTLTexture>, (u32, u32, u32, u32), Vec<(u32, u32, u32, u32)>)> = layers
             .iter()
-            .filter_map(|l| self.overlays.get(l.name).filter(|(k, _)| *k == l.key).map(|(_, t)| (&**t, (l.x, l.y, l.w, l.h))))
+            .filter_map(|l| self.overlays.get(l.name).filter(|(k, _)| *k == l.key).map(|(_, t)| (&**t, (l.x, l.y, l.w, l.h), l.spans())))
             .collect();
         let r = encode(&s.cb, &self.table, (&self.args, i * 256), src, srgb, &target, rect, &draws);
         drop(draws);

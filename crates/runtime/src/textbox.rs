@@ -59,10 +59,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    r as u32 | (g as u32) << 8 | (b as u32) << 16
-}
-
 /// The box's height in design units: the field and one hint line, or with `keys` rows of keys
 /// and two hint lines.
 fn design_height(keys: usize) -> f32 {
@@ -106,6 +102,9 @@ pub fn size_for(frame_h: u32, c: &Content) -> (u32, u32) {
 /// The box as top-down BGRA pixels (alpha 255) for a frame `frame_h` pixels high.
 #[cfg(windows)]
 pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
+    use dsconfig::theme::*;
+    // (A colour of the look as GDI's COLORREF.)
+    let tc = |c: Rgb| c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16;
     let s = (frame_h as f32 / 1080.0).max(0.5);
     let px = |v: f32| (v * s).round() as i32;
     let (w, h) = size_for(frame_h, c);
@@ -144,9 +143,7 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
         };
         let (wi, hi) = (w as i32, h as i32);
         // The panel: near black, a bronze frame and a darker line inside it (the game's menus).
-        fill(RECT { left: 0, top: 0, right: wi, bottom: hi }, rgb(11, 11, 13));
-        frame(RECT { left: 0, top: 0, right: wi, bottom: hi }, rgb(150, 134, 104), px(2.0));
-        frame(RECT { left: px(5.0), top: px(5.0), right: wi - px(5.0), bottom: hi - px(5.0) }, rgb(58, 53, 44), 1);
+        fill(RECT { left: 0, top: 0, right: wi, bottom: hi }, tc(BACK));
         let font = |height: f32, face: &str| {
             let name = wide(face);
             CreateFontW(-px(height), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as _, OUT_TT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (VARIABLE_PITCH as u32 | FF_ROMAN as u32) as _, name.as_ptr())
@@ -167,7 +164,7 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
             SelectObject(dc, old);
         };
         let single = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        draw(&c.title, title_font, rgb(226, 216, 194), RECT { left: px(24.0), top: px(14.0), right: wi - px(24.0), bottom: px(60.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
+        draw(&c.title, title_font, tc(TEXT), RECT { left: px(24.0), top: px(14.0), right: wi - px(24.0), bottom: px(60.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
         if let Some(l) = &c.list {
             // The rows: the selected one bronze with dark ink, the others dark with a thin edge;
             // a heading and a line under it each.
@@ -177,9 +174,9 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                 let rect = RECT { left: px(40.0), top, right: wi - px(40.0), bottom: top + px(LIST_ROW_H) };
                 let selected = i == l.selected;
                 let (back, edge, ink, sub) = if selected {
-                    (rgb(150, 134, 104), rgb(236, 226, 200), rgb(12, 11, 10), rgb(40, 36, 30))
+                    (tc(ACCENT), tc(INK), tc(INK), tc(INK))
                 } else {
-                    (rgb(24, 23, 26), rgb(66, 61, 52), rgb(226, 216, 194), rgb(150, 144, 132))
+                    (tc(ROW), tc(LINE), tc(TEXT), tc(HINT))
                 };
                 fill(rect, back);
                 frame(rect, edge, if selected { px(2.0) } else { 1 });
@@ -197,27 +194,27 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
             let pos_top = px(LIST_TOP + l.rows.len().max(1) as f32 * LIST_PITCH);
             let pos_r = RECT { left: px(40.0), top: pos_top, right: wi - px(40.0), bottom: pos_top + px(LIST_POS) };
             let marks = format!("{}{}", if l.above { "\u{25B2} " } else { "" }, if l.below { "\u{25BC}" } else { "" });
-            draw(&marks, hint_font, rgb(168, 160, 146), pos_r, single | DT_LEFT);
-            draw(&l.position, hint_font, rgb(168, 160, 146), pos_r, single | DT_RIGHT);
+            draw(&marks, hint_font, tc(HINT), pos_r, single | DT_LEFT);
+            draw(&l.position, hint_font, tc(HINT), pos_r, single | DT_RIGHT);
             let hint_top = pos_top + px(LIST_POS);
             for (i, line) in c.hint.lines().take(2).enumerate() {
                 let top = hint_top + px(i as f32 * HINT_LINE);
-                draw(line, hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
+                draw(line, hint_font, tc(HINT), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
             }
             DeleteObject(line_font as _);
         } else {
             // The field.
             let field = RECT { left: px(40.0), top: px(70.0), right: wi - px(40.0), bottom: px(128.0) };
-            fill(field, rgb(4, 4, 5));
-            frame(field, rgb(96, 88, 72), 1);
+            fill(field, tc(FIELD));
+            frame(field, tc(EDGE), 1);
             let count = format!("{} / {}", c.text.encode_utf16().count(), c.max_len);
             let count_r = RECT { left: field.right - px(110.0), top: field.top, right: field.right - px(14.0), bottom: field.bottom };
-            draw(&count, hint_font, rgb(118, 112, 100), count_r, single | DT_RIGHT);
+            draw(&count, hint_font, tc(HINT), count_r, single | DT_RIGHT);
             let text_r = RECT { left: field.left + px(16.0), top: field.top, right: count_r.left - px(8.0), bottom: field.bottom };
             if c.text.is_empty() {
-                draw(&c.placeholder, text_font, rgb(110, 104, 94), text_r, single | DT_LEFT | DT_END_ELLIPSIS);
+                draw(&c.placeholder, text_font, tc(HINT), text_r, single | DT_LEFT | DT_END_ELLIPSIS);
             } else {
-                draw(&c.text, text_font, rgb(250, 248, 244), text_r, single | DT_LEFT | DT_END_ELLIPSIS);
+                draw(&c.text, text_font, tc(INK), text_r, single | DT_LEFT | DT_END_ELLIPSIS);
             }
             if c.caret {
                 // After the text (its width as drawn in the text font).
@@ -229,7 +226,7 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                 }
                 SelectObject(dc, old);
                 let x = (text_r.left + sz.cx + px(2.0)).min(text_r.right);
-                fill(RECT { left: x, top: field.top + px(12.0), right: x + px(2.0).max(1), bottom: field.bottom - px(12.0) }, rgb(236, 226, 200));
+                fill(RECT { left: x, top: field.top + px(12.0), right: x + px(2.0).max(1), bottom: field.bottom - px(12.0) }, tc(INK));
             }
             if let Some(k) = &c.keys {
                 // Ten columns across the field's width; a key spans its columns less a gap.
@@ -244,11 +241,11 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                         let rect = RECT { left, top, right, bottom: top + px(KEY_H) };
                         let selected = k.selected == (r, i);
                         let (back, edge, ink) = if selected {
-                            (rgb(150, 134, 104), rgb(236, 226, 200), rgb(12, 11, 10))
+                            (tc(ACCENT), tc(INK), tc(INK))
                         } else if *on {
-                            (rgb(48, 43, 35), rgb(150, 134, 104), rgb(236, 206, 140))
+                            (tc(BUTTON), tc(ACCENT), tc(INK))
                         } else {
-                            (rgb(24, 23, 26), rgb(66, 61, 52), rgb(226, 216, 194))
+                            (tc(ROW), tc(LINE), tc(TEXT))
                         };
                         fill(rect, back);
                         frame(rect, edge, if selected { px(2.0) } else { 1 });
@@ -258,10 +255,10 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                 let hint_top = px(KEYS_TOP + k.rows.len() as f32 * ROW_PITCH + 12.0);
                 for (i, line) in c.hint.lines().take(2).enumerate() {
                     let top = hint_top + px(i as f32 * HINT_LINE);
-                    draw(line, hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
+                    draw(line, hint_font, tc(HINT), RECT { left: px(24.0), top, right: wi - px(24.0), bottom: top + px(HINT_LINE) }, single | DT_CENTER | DT_END_ELLIPSIS);
                 }
             } else {
-                draw(&c.hint, hint_font, rgb(168, 160, 146), RECT { left: px(24.0), top: px(140.0), right: wi - px(24.0), bottom: hi - px(12.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
+                draw(&c.hint, hint_font, tc(HINT), RECT { left: px(24.0), top: px(140.0), right: wi - px(24.0), bottom: hi - px(12.0) }, single | DT_CENTER | DT_END_ELLIPSIS);
             }
         }
         GdiFlush();
@@ -304,23 +301,24 @@ pub fn to_pq(bgra: &mut [u8], nits: f32) {
 
 #[cfg(unix)]
 pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
+    use dsconfig::theme::*;
     let rows = c.keys.as_ref().map_or(0, |k| k.rows.len());
     let (w,h) = size_for(frame_h, c);
     let scale = (frame_h as f32 / 1080.0).max(0.5);
-    let mut canvas = crate::platform::text::Canvas { pixels: [20,17,18,255].repeat((w*h) as usize), w:w as usize, h:h as usize, scale };
-    canvas.fill((0.0,0.0,820.0,h as f32 / scale), [18,17,20]);
-    canvas.fill((0.0,0.0,820.0,2.0), [150,134,104]);
-    canvas.text(&c.title, (30.0,20.0,760.0,32.0), [236,226,200]);
+    let mut canvas = crate::platform::text::Canvas { pixels: [BACK[2],BACK[1],BACK[0],255].repeat((w*h) as usize), w:w as usize, h:h as usize, scale };
+    canvas.fill((0.0,0.0,820.0,h as f32 / scale), BACK);
+    canvas.fill((0.0,0.0,820.0,2.0), ACCENT);
+    canvas.text(&c.title, (30.0,20.0,760.0,32.0), INK);
     if let Some(list) = &c.list {
         for (i, (head, note, detail)) in list.rows.iter().enumerate() {
             let top = LIST_TOP + i as f32 * LIST_PITCH;
             let selected = i == list.selected;
             let (back, ink, sub) = if selected {
-                ([150,134,104], [12,11,10], [40,36,30])
+                (ACCENT, INK, INK)
             } else {
-                ([24,23,26], [226,216,194], [150,144,132])
+                (ROW, TEXT, HINT)
             };
-            canvas.fill((40.0, top, 740.0, LIST_ROW_H), back);
+            canvas.fill_round((40.0, top, 740.0, LIST_ROW_H), RADIUS, back);
             let head_w = if note.is_empty() { 708.0 } else { 508.0 };
             canvas.text(head, (56.0, top+4.0, head_w, 32.0), ink);
             canvas.text(note, (574.0, top+8.0, 190.0, 21.0), sub);
@@ -328,20 +326,20 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
         }
         let top = LIST_TOP + list.rows.len().max(1) as f32 * LIST_PITCH;
         let marks = format!("{}{}", if list.above { "▲ " } else { "" }, if list.below { "▼" } else { "" });
-        canvas.text(&marks, (40.0, top, 100.0, LIST_POS), [168,160,146]);
-        canvas.text(&list.position, (660.0, top, 120.0, LIST_POS), [168,160,146]);
+        canvas.text(&marks, (40.0, top, 100.0, LIST_POS), HINT);
+        canvas.text(&list.position, (660.0, top, 120.0, LIST_POS), HINT);
         for (i,line) in c.hint.lines().take(2).enumerate() {
-            canvas.text(line, (24.0,top+LIST_POS+i as f32*HINT_LINE,772.0,24.0), [168,160,146]);
+            canvas.text(line, (24.0,top+LIST_POS+i as f32*HINT_LINE,772.0,24.0), HINT);
         }
         return (canvas.pixels,w,h);
     }
-    canvas.fill((40.0,76.0,740.0,52.0), [4,4,5]);
+    canvas.fill_round((40.0,76.0,740.0,52.0), RADIUS, FIELD);
     let text = if c.text.is_empty() { &c.placeholder } else { &c.text };
-    canvas.text(text, (56.0,86.0,590.0,30.0), [250,248,244]);
-    canvas.text(&format!("{} / {}", c.text.encode_utf16().count(), c.max_len), (660.0,89.0,100.0,22.0), [168,160,146]);
+    canvas.text(text, (56.0,86.0,590.0,30.0), INK);
+    canvas.text(&format!("{} / {}", c.text.encode_utf16().count(), c.max_len), (660.0,89.0,100.0,22.0), HINT);
     if c.caret {
         let width = (crate::platform::text::width(&c.text,30.0*scale)/scale).min(590.0);
-        canvas.fill((351.0+width/2.0+3.0,88.0,2.0,28.0), [236,226,200]);
+        canvas.fill((351.0+width/2.0+3.0,88.0,2.0,28.0), INK);
     }
     if let Some(k) = &c.keys {
         for (r,row) in k.rows.iter().enumerate() {
@@ -350,13 +348,13 @@ pub fn render(c: &Content, frame_h: u32) -> (Vec<u8>, u32, u32) {
                 let rect = (43.0+col as f32*74.0, KEYS_TOP+r as f32*ROW_PITCH, *width as f32*74.0-6.0, KEY_H);
                 col += *width as u32;
                 let selected = k.selected == (r,i);
-                canvas.fill(rect, if selected { [150,134,104] } else if *on { [48,43,35] } else { [24,23,26] });
-                canvas.text(label, (rect.0+3.0,rect.1+10.0,rect.2-6.0,28.0), if selected { [12,11,10] } else { [226,216,194] });
+                canvas.fill_round(rect, RADIUS * 0.6, if selected { ACCENT } else if *on { BUTTON } else { ROW });
+                canvas.text(label, (rect.0+3.0,rect.1+10.0,rect.2-6.0,28.0), if selected { INK } else { TEXT });
             }
         }
     }
     let top = if rows == 0 { 146.0 } else { KEYS_TOP+rows as f32*ROW_PITCH+12.0 };
-    for (i,line) in c.hint.lines().take(2).enumerate() { canvas.text(line,(24.0,top+i as f32*HINT_LINE,772.0,24.0),[168,160,146]); }
+    for (i,line) in c.hint.lines().take(2).enumerate() { canvas.text(line,(24.0,top+i as f32*HINT_LINE,772.0,24.0),HINT); }
     (canvas.pixels,w,h)
 }
 

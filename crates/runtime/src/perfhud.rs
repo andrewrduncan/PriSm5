@@ -377,20 +377,20 @@ fn render(lines: &[Line], frame_h: u32) -> (Vec<u8>, u32, u32) {
             return (out, w, h);
         }
         let old_bmp = SelectObject(dc, bmp as _);
-        // A near-black panel with a thin edge (the game's menus' colours).
-        let back = CreateSolidBrush(rgb(11, 11, 13));
+        // A card in the look's colours (`dsconfig::theme`; its corners rounded where it is
+        // placed, `overlay`).
+        use dsconfig::theme::{BACK, HINT, TEXT};
+        let c = |c: [u8; 3]| rgb(c[0], c[1], c[2]);
+        let back = CreateSolidBrush(c(BACK));
         FillRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, back);
         DeleteObject(back as _);
-        let edge = CreateSolidBrush(rgb(58, 53, 44));
-        FrameRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, edge);
-        DeleteObject(edge as _);
         SetBkMode(dc, TRANSPARENT as _);
         for (i, line) in lines.iter().enumerate() {
             let mut x = pad;
             let y = pad - px(2.0) + i as i32 * pitch;
             for (text, value) in line {
                 let t: Vec<u16> = text.encode_utf16().collect();
-                SetTextColor(dc, if *value { rgb(240, 232, 212) } else { rgb(150, 144, 132) });
+                SetTextColor(dc, if *value { c(TEXT) } else { c(HINT) });
                 if !t.is_empty() {
                     TextOutW(dc, x, y, t.as_ptr(), t.len() as i32);
                 }

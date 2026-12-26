@@ -43,7 +43,9 @@ impl Registry {
     fn canonical(lib: &str) -> &str {
         match lib {
             "libScePosix" | "libkernel_unity" | "libkernel_cpumode_platform" | "libkernel_pre250mmap"
-            | "libkernel_ps2emu" | "libkernel_exception" | "libSceCoredump" | "libkernel_sysc_se" | "libkernel_module_info" => "libkernel",
+            | "libkernel_ps2emu" | "libkernel_exception" | "libSceCoredump" | "libkernel_sysc_se" | "libkernel_module_info"
+            // (Titles ask it for sceKernelGetOperationMode.)
+            | "libkernel_low_energy_mode" => "libkernel",
             "libSceSaveData_native" => "libSceSaveData",
             "libSceSaveDataDialog.native" => "libSceSaveDataDialog",
             "libSceMsgDialog.native" => "libSceMsgDialog",
@@ -265,3 +267,14 @@ pub fn unresolved_stub_code(index: u64) -> [u8; 24] {
     c
 }
 
+
+#[cfg(test)]
+mod kernel_aliases {
+    /// libkernel_low_energy_mode is libkernel's: a title that asks it for a function gets the kernel's.
+    #[test]
+    fn the_low_energy_mode_library_is_the_kernel_s() {
+        crate::hle::kernel::time::init();
+        let nid = sce_elf::nid::nid_for_name("sceKernelGetOperationMode");
+        assert!(super::registry().lookup("libkernel_low_energy_mode", &nid).is_some());
+    }
+}

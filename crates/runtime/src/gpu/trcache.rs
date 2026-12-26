@@ -445,6 +445,8 @@ pub fn set_dir(base: PathBuf) {
         return;
     }
     mark_used(&dir);
+    // (Hole bits of earlier starts: kept per translator version, beside its translations.)
+    super::holes::open_store(&dir);
     preload(&dir);
     let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
         let (kept, removed) = prune_others(&base, &dir, OTHER_STORES_BYTES);

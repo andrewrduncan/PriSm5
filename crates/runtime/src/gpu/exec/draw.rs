@@ -2303,6 +2303,14 @@ static ASYNC_GFX: parking_lot::Mutex<Option<AsyncGfx>> = parking_lot::Mutex::new
 pub fn async_gfx_idle() -> bool {
     ASYNC_GFX.lock().as_ref().is_none_or(|s| s.pending.is_empty() && s.jobs.is_empty() && s.ahead.is_empty())
 }
+/// The background graphics workers' work for the shader progress (`crate::shaderprog`):
+/// (pipelines pending, pipelines made or failed, draws left out meanwhile).
+pub fn async_gfx_work() -> (usize, u64, u64) {
+    let pending = ASYNC_GFX.lock().as_ref().map_or(0, |s| s.pending.len().max(s.jobs.len() + s.ahead.len()));
+    let s = |i: usize| ASYNC_GFX_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    (pending, s(3) + s(7), s(0))
+}
+
 /// Whether a key's stored pipeline passed the inline budget and is still being made (its draws
 /// left out, not waiting for it again, `inline_make`).
 fn inline_late(hkey: u64) -> bool {

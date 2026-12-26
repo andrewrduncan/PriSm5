@@ -35,6 +35,8 @@ pub fn flip_events(count: u64) {
 /// Equeues registered for vblank events (sceVideoOutAddVblankEvent): equeue handles.
 static VBLANK_QUEUES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 const VIDEO_OUT_EVENT_VBLANK: u64 = 1;
+/// (No title has shown the console's number for it; the event is never sent.)
+const VIDEO_OUT_EVENT_OUTPUT_MODE: u64 = 8;
 
 /// At each vblank of the port: every registered queue gets a vblank event (data = the vblank
 /// count). Titles pace their frame loop with it.
@@ -60,6 +62,13 @@ sysv! {
         q.add(VIDEO_OUT_EVENT_VBLANK, EVFILT_VIDEO_OUT, crate::hle::kernel::equeue::EV_CLEAR, udata);
         let mut g = VBLANK_QUEUES.lock();
         if !g.contains(&eq) { g.push(eq); }
+        0
+    }
+    /// The console sends an event at each change of the output mode. Here the mode stays as it is: the
+    /// event is taken, 0, and never comes.
+    fn sceVideoOutAddOutputModeEvent(eq: u64, _handle: i32, udata: u64) -> i32 {
+        let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) else { return 0x8029_0001u32 as i32 };
+        q.add(VIDEO_OUT_EVENT_OUTPUT_MODE, EVFILT_VIDEO_OUT, crate::hle::kernel::equeue::EV_CLEAR, udata);
         0
     }
     fn sceVideoOutDeleteVblankEvent(eq: u64, _handle: i32) -> i32 {
@@ -95,13 +104,8 @@ sysv! {
         g.push((eq, udata));
         0
     }
-    /// (RE Requiem.) Registers equeue `eq` for output-mode changes (resolution, HDR, refresh):
-    /// the output mode never changes here, so the event never fires and nothing is queued.
-    fn sceVideoOutAddOutputModeEvent(eq: u64, _handle: i32, _udata: u64) -> i32 {
-        if crate::hle::kernel::equeue::from_handle(eq as _).is_none() { return 0x8029_0001u32 as i32 }
-        0
-    }
-    fn sceVideoOutDeleteOutputModeEvent(_eq: u64, _handle: i32) -> i32 {
+    fn sceVideoOutDeleteOutputModeEvent(eq: u64, _handle: i32) -> i32 {
+        if let Some(q) = crate::hle::kernel::equeue::from_handle(eq as _) { q.remove(VIDEO_OUT_EVENT_OUTPUT_MODE, EVFILT_VIDEO_OUT); }
         0
     }
     /// Share Play's connection: none (status and mode 0; the names after them are not written).
@@ -365,6 +369,100 @@ fixed! {
     sceVoiceSetThreadsParams => 0,
 }
 
+/// SCE_KERNEL_ERROR_ENODEV: no such device.
+const NO_DEVICE: i32 = 0x8002_0013u32 as i32;
+
+sysv! {
+    /// libSceHmd2 (the VR headset library) export c812oYs7Vsc, name not known: called first, with a
+    /// zeroed 16-byte block, right after the title loads the headset's system module.
+    /// A non-zero result takes the title's no-headset path (flat-screen setup); the
+    /// block is read only on success. No headset is attached: "no such device", logged once.
+    fn hmd2_first_call(param: *mut u8) -> i32 {
+        stub_log("libSceHmd2 c812oYs7Vsc (no VR headset attached: no such device)", NO_DEVICE as i64);
+        NO_DEVICE
+    }
+}
+
+sysv! {
+    /// libSceDeviceService (external devices: wheels, headsets) export 84fDxStrG44, name not
+    /// known, nor what the arguments (3, 0) of its one start-up call mean or the console returns; the
+    /// result is not read. Here: 0, no external device is attached and nothing is reported later.
+    fn device_service_84fdx(_a: u64, _b: u64) -> i32 {
+        stub_log("libSceDeviceService 84fDxStrG44 (accepted; no external devices attached)", 0);
+        0
+    }
+}
+
+// Start-up calls for devices, sharing and touch. Their names are not known. What the console returns
+// is known only as far as their caller's code tells it, said at each; the answer here is the one that
+// caller reads as "nothing attached, nothing happened". Each is logged once.
+sysv! {
+    /// libSceDeviceService 9ddRUOV8Q5A(kind): polled every 60 frames; the caller tests bits 0-1 of
+    /// the result for "the attached devices changed" and lists them only then. Nothing changes.
+    fn device_service_changes(_kind: u32) -> u32 {
+        stub_log("libSceDeviceService 9ddRUOV8Q5A (no device changes)", 0);
+        0
+    }
+    /// libSceDeviceService UNMEa+5lrUA(type, _, _, list, max, *count, *other, entry size): lists the
+    /// attached devices of one type; the caller skips on a negative result and reads the list only
+    /// when *count > 0. No external devices: success, both counts 0.
+    fn device_service_list(_kind: u32, _a: u64, _b: u64, _list: u64, _max: u32, count: *mut u32, other: *mut u32, _size: u64) -> i32 {
+        stub_log("libSceDeviceService UNMEa+5lrUA (device list: none attached)", 0);
+        for p in [count, other] {
+            if !p.is_null() {
+                unsafe { p.write_unaligned(0) };
+            }
+        }
+        0
+    }
+    /// libSceBluetoothHid tul3-GzejQc: the library's start (after its system module loads); a
+    /// non-zero result abandons the wheel library's set-up. The library is there; no device is paired.
+    fn bt_hid_start(_a: u64, _b: u64, _c: u64) -> i32 {
+        stub_log("libSceBluetoothHid tul3-GzejQc (started; no devices paired)", 0);
+        0
+    }
+    /// libSceBluetoothHid 4Ypfo9RIwfM(callback, 0, param): registers the connection callback, which
+    /// the console calls when a device connects (its own result: 0 for success). Here: 0, and the
+    /// callback is never called, as nothing connects.
+    fn bt_hid_callback(_cb: u64, _a: u64, _param: u64) -> i32 {
+        stub_log("libSceBluetoothHid 4Ypfo9RIwfM (callback registered, never called)", 0);
+        0
+    }
+    /// libSceBluetoothHid 4FUZ+c52d2k(vendor, product): called once per supported device model
+    /// (vendor 0x44f first), 0 for success. Here: 0, and no device ever matches.
+    fn bt_hid_model(_vendor: u32, _product: u32) -> i32 {
+        stub_log("libSceBluetoothHid 4FUZ+c52d2k (device model accepted; none present)", 0);
+        0
+    }
+    /// libSceShare T64o-315wbg(name, a, b, c): a sharing setting, between two of the feature calls;
+    /// the result is not read, the console's not known. Nothing is shared here: 0.
+    fn share_setting(_name: u64, _a: u32, _b: u32, _c: u32) -> i32 {
+        stub_log("libSceShare T64o-315wbg (sharing setting accepted)", 0);
+        0
+    }
+    /// libSceShare crFxyW3HdK0(*state): the sharing state, polled; the caller reads the word only on
+    /// success and acts on bits 2-5. Nothing is being shared or recorded: 0, the word 0.
+    fn share_state(state: *mut u32) -> i32 {
+        stub_log("libSceShare crFxyW3HdK0 (sharing state: idle)", 0);
+        if !state.is_null() {
+            unsafe { state.write_unaligned(0) };
+        }
+        0
+    }
+    /// libSceSystemGesture 1MMK0W-kMgA(handle, recognizer): called after each touch recognizer is
+    /// created; the result is not read, the console's not known. No touch input is mapped here: 0.
+    fn gesture_recognizer_set(_h: i32, _rec: u64) -> i32 {
+        stub_log("libSceSystemGesture 1MMK0W-kMgA (recognizer accepted; no touch input)", 0);
+        0
+    }
+    /// libSceSystemGesture wPJGwI2RM2I(handle): each frame after the primitive touch update; the
+    /// result is not read and the recognizers' event counts (served) stay 0.
+    fn gesture_frame(_h: i32) -> i32 {
+        stub_log("libSceSystemGesture wPJGwI2RM2I (no touch events)", 0);
+        0
+    }
+}
+
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceVideoOut", [sceVideoOutAddFlipEvent, sceVideoOutAddVblankEvent, sceVideoOutDeleteVblankEvent, sceVideoOutDeleteFlipEvent, sceVideoOutGetEventId, sceVideoOutGetEventData, sceVideoOutAddOutputModeEvent, sceVideoOutDeleteOutputModeEvent]);
     reg!(r, "libSceOpenPsId", [sceKernelGetOpenPsId]);
@@ -425,6 +523,17 @@ pub fn register(r: &mut Registry) {
         sceVoiceChatTerminate, sceVoiceChatProcessEvent,
     ]);
     reg!(r, "libSceVoiceQoS", [sceVoiceQoSInit, sceVoiceQoSEnd]);
+    r.func_nid("libSceHmd2", "c812oYs7Vsc", "Hmd2 c812oYs7Vsc", hmd2_first_call as *const () as usize as u64);
+    r.func_nid("libSceDeviceService", "84fDxStrG44", "DeviceService 84fDxStrG44", device_service_84fdx as *const () as usize as u64);
+    r.func_nid("libSceDeviceService", "9ddRUOV8Q5A", "DeviceService 9ddRUOV8Q5A", device_service_changes as *const () as usize as u64);
+    r.func_nid("libSceDeviceService", "UNMEa+5lrUA", "DeviceService UNMEa+5lrUA", device_service_list as *const () as usize as u64);
+    r.func_nid("libSceBluetoothHid", "tul3-GzejQc", "BluetoothHid tul3-GzejQc", bt_hid_start as *const () as usize as u64);
+    r.func_nid("libSceBluetoothHid", "4Ypfo9RIwfM", "BluetoothHid 4Ypfo9RIwfM", bt_hid_callback as *const () as usize as u64);
+    r.func_nid("libSceBluetoothHid", "4FUZ+c52d2k", "BluetoothHid 4FUZ+c52d2k", bt_hid_model as *const () as usize as u64);
+    r.func_nid("libSceShare", "T64o-315wbg", "Share T64o-315wbg", share_setting as *const () as usize as u64);
+    r.func_nid("libSceShare", "crFxyW3HdK0", "Share crFxyW3HdK0", share_state as *const () as usize as u64);
+    r.func_nid("libSceSystemGesture", "1MMK0W-kMgA", "SystemGesture 1MMK0W-kMgA", gesture_recognizer_set as *const () as usize as u64);
+    r.func_nid("libSceSystemGesture", "wPJGwI2RM2I", "SystemGesture wPJGwI2RM2I", gesture_frame as *const () as usize as u64);
     reg!(r, "libScePsml", [
         scePsmlMfsrInit, scePsmlMfsrGetSharedResourcesInitRequirement, scePsmlMfsrCreateSharedResources, scePsmlMfsrReleaseSharedResources,
         scePsmlMfsrGetContextBufferRequirement800M3_2, scePsmlMfsrCreateContext800M3_2, scePsmlMfsrReleaseContext,
@@ -450,15 +559,53 @@ mod tests {
         crate::hle::kernel::sync::register(&mut r);
         crate::hle::kernel::addrsync::register(&mut r);
         for (lib, nid) in [
-            ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"),
+            ("libScePsml", "3WVD91e12ZQ"), ("libSceVoiceChat", "spdS-hedavE"), ("libkernel", "04AjkP0jO9U"), ("libSceVideoOut", "HXzjK9yI30k"), ("libSceVideoOut", "kmSe30JTs+E"),
             ("libSceOpenPsId", "DLORcroUqbc"), ("libSceMsgDialog", "Lr8ovHH9l6A"), ("libScePngDec", "WC216DD3El4"), ("libSceRudp", "rZqWV3eXgOA"),
             ("libSceSsl", "Ab7+DH+gYyM"), ("libSceSsl", "UQ+3Qu7v3cA"), ("libSceSharePlay", "+MCXJlWdi+s"), ("libSceSharePlay", "FzQS6DREDfk"),
             ("libSceShare", "QNop2YAtIDE"), ("libSceErrorDialog", "M2ZF-ClLhgY"), ("libScePlayerInvitationDialog", "rKPTlHwGa4k"),
             ("libSceNpManager", "e-ZuhGEoeC4"), ("libSceNpManager", "P6piso307SE"), ("libSceNpUniversalDataSystem", "lbPlT4+QVcE"),
             ("libSceNetCtl", "0cBgduPRR+M"), ("libSceWebBrowserDialog", "FraP7debcdg"), ("libScePsml_mfsr2", "o+NM86gEwFE"),
             ("libkernel", "Hc4CaR6JBL0"), ("libkernel", "B2n8aDorSH4"), ("libkernel", "PZQhiiLXRFs"), ("libkernel", "q2y-wDIVWZA"),
+            ("libSceHmd2", "c812oYs7Vsc"), ("libSceDeviceService", "84fDxStrG44"),
+            ("libSceDeviceService", "9ddRUOV8Q5A"), ("libSceDeviceService", "UNMEa+5lrUA"), ("libSceBluetoothHid", "tul3-GzejQc"), ("libSceBluetoothHid", "4Ypfo9RIwfM"), ("libSceBluetoothHid", "4FUZ+c52d2k"), ("libSceShare", "T64o-315wbg"), ("libSceShare", "crFxyW3HdK0"), ("libSceSystemGesture", "1MMK0W-kMgA"), ("libSceSystemGesture", "wPJGwI2RM2I"),
         ] {
             assert!(r.lookup(lib, nid).is_some(), "{lib} {nid}");
+        }
+    }
+
+    /// The VR headset's first call reports no device, so a title takes its flat-screen path.
+    #[test]
+    fn hmd2_reports_no_headset() {
+        let mut block = [0u8; 16];
+        assert_eq!(unsafe { super::hmd2_first_call(block.as_mut_ptr()) }, super::NO_DEVICE);
+        assert_eq!(block, [0u8; 16], "nothing is written into the title's block");
+    }
+
+    /// The device service's start-up call is accepted.
+    #[test]
+    fn device_service_start_call_is_accepted() {
+        assert_eq!(unsafe { super::device_service_84fdx(3, 0) }, 0);
+    }
+
+    /// Start-up calls get the answers their callers read as "nothing attached, nothing
+    /// shared, no touch": success, and every count or state word they read written as 0.
+    #[test]
+    fn start_up_calls_report_nothing_attached() {
+        unsafe {
+            assert_eq!(super::device_service_changes(1), 0);
+            let (mut count, mut other) = (7u32, 9u32);
+            assert_eq!(super::device_service_list(0x7001, 0, 0, 0, 1, &mut count, &mut other, 0x70), 0);
+            assert_eq!((count, other), (0, 0));
+            assert_eq!(super::device_service_list(0x7001, 0, 0, 0, 1, std::ptr::null_mut(), std::ptr::null_mut(), 0x70), 0);
+            assert_eq!(super::bt_hid_start(0, 0, 0x14), 0);
+            assert_eq!(super::bt_hid_callback(0, 0, 0), 0);
+            assert_eq!(super::bt_hid_model(0x44f, 0x1000), 0);
+            assert_eq!(super::share_setting(0, 0, 0, 9), 0);
+            let mut state = 0x3cu32;
+            assert_eq!(super::share_state(&mut state), 0);
+            assert_eq!(state, 0, "no sharing bits");
+            assert_eq!(super::gesture_recognizer_set(1, 0), 0);
+            assert_eq!(super::gesture_frame(1), 0);
         }
     }
 }

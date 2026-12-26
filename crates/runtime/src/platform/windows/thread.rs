@@ -110,6 +110,11 @@ pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
 }
 
 /// Whether the guest thread with end flag `done` ended in a panic (not tracked on Windows).
+/// (Guest threads run on host stacks here: `on_guest_stack` knows the calling thread's.)
+pub fn in_guest_stacks(_a: u64, _len: u64) -> bool {
+    false
+}
+
 pub fn guest_thread_panicked(_done: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
     false
 }

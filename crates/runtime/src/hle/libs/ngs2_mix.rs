@@ -9,6 +9,7 @@
 
 use super::ajm::OpusStream;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Waveform type 0x43: Opus, as a chain of {u16 little-endian length, packet} (seen in a title's
 /// music: TOC 0xfc, 20 ms CELT frames; the block's skip is the stream's pre-skip, 312).
@@ -56,11 +57,14 @@ pub struct Port {
     pub input: u32,
     pub volume: f32,
     pub matrix: i32,
+    /// The volume heard at the end of the last grain mixed through it (NaN: none yet): a change
+    /// goes from it to `volume` across the next grain (`Mixer::ramp`).
+    pub heard: f32,
 }
 
 impl Default for Port {
     fn default() -> Port {
-        Port { dest: None, input: 0, volume: 1.0, matrix: -1 }
+        Port { dest: None, input: 0, volume: 1.0, matrix: -1, heard: f32::NAN }
     }
 }
 
@@ -174,7 +178,44 @@ pub struct Voice {
     /// This grain's output, planar; empty when silent.
     pub out: Vec<f32>,
     pub rendered: bool,
+    /// A submixer's UserFx (param 0x20000004): the title's handler for the bus.
+    pub user_fx: Option<UserFx>,
 }
+
+/// A submixer's UserFx as the title set it (param 0x20000004, 40 bytes: header, handler, three
+/// user data words), and whether its next call is the first since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UserFx {
+    pub handler: u64,
+    pub data: [u64; 3],
+    pub first: bool,
+    /// Which setting this is (`USER_FX_SERIAL`): a call's result is taken back only while it stays.
+    pub serial: u64,
+}
+
+/// The UserFx settings made, numbering them.
+pub static USER_FX_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// What the handler is called with (48 bytes): the bus's channels as one pointer each to a
+/// grain of f32 samples, which it may change in place; the user data; flags (1 on its first
+/// call after being set, then 0: as the AnyPS5 reference assumes, not measured on a console);
+/// channels, grain samples and the output rate.
+#[repr(C)]
+#[derive(Debug)]
+pub struct UserFxContext {
+    pub channel_data: *mut *mut f32,
+    pub data: [u64; 3],
+    pub flags: u32,
+    pub num_channels: u32,
+    pub num_grain_samples: u32,
+    pub sample_rate: u32,
+}
+
+/// Calls a UserFx handler with its context; the handler's result.
+pub type UserFxCall = unsafe fn(handler: u64, ctx: *mut UserFxContext) -> i32;
+
+/// UserFx calls: [calls, total ns, the longest ns, calls that returned nonzero].
+pub static USER_FX_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 impl Voice {
     pub fn new(kind: Kind) -> Voice {
@@ -209,12 +250,20 @@ impl Voice {
             waveform_data: 0,
             out: Vec::new(),
             rendered: false,
+            user_fx: None,
         }
     }
 
     /// The state flags the title reads.
     pub fn state_flags(&self) -> u32 {
         if self.play_pending { 1 } else { self.play as u32 }
+    }
+
+    /// Every port's volume heard forgotten (a new sound: its first grain is at the volume set).
+    pub fn forget_heard(&mut self) {
+        for p in self.ports.iter_mut() {
+            p.heard = f32::NAN;
+        }
     }
 
     /// Events: 1 play, 2 stop, 4 and 8 kill, 16 pause, 32 resume. False for another id.
@@ -226,6 +275,8 @@ impl Voice {
             1 => {
                 if matches!(self.play, Play::Empty | Play::Stopped) {
                     self.play = Play::Playing;
+                    // A new sound: its ports' volumes are not ramped in from the last one's.
+                    self.forget_heard();
                 }
                 self.play_pending = true;
                 self.phase = 0.0;
@@ -254,6 +305,7 @@ impl Voice {
 
     /// A sampler's setup: its format; the blocks and the position start over.
     pub fn setup(&mut self, f: Format) {
+        self.forget_heard();
         // The title's numbers unchecked would make the read-ahead giant: 1 Hz..768 kHz, 1..8 channels.
         let f = Format { rate: f.rate.clamp(1, 768_000), channels: f.channels.clamp(1, 8), ..f };
         self.format = f;
@@ -577,6 +629,11 @@ pub struct Mixer {
     /// resampler's kernel not narrowed), and the largest step among them.
     pub pitched_up: u32,
     pub largest_step: f32,
+    /// How UserFx handlers are called (None: they are not: `tune ngs2_user_fx` 0, or a test).
+    pub user_fx: Option<UserFxCall>,
+    /// A port's volume change ramps across the grain from the volume heard last (`tune
+    /// ngs2_ramp`); false: it jumps at the grain's start.
+    pub ramp: bool,
 }
 
 /// A render buffer: {address, size in bytes, waveform type (0x12 i16, 0x18 f32, …), channels}.
@@ -590,14 +647,37 @@ pub struct Buffer {
 
 impl Mixer {
     pub fn new(rate: u32) -> Mixer {
-        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true, pitched_up: 0, largest_step: 0.0 }
+        Mixer { voices: BTreeMap::new(), rate, readable: |_, _| true, pitched_up: 0, largest_step: 0.0, user_fx: None, ramp: true }
     }
 
-    /// One grain: every buffer is zeroed, then every mastering voice writes its buffer.
+    /// One grain: every buffer is zeroed, then every mastering voice writes its buffer. UserFx
+    /// handlers are called here through `user_fx`, with the mixer held: the library's own render
+    /// (`ngs2::sceNgs2SystemRender`) goes through `begin`, `step` and `finish` instead, and calls
+    /// them with NGS2's lock given up.
     ///
     /// # Safety
     /// Every buffer must be writable for its size, every block readable for its size.
     pub unsafe fn render(&mut self, grain: usize, buffers: &[Buffer]) {
+        // SAFETY: the caller's.
+        unsafe {
+            let mut r = self.begin(grain, buffers);
+            while let Step::UserFx(mut due) = self.step(&mut r) {
+                if let Some(call) = self.user_fx {
+                    run_user_fx(call, &mut due, r.rate);
+                }
+                self.user_fx_done(due);
+            }
+            self.finish(&r, buffers);
+        }
+    }
+
+    /// A grain begun: every buffer zeroed, and the order its voices render in (each one's sources
+    /// before it, from every mastering voice; then samplers nobody reads, which still play on so
+    /// that their blocks finish in time).
+    ///
+    /// # Safety
+    /// Every buffer must be writable for its size.
+    pub unsafe fn begin(&mut self, grain: usize, buffers: &[Buffer]) -> Render {
         for b in buffers {
             if b.at != 0 {
                 // SAFETY: the caller's.
@@ -617,23 +697,58 @@ impl Mixer {
                 }
             }
         }
-        let masters: Vec<u64> = self.voices.iter().filter(|(_, v)| v.kind == Kind::Mastering).map(|(&h, _)| h).collect();
-        for m in masters {
-            // SAFETY: the caller's.
-            unsafe { self.render_voice(m, grain, &sends, 0) };
-            let v = &self.voices[&m];
-            if v.play == Play::Playing && !v.out.is_empty() {
-                if let Some(b) = buffers.get(v.output_id as usize) {
-                    // SAFETY: the caller's.
-                    unsafe { write_buffer(b, &v.out, v.channels as usize, grain) };
-                }
+        let mut order = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (&m, _) in self.voices.iter().filter(|(_, v)| v.kind == Kind::Mastering) {
+            sources_first(m, &sends, &mut seen, &mut order, 0);
+        }
+        for (&h, v) in &self.voices {
+            if v.kind == Kind::Sampler && v.play == Play::Playing && !seen.contains(&h) {
+                order.push(h);
             }
         }
-        // Samplers nobody reads still play on (their blocks finish in time).
-        let lone: Vec<u64> = self.voices.iter().filter(|(_, v)| v.kind == Kind::Sampler && !v.rendered && v.play == Play::Playing).map(|(&h, _)| h).collect();
-        for h in lone {
+        Render { order, next: 0, sends, grain, rate: self.rate }
+    }
+
+    /// Renders voices in `r`'s order until one's UserFx is due (its bus mixed, waiting for the
+    /// handler: `user_fx_done` takes it back) or the grain's voices are all rendered. A voice
+    /// gone or added meanwhile is skipped; a source not rendered gives nothing.
+    ///
+    /// # Safety
+    /// Every block must be readable for its size.
+    pub unsafe fn step(&mut self, r: &mut Render) -> Step {
+        while let Some(&h) = r.order.get(r.next) {
+            r.next += 1;
             // SAFETY: the caller's.
-            unsafe { self.render_voice(h, grain, &sends, 0) };
+            if let Some(due) = unsafe { self.render_one(h, r) } {
+                return Step::UserFx(due);
+            }
+        }
+        Step::Done
+    }
+
+    /// A UserFx call's result back: the bus is the voice's grain, if the voice is still there with
+    /// the same UserFx (it may have been released or set again while the handler ran).
+    pub fn user_fx_done(&mut self, due: Due) {
+        let Some(v) = self.voices.get_mut(&due.voice) else { return };
+        if v.user_fx.is_some_and(|f| f.serial == due.fx.serial) && v.kind != Kind::Reverb && due.acc.iter().any(|&x| x != 0.0) {
+            v.out = due.acc;
+        }
+    }
+
+    /// The grain ended: every playing mastering voice into its buffer, the counts of the grain,
+    /// and voices stopped this grain are Empty.
+    ///
+    /// # Safety
+    /// Every buffer must be writable for its size.
+    pub unsafe fn finish(&mut self, r: &Render, buffers: &[Buffer]) {
+        for v in self.voices.values().filter(|v| v.kind == Kind::Mastering) {
+            if v.rendered && v.play == Play::Playing && !v.out.is_empty() {
+                if let Some(b) = buffers.get(v.output_id as usize) {
+                    // SAFETY: the caller's.
+                    unsafe { write_buffer(b, &v.out, v.channels as usize, r.grain) };
+                }
+            }
         }
         (self.pitched_up, self.largest_step) = (0, 0.0);
         for v in self.voices.values().filter(|v| v.kind == Kind::Sampler && v.play == Play::Playing) {
@@ -651,62 +766,166 @@ impl Mixer {
         }
     }
 
-    /// Renders voice `h` (once a grain): its sources first, summed through their ports.
-    unsafe fn render_voice(&mut self, h: u64, grain: usize, sends: &BTreeMap<u64, Vec<(u64, usize)>>, depth: u32) {
-        let Some(v) = self.voices.get_mut(&h) else { return };
-        if v.rendered || depth > 16 {
-            return;
+    /// Renders voice `h` (once a grain) from its sources as they were rendered: a submixer with a
+    /// UserFx that is called (`user_fx` set) gives its mixed bus back to be processed instead.
+    unsafe fn render_one(&mut self, h: u64, r: &Render) -> Option<Due> {
+        let grain = r.grain;
+        let v = self.voices.get_mut(&h)?;
+        if v.rendered {
+            return None;
         }
         v.rendered = true;
         if v.play != Play::Playing {
-            return;
+            return None;
         }
         if v.kind == Kind::Sampler {
             let (rate, readable) = (self.rate, self.readable);
             // SAFETY: the caller's.
             unsafe { v.render_sampler(grain, rate, readable) };
-            return;
+            return None;
         }
         let dc = v.channels.max(1);
         let mut acc = vec![0.0f32; dc as usize * grain];
         let mut any = false;
-        for &(s, k) in sends.get(&h).map(|x| x.as_slice()).unwrap_or(&[]) {
-            // SAFETY: the caller's.
-            unsafe { self.render_voice(s, grain, sends, depth + 1) };
-            let src = &self.voices[&s];
-            if src.out.is_empty() {
+        let mut heard: Vec<(u64, usize, f32)> = Vec::new();
+        for &(s, k) in r.sends.get(&h).map(|x| x.as_slice()).unwrap_or(&[]) {
+            let Some(src) = self.voices.get(&s) else { continue };
+            let port = src.ports[k];
+            if port.dest != Some(h) {
                 continue;
             }
-            let port = src.ports[k];
+            if !src.rendered || src.out.is_empty() {
+                // Silent: a change meanwhile is heard as set when its sound comes.
+                heard.push((s, k, port.volume));
+                continue;
+            }
             if port.input != 0 {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::warn!("ngs2: a patch into input {} of a voice: inputs other than 0 (a custom rack's buffers) are summed as input 0 (logged once)", port.input));
             }
-            if port.volume == 0.0 {
+            // The volume across the grain: from the one heard last to the one set (a jump without
+            // the ramp, or on the port's first grain).
+            let from = if self.ramp && port.heard.is_finite() { port.heard } else { port.volume };
+            heard.push((s, k, port.volume));
+            if port.volume == 0.0 && from == 0.0 {
                 continue;
             }
+            let ramp: Option<Vec<f32>> = (from != port.volume).then(|| (0..grain).map(|n| from + (port.volume - from) * (n + 1) as f32 / grain as f32).collect());
             let sc = (src.out.len() / grain) as u32;
             let m = usize::try_from(port.matrix).ok().and_then(|i| src.matrices.get(i)).filter(|m| !m.is_empty());
             let outs = m.map_or(dc, |m| dc.min((m.len() / sc.max(1) as usize) as u32));
             for d in 0..outs {
                 for c in 0..sc {
-                    let level = port.volume * m.map_or_else(|| default_level(sc, c, dc, d), |m| m[(d * sc + c) as usize]);
+                    let level = m.map_or_else(|| default_level(sc, c, dc, d), |m| m[(d * sc + c) as usize]);
                     if level == 0.0 {
                         continue;
                     }
                     let (o, i) = (d as usize * grain, c as usize * grain);
-                    for n in 0..grain {
-                        acc[o + n] += src.out[i + n] * level;
+                    match &ramp {
+                        Some(vol) => {
+                            for n in 0..grain {
+                                acc[o + n] += src.out[i + n] * level * vol[n];
+                            }
+                        }
+                        None => {
+                            let level = level * port.volume;
+                            for n in 0..grain {
+                                acc[o + n] += src.out[i + n] * level;
+                            }
+                        }
                     }
                     any = true;
                 }
             }
         }
-        let v = self.voices.get_mut(&h).expect("rendered above");
+        for (s, k, vol) in heard {
+            if let Some(src) = self.voices.get_mut(&s) {
+                src.ports[k].heard = vol;
+            }
+        }
+        let user_fx = self.user_fx.is_some();
+        let v = self.voices.get_mut(&h).expect("looked up above");
+        // The title's own processing of the bus, after its inputs are mixed: every grain it plays,
+        // silent ones too (a meter or limiter keeps its time).
+        if user_fx && v.kind == Kind::Submixer {
+            if let Some(f) = v.user_fx.as_mut() {
+                let fx = *f;
+                f.first = false;
+                return Some(Due { voice: h, fx, acc, channels: dc });
+            }
+        }
         // Reverb is dry for now: what goes into it gives nothing out.
         if any && v.kind != Kind::Reverb {
             v.out = acc;
         }
+        None
+    }
+}
+
+/// Voice `h`'s sources (through `sends`), theirs first, then `h`: each once (`seen`), at most 16
+/// deep (a loop of patches renders once, as far as it goes).
+fn sources_first(h: u64, sends: &BTreeMap<u64, Vec<(u64, usize)>>, seen: &mut std::collections::BTreeSet<u64>, order: &mut Vec<u64>, depth: u32) {
+    if depth > 16 || !seen.insert(h) {
+        return;
+    }
+    for &(s, _) in sends.get(&h).map(|x| x.as_slice()).unwrap_or(&[]) {
+        sources_first(s, sends, seen, order, depth + 1);
+    }
+    order.push(h);
+}
+
+/// A grain under way (`Mixer::begin`): the voices in the order they render, the next one, who
+/// sends into whom, the grain's frames and the output rate.
+pub struct Render {
+    order: Vec<u64>,
+    next: usize,
+    sends: BTreeMap<u64, Vec<(u64, usize)>>,
+    pub grain: usize,
+    pub rate: u32,
+}
+
+/// What `Mixer::step` stopped at.
+pub enum Step {
+    Done,
+    UserFx(Due),
+}
+
+/// A submixer's bus waiting for its UserFx handler: the voice, the UserFx as it was taken (its
+/// `first` as of this call), the mixed grain (planar) and its channels.
+pub struct Due {
+    pub voice: u64,
+    pub fx: UserFx,
+    pub acc: Vec<f32>,
+    pub channels: u32,
+}
+
+/// Calls the UserFx handler of `due` on its bus through `call` (the bus changed in place).
+pub unsafe fn run_user_fx(call: UserFxCall, due: &mut Due, rate: u32) {
+    let grain = due.acc.len() / due.channels.max(1) as usize;
+    let mut chans: Vec<*mut f32> = due.acc.chunks_exact_mut(grain.max(1)).map(|c| c.as_mut_ptr()).collect();
+    let fx = due.fx;
+    let mut ctx = UserFxContext {
+        channel_data: chans.as_mut_ptr(),
+        data: fx.data,
+        flags: u32::from(fx.first),
+        num_channels: due.channels,
+        num_grain_samples: grain as u32,
+        sample_rate: rate,
+    };
+    let t = std::time::Instant::now();
+    // SAFETY: the caller's; the context and the channels live until the call returns.
+    let r = unsafe { call(fx.handler, &mut ctx) };
+    let ns = t.elapsed().as_nanos() as u64;
+    USER_FX_STATS[0].fetch_add(1, Ordering::Relaxed);
+    USER_FX_STATS[1].fetch_add(ns, Ordering::Relaxed);
+    if USER_FX_STATS[2].fetch_max(ns, Ordering::Relaxed) < ns && ns > 2_000_000 {
+        crate::warn!("ngs2: UserFx handler {:#x} took {:.3} ms on one grain (the longest so far)", fx.handler, ns as f64 / 1e6);
+    }
+    if r != 0 && USER_FX_STATS[3].fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::warn!("ngs2: UserFx handler {:#x} returned {r:#x}: its grain kept as it left it", fx.handler);
+    }
+    for c in due.acc.iter_mut() {
+        *c = finite(*c);
     }
 }
 
@@ -779,6 +998,55 @@ mod tests {
         assert_eq!(m.voices[&1].decoded_samples, 8);
     }
 
+    /// A submixer's UserFx is called once a grain after its inputs mix, with its channels, user
+    /// data, grain and rate, flags 1 only on its first call; what it writes into the bus goes on
+    /// (here it halves the sound), and it is called on silent grains too.
+    #[test]
+    fn a_submixers_user_fx_processes_the_bus_every_grain() {
+        use std::sync::Mutex;
+        static SEEN: Mutex<Vec<(u64, [u64; 3], u32, u32, u32, u32)>> = Mutex::new(Vec::new());
+        unsafe fn halve(handler: u64, ctx: *mut UserFxContext) -> i32 {
+            let c = unsafe { &mut *ctx };
+            SEEN.lock().unwrap().push((handler, c.data, c.flags, c.num_channels, c.num_grain_samples, c.sample_rate));
+            for ch in 0..c.num_channels as usize {
+                let p = unsafe { *c.channel_data.add(ch) };
+                for n in 0..c.num_grain_samples as usize {
+                    unsafe { *p.add(n) *= 0.5 };
+                }
+            }
+            0
+        }
+        let pcm: Vec<i16> = (0..8).map(|k| (k * 1000) as i16).collect();
+        let mut m = Mixer::new(48_000);
+        m.user_fx = Some(halve);
+        let mut s = Voice::new(Kind::Sampler);
+        s.setup(Format { ty: 0x12, channels: 2, rate: 48_000, config: 0 });
+        s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 16, repeats: 0, skip: 0, samples: 4, user: 0 }]);
+        s.ports[0].dest = Some(2);
+        let mut sub = Voice::new(Kind::Submixer);
+        sub.ports[0].dest = Some(3);
+        sub.user_fx = Some(UserFx { handler: 0x8001_939b0, data: [0x8010_8753e00, 0, 0], first: true, serial: 1 });
+        let mut ma = Voice::new(Kind::Mastering);
+        ma.channels = 2;
+        for v in [&mut s, &mut sub, &mut ma] {
+            assert!(v.event(1));
+        }
+        m.voices.insert(1, s);
+        m.voices.insert(2, sub);
+        m.voices.insert(3, ma);
+        let mut out = [9.0f32; 2 * 4];
+        let b = [Buffer { at: out.as_mut_ptr() as usize, size: 32, ty: 0x18, channels: 2 }];
+        unsafe { m.render(4, &b) };
+        let want: Vec<f32> = pcm.iter().map(|&x| x as f32 / 32768.0 * 0.5).collect();
+        assert_eq!(out.to_vec(), want, "the bus halved by the title's handler");
+        unsafe { m.render(4, &b) };
+        assert_eq!(out, [0.0; 8], "silence after the block");
+        let seen = SEEN.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "called on the silent grain too");
+        assert_eq!(seen[0], (0x8001_939b0, [0x8010_8753e00, 0, 0], 1, 2, 4, 48_000));
+        assert_eq!(seen[1].2, 0, "flags 0 after the first call");
+    }
+
     /// A mono i16 buffer from a stereo master takes the mean; a matrix and a port volume apply;
     /// i16 clamps.
     #[test]
@@ -788,7 +1056,7 @@ mod tests {
         let mut s = Voice::new(Kind::Sampler);
         s.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
         s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 8, repeats: 0, skip: 0, samples: 4, user: 0 }]);
-        s.ports[0] = Port { dest: Some(3), input: 0, volume: 4.0, matrix: 0 };
+        s.ports[0] = Port { dest: Some(3), input: 0, volume: 4.0, matrix: 0, ..Port::default() };
         s.matrices[0] = vec![1.0, 0.0];
         let mut ma = Voice::new(Kind::Mastering);
         ma.channels = 2;
@@ -801,6 +1069,67 @@ mod tests {
         unsafe { m.render(2, &b) };
         // left = ±0.5 × 4 = ±2.0, right 0: the mean ±1.0 → ±32767.
         assert_eq!(out, [32767, -32767]);
+    }
+
+    /// A port's volume change ramps across the next grain from the volume heard (the first grain
+    /// at its volume; the ramp's last frame at the new one), and jumps with the ramp off.
+    #[test]
+    fn a_volume_change_ramps_across_the_grain() {
+        let pcm = [16384i16; 12];
+        let run = |ramp: bool| {
+            let mut m = Mixer::new(48_000);
+            m.ramp = ramp;
+            let mut s = Voice::new(Kind::Sampler);
+            s.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+            s.add_blocks(pcm.as_ptr() as usize, 4, &[Block { at: 0, size: 24, repeats: 0, skip: 0, samples: 12, user: 0 }]);
+            s.ports[0] = Port { dest: Some(3), matrix: 0, ..Port::default() };
+            s.matrices[0] = vec![1.0];
+            let mut ma = Voice::new(Kind::Mastering);
+            ma.channels = 1;
+            s.event(1);
+            ma.event(1);
+            m.voices.insert(1, s);
+            m.voices.insert(3, ma);
+            let mut out = [0.0f32; 4];
+            let b = [Buffer { at: out.as_mut_ptr() as usize, size: 16, ty: 0x18, channels: 1 }];
+            let mut got = Vec::new();
+            unsafe { m.render(4, &b) };
+            got.extend(out);
+            m.voices.get_mut(&1).unwrap().ports[0].volume = 0.0;
+            unsafe { m.render(4, &b) };
+            got.extend(out);
+            unsafe { m.render(4, &b) };
+            got.extend(out);
+            got
+        };
+        assert_eq!(run(true), [0.5, 0.5, 0.5, 0.5, 0.375, 0.25, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(run(false), [0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// The volume heard is forgotten when a voice starts a new sound (a PLAY that starts it, a
+    /// setup), and while its source is silent it follows the volume set.
+    #[test]
+    fn a_new_sound_ramps_from_nothing_and_silence_follows_the_volume() {
+        let mut v = Voice::new(Kind::Sampler);
+        v.ports[0].heard = 0.3;
+        assert!(v.event(1));
+        assert!(v.ports[0].heard.is_nan(), "PLAY starting the voice");
+        v.ports[0].heard = 0.3;
+        assert!(v.event(1));
+        assert_eq!(v.ports[0].heard, 0.3, "a PLAY while it plays starts nothing new");
+        v.setup(Format { ty: 0x12, channels: 1, rate: 48_000, config: 0 });
+        assert!(v.ports[0].heard.is_nan(), "setup");
+        let mut m = Mixer::new(48_000);
+        v.ports[0] = Port { dest: Some(3), volume: 0.5, heard: 1.0, ..Port::default() };
+        let mut ma = Voice::new(Kind::Mastering);
+        ma.channels = 1;
+        ma.event(1);
+        m.voices.insert(1, v);
+        m.voices.insert(3, ma);
+        let mut out = [0.0f32; 4];
+        let b = [Buffer { at: out.as_mut_ptr() as usize, size: 16, ty: 0x18, channels: 1 }];
+        unsafe { m.render(4, &b) };
+        assert_eq!(m.voices[&1].ports[0].heard, 0.5, "a silent source's port follows its volume");
     }
 
     /// Repeats play a block again; a type not decoded here still takes its frames (silence).
