@@ -2657,10 +2657,48 @@ fn async_gfx_worker() {
     }
 }
 
+/// Pipelines that could not be made: why, how often, and when to try again (`gfx_pipe_with`).
+static GFX_FAILED: Mutex<Option<HashMap<u64, (String, u32, std::time::Instant)>>> = Mutex::new(None);
+
+/// How long a pipeline that failed `times` times is not tried again: 1 s, doubling up to about
+/// 17 minutes. Its key names its code and state, so the same fails again, but for a passing want
+/// of memory. (Astro Bot's vertex stages with wave operations, which Metal has not, were built
+/// anew at every draw: 95% of the graphics queue's time, 2 frames a second.)
+fn failed_for(times: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1 << (times.max(1) - 1).min(10))
+}
+
 fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     if let Some(x) = gfx_pipe(hkey) {
         return Ok(x);
     }
+    if let Some((why, _, _)) = GFX_FAILED.lock().as_ref().and_then(|m| m.get(&hkey)).filter(|f| std::time::Instant::now() < f.2) {
+        return Err(why.clone());
+    }
+    let r = gfx_pipe_once(key, hkey, vs, ps, push_mode, created);
+    let mut failed = GFX_FAILED.lock();
+    match &r {
+        Err(why) => {
+            let e = failed.get_or_insert_with(HashMap::new).entry(hkey).or_insert_with(|| (String::new(), 0, std::time::Instant::now()));
+            *e = (why.clone(), e.1 + 1, std::time::Instant::now() + failed_for(e.1 + 1));
+        }
+        Ok(_) => {
+            if let Some(m) = failed.as_mut() {
+                m.remove(&hkey);
+            }
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn a_pipeline_that_failed_is_tried_less_and_less() {
+    assert_eq!([1, 2, 3, 11, 40].map(|n| failed_for(n).as_secs()), [1, 2, 4, 1024, 1024]);
+}
+
+/// Makes it, or waits for the thread that is making it.
+fn gfx_pipe_once(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
     let (mine, flight) = {
         let mut g = GFX_FLIGHTS.lock();
         let m = g.get_or_insert_with(HashMap::new);
