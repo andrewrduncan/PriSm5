@@ -373,10 +373,10 @@ mod tests {
         assert_eq!((last.done, last.total), (20, 40));
         let left = last.left.expect("estimated after ESTIMATE_AFTER");
         assert!((4..=7).contains(&left), "{left}");
-        // Empty: still shown until HIDE_AFTER has passed.
+        // Empty (busy last at 5 s): still shown until HIDE_AFTER has passed since.
         assert!(t.step(at(t0, 6000), s(0, 140)).is_some());
-        assert!(t.step(at(t0, 8500), s(0, 140)).is_some());
-        assert_eq!(t.step(at(t0, 9100), s(0, 140)), None);
+        assert!(t.step(at(t0, 7750), s(0, 140)).is_some());
+        assert_eq!(t.step(at(t0, 8100), s(0, 140)), None);
     }
 
     /// A compile or two shows nothing; a draw left out says graphics may be missing.
