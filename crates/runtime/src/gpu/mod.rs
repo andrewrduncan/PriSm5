@@ -340,8 +340,8 @@ pub mod tune {
         Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_287", env: "DS_RESERVED_287", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_288", env: "DS_RESERVED_288", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
@@ -657,6 +657,18 @@ pub mod tune {
         get(FIRST_TEX) != 0
     }
 
+    /// The fill kernel (`verify::FILL`) through a buffer format that converts its value: 1, its
+    /// element as the formatted store packs it (`verify::stored_element`) is its value when
+    /// that element repeats one 32-bit word over the stride, so the dispatch becomes a buffer fill
+    /// in place and a GPU-written colour image it covers whole is cleared to that texel
+    /// (`Images::word_filled`) instead of reloaded; 0: such a fill stays a dispatch, its writes
+    /// reload what they cover, as before; 2: as 0, and each such dispatch's output is compared
+    /// with that element once it has run (`verify::fill`; differences warned).
+    #[inline]
+    pub fn fill_formats() -> u64 {
+        get(FILL_FORMATS)
+    }
+
     /// Commands that ask the image cache whether block copies are due for their textures
     /// (`Exec::sync_block_textures`) or HTILE blocks wait to be marked for their depth target
     /// (`Exec::expand_htile`) answered without its lock when nothing is due there
@@ -689,6 +701,20 @@ pub mod tune {
     #[inline]
     pub fn scrub_steps() -> bool {
         get(SCRUB_STEPS) != 0
+    }
+
+    /// Images read compressed whose DCC keys all say "the block's colour is its first texel"
+    /// (GFX9-10.3 key 0x10, Mesa's GFX9_DCC_CLEAR_SINGLE) and whose block origins a recognised
+    /// pass stored one element into (`verify::block_origin_fill`): 1, such an image is cleared
+    /// to that element where the pass runs, its overwrite mark taken (no reload of the pass's
+    /// bytes, which show one texel a block: `Images::single_colour`); 0: the pass's writes reload
+    /// the image as before; 3: as 0, but that reload, where it stands, is the clear, which is
+    /// what the console shows (the pass's bytes alone hold one texel a block; nothing read over the bus; the recording stops and goes on as at 0) while the pass is still the last to
+    /// have written there; 2: as 0, each such pass logged with the clear it would be (once per
+    /// image and colour). The status line counts them and the refusals.
+    #[inline]
+    pub fn single_clears() -> u64 {
+        get(SINGLE_CLEARS)
     }
 
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
@@ -1018,8 +1044,10 @@ pub mod tune {
     }
 
     const STENCIL_FEED: usize = 283;
+    const FILL_FORMATS: usize = 287;
+    const SINGLE_CLEARS: usize = 288;
 
-    // (284 to 288: numbers given to other branches, held by placeholders until they come in.)
+    // (284 to 286: numbers given to other branches, held by placeholders until they come in.)
 
     /// A compute queue that has given no command yet passes its label waits on promises as the
     /// others do (`Cp::relay_ready`). 0: it stands until the value is in memory. Live.
@@ -1683,6 +1711,8 @@ pub mod tune {
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
+        assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
+        assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
 
     #[cfg(test)]

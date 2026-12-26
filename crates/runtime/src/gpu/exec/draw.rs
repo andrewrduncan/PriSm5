@@ -4145,6 +4145,7 @@ impl Exec {
             if let Some(p) = &ps {
                 super::texture_ranges_into(p, &mut textures);
             }
+            super::note_single_reads(&textures);
             let waited = self.sync_textures(&textures, SYNC_DRAW_TEXTURES);
             self.tex_scratch = textures;
             if waited && expect.is_some() {
