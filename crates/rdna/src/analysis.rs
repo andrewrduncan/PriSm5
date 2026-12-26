@@ -2285,6 +2285,10 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
 /// later run resolves, or finds in a table, is bound as it is with the switch off.)
 /// An image table whose own V# is unknown goes the same way: each instruction's T# is in its SGPRs
 /// all the same, as the table load left it.
+/// So does an image of a record only the program knows (`of_record`: the material of the tile a
+/// group works on). Bound as it is, every group gets the first record's: a cloth's ink picture
+/// was a placeholder wherever the dispatch's first tile was of another material. Its sampler goes
+/// with it. Not in a program with calls: with run-time images it would not run at all.
 fn heap_images(plan: &mut Plan) {
     let images = std::mem::take(&mut plan.unresolved_images);
     if !runtime_images() {
@@ -2295,6 +2299,24 @@ fn heap_images(plan: &mut Plan) {
         let r = &mut plan.resources[i];
         plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, looked up in the image heap ({:?})", r.kind, r.dwords));
         (r.kind, r.table) = (ResKind::RuntimeImage, None);
+    }
+    if !plan.calls.is_empty() {
+        return;
+    }
+    for (i, r) in plan.resources.iter_mut().enumerate() {
+        if r.kind == ResKind::Image && !r.written && r.dwords.iter().any(of_record) {
+            plan.notes.push(format!("resource {i} (Image): a T# of a record only the program knows, looked up in the image heap"));
+            (r.kind, r.table, r.dwords) = (ResKind::RuntimeImage, None, vec![Prov::Unknown; r.dwords.len()]);
+        }
+    }
+    for i in 0..plan.resources.len() {
+        let in_heap = |x: &(usize, Option<usize>)| x.1 != Some(i) || plan.resources[x.0].kind == ResKind::RuntimeImage;
+        if plan.resources[i].kind == ResKind::Sampler && plan.resources[i].dwords.iter().any(of_record) && plan.inst_res.values().all(in_heap) {
+            plan.notes.push(format!("sampler resource {i}: an S# of a record only the program knows, looked up in the heap (a default linear, wrapping S# until learned)"));
+            plan.runtime_samplers.insert(i);
+            plan.approximate_samplers.insert(i);
+            plan.resources[i].dwords = DEFAULT_SAMPLER.iter().map(|&w| Prov::Const(w)).collect();
+        }
     }
 }
 
@@ -4302,6 +4324,38 @@ mod tests {
         let heap = on(32, false);
         assert!(heap.errors.is_empty(), "{:?}", heap.errors);
         assert!(heap.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
+    }
+
+    /// With run-time images on, a T# of a record that only the program knows (the material of the
+    /// tile a group works on) is looked up in the heap, and its S# where every image it samples is:
+    /// bound, all groups had the first record's. Off, or in a program with calls, all stays bound.
+    #[test]
+    fn an_image_of_a_record_goes_to_the_heap() {
+        let record = Prov::Record(Shared::new(RecordWord { base: Ptr::User(0), word1: Prov::User(2), records: Prov::User(3), at: 0, step: 4, from: Prov::Const(0), first: Prov::Const(0) }));
+        let res = |kind: ResKind, first: Prov, n: usize| Resource { kind, dwords: std::iter::once(first).chain(vec![Prov::Const(0); n - 1]).collect(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, layout: TableLayout::default(), dim: 1, runtime: false, open: false, picked: false };
+        let plan = || Plan {
+            resources: vec![
+                res(ResKind::Image, record.clone(), 8),
+                res(ResKind::Image, Prov::User(4), 8),
+                res(ResKind::Sampler, record.clone(), 4),
+                res(ResKind::Sampler, record.clone(), 4),
+            ],
+            inst_res: [(0, (0, Some(2))), (8, (0, Some(3))), (16, (1, Some(3)))].into_iter().collect(),
+            ..Plan::default()
+        };
+        let run = |mut p: Plan, on: bool| {
+            runtime_images_here(on);
+            heap_images(&mut p);
+            runtime_images_here(false);
+            p
+        };
+        let p = run(plan(), true);
+        assert_eq!((&p.resources[0].kind, &p.resources[1].kind), (&ResKind::RuntimeImage, &ResKind::Image));
+        assert!(p.resources[0].dwords.iter().all(|d| *d == Prov::Unknown));
+        assert_eq!((p.runtime_samplers.contains(&2), p.runtime_samplers.contains(&3)), (true, false), "3 samples a bound image too");
+        assert_eq!(run(plan(), false).resources, plan().resources);
+        let calls = run(Plan { calls: vec![(0, Prov::User(0), Prov::User(1))], ..plan() }, true);
+        assert_eq!(calls.resources, plan().resources);
     }
 
     /// An s_load at a record's offset behind `s_cmp_ge_u32 index, count; s_cbranch_scc1`, with the
