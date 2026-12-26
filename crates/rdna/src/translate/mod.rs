@@ -73,6 +73,7 @@ mod mem;
 pub mod tess;
 pub mod native;
 pub(crate) mod relative;
+pub use relative::loops_count;
 #[cfg(test)]
 mod wellformed;
 
