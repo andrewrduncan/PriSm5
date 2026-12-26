@@ -6194,13 +6194,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         tr.stop_at = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         // (Structured loops only: the dispatcher knows no headers.)
-        if matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
+        // (Only with `wait_idle`, which bounds such a loop's idle waves: the longer limit without
+        // `watchdog_join` could hold the queue past the driver's timeout in a title not looked at.)
+        if wait_idle() > 0 && matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
             let loops = loop_ranges(code, &block_starts(code)).unwrap_or_default();
             if loops.iter().any(|&l| waits_on_others(code, &loops, l)) {
                 tr.wait_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
-                if wait_idle() > 0 {
-                    tr.idle_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
-                }
+                tr.idle_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
             }
         }
     }
