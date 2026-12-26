@@ -698,7 +698,12 @@ fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     let nm = if rdna::translate::mirror_pages() { "" } else { "-nm" };
     // (And with lookups counted, `set_pt_count`.)
     let ptc = if rdna::translate::pt_count() { "-ptc" } else { "" };
-    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{native}{high}{h16}{nm}{ptc}.tr")))
+    // (And with relative moves over register variables, `relative_form`.)
+    let rf = match rdna::translate::relative_form() {
+        0 => String::new(),
+        f => format!("-rf{f}"),
+    };
+    DIR.get().map(|d| d.join(format!("{plan_key:016x}-{spec_hash:016x}{wide}{f64s}{b64s}{clock}{native}{high}{h16}{nm}{ptc}{rf}.tr")))
 }
 
 /// `DS_TRCACHE_VERIFY=1`: translations loaded are made again and compared.

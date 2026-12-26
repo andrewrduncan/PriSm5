@@ -338,6 +338,23 @@ pub(crate) fn read_candidates(code: &[Inst]) -> Option<Vec<u32>> {
     (sites * regs.len() <= MAX_SELECTS).then_some(regs)
 }
 
+/// Whether a program's relative moves can all choose among register variables
+/// (`relative_form`): only VGPR moves of one register (v_movrels_b32, v_movreld_b32).
+pub(crate) fn vars_ok(code: &[Inst]) -> bool {
+    code.iter().filter_map(|i| i.name()).filter(|n| n.contains("movrel")).all(|n| matches!(n, "v_movrels_b32" | "v_movreld_b32"))
+}
+
+/// One past the highest VGPR any instruction names (read or written), at least the first ones
+/// the hardware fills: the candidates of a relative move. A relative move past them reaches only
+/// what other relative moves wrote there.
+pub(crate) fn named_top(code: &[Inst]) -> u32 {
+    let top = (0..256u16).rev().find(|&v| code.iter().any(|i| {
+        let (r, w) = crate::wavered::vgpr_rw(i, v);
+        r || w
+    }));
+    top.map_or(0, |v| v as u32 + 1).max(INITIAL)
+}
+
 /// The branches to each target pc (their indices).
 type Jumps = HashMap<u32, Vec<usize>>;
 
@@ -702,6 +719,7 @@ mod tests {
 
 #[cfg(test)]
 mod probe {
+    const INITIAL_FOR_PROBE: u32 = super::INITIAL;
     /// `RDNA_RELATIVE_STORES=<shader-specs.code>[:...] cargo test -p rdna relative_stores -- --ignored --nocapture`:
     /// every program with relative moves in stores of learned programs, with the values of its indices.
     #[test]
@@ -733,6 +751,22 @@ mod probe {
                 sets += before.is_some() as usize;
                 counters += (now.is_some() && before.is_none()) as usize;
                 reads += (now.is_none() && super::read_candidates(&insts).is_some()) as usize;
+                if now.is_none() && super::read_candidates(&insts).is_none() && std::env::var_os("RDNA_RELATIVE_ARRAYS").is_some() {
+                    // (Why it stays arrays: its relative sites by kind, today's candidates and those at or
+                    // above each read's base register.)
+                    let mut kinds = std::collections::BTreeMap::new();
+                    let written: Vec<u32> = (0..256).filter(|&v| v < INITIAL_FOR_PROBE || insts.iter().any(|i| crate::translate::may_write_vgpr(i, v as u16))).collect();
+                    let mut above = 0;
+                    for i in insts.iter().filter(|i| i.name().is_some_and(|n| n.contains("movrel"))) {
+                        *kinds.entry(i.name().unwrap()).or_insert(0) += 1;
+                        if i.name() == Some("v_movrels_b32") {
+                            let base = (i.src(0) as u32).saturating_sub(256);
+                            above += written.iter().filter(|&&v| v >= base).count();
+                        }
+                    }
+                    let sites: usize = kinds.values().sum();
+                    println!("  arrays {h:016x} {} instructions: {kinds:?}; candidates now {} x {} = {}; at or above the base {above}", insts.len(), sites, written.len(), sites * written.len());
+                }
                 if now.is_some() && before.is_none() && seen.insert(h) {
                     println!("  {h:016x} {} instructions: {:?}", insts.len(), now.unwrap());
                 }

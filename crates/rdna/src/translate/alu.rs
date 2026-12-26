@@ -244,6 +244,153 @@ fn select_vreg(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
     }
 }
 
+/// A relative read over register variables (`relative_form`): register `idx` (0..255) among those
+/// below `tr.rel_top`, else the tail array's entry.
+fn rel_read(tr: &mut T, tail: Word, idx: Word) -> R<Word> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let top = tr.rel_top;
+    let regs: Vec<u32> = (0..top).collect();
+    let kt = tr.u(top);
+    let inside = e(tr.b.u_less_than(bt, None, idx, kt))?;
+    let pt = tr.t.fn_u32;
+    if crate::translate::relative_form() == 1 {
+        let p = e(tr.b.access_chain(pt, None, tail, [idx]))?;
+        let past = e(tr.b.load(u, None, p, None, []))?;
+        let named = rel_pick(tr, idx, &regs)?;
+        return e(tr.b.select(u, None, inside, named, past));
+    }
+    // (Form 2: branches; the tail only where the index is past the named registers.)
+    let (named_l, past_l, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
+    ok(tr.b.branch_conditional(inside, named_l, past_l, []))?;
+    e(tr.b.begin_block(Some(named_l)))?;
+    let bit = 31 - top.saturating_sub(1).max(1).leading_zeros();
+    let a = rel_tree_read(tr, idx, &regs, bit)?;
+    let la = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(past_l)))?;
+    let p = e(tr.b.access_chain(pt, None, tail, [idx]))?;
+    let b = e(tr.b.load(u, None, p, None, []))?;
+    let lb = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    e(tr.b.phi(u, None, [(a, la), (b, lb)]))
+}
+
+/// Register `idx` among `regs` by compare and select (the last one where none matches).
+fn rel_pick(tr: &mut T, idx: Word, regs: &[u32]) -> R<Word> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let mut acc = tr.vreg(*regs.last().ok_or("relative read without registers")?)?;
+    for &r in regs[..regs.len() - 1].iter().rev() {
+        let x = tr.vreg(r)?;
+        let k = tr.u(r);
+        let hit = e(tr.b.i_equal(bt, None, idx, k))?;
+        acc = e(tr.b.select(u, None, hit, x, acc))?;
+    }
+    Ok(acc)
+}
+
+/// Form 2's read: branches on the index's bits from `bit` down until 8 registers or fewer remain.
+fn rel_tree_read(tr: &mut T, idx: Word, regs: &[u32], bit: u32) -> R<Word> {
+    let (low, high) = regs.split_at(regs.partition_point(|r| r >> bit & 1 == 0));
+    match (low, high) {
+        _ if regs.len() <= 8 => rel_pick(tr, idx, regs),
+        (some, []) | ([], some) => rel_tree_read(tr, idx, some, bit - 1),
+        _ => {
+            let (u, bt) = (tr.t.u32, tr.t.bool_);
+            let (m, z) = (tr.u(1 << bit), tr.u(0));
+            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
+            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            let (then, other, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
+            ok(tr.b.branch_conditional(set, then, other, []))?;
+            let mut ways = Vec::new();
+            for (label, side) in [(then, high), (other, low)] {
+                e(tr.b.begin_block(Some(label)))?;
+                let v = rel_tree_read(tr, idx, side, bit - 1)?;
+                ways.push((v, tr.current_label()?));
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            e(tr.b.phi(u, None, ways))
+        }
+    }
+}
+
+/// A relative write over register variables (`relative_form`): `val` to register `idx` in the
+/// lanes EXEC holds, among the registers below `tr.rel_top`, else to the tail array's entry.
+fn rel_write(tr: &mut T, tail: Word, idx: Word, val: Word) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let top = tr.rel_top;
+    let regs: Vec<u32> = (0..top).collect();
+    let act = tr.active()?;
+    let kt = tr.u(top);
+    let inside = e(tr.b.u_less_than(bt, None, idx, kt))?;
+    let pt = tr.t.fn_u32;
+    if crate::translate::relative_form() == 1 {
+        rel_put(tr, idx, &regs, val, act)?;
+        let past = e(tr.b.logical_not(bt, None, inside))?;
+        let go = e(tr.b.logical_and(bt, None, past, act))?;
+        let p = e(tr.b.access_chain(pt, None, tail, [idx]))?;
+        let old = e(tr.b.load(u, None, p, None, []))?;
+        let nv = e(tr.b.select(u, None, go, val, old))?;
+        return ok(tr.b.store(p, nv, None, []));
+    }
+    let (named_l, past_l, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
+    ok(tr.b.branch_conditional(inside, named_l, past_l, []))?;
+    e(tr.b.begin_block(Some(named_l)))?;
+    let bit = 31 - top.saturating_sub(1).max(1).leading_zeros();
+    rel_tree_write(tr, idx, &regs, bit, val, act)?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(past_l)))?;
+    let p = e(tr.b.access_chain(pt, None, tail, [idx]))?;
+    let old = e(tr.b.load(u, None, p, None, []))?;
+    let nv = e(tr.b.select(u, None, act, val, old))?;
+    ok(tr.b.store(p, nv, None, []))?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(())
+}
+
+/// `val` into the one of `regs` that `idx` names, where `act`: a compare and select per register.
+fn rel_put(tr: &mut T, idx: Word, regs: &[u32], val: Word, act: Word) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    for &r in regs {
+        let k = tr.u(r);
+        let hit = e(tr.b.i_equal(bt, None, idx, k))?;
+        let hit = e(tr.b.logical_and(bt, None, hit, act))?;
+        let old = tr.vreg(r)?;
+        let nv = e(tr.b.select(u, None, hit, val, old))?;
+        tr.set_vreg_raw(r, nv)?;
+    }
+    Ok(())
+}
+
+fn rel_tree_write(tr: &mut T, idx: Word, regs: &[u32], bit: u32, val: Word, act: Word) -> R<()> {
+    let (low, high) = regs.split_at(regs.partition_point(|r| r >> bit & 1 == 0));
+    match (low, high) {
+        _ if regs.len() <= 8 => rel_put(tr, idx, regs, val, act),
+        (some, []) | ([], some) => rel_tree_write(tr, idx, some, bit - 1, val, act),
+        _ => {
+            let (u, bt) = (tr.t.u32, tr.t.bool_);
+            let (m, z) = (tr.u(1 << bit), tr.u(0));
+            let x = e(tr.b.bitwise_and(u, None, idx, m))?;
+            let set = e(tr.b.i_not_equal(bt, None, x, z))?;
+            let (then, other, merge) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::DONT_FLATTEN))?;
+            ok(tr.b.branch_conditional(set, then, other, []))?;
+            for (label, side) in [(then, high), (other, low)] {
+                e(tr.b.begin_block(Some(label)))?;
+                rel_tree_write(tr, idx, side, bit - 1, val, act)?;
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            Ok(())
+        }
+    }
+}
+
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     // `Spec::ngg_mesh`: GS_ALLOC_REQ (message 9) gives the subgroup's vertex and primitive
     // counts in M0 ([11:0], [22:12]); the mesh stage declares its output from them.
@@ -2557,6 +2704,31 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     uout(tr, &v, val)?;
                 }
                 return Ok(());
+            }
+            // Register variables (`relative_form`): a choice among the named registers, the
+            // tail array past them.
+            if let Some(tail) = tr.vtail {
+                let k255 = tr.u(255);
+                return match name {
+                    "v_movrels_b32" if v.src[0] >= 256 => {
+                        let base = tr.u((v.src[0] - 256) as u32);
+                        let idx = e(tr.b.i_add(u, None, base, m0))?;
+                        let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                        let val = rel_read(tr, tail, idx)?;
+                        uout(tr, &v, val)
+                    }
+                    "v_movrels_b32" => {
+                        let val = bsrc(tr, ins, &v, 0)?;
+                        uout(tr, &v, val)
+                    }
+                    _ => {
+                        let val = bsrc(tr, ins, &v, 0)?;
+                        let base = tr.u(v.dst as u32);
+                        let idx = e(tr.b.i_add(u, None, base, m0))?;
+                        let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                        rel_write(tr, tail, idx, val)
+                    }
+                };
             }
             let pt = tr.t.fn_u32;
             let k255 = tr.u(255);

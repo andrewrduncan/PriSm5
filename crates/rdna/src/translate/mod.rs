@@ -1701,6 +1701,26 @@ pub fn shader_clock_div() -> u32 {
     SHADER_CLOCK_DIV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How relative VGPR moves the M0 sets do not cover are translated (`DS_RELATIVE_FORM`, default
+/// 0): 0 both register files as arrays (every register access a chain into them); 1 register
+/// variables, each move a compare and select per register the program names; 2 the same over a
+/// tree of branches on the index's bits down to 8 registers. Registers past the named ones in a
+/// small array either way. Part of the translation store's key (`-rf<n>`).
+pub fn relative_form() -> u32 {
+    #[cfg(test)]
+    if let Some(f) = RELATIVE_FORM_TEST.with(|c| c.get()) {
+        return f;
+    }
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("DS_RELATIVE_FORM").ok().and_then(|v| v.parse().ok()).filter(|&f| f <= 2).unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `relative_form`, on its own thread.
+    pub(crate) static RELATIVE_FORM_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether every device address has its upper 17 bits set (RADV's do): loads can then tell an
 /// address from anything else (`mem::paging::checked_address`). The runtime sets it once.
 static HIGH_ADDRESSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2272,6 +2292,11 @@ pub(crate) struct T<'a> {
     /// The registers relative reads at unknown offsets select among, ascending
     /// (`relative::read_candidates`), where those files stay variables too.
     pub rel_reads: Vec<u32>,
+    /// Relative moves over register variables (`relative_form` 1 or 2, `relative::vars_ok`):
+    /// the registers below `rel_top` are candidates of each move, the rest live in `vtail`
+    /// (256 entries, only relative moves at or past `rel_top` reach it).
+    pub rel_top: u32,
+    pub vtail: Option<Word>,
     /// This lane's EXEC bit as computed in a block (function, block): reused
     /// there until EXEC is written (it was recomputed for every VGPR write).
     active_cache: Option<((usize, usize), Word)>,
@@ -5581,6 +5606,8 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         vregs: Vec::new(),
         m0_sets: Default::default(),
         rel_reads: Vec::new(),
+        rel_top: 0,
+        vtail: None,
         active_cache: None,
         scc: 0,
         consts: HashMap::default(),
@@ -6024,7 +6051,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
     // candidate registers, `relative::m0_sets`; arrays went to scratch memory.)
     let sets = if relative && spec.reg_vars { relative::m0_sets(code) } else { None };
     let reads = if relative && spec.reg_vars && sets.is_none() { relative::read_candidates(code) } else { None };
-    if (relative && sets.is_none() && reads.is_none()) || !spec.reg_vars {
+    // (`DS_RELATIVE_FORM` 1/2: the rest keep variables too, each move choosing among the
+    // registers the program names, `relative::vars_ok`.)
+    let rel_vars = relative && sets.is_none() && reads.is_none() && spec.reg_vars && relative_form() != 0 && relative::vars_ok(code);
+    if (relative && sets.is_none() && reads.is_none() && !rel_vars) || !spec.reg_vars {
         tr.sgpr = tr.b.variable(p_arr_s, None, StorageClass::Function, None);
         tr.vgpr = tr.b.variable(p_arr_v, None, StorageClass::Function, None);
     } else {
@@ -6034,6 +6064,10 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, unset)).collect();
         tr.m0_sets = sets.unwrap_or_default();
         tr.rel_reads = reads.unwrap_or_default();
+        if rel_vars {
+            tr.rel_top = relative::named_top(code);
+            tr.vtail = Some(tr.b.variable(p_arr_v, None, StorageClass::Function, None));
+        }
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
@@ -11221,6 +11255,38 @@ pub(crate) mod tests {
         let mut loader = rspirv::dr::Loader::new();
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         assert_eq!(loader.module().all_inst_iter().filter(|i| i.class.opcode == spirv::Op::ReadClockKHR).count(), 1);
+    }
+
+    /// Relative writes (`relative_form` 1 and 2) keep every register a variable of its own: only
+    /// the tail past the named registers is an array; form 0 keeps both files as arrays.
+    #[test]
+    fn relative_writes_keep_registers_in_both_forms() {
+        // s_mov_b32 m0, s0 ; v_mov_b32 v1, s1 ; v_movreld_b32 v0, v1 ; v_movrels_b32 v2, v0 ;
+        // v_mov_b32 v3, v2 ; s_endpgm
+        let words = [0xBEFC_0300, 0x7E02_0201, 0x7E00_8501, 0x7E04_8700, 0x7E06_0302, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_mov_b32", "v_mov_b32", "v_movreld_b32", "v_movrels_b32", "v_mov_b32", "s_endpgm"]);
+        assert!(relative::read_candidates(&code).is_none(), "a relative write: not a read among candidates");
+        assert!(relative::vars_ok(&code));
+        assert_eq!(relative::named_top(&code), 32, "v0-v3 named; the first 32 count");
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        for form in [0, 1, 2] {
+            RELATIVE_FORM_TEST.with(|c| c.set(Some(form)));
+            let out = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+            spirv_val(&out.spirv).unwrap_or_else(|e| panic!("form {form}: {e}"));
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let locals: std::collections::HashSet<u32> = m.functions[0].blocks[0].instructions.iter().filter(|i| i.class.opcode == spirv::Op::Variable).filter_map(|i| i.result_id).collect();
+            let vars = locals.len();
+            // (Chains into the function's own variables: the register files or the tail.)
+            let chains = m.functions[0].blocks.iter().flat_map(|b| &b.instructions).filter(|i| i.class.opcode == spirv::Op::AccessChain && matches!(i.operands.first(), Some(rspirv::dr::Operand::IdRef(b)) if locals.contains(b))).count();
+            if form == 0 {
+                assert!(vars < 256 && chains > 4, "form 0 keeps arrays: {vars} variables, {chains} chains");
+            } else {
+                assert!(vars > 256 && chains <= 2, "form {form}: {vars} variables, {chains} chains (only the tail's)");
+            }
+        }
+        RELATIVE_FORM_TEST.with(|c| c.set(None));
     }
 
     /// A relative read at an unknown offset selects among the registers the program fills: no
