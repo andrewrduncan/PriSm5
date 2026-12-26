@@ -107,6 +107,9 @@ struct ViewMemo {
     region: Option<&'static std::sync::atomic::AtomicU32>,
     region_gen: u32,
     stale: bool,
+    /// For its frame alone, scrubbed or not: a texture the CPU rewrites often, whose written
+    /// ranges its first use of each frame takes in (`Rewrites::checked`, `tune live_views`).
+    one_frame: bool,
     view: hal::ImageView,
     image: hal::Image,
     used: UseStamp,
@@ -165,12 +168,17 @@ fn a_memo_for_one_call_misses_apart_from_generation_moves() {
         region: None,
         region_gen: 0,
         stale: false,
+        one_frame: false,
         view: hal::ImageView::default(),
         image: hal::Image::default(),
         used: UseStamp::new(5),
     };
     assert_eq!(m.miss(&t, 5, false), 0);
     assert_eq!(ViewMemo { stale: true, ..m }.miss(&t, 5, false), 8);
+    // A texture the CPU rewrites often: its frame alone, scrubbed or not.
+    let one = ViewMemo { frame: 5, one_frame: true, ..m };
+    assert_eq!([one.miss(&t, 5, false), one.miss(&t, 5, true), one.miss(&t, 6, true)], [0, 0, 2]);
+    assert_eq!(ViewMemo { frame: 5, region_gen: one.region_gen.wrapping_add(1), region: Some(Box::leak(Box::new(std::sync::atomic::AtomicU32::new(one.region_gen)))), ..one }.miss(&t, 5, true), 4, "written meanwhile");
     assert_eq!(ViewMemo { gpu_gen: m.gpu_gen.wrapping_sub(1), ..m }.miss(&t, 5, false), 3);
     assert_eq!(m.miss(&t, 6, false), 2);
 }
@@ -207,7 +215,7 @@ impl ViewMemo {
     /// address changed, 4 its region changed).
     fn miss(&self, t: &Tsharp, frame: u64, any_frame: bool) -> usize {
         use std::sync::atomic::Ordering::Acquire;
-        if !(any_frame || self.frame == frame) {
+        if !(any_frame && !self.one_frame || self.frame == frame) {
             2
         } else if self.stale {
             8
@@ -1366,6 +1374,20 @@ fn reserved_image_handles(images: &[hal::Image]) -> bool {
     true
 }
 
+/// Views of textures the CPU rewrites often (`tune live_views`): kept for a frame (once a thread
+/// that asked), and with 2 those asked for again: the same, invalid by then (written, moved or
+/// dropped between the two), different though still held.
+static LIVE_KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Status line part ("" while none).
+pub(super) fn live_views_line() -> String {
+    let [kept, same, moved, wrong] = std::array::from_fn(|k| LIVE_KEPT[k].load(std::sync::atomic::Ordering::Relaxed));
+    if kept == 0 {
+        return String::new();
+    }
+    format!("    views of often rewritten textures (`tune live_views`): {kept} kept for their frame; compared {}: {same} the same, {moved} written or moved meanwhile, {wrong} differed\n", same + moved + wrong)
+}
+
 /// `Images::view_as` from this thread's memo (sampled views only).
 pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(hal::ImageView, hal::Image)> {
     super::exec::handed_out("view_hit");
@@ -1375,7 +1397,11 @@ pub fn view_hit(t: &Tsharp, want: Option<hal::ViewDim>, frame: u64) -> Option<(h
     if reserved_texture(t) { return None; }
     let any_frame = scrubbing();
     let e = tls(|m| m.views.get(&view_key(t, want)).copied());
-    let k = e.map_or(1, |e| e.miss(t, frame, any_frame));
+    let mut k = e.map_or(1, |e| e.miss(t, frame, any_frame));
+    // (`tune live_views 2`: the lookup under the lock compares it, `Images::view_as`.)
+    if k == 0 && e.is_some_and(|e| e.one_frame) && super::tune::live_views() != 1 {
+        k = 8;
+    }
     memo_note(k);
     if k == 1 && tsharp_diff_on() {
         tsharp_diff(t);
@@ -21849,7 +21875,16 @@ impl Images {
         let region_before = key.and_then(|k| self.map.get(&k)).and_then(|i| i.source_gen);
         let rgen = region_before.map_or(0, |g| g.load(Acquire));
         let mk = view_key(t, want);
-        if let Some(m) = self.view_memo.get(&mk).copied() {
+        // (`tune live_views 2`: what this thread, or else any, would have kept.)
+        let live = super::tune::live_views();
+        let kept = (live == 2)
+            .then(|| {
+                let holds = |m: &ViewMemo| m.one_frame && m.miss(t, frame, scrubbing()) == 0;
+                tls(|tm| tm.views.get(&mk).copied()).filter(holds).or_else(|| self.view_memo.get(&mk).copied().filter(holds))
+            })
+            .flatten()
+            .map(|m| (m, self.reuploads));
+        if let Some(m) = self.view_memo.get(&mk).copied().filter(|m| live == 1 || !m.one_frame) {
             // (An image whose upload a thread left for after the lock goes
             // the full way, whose `refresh` waits for it: a memo another
             // waiting thread made would hand it out unrecorded.)
@@ -21868,20 +21903,46 @@ impl Images {
             }
         }
         let r = self.view_full(t, storage, frame, want, None)?;
+        if let Some((m, uploads)) = kept {
+            let same = (m.view, m.image) == (r.0, r.1) && uploads == self.reuploads;
+            // (Written, moved or dropped between the two: the memo itself no longer holds.)
+            let how = if same { 1 } else if m.miss(t, frame, scrubbing()) != 0 { 2 } else { 3 };
+            LIVE_KEPT[how].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if how == 3 {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    crate::warn!(
+                        "images: a kept view of the often rewritten texture {:#x} {}x{} differs from the asked one in frame {frame}: same view {}, same image {}, re-uploads {}",
+                        t.base, t.width, t.height, m.view == r.0, m.image == r.1, self.reuploads - uploads
+                    );
+                }
+            }
+        }
         // The region of the image found (an alias of another format, or a
         // GPU-written image, has none): known before the lookup, or the
         // entry is good for this call only.
         let looked = key.map(|k| self.lookup(&k, false));
         let found = looked.flatten().and_then(|(k, _)| self.map.get(&k)).filter(|i| i.image == r.1);
         let region = found.and_then(|i| i.source_gen);
-        let live = found.is_some_and(|i| self.rewritten.get(&i.key).is_some_and(|w| w.live(frame)));
+        // (A texture rewritten often is asked for again at each use, for the first use of a frame
+        // to take in its written ranges, `refresh`. The later ones of that frame take in nothing
+        // more: what is noticed meanwhile moves its region's generation, as any texture's. A write
+        // nothing noticed between two uses of a frame waits for the next frame's first use, kept
+        // view or not. `frame` is the count `Rewrites::checked` holds, read once a stage by the
+        // thread that binds it (`Exec::bind_stage`), never carried along with recorded work.)
+        let rewritten = found.and_then(|i| self.rewritten.get(&i.key)).filter(|w| w.live(frame));
+        let one_frame = rewritten.is_some_and(|w| w.checked == frame) && super::tune::live_views() != 0;
+        if one_frame {
+            LIVE_KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let live = rewritten.is_some() && !one_frame;
         // A view onto a GPU-written image at the T#'s own address under another key (a format
         // alias of a render target): no region to watch, and none needed, as for the GPU-written
         // image's own key; the memo keeps to GPU_IMAGES_GEN and the address's `base_gen`, which
         // every change of such an image moves. (Made for one call before: ~215 full lookups a
         // flip under the lock in GTA VI, bud1.)
         let gpu_alias = found.is_none() && memo_gpu_alias() && self.by_base.get(&t.base).is_some_and(|ks| ks.iter().any(|k| self.map.get(k).is_some_and(|i| i.image == r.1 && i.gpu_written)));
-        if found.is_none() && !gpu_alias && super::exec::profiling_on() {
+        if found.is_none() && !gpu_alias && (super::exec::profiling_on() || super::framesplit::level() != 0) {
             // (Why: no key, no image under it, or another image than the view's. Profiled runs
             // only, in the memo stats' window: Codex C40.)
             let why = match looked {
@@ -21896,8 +21957,8 @@ impl Images {
             ONE_CALL[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let region_moved = region.is_some() && !region.zip(region_before).is_some_and(|(a, b)| std::ptr::eq(a, b));
-        if found.is_some() && super::exec::profiling_on() {
-            if live {
+        if found.is_some() && (super::exec::profiling_on() || super::framesplit::level() != 0) {
+            if rewritten.is_some() {
                 ONE_CALL[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else if region_moved {
                 ONE_CALL[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -21906,7 +21967,7 @@ impl Images {
         // (Nor while a background worker uploads it: a dispatch waits for that, `waits_for`, which a
         // memo a draw left would pass by.)
         let stale = live || (found.is_none() && !gpu_alias) || region_moved || self.upload_in_background(r.1);
-        let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, view: r.0, image: r.1, used: r.2 };
+        let m = ViewMemo { frame, gpu_gen, base_gen: bgen, region, region_gen: rgen, stale, one_frame, view: r.0, image: r.1, used: r.2 };
         if self.view_memo.len() >= MEMO_CAP {
             self.view_memo.clear();
         }
