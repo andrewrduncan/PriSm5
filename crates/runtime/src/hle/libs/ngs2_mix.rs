@@ -420,15 +420,25 @@ impl Voice {
         self.scratch = pcm;
     }
 
-    /// A sampler's grain: `grain` frames at 48 kHz from its waveform at its rate and pitch,
-    /// linear between frames. The voice stops when its blocks run out.
+    /// A sampler's grain: `grain` frames at the output rate from its waveform at its rate and
+    /// pitch. At the output rate and pitch 1 the frames are copied as they are; otherwise a
+    /// 32-tap Kaiser-windowed sinc (cut off at 0.46 of the source rate, 256 phases interpolated)
+    /// makes them: linear interpolation left images of a pitched source up to 20 kHz (ng209's
+    /// spectrum). (Above the output rate, pitch up, the kernel is not narrowed: what lies above
+    /// the output's Nyquist can alias.) The fifo holds `HIST` frames of history before the read
+    /// position. The voice stops when its blocks run out.
     ///
     /// # Safety
     /// As `fill`.
     unsafe fn render_sampler(&mut self, grain: usize, out_rate: u32, readable: Readable) {
         let ch = self.format.channels.max(1) as usize;
-        let step = self.ratio as f64 * self.format.rate.max(1) as f64 / out_rate.max(1) as f64;
-        let need = ((self.phase + step * grain as f64).floor() as usize) + 2;
+        if self.fifo.is_empty() {
+            self.fifo.resize(HIST * ch, 0.0);
+        }
+        let step = finite(self.ratio) as f64 * self.format.rate.max(1) as f64 / out_rate.max(1) as f64;
+        let exact = step == 1.0 && self.phase == 0.0;
+        let end = self.phase + step * grain as f64;
+        let need = HIST + end.floor() as usize + if exact { 0 } else { TAPS - HIST };
         let have = self.fifo.len() / ch;
         if need > have {
             // SAFETY: the caller's.
@@ -437,23 +447,86 @@ impl Voice {
         let have = self.fifo.len() / ch;
         self.out.clear();
         self.out.resize(ch * grain, 0.0);
-        for i in 0..grain {
-            let p = self.phase + step * i as f64;
-            let k = p.floor() as usize;
-            let t = (p - k as f64) as f32;
-            for c in 0..ch {
-                let a = if k < have { self.fifo[k * ch + c] } else { 0.0 };
-                let b = if k + 1 < have { self.fifo[(k + 1) * ch + c] } else { a };
-                self.out[c * grain + i] = a + (b - a) * t;
+        if exact {
+            for i in 0..grain.min(have.saturating_sub(HIST)) {
+                for c in 0..ch {
+                    self.out[c * grain + i] = self.fifo[(HIST + i) * ch + c];
+                }
+            }
+        } else {
+            let table = kernel();
+            let mut h = [0f32; TAPS];
+            for i in 0..grain {
+                let p = self.phase + step * i as f64;
+                let k = p.floor() as usize;
+                let f = (p - k as f64) * PHASES as f64;
+                let ph = (f as usize).min(PHASES - 1);
+                let w = (f - ph as f64) as f32;
+                let (r0, r1) = (&table[ph], &table[ph + 1]);
+                for t in 0..TAPS {
+                    h[t] = r0[t] + (r1[t] - r0[t]) * w;
+                }
+                for c in 0..ch {
+                    let mut acc = 0f32;
+                    for t in 0..TAPS.min(have.saturating_sub(k)) {
+                        acc += self.fifo[(k + t) * ch + c] * h[t];
+                    }
+                    self.out[c * grain + i] = acc;
+                }
             }
         }
-        let used = ((self.phase + step * grain as f64).floor() as usize).min(have);
-        self.phase = self.phase + step * grain as f64 - used as f64;
+        let used = (end.floor() as usize).min(have.saturating_sub(HIST));
+        self.phase = end - used as f64;
+        if self.phase < 0.0 || !self.phase.is_finite() {
+            self.phase = 0.0;
+        }
         self.fifo.drain(..used * ch);
-        if self.blocks.is_empty() && self.fifo.len() / ch <= 1 {
+        if self.blocks.is_empty() && self.fifo.len() / ch <= HIST + 1 {
             self.play = Play::Stopped;
         }
     }
+}
+
+/// The resampler's taps, phases between two frames, and the frames of history kept before the
+/// read position (the taps reach `HIST` frames back and `TAPS - HIST` ahead).
+const TAPS: usize = 32;
+const PHASES: usize = 256;
+const HIST: usize = TAPS / 2 - 1;
+
+/// The resampler's kernel: per phase (0..=PHASES, fraction of a frame) its TAPS weights, a sinc cut
+/// off at 0.46 of the source rate under a Kaiser window (β 9), each phase summing to 1.
+fn kernel() -> &'static [[f32; TAPS]] {
+    static K: std::sync::OnceLock<Vec<[f32; TAPS]>> = std::sync::OnceLock::new();
+    K.get_or_init(|| {
+        let i0 = |x: f64| {
+            let (mut sum, mut term) = (1.0f64, 1.0f64);
+            for k in 1..40 {
+                term *= (x / 2.0) * (x / 2.0) / (k as f64 * k as f64);
+                sum += term;
+            }
+            sum
+        };
+        let (fc, beta) = (0.46f64, 9.0f64);
+        (0..=PHASES)
+            .map(|ph| {
+                let frac = ph as f64 / PHASES as f64;
+                let mut row = [0f64; TAPS];
+                for (t, r) in row.iter_mut().enumerate() {
+                    let x = t as f64 - HIST as f64 - frac;
+                    let sinc = if x == 0.0 { 1.0 } else { (std::f64::consts::PI * 2.0 * fc * x).sin() / (std::f64::consts::PI * 2.0 * fc * x) };
+                    let u = x / (TAPS / 2) as f64;
+                    let win = if u.abs() >= 1.0 { 0.0 } else { i0(beta * (1.0 - u * u).sqrt()) / i0(beta) };
+                    *r = sinc * win;
+                }
+                let sum: f64 = row.iter().sum();
+                let mut out = [0f32; TAPS];
+                for t in 0..TAPS {
+                    out[t] = (row[t] / sum) as f32;
+                }
+                out
+            })
+            .collect()
+    })
 }
 
 /// Kyty's and the library's default level from source channel `src` of `sc` to `dst` of `dc`
@@ -757,6 +830,38 @@ mod tests {
         e.add_blocks(one.as_ptr() as usize, 4, &[Block { at: 0, size: 3, repeats: u32::MAX, skip: 5000, samples: 0, user: 0 }]);
         unsafe { e.fill(100, |_, _| true) };
         assert_eq!((e.decoded_samples, e.blocks.len()), (0, 0));
+    }
+
+    /// A 440 Hz tone at 32 kHz through the resampler to 48 kHz: its first image (32,000 − 440
+    /// Hz, heard at 48,000 − 31,560 = 16,440 Hz) more than 70 dB below the tone.
+    #[test]
+    fn the_resampler_leaves_no_image_above_minus_70_db() {
+        let n_in = 32_000 * 2;
+        let tone: Vec<f32> = (0..n_in).map(|k| 0.5 * (2.0 * std::f64::consts::PI * 440.0 * k as f64 / 32_000.0).sin() as f32).collect();
+        let mut v = Voice::new(Kind::Sampler);
+        v.setup(Format { ty: 0x18, channels: 1, rate: 32_000, config: 0 });
+        v.add_blocks(tone.as_ptr() as usize, 4, &[Block { at: 0, size: n_in * 4, repeats: 0, skip: 0, samples: n_in as u32, user: 0 }]);
+        v.play = Play::Playing;
+        let mut out = Vec::new();
+        for _ in 0..300 {
+            unsafe { v.render_sampler(256, 48_000, |_, _| true) };
+            out.extend_from_slice(&v.out);
+        }
+        let seg = &out[48_000..48_000 + 16_384];
+        let level = |f: f64| {
+            let w = 2.0 * std::f64::consts::PI * f / 48_000.0;
+            let (mut re, mut im) = (0f64, 0f64);
+            for (k, &x) in seg.iter().enumerate() {
+                let hann = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * k as f64 / seg.len() as f64).cos();
+                re += x as f64 * hann * (w * k as f64).cos();
+                im += x as f64 * hann * (w * k as f64).sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+        let (tone_level, image) = (level(440.0), level(16_440.0));
+        let db = 20.0 * (image / tone_level).log10();
+        assert!(tone_level > 1000.0, "the tone is there: {tone_level}");
+        assert!(db < -70.0, "the image at {db:.1} dB");
     }
 
     #[test]
