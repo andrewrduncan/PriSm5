@@ -2908,6 +2908,22 @@ impl FreePages {
         self.used[b] = 0;
     }
 
+    /// Bytes of blocks of `n` pages of `page` bytes that lie in pieces of `n / k` pages with no
+    /// page bound, for each `k` of `parts`: what blocks that much smaller would have given back
+    /// already, the pages where they are. Blocks with nothing bound are not counted.
+    fn empty_in_parts<const N: usize>(&self, n: u64, page: u64, parts: [u64; N]) -> [u64; N] {
+        let mut empty = [0; N];
+        for (_, offs) in self.offs.iter().enumerate().filter(|(b, o)| self.used[*b] > 0 && !o.is_empty()) {
+            for (e, k) in empty.iter_mut().zip(parts) {
+                let each = (n / k).max(1);
+                let mut free = vec![0; n.div_ceil(each) as usize];
+                offs.iter().for_each(|o| free[(o / page / each) as usize] += 1);
+                *e += free.iter().filter(|&&f| f == each).count() as u64 * each * page;
+            }
+        }
+        empty
+    }
+
     /// Free pages of video memory, of system memory.
     fn free_pages(&self) -> [usize; 2] {
         let mut n = [0; 2];
@@ -2916,6 +2932,21 @@ impl FreePages {
         }
         n
     }
+}
+
+#[test]
+fn smaller_blocks_would_give_back_their_empty_pieces() {
+    let mut f = FreePages::default();
+    f.add_block(0, false);
+    (0..8).for_each(|_| f.bind_new(0));
+    // Eight pages of 10 bytes, all but the first and the sixth free.
+    [1, 2, 3, 4, 6, 7].iter().for_each(|p| f.give(0, p * 10));
+    // Halves: none; quarters: pages 2 and 3, 6 and 7; single pages: all six.
+    assert_eq!(f.empty_in_parts(8, 10, [2, 4, 8]), [0, 40, 60]);
+    // A block with nothing bound is given back whole, whatever its size.
+    f.add_block(1, false);
+    f.give_new(1, (0..8).map(|p| p * 10));
+    assert_eq!(f.empty_in_parts(8, 10, [2, 4, 8]), [0, 40, 60]);
 }
 
 /// The mirror's blocks in system memory: [now, made in all] (`alloc_system_block`).
@@ -3026,9 +3057,11 @@ pub fn fill_line() -> String {
     let there = |b: &usize| g.mems[*b] != PageMem::default() && g.free.used.get(*b).is_some_and(|&u| u > 0);
     let marks = g.mems.iter().filter(|x| **x != PageMem::default()).count() - (0..g.mems.len()).filter(there).count();
     let [v, s] = fill_of((0..g.mems.len()).filter(there).map(|b| (g.free.tier[b] == 1, g.free.used[b])), (BLOCK / m.page) as u32);
+    let parts = g.free.empty_in_parts(BLOCK / m.page, m.page, [2, 4, 8, 16, 32]).map(|b| (b >> 20).to_string()).join(" / ");
     drop(g);
     let one = |t: (u64, u64, u64)| format!("{} blocks ({} MiB), {} MiB of them bound, {} under a quarter full", t.0, (t.0 * BLOCK) >> 20, (t.1 * m.page) >> 20, t.2);
-    format!("    the mirror's blocks: in video memory {}; in system memory {}; {marks} more with no page of the mirror (its written-bit maps')\n", one(v), one(s))
+    format!("    the mirror's blocks: in video memory {}; in system memory {}; {marks} more with no page of the mirror (its written-bit maps'); held with no page bound {} MiB, of them whole pieces of {} / {} / {} / {} / {} MiB: {parts} MiB\n",
+        one(v), one(s), ((v.0 + s.0) * BLOCK).saturating_sub((v.1 + s.1) * m.page) >> 20, BLOCK >> 21, BLOCK >> 22, BLOCK >> 23, BLOCK >> 24, BLOCK >> 25)
 }
 
 /// The spare block's status line (`SPARE_STATS`).
