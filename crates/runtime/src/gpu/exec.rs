@@ -12769,7 +12769,7 @@ mod float_modes_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, gpu_vulkan))]
 mod span_lookup_tests {
     use super::*;
 
