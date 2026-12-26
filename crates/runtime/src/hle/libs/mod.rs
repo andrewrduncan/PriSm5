@@ -27,6 +27,7 @@ pub mod libc_internal;
 pub mod local_net;
 pub mod missing;
 pub mod ngs2;
+pub mod ngs2_mix;
 pub mod online;
 pub mod ps5svc;
 pub mod random;
