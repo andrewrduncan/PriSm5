@@ -18946,6 +18946,9 @@ pub struct Exec {
     args_read: bool,
     /// A dispatch ran since the last full barrier (draws wait for it).
     dispatched: bool,
+    /// The last dispatch was refused (its program could not be prepared): a tessellated draw's
+    /// domain pass is then not drawn (`Cp::draw_tess`).
+    pub(super) dispatch_refused: bool,
     reported: HashMap<String, u64>,
     /// Bindings read as zeros that the log names ([`zeros_key`]).
     zeros_told: std::collections::HashSet<(u64, usize, u64, u64)>,
@@ -20971,6 +20974,7 @@ impl Exec {
                 barrier_wanted: false,
                 args_read: false,
                 dispatched: false,
+                dispatch_refused: false,
                 reported: HashMap::new(),
                 zeros_told: Default::default(),
                 name: name.to_string(),
@@ -31225,6 +31229,8 @@ impl Exec {
 
     /// Executes a dispatch of `groups` thread groups with the compute state of `cp`.
     pub fn dispatch(&mut self, cp: &Cp, groups: [u32; 3], initiator: u32) {
+        // (Until it is recorded or appended below: every exit before that leaves it out.)
+        self.dispatch_refused = true;
         // `DS_SKIP_CS=<hex program address>,...` (diagnosis): those programs' dispatches are
         // dropped (what reads their output then sees what was there before).
         static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
@@ -31288,7 +31294,8 @@ impl Exec {
             return;
         }
         let t_prog = prog_census().then(std::time::Instant::now);
-        if matches!(super::tune::gpu_chains(), 1 | 2) && self.gpu_append(cp, groups, initiator) {
+        if matches!(super::tune::gpu_chains(), 1 | 2) && shaders::tess_pass() == 0 && self.gpu_append(cp, groups, initiator) {
+            self.dispatch_refused = false;
             if let Some(t) = t_prog {
                 prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
             }
@@ -31300,6 +31307,7 @@ impl Exec {
         if let Some(t) = t_prog {
             prog_note(self.prog_class(), cs_addr(cp), 0, t.elapsed().as_nanos() as u64);
         }
+        self.dispatch_refused = r.as_ref().is_err_and(|e| e != STOPPED);
         if let Err(e) = r {
             if e != STOPPED {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -32154,7 +32162,9 @@ impl Exec {
         // Runs of direct dispatches of one program make it batchable (one
         // with a pipeline already once its batched one is made:
         // `shaders::mark_batchable`).
-        if super::tune::batch_cs() && indirect.is_none() && groups.iter().map(|&g| g as u64).product::<u64>() <= BATCH_SMALL {
+        // (A pass of a tessellated draw, `shaders::with_tess_pass`, is prepared as itself each time.)
+        let tess = shaders::tess_pass() != 0;
+        if super::tune::batch_cs() && !tess && indirect.is_none() && groups.iter().map(|&g| g as u64).product::<u64>() <= BATCH_SMALL {
             let a = cs_addr(cp);
             let pend = |cp: &Cp| super::compile::submit_batched(super::shaders::StageRegs::capture(super::shaders::StageKind::Compute, cp), initiator & (1 << 15) == 0);
             if self.cs_streak.0 == a {
@@ -32189,12 +32199,13 @@ impl Exec {
         let _indirect_laps = shaders::IndirectLaps::new(indirect.is_some());
         // Prepared ahead by the workers (`gpu::ahead`) when it still holds.
         let [pre, _] = cp.take_ahead();
+        let pre = if tess { None } else { pre };
         // `tune join` 1: a later command of the open batched run without its full
         // preparation (3: only predicted here, and compared with the join after the full
         // preparation below).
         let join_mode = super::tune::join();
         let mut fast_pred: Option<Vec<u32>> = None;
-        if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() {
+        if matches!(join_mode, 1 | 3 | 5 | 6) && indirect.is_none() && pre.is_none() && !tess {
             if let Some(mut run) = self.cs_run.take() {
                 match self.join_fast(&mut run, cp, groups, initiator) {
                     Ok(Some(bound)) => {
@@ -32231,7 +32242,7 @@ impl Exec {
         }
         // (Diagnosis: the replay memo, `tune prep_memo`.)
         let memo = super::tune::prep_memo();
-        let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
+        let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx()) && !tess;
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,
@@ -33660,6 +33671,16 @@ fn heap_window_line() -> String {
     format!("    buffers over a whole heap read through the guest page table: {b} in {p} programs translated\n")
 }
 
+/// Status line of the tessellated draws (`Cp::draw_tess`, `DS_TESS`), empty without any.
+fn tess_line() -> String {
+    use super::cp::{TESS_APPENDED, TESS_DRAWS, TESS_FEWER, TESS_HULL_REFUSED, TESS_INSTANCED, TESS_LAYOUT_UNKNOWN, TESS_REFUSED, TESS_UNCULLED};
+    let [draws, instanced, unculled, appended, refused, fewer, unknown, hull_refused] = [&TESS_DRAWS, &TESS_INSTANCED, &TESS_UNCULLED, &TESS_APPENDED, &TESS_REFUSED, &TESS_FEWER, &TESS_LAYOUT_UNKNOWN, &TESS_HULL_REFUSED].map(|c| c.load(Ordering::Relaxed));
+    if draws + refused == 0 {
+        return String::new();
+    }
+    format!("    tessellated draws: {draws} ({instanced} of several instances; {unculled} with the patches the hull stage discards drawn too; {appended} with a pass's parameters appended to its data; {fewer} with fewer patches a workgroup than a threadgroup, to fit the off-chip slot, {unknown} whose slot layout was not followed), {refused} skipped or drawn for one instance alone, {hull_refused} passes whose hull program was refused and whose domain pass was left out\n")
+}
+
 /// Status line of the vertex-stage first-lane reads translated as the lane's own value
 /// (`rdna::translate::vs_first_lane_own`), empty without any.
 fn own_lane_line() -> String {
@@ -33671,7 +33692,7 @@ fn own_lane_line() -> String {
 }
 
 pub fn status() -> String {
-    own_lane_line() + &heap_window_line() + &format!(
+    tess_line() + &own_lane_line() + &heap_window_line() + &format!(
         "    gpu exec: {} dispatches executed ({} with arguments read by the GPU, {} of them from a resident shadow, {} of them behind a barrier of their own, {} through the GPU clamp ({} over arguments guest memory showed absurd, {} found zeroed); {} render passes ended into the next full barrier; draws sampling an attachment of their rendering instance: {} kept it, {} ended it (color written / not, depth z-written / s-written / cleared / not, stored {:?}; pixel shaders {}); {} CP writes by the GPU, {} title timestamps written by the CPU, left to the CPU {:?}; {} buffers shadowed in VRAM, {} not for lack of space; resident shadows: {} reused ({} more written buffers in the copy of another of their dispatch), {} read-only bindings served, {} merges ({} before an in-place use), {} skipped; {} draws executed ({} reading their arguments on the GPU, {} repeating the draw before (chains ended by opcode: {}), {} barriers before a dispatch rewrote them), {} without effect, {} skipped; {} invocations stopped by the loop watchdog; {} fast clears ({} with the fill's value, no wait{}; read from memory and not one code throughout: {} refused, {} with the value of the fill an unknown write had replaced; {} of layers alone; {} taken over by the target bound next with their metadata, {} of them in held work), {} fill-kernel dispatches recorded as buffer fills ({} of them only clearing the GPU-written images they cover, {} MiB not stored), {} dispatches' write notes skipped as repeats; {} completions waited, {}; waits by opcode {}\n",
         EXECUTED.load(Ordering::Relaxed),
         GPU_INDIRECT.load(Ordering::Relaxed),

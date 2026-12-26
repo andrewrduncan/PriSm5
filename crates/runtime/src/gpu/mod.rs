@@ -349,7 +349,7 @@ pub mod tune {
         Tunable { name: "reserved_293", env: "DS_RESERVED_293", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_296", env: "DS_RESERVED_296", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "tess", env: "DS_TESS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
@@ -1112,6 +1112,16 @@ pub mod tune {
 
     const NGS2_RAMP: usize = 278;
 
+    /// Tessellated draws (a patch list with the hull stage on) are drawn: the hull half as a
+    /// dispatch, the domain half as a mesh over its patches (`Cp::draw_tess`). 0: such a draw is
+    /// skipped (its primitive type has no plain form). Read once, at the first draw.
+    pub fn tess() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| get(TESS) != 0)
+    }
+
+    const TESS: usize = 296;
+
     /// Draws with a geometry stage run its program joined with the front half's
     /// (`shaders::fused_back_addr`), as a mesh stage. 0: the front half alone, as before. Read
     /// once: images made for layered drawing and translated programs depend on it.
@@ -1728,7 +1738,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
-        assert_eq!(ALL[GS_MESH].name, "gs_mesh");
+        assert_eq!((ALL[TESS].name, ALL[GS_MESH].name), ("tess", "gs_mesh"));
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");

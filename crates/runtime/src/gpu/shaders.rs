@@ -101,6 +101,10 @@ thread_local! {
     /// Vertex stages prepared inside `without_mesh`: never a mesh stage (`Spec::ngg_mesh` is
     /// for point-list draws).
     static NO_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Stages prepared for a pass of a tessellated draw (`with_tess_pass`): `Spec::tess`.
+    static TESS_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Its parameters, for a pass that takes them appended to its data (`Tess::appended`).
+    static TESS_PARAMS: std::cell::Cell<[u32; 8]> = const { std::cell::Cell::new([0; 8]) };
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2646,7 +2650,7 @@ pub enum StageKind {
 pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
-        let joined = super::tune::gs_mesh();
+        let joined = super::tune::gs_mesh() || super::tune::tess();
         let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).chain(merged_sh(joined)).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
@@ -3097,7 +3101,12 @@ const CS_PGM_LO: u32 = 0x20C;
 const CS_RSRC2: u32 = 0x213;
 const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
-/// The user-data address a merged stage starts with in s[0:1] (`rdna::analysis::USER_ADDR`).
+/// The hull stage's program (a merged LS-HS pair's back half).
+const HS_PGM_LO: u32 = 0x108;
+/// The hull stage's 32 user-data registers (SPI_SHADER_USER_DATA_HS_0 on).
+const HS_USER_DATA: u32 = 0x10C;
+/// The user-data addresses merged stages start with in s[0:1] (`rdna::analysis::USER_ADDR`).
+const USER_DATA_ADDR_HS: u32 = 0x102;
 const USER_DATA_ADDR_GS: u32 = 0x82;
 
 /// Resolves and translates the compute shader bound on `cp`. `wave64` comes
@@ -4168,7 +4177,7 @@ pub fn prep_parts_line() -> String {
 }
 
 pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
-    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 {
+    if super::tune::r2() && matches!(super::tune::gpu_chains(), 0 | 3) && !PROBE_ON.load(std::sync::atomic::Ordering::Relaxed) && FORCE_BATCHED.with(|f| f.get()) == 0 && tess_pass() == 0 {
         return prepare_compute_r2(cp, wave64);
     }
     prep_warm(|| prepare_compute(cp, wave64));
@@ -4176,12 +4185,33 @@ pub fn prepare_compute<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prep
     let sh = |i: u32| cp.sh(i);
     let addr = ((sh(CS_PGM_LO) as u64) | ((sh(CS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(CS_RSRC2);
-    let user: [u32; 16] = std::array::from_fn(|i| sh(CS_USER_DATA + i as u32));
+    // (A tessellated draw's hull pass, a merged stage: USER_DATA_ADDR_HS after the 32 user
+    // words, `rdna::analysis::USER_ADDR`.)
+    let hs_pass = rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS);
+    // (Its user words from the hull stage's own 32 registers when its parameters are appended
+    // (`Tess::appended`): the compute registers hold 16.)
+    let hs_full = hs_pass && rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.appended);
+    let user: [u32; 34] = std::array::from_fn(|i| match i {
+        0..32 if hs_full => sh(HS_USER_DATA + i as u32),
+        0..16 => sh(CS_USER_DATA + i as u32),
+        32 | 33 if hs_pass => sh(USER_DATA_ADDR_HS + i as u32 - 32),
+        _ => 0,
+    });
     let local = [sh(CS_NUM_THREAD) & 0xFFFF, sh(CS_NUM_THREAD + 1) & 0xFFFF, sh(CS_NUM_THREAD + 2) & 0xFFFF];
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    // A tessellated draw's hull pass: the merged LS-HS program, the HS back half (HS_PGM_LO/HI)
+    // linked after the LS front half.
+    let (insts, code_hash, back) = if rdna::translate::tess::Tess::unpack(tess_pass()).is_some_and(|t| t.mode == rdna::translate::tess::MODE_HS) {
+        let hs = ((sh(HS_PGM_LO) as u64) | ((sh(HS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+        link_fused(Some(hs).filter(|&b| b != 0 && b != addr), addr, insts, code_hash)
+    } else {
+        (insts, code_hash, 0)
+    };
     prep_lap(1);
     let mut spec = cs_spec(addr, rsrc2, local, wave64, code_hash, holes_now(addr, code_hash));
+    spec.fused_back = back;
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -5815,10 +5845,47 @@ const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
+/// The pass of a tessellated draw being prepared (`Spec::tess`, 0: none).
+pub fn tess_pass() -> u64 {
+    TESS_PASS.with(|c| c.get())
+}
+
+/// Runs `f` with the stages it prepares made for pass `tess` of a tessellated draw
+/// (`rdna::translate::tess`), with `params` its parameters (the first `Tess::params`, appended to
+/// the data of a pass with `Tess::appended`; the others have theirs in registers).
+pub fn with_tess_pass<T>(tess: u64, params: [u32; 8], f: impl FnOnce() -> T) -> T {
+    let old = TESS_PASS.with(|c| c.replace(tess));
+    let old_params = TESS_PARAMS.with(|c| c.replace(params));
+    let r = f();
+    TESS_PASS.with(|c| c.set(old));
+    TESS_PARAMS.with(|c| c.set(old_params));
+    r
+}
+
+/// The parameters a pass appends to its data (`Tess::appended`) and how many: none for other
+/// stages.
+fn tess_appended(spec: &Spec) -> ([u32; 8], usize) {
+    let n = (translate::tess_appended_dwords(spec) as usize).min(8);
+    (if n == 0 { [0; 8] } else { TESS_PARAMS.with(|c| c.get()) }, n)
+}
+/// A spec made for the pass of a tessellated draw being prepared (`with_tess_pass`): its
+/// parameter SGPRs follow the program's user SGPRs, at s8 on (the merged stages' user data);
+/// never batched, never a mesh stage.
+fn tess_spec(spec: &mut Spec) {
+    let v = tess_pass();
+    let Some(t) = rdna::translate::tess::Tess::unpack(v) else { return };
+    spec.tess = v;
+    spec.user_base = 8;
+    // (Appended parameters: `param_sgpr` is the first SGPR after the stage's own user SGPRs.)
+    spec.user_sgprs = if t.appended { (t.param_sgpr - 8) as u16 } else { (t.param_sgpr - 8 + t.params()) as u16 };
+    spec.batched = false;
+    spec.ngg_mesh = false;
+}
+
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     // (A fused pair takes the full path: its program is two halves.)
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() {
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() && tess_pass() == 0 {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -5846,6 +5913,7 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
         }
     }
+    tess_spec(&mut spec);
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
@@ -10011,6 +10079,14 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
             _ => {}
         }
+    }
+    // A tessellation pass whose user SGPRs leave no room for its parameters: they follow the
+    // data (`Tess::appended`, `translate::tess_params_at`).
+    let (params, n) = tess_appended(spec);
+    if n > 0 {
+        let at = translate::tess_params_at(&tr.plan, spec.learn) as usize;
+        sgpr_data.resize(sgpr_data.len().max(at + n), 0);
+        sgpr_data[at..at + n].copy_from_slice(&params[..n]);
     }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());
