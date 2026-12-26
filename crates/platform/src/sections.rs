@@ -991,6 +991,31 @@ pub mod ahead {
         m.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
     }
 
+    /// Makes the pages of [off, off+len) of the section file `fd` that it doesn't have, cleared;
+    /// those that exist keep their bytes. Not by `fallocate`: its pages are cleared only when a
+    /// processor first touches them. A GPU import pins them as they are, and on some kernels (7.0;
+    /// not 7.3) that later clearing wipes what the GPU has written there since.
+    pub(super) fn make_pages(fd: i32, off: u64, len: u64) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        // (Before Linux 5.14 the call fails: nothing is made ahead there.)
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, off as libc::off_t) };
+        if at == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
+        }
+        let done = loop {
+            if unsafe { libc::madvise(at, len as usize, libc::MADV_POPULATE_WRITE) } == 0 {
+                break Ok(());
+            }
+            let e = Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break Err(e);
+        };
+        unsafe { libc::munmap(at, len as usize) };
+        done
+    }
+
     fn helper(ahead: u64, warn: fn(&str)) {
         let Some(h) = super::handle(super::Sec::Dmem) else { return };
         let fd = h as usize as i32 - 1;
@@ -1004,19 +1029,9 @@ pub mod ahead {
                     AGAIN_MADE[1].fetch_add(1, Relaxed);
                     continue;
                 }
-                // (Pages that exist keep their bytes.)
-                let made = loop {
-                    if unsafe { libc::fallocate(fd, 0, a as libc::off_t, (e - a) as libc::off_t) } == 0 {
-                        break true;
-                    }
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        warn(&format!("mem: direct memory not made ahead again: {err}"));
-                        break false;
-                    }
-                };
-                if made {
-                    AGAIN_MADE[0].fetch_add(e - a, Relaxed);
+                match make_pages(fd, a, e - a) {
+                    Ok(()) => _ = AGAIN_MADE[0].fetch_add(e - a, Relaxed),
+                    Err(err) => warn(&format!("mem: direct memory not made ahead again: {err}")),
                 }
                 continue;
             }
@@ -1032,13 +1047,8 @@ pub mod ahead {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
-            // (Pages that exist keep their bytes.)
             let n = STEP.min(size - done);
-            if unsafe { libc::fallocate(fd, 0, done as libc::off_t, n as libc::off_t) } != 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+            if let Err(e) = make_pages(fd, done, n) {
                 warn(&format!("mem: direct memory not made ahead of use: {e}"));
                 return;
             }
@@ -1050,6 +1060,66 @@ pub mod ahead {
     mod tests {
         /// What was given back is made again once allocated again, only that part, in steps;
         /// what was never given back, or was allocated again already, is not.
+        /// Pages made ahead are cleared when they are made: the kernel counts them as data. Those of
+        /// `fallocate` it counts as a hole until a processor touches them, and clears them then.
+        #[test]
+        fn pages_made_ahead_are_cleared_at_once_and_existing_ones_kept() {
+            let fd = unsafe { libc::memfd_create(c"ahead-test".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            let n = 8 * 4096u64;
+            assert_eq!(unsafe { libc::ftruncate(fd, n as libc::off_t) }, 0);
+            assert_eq!(unsafe { libc::pwrite(fd, [7u8; 4].as_ptr().cast(), 4, 3 * 4096) }, 4);
+            super::make_pages(fd, 4096, n - 4096).unwrap();
+            assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_DATA) }, 4096, "page 0 was not asked for");
+            assert_eq!(unsafe { libc::lseek(fd, 4096, libc::SEEK_HOLE) }, n as libc::off_t, "every page asked for is there");
+            let mut b = [1u8; 4];
+            for (page, want) in [(1, [0u8; 4]), (3, [7; 4]), (7, [0; 4])] {
+                assert_eq!(unsafe { libc::pread(fd, b.as_mut_ptr().cast(), 4, page * 4096) }, 4);
+                assert_eq!(b, want, "page {page}");
+            }
+            unsafe { libc::close(fd) };
+        }
+
+        /// What a device writes into pages made ahead stays when the processor reads them first
+        /// afterwards. (The dma-buf's own mapping stands for the device: it reaches the pages past
+        /// the section file, as an import does.)
+        #[test]
+        #[ignore = "requires /dev/udmabuf"]
+        fn a_devices_writes_to_pages_made_ahead_survive_the_first_read() {
+            #[repr(C)]
+            struct Create {
+                memfd: u32,
+                flags: u32,
+                offset: u64,
+                size: u64,
+            }
+            const UDMABUF_CREATE: u64 = 0x4018_7542;
+            let n = 2u64 << 20;
+            unsafe {
+                let fd = libc::memfd_create(c"ahead-test".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+                assert!(fd >= 0 && libc::ftruncate(fd, n as libc::off_t) == 0);
+                assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
+                super::make_pages(fd, 0, n).unwrap();
+                let dev = libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                assert!(dev >= 0, "no /dev/udmabuf: {}", std::io::Error::last_os_error());
+                let buf = libc::ioctl(dev, UDMABUF_CREATE as _, &Create { memfd: fd as u32, flags: 1, offset: 0, size: n });
+                assert!(buf >= 0, "{}", std::io::Error::last_os_error());
+                let map = |f: i32| {
+                    let a = libc::mmap(std::ptr::null_mut(), n as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f, 0);
+                    assert_ne!(a, libc::MAP_FAILED);
+                    a as *mut u32
+                };
+                let device = map(buf);
+                (0..n as usize / 4096).for_each(|k| device.add(k * 1024).write_volatile(0x5555 + k as u32));
+                let cpu = map(fd);
+                let lost = (0..n as usize / 4096).filter(|&k| cpu.add(k * 1024).read_volatile() != 0x5555 + k as u32).count();
+                assert_eq!(lost, 0, "pages cleared at the processor's first read");
+                libc::munmap(device.cast(), n as usize);
+                libc::munmap(cpu.cast(), n as usize);
+                [buf, dev, fd].into_iter().for_each(|f| _ = libc::close(f));
+            }
+        }
+
         #[test]
         fn given_back_memory_is_made_again_once_allocated_again() {
             use super::{Again, STEP};
