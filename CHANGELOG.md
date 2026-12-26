@@ -15,8 +15,8 @@ finish: what it has prepared is kept for the next start.
 
 ### New games that start
 
-- Gran Turismo 7 now reaches its title screen and Marvel's Spider-Man 2 its first setup menu. Neither is ready to
-  play yet.
+- Gran Turismo 7 now reaches its title screen, Marvel's Spider-Man 2 its first setup menu and SILENT HILL: The Short
+  Message its opening notice. None of them is ready to play yet.
 
 ### NBA 2K27
 
