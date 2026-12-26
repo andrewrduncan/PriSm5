@@ -337,16 +337,16 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "lfe_fold", env: "DS_LFE_FOLD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fuse_in_place", env: "DS_FUSE_IN_PLACE", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_293", env: "DS_RESERVED_293", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "hole_rebuild", env: "DS_HOLE_REBUILD", default: 2, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "tess", env: "DS_TESS", default: 0, value: AtomicU64::new(UNSET) },
@@ -1049,7 +1049,26 @@ pub mod tune {
         get(STENCIL_FEED) != 0
     }
 
+    /// `DS_FUSE_IN_PLACE` (live, default 1): a fused group (`submit_fuse`) plays each batch's
+    /// prologue right before its own commands, every barrier kept (`exec::fused_in_place`).
+    /// 0: all the group's prologues first, the barriers between them cut
+    /// (`exec::seamless_replay`), which let a later batch's uploads, fills and copies run ahead
+    /// of earlier batches' commands: whole frames drawn dark in one game (2026-12-26).
+    pub fn fuse_in_place() -> bool {
+        get(FUSE_IN_PLACE) != 0
+    }
+
+    /// `DS_LFE_FOLD=1` (live, default 0): an 8-channel bed port's LFE channel reaches stereo
+    /// speakers and headphones at -3 dB into both sides, like the centre (`audio2`); 0 leaves it
+    /// out there, as before. A title that puts its low effects on the bed alone (#57) otherwise
+    /// loses them in stereo. 5.1 and 7.1 have the LFE channel either way.
+    pub fn lfe_fold() -> bool {
+        get(LFE_FOLD) != 0
+    }
+
     const STENCIL_FEED: usize = 283;
+    const LFE_FOLD: usize = 284;
+    const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
@@ -1092,6 +1111,15 @@ pub mod tune {
     }
 
     const NGS2_MIX: usize = 292;
+
+    /// Workers of the background rebuild of the pairs a plan with grown hole bits is a stage of
+    /// (`precompile::hole_rebuild`), at most 2; 0: none (queued jobs wait). Live.
+    #[inline]
+    pub fn hole_rebuild() -> u64 {
+        get(HOLE_REBUILD).min(2)
+    }
+
+    const HOLE_REBUILD: usize = 293;
 
     /// NGS2 submixers' UserFx (param 0x20000004): the title's own handler is called on the bus
     /// each grain after its inputs are mixed (`hle::libs::ngs2_mix`). 0: not called (the
@@ -1764,9 +1792,13 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[HOLE_REBUILD].name, "hole_rebuild");
         assert_eq!(ALL[NGS2_USER_FX].name, "ngs2_user_fx");
         assert_eq!(ALL[NGS2_RAMP].name, "ngs2_ramp");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
+        assert_eq!(ALL[LFE_FOLD].name, "lfe_fold");
+        assert_eq!(ALL[FUSE_IN_PLACE].name, "fuse_in_place");
+        assert_eq!(ALL[FUSE_IN_PLACE].default, 1);
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
@@ -3746,6 +3778,7 @@ pub(crate) mod dmempool;
 pub(crate) mod markers;
 pub mod gpures;
 pub mod holes;
+pub mod ctimes;
 pub mod drawcensus;
 #[cfg(target_os = "linux")]
 pub mod native_gfx;
@@ -5275,6 +5308,8 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&markers::line());
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
+    s.push_str(&ctimes::line());
+    s.push_str(&precompile::hole_rebuild_line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());

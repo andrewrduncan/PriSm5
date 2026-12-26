@@ -71,6 +71,12 @@ pub fn compiling() -> u64 {
     0
 }
 
+pub fn compiling_quiet() -> u64 {
+    0
+}
+
+pub fn quiet_thread() {}
+
 pub fn status() -> String {
     crate::gpu::hal::metal::store::status()
 }

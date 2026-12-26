@@ -49,11 +49,22 @@ static OFF: AtomicBool = AtomicBool::new(false);
 /// Seconds since the title's last frame while a compile holds it up (0: it runs).
 static STILL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Milliseconds since the title's last frame, as the vblank thread last saw it (`standstill`).
+static SINCE_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a frame waits for a compile now: none for a quarter second and a compile from source
+/// running (not the quiet ones, `pcache::quiet_thread`). Background work for later starts pauses
+/// for it (`gpu::precompile::hole_rebuild`).
+pub fn frame_waits_for_compile() -> bool {
+    SINCE_FRAME_MS.load(Relaxed) >= 250 && crate::gpu::pcache::compiling() > 0
+}
+
 /// Asked by the vblank thread at each tick with the time since the title's last frame: whether to
 /// show that frame again for the box's sake. The overlays are drawn with a frame, and one that
 /// waits for its pipeline on the drawing thread can take minutes (NBA 2K27 on Windows, 2026-12-26):
 /// without this the box would be missing, or stand still, just then.
 pub fn standstill(since_frame: Duration) -> bool {
+    SINCE_FRAME_MS.store(since_frame.as_millis() as u64, Relaxed);
     let still = since_frame >= SHOW_AFTER && !OFF.load(Relaxed) && crate::gpu::pcache::compiling() > 0;
     STILL.store(if still { since_frame.as_secs() } else { 0 }, Relaxed);
     still
