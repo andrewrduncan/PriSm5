@@ -22367,16 +22367,17 @@ impl Exec {
             return;
         }
         let r = if mode == 3 {
+            let since = super::precache::watch(base, bytes);
             // (Its own writes are noted: what is noted from here on takes it out again.)
             if self.held {
                 let fills = &self.held_fills;
                 super::images::with(|im| im.single_colour_held(base, bytes, element, fills)).map(|(key, c)| {
                     self.held_later.retain(|l| l.key != key);
-                    self.held_later.push(super::images::SingleLater { key, base, bytes, element: element.to_vec() });
+                    self.held_later.push(super::images::SingleLater { key, base, bytes, element: element.to_vec(), since });
                     format!("{c:?} (held, kept at its commit)")
                 })
             } else {
-                super::images::with(|im| im.keep_single(base, bytes, element)).map(|c| format!("{c:?}"))
+                super::images::with(|im| im.keep_single(base, bytes, element, since)).map(|c| format!("{c:?}"))
             }
         } else if self.held {
             // (Recorded in the stretch, settled at its commit: `images::HeldSingles`. The keys'
@@ -29074,7 +29075,7 @@ impl Exec {
         }
         // (After the stretch's overwrites, which hold the passes' own, and its fills of the keys.)
         for l in std::mem::take(&mut self.held_later) {
-            if let Err(why) = super::images::with(|im| im.keep_single(l.base, l.bytes, &l.element)) {
+            if let Err(why) = super::images::with(|im| im.keep_single(l.base, l.bytes, &l.element, l.since)) {
                 note_single_refused(why);
             }
         }
