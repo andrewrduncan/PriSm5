@@ -1,12 +1,15 @@
-//! libSceNgs2, the console's software synthesizer, silent: systems, racks and voices exist and
-//! take their commands, every voice reads as stopped, and a render writes silence. A title that
-//! plays its music and effects through NGS2 runs, without that sound.
-//! (The samplers, filters and reverbs, and custom racks' own modules, are not implemented.)
+//! libSceNgs2, the console's software synthesizer (#57): systems, racks and voices take their
+//! params and commands into the mixer (ngs2_mix.rs: samplers → submixers → mastering → the render
+//! buffers), and voices report their states from it. PCM samplers sound; other waveform types keep
+//! their time in silence until their decoders come. Reverb is dry; filters, envelopes and custom
+//! racks' modules are not implemented (unknown params and commands are logged once each).
 
 use crate::hle::{Registry, stub_log};
 use crate::{reg, sysv};
+use super::ngs2_mix::{Block, Buffer, Format, Kind, Mixer, Play, Voice};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const ERR_INVALID_OUT_ADDRESS: i32 = 0x804A_0053u32 as i32;
 const ERR_INVALID_BUFFER_INFO: i32 = 0x804A_0207u32 as i32;
@@ -65,6 +68,107 @@ struct Objects {
 }
 
 static OBJECTS: Mutex<Objects> = Mutex::new(Objects::new());
+
+/// The mixers by system handle, and each rack's system and kind: NGS2's own lock, taken on the
+/// title's audio and game threads only (never by the graphics threads).
+struct Mix {
+    systems: BTreeMap<u64, (Mixer, usize)>,
+    racks: BTreeMap<u64, (u64, Kind)>,
+    voices: BTreeMap<u64, u64>,
+}
+
+static MIX: Mutex<Mix> = Mutex::new(Mix { systems: BTreeMap::new(), racks: BTreeMap::new(), voices: BTreeMap::new() });
+
+/// Grains rendered, the time they took (ns), and the longest one.
+static GRAINS: AtomicU64 = AtomicU64::new(0);
+static GRAIN_NS: AtomicU64 = AtomicU64::new(0);
+static GRAIN_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static PLAYING: AtomicU64 = AtomicU64::new(0);
+
+/// The status line: grains, the mean and longest time a grain took, voices playing.
+pub fn status() -> String {
+    let n = GRAINS.load(Ordering::Relaxed);
+    if n == 0 {
+        return String::new();
+    }
+    format!(
+        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; {} voice(s) playing at the last\n",
+        n,
+        GRAIN_NS.load(Ordering::Relaxed) as f64 / n as f64 / 1e6,
+        GRAIN_MAX_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        PLAYING.load(Ordering::Relaxed)
+    )
+}
+
+/// An id not handled here, logged once with its size (param or command).
+fn unknown(what: &str, id: u32, size: u32) {
+    static SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let cmd = what == "command";
+    let mut g = SEEN.lock();
+    if !g.contains(&(id, cmd)) {
+        g.push((id, cmd));
+        crate::warn!("ngs2: {what} {id:#010x} (size {size}) not handled: ignored");
+    }
+}
+
+impl Mix {
+    fn voice(&mut self, h: u64) -> Option<&mut Voice> {
+        let sys = *self.voices.get(&h)?;
+        self.systems.get_mut(&sys)?.0.voices.get_mut(&h)
+    }
+}
+
+/// Applies one VoiceControl param to its voice; false where the id is not known.
+unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
+    let u = |k: usize| (p.add(8 + 4 * k) as *const u32).read_unaligned();
+    let q = |k: usize| (p.add(8 + 8 * k) as *const u64).read_unaligned();
+    let ports = super::ngs2_mix::PORTS as u32;
+    match id {
+        0x0000_0001 => {
+            let (m, n, levels) = (u(0) as usize, u(1) as usize, q(1) as *const f32);
+            if m < v.matrices.len() && !levels.is_null() {
+                v.matrices[m] = std::slice::from_raw_parts(levels, n.min(64)).to_vec();
+            }
+        }
+        0x0000_0002 if u(0) < ports => v.ports[u(0) as usize].volume = f32::from_bits(u(1)),
+        0x0000_0003 if u(0) < ports => v.ports[u(0) as usize].matrix = u(1) as i32,
+        0x0000_0004 => {}
+        0x0000_0005 if u(0) < ports => {
+            let d = q(1);
+            v.ports[u(0) as usize].dest = (d != 0).then_some(d);
+            v.ports[u(0) as usize].input = u(1);
+        }
+        0x0000_0006 => {
+            if !v.event(u(0)) {
+                unknown("event", u(0), size);
+            }
+        }
+        0x1000_0000 if v.kind == Kind::Sampler => v.setup(Format { ty: u(0), channels: u(1), rate: u(2), config: u(3) }),
+        0x1000_0001 if v.kind == Kind::Sampler => {
+            let (data, flags, count, list) = (q(0) as usize, u(2), u(3) as usize, q(2) as *const u8);
+            let blocks: Vec<Block> = (0..count.min(64))
+                .map(|k| {
+                    let b = list.add(k * 40);
+                    let w = |o: usize| (b.add(o) as *const u32).read_unaligned();
+                    Block { at: (b as *const u64).read_unaligned() as usize, size: (b.add(8) as *const u64).read_unaligned() as usize, repeats: w(16), skip: w(20), samples: w(24), user: (b.add(32) as *const u64).read_unaligned() }
+                })
+                .collect();
+            if !list.is_null() || count == 0 {
+                v.add_blocks(data, flags, &blocks);
+            }
+        }
+        0x1000_0005 if v.kind == Kind::Sampler => {
+            let r = f32::from_bits(u(0));
+            if r > 0.0 && r < 16.0 {
+                v.ratio = r;
+            }
+        }
+        0x2000_0000 | 0x3000_0000 if matches!(v.kind, Kind::Submixer | Kind::Mastering) => v.channels = u(0).clamp(1, 8),
+        0x3000_0005 if v.kind == Kind::Mastering => v.output_id = u(0),
+        _ => return false,
+    }
+    true
+}
 
 impl Objects {
     const fn new() -> Objects {
@@ -218,14 +322,23 @@ sysv! {
     fn sceNgs2SystemCreateWithAllocator(option: *const u8, allocator: *const u8, out: *mut u64) -> i32 {
         if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         *out = OBJECTS.lock().add(Obj::System);
+        // The option's usual grain and rate (NULL: 256 samples at 48 kHz).
+        let (grain, rate) = if option.is_null() { (256, 48_000) } else {
+            let w = option.add(8 + 64 + 32 + 4) as *const u32;
+            (w.add(1).read_unaligned().clamp(64, 1024) as usize, w.add(2).read_unaligned().clamp(8_000, 192_000))
+        };
+        MIX.lock().systems.insert(*out, (Mixer::new(rate), grain));
         if tracing() { trace("SystemCreate option", 0, option, if option.is_null() { 0 } else { SYSTEM_OPTION_BYTES }, format_args!("allocator {allocator:p}, handle {:#x}", *out)); }
-        stub_log("sceNgs2SystemCreateWithAllocator (NGS2 is silent here: no synthesis)", 0);
         0
     }
     fn sceNgs2SystemDestroy(system: u64, out: *mut u8) -> i32 {
         let mut g = OBJECTS.lock();
         if !g.is_system(system) { return ERR_INVALID_SYSTEM_HANDLE; }
         g.remove_system(system);
+        let mut m = MIX.lock();
+        m.systems.remove(&system);
+        m.racks.retain(|_, (s, _)| *s != system);
+        m.voices.retain(|_, s| *s != system);
         0
     }
     fn sceNgs2RackCreateWithAllocator(system: u64, id: u32, option: *const u8, allocator: *const u8, out: *mut u64) -> i32 {
@@ -235,13 +348,23 @@ sysv! {
         *out = g.add(Obj::Rack(system));
         let h = *out;
         drop(g);
+        MIX.lock().racks.insert(h, (system, Kind::of_rack(id)));
         if tracing() { trace("RackCreate", id as u64, option, if option.is_null() { 0 } else { 128 }, format_args!("system {system:#x}, rack id {id:#x}, handle {h:#x} (option's first 128 bytes)")); }
         0
     }
     fn sceNgs2RackDestroy(rack: u64, out: *mut u8) -> i32 {
         let mut g = OBJECTS.lock();
         if !g.is_rack(rack) { return ERR_INVALID_RACK_HANDLE; }
+        let gone: Vec<u64> = g.map.iter().filter(|(_, o)| matches!(o, Obj::Voice(r, _) if *r == rack)).map(|(&h, _)| h).collect();
         g.remove_rack(rack);
+        drop(g);
+        let mut m = MIX.lock();
+        m.racks.remove(&rack);
+        for h in gone {
+            if let Some(sys) = m.voices.remove(&h) {
+                if let Some((mx, _)) = m.systems.get_mut(&sys) { mx.voices.remove(&h); }
+            }
+        }
         0
     }
     fn sceNgs2RackGetVoiceHandle(rack: u64, index: u32, out: *mut u64) -> i32 {
@@ -249,15 +372,56 @@ sysv! {
         let mut g = OBJECTS.lock();
         if !g.is_rack(rack) { return ERR_INVALID_RACK_HANDLE; }
         *out = g.voice(rack, index);
+        let h = *out;
+        drop(g);
+        let mut m = MIX.lock();
+        if let Some(&(sys, kind)) = m.racks.get(&rack) {
+            m.voices.insert(h, sys);
+            if let Some((mx, _)) = m.systems.get_mut(&sys) {
+                mx.voices.entry(h).or_insert_with(|| Voice::new(kind));
+            }
+        }
         0
     }
     fn sceNgs2VoiceControl(voice: u64, params: *const u8) -> i32 {
         if tracing() && !params.is_null() { trace_params(voice, params); }
-        if OBJECTS.lock().is_voice(voice) { 0 } else { ERR_INVALID_VOICE_HANDLE }
+        if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
+        if params.is_null() { return 0; }
+        let mut m = MIX.lock();
+        let Some(v) = m.voice(voice) else { return 0 };
+        let mut p = params;
+        for _ in 0..64 {
+            let (size, next, id) = ((p as *const u16).read_unaligned(), (p.add(2) as *const i16).read_unaligned(), (p.add(4) as *const u32).read_unaligned());
+            if !apply_param(v, id, p, size as u32) {
+                unknown("param", id, size as u32);
+            }
+            if next <= 0 { break; }
+            p = p.offset(next as isize);
+        }
+        0
     }
     fn sceNgs2VoiceRunCommands(voice: u64, commands: *const u8, num: u32) -> i32 {
         if tracing() && !commands.is_null() { trace("VoiceRunCommands", (commands as *const u32).read_unaligned() as u64, commands, (num as usize).clamp(1, 8) * 32, format_args!("voice {voice:#x}, num {num} (32 bytes per command shown, at most 8; key = the first word)")); }
-        if OBJECTS.lock().is_voice(voice) { 0 } else { ERR_INVALID_VOICE_HANDLE }
+        if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
+        if commands.is_null() { return 0; }
+        let mut m = MIX.lock();
+        let Some(v) = m.voice(voice) else { return 0 };
+        // Commands of 16 bytes: {u32 id (low 24 bits the command, the top 8 a port or matrix), u8
+        // flags, u8 type, u16 count, the value (u32, i32, f32 or a pointer to levels)}.
+        for k in 0..num as usize {
+            let c = commands.add(k * 16);
+            let id = (c as *const u32).read_unaligned();
+            let count = (c.add(6) as *const u16).read_unaligned() as usize;
+            let (value, index) = ((c.add(8) as *const u64).read_unaligned(), (id >> 24) as usize);
+            match id & 0xff_ffff {
+                2 => { if !v.event(value as u32) { unknown("event", value as u32, 16); } }
+                5 if index < v.matrices.len() && value != 0 => v.matrices[index] = std::slice::from_raw_parts(value as *const f32, count.min(64)).to_vec(),
+                6 if index < v.ports.len() => v.ports[index].volume = f32::from_bits(value as u32),
+                7 if index < v.ports.len() => v.ports[index].matrix = value as u32 as i32,
+                _ => unknown("command", id, 16),
+            }
+        }
+        0
     }
     /// A voice's state, `size` bytes of it: flags 0, neither in use nor playing.
     fn sceNgs2VoiceGetState(voice: u64, state: *mut u8, size: u64) -> i32 {
@@ -265,13 +429,25 @@ sysv! {
         if state.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
         std::ptr::write_bytes(state, 0, size as usize);
+        let mut m = MIX.lock();
+        let Some(v) = m.voice(voice) else { return 0 };
+        let mut st = [0u8; 56];
+        st[..4].copy_from_slice(&v.state_flags().to_le_bytes());
+        if v.kind == Kind::Sampler {
+            st[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+            st[24..32].copy_from_slice(&v.decoded_samples.to_le_bytes());
+            st[32..40].copy_from_slice(&v.decoded_bytes.to_le_bytes());
+            st[40..48].copy_from_slice(&v.current_user.to_le_bytes());
+            st[48..56].copy_from_slice(&v.waveform_data.to_le_bytes());
+        }
+        std::ptr::copy_nonoverlapping(st.as_ptr(), state, (size as usize).min(56));
         0
     }
-    /// A voice's state flags: none (stopped, as every voice here).
+    /// A voice's state flags, as its state says.
     fn sceNgs2VoiceGetStateFlags(voice: u64, flags: *mut u32) -> i32 {
         if flags.is_null() { return ERR_INVALID_OUT_ADDRESS; }
         if !OBJECTS.lock().is_voice(voice) { return ERR_INVALID_VOICE_HANDLE; }
-        *flags = 0;
+        *flags = MIX.lock().voice(voice).map_or(0, |v| v.state_flags());
         0
     }
     /// The default options: 256-sample grains of at most 512, 48 kHz, voices of up to 8 channels.
@@ -330,10 +506,21 @@ sysv! {
         if !OBJECTS.lock().is_system(system) { return ERR_INVALID_SYSTEM_HANDLE; }
         if infos.is_null() && num != 0 { return ERR_INVALID_BUFFER_INFO; }
         if tracing() { trace("SystemRender", num as u64, infos as *const u8, num as usize * 24, format_args!("system {system:#x}, num {num} (24 bytes per info)")); }
-        for i in 0..num as usize {
-            let (buffer, size) = (*infos.add(i * 3) as *mut u8, *infos.add(i * 3 + 1) as usize);
-            if !buffer.is_null() { std::ptr::write_bytes(buffer, 0, size); }
-        }
+        let buffers: Vec<Buffer> = (0..num as usize).map(|i| {
+            let w = *infos.add(i * 3 + 2);
+            Buffer { at: *infos.add(i * 3) as usize, size: *infos.add(i * 3 + 1) as usize, ty: w as u32, channels: (w >> 32) as u32 }
+        }).collect();
+        let t = std::time::Instant::now();
+        let mut m = MIX.lock();
+        let Some((mx, grain)) = m.systems.get_mut(&system) else { return ERR_INVALID_SYSTEM_HANDLE };
+        let grain = *grain;
+        mx.render(grain, &buffers);
+        PLAYING.store(mx.voices.values().filter(|v| v.play == Play::Playing).count() as u64, Ordering::Relaxed);
+        drop(m);
+        let ns = t.elapsed().as_nanos() as u64;
+        GRAINS.fetch_add(1, Ordering::Relaxed);
+        GRAIN_NS.fetch_add(ns, Ordering::Relaxed);
+        GRAIN_MAX_NS.fetch_max(ns, Ordering::Relaxed);
         0
     }
 }
@@ -413,6 +600,76 @@ mod tests {
             assert_eq!(sceNgs2SystemDestroy(s, std::ptr::null_mut()), 0);
         }
         assert!(one[..16] == [0; 16] && one[16..] == [0xff; 8] && two == [0; 8]);
+    }
+
+    /// A param of the chain: {u16 size, s16 next, u32 id} and its payload words.
+    fn param(id: u32, words: &[u32], last: bool) -> Vec<u8> {
+        let size = 8 + 4 * words.len();
+        let mut v = Vec::with_capacity(size);
+        v.extend((size as u16).to_le_bytes());
+        v.extend((if last { 0 } else { size as i16 }).to_le_bytes());
+        v.extend(id.to_le_bytes());
+        for w in words {
+            v.extend(w.to_le_bytes());
+        }
+        v
+    }
+
+    fn lo(x: u64) -> u32 {
+        x as u32
+    }
+    fn hi(x: u64) -> u32 {
+        (x >> 32) as u32
+    }
+
+    /// Through the library's calls as a title makes them: a PCM16 sampler patched to a stereo
+    /// mastering voice that writes render buffer 1 (f32); the samples come out, the state says
+    /// playing and how many were decoded, and Empty once the block has played.
+    #[test]
+    fn a_pcm16_voice_sounds_through_the_calls_and_reports_its_state() {
+        let pcm: Vec<i16> = (1..=1024).map(|k| (k * 30) as i16).collect();
+        let (mut sys, mut sr, mut mr, mut sv, mut mv) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        unsafe {
+            assert_eq!(sceNgs2SystemCreateWithAllocator(std::ptr::null(), std::ptr::null(), &mut sys), 0);
+            assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x1000, std::ptr::null(), std::ptr::null(), &mut sr), 0);
+            assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x3000, std::ptr::null(), std::ptr::null(), &mut mr), 0);
+            assert_eq!(sceNgs2RackGetVoiceHandle(sr, 0, &mut sv), 0);
+            assert_eq!(sceNgs2RackGetVoiceHandle(mr, 0, &mut mv), 0);
+            let mut m = param(0x3000_0000, &[2, 0], false);
+            m.extend(param(0x3000_0005, &[1, 0], false));
+            m.extend(param(0x0000_0006, &[1], true));
+            assert_eq!(sceNgs2VoiceControl(mv, m.as_ptr()), 0);
+            // One block: offset 0, 2048 bytes, no repeats or skip, 512 frames (two grains), user data 9.
+            let mut block = Vec::new();
+            for w in [0u64, 2048] { block.extend(w.to_le_bytes()); }
+            for w in [0u32, 0, 512, 0] { block.extend(w.to_le_bytes()); }
+            block.extend(9u64.to_le_bytes());
+            let (data, list) = (pcm.as_ptr() as u64, block.as_ptr() as u64);
+            let mut c = param(0x1000_0000, &[0x12, 2, 48_000, 0, 0, 0, 0, 0], false);
+            c.extend(param(0x1000_0001, &[lo(data), hi(data), 4, 1, lo(list), hi(list)], false));
+            c.extend(param(0x0000_0005, &[0, 0, lo(mv), hi(mv)], false));
+            c.extend(param(0x0000_0006, &[1], true));
+            assert_eq!(sceNgs2VoiceControl(sv, c.as_ptr()), 0);
+            let mut flags = 7u32;
+            assert_eq!(sceNgs2VoiceGetStateFlags(sv, &mut flags), 0);
+            assert_eq!(flags, 1, "PLAY reads as 1 until the render");
+            let (mut a, mut b) = (vec![1.0f32; 6 * 256], vec![1.0f32; 2 * 256]);
+            let infos = [a.as_mut_ptr() as u64, (a.len() * 4) as u64, 0x18 | 6 << 32, b.as_mut_ptr() as u64, (b.len() * 4) as u64, 0x18 | 2 << 32];
+            assert_eq!(sceNgs2SystemRender(sys, infos.as_ptr(), 2), 0);
+            assert!(a.iter().all(|&x| x == 0.0), "buffer 0: nobody writes it");
+            assert_eq!(b[0], 30.0 / 32768.0, "left of the first frame");
+            assert_eq!(b[1], 60.0 / 32768.0, "right of the first frame");
+            assert_eq!(b[2 * 127 + 1], (256 * 30) as f32 / 32768.0, "right of frame 127");
+            let mut st = [0u8; 56];
+            assert_eq!(sceNgs2VoiceGetState(sv, st.as_mut_ptr(), 56), 0);
+            assert_eq!(u32::from_le_bytes(st[..4].try_into().unwrap()), 3, "playing");
+            assert!(u64::from_le_bytes(st[24..32].try_into().unwrap()) >= 256, "frames decoded");
+            assert_eq!(u64::from_le_bytes(st[40..48].try_into().unwrap()), 9, "the block's user data");
+            for _ in 0..3 { assert_eq!(sceNgs2SystemRender(sys, infos.as_ptr(), 2), 0); }
+            assert_eq!(sceNgs2VoiceGetStateFlags(sv, &mut flags), 0);
+            assert_eq!(flags, 0, "Empty once its block has played");
+            assert_eq!(sceNgs2SystemDestroy(sys, std::ptr::null_mut()), 0);
+        }
     }
 
     #[test]
