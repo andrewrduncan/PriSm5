@@ -7760,6 +7760,17 @@ fn queue_serial() -> bool {
     super::tune::queue_serial()
 }
 
+/// `tune queue_serial`'s flag `0x1000`: deferred executors (the compute queues' hand-overs among
+/// them) take the wait too; without it only immediate ones do, as before (2026-12-26: with
+/// `queue_serial 1` acb0x28 had waited once in 20002, MW4 m177).
+const SERIAL_DEFERRED: u64 = 0x1000;
+
+/// Whether a submission takes `tune queue_serial`'s wait: immediate executors always, deferred ones
+/// with `SERIAL_DEFERRED`, parallel workers never.
+fn serial_takes(v: u64, deferred: bool, par_worker: bool) -> bool {
+    !par_worker && (!deferred || v & SERIAL_DEFERRED != 0)
+}
+
 /// Whether executor `name` is the queue `tune queue_serial` names (`queue_serial`).
 fn serial_queue_is(v: u64, name: &str) -> bool {
     match v {
@@ -7819,6 +7830,10 @@ fn serial_queue_names_one_queue() {
     assert_eq!(serial_wait_for(0x400, "gpu-gfx", &last, 12), 10);
     assert_eq!(serial_wait_for(0x400, "gpu-acb0x28", &last, 12), 0);
     assert_eq!(serial_wait_for(0x403, "gpu-acb0x28", &last, 12), 0, "one join: graphics only");
+    // 0x1228: deferred acb0x28 hand-overs wait for the graphics queue's latest batch.
+    assert!(serial_takes(0x1228, true, false) && !serial_takes(0x228, true, false) && serial_takes(0x228, false, false));
+    assert!(!serial_takes(0x1228, true, true), "parallel workers never");
+    assert_eq!(serial_wait_for(0x1228 & !SERIAL_DEFERRED, "gpu-acb0x28", &last, 12), 10);
 }
 
 /// `queue_serial` `0x400 | k`: graphics batches handed over since the replayed frame began
@@ -22356,9 +22371,9 @@ impl Exec {
             super::hitch::note_since(super::hitch::Kind::GpuWait, t, || format!("deferred CP writes (batch {})", self.submit_after));
             st.restart();
         }
-        let _serial = (queue_serial() && !self.deferred && !self.par_worker).then(|| {
+        let _serial = (queue_serial() && serial_takes(super::tune::queue_serial_value(), self.deferred, self.par_worker)).then(|| {
             let mut g = QUEUE_SERIAL.lock();
-            let mut v = super::tune::queue_serial_value();
+            let mut v = super::tune::queue_serial_value() & !SERIAL_DEFERRED;
             if v & !0xFF == 0x400 && v & 0xFF != 0 && self.name == "gpu-gfx" {
                 // One join only: before the frame's (k+1)-th graphics batch.
                 let n = SERIAL_GFX_IN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
