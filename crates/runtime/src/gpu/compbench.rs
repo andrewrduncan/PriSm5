@@ -195,7 +195,7 @@ fn guess_report(src: &dsconfig::zar::Source) -> i32 {
                         // plan's count: this one an older build's.)
                         let stale = specs.iter().any(|o| o.resources.len() == g2.resources.len());
                         *other_why.entry(if stale { "resource count (another spec of the program has the plan's)" } else { "resource count" }).or_default() += 1;
-                        let kinds = |v: &[ResSpec]| v.iter().map(|r| match r { ResSpec::Buffer { .. } => 'b', ResSpec::Image { .. } => 'i', ResSpec::Sampler => 's', ResSpec::Global => 'g' }).collect::<String>();
+                        let kinds = |v: &[ResSpec]| v.iter().map(|r| match r { ResSpec::Buffer { .. } => 'b', ResSpec::Image { .. } => 'i', ResSpec::Sampler => 's', ResSpec::TexelSampler => 't', ResSpec::Global => 'g' }).collect::<String>();
                         *pairs.entry(format!("resources {} -> {}", kinds(&g2.resources), kinds(&actual.resources))).or_default() += 1;
                     } else if g2.wave64 != actual.wave64 {
                         *other_why.entry("wave64").or_default() += 1;
