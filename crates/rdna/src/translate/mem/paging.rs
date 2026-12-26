@@ -179,7 +179,7 @@ pub(super) fn guest_dwords(tr: &mut T, a: Word, n: u32, linear: Option<usize>) -
 /// load itself). All else is behind the branch ([`rare_entry`]).
 #[allow(clippy::type_complexity)]
 pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, Option<(Word, Word)>, Word)> {
-    use crate::translate::{PT_BASE, PT_DIR, PT_END, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT};
+    use crate::translate::{PT_BASE, PT_DIR, PT_FLAGS, PT_IN_MIRROR, PT_KNOWN, PT_PAGE_SHIFT, REL_END};
     const { assert!(PT_DIR <= u32::MAX as u64) };
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     if let Some(d) = tr.one_piece {
@@ -189,7 +189,7 @@ pub(super) fn pt_lookup(tr: &mut T, a: Word, linear: Option<usize>) -> R<(Word, 
     let pt = page_table(tr)?;
     let first = tr.u64c(PT_BASE);
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
-    let span = tr.u64c(PT_END - PT_BASE);
+    let span = tr.u64c(REL_END);
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let z64 = tr.u64c(0);
     if tr.spec.pt_linear {
@@ -269,10 +269,10 @@ pub(in crate::translate) enum Side {
 /// read through the table have none, and the mirror may hold them current all the same. (One it does
 /// not is taken from guest memory before its next use, which holds the store too.)
 pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
-    use crate::translate::{PT_BASE, PT_END};
+    use crate::translate::{PT_BASE, REL_END};
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let pt = page_table(tr)?;
-    let (first, span, z64) = (tr.u64c(PT_BASE), tr.u64c(PT_END - PT_BASE), tr.u64c(0));
+    let (first, span, z64) = (tr.u64c(PT_BASE), tr.u64c(REL_END), tr.u64c(0));
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let inside = mirror_holds(tr, rel, inside)?;

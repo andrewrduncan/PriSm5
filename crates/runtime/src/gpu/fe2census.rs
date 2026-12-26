@@ -9,6 +9,7 @@
 //! window's flips, and the GPU-written pages front end 2 knows of in each
 //! mapping; `profile reset` starts a new window.
 
+use rdna::translate::{rel_clip, rel_meets};
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -63,7 +64,7 @@ pub fn reset() {
     }
     let (maps, mtypes): (Vec<_>, Vec<i32>) = {
         let st = crate::mem::mapping_read();
-        st.all().filter(|v| v.start < MIRROR_END && v.end() > MIRROR_BASE && v.kind != crate::mem::VmaKind::Reserved).map(|v| ((v.start, v.end(), v.kind, v.prot, v.name.clone()), v.mtype)).unzip()
+        st.all().filter(|v| rel_meets(v.start, v.end()) && v.kind != crate::mem::VmaKind::Reserved).map(|v| ((v.start, v.end(), v.kind, v.prot, v.name.clone()), v.mtype)).unzip()
     };
     let mut w = WINDOW.write();
     for c in &COUNTS {
@@ -166,7 +167,7 @@ pub fn report() -> String {
     let mut rows: Vec<Row> = (0..w.maps.len().min(SLOTS))
         .map(|s| {
             let c = &COUNTS[s];
-            let (a, e) = (w.maps[s].0.max(MIRROR_BASE), w.maps[s].1.min(MIRROR_END));
+            let (a, e) = rel_clip(w.maps[s].0, w.maps[s].1);
             Row {
                 s,
                 takes: std::array::from_fn(|k| c.takes[k].load(Ordering::Relaxed)),

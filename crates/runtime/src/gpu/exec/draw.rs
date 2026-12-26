@@ -5,6 +5,7 @@
 //! by guest address); draws record into the queue's command buffer inside
 //! dynamic-rendering instances that last while the attachments stay the same.
 
+use rdna::translate::{rel_holds};
 use crate::gpu::hal;
 use super::*;
 use crate::gpu::images::{self, Surface, Target};
@@ -319,7 +320,7 @@ impl Exec {
             let Some(size) = v.byte_size() else { continue };
             if size <= super::CPU_SNAP_BYTES.max(super::super::tune::pre_max())
                 || size & 15 != 0 || size > u32::MAX as u64
-                || v.base < rdna::translate::PT_BASE || v.base + size > rdna::translate::PT_END
+                || !rel_holds(v.base, v.base + size)
             {
                 continue;
             }
