@@ -4415,6 +4415,9 @@ impl Exec {
                         if d.used.stamp_drawn(frame) {
                             images::drawn_again(&d.key);
                         }
+                        if f.s_write || f.clear_s {
+                            d.used.stamp_stencil();
+                        }
                     }
                 }
                 for k in 5..9 {
@@ -4778,6 +4781,10 @@ impl Exec {
                     if let Some(d) = &depth {
                         if d.used.stamp_drawn(frame) {
                             images::drawn_again(&d.key);
+                        }
+                        // (The stencil's own order: depth-only draws leave it, `stencil_written_last`.)
+                        if s_write || clear_s {
+                            d.used.stamp_stencil();
                         }
                     }
                 }
