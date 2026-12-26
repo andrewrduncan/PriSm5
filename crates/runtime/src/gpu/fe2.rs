@@ -3064,8 +3064,8 @@ pub fn fe3_scan_dry2() -> [u64; 22] {
 }
 
 fn take_all() -> bool {
-    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DS_FE2_TAKE_ALL").ok().as_deref() == Some("1"))
+    // (Diagnosis, sports/mw4-faultb: live as `tune fe2_take_all`, same variable.)
+    super::tune::fe2_take_all()
 }
 
 /// Uploads the pages of [a, b) M lacks (not `mine`) and marks its valid

@@ -846,6 +846,8 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         let (own, other) = if ro_set[b] { (d(1), d(0)) } else { (d(0), d(1)) };
         crate::info!("replay plan block {}: read_order {}: programs translated after iteration 10: {own} with it, {other} with the other setting{}", b + 1, ro_set[b] as u8, if other > 0 { " (the block does not count)" } else { "" });
     }
+    let fb = super::exec::FE2_CPU_BYTES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    crate::info!("replay: fe2_cpu_bytes uploads (all blocks): {} pages compared with their shadow, {} dwords sent of them, {} pages sent whole the first time, {} whole past the shadows' limit", fb[0], fb[1], fb[2], fb[3]);
     if picture_enabled() {
         for (b, set) in blocks.iter().enumerate() {
             let s: Vec<String> = set.iter().map(|(n, v)| format!("{n}={v}")).collect();

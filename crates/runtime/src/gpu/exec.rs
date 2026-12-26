@@ -8281,6 +8281,87 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
     pre_cb
 }
 
+/// `tune fe2_cpu_bytes`' shadows: per page, its guest dwords as of its last upload while on.
+static FE2_SHADOWS: Mutex<Option<HashMap<u64, Box<[u32; 1024]>>>> = Mutex::new(None);
+/// The most pages kept (4 KiB each); past it, pages go whole.
+const FE2_SHADOW_MOST: usize = 65536;
+/// `tune fe2_cpu_bytes`: [pages compared, dwords sent of them, pages sent whole the first time,
+/// pages whole past `FE2_SHADOW_MOST`].
+pub static FE2_CPU_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The runs of [a, b) (whole pages) to copy into the mirror under `tune fe2_cpu_bytes`, each as
+/// `copy(address, bytes)`: of a page with a shadow only its dwords that differ from it now, else
+/// the whole page (and a shadow kept). Guest memory read through the CPU now, as the copy will
+/// read it in the prologue.
+fn fe2_changed_copies(a: u64, b: u64, mut copy: impl FnMut(u64, u64)) {
+    use super::resident::PAGE;
+    let mut g = FE2_SHADOWS.lock();
+    let map = g.get_or_insert_with(HashMap::new);
+    FE2_SHADOWS_KEPT.store(true, Ordering::Relaxed);
+    let mut p = a;
+    while p < b {
+        let mut cur = [0u32; 1024];
+        let src = ::platform::guestspace::host(p) as *const u32;
+        for (k, w) in cur.iter_mut().enumerate() {
+            *w = unsafe { std::ptr::read_volatile(src.add(k)) };
+        }
+        match map.get_mut(&p) {
+            Some(s) => {
+                FE2_CPU_BYTES[0].fetch_add(1, Ordering::Relaxed);
+                for (lo, n) in changed_runs(&s[..], &cur) {
+                    copy(p + 4 * lo as u64, 4 * n as u64);
+                    FE2_CPU_BYTES[1].fetch_add(n as u64, Ordering::Relaxed);
+                }
+                **s = cur;
+            }
+            None => {
+                if map.len() < FE2_SHADOW_MOST {
+                    map.insert(p, Box::new(cur));
+                    FE2_CPU_BYTES[2].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    FE2_CPU_BYTES[3].fetch_add(1, Ordering::Relaxed);
+                }
+                copy(p, PAGE);
+            }
+        }
+        p += PAGE;
+    }
+}
+
+/// Drops `tune fe2_cpu_bytes`' shadows (it was turned off: the mirror may change without them).
+pub fn fe2_shadows_drop() {
+    if FE2_SHADOWS_KEPT.swap(false, Ordering::Relaxed) {
+        *FE2_SHADOWS.lock() = None;
+    }
+}
+static FE2_SHADOWS_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The runs (first dword, dwords) where `new` differs from `old`.
+fn changed_runs(old: &[u32], new: &[u32]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (k, (o, n)) in old.iter().zip(new).enumerate() {
+        if o != n {
+            match out.last_mut() {
+                Some(l) if l.0 + l.1 == k => l.1 += 1,
+                _ => out.push((k, 1)),
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod fe2_cpu_bytes_tests {
+    /// Only the dwords that changed are sent, as runs.
+    #[test]
+    fn changed_runs_are_the_differing_dwords() {
+        let old = [1u32, 2, 3, 4, 5, 6];
+        assert_eq!(super::changed_runs(&old, &old), vec![]);
+        assert_eq!(super::changed_runs(&old, &[1, 9, 9, 4, 5, 7]), vec![(1, 2), (5, 1)]);
+        assert_eq!(super::changed_runs(&old, &[0, 0, 0, 0, 0, 0]), vec![(0, 6)]);
+    }
+}
+
 /// Seamless chunks' census (`Exec::submit_for`): run parts recorded into
 /// lists that were not pure, by reason [mid-batch write-backs, CP writes,
 /// waited CP writes, timestamps, shadow copies in, shadow merges, fills,
@@ -24106,8 +24187,16 @@ impl Exec {
                         let here = runs.iter().any(|&(cx, ce)| cx <= p && p < ce);
                         super::fe2::trace_event(p, &format!("{}: an upload of {x:#x}..{e:#x} {}", self.name, if here { "copies it in this batch's prologue" } else { "leaves it out (another part's copy or held)" }));
                     }
+                    let cpu_bytes = super::tune::fe2_cpu_bytes();
+                    if !cpu_bytes {
+                        fe2_shadows_drop();
+                    }
                     for &(cx, ce) in &runs {
-                        self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: super::resident::mirror_at(cx), size: ce - cx }));
+                        if cpu_bytes {
+                            fe2_changed_copies(cx, ce, |o, n| self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: o - start, dst_offset: super::resident::mirror_at(o), size: n })));
+                        } else {
+                            self.pre_copies.push((buf, mbuf, hal::BufferCopy { src_offset: cx - start, dst_offset: super::resident::mirror_at(cx), size: ce - cx }));
+                        }
                         super::fe2::stamp_upload(cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);

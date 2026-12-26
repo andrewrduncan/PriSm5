@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 296] = [
+    static ALL: [Tunable; 298] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -349,6 +349,8 @@ pub mod tune {
         Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_dead", env: "DS_KEEP_DEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "read_order", env: "DS_READ_ORDER", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fe2_take_all", env: "DS_FE2_TAKE_ALL", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fe2_cpu_bytes", env: "DS_FE2_CPU_BYTES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1070,6 +1072,8 @@ pub mod tune {
     const QUEUE_SERIAL: usize = 293;
     const KEEP_DEAD: usize = 294;
     const READ_ORDER: usize = 295;
+    const FE2_TAKE_ALL: usize = 296;
+    const FE2_CPU_BYTES: usize = 297;
     const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
@@ -1776,6 +1780,8 @@ pub mod tune {
         assert_eq!(ALL[QUEUE_SERIAL].name, "queue_serial");
         assert_eq!(ALL[KEEP_DEAD].name, "keep_dead");
         assert_eq!(ALL[READ_ORDER].name, "read_order");
+        assert_eq!(ALL[FE2_TAKE_ALL].name, "fe2_take_all");
+        assert_eq!(ALL[FE2_CPU_BYTES].name, "fe2_cpu_bytes");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
@@ -1817,6 +1823,23 @@ pub mod tune {
     /// under, translated whenever.
     pub fn read_order() -> bool {
         get(READ_ORDER) != 0
+    }
+
+    /// `DS_FE2_TAKE_ALL=1` (live; diagnosis, sports/mw4-faultb): every take invalidates its whole
+    /// range, so its pages, GPU-written ones included, are uploaded whole into the mirror again in
+    /// every epoch they are checked in (`fe2::take_all`). For whether whole-page uploads over card
+    /// writes the write-back did not mark cause MW4's giant pieces.
+    pub fn fe2_take_all() -> bool {
+        get(FE2_TAKE_ALL) != 0
+    }
+
+    /// `DS_FE2_CPU_BYTES=1` (live; diagnosis, sports/mw4-faultb; SharpEmu #1253's shape): front
+    /// end 2's uploads into the mirror send only the dwords of a page that changed in guest memory
+    /// since its last upload while this was on (`exec::fe2_changed_copies`; the first such upload
+    /// whole, its bytes kept as the page's shadow), so card writes the write-back never brought
+    /// to guest memory are not overwritten. Turned off, the shadows are dropped.
+    pub fn fe2_cpu_bytes() -> bool {
+        get(FE2_CPU_BYTES) != 0
     }
 
     /// Dispatches ordered by the title's synchronization only.
