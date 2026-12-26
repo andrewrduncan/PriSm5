@@ -34529,3 +34529,89 @@ mod open_gen_tests {
         assert!(may_destroy(&e, bury()));
     }
 }
+
+/// The kernel that takes an indirect draw's arguments (`rdna::kernels::draw_args`), on the card.
+#[cfg(all(test, gpu_vulkan))]
+mod draw_args_tests {
+    use super::*;
+    use rdna::kernels::{ARGS_INDEXED, ARGS_PLAIN, ARGS_TRIS, ARGS_TRIS_INDEXED};
+
+    /// Every word it writes: a draw's own with its start instance, a triangle draw's workgroups and
+    /// record, a draw of nothing for an empty or an oversized one.
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_draws_arguments_keep_their_start_instance() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        let pipe = args_pipe().unwrap();
+        // (The arguments at 0, what is drawn at 64, a triangle draw's record at 128.)
+        let (buf, _m, at) = hal::host_buffer(256, hal::BufUsage::STORAGE | hal::BufUsage::ADDRESS).unwrap();
+        let mem = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, 64) };
+        let va = hal::buffer_address(buf);
+        const LIST: u32 = 256;
+        const FILL: u32 = 0xEEEE_EEEE;
+        // An index buffer's address whose low half runs over.
+        let ix = 0x1_FFFF_FFF0u64;
+        let mut run = |args: [u32; 5], kind: u32, group: u32, indices: u32, tris: u32| -> ([u32; 8], [u32; 8]) {
+            mem.fill(FILL);
+            mem[..5].copy_from_slice(&args);
+            mem[32..36].copy_from_slice(&[ix as u32, (ix >> 32) as u32, 77, 78]);
+            let (dst, rec) = (va + 64, va + 128);
+            let pc = [va as u32, (va >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, tris, rec as u32, (rec >> 32) as u32];
+            super::super::images::with(|im| {
+                im.one_shot(|c| {
+                    let c = hal::Cmd::raw(c);
+                    c.bind_pipeline(hal::BindPoint::Compute, pipe.pipeline);
+                    c.push_constants(pipe.layout, hal::ShaderStages::COMPUTE, 0, &pc.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+                    c.dispatch(1, 1, 1);
+                })
+            });
+            assert_eq!(mem[..5], args, "the arguments are only read");
+            assert!(mem[24..32].iter().chain(&mem[40..]).all(|&x| x == FILL), "nothing past the records");
+            (mem[16..24].try_into().unwrap(), mem[32..40].try_into().unwrap())
+        };
+        // Plain and indexed draws: the words Vulkan reads, no triangle record.
+        let untouched = [ix as u32, (ix >> 32) as u32, 77, 78, FILL, FILL, FILL, FILL];
+        for (args, kind, indices, drawn) in [
+            ([100u32, 3, 7, 11, 0], ARGS_PLAIN, 0u32, true),
+            ([0, 1, 0, 4, 0], ARGS_PLAIN, 0, true),
+            ([3, 0, 0, 4, 0], ARGS_PLAIN, 0, true),
+            ([1 << 30, 1, 0, 9, 0], ARGS_PLAIN, 0, true),
+            ([(1 << 30) + 1, 1, 0, 9, 0], ARGS_PLAIN, 0, false),
+            ([1 << 20, 1 << 11, 0, 9, 0], ARGS_PLAIN, 0, false),
+            ([100, 3, 7, 11, 5], ARGS_INDEXED, 1000, true),
+            ([100, 3, 7, u32::MAX, 5], ARGS_INDEXED, 0, true),
+            ([100, 1, 900, 0, 5], ARGS_INDEXED, 1000, true),
+            ([100, 1, 901, 0, 5], ARGS_INDEXED, 1000, false),
+            ([u32::MAX, u32::MAX, 0, 0, 5], ARGS_INDEXED, 0, false),
+        ] {
+            let (got, rec) = run(args, kind, 0, indices, 0);
+            let words = if kind == ARGS_INDEXED { 5 } else { 4 };
+            assert_eq!(got[..2], if drawn { [args[0], args[1]] } else { [0, 0] }, "{args:?}: drawn");
+            assert_eq!(got[2..words], args[2..words], "{args:?}: where it starts");
+            assert_eq!(rec, untouched, "{args:?}: no triangle record");
+        }
+        // Draws of triangles that the program culls.
+        for (args, size, list, group, indices, drawn) in [
+            ([100u32, 3, 7, 11, 5], 2u32, true, 21u32, 1000u32, true),
+            ([100, 1, 0, 0, 0], 4, false, 21, 1000, true),
+            ([63, 2, 8, 9, 0], 0, true, 21, 0, true),
+            ([2, 1, 0, 0, 0], 0, false, 21, 0, true),
+            ([0, 1, 0, 0, 0], 2, true, 7, 1000, true),
+            ([100, 1, 901, 0, 6], 2, true, 21, 1000, false),
+            ([3 << 30, 1, 0, 6, 0], 0, true, 21, 0, false),
+            // (More workgroups than Vulkan has in one dimension.)
+            ([65536 * 3, 1, 0, 6, 0], 0, true, 1, 0, false),
+            ([65535 * 3, 1, 0, 6, 0], 0, true, 1, 0, true),
+        ] {
+            let kind = if size == 0 { ARGS_TRIS } else { ARGS_TRIS_INDEXED };
+            let (got, rec) = run(args, kind, group, indices, size | if list { LIST } else { 0 });
+            let count = if drawn { args[0] } else { 0 };
+            let tris = if list { count / 3 } else { count.saturating_sub(2) };
+            assert_eq!(got[..3], [tris.div_ceil(group), if drawn { args[1] } else { 0 }, 1], "{args:?}: workgroups");
+            let from = ix + if size == 0 { 0 } else { args[2] as u64 * size as u64 };
+            let (first, offset, instance) = if size == 0 { (args[2], 0, args[3]) } else { (0, args[3], args[4]) };
+            assert_eq!(rec, [from as u32, (from >> 32) as u32, 77, 78, count, first, offset, instance], "{args:?}: record");
+        }
+    }
+}

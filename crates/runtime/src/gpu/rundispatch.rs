@@ -1048,4 +1048,164 @@ mod tests {
             assert_eq!(got, want, "buffer from {from:#x}");
         }
     }
+
+    /// 64-bit LDS atomics, every lane of a group at one dword pair at once (`lds_locked_x2`): an
+    /// exchange hands each value on exactly once, an unsigned maximum ends at the largest one, and a
+    /// compare-exchange loop counts every lane. For waves of 32 and of 64 lanes.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn lds_atomics_of_64_bits_are_whole() {
+        use rdna::asm::{Asm, Src::*};
+        crate::mem::reserve_guest_range().unwrap();
+        const LANES: usize = 64;
+        const GROUPS: usize = 256;
+        const KEPT: [u16; 10] = [4, 5, 12, 13, 8, 9, 14, 15, 22, 23];
+        // s[0:3] the output, s4 the group; v1 = 0.
+        let mut a = Asm::new();
+        for v in [1, 2, 3] {
+            a.vop1("v_mov_b32", v, I(0));
+        }
+        for at in [0, 8, 16] {
+            a.ds("ds_write_b64", 0, 1, 2, 0, at);
+        }
+        a.raw(&[
+            0xBF8A_0000, // s_barrier
+            0x4A0C_0081, // v_add_u32 v6, 1, v0
+            0x7E0E_6F06, // v_not_b32 v7, v6
+            0x3A14_00AA, // v_xor_b32 v10, 42, v0
+            0x2C16_0082, // v_lshrrev_b32 v11, 2, v0
+        ]);
+        a.ds("ds_wrxchg_rtn_b64", 4, 1, 6, 0, 0);
+        a.ds("ds_max_rtn_u64", 8, 1, 10, 0, 8);
+        a.ds("ds_read_b64", 16, 1, 0, 0, 16);
+        a.sopp("s_waitcnt", 0);
+        a.raw(&[0x4A24_2081, 0x4A26_2281]); // again: v_add_u32 v18, 1, v16; v_add_u32 v19, 1, v17
+        a.ds("ds_cmpst_rtn_b64", 20, 1, 16, 18, 16);
+        a.raw(&[
+            0xBF8C_0000, // s_waitcnt 0
+            0x7DEA_2114, // v_cmpx_ne_u64 v[20:21], v[16:17]
+            0xBF88_0003, // s_cbranch_execz done
+            0x7E20_0314, // v_mov_b32 v16, v20
+            0x7E22_0315, // v_mov_b32 v17, v21
+            0xBF82_FFF6, // s_branch again
+            0xBEFE_04C1, // done: s_mov_b64 exec, -1
+            0xBF8A_0000, // s_barrier
+        ]);
+        for (at, dst) in [(0, 12), (8, 14), (16, 22)] {
+            a.ds("ds_read_b64", dst, 1, 0, 0, at);
+        }
+        a.sopp("s_waitcnt", 0);
+        a.sop2("s_lshl_b32", 5, S(4), I(12));
+        a.vop2("v_lshlrev_b32", 30, I(6), 0);
+        for (k, &v) in KEPT.iter().enumerate() {
+            a.mubuf("buffer_store_dword", v, 30, 0, S(5), 4 * k as u16, true, false);
+        }
+        a.end();
+        const OUT: u64 = 0x10_0000;
+        for wave64 in [false, true] {
+            let d = super::Dispatch {
+                wave64,
+                rsrc1: super::RSRC1_TITLE,
+                rsrc2: 4 << 1 | 1 << 7,
+                threads: [LANES as u32, 1, 1],
+                groups: [GROUPS as u32, 1, 1],
+                sized: None,
+                lds: 512,
+                code_orig: 1 << 60,
+                code: a.words(),
+                user: rdna::conformance::raw_buffer(OUT, (GROUPS * LANES * 64) as u32).to_vec(),
+                buffers: vec![(OUT, vec![0xEE; GROUPS * LANES * 64])],
+                computes_addresses: false,
+                from: None,
+            };
+            let got = super::words(&d.run().unwrap()[0]);
+            for (g, group) in got.chunks(LANES * 16).enumerate() {
+                let lanes: Vec<&[u32]> = group.chunks(16).collect();
+                let at = format!("wave64 {wave64}, group {g}");
+                // (Each lane's old value and the one left at the end: 0 and every lane's own, once.)
+                let mut handed: Vec<(u32, u32)> = lanes.iter().map(|v| (v[0], v[1])).collect();
+                handed.push((lanes[0][2], lanes[0][3]));
+                handed.sort_unstable();
+                let all: Vec<(u32, u32)> = std::iter::once((0, 0)).chain((1..=LANES as u32).map(|k| (k, !k))).collect();
+                assert_eq!(handed, all, "{at}: exchanged values");
+                for (l, v) in lanes.iter().enumerate() {
+                    assert_eq!((v[6], v[7]), (23, 15), "{at}, lane {l}: the maximum");
+                    assert!((v[5], v[4]) <= (15, 23), "{at}, lane {l}: a maximum before");
+                    assert_eq!((v[8], v[9]), (LANES as u32, LANES as u32), "{at}, lane {l}: lanes counted");
+                }
+            }
+        }
+    }
+
+    /// 64-bit image atomics on R32G32 texels, 65536 lanes at four of them: the unsigned maximum and
+    /// minimum of a depth above an id, whole, where many depths are the same. Read back by the same
+    /// program in a dispatch after it.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn image_atomics_of_64_bits_are_whole() {
+        use rdna::asm::{Asm, Src::*};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::gpu::exec::enabled() && rdna::translate::image_int64_atomics(), "the device has 64-bit image atomics");
+        let [out, image]: [u64; 2] = [0x10_0000, 0x20_0000];
+        let op = |n: &str| rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // (2D, both channels, the T# in s[0:7].)
+        let mimg = |n: &str, addr: u32, data: u32| [0x3C << 26 | op(n) << 18 | 3 << 8 | 1 << 3, addr | data << 8];
+        for (name, start) in [("image_atomic_umax", 0u8), ("image_atomic_umin", 0xFF)] {
+            // s[8:11] the output, s12 whether to read, s13 the group; the texel (v0 & 3, 0).
+            let mut read = Asm::new();
+            read.raw(&mimg("image_load", 1, 8));
+            read.sopp("s_waitcnt", 0);
+            read.vop2("v_lshlrev_b32", 3, I(3), 0);
+            read.mubuf("buffer_store_dword", 8, 3, 8, I(0), 0, true, false);
+            read.mubuf("buffer_store_dword", 9, 3, 8, I(0), 4, true, false);
+            read.end();
+            let mut a = Asm::new();
+            a.vop2("v_and_b32", 1, I(3), 0);
+            a.vop1("v_mov_b32", 2, I(0));
+            a.sopc("s_cmp_eq_u32", S(12), I(0));
+            a.sopp("s_cbranch_scc1", read.words().len() as u16);
+            a.raw(&read.words());
+            a.raw(&[
+                0x7E0C_020D,                           // v_mov_b32 v6, s13
+                0x340C_0C86,                           // v_lshlrev_b32 v6, 6, v6
+                0x4A08_0106,                           // v_add_nc_u32 v4, v6, v0
+                0xD569_0005, 0x0001_FF04, 0x9E37_79B1, // v_mul_lo_u32 v5, v4, 0x9E3779B1
+                0x2C0A_0A94,                           // v_lshrrev_b32 v5, 20, v5
+            ]);
+            a.raw(&mimg(name, 1, 4));
+            a.end();
+            let mut d = super::Dispatch {
+                wave64: false,
+                rsrc1: super::RSRC1_TITLE,
+                rsrc2: 13 << 1 | 1 << 7,
+                threads: [64, 1, 1],
+                groups: [1024, 1, 1],
+                sized: None,
+                lds: 0,
+                code_orig: 1 << 60,
+                code: a.words(),
+                user: vec![0; 8].into_iter().chain(rdna::conformance::raw_buffer(out, 512)).chain([0]).collect(),
+                buffers: vec![(out, vec![0xEE; 512]), (image, vec![start; 1 << 16])],
+                computes_addresses: false,
+                from: None,
+            };
+            let placed = d.place().unwrap();
+            let at = placed[1].at;
+            // FORMAT 62 (32_32_UINT), 4 x 2, linear, one level, the channels as they are.
+            d.user[..4].copy_from_slice(&[(at >> 8) as u32, (at >> 40) as u32 & 0xFF | 62 << 20 | 3 << 30, 1 << 14, 0xFAC | 9 << 28]);
+            let t: [u32; 8] = d.user[..8].try_into().unwrap();
+            let seen = crate::gpu::desc::Tsharp::decode(&t);
+            assert_eq!((seen.base, seen.width, seen.height, seen.format, seen.ty, seen.sw_mode), (at, 4, 2, 62, 9, 0));
+            d.send(&placed).unwrap();
+            (d.user[12], d.groups) = (1, [1, 1, 1]);
+            let got = super::words(&d.send(&placed).unwrap().0[0]);
+            for (lane, v) in got.chunks(2).enumerate() {
+                let all = (lane as u32 % 4..65536).step_by(4).map(|i| i as u64 | ((i.wrapping_mul(0x9E37_79B1) >> 20) as u64) << 32);
+                let want = if start == 0 { all.max() } else { all.min() }.unwrap();
+                assert_eq!(v[0] as u64 | (v[1] as u64) << 32, want, "{name}: texel {}", lane % 4);
+            }
+        }
+    }
 }

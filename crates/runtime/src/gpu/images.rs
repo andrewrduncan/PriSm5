@@ -14677,7 +14677,7 @@ impl Images {
     }
 
     #[track_caller]
-    fn one_shot(&mut self, f: impl FnOnce(hal::CmdBuffer)) {
+    pub(super) fn one_shot(&mut self, f: impl FnOnce(hal::CmdBuffer)) {
         self.one_shot_after(None, f)
     }
 
