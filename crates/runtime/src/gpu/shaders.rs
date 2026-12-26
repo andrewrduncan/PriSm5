@@ -7238,10 +7238,36 @@ impl Drop for Landing<'_> {
     }
 }
 
+thread_local! {
+    /// The ns this thread last waited for another's flight in vain (`once_at_a_time`: it then
+    /// makes its own), 0 if it did not: for the count of translations made again (`translate_now`).
+    static WAITED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Waits for another thread's flight (`once_at_a_time`): [waits, their ns, waited out (made their own)].
+static FLIGHT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Translations of a (plan key, key spec) made already (`translate stats` 'specs equal'), by
+/// [after waiting out another thread's flight, taken again after `let_go`, neither] x [loaded from
+/// the store, translated].
+static SPECS_EQUAL: [[std::sync::atomic::AtomicU64; 2]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+/// Keys `let_go` dropped (emptied at `LET_GO_MAX`), for `SPECS_EQUAL`.
+static LET_GO: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+const LET_GO_MAX: usize = 65_536;
+
+/// The flights' and translations-made-again line.
+pub fn flight_line() -> String {
+    let f = FLIGHT_STATS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let e = SPECS_EQUAL.each_ref().map(|c| c.each_ref().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)));
+    format!(
+        "    translations waited for on another thread: {} ({} ms), {} waited out (made their own; `flight_wait` {}); a key translated already met again (from the store, translated): after waiting out another's {:?}, after being let go {:?}, neither {:?}\n",
+        f[0], f[1] / 1_000_000, f[2], super::tune::flight_wait() as u8, e[0], e[1], e[2]
+    )
+}
+
 /// `have` if it finds one, else `make`; of threads that come for one `key` at a time, the first
 /// makes it and the others wait for it. Whoever waited longer than `patience`, or finds nothing
 /// after it, makes its own: the wait can cost time, never a deadlock.
 fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Duration, have: impl Fn() -> Option<T>, make: impl FnOnce() -> T) -> T {
+    WAITED_OUT.with(|c| c.set(0));
     let (mine, flight) = {
         let mut g = flights.lock();
         match g.get_or_insert_with(HashMap::new).entry(key) {
@@ -7258,9 +7284,17 @@ fn once_at_a_time<T>(flights: &Flights, key: (u64, u64), patience: std::time::Du
         if let Some(h) = flight.owner {
             super::precompile::boost(h);
         }
-        let until = std::time::Instant::now() + patience;
+        let t = std::time::Instant::now();
+        let until = t + patience;
         let mut done = flight.done.lock();
         while !*done && !flight.cv.wait_until(&mut done, until).timed_out() {}
+        let ns = t.elapsed().as_nanos() as u64;
+        FLIGHT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FLIGHT_STATS[1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        if !*done {
+            FLIGHT_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WAITED_OUT.with(|c| c.set(ns.max(1)));
+        }
         None
     };
     // (The first one too: another may have landed just before it looked.)
@@ -7302,6 +7336,27 @@ mod flight_tests {
         let v = once_at_a_time(&flights, (1, 2), Duration::ZERO, || None, || 1 + once_at_a_time(&flights, (1, 2), Duration::from_millis(1), || None, || 1));
         assert_eq!(v, 2);
     }
+
+    /// A waiter that gives up makes its own and says so (`WAITED_OUT`); one that sees the flight
+    /// land within its patience takes the result and says nothing.
+    #[test]
+    fn a_waiter_that_gives_up_says_so() {
+        let (flights, kept) = (Flights::new(None), Mutex::new(None::<u32>));
+        std::thread::scope(|s| {
+            s.spawn(|| once_at_a_time(&flights, (3, 4), Duration::from_secs(60), || *kept.lock(), || {
+                std::thread::sleep(Duration::from_millis(300));
+                *kept.lock() = Some(7);
+                7
+            }));
+            std::thread::sleep(Duration::from_millis(50));
+            // (Too short a patience: its own made, the wait noted.)
+            let out = once_at_a_time(&flights, (3, 4), Duration::from_millis(20), || kept.lock().map(u64::from), || WAITED_OUT.with(|c| c.get()));
+            assert!(out >= 20_000_000, "{out}");
+            // (Long enough: the flight's result.)
+            let v = once_at_a_time(&flights, (3, 4), Duration::from_secs(60), || *kept.lock(), || 0);
+            assert_eq!((v, WAITED_OUT.with(|c| c.get())), (7, 0));
+        });
+    }
 }
 
 /// Translates `insts` (`translate_now`), or takes the translation another thread is making of the
@@ -7317,7 +7372,8 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     once_at_a_time(
         &FLIGHTS,
         key,
-        std::time::Duration::from_secs(2),
+        // (`tune flight_wait`: until it lands, as a safety 60 s.)
+        std::time::Duration::from_secs(if super::tune::flight_wait() { 60 } else { 2 }),
         || {
             if let Some(t) = TRANSLATIONS.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
                 return Some(Ok(t));
@@ -7462,8 +7518,10 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
     super::trcache::LOAD_SPLIT[6].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let t0 = std::time::Instant::now();
     // (Kept across runs: `gpu::trcache`.)
+    let mut from_store = false;
     let out = match super::trcache::load(plan_key, spec_hash) {
         Some(o) => {
+            from_store = true;
             if super::trcache::verify() {
                 match translate::translate(insts, plan, spec) {
                     Ok(fresh) => super::trcache::note_verify(&o, &fresh, || format!("{:?} shader {addr:#x} (spec {spec_hash:016x})", spec.stage)),
@@ -7510,7 +7568,22 @@ fn translate_now(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u6
         let mut g = SEEN.lock();
         let before = g.get_or_insert_with(HashMap::new).entry(plan_key).or_default();
         if let Some(d) = before.iter().map(|b| super::exec::spec_diff(b, &key_spec)).min_by_key(|d| d.len()) {
-            crate::info!("translate stats: {:?} shader {addr:#x}: spec {} ({d})", spec.stage, before.len() + 1);
+            // (One made already: why it came here again, `SPECS_EQUAL`.)
+            let again = if d == "specs equal" {
+                let waited = WAITED_OUT.with(|c| c.get());
+                let let_go = LET_GO.lock().as_ref().is_some_and(|s| s.contains(&(plan_key, spec_hash)));
+                let cause = if waited != 0 { 0 } else if let_go { 1 } else { 2 };
+                SPECS_EQUAL[cause][!from_store as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!(
+                    ": {}, {} in {} ms",
+                    ["after waiting out another thread's", "after being let go", "neither waited out nor let go"][cause],
+                    if from_store { "loaded from the store" } else { "translated" },
+                    t0.elapsed().as_millis()
+                )
+            } else {
+                String::new()
+            };
+            crate::info!("translate stats: {:?} shader {addr:#x}: spec {} ({d}{again})", spec.stage, before.len() + 1);
         }
         before.push(key_spec.clone());
     }
@@ -7841,6 +7914,14 @@ fn let_go(key: &(u64, u64)) {
         g.as_mut().and_then(|m| if m.get(key).is_some_and(|t| Arc::strong_count(t) == 1) { m.remove(key) } else { None })
     };
     RELEASED[0].fetch_add(gone.is_some() as u64, std::sync::atomic::Ordering::Relaxed);
+    if gone.is_some() {
+        let mut g = LET_GO.lock();
+        let s = g.get_or_insert_with(Default::default);
+        if s.len() >= LET_GO_MAX {
+            s.clear();
+        }
+        s.insert(*key);
+    }
 }
 
 #[test]
