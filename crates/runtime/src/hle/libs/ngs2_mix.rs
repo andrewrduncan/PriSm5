@@ -376,7 +376,9 @@ impl Voice {
             let Some(b) = self.blocks.front().copied() else { break };
             let over = (b.samples != 0 && self.block_frame >= b.samples) || self.block_byte + 2 > b.size;
             if over {
-                if self.block_byte != 0 && (b.repeats == u32::MAX || self.block_plays_done < b.repeats) {
+                // Again only after a pass that gave frames: an endless block whose packets give
+                // none (damaged, or all pre-skip) would loop here for ever.
+                if self.block_frame > 0 && (b.repeats == u32::MAX || self.block_plays_done < b.repeats) {
                     self.block_plays_done += 1;
                     (self.block_frame, self.block_byte, self.block_skipped) = (0, 0, 0);
                     if let Some(o) = &mut self.opus {
@@ -748,6 +750,13 @@ mod tests {
         w.add_blocks(bad.as_ptr() as usize, 4, &[Block { at: 0, size: bad.len(), repeats: 0, skip: 0, samples: 0, user: 0 }]);
         unsafe { w.fill(10_000, |_, _| true) };
         assert_eq!((w.decoded_samples, w.blocks.len()), (960, 0), "the second packet runs past the block: it ends");
+        // An endless block whose one packet is all pre-skip gives no frames: it leaves, no loop.
+        let mut e = Voice::new(Kind::Sampler);
+        e.setup(Format { ty: OPUS_PACKETS, channels: 2, rate: 48_000, config: 0 });
+        let one = [1u8, 0, 0xfc];
+        e.add_blocks(one.as_ptr() as usize, 4, &[Block { at: 0, size: 3, repeats: u32::MAX, skip: 5000, samples: 0, user: 0 }]);
+        unsafe { e.fill(100, |_, _| true) };
+        assert_eq!((e.decoded_samples, e.blocks.len()), (0, 0));
     }
 
     #[test]
