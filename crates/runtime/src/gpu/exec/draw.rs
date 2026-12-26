@@ -1429,7 +1429,25 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
     c.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
     let regs = [0x28800, 0x2880c, 0x28808, 0x28780, 0x28784, 0x28238, 0x2823c, 0x28814, 0x28810, 0x28000, 0x2842c, 0x28430, 0x28434, 0x28040, 0x28044];
     let rv: Vec<String> = regs.iter().map(|&r| format!("{r:x}={:08x}", ctx_reg(cp, r))).collect();
-    let head = format!("{queue} vs {vs:#x} count {} instances {} indexed {} indirect {}, regs {}", a.count, a.instances, a.index.is_some(), a.gpu.is_some(), rv.join(" "));
+    // The index buffer as the draw reads it: address, index size, the offsets added to each
+    // index (the packet's, GE_INDX_OFFSET + VGT_INDX_OFFSET) and the first 16 indices.
+    let index = match a.index {
+        Some((base, size)) => {
+            let n = 16u64.min(a.count as u64);
+            let first: Vec<String> = if size > 0 && crate::gpu::cp::guest_readable(base, n * size as u64) {
+                (0..n).map(|i| match size {
+                    2 => format!("{:#x}", unsafe { std::ptr::read_unaligned((base + 2 * i) as *const u16) }),
+                    4 => format!("{:#x}", unsafe { std::ptr::read_unaligned((base + 4 * i) as *const u32) }),
+                    _ => format!("{:#x}", unsafe { std::ptr::read_unaligned((base + i) as *const u8) }),
+                }).collect()
+            } else {
+                vec!["unreadable".into()]
+            };
+            format!(" index {base:#x} size {size} base_vertex {:?} indx_offset {:#x} first [{}]", a.base_vertex, indx_offset(cp), first.join(" "))
+        }
+        None => String::new(),
+    };
+    let head = format!("{queue} vs {vs:#x} count {} instances {} indexed {} indirect {}{index}, regs {}", a.count, a.instances, a.index.is_some(), a.gpu.is_some(), rv.join(" "));
     t.pending.push((slot, flip, ps, head, targets));
 }
 
