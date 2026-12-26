@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 299] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,12 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_293", env: "DS_RESERVED_293", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_296", env: "DS_RESERVED_296", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_297", env: "DS_RESERVED_297", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "direct_vs", env: "DS_DIRECT_VS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1088,6 +1094,18 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// Diagnosis: what the page-table walk of vertex programs costs. The programs named in
+    /// `DS_DIRECT_VS_LIST` (`shaders::direct_vs`) read buffers whose V# only they know at guest
+    /// offsets in the mirror (`rdna::translate::Spec::pt_linear`) instead of through the guest
+    /// page table. 1: in a frame replay alone, its two sides being 0 and 1. 2: in play too, for
+    /// the picture beside 0. What the mirror doesn't hold reads as whatever is there: a time
+    /// counts only with an equal picture, and no value but 0 is for playing. Live.
+    pub fn direct_vs() -> u64 {
+        get(DIRECT_VS)
+    }
+
+    const DIRECT_VS: usize = 298;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1694,6 +1712,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
+        assert_eq!(ALL[DIRECT_VS].name, "direct_vs");
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");

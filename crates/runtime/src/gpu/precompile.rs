@@ -1481,7 +1481,8 @@ static GFX_DONE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn learn_gfx(vs: (&super::shaders::Translated, u64), ps: Option<(&super::shaders::Translated, u64)>, state: &super::exec::GfxState) {
     // (A mesh stage's pipeline, `Spec::ngg_mesh`, is no recipe: its key needs its draw's GS
     // registers, which a stage does not record; made ahead it would be the vertex stage's.)
-    if vs.0.spec.ngg_mesh {
+    // (Nor is a diagnosis's variant, `tune direct_vs`.)
+    if vs.0.spec.ngg_mesh || vs.0.spec.pt_linear {
         return;
     }
     let Ok(vs_hash) = super::shaders::program_hash(vs.1) else { return };

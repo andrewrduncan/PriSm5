@@ -6116,7 +6116,85 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         spec.pt_linear = false;
         super::holes::HOLES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if super::tune::direct_vs() != 0 {
+        direct_vs(&mut spec, program_hash(addr).ok(), super::tune::direct_vs(), super::replay::replaying(), direct_vs_list());
+    }
     spec
+}
+
+/// The vertex programs `tune direct_vs` is for: `DS_DIRECT_VS_LIST`, code hashes (hex) with commas
+/// between them, or `*` for every one.
+struct DirectList {
+    all: bool,
+    named: Vec<u64>,
+}
+
+fn direct_list(s: &str) -> DirectList {
+    DirectList { all: s.trim() == "*", named: s.split(',').filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect() }
+}
+
+fn direct_vs_list() -> &'static DirectList {
+    static LIST: std::sync::OnceLock<DirectList> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| direct_list(&std::env::var("DS_DIRECT_VS_LIST").unwrap_or_default()))
+}
+
+/// Specializations made for `tune direct_vs`, and those of its programs left as they are.
+pub static DIRECT_VS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `tune direct_vs` at `mode`: `spec` of vertex program `hash` reads the mirror directly. Not with
+/// a buffer past a hole in the guest's mappings or a chain the program follows (`gpu_res`,
+/// `gpu_loads`): those take what the mirror may not span.
+fn direct_vs(spec: &mut Spec, hash: Option<u64>, mode: u64, replaying: bool, list: &DirectList) {
+    if mode == 0 || mode == 1 && !replaying || !(list.all || hash.is_some_and(|h| list.named.contains(&h))) {
+        return;
+    }
+    let apart = spec.gpu_res != 0 || spec.gpu_loads != 0;
+    DIRECT_VS[apart as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if apart {
+        return;
+    }
+    spec.pt_linear = true;
+    // (`Spec`'s hash has `pt_linear` beside `gpu_res` and `gpu_loads` alone, and translations are
+    // stored under that hash: without a mark of its own the program would be given its ordinary
+    // translation. This one doubles a store's bookkeeping, and vertex programs store nothing.)
+    spec.part_twice = true;
+}
+
+/// Status line of `tune direct_vs`, empty while it was never on.
+pub fn direct_vs_line() -> String {
+    let [made, apart] = [0, 1].map(|k| DIRECT_VS[k].load(std::sync::atomic::Ordering::Relaxed));
+    if made + apart == 0 {
+        return String::new();
+    }
+    format!("    vertex programs reading the mirror directly (`tune direct_vs` {}): specialized {made} times, left as they are {apart} times (a hole or a followed chain)\n", super::tune::direct_vs())
+}
+
+#[cfg(test)]
+mod direct_vs_tests {
+    use super::*;
+
+    #[test]
+    fn only_named_programs_and_only_where_asked() {
+        let list = direct_list(" 1b893d840344afad, 0x2f ");
+        let made = |mode: u64, replaying: bool, hash: u64, list: &DirectList, res: u64| {
+            let mut spec = cs_spec(0, 0, [1; 3], false, 0, 0);
+            spec.gpu_res = res;
+            direct_vs(&mut spec, Some(hash), mode, replaying, list);
+            spec
+        };
+        let plain = made(0, true, 0x2f, &list, 0);
+        assert!(!plain.pt_linear && !plain.part_twice);
+        assert!(made(1, true, 0x2f, &list, 0).pt_linear && made(1, true, 0x1b89_3d84_0344_afad, &list, 0).pt_linear);
+        // In play only at 2; another program never, but with `*`; none past a hole.
+        assert!(!made(1, false, 0x2f, &list, 0).pt_linear);
+        assert!(made(2, false, 0x2f, &list, 0).pt_linear);
+        assert!(!made(2, false, 0x30, &list, 0).pt_linear);
+        assert!(made(2, false, 0x30, &direct_list("*"), 0).pt_linear);
+        assert!(!made(2, false, 0x2f, &list, 4).pt_linear);
+        assert!(!made(2, false, 0x2f, &direct_list(""), 0).pt_linear);
+        // Its translation is stored apart from the ordinary one.
+        assert_ne!(tmpl_key(&plain), tmpl_key(&made(1, true, 0x2f, &list, 0)));
+    }
 }
 
 /// Program address of the pixel shader in a register view.
