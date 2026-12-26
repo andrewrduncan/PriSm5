@@ -32311,6 +32311,7 @@ impl Exec {
                     && super::tune::zero_fill_clears()
                     && !super::homes::overlaps(base, len)
                     && ((super::tune::fill_skip() && super::images::with(|im| im.fill_covered(base, len))) || super::tune::skip_copies() & 8 != 0);
+                watch_note(|| format!("{} fill kernel cs {:#x} recognised: {base:#x}+{len:#x} with {v:#x} (skip {skip}, held {})", self.name, p.addr, self.held), base, len);
                 if skip {
                     self.flush_resident(Some(&[(base, len)]))?;
                     FILL_SKIPS[0].fetch_add(1, Ordering::Relaxed);
