@@ -1181,13 +1181,15 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 Ok(())
             }
             "imgpng" => {
-                // Diagnosis: `imgpng <hex address> <name>`: the GPU image at that guest address as
+                // Diagnosis: `imgpng <hex address> <name> [<w>x<h>]`: the GPU image at that guest address as
                 // <run dir>/<name>.png.
                 let a = parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
                 let name: String = parts.next().unwrap_or("img").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
                 match (a, crate::run_dir()) {
                     (Some(a), Some(dir)) => {
-                        let r = gpu::images::with(|im| im.dump_one(a, dir, &name));
+                        // (`imgpng <a> <name> <w>x<h>`: that size exactly, with float statistics.)
+                        let size = parts.next().and_then(|v| v.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                        let r = gpu::images::with(|im| im.dump_one_sized(a, dir, &name, size));
                         info!("control: imgpng {a:#x} {name}: {}", r.as_deref().unwrap_or_else(|e| e));
                         r.map(|_| ())
                     }
