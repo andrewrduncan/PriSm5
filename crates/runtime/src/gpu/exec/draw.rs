@@ -1371,7 +1371,7 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
             let words: Vec<String> = (0..16u64).map(|k| {
                 let o = at + k * 8;
                 let w = unsafe { std::ptr::read_volatile(t.ptr.add(o as usize) as *const u64) };
-                if *tb <= 4 { format!("{:08x}", w as u32) } else { format!("{w:016x}") }
+                match *tb { 1 => format!("{:02x}", w as u8), 2..=4 => format!("{:08x}", w as u32), _ => format!("{w:016x}") }
             }).collect();
             at += 16 * 8;
             format!("{name} [{}]", words.join(" "))
@@ -1389,13 +1389,14 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
     c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
     let mut targets = Vec::new();
     let mut at = slot * TAP_PS_SLOT;
-    let all: Vec<(String, Target, bool)> = colors.iter().enumerate().filter_map(|(i, x)| x.map(|x| (format!("c{i} {:#x} {}x{} {:?}", x.key.base, x.width, x.height, x.format), x, false))).chain(depth.iter().map(|d| (format!("z {:#x} {}x{} {:?}", d.key.base, d.width, d.height, d.format), *d, true))).collect();
-    for (name, x, is_depth) in all {
-        let tb = if is_depth { if x.format == hal::Format::D16_UNORM { 2 } else { 4 } } else { images::texel_bytes(x.format) as u64 };
+    // (Kinds: 0 colour, 1 depth, 2 stencil.)
+    let all: Vec<(String, Target, u8)> = colors.iter().enumerate().filter_map(|(i, x)| x.map(|x| (format!("c{i} {:#x} {}x{} {:?}", x.key.base, x.width, x.height, x.format), x, 0))).chain(depth.iter().map(|d| (format!("z {:#x} {}x{} {:?}", d.key.base, d.width, d.height, d.format), *d, 1))).chain(depth.iter().filter(|d| images::has_stencil(d.format)).map(|d| (format!("s {:#x}", d.key.base), *d, 2))).collect();
+    for (name, x, kind) in all {
+        let tb = match kind { 0 => images::texel_bytes(x.format) as u64, 1 if x.format == hal::Format::D16_UNORM => 2, 1 => 4, _ => 1 };
         if tb == 0 || tb > 8 || x.width < 4 || x.height < 4 {
             continue;
         }
-        let aspect = if is_depth { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
+        let aspect = match kind { 0 => hal::Aspects::COLOR, 1 => hal::Aspects::DEPTH, _ => hal::Aspects::STENCIL };
         let regions: Vec<hal::BufferImageCopy> = (0..16u32).map(|k| hal::BufferImageCopy {
             buffer_offset: at + 8 * k as u64,
             buffer_row_length: 0,
@@ -1410,7 +1411,7 @@ fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a:
     }
     let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
     c.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
-    let regs = [0x28800, 0x2880c, 0x28808, 0x28780, 0x28784, 0x28238, 0x2823c, 0x28814, 0x28810, 0x28000];
+    let regs = [0x28800, 0x2880c, 0x28808, 0x28780, 0x28784, 0x28238, 0x2823c, 0x28814, 0x28810, 0x28000, 0x2842c, 0x28430, 0x28434, 0x28040, 0x28044];
     let rv: Vec<String> = regs.iter().map(|&r| format!("{r:x}={:08x}", ctx_reg(cp, r))).collect();
     let head = format!("{queue} vs {vs:#x} count {} instances {} indexed {} indirect {}, regs {}", a.count, a.instances, a.index.is_some(), a.gpu.is_some(), rv.join(" "));
     t.pending.push((slot, flip, head, targets));
