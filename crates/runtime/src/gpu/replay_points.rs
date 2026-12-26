@@ -67,12 +67,15 @@ pub struct DrawFacts {
     pub index: Option<(u64, u32)>,
     pub user: Vec<u32>,
     pub ranges: Vec<(u32, u64, u64)>,
+    /// The arguments' guest address when the GPU takes them (an indirect draw: `count` and
+    /// `instances` are then only the most it may draw).
+    pub indirect: Option<u64>,
 }
 
 impl DrawFacts {
-    /// Triangles drawn (a list's; at least 1).
-    pub fn triangles(&self) -> u64 {
-        (self.count as u64 / 3).max(1) * self.instances.max(1) as u64
+    /// Triangles drawn (a list's; at least 1); None for an indirect draw (its count unknown here).
+    pub fn triangles(&self) -> Option<u64> {
+        self.indirect.is_none().then(|| (self.count as u64 / 3).max(1) * self.instances.max(1) as u64)
     }
 }
 
@@ -302,13 +305,14 @@ fn slot_text(s: u8) -> String {
 fn draw_text(t: &Shot) -> String {
     let f = &t.facts;
     format!(
-        "{} draw {} (vs {:#x} ps {:#x} code {:016x} n {}): {} {} x {} instances{}",
+        "{} draw {} (vs {:#x} ps {:#x} code {:016x} n {}): {}{} {} x {} instances{}",
         t.id.queue,
         t.order,
         t.id.vs,
         t.id.ps,
         t.id.code,
         t.id.nth,
+        f.indirect.map(|a| format!("INDIRECT (arguments {a:#x}; counts are the most) ")).unwrap_or_default(),
         if f.index.is_some() { "indices" } else { "vertices" },
         f.count,
         f.instances,
@@ -341,6 +345,34 @@ fn dump_inputs(prefix: &str, f: &DrawFacts) -> Vec<String> {
     out
 }
 
+/// The ranking's order: one value over many points on 32-bit integer targets first, then points
+/// per triangle (indirect draws, whose count is unknown here, after all direct ones).
+fn rank_order(ta: &Shot, ca: &Change, tb: &Shot, cb: &Change) -> std::cmp::Ordering {
+    let ids = |f: hal::Format| matches!(f, hal::Format::R32_UINT);
+    let sa = if ids(ta.format) { ca.same } else { 0 };
+    let sb = if ids(tb.format) { cb.same } else { 0 };
+    let per = |t: &Shot, c: &Change| t.facts.triangles().map(|tr| c.changed as f64 / tr as f64).unwrap_or(-1.0);
+    sb.cmp(&sa).then(per(tb, cb).partial_cmp(&per(ta, ca)).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// A draw's change as 18 rows of 32: '#' a point now `value`, '+' changed otherwise, '.' not.
+pub fn mask(before: &[u64], after: &[u64], value: u64) -> Vec<String> {
+    (0..GH as usize)
+        .map(|y| {
+            (0..GW as usize)
+                .map(|x| {
+                    let p = y * GW as usize + x;
+                    match (before.get(p), after.get(p)) {
+                        (Some(b), Some(a)) if a != b && *a == value => '#',
+                        (Some(b), Some(a)) if a != b => '+',
+                        _ => '.',
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Ranks one iteration's draws by their change on each target (see the module).
 fn rank(shots: &[Taken], i: u32) {
     let mut rows: Vec<(usize, Change, usize)> = Vec::new();
@@ -351,20 +383,20 @@ fn rank(shots: &[Taken], i: u32) {
             rows.push((k, c, b.vals.len()));
         }
     }
-    let ids = |f: hal::Format| matches!(f, hal::Format::R32_UINT);
-    rows.sort_by(|a, b| {
-        let (ta, tb) = (&shots[a.0].shot, &shots[b.0].shot);
-        let sa = if ids(ta.format) { a.1.same } else { 0 };
-        let sb = if ids(tb.format) { b.1.same } else { 0 };
-        let pa = a.1.changed as f64 / ta.facts.triangles() as f64;
-        let pb = b.1.changed as f64 / tb.facts.triangles() as f64;
-        sb.cmp(&sa).then(pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    let mut text = vec![format!("replay rank: iteration {i}: {} draw changes on {} copies; by one value over many points (32-bit integer targets), then points per triangle", rows.len(), shots.len())];
-    for (n, (k, c, _)) in rows.iter().take(12).enumerate() {
+    rows.sort_by(|a, b| rank_order(&shots[a.0].shot, &a.1, &shots[b.0].shot, &b.1));
+    // (The picture of this iteration beside the masks.)
+    let pic = format!("rank-{i}");
+    let _ = crate::hle::libs::videoout::shown_picture(Some(&pic));
+    let mut text = vec![format!(
+        "replay rank: iteration {i} (picture {pic}): {} draw changes on {} copies; by one value over many points (32-bit integer targets), then points per triangle (indirect draws left out of that: their count is unknown here); mask: '#' the one value, '+' changed otherwise, '.' unchanged",
+        rows.len(),
+        shots.len()
+    )];
+    for (n, (k, c, _)) in rows.iter().take(40).enumerate() {
         let t = &shots[*k].shot;
+        let per = t.facts.triangles().map(|tr| format!("{tr} triangles ({:.2} points per triangle)", c.changed as f64 / tr as f64)).unwrap_or_else(|| "triangles unknown (indirect)".to_string());
         text.push(format!(
-            "{n}: {}; {} {:#x} {:?} area {}x{}: {} points changed, {} triangles ({:.2} points per triangle), {} of them one value {:#x}",
+            "{n}: {}; {} {:#x} {:?} area {}x{}: {} points changed, {per}, {} of them one value {:#x}",
             draw_text(t),
             slot_text(t.slot),
             t.base,
@@ -372,16 +404,16 @@ fn rank(shots: &[Taken], i: u32) {
             t.area.0,
             t.area.1,
             c.changed,
-            t.facts.triangles(),
-            c.changed as f64 / t.facts.triangles() as f64,
             c.same,
             c.value
         ));
+        let before = shots[..*k].iter().rev().find(|u| !u.shot.after && u.shot.id == t.id && u.shot.slot == t.slot).map(|u| u.vals.as_slice()).unwrap_or(&[]);
+        text.extend(mask(before, &shots[*k].vals, c.value).into_iter().map(|r| format!("    {r}")));
         if n < 3 {
             text.extend(dump_inputs(&format!("rank-{n}"), &t.facts));
         }
     }
-    for l in text.iter().take(8) {
+    for l in text.iter().filter(|l| !l.starts_with(' ')).take(8) {
         crate::info!("{l}");
     }
     if let Some(dir) = crate::run_dir() {
@@ -533,6 +565,24 @@ mod tests {
         let echo = vec![bad[0].clone(), bad[1].clone(), mk(shot(1, false, 0x100), &[9, 1]), mk(shot(1, true, 0x100), &[9, 2])];
         let (k, _) = first_step(&good, &echo, &[0]).unwrap();
         assert_eq!((echo[k].shot.order, echo[k].shot.after), (1, false));
+    }
+
+    #[test]
+    fn indirect_draws_rank_after_direct_ones_and_masks_show_the_value() {
+        let direct = shot(0, true, 0x100);
+        let mut indirect = shot(1, true, 0x100);
+        indirect.facts = Arc::new(DrawFacts { count: 3, instances: 1, indirect: Some(0x40), ..Default::default() });
+        let c = Change { changed: 9, same: 0, value: 0 };
+        assert_eq!(indirect.facts.triangles(), None);
+        assert_eq!(rank_order(&direct, &c, &indirect, &c), std::cmp::Ordering::Less);
+        // One value over many points goes first, indirect or not.
+        let big = Change { changed: 9, same: 9, value: 5 };
+        assert_eq!(rank_order(&indirect, &big, &direct, &c), std::cmp::Ordering::Less);
+        let mut after = vec![0u64; POINTS];
+        after[0] = 5;
+        after[33] = 6;
+        let m = mask(&vec![0u64; POINTS], &after, 5);
+        assert_eq!((m.len(), &m[0][..2], &m[1][..2]), (18, "#.", ".+"));
     }
 
     #[test]

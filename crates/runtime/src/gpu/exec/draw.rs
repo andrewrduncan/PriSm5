@@ -5251,7 +5251,7 @@ impl Exec {
                     if super::super::replay_points::on() {
                         let (id, order) = super::super::replay_points::begin_draw(&self.name, vs.addr, ps_addr, vs.code_hash);
                         let ranges = bounds.first().map(|b| b.hash_ranges.iter().filter(|r| r.3).map(|r| (r.0, r.1, r.2)).collect()).unwrap_or_default();
-                        let facts = super::super::replay_points::DrawFacts { count: a.count, instances: a.instances, index: a.index, user: vs.user.to_vec(), ranges };
+                        let facts = super::super::replay_points::DrawFacts { count: a.count, instances: a.instances, index: a.index, user: vs.user.to_vec(), ranges, indirect: a.gpu };
                         hash_pt = Some((id, order, std::sync::Arc::new(facts)));
                     }
                 }
