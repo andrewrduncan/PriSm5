@@ -8245,6 +8245,9 @@ pub struct Images {
     /// GPU-owned images with a known guest span, by address (see
     /// `note_overwrites`), and how many are marked.
     owned: SpanIndex<ImageKey>,
+    /// GPU-written volumes with a known guest extent: found by fills alone (`filled_images`). Other
+    /// buffer writes don't mark them, a volume having no reload from its `layout`.
+    owned_volumes: SpanIndex<ImageKey>,
     pending_overwrites: usize,
     /// Images marked overwritten (with `pending_clears`' keys: the set
     /// `pending_hit` reads), and a count of changes to both (published at
@@ -14153,7 +14156,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -17574,15 +17577,12 @@ impl Images {
     /// `zero_filled` chooses them, nothing noted (held executors).
     pub fn zero_fill_targets(&mut self, base: u64, len: u64) -> Vec<(ImageKey, hal::Image, hal::Format)> {
         let mut out = Vec::new();
-        if len == 0 || self.owned.is_empty() {
-            return out;
-        }
-        self.owned.covered(base, len, |k| {
-            let Some(img) = self.map.get(&k) else { return };
+        for k in self.filled_images(base, len) {
+            let Some(img) = self.map.get(&k) else { continue };
             if img.gpu_written && !is_compressed(k.format) && !self.planes.has_depth(&k) && !out.iter().any(|x: &(ImageKey, hal::Image, hal::Format)| x.0 == k) {
                 out.push((k, img.image, k.format));
             }
-        });
+        }
         for (k, image, _) in &mut out {
             self.unplace(k, true, "cleared by a fill");
             // (Made again at that, if its memory had been given back.)
@@ -18308,6 +18308,7 @@ impl Images {
                     }
                 }
             }
+            self.index_volume(k, t);
             return;
         }
         if img.layout.is_some() { return; }
@@ -18324,6 +18325,31 @@ impl Images {
             // (A target made before its T# was known: its baseline now, over its exact range.)
             self.note_card_bytes(k);
         }
+    }
+
+    /// Indexes a GPU-written volume by the guest extent T# `t` gives it, for the fills that clear it
+    /// (`filled_images`). An engine zeroes its fog volumes' memory with a compute fill each frame
+    /// and then blends into their slices: not cleared, the fog of every frame before stayed.
+    fn index_volume(&mut self, k: ImageKey, t: &Tsharp) {
+        if !self.map.get(&k).is_some_and(|i| i.gpu_written) || self.owned_volumes.contains(k.base, &k) || Self::key_of(t) != Some(k) {
+            return;
+        }
+        let Some(span) = guest_size(t).filter(|&n| n > 0 && k.base.checked_add(n).is_some()) else { return };
+        if self.owned_volumes.insert(k.base, span, k) {
+            mark_note_pages(k.base, span);
+            self.note_gen += 1;
+            NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The GPU-owned images, volumes among them, whose guest bytes a fill of [base, base+len) covers.
+    fn filled_images(&self, base: u64, len: u64) -> Vec<ImageKey> {
+        let mut keys = Vec::new();
+        if len != 0 {
+            self.owned.covered(base, len, |k| keys.push(k));
+            self.owned_volumes.covered(base, len, |k| keys.push(k));
+        }
+        keys
     }
 
     /// Indexes a GPU-owned image with a known span (`note_overwrites`).
@@ -18535,11 +18561,7 @@ impl Images {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if len == 0 || self.owned.is_empty() {
-            return out;
-        }
-        let mut keys = Vec::new();
-        self.owned.covered(base, len, |k| keys.push(k));
+        let keys = self.filled_images(base, len);
         for k in keys {
             if !self.map.get(&k).is_some_and(|i| i.gpu_written) || is_compressed(k.format) || self.planes.has_depth(&k) {
                 continue;
@@ -18575,11 +18597,7 @@ impl Images {
     /// repeated, compressed, of depth, or without a clear colour keeps its mark (reloaded).
     pub fn word_filled(&mut self, base: u64, len: u64, word: u32) -> Vec<(hal::Image, hal::Format, hal::ClearColor)> {
         let mut out = Vec::new();
-        if len == 0 || self.owned.is_empty() {
-            return out;
-        }
-        let mut keys = Vec::new();
-        self.owned.covered(base, len, |k| keys.push(k));
+        let keys = self.filled_images(base, len);
         for k in keys {
             if !self.map.get(&k).is_some_and(|i| i.gpu_written) || is_compressed(k.format) || is_depth(k.format) || self.planes.has_depth(&k) {
                 continue;
@@ -20095,6 +20113,7 @@ impl Images {
             self.write_back_card_content(&img);
         }
         self.owned.remove(k.base, k);
+        self.owned_volumes.remove(k.base, k);
         self.overwritten_keys.remove(k);
         if img.overwritten {
             self.pending_overwrites = self.pending_overwrites.saturating_sub(1);
@@ -24226,6 +24245,37 @@ mod refresh_completion_tests {
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
             all: false, cause: 3, remap: None, wait, first: false, keep: vec![], large: false };
         (im, job)
+    }
+
+    /// A fog volume an engine zeroes each frame with a compute fill of its memory (160x90x64 texels
+    /// of 4 bytes in render-target blocks: 8 MiB, its rows and columns padded to 128): the fill
+    /// finds it, another buffer write doesn't mark it (nothing reloads a volume).
+    #[test]
+    fn a_fill_finds_the_volume_it_covers() {
+        let base = 0x20_0dfd_0000u64;
+        let mut t = Tsharp::decode(&[0; 8]);
+        (t.base, t.format, t.width, t.height, t.depth, t.sw_mode, t.ty) = (base, 36, 160, 90, 64, 27, 10);
+        let key = Images::key_of(&t).unwrap();
+        let size = guest_size(&t).unwrap();
+        assert_eq!((key.ty3d, key.layers, size), (true, 64, 8 << 20));
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        im.map.insert(key, Image {
+            key, image: hal::Image::default(), views: Default::default(), gpu_written: false, source: None,
+            hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
+            gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+            writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+        });
+        im.note_layout(key, &t);
+        assert!(im.filled_images(base, size).is_empty(), "a texture: its memory is its content");
+        im.map.get_mut(&key).unwrap().gpu_written = true;
+        im.note_layout(key, &t);
+        assert_eq!(im.filled_images(base, size), [key]);
+        assert_eq!(im.zero_fill_targets(base, size).len(), 1);
+        assert!(im.filled_images(base, size / 2).is_empty(), "half of it");
+        assert!(im.filled_images(base + size, size).is_empty(), "its neighbour's fill");
+        im.note_overwrites(&[(base, size)]);
+        assert!(!im.map[&key].overwritten);
+        assert_eq!(im.zero_filled(base, size).len(), 1);
     }
 
     #[test]

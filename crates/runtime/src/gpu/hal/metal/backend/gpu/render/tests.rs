@@ -513,7 +513,7 @@ fn conditional_clears_follow_their_dword() {
             M::end_rendering(c);
             M::begin_conditional(c, words.buffer, at);
             let colors = [Some(ColorAttachment { view: t.view, load: LoadOp::Load, clear: ClearColor::Float([0.0; 4]) })];
-            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, layers: 1, area: Rect { x: 0, y: 0, width: w, height: h } });
             M::clear_attachments(c, &[ClearAttachment::Color { index: 0, value: ClearColor::Float(RED) }], &[Rect { x: 0, y: 0, width: w, height: h }]);
             M::end_rendering(c);
             M::end_conditional(c);
