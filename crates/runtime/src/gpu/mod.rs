@@ -337,7 +337,7 @@ pub mod tune {
         Tunable { name: "reserved_281", env: "DS_RESERVED_281", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
@@ -1045,6 +1045,7 @@ pub mod tune {
     }
 
     const STENCIL_FEED: usize = 283;
+    const QUEUE_SERIAL: usize = 284;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
@@ -1723,6 +1724,7 @@ pub mod tune {
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
+        assert_eq!(ALL[QUEUE_SERIAL].name, "queue_serial");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
@@ -1738,6 +1740,12 @@ pub mod tune {
     #[inline]
     pub fn promises() -> bool {
         get(PROMISES) != 0
+    }
+
+    /// `DS_QUEUE_SERIAL=1` (diagnosis, live): every submission waits for all earlier
+    /// batches of every queue (`exec::queue_serial`).
+    pub fn queue_serial() -> bool {
+        get(QUEUE_SERIAL) != 0
     }
 
     /// Dispatches ordered by the title's synchronization only.
