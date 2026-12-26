@@ -526,7 +526,10 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
     let (dev, mapped) = match tr.fetch_page {
-        Some(page) => on_fetch_page(tr, page, ga, bytes, entry)?,
+        // (At the very offset the lookup was made for, as an aligned load's one access is: its
+        // result, with no branch.)
+        Some((_, _, mapped, at, dev)) if at == off => (dev, mapped),
+        Some((first, dev0, mapped, _, _)) => on_fetch_page(tr, (first, dev0, mapped), ga, bytes, entry)?,
         None => pt_translate(tr, ga, entry)?,
     };
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
@@ -701,7 +704,7 @@ pub(super) fn check_rt_at(tr: &mut T, v: crate::translate::RtVsharp, off: Word, 
         let low = e(tr.b.bitwise_and(u64t, None, a, low_mask))?;
         let first = e(tr.b.i_sub(u64t, None, a, low))?;
         let dev0 = e(tr.b.i_sub(u64t, None, dev, low))?;
-        tr.fetch_page = Some((first, dev0, mapped));
+        tr.fetch_page = Some((first, dev0, mapped, off, dev));
     }
     let inside = e(tr.b.u_less_than(b, None, off, v.range))?;
     let not_mapped = e(tr.b.logical_not(b, None, mapped))?;
