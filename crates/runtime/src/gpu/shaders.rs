@@ -8618,7 +8618,7 @@ fn stored_hole_bits_are_taken_only_where_they_fit_the_plan() {
         atomic: false,
         table: None,
         extent: None,
-        layout: rdna::analysis::TableLayout { start: 0, stride: 0, add: 0, count: None },
+        layout: rdna::analysis::TableLayout { start: 0, stride: 0, add: 0, count: None, r128: false },
         dim: 0,
         runtime,
         open: false,
@@ -9317,6 +9317,10 @@ pub(super) fn table_entries(rd: &mut Reader, res: &rdna::analysis::Resource, i: 
         };
         let mut d = [0u32; 8];
         let ok = rd.read_into(a, &mut d);
+        // (A 128-bit T#'s last four words are 0: `TableLayout::r128`.)
+        if res.layout.r128 {
+            d[4..].fill(0);
+        }
         null &= ok && d == [0; 8];
         let t = Tsharp::decode(&d);
         if ok {
