@@ -1228,6 +1228,14 @@ fn queue_key(queue: &str, what: &str) -> &'static str {
     k
 }
 
+/// `past_any` 3: the batch a stretch on queue `queue` is ordered after for a wait on a label
+/// `writer` wrote last: only its own queue's label, only when the value written passes the wait,
+/// and only while a batch not complete yet writes it (`unfinished`); else None (the stretch
+/// stops, or the wait passes on memory as before).
+fn own_drain_after(queue: &str, writer: &str, passes: bool, unfinished: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    (writer == queue && passes).then(unfinished).flatten()
+}
+
 /// `past_any` 2: whether a stretch past a label wait that has gone over `held` more already goes
 /// over one more, last written by `writer`: a queue it may go past (any compute queue), and at
 /// most 8 labels in all.
@@ -4199,17 +4207,16 @@ impl Cp {
         // (`past_any` 3: this queue's own drain, a label its unfinished batch writes with a value
         // that passes: the stretch after that batch.)
         if super::tune::past_drains() && self.past_wait.is_some() {
-            if let Some((_, v, _)) = last_write(a).filter(|(q, _, _)| *q == self.name) {
+            if let Some((q, v, _)) = last_write(a) {
                 let v = if wide { v } else { v & 0xFFFF_FFFF };
-                if pass(v) {
-                    if let Some(seq) = super::exec::unfinished_write_seq(a, if wide { 8 } else { 4 }) {
+                let unfinished = || super::exec::unfinished_write_seq(a, if wide { 8 } else { 4 });
+                if let Some(seq) = own_drain_after(&self.name, &q, pass(v), unfinished) {
                         if let Some(e) = self.exec.as_mut() {
                             e.depend_on(seq, false);
                         }
                         PAST_TWINS[3].fetch_add(1, Ordering::Relaxed);
                         label_event(&self.name, b'd', a, read(), reference, at);
                         return Flow::Next;
-                    }
                 }
             }
         }
@@ -11410,6 +11417,17 @@ mod tests {
         assert!(past_wait_status().contains("label waits gone over inside stretches (past_any 2)"));
         assert!(past_wait_status().contains("commands recorded past label waits a frame"));
         assert!(past_wait_status().contains("own drains passed after their batch (past_any 3)"));
+    }
+
+    /// `past_any` 3: a stretch passes its own queue's drain only on its own label, with a value
+    /// that passes, while the writing batch is unfinished; after that batch.
+    #[test]
+    fn an_own_drain_is_passed_after_its_batch_only() {
+        assert_eq!(own_drain_after("gpu-gfx", "gpu-gfx", true, || Some(41)), Some(41));
+        assert_eq!(own_drain_after("gpu-gfx", "gpu-gfx", false, || Some(41)), None, "a value that does not pass");
+        assert_eq!(own_drain_after("gpu-gfx", "gpu-gfx", true, || None), None, "written and complete: memory decides");
+        assert_eq!(own_drain_after("gpu-gfx", "gpu-acb0x30", true, || Some(41)), None, "another queue's label: past_any 2's");
+        assert_eq!(own_drain_after("gpu-gfx", "cpu", true, || Some(41)), None, "the CPU's");
     }
 
     #[test]
