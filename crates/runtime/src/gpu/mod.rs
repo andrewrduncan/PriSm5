@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 280] = [
+    static ALL: [Tunable; 281] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -333,6 +333,7 @@ pub mod tune {
         Tunable { name: "draw_ahead", env: "DS_DRAW_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "flight_wait", env: "DS_FLIGHT_WAIT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "past_any", env: "DS_PAST_ANY", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "past_cpu_check", env: "DS_PAST_CPU_CHECK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -728,6 +729,18 @@ pub mod tune {
         get(PAST_ANY) != 0
     }
 
+    /// A stretch past a label wait keeps the values of what it read on the CPU (indirect
+    /// arguments, V#s and tables, COPY_DATA sources, bindings; up to 64 KiB a read, label polls
+    /// left out) and compares them at its settle (`Exec::held_cpu_changed`): another queue's CP
+    /// write was seen there before, a store by the title's CPU or a shader was not (front end 2's
+    /// epoch check covers only what the card reads through the mirror). 0: off, as before; 1: a
+    /// value changed drops the stretch ('read what the CPU or a shader stored since'); 2: compared
+    /// and counted only. Read at each held read and settle.
+    #[inline]
+    pub fn past_cpu_check() -> u64 {
+        get(PAST_CPU_CHECK)
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -1046,6 +1059,7 @@ pub mod tune {
     const DRAW_AHEAD: usize = 277;
     const FLIGHT_WAIT: usize = 278;
     const PAST_ANY: usize = 279;
+    const PAST_CPU_CHECK: usize = 280;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1682,6 +1696,7 @@ pub mod tune {
         assert_eq!(ALL[DRAW_AHEAD].name, "draw_ahead");
         assert_eq!(ALL[FLIGHT_WAIT].name, "flight_wait");
         assert_eq!(ALL[PAST_ANY].name, "past_any");
+        assert_eq!(ALL[PAST_CPU_CHECK].name, "past_cpu_check");
     }
 
     #[cfg(test)]
