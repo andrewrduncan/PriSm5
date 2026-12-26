@@ -1951,6 +1951,13 @@ pub fn image_atomic_float_res(code: &[Inst], plan: &Plan, spec: &Spec) -> u64 {
 }
 
 pub const LOOP_LIMIT: u32 = 1 << 16;
+/// How many times `loop_limit` passes a loop that waits for other waves gets ([`waits_on_others`]).
+/// Resident Evil Requiem's culling kernels take clusters from a ring all waves share and leave
+/// when no wave works any more; the idle ones passed the header 2^16 times in the ~35 ms the work
+/// takes on an M4. A wave stopped there never counts itself out, so every other one then spun to
+/// its own limit (up to 72 million stops a run), and the join (`WATCHDOG_JOIN`) stopped those
+/// still at work: the clusters they held were missing from the picture.
+pub const WAIT_LIMIT: u32 = 8;
 /// The limit translations use: LOOP_LIMIT unless set (`set_loop_limit`;
 /// diagnosis of device losses, `DS_LOOP_LIMIT`: a lower limit names a
 /// shader whose every invocation loops long instead of losing the device).
@@ -2627,6 +2634,9 @@ pub(crate) struct T<'a> {
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
     pub loop_ctr: Option<Word>,
+    /// Passes of the outermost loops that wait for other waves (`waits_on_others`); `loop_ctr`
+    /// then counts from the last of them on, and no wave stops because another did.
+    pub wait_ctr: Option<Word>,
     /// Function u32: the header of the loop the watchdog stopped (structured
     /// loops; the record's address of where an invocation stopped).
     pub stop_at: Option<Word>,
@@ -5807,6 +5817,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         probe_var: None,
         watchdog: None,
         loop_ctr: None,
+        wait_ctr: None,
         stop_at: None,
         dump_buf: None,
         lod_stats_var: None,
@@ -6158,6 +6169,13 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         let z = tr.u(0);
         tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
         tr.stop_at = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+        // (Structured loops only: the dispatcher knows no headers.)
+        if matches!(spec.stage, Stage::Compute) && !has_pc_ops(code) && !spec.force_dispatcher && !spec.dispatcher_for_loops {
+            let loops = loop_ranges(code, &block_starts(code)).unwrap_or_default();
+            if loops.iter().any(|&l| waits_on_others(code, &loops, l)) {
+                tr.wait_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
+            }
+        }
     }
     if tr.spec.probe.is_some() {
         let z = tr.u(0);
@@ -8333,6 +8351,12 @@ fn loop_ranges(code: &[Inst], starts: &BTreeSet<u32>) -> Option<Vec<(u32, u32)>>
     Some(list)
 }
 
+/// Whether loop `l` is an outermost one with an atomic whose result the program reads: how waves
+/// that share a queue wait for each other's work.
+fn waits_on_others(code: &[Inst], loops: &[(u32, u32)], l: (u32, u32)) -> bool {
+    !loops.iter().any(|&(h, e)| h < l.0 && l.0 < e) && code.iter().any(|i| i.pc >= l.0 && i.pc < l.1 && i.glc() && i.name().is_some_and(|n| n.contains("_atomic_")))
+}
+
 /// Structured control flow (see the module documentation): the blocks of
 /// [lo, hi) in address order, loops as structured loops.
 fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(u32, u32)]) -> R<()> {
@@ -8617,7 +8641,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
 /// limit itself once another invocation was stopped).
 fn watchdog_join(tr: &mut T, n: Word) -> R<Word> {
     let (Some(wd), Some(ctr)) = (tr.watchdog, tr.loop_ctr) else { return Ok(n) };
-    if loop_limit() <= WATCHDOG_JOIN {
+    if loop_limit() <= WATCHDOG_JOIN || tr.wait_ctr.is_some() {
         return Ok(n);
     }
     let bt = tr.t.bool_;
@@ -8659,12 +8683,20 @@ fn emit_loop(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], lo
     let kh = tr.u(h);
     let mut again = e(tr.b.i_equal(bt, None, pc, kh))?;
     if let Some(ctr) = tr.loop_ctr {
-        let n = e(tr.b.load(tr.t.u32, None, ctr, None, []))?;
+        let waits = tr.wait_ctr.filter(|_| loops.iter().find(|l| l.0 == h).is_some_and(|&l| waits_on_others(code, loops, l)));
+        let count = waits.unwrap_or(ctr);
+        let n = e(tr.b.load(tr.t.u32, None, count, None, []))?;
         let one = tr.u(1);
         let n = e(tr.b.i_add(tr.t.u32, None, n, one))?;
-        ok(tr.b.store(ctr, n, None, []))?;
-        let n = watchdog_join(tr, n)?;
-        let lim = tr.u(loop_limit());
+        ok(tr.b.store(count, n, None, []))?;
+        let n = if waits.is_some() {
+            let z = tr.u(0);
+            ok(tr.b.store(ctr, z, None, []))?;
+            n
+        } else {
+            watchdog_join(tr, n)?
+        };
+        let lim = tr.u(if waits.is_some() { loop_limit().saturating_mul(WAIT_LIMIT) } else { loop_limit() });
         let over = e(tr.b.u_greater_than_equal(bt, None, n, lim))?;
         // Stopped: no block runs any more (the record follows at the end).
         let stop = e(tr.b.logical_and(bt, None, again, over))?;
@@ -9094,7 +9126,9 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
             } else {
                 v
             };
-            ok(tr.b.store(var, v, None, []))?;
+            // (By the lanes the instruction runs for: in a waterfall loop each keeps its own pass's.)
+            let act = tr.active()?;
+            tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
         }
     }
     if let Some((pc, g)) = tr.spec.dump {
@@ -12573,6 +12607,22 @@ pub(crate) mod tests {
             assert_eq!(out, vec![want], "perm {perm:?}");
         }
         assert_eq!(MrtSpec::pack_perm([0, 1, 2, 3]), 0);
+    }
+
+    /// A loop round an atomic whose result comes back waits for other waves; without the result,
+    /// or inside another loop, it does not.
+    #[test]
+    fn loops_that_wait_for_other_waves() {
+        // buffer_atomic_add v0, s[0:3] (glc); s_cmp_lg_u32 s4, 0; s_cbranch_scc1 back; s_endpgm
+        let words = |glc: u32| [0xe0c8_0000 | glc << 14, 0x8000_0000, 0xbf07_8004, 0xbf85_fffc, 0xbf81_0000];
+        let of = |glc: u32| {
+            let code = crate::decode_program(&words(glc)).unwrap();
+            let loops = loop_ranges(&code, &block_starts(&code)).unwrap();
+            assert_eq!(loops, [(0, 16)]);
+            (waits_on_others(&code, &loops, loops[0]), waits_on_others(&code, &[(0, 32), (4, 16)], (4, 16)))
+        };
+        assert_eq!(of(1), (true, false));
+        assert_eq!(of(0), (false, false));
     }
 
     /// Exports go to the targets the shader mask enables, in order; nothing changes where the
