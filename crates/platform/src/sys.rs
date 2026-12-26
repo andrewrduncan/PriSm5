@@ -201,6 +201,26 @@ pub fn shared_region_spare(a: u64, e: u64) -> bool {
     let Some((s1, e1, 1, sub)) = entry(1) else { return false };
     s1 <= a && e <= e1 && sub[0] == 0 && sub[1] == 0 && sub[12] == 0 && sub[14] == 0
 }
+/// The first mapping at or after `at`, inside the system's shared regions too: its start, size
+/// and protection (`PROT_*`). None past the last.
+#[cfg(target_os = "macos")]
+pub fn region_at_or_after(at: u64) -> Option<(u64, u64, i32)> {
+    #[allow(deprecated)]
+    let task = unsafe { libc::mach_task_self() };
+    let mut depth = 0u32;
+    loop {
+        // (`vm_region_submap_info_64`, as in `shared_region_spare`.)
+        let (mut base, mut size, mut d, mut info, mut count) = (at, 0u64, depth, [0u32; 21], 21u32);
+        let r = unsafe { mach_vm_region_recurse(task, &mut base, &mut size, &mut d, info.as_mut_ptr(), &mut count) };
+        if r != 0 {
+            return None;
+        }
+        if info[12] == 0 || d < depth {
+            return Some((base, size, info[0] as i32));
+        }
+        depth = d + 1;
+    }
+}
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn mach_vm_region_recurse(task: libc::mach_port_t, address: *mut u64, size: *mut u64, depth: *mut u32, info: *mut u32, count: *mut u32) -> i32;
