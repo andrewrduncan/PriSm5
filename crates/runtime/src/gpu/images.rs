@@ -360,6 +360,34 @@ fn merged_ranges(v: &mut Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     out
 }
 
+/// Card-written shapes (sizes, formats) at one address taking its memory in turn: the shape that
+/// last began a turn there, by address (`Images::note_turn`).
+#[derive(Default)]
+struct Turns {
+    holder: HashMap<u64, ImageKey>,
+}
+
+impl Turns {
+    /// `k` accessed at its address: the shape that held it before, when that was another (a turn
+    /// change, begun by this access); `k` holds it from now on.
+    fn access(&mut self, k: &ImageKey) -> Option<ImageKey> {
+        self.holder.insert(k.base, *k).filter(|p| p != k)
+    }
+}
+
+/// Turn changes between card-written shapes at one address (`Images::note_turn`), by the access
+/// that began them: [a full overwrite (a whole-surface fast clear, a reload in the command stream),
+/// a draw into it as a target, a storage binding (write or read: not told apart), a sampled
+/// read][count, MiB of the smaller of the two shapes]. A read-begun turn reads memory the other
+/// shape wrote last: sharing one allocation between the two would change what it reads.
+static TURNS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+
+/// For the status: `TURNS`.
+fn turns_part() -> String {
+    let g = |i: usize| format!("{} ({} MiB)", TURNS[i][0].load(std::sync::atomic::Ordering::Relaxed), TURNS[i][1].load(std::sync::atomic::Ordering::Relaxed) >> 20);
+    format!("; card-written shapes at one address, turn changes begun by: a full overwrite {}, a draw {}, a storage binding {}, a sampled read {}", g(0), g(1), g(2), g(3))
+}
+
 /// For the status: `UPLOADED_FROM`.
 fn uploaded_from_part() -> String {
     let gone = |i: usize| format!("{} ({} MiB)", TABLE_MADE_GONE[i][0].load(std::sync::atomic::Ordering::Relaxed), TABLE_MADE_GONE[i][1].load(std::sync::atomic::Ordering::Relaxed) >> 20);
@@ -875,6 +903,12 @@ mod comeback_tests {
         super::set_table_lookup(false);
         let l = super::uploaded_from_part();
         assert!(l.contains("textures made from guest memory: bound T#s ") && l.contains("image tables' entries ") && l.contains("zeros only: bound ") && l.contains("non-zero: bound ") && l.contains("not scanned (no guest span): bound ") && l.contains("looked up again after their first frame "), "{l}");
+        // (Turns: A, B and A again at one address are two changes; another address none.)
+        let key = |base: u64, width: u32| super::ImageKey { base, format: super::hal::Format::R8G8B8A8_UNORM, width, height: 4, layers: 1, levels: 1, ty3d: false, cube: false };
+        let mut turns = super::Turns::default();
+        let (a, b, c) = (key(0x1000, 8), key(0x1000, 16), key(0x2000, 8));
+        assert_eq!([turns.access(&a), turns.access(&a), turns.access(&c), turns.access(&b), turns.access(&b), turns.access(&a)], [None, None, None, Some(a), None, Some(b)]);
+        assert!(super::turns_part().contains("turn changes begun by: a full overwrite "));
         // (Overlapping ranges count once.)
         assert_eq!(super::merged_ranges(&mut vec![(10, 20), (0, 5), (15, 30), (30, 31), (40, 50)]), [(0, 5), (10, 31), (40, 50)]);
         // (Zeros tell apart at any alignment and length.)
@@ -8166,6 +8200,8 @@ pub struct Images {
     aged: HashMap<ImageKey, u64>,
     /// Textures made for an image table's entry, by the frame that made them (`TABLE_MADE_GONE`).
     table_made: HashMap<ImageKey, u64>,
+    /// Card-written shapes at one address taking turns (`note_turn`).
+    turns: Turns,
     /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
     evicted_at: HashMap<ImageKey, std::time::Instant>,
     /// GPU-written images moved to system memory in the last `OUT_WATCH_MS`: when
@@ -14077,7 +14113,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), table_made: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), table_made: HashMap::default(), turns: Turns::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -15997,6 +16033,21 @@ impl Images {
         }
         if table == 1 {
             self.table_made.insert(*key, frame);
+        }
+    }
+
+    /// A card-written image accessed (`kind`: `TURNS`' index): a turn change when another card-written
+    /// shape at its address began the last turn there. Only addresses with two or more images are
+    /// looked at (a hash lookup otherwise).
+    fn note_turn(&mut self, k: &ImageKey, kind: usize) {
+        if self.by_base.get(&k.base).is_none_or(|v| v.len() < 2) {
+            return;
+        }
+        let Some(bytes) = self.map.get(k).filter(|i| i.gpu_written).map(|i| i.bytes) else { return };
+        if let Some(p) = self.turns.access(k) {
+            let smaller = self.map.get(&p).map_or(bytes, |i| i.bytes.min(bytes));
+            TURNS[kind][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TURNS[kind][1].fetch_add(smaller, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -19997,6 +20048,7 @@ impl Images {
     /// A whole-surface fast clear recorded for `k` (`Exec::record_fast_clears`): buffer writes
     /// that covered it before need no reload.
     pub fn clear_supersedes_overwrite(&mut self, k: &ImageKey) {
+        self.note_turn(k, 0);
         let Some(img) = self.map.get_mut(k) else { return };
         if !img.overwritten {
             return;
@@ -20147,6 +20199,7 @@ impl Images {
             if traced_key(k.base, k.width) {
                 trace_image_event(k, format_args!("reloaded in the command stream (overwritten)"));
             }
+            self.note_turn(k, 0);
             self.overwritten_keys.remove(k);
             self.marked_only.remove(k);
             self.pending_change += 1;
@@ -20775,6 +20828,7 @@ impl Images {
             }
             key
         };
+        self.note_turn(&k, 1);
         if traced_key(k.base, k.width) {
             // (Once a frame: the frames it is drawn into.)
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -22213,6 +22267,7 @@ impl Images {
             }
         }
         let mut key = self.image_for(t, frame, storage, mode)?;
+        self.note_turn(&key, if storage { 2 } else { 3 });
         // (A view of the top level alone of a texture made without it (`TOP_OUT`): made whole and
         // looked up again, as that level holds no memory and a least level of detail past a
         // view's last level is not allowed; the review of 2026-12-02.)
@@ -22765,7 +22820,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
-            evicted_again_part() + &uploaded_from_part() + &self.mirror_under_images_part(),
+            evicted_again_part() + &uploaded_from_part() + &self.mirror_under_images_part() + &turns_part(),
             AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,
