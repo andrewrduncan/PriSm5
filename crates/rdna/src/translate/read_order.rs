@@ -459,7 +459,8 @@ mod tests {
                 .iter()
                 .flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
                 .filter(|i| i.class.opcode == rspirv::spirv::Op::MemoryBarrier)
-                .filter(|i| matches!(i.operands.get(1), Some(rspirv::dr::Operand::IdRef(id)) if consts.get(id).is_some_and(|v| v & acquire != 0 && v & 0x8 == 0)))
+                // (rspirv reads OpMemoryBarrier's semantics as IdMemorySemantics, not IdRef.)
+                .filter(|i| matches!(i.operands.get(1), Some(rspirv::dr::Operand::IdMemorySemantics(id) | rspirv::dr::Operand::IdRef(id)) if consts.get(id).is_some_and(|v| v & acquire != 0 && v & 0x8 == 0)))
                 .count()
         };
         let plan = crate::analysis::analyze(&poll, 8, 0);
