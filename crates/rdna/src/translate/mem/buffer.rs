@@ -171,15 +171,6 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
         tr.rt_vsharp = Some(v);
     }
     let addr = buffer_addr(tr, ins, r)?;
-    // (The address read, not the buffer's first byte: a page missing further in, or behind a hole in
-    // the title's mappings, was never named, so never imported. A run's lookup reports its own.)
-    if let Some(v) = tr.rt_vsharp.filter(|_| !tr.page_runs.contains_key(&ins.pc)) {
-        let act = tr.active()?;
-        check_rt_at(tr, v, addr, Some(act))?;
-    }
-    if let Some(v) = tr.rt_vsharp {
-        buf_span(tr, ins, v, addr)?;
-    }
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
         _ => (0, 0xFAC), // identity swizzle
@@ -191,12 +182,39 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     let (fmt, dst_sel) = if ins.enc == Enc::Mtbuf { (ins.mtbuf_format() as u16, 0xFAC) } else { (vfmt, dst_sel) };
     // (`FORMAT_RT`: the V#'s word 3 names the format when the program runs.)
     if fmt == crate::translate::FORMAT_RT as u16 {
-        tr.rt_word3 = Some(tr.sreg(ins.buf_srsrc() as u32 + 3)?);
+        let (run, n) = tr.rt_format_runs.get(&ins.pc).copied().unwrap_or((ins.pc, 4));
+        let f = match tr.rt_formats.get(&run) {
+            Some(f) => f.clone(),
+            None => {
+                let w3 = tr.sreg(ins.buf_srsrc() as u32 + 3)?;
+                let f = rt_format(tr, w3, n)?;
+                tr.rt_formats.insert(run, f.clone());
+                f
+            }
+        };
+        tr.rt_format = Some(f);
+    }
+    let in_run = tr.page_runs.contains_key(&ins.pc);
+    // (A formatted load's dwords share one lookup of the pages they lie on.)
+    let element = tr.rt_format.clone().filter(|_| !in_run && !tr.spec.pt_linear && name.starts_with("buffer_load_format_"));
+    // (The address read, not the buffer's first byte: a page missing further in, or behind a hole in
+    // the title's mappings, was never named, so never imported. A run's lookup reports its own.)
+    if let Some(v) = tr.rt_vsharp.filter(|_| !in_run) {
+        match &element {
+            Some(f) => element_span(tr, v, addr, f)?,
+            None => {
+                let act = tr.active()?;
+                check_rt_at(tr, v, addr, Some(act))?;
+            }
+        }
+    }
+    if let Some(v) = tr.rt_vsharp {
+        buf_span(tr, ins, v, addr)?;
     }
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
     tr.rt_vsharp = None;
     tr.rt_span = None;
-    tr.rt_word3 = None;
+    tr.rt_format = None;
     res
 }
 
@@ -214,21 +232,8 @@ pub(super) fn d16_int_class_signed(tr: &mut T, rt: bool, fmt: u16) -> R<(Word, W
         let int = num.is_some_and(|n| !n.is_float());
         return Ok((tr.bool_c(int), tr.bool_c(num == Some(format::Num::Sint))));
     }
-    let (Some(w3), Some(table)) = (tr.rt_word3, tr.fmt_table) else { return Err("a run-time format access without its V# or table".into()) };
-    let (u, bt) = (tr.t.u32, tr.t.bool_);
-    let (k12, k7f, k24, k7) = (tr.u(12), tr.u(0x7F), tr.u(24), tr.u(7));
-    let id = e(tr.b.shift_right_logical(u, None, w3, k12))?;
-    let id = e(tr.b.bitwise_and(u, None, id, k7f))?;
-    let pt = tr.b.type_pointer(None, StorageClass::Private, u);
-    let p = e(tr.b.access_chain(pt, None, table, [id]))?;
-    let ent = e(tr.b.load(u, None, p, None, []))?;
-    let class = e(tr.b.shift_right_logical(u, None, ent, k24))?;
-    let class = e(tr.b.bitwise_and(u, None, class, k7))?;
-    // (Classes as `load_formatted_rt` reads them: 4 UINT, 5 SINT.)
-    let (k4, k5) = (tr.u(4), tr.u(5));
-    let is4 = e(tr.b.i_equal(bt, None, class, k4))?;
-    let is5 = e(tr.b.i_equal(bt, None, class, k5))?;
-    Ok((e(tr.b.logical_or(bt, None, is4, is5))?, is5))
+    let Some(f) = &tr.rt_format else { return Err("a run-time format access without its V#".into()) };
+    Ok(f.int_class())
 }
 
 /// A register value of a formatted load as D16 data: f32 to f16 bits (as the hardware's

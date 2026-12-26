@@ -2776,10 +2776,14 @@ pub(crate) struct T<'a> {
     pub(crate) wave_red: HashMap<u32, WaveRed>,
     pub wave_firsts: crate::HashSet<u32>,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
-    /// of 128 entries, made when the spec has such a buffer), and the
-    /// instruction's V# word 3 while a typed access is translated.
+    /// of 128 entries, made when the spec has such a buffer), and what the
+    /// instruction's V# says while a typed access is translated.
     pub fmt_table: Option<Word>,
-    pub rt_word3: Option<Word>,
+    pub rt_format: Option<mem::RtFormat>,
+    /// The block's accesses that share a V#'s format, by pc (`mem::format_runs`), and the formats
+    /// of those begun.
+    pub rt_format_runs: HashMap<u32, (u32, usize)>,
+    pub rt_formats: HashMap<u32, mem::RtFormat>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
@@ -6068,7 +6072,9 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         uniformity: crate::uniform::analyze_with(code, wave_dependent_sgprs(&spec), starts_full(&spec)),
         lockstep: false,
         fmt_table: None,
-        rt_word3: None,
+        rt_format: None,
+        rt_format_runs: HashMap::default(),
+        rt_formats: HashMap::default(),
         vote: None,
         vote_ctr: None,
         present: None,
@@ -6858,6 +6864,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         emit_dispatch_loop(&mut tr, code, &starts)?;
     } else if starts.len() == 1 {
         tr.page_runs = mem::page_runs(code.iter(), &|i| mem::run_load(&tr, i));
+        tr.rt_format_runs = mem::format_runs(code.iter());
         for ins in code {
             if ins.is_endpgm() {
                 break;
@@ -8615,6 +8622,8 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
     tr.lds_state = 3;
     tr.page_runs = mem::page_runs(code.iter().filter(|i| (start..end).contains(&i.pc)), &|i| mem::run_load(tr, i));
     tr.page_spans.clear();
+    tr.rt_format_runs = mem::format_runs(code.iter().filter(|i| (start..end).contains(&i.pc)));
+    tr.rt_formats.clear();
     let mut next_pc = PC_EXIT;
     let mut terminated = false;
     let mut first = None;
@@ -8653,7 +8662,9 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                     tr.lane_guard = true;
                     // (A run's pages looked up inside the guard are no values after it.)
                     let before: Option<crate::HashSet<u32>> = (mem::buf_runs() != 0).then(|| tr.page_spans.keys().copied().collect());
+                    let formats: crate::HashSet<u32> = tr.rt_formats.keys().copied().collect();
                     let r = run.iter().try_for_each(|&i| translate_inst(tr, &code[i]));
+                    tr.rt_formats.retain(|k, _| formats.contains(k));
                     if let Some(before) = before {
                         tr.page_spans.retain(|k, _| before.contains(k));
                     }
@@ -12374,6 +12385,42 @@ pub(crate) mod tests {
         let m = rspirv::dr::load_words(&out.spirv).unwrap();
         let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
         m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+    }
+
+    /// Formatted loads through a V# of the program's registers: an element's components share one
+    /// lookup of its pages, and loads through one V# read its format once, a V# loaded again anew.
+    #[test]
+    fn formatted_loads_through_one_runtime_vsharp_share_its_format() {
+        // (The start of `buffers_from_descriptor_arrays_are_read_at_run_time`: s[32:35] loaded from
+        // an array of V#s; then buffer_load_format_x or _xyzw v1, v0, s[32:35] idxen, and _xyzw v5.)
+        let start = [0x936aff2bu32, 0xc4, 0xf428080e, 0xd4000000];
+        let (x, xyzw, again) = ([0xe0002000u32, 0x80080100], [0xe00c2000u32, 0x80080100], [0xe00c2000u32, 0x80080500]);
+        let of = |parts: &[&[u32]]| parts.concat();
+        let name = |w: &[u32]| crate::decode_program(w).unwrap()[0].name();
+        assert_eq!((name(&x), name(&xyzw)), (Some("buffer_load_format_x"), Some("buffer_load_format_xyzw")));
+        let made = |words: &[u32]| {
+            let words = of(&[words, &[0xbf810000]]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 4, 28);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 4;
+            spec.resources = plan.resources.iter().map(|x| ResSpec::Buffer { format: if x.runtime { FORMAT_RT } else { 0 }, dst_sel: 0 }).collect();
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            // The table: the variable that starts as 128 constants.
+            let lists: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::ConstantComposite && i.operands.len() == 128).filter_map(|i| i.result_id).collect();
+            let table = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::Variable && matches!(i.operands.get(1), Some(Operand::IdRef(x)) if lists.contains(x))).and_then(|i| i.result_id).unwrap();
+            let read = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::AccessChain && i.operands[0] == Operand::IdRef(table)).count();
+            (read, out.spirv.len())
+        };
+        let (one, four) = (table_loads(&of(&[&start, &x]), 0), table_loads(&of(&[&start, &xyzw]), 0));
+        assert_eq!(one, four, "lookups of a load of one component and of four");
+        let (x1, single, shared, apart) = (made(&of(&[&start, &x])), made(&of(&[&start, &xyzw])), made(&of(&[&start, &xyzw, &again])), made(&of(&[&start, &xyzw, &start, &again])));
+        println!("SPIR-V words: x {}, xyzw {}, xyzw twice by one V# {}, by a V# loaded again {}", x1.1, single.1, shared.1, apart.1);
+        assert_eq!((single.0, shared.0, apart.0), (1, 1, 2), "formats read");
+        assert!(shared.1 < apart.1);
     }
 
     /// `DS_BUF_RUNS=1`: the loads through one V# of the program's registers, by one index, look

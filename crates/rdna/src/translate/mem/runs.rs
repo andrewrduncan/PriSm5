@@ -202,8 +202,9 @@ pub(in crate::translate) struct Span {
 }
 
 /// Looks up the pages of the `bytes` at guest address `a` (dword aligned, a page at most). Those
-/// the table does not map are reported for the invocations `act` holds in.
-pub(super) fn span(tr: &mut T, a: Word, bytes: u32, act: Word) -> R<Span> {
+/// the table does not map are reported for the invocations `act` holds in; the second page, with
+/// `need`, only where that many bytes from `a` reach it.
+pub(super) fn span(tr: &mut T, a: Word, bytes: u32, act: Word, need: Option<Word>) -> R<Span> {
     let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let (dev0, ok0) = pt_translate(tr, a, None)?;
     let z = zero_page(tr)?;
@@ -231,6 +232,15 @@ pub(super) fn span(tr: &mut T, a: Word, bytes: u32, act: Word) -> R<Span> {
         let zl = e(tr.b.i_add(u64t, None, z, low64))?;
         let zl = e(tr.b.i_sub(u64t, None, zl, page))?;
         let far = e(tr.b.select(u64t, None, ok1, there, zl))?;
+        let ok1 = match need {
+            Some(need) => {
+                let reach = e(tr.b.i_add(u, None, low, need))?;
+                let page = tr.u(PAGE);
+                let short = e(tr.b.u_less_than_equal(b, None, reach, page))?;
+                e(tr.b.logical_or(b, None, ok1, short))?
+            }
+            None => ok1,
+        };
         Ok(vec![far, ok1])
     })?;
     let all = e(tr.b.logical_and(b, None, ok0, v[1]))?;
@@ -310,7 +320,7 @@ pub(super) fn buf_span(tr: &mut T, ins: &Inst, v: crate::translate::RtVsharp, ad
             let le = e(tr.b.u_less_than_equal(b, None, off0, lim))?;
             let act = e(tr.b.logical_and(b, None, act, fits))?;
             let act = e(tr.b.logical_and(b, None, act, le))?;
-            let s = span(tr, a, m.bytes, act)?;
+            let s = span(tr, a, m.bytes, act, None)?;
             tr.page_spans.insert(m.run, s);
             s
         }
@@ -376,7 +386,7 @@ pub(super) fn run_dwords(tr: &mut T, pc: u32, n: u32, act: Word, address: &mut d
             let a = address(tr, m.min)?;
             let dw = tr.u64c(!3);
             let a = e(tr.b.bitwise_and(tr.t.u64, None, a, dw))?;
-            let s = span(tr, a, m.bytes, act)?;
+            let s = span(tr, a, m.bytes, act, None)?;
             tr.page_spans.insert(m.run, s);
             s
         }

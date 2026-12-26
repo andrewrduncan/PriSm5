@@ -43,6 +43,7 @@ pub(super) use inputs::stage_inputs;
 pub(super) use interp::{interp, interp16};
 pub(super) use lds::ds;
 pub(super) use paging::Side;
+pub(super) use components::{format_runs, RtFormat};
 pub(super) use runs::{buf_runs, page_runs, run_load, Member, Span};
 pub(super) use paging::gpu_resolved;
 #[cfg(test)]
