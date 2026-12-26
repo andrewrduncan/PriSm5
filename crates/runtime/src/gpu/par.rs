@@ -736,13 +736,14 @@ fn first_cmd_line() -> String {
     }
     let each = |k: usize, i: usize| g(k, i) as f64 / g(k, 0).max(1) as f64;
     let (dn, cn) = super::exec::chunk_step_names();
-    let steps = |t: &[[AtomicU64; 19]; 2], names: &[&str]| -> (u64, u64, String) {
+    // (Draws: the first command's first draw / its later draws / the second command's draws.)
+    let steps = |t: &[[AtomicU64; 19]; 3], names: &[&str]| -> (u64, u64, u64, String) {
         let n = names.len();
         let cnt = |k: usize| t[k][n].load(Ordering::Relaxed);
         let us = |k: usize, i: usize| t[k][i].load(Ordering::Relaxed) as f64 / 1e3 / cnt(k).max(1) as f64;
-        let mut v: Vec<(f64, f64, &str)> = (0..n).map(|i| (us(0, i), us(1, i), names[i])).filter(|x| x.0 >= 1.0 || x.1 >= 1.0).collect();
+        let mut v: Vec<(f64, f64, f64, &str)> = (0..n).map(|i| (us(0, i), us(1, i), us(2, i), names[i])).filter(|x| x.0 >= 1.0 || x.1 >= 1.0 || x.2 >= 1.0).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        (cnt(0), cnt(1), v.iter().map(|(a, b, n)| format!("{n} {a:.0}/{b:.0}")).collect::<Vec<_>>().join(", "))
+        (cnt(0), cnt(1), cnt(2), v.iter().map(|(a, b, c, n)| format!("{n} {a:.0}/{b:.0}/{c:.0}")).collect::<Vec<_>>().join(", "))
     };
     let cs = |t: &[[AtomicU64; 21]; 2], names: &[&str]| -> (u64, u64, String) {
         let n = names.len();
@@ -752,11 +753,11 @@ fn first_cmd_line() -> String {
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         (cnt(0), cnt(1), v.iter().map(|(a, b, n)| format!("{n} {a:.0}/{b:.0}")).collect::<Vec<_>>().join(", "))
     };
-    let (d0, d1, ds) = steps(&super::exec::CHUNK_DRAW_STEPS, dn);
+    let (d0, d1, d2, ds) = steps(&super::exec::CHUNK_DRAW_STEPS, dn);
     let (c0, c1, css) = cs(&super::exec::CHUNK_CS_STEPS, cn);
     let p = |i: usize| FIRST_PRICE[i].load(Ordering::Relaxed);
     format!(
-        "    a worker chunk's first command / its second (us each): {} / {} commands; before it {:.1} / {:.1}, the command {:.1} / {:.1}, minor faults {:.2} / {:.2}; draws {d0} / {d1}: {ds}; dispatches {c0} / {c1}: {css}; premium over the command's cost elsewhere {:.0} us each ({} samples); priced (`tune par_first_price` {}) {} first commands, {:.0} us each taken off\n",
+        "    a worker chunk's first command / its second (us each): {} / {} commands; before it {:.1} / {:.1}, the command {:.1} / {:.1}, minor faults {:.2} / {:.2}; draws: the first draw {d0} / the first command's later draws {d1} / the second command's {d2}: {ds}; dispatches {c0} / {c1}: {css}; premium over the command's cost elsewhere {:.0} us each ({} samples); priced (`tune par_first_price` {}) {} first commands, {:.0} us each taken off\n",
         g(0, 0),
         g(1, 0),
         each(0, 1) / 1e3,
@@ -1388,20 +1389,23 @@ mod lap_tests {
         let (dn, _) = super::super::exec::chunk_step_names();
         let pipe = dn.iter().position(|n| *n == "pipeline").unwrap();
         let count = |k: usize| super::super::exec::CHUNK_DRAW_STEPS[k][18].load(Ordering::Relaxed);
-        let (c0, c1) = (count(0), count(1));
-        for k in [1u8, 2] {
+        let (c0, c1, c2) = (count(0), count(1), count(2));
+        // The first command: its first draw, then two more (a multi-draw packet's); then the second.
+        for (k, draws) in [(1u8, 3), (2, 1)] {
             super::super::exec::set_chunk_cmd(k);
-            let mut lap = super::super::exec::Laps::for_draw(2, false);
-            std::thread::sleep(std::time::Duration::from_millis(if k == 1 { 3 } else { 1 }));
-            lap.mark(pipe);
+            for d in 0..draws {
+                let mut lap = super::super::exec::Laps::for_draw(2, false);
+                std::thread::sleep(std::time::Duration::from_millis(if k == 1 && d == 0 { 3 } else { 1 }));
+                lap.mark(pipe);
+            }
             super::super::exec::set_chunk_cmd(0);
-            note_first_cmd(k as usize - 1, 2_000, if k == 1 { 3_000_000 } else { 1_000_000 }, 1);
+            note_first_cmd(k as usize - 1, 2_000, if k == 1 { 5_000_000 } else { 1_000_000 }, 1);
         }
         // Off the chunk's commands: the usual tables (none counted here).
         let _ = super::super::exec::Laps::for_draw(2, false);
-        assert_eq!((count(0), count(1)), (c0 + 1, c1 + 1));
+        assert_eq!((count(0), count(1), count(2)), (c0 + 1, c1 + 2, c2 + 1));
         let ns = |k: usize| super::super::exec::CHUNK_DRAW_STEPS[k][pipe].load(Ordering::Relaxed);
-        assert!(ns(0) >= 3_000_000 && ns(1) >= 1_000_000, "{} {}", ns(0), ns(1));
+        assert!(ns(0) >= 3_000_000 && ns(1) >= 2_000_000 && ns(2) >= 1_000_000, "{} {} {}", ns(0), ns(1), ns(2));
         let line = first_cmd_line();
         assert!(line.contains("a worker chunk's first command / its second") && line.contains("pipeline "), "{line}");
     }
