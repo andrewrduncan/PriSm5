@@ -30,12 +30,16 @@ mod tests {
     #[test]
     fn a_section_is_mapped_into_a_placeholder_and_given_back() {
         const K: u64 = 0x10000;
-        // (Somewhere free: reserve, note where, release, reserve there as a placeholder.)
-        let probe = unsafe { VirtualAlloc2(std::ptr::null_mut(), std::ptr::null_mut(), (3 * K) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
-        assert!(!probe.is_null());
-        let base = probe as u64;
-        unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
-        reserve_placeholder(base, 3 * K).expect("reserving");
+        // (Somewhere free: reserve, note where, release, reserve there as a placeholder. Another
+        // thread's memory can land there in between: then somewhere else.)
+        let base = (0..64)
+            .find_map(|_| {
+                let probe = unsafe { VirtualAlloc2(std::ptr::null_mut(), std::ptr::null_mut(), (3 * K) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) };
+                assert!(!probe.is_null());
+                unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
+                reserve_placeholder(probe as u64, 3 * K).ok().map(|_| probe as u64)
+            })
+            .expect("reserving");
         split_placeholder(base + K, K).expect("splitting the middle off");
         split_placeholder(base + 2 * K, K).expect("splitting the end off");
         let sec = create_section(K).expect("a section");
