@@ -525,10 +525,9 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // (A V# only in the program's registers has no binding, so no address entry either: the
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
-    let aligned = match tr.fetch_page {
-        Some((_, _, _, at, _)) if at != off => aligned_down_of(tr, off, at),
-        _ => false,
-    };
+    // (The dword holding the access's first byte, `T::dword_of` k = 0 at the checked offset: on
+    // the lookup's page always.)
+    let aligned = matches!((tr.fetch_page, tr.dword_of), (Some((_, _, _, at, _)), Some((addr, 0))) if at == addr);
     let (dev, mapped) = match tr.fetch_page {
         // (At the very offset the lookup was made for, as an aligned load's one access is: its
         // result, with no branch.)
@@ -551,20 +550,6 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     let a = checked_address(tr, a)?;
     let p = tr.guest_access_ptr(ty, a)?;
     Ok((p, inr))
-}
-
-/// Whether `off` was made as `(at >> 2) << 2` (both shifts by the same value) in the block being
-/// written: the dword of a buffer access that holds byte `at`.
-fn aligned_down_of(tr: &mut T, off: Word, at: Word) -> bool {
-    let two = tr.u(2);
-    use rspirv::dr::Operand::IdRef;
-    use rspirv::spirv::Op;
-    let m = tr.b.module_ref();
-    let find = |id: Word| m.functions.iter().filter_map(|f| f.blocks.last()).flat_map(|b| b.instructions.iter().rev().take(256)).find(|i| i.result_id == Some(id)).cloned();
-    let Some(shl) = find(off).filter(|i| i.class.opcode == Op::ShiftLeftLogical) else { return false };
-    let (IdRef(idx), IdRef(k)) = (&shl.operands[0], &shl.operands[1]) else { return false };
-    let Some(shr) = find(*idx).filter(|i| i.class.opcode == Op::ShiftRightLogical) else { return false };
-    matches!((&shr.operands[0], &shr.operands[1]), (IdRef(a), IdRef(k2)) if *a == at && k2 == k && *k == two)
 }
 
 /// `pt_translate` of guest address `ga` (`bytes` read there) for an access whose lookup found

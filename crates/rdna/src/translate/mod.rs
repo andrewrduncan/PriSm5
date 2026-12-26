@@ -2615,6 +2615,9 @@ pub(crate) struct T<'a> {
     /// that page's first byte (u64), whether the table maps it (`mem::check_rt_at`), the offset
     /// the lookup was made for (u32) and its device address (u64).
     pub fetch_page: Option<(Word, Word, Word, Word, Word)>,
+    /// The dword `load_dword` reads next is dword k of an access at byte offset `addr` (u32)
+    /// ([`one_walk`]: k = 0 holds the checked byte, on the lookup's page).
+    pub dword_of: Option<(Word, u32)>,
     /// `DS_TR_COUNTS=1`: per mnemonic, the guest instructions translated and the SPIR-V
     /// instructions they made ([`spirv_counts`]).
     pub counts: HashMap<String, (u32, u32)>,
@@ -5749,6 +5752,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         rt_vsharp: None,
         rt_span: None,
         fetch_page: None,
+        dword_of: None,
         counts: HashMap::default(),
         consts64: HashMap::default(),
     };
@@ -11651,6 +11655,7 @@ pub(crate) mod tests {
             let plain = lookups(load, tr_set::GIVEN);
             assert!(plain >= 2, "{name}: no page-table lookups: the V# was not read through the table");
             assert!(after < before, "{name}: {before} 64-bit loads before, {after} with one_walk");
+            println!("{name}: 64-bit table loads {before} -> {after} (page-table path {plain})");
         }
     }
 
