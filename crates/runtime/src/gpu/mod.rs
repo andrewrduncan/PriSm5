@@ -729,6 +729,14 @@ pub mod tune {
         get(PAST_ANY) != 0
     }
 
+    /// `past_any` 2 or more: a stretch past a label wait goes on over the label waits after it
+    /// whose writers it may go past too (up to 8 labels, `Cp::held_wait`), each checked at the
+    /// settle and the stretch committed after all their writers.
+    #[inline]
+    pub fn past_twins() -> bool {
+        get(PAST_ANY) >= 2
+    }
+
     /// A stretch past a label wait keeps the values of what it read on the CPU (indirect
     /// arguments, V#s and tables, COPY_DATA sources, bindings; up to 64 KiB a read, label polls
     /// left out) and compares them at its settle (`Exec::held_cpu_changed`): another queue's CP

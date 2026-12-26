@@ -1152,6 +1152,9 @@ struct PastWait {
     buf: usize,
     sub: u64,
     region: (u64, u64),
+    /// `past_any` 2: the label waits gone over after the first (control, label, wide,
+    /// reference, mask, its writer), in order; at most 7.
+    more: Vec<(u32, u64, bool, u64, u64, String)>,
     state: ChunkState,
     stack: Vec<Vec<u32>>,
     markers: Vec<String>,
@@ -1194,6 +1197,9 @@ pub static HELD_RUNS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// committed, dropped, commands recorded past the waits, ns from a wait to
 /// its settling, settled once the label was promised, settled at a stop,
 /// ns the stops waited for the label].
+/// `past_any` 2: label waits gone over inside stretches, stretches that went over one or more,
+/// writers' batches waited for on the CPU at a settle (a second queue's).
+pub static PAST_TWINS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub static PAST_WAITS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Label polls of stretches past label waits kept at their settle (`Cp::past_wait_settle`):
 /// [polls kept, stretches they would have dropped].
@@ -1220,6 +1226,13 @@ fn queue_key(queue: &str, what: &str) -> &'static str {
     let k: &'static str = Box::leak(format!("{queue}: {what}").into_boxed_str());
     m.insert((queue.to_string(), what.to_string()), k);
     k
+}
+
+/// `past_any` 2: whether a stretch past a label wait that has gone over `held` more already goes
+/// over one more, last written by `writer`: a queue it may go past (any compute queue), and at
+/// most 8 labels in all.
+fn twin_gone_over(held: usize, writer: &str) -> bool {
+    held < 7 && writer_gone_past(writer, true)
 }
 
 /// Whether the graphics CP may record past a wait on a label `queue` wrote last: queue 0x50's
@@ -1434,6 +1447,17 @@ pub fn past_wait_status() -> String {
             format!("    the graphics CP's label waits that did not pass at once, by the label's writer (gone past / why not): {w}; first stop of a stretch by its label's writer: {}\n", list(&PAST_STOP_BY_QUEUE))
         }
     };
+    // (`past_any` 2, and the commands recorded past the waits a frame: a speed start only once
+    // they are in the hundreds.)
+    let frames = super::FRAMES.load(Ordering::Relaxed).max(1);
+    let t = |k: usize| PAST_TWINS[k].load(Ordering::Relaxed);
+    let by_queue = format!(
+        "{by_queue}    label waits gone over inside stretches (past_any 2): {}, stretches over one or more {}, other writers' batches waited for at a settle {}; commands recorded past label waits a frame {:.1}\n",
+        t(0),
+        t(1),
+        t(2),
+        p(3) as f64 / frames as f64
+    );
     if p(0) == 0 {
         return by_queue;
     }
@@ -4171,6 +4195,18 @@ impl Cp {
             label_event(&self.name, b'm', a, read(), reference, at);
             return Flow::Next;
         }
+        // (`past_any` 2: another label whose writer may be gone past as the first's: the stretch
+        // goes on over it; the settle waits for it too and commits after all the writers.)
+        if super::tune::past_twins() {
+            if let Some(w) = self.past_wait.as_mut() {
+                if let Some((q, _, _)) = last_write(a).filter(|(q, _, _)| twin_gone_over(w.more.len(), q)) {
+                    w.more.push((control, a, wide, reference, mask, q));
+                    PAST_TWINS[0].fetch_add(1, Ordering::Relaxed);
+                    label_event(&self.name, b't', a, read(), reference, at);
+                    return Flow::Next;
+                }
+            }
+        }
         label_event(&self.name, b'x', a, read(), reference, at);
         self.held_stop("label wait", at);
         Flow::Next
@@ -6212,6 +6248,7 @@ impl Cp {
             counts: Vec::new(),
             runs: 0,
             sharing: false,
+            more: Vec::new(),
         }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         label_event(&self.name, b'G', a, 0, reference, at);
@@ -6255,11 +6292,31 @@ impl Cp {
         let t = Instant::now();
         self.settling = true;
         let flow = self.wait(w.control, w.a, w.wide, w.reference, w.mask, w.at);
+        // (`past_any` 2: the labels gone over after it, in their order.)
+        for &(control, a, wide, reference, mask, _) in &w.more {
+            self.wait(control, a, wide, reference, mask, w.at);
+        }
         self.settling = false;
         let waited = t.elapsed();
         // The batch that promised the label, when it is not complete yet: the stretch's first
-        // submission waits for it (`exec::commit_after`).
-        let writer = promised(w.a, w.wide, w.control & 7, w.mask, w.reference).map_or(0, |p| p.0);
+        // submission waits for it (`exec::commit_after`). With labels gone over after it, the
+        // latest of their writers' batches; the others (possibly on other queues: a batch
+        // follows one other queue's) are waited for here, counted.
+        let mut writers: Vec<u64> = std::iter::once((w.control, w.a, w.wide, w.reference, w.mask))
+            .chain(w.more.iter().map(|m| (m.0, m.1, m.2, m.3, m.4)))
+            .filter_map(|(c, a, wide, r, m)| promised(a, wide, c & 7, m, r).map(|p| p.0))
+            .collect();
+        writers.sort_unstable();
+        let writer = writers.pop().unwrap_or(0);
+        for &seq in &writers {
+            if seq != writer && seq > super::exec::completed_seq() {
+                PAST_TWINS[2].fetch_add(1, Ordering::Relaxed);
+                super::exec::wait_done(seq);
+            }
+        }
+        if !w.more.is_empty() {
+            PAST_TWINS[1].fetch_add(1, Ordering::Relaxed);
+        }
         // Front end 2: the stretch was checked before its label's writer
         // synchronized for the last time ahead of the label, and the CPU may
         // have written pages it bound in between (the title's per-frame
@@ -11317,6 +11374,23 @@ mod tests {
         note_why(&PAST_BY_QUEUE, queue_key("gpu-acb0x30", relayed_why.1));
         assert!(std::ptr::eq(queue_key("gpu-acb0x30", relayed_why.1), queue_key("gpu-acb0x30", relayed_why.1)));
         assert!(past_wait_status().contains(&format!("gpu-acb0x30: {}", relayed_why.1)));
+    }
+
+    /// `past_any` 2: a stretch goes over the next label waits of queues it may go past (two
+    /// labels of one compute queue, or of two), never over the graphics queue's own label or the
+    /// CPU's, and holds at most 8 labels; the status line counts them and the commands recorded
+    /// past the waits a frame.
+    #[test]
+    fn a_stretch_goes_over_twin_labels_of_compute_queues_only() {
+        for q in ["gpu-acb0x30", "gpu-acb0x20", "gpu-acb0x50"] {
+            assert!(twin_gone_over(0, q) && twin_gone_over(6, q), "{q}");
+            assert!(!twin_gone_over(7, q), "{q}: the 9th label");
+        }
+        for q in ["gpu-gfx", "gpu-gfx-par3", "cpu", ""] {
+            assert!(!twin_gone_over(0, q), "{q}");
+        }
+        assert!(past_wait_status().contains("label waits gone over inside stretches (past_any 2)"));
+        assert!(past_wait_status().contains("commands recorded past label waits a frame"));
     }
 
     #[test]
