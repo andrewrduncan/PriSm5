@@ -4517,6 +4517,8 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64,
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);
@@ -5626,6 +5628,8 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(1) {
@@ -6089,6 +6093,8 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     // A primitive shader making its own primitives (Nanite's raster): a mesh stage where the
     // device has them, a workgroup of the console's subgroup with its LDS (`Spec::ngg_mesh`).
@@ -8505,6 +8511,8 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         outlier: vs_outlier().and_then(|t| program_hash(addr).ok().map(|h| (outlier_low(h).unwrap_or(t), outlier_named(h, addr)))),
         pos_xform,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     })
 }
 
@@ -8578,6 +8586,8 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     }
 }
 
@@ -8670,6 +8680,8 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         outlier: None,
         pos_xform: 0,
         ngg_mesh: false,
+        fused_back: 0,
+        tess: 0,
     };
     spec.lds_device = lds_in_device_memory(rsrc2);
     apply_modes(&mut spec, code_hash);

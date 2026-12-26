@@ -162,13 +162,41 @@ fn inline_int(op: u16) -> Option<u32> {
 /// bytes from the program's start (wrapping below it), the list kept in pc order (code below the
 /// program, at wrapped pcs, comes last). A callee inside code already listed adds nothing.
 pub fn link(main: &[Inst], parts: &[(i64, &[u32])]) -> Result<Vec<Inst>, DecodeError> {
+    let decoded = parts.iter().map(|&(o, w)| Ok((o, decode_program(w)?))).collect::<Result<Vec<_>, DecodeError>>()?;
+    let refs: Vec<(i64, &[Inst])> = decoded.iter().map(|(o, p)| (*o, &p[..])).collect();
+    link_decoded(main, &refs)
+}
+
+/// A block of code as far as it goes: up to its first instruction `leaves` says ends it (a jump
+/// or return through a register) when no branch before that leads past it. What follows in memory
+/// is no code of the block's. Used for fused front halves (`front_half`) and called functions.
+pub fn ends_at_jump(code: &[Inst], leaves: impl Fn(&Inst) -> bool) -> &[Inst] {
+    let Some(j) = code.iter().position(leaves) else { return code };
+    let end = code[j].pc;
+    if code[..j].iter().any(|i| i.branch_target().is_some_and(|t| t > end)) {
+        return code;
+    }
+    &code[..=j]
+}
+
+/// A fused front half's own code: up to its jump to the back half (`s_setpc_b64 s[6:7]`,
+/// [`ends_at_jump`]). (Some tessellated draws' vertex halves are followed by data, read on to
+/// the next `s_endpgm`; a word of it decoded as a buffer access with no resource behind it, and
+/// every such hull pass was refused.)
+pub fn front_half(code: &[Inst]) -> &[Inst] {
+    ends_at_jump(code, |i| i.enc == Enc::Sop1 && i.name() == Some("s_setpc_b64") && i.ssrc0() == 6)
+}
+
+/// [`link`] with the parts already decoded (pcs from 0): a fused pair's back half, decoded as a
+/// program of its own, linked after the front half at its offset.
+pub fn link_decoded(main: &[Inst], parts: &[(i64, &[Inst])]) -> Result<Vec<Inst>, DecodeError> {
     let mut out: Vec<Inst> = main.to_vec();
-    for &(offset, words) in parts {
+    for &(offset, decoded) in parts {
         let at = offset as i32 as u32;
         if out.iter().any(|i| i.pc == at) {
             continue;
         }
-        let mut part = decode_program(words)?;
+        let mut part = decoded.to_vec();
         for i in &mut part {
             i.pc = i.pc.wrapping_add(at);
         }
@@ -186,9 +214,77 @@ pub fn link(main: &[Inst], parts: &[(i64, &[u32])]) -> Result<Vec<Inst>, DecodeE
     Ok(out)
 }
 
+/// The mark of a joined pair ([`branch_to_back_half`]), in the unused second word of the front
+/// half's jump: what the analysis takes for granted of a merged stage it takes of joined pairs alone.
+const JOINED: u32 = u32::from_le_bytes(*b"JOIN");
+
+/// Whether `code` is a front half joined with its back half ([`branch_to_back_half`]).
+pub fn joined(code: &[Inst]) -> bool {
+    code.iter().any(|i| i.w1 == JOINED && (i.name() == Some("s_branch") || i.name() == Some("s_setpc_b64") && i.ssrc0() == 6))
+}
+
+/// A fused front half's jumps to its linked back half (`s_setpc_b64 s[6:7]`, the back half's
+/// address a merged stage starts with) as the relative branches they amount to, where `target`
+/// (the back half's pc) is within an `s_branch`'s reach: with no program-counter instruction left
+/// the program is structured (no dispatcher), as real waves need (a text program counts its output
+/// with wave ballots). The number replaced; the jumps are marked either way ([`joined`]).
+pub fn branch_to_back_half(code: &mut [Inst], target: u32) -> usize {
+    let mut n = 0;
+    for i in code.iter_mut() {
+        if !(i.enc == Enc::Sop1 && i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
+            continue;
+        }
+        i.w1 = JOINED;
+        let words = (target as i64 - (i.pc as i64 + 4)) / 4;
+        if target % 4 != 0 || !(i16::MIN as i64..=i16::MAX as i64).contains(&words) {
+            continue;
+        }
+        let Ok(b) = decode_program(&[0xBF82_0000 | (words as i16 as u16 as u32)]) else { continue };
+        let Some(mut b) = b.into_iter().next() else { continue };
+        b.pc = i.pc;
+        b.w1 = JOINED;
+        *i = b;
+        n += 1;
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A front half ends at its jump to the back half; one that branches past the jump keeps
+    /// what follows it.
+    #[test]
+    fn a_front_half_ends_at_its_jump_to_the_back_half() {
+        // s_mov_b32 s0, 0; s_setpc_b64 s[6:7]; then data that decodes as buffer_store_byte
+        let w = [0xbe80_0380, 0xbe80_2006, 0xe060_0000, 0x8000_0060, 0xbf81_0000];
+        let code = crate::decode_program(&w).unwrap();
+        assert_eq!(code[1].name(), Some("s_setpc_b64"));
+        assert_eq!(front_half(&code).len(), 2);
+        // s_cbranch_scc0 over the jump: kept whole.
+        let w = [0xbf84_0001, 0xbe80_2006, 0xbe80_0380, 0xbf81_0000];
+        let code = crate::decode_program(&w).unwrap();
+        assert_eq!(front_half(&code).len(), code.len());
+        // No jump: unchanged.
+        let w = [0xbe80_0380, 0xbf81_0000];
+        assert_eq!(front_half(&crate::decode_program(&w).unwrap()).len(), 2);
+    }
+
+
+    #[test]
+    fn a_fused_jump_becomes_a_branch() {
+        // 0: s_nop; 4: s_setpc_b64 s[6:7]; 8: s_endpgm; back half at 0x400: s_endpgm.
+        let main = decode_program(&[0xBF80_0000, 0xBE80_2006, 0xBF81_0000]).unwrap();
+        let mut code = link(&main, &[(0x400, &[0xBF81_0000])]).unwrap();
+        assert!(PcFlow::of(&code).is_some());
+        assert_eq!(branch_to_back_half(&mut code, 0x400), 1);
+        assert_eq!(code[1].name(), Some("s_branch"));
+        assert_eq!(code[1].pc, 4);
+        assert_eq!(code[1].branch_target(), Some(0x400));
+        assert!(PcFlow::of(&code).is_none());
+        assert!(joined(&code) && !joined(&main));
+    }
 
     #[test]
     fn calls_returns_and_static_jumps() {

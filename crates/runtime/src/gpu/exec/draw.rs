@@ -5266,12 +5266,13 @@ impl Exec {
                     4 => rdna::translate::mesh::NGG_SHRINK,
                     _ => 0,
                 };
+                // (No index address: point lists come without indices.)
                 let words = match gpu_args {
                     Some((_, _, va)) => {
                         let at = va + 4 * rdna::kernels::ARGS_MESH_AT as u64;
-                        [at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT]
+                        [0, 0, at as u32, (at >> 32) as u32, 0, group | mode | rdna::translate::mesh::NGG_WORDS_AT]
                     }
-                    None => [base_vertex as u32, a.count, a.first_instance, group | mode],
+                    None => [0, 0, base_vertex as u32, a.count, a.first_instance, group | mode],
                 };
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 // (With pushed bases the shared range, and the bases kept, `super::push_translated_at`.)
