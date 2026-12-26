@@ -294,6 +294,36 @@ mod tests {
     }
 
     #[test]
+    fn adcx_changes_the_carry_alone() {
+        use crate::state::flag;
+        // adcx rbx, rax; adcx r9d, r8d (Rosetta has no ADX: x86's results by hand).
+        let cases = [(&[0x66u8, 0x48, 0x0f, 0x38, 0xf6, 0xd8][..], 3, 0, u64::MAX), (&[0x66, 0x45, 0x0f, 0x38, 0xf6, 0xc8][..], 9, 8, u32::MAX as u64)];
+        for (bytes, d, s, max) in cases {
+            let ins = iced_x86::Decoder::with_ip(64, bytes, crate::state::TEST_RIP, iced_x86::DecoderOptions::NONE).decode();
+            assert_eq!(ins.mnemonic(), iced_x86::Mnemonic::Adcx);
+            let mut a = Asm::new();
+            crate::lift::Lifter::new(&mut a, flag::ARITH).lift(&ins).unwrap();
+            a.ret();
+            a.finish().unwrap();
+            let body = Code::new(&a.code);
+            for (x, y) in [(5, 6), (max, 0), (max, 1), (max, max), (0, 0)] {
+                for other in [0, flag::ARITH & !flag::CF, flag::ZF, flag::OF | flag::SF] {
+                    for cf in [0, flag::CF] {
+                        let mut c = Cpu { rflags: 0x202 | other | cf, ..Default::default() };
+                        c.gpr[d] = x;
+                        c.gpr[s] = y;
+                        run(&mut c, &body).unwrap();
+                        let sum = x as u128 + y as u128 + (cf != 0) as u128;
+                        assert_eq!(c.gpr[d], sum as u64 & max);
+                        let carry = if sum > max as u128 { flag::CF } else { 0 };
+                        assert_eq!(c.rflags & flag::ARITH, other | carry, "{x:#x} + {y:#x}, flags {other:#x}, cf {cf}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn trap_is_caught() {
         let mut a = Asm::new();
         a.movz(true, 0, 42, 0);

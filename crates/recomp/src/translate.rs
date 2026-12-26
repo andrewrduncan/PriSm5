@@ -583,8 +583,10 @@ const ISLAND_WORDS: usize = 1 << 24;
 /// Room in each island (and after the stubs) for code made while the translation runs: an
 /// access patched to reach relocated guest memory (`rt::relocate_fault`) branches to code
 /// placed here, within a branch's reach (islands are 64 MiB apart, a branch reaches 128 MiB).
-/// Filled with [`THUNK_MARK`] until used.
-pub const THUNK_WORDS: usize = 1 << 15;
+/// Filled with [`THUNK_MARK`] until used. 512 KiB: some 6000 thunks a room, and each access
+/// has two or three rooms in reach (128 KiB ran out in Madden with all its memory relocated,
+/// `DS_RELOCATE_ALL`).
+pub const THUNK_WORDS: usize = 1 << 17;
 /// `udf #0x5054`: a word of unused thunk room (no translation emits it otherwise).
 pub const THUNK_MARK: u32 = 0x0000_5054;
 

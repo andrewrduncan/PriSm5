@@ -554,7 +554,10 @@ impl<'a> Lifter<'a> {
                 self.a.brk(crate::translate::BRK_GP);
                 Ok(())
             }
-            M::Pause => {
+            // (monitorx/mwaitx: a timed wait for a store to a line, which may end at any time; the
+            // title's loop around it looks again.)
+            M::Monitorx => Ok(()),
+            M::Pause | M::Mwaitx => {
                 self.a.emit(0xd503_203f); // yield
                 Ok(())
             }
@@ -573,6 +576,7 @@ impl<'a> Lifter<'a> {
             M::Adc => self.alu(i, Alu::Adc),
             M::Sub => self.alu(i, Alu::Sub),
             M::Sbb => self.alu(i, Alu::Sbb),
+            M::Adcx => self.adcx(i),
             M::And => self.alu(i, Alu::And),
             M::Or => self.alu(i, Alu::Or),
             M::Xor => self.alu(i, Alu::Xor),
@@ -1875,6 +1879,22 @@ impl<'a> Lifter<'a> {
         }
         self.write_reg(lo, T1);
         self.write_reg(hi, T2);
+        Ok(())
+    }
+
+    /// adcx: add with carry that changes CF alone.
+    fn adcx(&mut self, i: &Instruction) -> R<()> {
+        let d = gpr(i.op_register(0)).ok_or_else(|| Unsupported("adcx".into()))?;
+        let x64 = d.bits == 64;
+        let ad = self.mem_addr_if_any(i)?;
+        let s = self.read(i, 1, ad, T0)?;
+        self.a.mrs_nzcv(T4);
+        self.a.cfinv();
+        self.a.adcs(x64, T1, d.host, s);
+        self.a.cset(false, T2, Cond::Hs);
+        self.a.msr_nzcv(T4);
+        self.set_cf_from(T2);
+        self.write_reg(d, T1);
         Ok(())
     }
 

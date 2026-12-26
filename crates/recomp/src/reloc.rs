@@ -235,7 +235,8 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn thunks_reach_the_base_view() {
-        // (Patched code: a function `fn(x0: address) -> x1` holding the access, then `ret`.)
+        // (Patched code: a function `fn(x0: address) -> x1` holding the access, then `ret`. A thunk
+        // computes in x23, the translation's scratch register but the C caller's to keep.)
         let (lo, hi) = (0x500_0000_0000u64, 0x500_4000_0000u64);
         let l = platform::guestspace::init(lo, hi).expect("relocation");
         let g = lo + 5 * platform::guestspace::WINDOW + 0x100;
@@ -248,8 +249,9 @@ mod tests {
         let code = unsafe { libc::mmap(std::ptr::null_mut(), 1 << 16, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT, -1, 0) } as u64;
         let w = asm(|a| a.ldr(Size::X, 1, 0, 24));
         let acc = decode(w).unwrap();
-        let t = thunk(&acc, code + 0x100, code + 4, platform::guestspace::table(), platform::guestspace::base_shift());
-        let mut words = vec![branch(code, code + 0x100).unwrap(), 0xaa01_03e0 /* mov x0, x1 */, 0xd65f_03c0 /* ret */];
+        let t = thunk(&acc, code + 0x100, code + 8, platform::guestspace::table(), platform::guestspace::base_shift());
+        let (save, restore) = (asm(|a| a.str_pre(Size::X, EA, 31, -16)), asm(|a| a.ldr_post(Size::X, EA, 31, 16)));
+        let mut words = vec![save, branch(code + 4, code + 0x100).unwrap(), restore, 0xaa01_03e0 /* mov x0, x1 */, 0xd65f_03c0 /* ret */];
         words.resize(0x40, 0);
         words.extend(&t);
         unsafe { crate::rt::write_code(code, &words) };

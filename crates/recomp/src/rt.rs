@@ -403,6 +403,16 @@ fn thunk_rooms(code: u64, code_len: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// The host symbol holding `a` and the offset into it (diagnostics).
+fn host_symbol(a: u64) -> String {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(a as *const libc::c_void, &mut info) } == 0 || info.dli_sname.is_null() {
+        return String::new();
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy();
+    format!("{name}+{:#x}", a - info.dli_saddr as u64)
+}
+
 /// A fault at guest address `addr`, in relocated memory (`platform::guestspace`), by translated
 /// code: the access at the fault's pc patched to reach the memory where it lives (`reloc`), and
 /// the code continued at the patched instruction. False if the address isn't relocated, the
@@ -431,7 +441,7 @@ pub unsafe fn relocate_fault(addr: u64, ctx: *mut libc::c_void) -> bool {
         // Host code given a guest pointer that was not converted (`guestspace::host`): it
         // can't be patched; the fault is fatal, and its report names the caller.
         let lr = unsafe { *(mc.add(256) as *const u64) };
-        unrelocatable(pc, addr, &format!("host code (lr {lr:#x})"));
+        unrelocatable(pc, addr, &format!("host code (lr {lr:#x} {})", host_symbol(lr)));
         return false;
     };
     let w = unsafe { std::ptr::read(pc as *const u32) };
