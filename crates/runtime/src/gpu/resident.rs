@@ -2931,7 +2931,7 @@ static PAGES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn past_its_share(g: &Backing, m: &Mirror) -> bool {
     let limit = super::vk::limit::now();
     let held = || (g.mems.iter().enumerate().filter(|(b, x)| **x != PageMem::default() && !g.system.contains(b)).count() + g.spare.is_some() as usize) as u64;
-    limit != 0 && ctx().system_type(m.type_bits).is_some() && super::vk::limit::mirror_full(limit, held() * BLOCK, BLOCK)
+    limit != 0 && ctx().system_type(m.type_bits).is_some() && super::vk::limit::mirror_full(limit, held() * BLOCK, BLOCK, super::tune::mirror_share())
 }
 
 #[cfg(gpu_metal)]
