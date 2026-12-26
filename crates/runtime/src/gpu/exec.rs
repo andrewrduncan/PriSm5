@@ -16224,9 +16224,9 @@ fn seg_kind(a: &[u64; OPS], b: &[u64; OPS]) -> &'static str {
         (OP_MERGES, "shadow merges"),
         (OP_SHADOWS_IN, "shadow copies in"),
         (OP_TIMESTAMPS, "timestamps"),
+        (OP_FILLS, "buffer fills"),
         (OP_CP_WRITES_WAITED, "CP writes waited"),
         (OP_CP_WRITES, "CP writes"),
-        (OP_FILLS, "buffer fills"),
         (OP_FAST_CLEARS, "fast clears"),
         (OP_WRITE_BACK_BYTES, "home write-backs"),
         (OP_PASS_ENDS, "rendering ends"),
@@ -24756,8 +24756,11 @@ impl Exec {
         } else if v == 0 && len >= FILL_SKIP_MIN {
             super::zk::note_plain();
         }
-        // (`DS_PROFILE_GPU_STAMPS=seg`: the guest and the mirror parts timed apart, as
-        // barrier-only segments by their sites.)
+        // (Counted before the barrier that ends its segment: that one bears the fill's name.)
+        self.ops[OP_FILLS] += 1;
+        self.ops[OP_FILL_BYTES] += len;
+        // (`DS_PROFILE_GPU_STAMPS=seg`: the guest and the mirror parts timed apart, the mirror's as
+        // a barrier-only segment by its site.)
         if seg_stamps() {
             self.barrier();
         }
@@ -24777,8 +24780,6 @@ impl Exec {
             e[0] += 1;
             e[1] = v as u64;
         }
-        self.ops[OP_FILLS] += 1;
-        self.ops[OP_FILL_BYTES] += len;
         self.last_fill = Some((base, len, self.batch_shaders.len()));
         self.note_copied(base, len);
         if !lazy_barriers() {
