@@ -1415,6 +1415,8 @@ fn bury(v: Vec<super::images::Evicted>, copied: bool) {
     if v.is_empty() {
         return;
     }
+    #[cfg(gpu_vulkan)]
+    super::rtimages::gone(v.iter().map(|e| e.image));
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let uploads = super::images::Uploads::opened();
     let mut g = IMAGE_GRAVE.lock();

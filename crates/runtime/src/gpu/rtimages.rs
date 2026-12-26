@@ -85,6 +85,16 @@ fn view_dim(dim: ImageDim) -> hal::ViewDim {
     }
 }
 
+/// A learned T#: its words and class, the view in its slot and that view's image, its directory entry.
+#[derive(Clone, Copy)]
+struct Learned {
+    words: [u32; 8],
+    class: u32,
+    view: hal::ImageView,
+    image: hal::Image,
+    entry: u32,
+}
+
 struct Heap {
     /// The layouts of the views' set (`RUNTIME_SET`) and of the generation's (`RUNTIME_GEN_SET`).
     layouts: [vk::DescriptorSetLayout; 2],
@@ -100,10 +110,10 @@ struct Heap {
     next: [u32; CLASSES as usize + 1],
     /// Whether entry 0 of every class holds its zero view.
     zeros: bool,
-    /// The learned T#s: words, class, slot, the view in the slot and its directory entry.
+    /// The learned T#s ([`Learned`]).
     /// A slot is never used again: a view made again goes to a new one, so no batch that may
     /// still read a slot sees its descriptor change.
-    learned: Vec<([u32; 8], u32, u32, hal::ImageView, u32)>,
+    learned: Vec<Learned>,
     /// The learned S#s (each with its slot and entry: a sampler of the same words is the same
     /// for the cache's life, so they are learned once).
     samplers: usize,
@@ -121,6 +131,25 @@ static HEAP: Mutex<Option<Heap>> = Mutex::new(None);
 static LAYOUTS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// T#s read from the ring, not learned yet: (words, class).
 static PENDING: Mutex<Vec<([u32; 8], u32)>> = Mutex::new(Vec::new());
+
+/// The images of learned T#s, and those of them the image cache let go of since `learn` last looked.
+#[derive(Default)]
+struct Kept {
+    images: HashSet<u64>,
+    gone: HashSet<u64>,
+}
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// The image cache lets go of `images` (`exec::bury_images`, before their memory can go back): the
+/// next command resolves the T#s that named them anew, in the same frame too.
+pub fn gone(images: impl Iterator<Item = hal::Image>) {
+    if !on() {
+        return;
+    }
+    if let Some(k) = KEPT.lock().as_mut() {
+        k.gone.extend(images.map(hal::AsRaw::as_raw).filter(|i| k.images.contains(i)));
+    }
+}
 
 /// Counts for the status line: misses the programs noted, ring records read, learned, not
 /// learned (no image for the T#, the class full, or a record of a batch still running).
@@ -332,35 +361,41 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
     let generation = h.generation + 1;
     let mut made = false;
     // Once a frame, every learned T# resolved again as a bound one is each frame: CPU writes
-    // uploaded, the image kept from eviction. One whose view changed (the image made again) or
-    // that has none now: its entry dead at once, and a new view goes to a new slot and entry.
-    if h.frame != frame {
+    // uploaded, the image kept from eviction; within a frame those whose image the cache let go of
+    // (`gone`): its memory goes back once the work submitted by then is done, and this command is
+    // not among it. One whose view changed (the image made again) or that has none now: its entry
+    // dead at once, and a new view goes to a new slot and entry. (Told by the image too: a view
+    // made after another went may have its handle. Resolving may itself let an image go: again
+    // then, a few times at most.)
+    for _ in 0..4 {
+        let gone = KEPT.lock().as_mut().map(|k| std::mem::take(&mut k.gone)).unwrap_or_default();
+        if h.frame == frame && gone.is_empty() {
+            break;
+        }
+        let all = h.frame != frame;
         h.frame = frame;
-        h.images.clear();
-        let mut k = 0;
-        while k < h.learned.len() {
-            let (t, class, _, old, entry) = h.learned[k];
-            let (dim, _) = class_shape(class);
-            let got = im.view_as(&super::desc::Tsharp::decode(&t), false, frame, Some(view_dim(dim)));
-            if let Ok((view, image)) = got.as_ref().map(|x| *x) {
-                if view == old {
-                    h.images.push(image);
-                    k += 1;
-                    continue;
-                }
+        for l in std::mem::take(&mut h.learned) {
+            let lost = gone.contains(&hal::AsRaw::as_raw(l.image));
+            if !all && !lost {
+                h.learned.push(l);
+                continue;
             }
-            kill_entry(h.dir, entry);
-            let key = runtime_image_key(&t);
-            h.slots.remove(&(key.0, key.1, class));
-            h.learned.swap_remove(k);
+            let (dim, _) = class_shape(l.class);
+            let got = im.view_as(&super::desc::Tsharp::decode(&l.words), false, frame, Some(view_dim(dim)));
+            if !lost && got.as_ref().is_ok_and(|&(view, image)| (view, image) == (l.view, l.image)) {
+                h.learned.push(l);
+                continue;
+            }
+            kill_entry(h.dir, l.entry);
+            let key = runtime_image_key(&l.words);
+            h.slots.remove(&(key.0, key.1, l.class));
             match got {
-                Ok((view, image)) => match place(h, &t, class) {
-                    Some((slot, e)) => {
-                        write(h, class, slot, view);
-                        put_entry(h.dir, e, key, slot, class, generation);
-                        h.learned.push((t, class, slot, view, e));
-                        h.slots.insert((key.0, key.1, class), slot);
-                        h.images.push(image);
+                Ok((view, image)) => match place(h, &l.words, l.class) {
+                    Some((slot, entry)) => {
+                        write(h, l.class, slot, view);
+                        put_entry(h.dir, entry, key, slot, l.class, generation);
+                        h.learned.push(Learned { view, image, entry, ..l });
+                        h.slots.insert((key.0, key.1, l.class), slot);
                         made = true;
                         REWRITTEN.fetch_add(1, Ordering::Relaxed);
                     }
@@ -369,9 +404,11 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
                     }
                 },
                 // (No image for it now: it misses, reads zeros, and is learned again when there is one.)
-                Err(e) => note_failure(&t, class, &e),
+                Err(e) => note_failure(&l.words, l.class, &e),
             }
         }
+        h.images = h.learned.iter().map(|l| l.image).collect();
+        note_kept(h);
     }
     for (t, class) in pending {
         let key = runtime_image_key(&t);
@@ -416,8 +453,9 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
         write(h, class, slot, view);
         put_entry(h.dir, e, key, slot, class, generation);
         h.slots.insert((key.0, key.1, class), slot);
-        h.learned.push((t, class, slot, view, e));
+        h.learned.push(Learned { words: t, class, view, image, entry: e });
         h.images.push(image);
+        note_kept(h);
         made = true;
         LEARNED.fetch_add(1, Ordering::Relaxed);
     }
@@ -430,6 +468,11 @@ fn learn_timed(im: &mut super::images::Images, frame: u64, images: &mut Vec<hal:
     images.extend_from_slice(&h.images);
     ADDED.fetch_add(h.images.len() as u64, Ordering::Relaxed);
     Ok(h.generation)
+}
+
+/// The learned images as `gone` is to know them.
+fn note_kept(h: &Heap) {
+    KEPT.lock().get_or_insert_with(Kept::default).images = h.images.iter().map(|&i| hal::AsRaw::as_raw(i)).collect();
 }
 
 /// A new slot of `class` and a free directory entry within the probes the programs make for the
