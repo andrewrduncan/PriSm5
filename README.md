@@ -49,40 +49,40 @@ Boot up, grab your controller and pick a game, like on a console. Point PriSm5 a
 
 **[See the full compatibility list](docs/compatibility.md)** for every game's status, best frame rate and known problems.
 
-Captured from PriSm5's own game window:
+Captured from PriSm5's own game window. Click a game to see how far it gets, its speed and its known problems:
 
 <table>
 <tr>
-<td align="center"><img src="docs/images/games/demons-souls-1.jpg" alt="Demon's Souls running in PriSm5" width="400"><br><b>Demon's Souls</b><br>60 fps</td>
-<td align="center"><img src="docs/images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta running in PriSm5" width="400"><br><b>God of War Sons of Sparta</b><br>60 fps</td>
+<td align="center"><a href="docs/compatibility.md#demons-souls"><img src="docs/images/games/demons-souls-1.jpg" alt="Demon's Souls running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#demons-souls">Demon's Souls</a></b><br>60 fps</td>
+<td align="center"><a href="docs/compatibility.md#god-of-war-sons-of-sparta"><img src="docs/images/games/god-of-war-sons-of-sparta-1.jpg" alt="God of War Sons of Sparta running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#god-of-war-sons-of-sparta">God of War Sons of Sparta</a></b><br>60 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"><br><b>STAR WARS: Galactic Racer</b><br>48 to 55 fps</td>
-<td align="center"><img src="docs/images/games/astro-bot-1.jpg" alt="Astro Bot running in PriSm5" width="400"><br><b>Astro Bot</b><br>36 to 60 fps</td>
+<td align="center"><a href="docs/compatibility.md#star-wars-galactic-racer"><img src="docs/images/games/galactic-racer-1.jpg" alt="STAR WARS: Galactic Racer running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#star-wars-galactic-racer">STAR WARS: Galactic Racer</a></b><br>48 to 55 fps</td>
+<td align="center"><a href="docs/compatibility.md#astro-bot"><img src="docs/images/games/astro-bot-1.jpg" alt="Astro Bot running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#astro-bot">Astro Bot</a></b><br>36 to 60 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/nba-2k27-1.jpg" alt="NBA 2K27 running in PriSm5" width="400"><br><b>NBA 2K27</b><br>27 to 42 fps</td>
-<td align="center"><img src="docs/images/games/madden-nfl-27-1.jpg" alt="Madden NFL 27 running in PriSm5" width="400"><br><b>Madden NFL 27</b><br>40 to 50 fps</td>
+<td align="center"><a href="docs/compatibility.md#nba-2k27"><img src="docs/images/games/nba-2k27-1.jpg" alt="NBA 2K27 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#nba-2k27">NBA 2K27</a></b><br>27 to 42 fps</td>
+<td align="center"><a href="docs/compatibility.md#madden-nfl-27"><img src="docs/images/games/madden-nfl-27-1.jpg" alt="Madden NFL 27 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#madden-nfl-27">Madden NFL 27</a></b><br>40 to 50 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/resident-evil-requiem-1.jpg" alt="Resident Evil Requiem running in PriSm5" width="400"><br><b>Resident Evil Requiem</b><br>new: about 11 fps on an M4 Max Mac</td>
-<td align="center"><img src="docs/images/games/call-of-duty-modern-warfare-4-1.jpg" alt="Call of Duty: Modern Warfare 4 running in PriSm5" width="400"><br><b>Call of Duty: Modern Warfare 4</b><br>new: menus work, the first mission has heavy picture faults</td>
+<td align="center"><a href="docs/compatibility.md#resident-evil-requiem"><img src="docs/images/games/resident-evil-requiem-1.jpg" alt="Resident Evil Requiem running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#resident-evil-requiem">Resident Evil Requiem</a></b><br>new: about 11 fps on an M4 Max Mac</td>
+<td align="center"><a href="docs/compatibility.md#call-of-duty-modern-warfare-4"><img src="docs/images/games/call-of-duty-modern-warfare-4-1.jpg" alt="Call of Duty: Modern Warfare 4 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#call-of-duty-modern-warfare-4">Call of Duty: Modern Warfare 4</a></b><br>new: menus work, the first mission has heavy picture faults</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7 running in PriSm5" width="400"><br><b>Gran Turismo 7</b><br>25 to 34 fps</td>
-<td align="center"><img src="docs/images/games/ghost-of-yotei-2.jpg" alt="Ghost of Yōtei running in PriSm5" width="400"><br><b>Ghost of Yōtei</b><br>about 14 fps, opening only</td>
+<td align="center"><a href="docs/compatibility.md#gran-turismo-7"><img src="docs/images/games/gran-turismo-7-1.jpg" alt="Gran Turismo 7 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#gran-turismo-7">Gran Turismo 7</a></b><br>25 to 34 fps</td>
+<td align="center"><a href="docs/compatibility.md#ghost-of-yōtei"><img src="docs/images/games/ghost-of-yotei-2.jpg" alt="Ghost of Yōtei running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#ghost-of-yōtei">Ghost of Yōtei</a></b><br>about 14 fps, opening only</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/ratchet-and-clank-1.jpg" alt="Ratchet &amp; Clank: Rift Apart running in PriSm5" width="400"><br><b>Ratchet &amp; Clank: Rift Apart</b><br>about 33 fps</td>
-<td align="center"><img src="docs/images/games/wolverine-3.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"><br><b>Marvel's Wolverine</b><br>about 16 fps</td>
+<td align="center"><a href="docs/compatibility.md#ratchet--clank-rift-apart"><img src="docs/images/games/ratchet-and-clank-1.jpg" alt="Ratchet &amp; Clank: Rift Apart running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#ratchet--clank-rift-apart">Ratchet &amp; Clank: Rift Apart</a></b><br>about 33 fps</td>
+<td align="center"><a href="docs/compatibility.md#marvels-wolverine"><img src="docs/images/games/wolverine-3.jpg" alt="Marvel's Wolverine running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#marvels-wolverine">Marvel's Wolverine</a></b><br>about 16 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/spider-man-2-1.jpg" alt="Marvel's Spider-Man 2 running in PriSm5" width="400"><br><b>Marvel's Spider-Man 2</b><br>about 18 fps</td>
-<td align="center"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"><br><b>Grand Theft Auto VI</b><br>12 to 15 fps</td>
+<td align="center"><a href="docs/compatibility.md#marvels-spider-man-2"><img src="docs/images/games/spider-man-2-1.jpg" alt="Marvel's Spider-Man 2 running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#marvels-spider-man-2">Marvel's Spider-Man 2</a></b><br>about 18 fps</td>
+<td align="center"><a href="docs/compatibility.md#grand-theft-auto-vi"><img src="docs/images/games/gta-6-1.jpg" alt="Grand Theft Auto VI running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#grand-theft-auto-vi">Grand Theft Auto VI</a></b><br>12 to 15 fps</td>
 </tr>
 <tr>
-<td align="center"><img src="docs/images/games/silent-hill-short-message-1.jpg" alt="SILENT HILL: The Short Message running in PriSm5" width="400"><br><b>SILENT HILL: The Short Message</b><br>14 to 39 fps</td>
-<td align="center"><img src="docs/images/games/saros-1.jpg" alt="SAROS running in PriSm5" width="400"><br><b>SAROS</b><br>menus and opening films</td>
+<td align="center"><a href="docs/compatibility.md#silent-hill-the-short-message"><img src="docs/images/games/silent-hill-short-message-1.jpg" alt="SILENT HILL: The Short Message running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#silent-hill-the-short-message">SILENT HILL: The Short Message</a></b><br>14 to 39 fps</td>
+<td align="center"><a href="docs/compatibility.md#saros"><img src="docs/images/games/saros-1.jpg" alt="SAROS running in PriSm5" width="400"></a><br><b><a href="docs/compatibility.md#saros">SAROS</a></b><br>menus and opening films</td>
 </tr>
 </table>
 
