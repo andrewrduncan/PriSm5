@@ -825,6 +825,7 @@ mod tests {
     /// memory. The first dispatch to meet a T# reads zeros and notes it, the next one reads the
     /// image's texels, for each T# and also once it goes back to the first; whole T#s and 128-bit
     /// ones (R128, other data in the table's upper halves).
+    #[cfg(gpu_vulkan)]
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_run_time_image_is_read_once_it_is_learned() {
