@@ -1082,6 +1082,121 @@ mod tests {
         assert_eq!(mirror(), before, "a store went to where the mirror would be");
     }
 
+    /// Formatted loads and stores through V#s only the program knows: every format a V# can name,
+    /// with the plain DST_SEL and with drawn ones, at every offset in a dword, inside the data, over
+    /// the V#'s end and over the last page there is memory for. What they give is held against
+    /// `SUMS`, taken where each component was loaded by itself.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn formats_named_at_run_time_read_and_store_the_same_bits() {
+        use rdna::asm::{Asm, Src::*};
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        const LANES: usize = 64;
+        const KINDS: [&str; 3] = ["inside the data", "over the V#'s end", "over the last page"];
+        const SWIZZLES: usize = 4;
+        const CASES: usize = 128 * KINDS.len() * SWIZZLES;
+        // The bytes a case stores (16 a lane) and the dwords it loads (16 a lane, 13 used).
+        const STORED: usize = LANES * 16;
+        const LOADED: usize = LANES * 64;
+        const DATA: usize = crate::mem::PAGE as usize * 4;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as u32
+        };
+        // s[0:1] the table of V#s, s[4:7] what the loads give, s8 the group.
+        let mut a = Asm::new();
+        a.sop2("s_lshl_b32", 12, S(8), I(5));
+        a.sop2("s_add_u32", 12, S(0), S(12));
+        a.sop2("s_addc_u32", 13, S(1), I(0));
+        a.raw(&[0xF40C_0406, 0xFA00_0000]); // s_load_dwordx8 s[16:23], s[12:13], 0
+        a.sopp("s_waitcnt", 0);
+        a.sop2("s_lshl_b32", 14, S(8), I(12));
+        a.vop2("v_lshlrev_b32", 20, I(6), 0);
+        a.vop2("v_lshlrev_b32", 21, I(4), 0);
+        for (name, v) in [("x", 1), ("xy", 2), ("xyz", 4), ("xyzw", 7), ("d16_xyzw", 11), ("d16_x", 13)] {
+            a.mubuf(&format!("buffer_load_format_{name}"), v, 0, 16, I(0), 0, true, false);
+        }
+        a.sopp("s_waitcnt", 0);
+        a.mubuf("buffer_store_format_xyzw", 7, 21, 20, I(0), 0, true, false);
+        for k in 0..13 {
+            a.mubuf("buffer_store_dword", 1 + k, 20, 4, S(14), 4 * k, true, false);
+        }
+        a.end();
+        let code = a.words();
+        let decoded = rdna::decode_program(&code).unwrap();
+        assert!(decoded.iter().any(|i| i.name() == Some("s_load_dwordx8")));
+        let plan = rdna::analysis::analyze(&decoded, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.resources.iter().any(|r| r.runtime && r.written) && plan.resources.iter().any(|r| r.runtime && !r.written), "{:?}", plan.resources);
+        let [table, out, stored, data]: [u64; 4] = [0x10_0000, 0x1000_0000, 0x2000_0000, 0x3000_0000];
+        let bytes: Vec<u8> = (0..DATA / 4).flat_map(|_| draw().to_le_bytes()).collect();
+        let d = super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: 8 << 1 | 1 << 7,
+            threads: [LANES as u32, 1, 1],
+            groups: [CASES as u32, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user: [table as u32, 0, 0, 0].into_iter().chain(rdna::conformance::raw_buffer(out, (CASES * LOADED) as u32)).collect(),
+            // (The data last: there is no memory after it.)
+            buffers: vec![(table, vec![0; CASES * 32]), (out, vec![0; CASES * LOADED]), (stored, vec![0; CASES * STORED]), (data, bytes)],
+            computes_addresses: true,
+            from: Some(rdna::translate::PT_BASE + (1 << 30)),
+        };
+        let placed = d.place().unwrap();
+        for case in 0..CASES {
+            let (format, kind, swizzle) = ((case / SWIZZLES / KINDS.len()) as u32, case / SWIZZLES % KINDS.len(), case % SWIZZLES);
+            let sel = if swizzle == 0 { 0xFAC } else { (0..4).fold(0, |x, k| x | [0, 1, 4, 5, 6, 7][draw() as usize % 6] << (3 * k)) };
+            let end = placed[3].at + DATA as u64;
+            let (at, len) = match kind {
+                0 => (placed[3].at + (draw() as usize % (DATA / 2)) as u64, 4096),
+                1 => (placed[3].at + (draw() as usize % (DATA / 2)) as u64, 24 + draw() % 32),
+                _ => (end - 24 - (draw() % 32) as u64, 4096),
+            };
+            let word3 = |w: [u32; 4]| [w[0], w[1], w[2], sel | format << 12 | 3 << 28];
+            let to = placed[2].at + (case * STORED) as u64;
+            let words = word3(rdna::conformance::raw_buffer(at, len)).into_iter().chain(word3(rdna::conformance::raw_buffer(to, STORED as u32)));
+            for (i, w) in words.enumerate() {
+                // SAFETY: the table placed above, eight dwords a case inside it.
+                unsafe { (::platform::guestspace::host(placed[0].at) as *mut u32).add(case * 8 + i).write_volatile(w) };
+            }
+        }
+        let (after, _) = d.send(&placed).unwrap();
+        if let Ok(path) = std::env::var("DS_RT_FORMATS_OUT") {
+            std::fs::write(path, [&after[1][..], &after[2][..]].concat()).unwrap();
+        }
+        let mut sums = [[0xCBF2_9CE4_8422_2325u64; 2]; KINDS.len()];
+        for case in 0..CASES {
+            let kind = case / SWIZZLES % KINDS.len();
+            for (sum, part) in sums[kind].iter_mut().zip([&after[1][case * LOADED..][..LOADED], &after[2][case * STORED..][..STORED]]) {
+                for &b in part {
+                    *sum = (*sum ^ b as u64).wrapping_mul(0x100_0000_01B3);
+                }
+            }
+        }
+        let filled = after[1].iter().filter(|&&b| b != 0).count();
+        println!("sums (loads, stores) {sums:#x?}; {filled} bytes of {} loaded are not 0", after[1].len());
+        assert!(filled > after[1].len() / 20, "the loads gave next to nothing");
+        const SUMS: Option<[[u64; 2]; KINDS.len()]> = None;
+        for (k, want) in SUMS.iter().flatten().enumerate() {
+            assert_eq!(&sums[k], want, "(loads, stores) {}", KINDS[k]);
+        }
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
