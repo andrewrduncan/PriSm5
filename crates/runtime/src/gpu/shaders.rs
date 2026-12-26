@@ -9438,6 +9438,108 @@ impl Drop for PlanRecGuard {
 
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
 /// which the plan's latest translation is checked against (`PlanRec`).
+/// What became of an `s_swappc_b64` call site when its program was prepared: linked, or why not
+/// (`CALL_SITES`, the status line `call_sites_status`). Index into `CALL_WHY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallWhy {
+    Linked = 0,
+    UserPast,
+    Unknown,
+    Loaded,
+    PtrMath,
+    Table,
+    Computed,
+    Record,
+    OutOfReach,
+    NoCode,
+    LinkFailed,
+}
+
+const CALL_WHY: [&str; 11] = [
+    "linked",
+    "address from user data past what the draw gives",
+    "address unknown",
+    "address loaded from memory",
+    "address from pointer arithmetic",
+    "address from a table at a run-time offset",
+    "address computed",
+    "address from a buffer record",
+    "callee out of reach (2 GiB)",
+    "no code at the callee",
+    "link failed",
+];
+
+/// A call's target from the provenance of its address's low and high dwords and the draw's user
+/// data, or why it is not known before the draw: only user words and constants are.
+fn call_target(lo: &Prov, hi: &Prov, user: &[u32]) -> Result<u64, CallWhy> {
+    let eval = |p: &Prov| match p {
+        Prov::User(i) => user.get(*i as usize).copied().ok_or(CallWhy::UserPast),
+        Prov::Const(c) => Ok(*c),
+        Prov::Unknown => Err(CallWhy::Unknown),
+        Prov::Mem(..) => Err(CallWhy::Loaded),
+        Prov::PtrLo(..) | Prov::PtrHi(..) => Err(CallWhy::PtrMath),
+        Prov::Table(..) => Err(CallWhy::Table),
+        Prov::Expr(_) => Err(CallWhy::Computed),
+        Prov::Record(_) => Err(CallWhy::Record),
+    };
+    Ok(eval(lo)? as u64 | (eval(hi)? as u64) << 32)
+}
+
+/// Each call site's last outcome, by program address and pc; and the programs whose
+/// `s_swappc_b64` instructions the analysis did not all reach: (programs, calls not reached).
+static CALL_SITES: Mutex<Option<HashMap<(u64, u32), CallWhy>>> = Mutex::new(None);
+static CALLS_UNREACHED: Mutex<Option<(std::collections::HashSet<u64>, usize)>> = Mutex::new(None);
+
+fn note_call(addr: u64, pc: u32, why: CallWhy) {
+    let mut g = CALL_SITES.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.get(&(addr, pc)) != Some(&why) {
+        m.insert((addr, pc), why);
+    }
+}
+
+/// The status line of call sites: how many, by outcome; calls the analysis never reaches.
+pub fn call_sites_status() -> String {
+    let mut n = [0usize; 11];
+    let mut programs = std::collections::HashSet::new();
+    if let Some(m) = CALL_SITES.lock().as_ref() {
+        for (&(addr, _), &w) in m {
+            n[w as usize] += 1;
+            programs.insert(addr);
+        }
+    }
+    let (up, uc) = CALLS_UNREACHED.lock().as_ref().map_or((0, 0), |(s, c)| (s.len(), *c));
+    if programs.is_empty() && uc == 0 {
+        return String::new();
+    }
+    let skipped: Vec<String> = (1..11).filter(|&i| n[i] != 0).map(|i| format!("{} {}", n[i], CALL_WHY[i])).collect();
+    format!(
+        "    calls (s_swappc_b64): {} sites in {} programs, {} linked, skipped: {}; calls the analysis never reaches: {uc} in {up} programs\n",
+        n.iter().sum::<usize>(),
+        programs.len(),
+        n[0],
+        if skipped.is_empty() { "none".to_string() } else { skipped.join(", ") }
+    )
+}
+
+#[cfg(test)]
+mod call_site_tests {
+    use super::*;
+
+    /// A call's target comes from user words and constants only; every other address says why not.
+    #[test]
+    fn a_call_target_is_known_from_user_words_and_constants_only() {
+        let user = [0x1000_0000, 0x0000_0001];
+        assert_eq!(call_target(&Prov::User(0), &Prov::User(1), &user), Ok(0x1_1000_0000));
+        assert_eq!(call_target(&Prov::User(0), &Prov::Const(2), &user), Ok(0x2_1000_0000));
+        assert_eq!(call_target(&Prov::User(0), &Prov::User(2), &user), Err(CallWhy::UserPast));
+        assert_eq!(call_target(&Prov::Unknown, &Prov::User(1), &user), Err(CallWhy::Unknown));
+        assert_eq!(call_target(&Prov::Table(8, 0), &Prov::Table(8, 1), &user), Err(CallWhy::Table));
+        assert_eq!(call_target(&Prov::User(0), &Prov::Unknown, &user), Err(CallWhy::Unknown), "the high half counts too");
+        assert_eq!(CALL_WHY.len(), CallWhy::LinkFailed as usize + 1);
+    }
+}
+
 /// The program with the callees of its `s_swappc_b64` calls linked in (`rdna::pcflow::link`),
 /// where a call's target address comes from the user data (or constants) and is code within
 /// 2 GiB of the program; its hash then also covers the callees' addresses and code, so plans and
@@ -9459,30 +9561,45 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
                 if !insts.iter().any(|i| i.name() == Some("s_swappc_b64")) {
                     return Calls::default();
                 }
-                std::rc::Rc::new(rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls)
+                let calls = rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base).calls;
+                let all = insts.iter().filter(|i| i.name() == Some("s_swappc_b64")).count();
+                let mut g = CALLS_UNREACHED.lock();
+                let (set, n) = g.get_or_insert_with(Default::default);
+                if all > calls.len() && set.insert(code_hash) {
+                    *n += all - calls.len();
+                }
+                std::rc::Rc::new(calls)
             })
             .clone()
     });
     if calls.is_empty() {
         return (insts, code_hash);
     }
-    let eval = |p: &Prov| match p {
-        Prov::User(i) => user.get(*i as usize).copied(),
-        Prov::Const(c) => Some(*c),
-        _ => None,
-    };
     let mut parts: Vec<(i64, &'static [u32])> = Vec::new();
+    let mut linked_pcs: Vec<u32> = Vec::new();
     let mut key = code_hash;
     for (pc, lo, hi) in calls.iter() {
-        let target = match (eval(lo), eval(hi)) {
-            (Some(l), Some(h)) => l as u64 | (h as u64) << 32,
-            _ => continue,
+        let target = match call_target(lo, hi, user) {
+            Ok(t) => t,
+            Err(why) => {
+                note_call(addr, *pc, why);
+                continue;
+            }
         };
         let off = target.wrapping_sub(addr) as i64;
-        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) || parts.iter().any(|p| p.0 == off) {
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&off) {
+            note_call(addr, *pc, CallWhy::OutOfReach);
             continue;
         }
-        let Some(words) = code_slice(target) else { continue };
+        if parts.iter().any(|p| p.0 == off) {
+            linked_pcs.push(*pc);
+            continue;
+        }
+        let Some(words) = code_slice(target) else {
+            note_call(addr, *pc, CallWhy::NoCode);
+            continue;
+        };
+        linked_pcs.push(*pc);
         parts.push((off, words));
         key = key.rotate_left(7) ^ target ^ hash_words(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if NOTED.lock().get_or_insert_with(Default::default).insert((addr, target)) {
@@ -9493,15 +9610,18 @@ fn link_calls(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, use
         return (insts, code_hash);
     }
     if let Some(p) = LINKED.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
+        linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
         return (Arc::new(Local(p)), key);
     }
     match rdna::pcflow::link(&insts, &parts) {
         Ok(v) => {
             let v = Arc::new(v);
             LINKED.lock().get_or_insert_with(HashMap::new).insert(key, v.clone());
+            linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::Linked));
             (Arc::new(Local(v)), key)
         }
         Err(e) => {
+            linked_pcs.iter().for_each(|&pc| note_call(addr, pc, CallWhy::LinkFailed));
             crate::warn!("{:?} shader {addr:#x}: callee not linked: {}", spec.stage, e.0);
             (insts, code_hash)
         }

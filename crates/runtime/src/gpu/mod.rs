@@ -5050,6 +5050,7 @@ pub fn profile_report() -> String {
     }
     s.push_str(&exec::async_line());
     s.push_str(&shaders::fmt_line());
+    s.push_str(&shaders::call_sites_status());
     s.push_str(&present::watch_line());
     s.push_str(&exec::worker_progs_line());
     s.push_str(&crate::displayclock::status_line());
