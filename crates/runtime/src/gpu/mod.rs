@@ -3770,7 +3770,7 @@ pub mod timeline;
 pub mod titlestamps;
 pub mod replay;
 mod replay_guest;
-mod replay_hash;
+pub mod replay_hash;
 pub mod retire;
 pub mod threadcpu;
 

@@ -30939,12 +30939,15 @@ impl Exec {
                                 crate::info!("place: {:?} shader {:#x} resource {i} {base:#x}+{size:#x} ({what}){}: {placement:?}", p.stage, p.addr, if found.tr.plan.resources[i].written { " written" } else { "" });
                             }
                         }
-                        if super::replay_hash::active() {
+                        if super::replay_hash::active() && super::replay_hash::chosen(p.code_hash) {
                             let pr = &found.tr.plan.resources[i];
                             if matches!(*res_i, Resolved::Global(_, None)) {
                                 super::replay_hash::by_address(p.addr, p.code_hash);
                             } else if info.buffer != fx.dummy && info.buffer != hal::Buffer::default() && bound_size > 0 && (pr.read || pr.written) {
                                 let len = bound_size.min(info.range.saturating_sub(bias)).min(super::replay_hash::RANGE_MAX) & !3;
+                                if bound_size > super::replay_hash::RANGE_MAX {
+                                    super::replay_hash::cut();
+                                }
                                 if len > 0 {
                                     bound.hash_ranges.push((i as u32, base, len, pr.read, pr.written, placement, hal::BufferRange { buffer: info.buffer, offset: info.offset + bias, range: len }));
                                 }
@@ -32485,11 +32488,6 @@ impl Exec {
         let memo = super::tune::prep_memo();
         let memo = memo != 0 && super::replay::replaying() && (memo == 2 || cp.is_main_gfx());
         let hash_here = super::replay_hash::active() && !self.deferred && !self.par_worker && !self.held;
-        if hash_here && super::replay_hash::needs_flush(&self.name) {
-            self.submit_for("replay-hash");
-            self.wait_own();
-            super::replay_hash::drain(&self.name);
-        }
         let mut p = match pre.and_then(|s| super::ahead::take(&s, cp, wave64)) {
             Some(p) => p,
             None if memo => shaders::prep_memo(shaders::prep_memo_key(shaders::StageKind::Compute, cp.packet_addr(), cp, wave64 as u64 | (indirect.is_some() as u64) << 1), || shaders::prepare_compute(cp, wave64))?,
@@ -33139,7 +33137,7 @@ impl Exec {
             }
             super::replay_hash::access_command(&self.name, format!("cs {:#x}", p.addr), reads, writes_here.clone());
         }
-        let hash_index = if super::replay_hash::active() {
+        let hash_index = if super::replay_hash::active() && super::replay_hash::chosen(p.code_hash) {
             if hash_here && !batched {
                 let k = super::replay_hash::next_index(&self.name);
                 self.replay_hash_copy(&p, &bound, k, false);

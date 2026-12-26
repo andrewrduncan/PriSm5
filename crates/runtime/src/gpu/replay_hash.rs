@@ -6,13 +6,17 @@
 //! copies, on the card, every buffer binding the plan marks read (before the dispatch) and every
 //! one it marks written (after it) from the very buffer the binding uses (front end 2's mirror, a
 //! snapshot, a shadow or imported guest memory alike) into the executor's host-cached staging
-//! buffer, between barriers (`Exec::replay_hash_copy`). The staging buffer is read when it is
-//! full (the executor submits and waits for its own queue first) and at each iteration's end
-//! (after the replay's quiesce). Each range gets two values: FNV-1a over its dwords in order, and
+//! buffer, between barriers (`Exec::replay_hash_copy`). The staging buffer is read at each
+//! iteration's end (after the replay's quiesce). Each range gets two values: FNV-1a over its dwords in order, and
 //! an order-free sum (the wrapping sum of a mixed hash of every dword with its value), so a list
 //! the program appends in a different order (atomic counters) is told from different contents.
 //!
-//! Commands are keyed by queue and their index among that queue's dispatches in the iteration.
+//! Only the programs of a chosen set are copied (`DS_REPLAY_HASH_SET`, control line `hashset`),
+//! each binding up to `RANGE_MAX`, into a staging buffer read once after the iteration: no waits
+//! inside the frame.
+//!
+//! Commands are keyed by queue and their index among that queue's chosen dispatches in the
+//! iteration.
 //! The report (`report`) prints only commands where some value differs between iterations, and
 //! per queue the first command whose reads are equal in all iterations and whose writes are not
 //! (by the order-free sums). Not covered, listed once: memory a program reaches by an address
@@ -37,10 +41,40 @@ static ITERATION: AtomicU32 = AtomicU32::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static TOO_LARGE: AtomicU64 = AtomicU64::new(0);
 
-/// The staging buffer of one executor and its pending copies.
+/// The staging buffer of one executor and its pending copies: read once after each iteration
+/// (no waits inside the frame); copies past its end are left out and counted.
 pub const STAGING: u64 = 256 << 20;
-/// A binding's bytes copied at most.
-pub const RANGE_MAX: u64 = 64 << 20;
+/// A binding's bytes copied at most (its first 4 MiB: marked "cut" in the report).
+pub const RANGE_MAX: u64 = 4 << 20;
+
+/// The programs hashed, by code hash (`DS_REPLAY_HASH_SET`, hex, comma-separated; the control
+/// line `hashset <hex,...>` changes it between replays). Empty: none (a set must be chosen:
+/// every dispatch of a frame is far more than the staging buffer holds).
+static SET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SET_READ: std::sync::Once = std::sync::Once::new();
+
+fn parse_set(v: &str) -> Vec<u64> {
+    v.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()
+}
+
+/// Sets the programs hashed (control line `hashset`).
+pub fn set_programs(v: &str) -> usize {
+    let s = parse_set(v);
+    let n = s.len();
+    SET_READ.call_once(|| {});
+    *SET.lock() = s;
+    n
+}
+
+/// Whether program `code` is in the chosen set.
+pub fn chosen(code: u64) -> bool {
+    SET_READ.call_once(|| {
+        if let Ok(v) = std::env::var("DS_REPLAY_HASH_SET") {
+            *SET.lock() = parse_set(&v);
+        }
+    });
+    SET.lock().contains(&code)
+}
 
 /// One copied range waiting to be hashed: its place in the staging buffer and what it was.
 #[derive(Clone)]
@@ -125,6 +159,12 @@ pub fn next_index(name: &str) -> u32 {
     i
 }
 
+/// A binding larger than `RANGE_MAX`: only its first part is hashed.
+static CUT: AtomicU64 = AtomicU64::new(0);
+pub fn cut() {
+    CUT.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn skipped() {
     SKIPPED.fetch_add(1, Ordering::Relaxed);
 }
@@ -133,15 +173,8 @@ pub fn by_address(cs: u64, code: u64) {
     *BY_ADDRESS.lock().entry((cs, code)).or_insert(0) += 1;
 }
 
-/// Whether executor `name`'s staging buffer is past half full: the executor submits, waits
-/// for its queue and `drain`s at the start of its next dispatch, before anything is bound (a
-/// submission between binding and recording could free what the dispatch binds).
-pub fn needs_flush(name: &str) -> bool {
-    STAGINGS.lock().get(name).is_some_and(|s| s.used > STAGING / 2)
-}
-
 /// Room for `len` bytes in executor `name`'s staging buffer: (buffer, offset), or None when it
-/// does not fit (counted; `needs_flush` keeps half of it free for each dispatch).
+/// does not fit (counted).
 pub fn reserve(name: &str, len: u64) -> Result<Option<(super::hal::Buffer, u64)>, String> {
     let mut g = STAGINGS.lock();
     if !g.contains_key(name) {
@@ -204,7 +237,7 @@ pub fn report(iterations: u32) {
     if !enabled() {
         return;
     }
-    let r = RESULTS.lock();
+    let mut r = RESULTS.lock();
     let mut lines = Vec::new();
     let mut first: BTreeMap<String, String> = BTreeMap::new();
     let mut differing = 0usize;
@@ -237,10 +270,13 @@ pub fn report(iterations: u32) {
         }
     }
     crate::info!(
-        "replay hash: {} commands over {iterations} iterations, {differing} with values that differ; {} dispatches skipped, {} bindings too large to copy",
+        "replay hash: programs {:x?}: {} commands over {iterations} iterations, {differing} with values that differ; {} dispatches skipped, {} copies left out (staging full), {} bindings cut to their first {} MiB",
+        SET.lock().clone(),
         r.len(),
-        SKIPPED.load(Ordering::Relaxed),
-        TOO_LARGE.load(Ordering::Relaxed)
+        SKIPPED.swap(0, Ordering::Relaxed),
+        TOO_LARGE.swap(0, Ordering::Relaxed),
+        CUT.swap(0, Ordering::Relaxed),
+        RANGE_MAX >> 20
     );
     for (q, f) in &first {
         crate::info!("replay hash: {q}: FIRST command with equal reads and differing writes: {f}");
@@ -252,10 +288,15 @@ pub fn report(iterations: u32) {
     if !addr.is_empty() {
         crate::info!("replay hash: programs reaching memory by an address of their own (not covered): {}", addr.join(", "));
     }
+    static REPORTS: AtomicU32 = AtomicU32::new(0);
+    let n = REPORTS.fetch_add(1, Ordering::Relaxed);
     if let Some(dir) = crate::run_dir() {
-        let _ = std::fs::write(dir.join("replay-hash.txt"), lines.join("\n") + "\n");
+        let _ = std::fs::write(dir.join(format!("replay-hash-{n}.txt")), lines.join("\n") + "\n");
     }
-    crate::info!("replay hash: {} differing commands written to replay-hash.txt", lines.len());
+    crate::info!("replay hash: {} differing commands written to replay-hash-{n}.txt", lines.len());
+    // The next replay (another set, live) starts afresh.
+    r.clear();
+    BY_ADDRESS.lock().clear();
 }
 
 /// `DS_REPLAY_ACCESS=1` (diagnosis, with a frame replay): in the replay's first iteration, one
