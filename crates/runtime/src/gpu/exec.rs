@@ -12916,6 +12916,9 @@ mod span_lookup_tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_table_over_4_gib_with_a_hole_is_read() {
         use crate::mem::{MEM, PAGE, VmaKind};
+        // (Pages the card's work reads are write-protected: the program's handler takes the test's stores.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
@@ -13084,6 +13087,9 @@ mod span_lookup_tests {
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn a_buffer_past_a_hole_is_in_place_for_the_first_command_after_a_remap() {
         use crate::mem::{MEM, PAGE, VmaKind};
+        // (Pages the card's work reads are write-protected: the program's handler takes the test's stores.)
+        let _stack = crate::platform::signals::SignalStack::new().unwrap();
+        crate::platform::signals::install(2).unwrap();
         crate::mem::reserve_guest_range().unwrap();
         assert!(crate::sections::on(), "run with DS_SECTIONS=1");
         super::super::vk::init().unwrap();
