@@ -1406,6 +1406,16 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
     bury(v, false);
 }
 
+/// The smallest copy of guest memory looked at for images in it (`Exec::follow_images`): a tiled
+/// image is at least one 64 KiB block.
+const COPIED_IMAGE_MIN: u64 = 64 << 10;
+
+/// `DS_COPIED_IMAGES=0`: copies of guest memory leave the images in it behind (comparison).
+fn copied_images_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_COPIED_IMAGES").map_or(true, |v| v != "0"))
+}
+
 /// The same for one that uploads recorded just now copy from or into (counted apart, no more).
 pub(crate) fn bury_copied(img: super::images::Evicted) {
     bury(vec![img], true);
@@ -22672,6 +22682,74 @@ impl Exec {
         }
     }
 
+    /// A copy of guest bytes [src, src + bytes) to `dst` is about to be recorded: the GPU's images
+    /// it moves whole (`Images::copied_images`) are copied into images at the destination, in the
+    /// command stream. The destination's images, whose marks of this write are to be taken again.
+    /// An executor that records ahead of its turn stops where there is something to copy.
+    fn follow_images(&mut self, src: u64, dst: u64, bytes: u64) -> Vec<super::images::ImageKey> {
+        let found = super::images::with(|im| im.copied_images(src, dst, bytes));
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let ahead = self.held || self.deferred;
+        let own = |k: &super::images::ImageKey| self.held_clears.contains_key(k) || self.held_over.contains(k);
+        if ahead && found.iter().any(|c| !c.current || own(&c.src) || own(&c.dst)) {
+            self.stop("images moved by a copy of their memory");
+            return Vec::new();
+        }
+        let sources: Vec<_> = found.iter().filter(|c| !c.current).map(|c| c.src).collect();
+        if !sources.is_empty() {
+            self.xq_image_work();
+            self.resolve_fast_clears(&sources);
+            if self.stopped {
+                return Vec::new();
+            }
+            self.begin();
+            self.end_rendering();
+        }
+        let mut out = Vec::new();
+        for c in &found {
+            if c.current {
+                out.push(c.dst);
+                continue;
+            }
+            let (k, from, to) = match super::images::with(|im| im.follow_copy(c)) {
+                Ok(x) => x,
+                Err(e) => {
+                    crate::warn!("images: {:#x} not copied with its memory to {:#x}: {e}", c.src.base, c.dst.base);
+                    continue;
+                }
+            };
+            let levels: Vec<hal::ImageCopy> = (0..c.src.levels.max(1))
+                .map(|l| {
+                    let layers = hal::ImageLayers { aspect_mask: hal::Aspects::COLOR, mip_level: l, base_array_layer: 0, layer_count: if c.src.ty3d { 1 } else { c.src.layers.max(1) } };
+                    let depth = if c.src.ty3d { (c.src.layers >> l).max(1) } else { 1 };
+                    hal::ImageCopy {
+                        src_subresource: layers,
+                        src_offset: hal::Offset3D::default(),
+                        dst_subresource: layers,
+                        dst_offset: hal::Offset3D::default(),
+                        extent: hal::Extent3D { width: (c.src.width >> l).max(1), height: (c.src.height >> l).max(1), depth },
+                    }
+                })
+                .collect();
+            let cmd = self.cmd();
+            let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+            hal::Cmd::raw(cmd).copy_image(from, hal::Layout::General, to, hal::Layout::General, &levels);
+            let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+            hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+            static SEEN: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+            let mut seen = SEEN.lock();
+            let seen = seen.get_or_insert_with(HashSet::new);
+            if seen.len() < 64 && seen.insert((c.src.base, c.dst.base)) {
+                crate::info!("images: {:#x} {}x{}x{} {:?} copied to {:#x} with its memory (logged once)", c.src.base, c.src.width, c.src.height, c.src.layers, c.src.format, k.base);
+            }
+            out.push(k);
+        }
+        out
+    }
+
     /// Writes the write-watched argument homes' GPU-written parts back and
     /// drops the homes (the main command processor when it plans a parallel
     /// run: no worker records).
@@ -32694,6 +32772,18 @@ impl Exec {
         cull_census(&p);
         pcopy_census(&p, groups, indirect.is_some());
         lap.mark(1);
+        // A copy of memory that GPU images lie in moves those images too.
+        let mut followed = Vec::new();
+        if indirect.is_none() && (0x204..0x207).all(|r| cp.reg(Space::Sh, r) == 0) {
+            let local = [0x207, 0x208, 0x209].map(|r| cp.reg(Space::Sh, r) & 0xFFFF);
+            let whole = initiator & (1 << 5) == 0;
+            if let Some((src, dst, bytes)) = verify::word_copy(&p, groups, local).filter(|c| whole && c.2 >= COPIED_IMAGE_MIN && copied_images_on()) {
+                followed = self.follow_images(src, dst, bytes);
+                if self.stopped {
+                    return Err(STOPPED.into());
+                }
+            }
+        }
         // `tune join`: a later command of the open batched run, recorded as its data alone
         // (2: only predicted here, and compared where the full path appends it).
         let mut join_pred: Option<Vec<u32>> = None;
@@ -33082,6 +33172,15 @@ impl Exec {
                 }
                 None => im.note_writes(&writes_here, &sized_here, &marked_here),
             });
+        }
+        if !followed.is_empty() {
+            // (The copy's own write covers them in guest memory: their content is not there.)
+            for k in &followed {
+                self.held_over.remove(k);
+            }
+            if !self.held {
+                super::images::with(|im| followed.iter().for_each(|k| im.clear_supersedes_overwrite(k)));
+            }
         }
         if let Some((base, bytes, element)) = &block_pass {
             self.single_clear_pass(*base, *bytes, element);

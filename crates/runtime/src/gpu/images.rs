@@ -2028,6 +2028,51 @@ pub struct DepthCopy {
     pub stencil: Option<u64>,
 }
 
+/// An image whose bytes a buffer copy moves (`Images::copied_images`): the image over the source
+/// and the one its content belongs to at the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopiedImage {
+    pub src: ImageKey,
+    pub dst: ImageKey,
+    /// The destination's image holds that content already: nothing to copy.
+    pub current: bool,
+}
+
+/// What an image took from another (`Images::follow_copy`): the source, its and this image's place
+/// in the order of writes then, and the hash of the source's guest bytes then.
+#[derive(Clone, Copy)]
+struct Followed {
+    src: ImageKey,
+    src_order: u64,
+    dst_order: u64,
+    guest: u64,
+}
+
+/// The most flips since the GPU wrote an image for a copy of its memory to be a copy of it with
+/// nothing else known: past them its guest bytes must be those of the last such copy, else the
+/// title may have put something else there.
+const COPIED_FRESH: u64 = 2;
+
+fn copied_fresh(written: Option<u64>, frame: u64) -> bool {
+    written.is_some_and(|f| f + COPIED_FRESH >= frame)
+}
+
+/// The bytes of all levels of `k`, packed (tiling only adds), or its guest size (`guest`).
+fn all_level_bytes(k: &ImageKey, guest: Option<u64>) -> u64 {
+    let depth = k.layers.max(1);
+    let packed = (0..k.levels.max(1)).map(|l| {
+        let layers = if k.ty3d { (depth >> l).max(1) } else { depth };
+        (k.width >> l).max(1) as u64 * (k.height >> l).max(1) as u64 * layers as u64 * texel_bytes(k.format) as u64
+    });
+    guest.unwrap_or(0).max(packed.sum())
+}
+
+/// Of images over a buffer copy's source, as (start, end, order of its last write, whether it may
+/// be copied), those the memory holds: none written later lies over any of it.
+fn newest_over(v: &[(u64, u64, u64, bool)]) -> Vec<usize> {
+    (0..v.len()).filter(|&i| v[i].3 && !v.iter().enumerate().any(|(j, o)| j != i && o.0 < v[i].1 && v[i].0 < o.1 && (o.2, j) > (v[i].2, i))).collect()
+}
+
 /// How a guest colour layout is held in a host format. The gfx10 names list components from
 /// the most significant bits (X is in the low bits): where a host format holds the same fields in
 /// another order, `channel` says which host channel (0 R .. 3 A) holds each memory component X..W
@@ -7585,6 +7630,11 @@ fn page_hash(base: u64, size: u64, page: usize, whole: bool) -> u64 {
     if super::cp::guest_readable(a, n as u64) { hash_bytes(a, n) } else { 0x5555_5555_5555_5555 }
 }
 
+/// A hash of guest bytes [base, base + len), sampled as `page_hash` samples each page.
+fn guest_sample(base: u64, len: u64) -> u64 {
+    (0..len.div_ceil(4096) as usize).fold(0xcbf2_9ce4_8422_2325, |h: u64, p| (h ^ page_hash(base, len, p, false)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
 /// CMASKs the title wrote over after they were marked drawn: each is a fill more at its next draw.
 pub static CMASK_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -8259,6 +8309,8 @@ pub struct Images {
     /// `whole_hash`), for those `CARD_HASH_MAX` covers: what `write_back_card_content` asks
     /// before writing its content over them (`note_card_bytes`).
     card_bytes: HashMap<ImageKey, (u64, u64)>,
+    /// Images that took another's content as a buffer copy moved its bytes (`copied_images`).
+    followed: HashMap<ImageKey, Followed>,
     /// GPU-written images `note_card_bytes` found no baseline for, with what that answer
     /// stands on (`CardNo`): asked at every storage and target binding, it otherwise worked out
     /// the guest size (the layout over all levels) and asked the memory's lock again each time.
@@ -14156,7 +14208,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), owned_volumes: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), followed: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default(), packs: HashMap::default(), pack_refused: Default::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -20228,6 +20280,67 @@ impl Images {
         self.marked_only.remove(k);
     }
 
+    /// The images a GPU copy of guest bytes [src, src + bytes) to `dst` moves whole. On the console
+    /// a rendered image is its memory, so copying the bytes copies the image; here the GPU's
+    /// images are apart from guest memory, which still holds what was there before them. Resident
+    /// Evil Requiem renders its sky into a cube and copies it to the one every reflection reads:
+    /// that one held old shader code, lights of up to 43,000 and NaNs all over the picture.
+    pub fn copied_images(&self, src: u64, dst: u64, bytes: u64) -> Vec<CopiedImage> {
+        let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut keys = Vec::new();
+        self.spans.overlapping(src, bytes, |k| keys.push(k));
+        let (mut found, mut spans) = (Vec::new(), Vec::new());
+        for k in keys {
+            let Some(i) = self.map.get(&k).filter(|i| i.gpu_written && i.used.order() != 0) else { continue };
+            let end = k.base + all_level_bytes(&k, i.layout.and_then(|t| guest_size(&t)));
+            let whole = k.base >= src && end <= src + bytes && !i.overwritten && !is_compressed(k.format) && !is_depth(k.format) && !self.planes.has_depth(&k);
+            found.push((k, end));
+            spans.push((k.base, end, i.used.order(), whole));
+        }
+        let mut out = Vec::new();
+        for n in newest_over(&spans) {
+            let (k, end) = found[n];
+            let i = &self.map[&k];
+            let to = ImageKey { base: dst + (k.base - src), cube: false, ..k };
+            let at = if self.map.contains_key(&to) { Some(to) } else { self.alias(&to, true) };
+            let last = at.and_then(|d| self.followed.get(&d).map(|f| (d, f))).filter(|(_, f)| f.src == k && f.src_order == i.used.order());
+            let fresh = copied_fresh(i.used.last_written(), frame);
+            if !fresh && last.is_none_or(|(_, f)| f.guest != guest_sample(k.base, end - k.base)) {
+                continue;
+            }
+            let current = last.is_some_and(|(d, f)| self.map.get(&d).is_some_and(|x| x.gpu_written && !x.overwritten && x.used.order() == f.dst_order) && !self.pending_clears.contains_key(&d));
+            out.push(CopiedImage { src: k, dst: if current { last.unwrap().0 } else { to }, current });
+        }
+        out
+    }
+
+    /// The destination's image of `c`, made or taken over, to receive the whole of the source's in
+    /// the command stream now: its key, the source's and its host image.
+    pub fn follow_copy(&mut self, c: &CopiedImage) -> Result<(ImageKey, hal::Image, hal::Image), String> {
+        let k = c.dst;
+        let s = Surface {
+            base: k.base, format: k.format, width: k.width, height: k.height, layers: k.layers, levels: k.levels, ty3d: k.ty3d, mip: 0, slice: 0, stencil_base: 0,
+            planes: [None, None], meta: 0, meta_extent: None, cmask: false, clear: [0; 2],
+        };
+        let at = self.surface_image(&s)?;
+        self.unplace(&at, false, "copied into with its memory");
+        self.note_filled(&at);
+        let src = self.map.get(&c.src).ok_or("the copied image is gone")?;
+        let len = all_level_bytes(&c.src, src.layout.and_then(|t| guest_size(&t)));
+        let (from, src_order) = (src.image, src.used.order());
+        src.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        let d = self.map.get_mut(&at).ok_or("the copy's image is gone")?;
+        d.written_otherwise();
+        let f = Followed { src: c.src, src_order, dst_order: d.used.order(), guest: guest_sample(c.src.base, len) };
+        let to = d.image;
+        if self.followed.len() >= 256 {
+            let map = &self.map;
+            self.followed.retain(|k, _| map.contains_key(k));
+        }
+        self.followed.insert(at, f);
+        Ok((at, from, to))
+    }
+
     /// The reloads of the overwritten images among `keys`, for the GPU to do in its command stream
     /// without the CPU looking at the bytes. None: one of them needs that look (`reload_overwritten`):
     /// depth images, whose bytes are only known as zeros; partly mapped ones or ones with parts of
@@ -24310,6 +24423,56 @@ mod refresh_completion_tests {
         im.note_overwrites(&[(base, size)]);
         assert!(!im.map[&key].overwritten);
         assert_eq!(im.zero_filled(base, size).len(), 1);
+    }
+
+    #[test]
+    fn a_copy_of_memory_moves_only_what_was_written_there_last() {
+        // (Two over the same bytes: the later one. One that may not be copied hides what it is over.)
+        assert_eq!(newest_over(&[(0, 100, 1, true), (50, 150, 2, true), (200, 300, 1, true)]), [1, 2]);
+        assert_eq!(newest_over(&[(0, 100, 1, true), (50, 150, 2, false)]), [0usize; 0]);
+        assert_eq!(newest_over(&[(0, 100, 3, true), (50, 150, 2, false), (100, 150, 1, true)]), [0]);
+        assert_eq!([None, Some(5), Some(8), Some(10)].map(|w| copied_fresh(w, 10)), [false, false, true, true]);
+    }
+
+    /// A cube with mips drawn at one address, its bytes copied to where a texture is read from: that
+    /// texture takes the image; again only once either was written since; not by a copy of a part of
+    /// it, nor once its own memory was written over.
+    #[test]
+    fn an_image_follows_a_copy_of_its_memory() {
+        const FROM: u64 = 0x7a_7400_0000;
+        const TO: u64 = 0x7a_1a80_0000;
+        const BYTES: u64 = 0x24_0000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let src = ImageKey { base: FROM, format: hal::Format::B10G11R11_UFLOAT_PACK32, width: 256, height: 256, layers: 6, levels: 5, ty3d: false, cube: false };
+        let read = ImageKey { base: TO, cube: true, ..src };
+        for (key, gpu_written) in [(src, true), (read, false)] {
+            im.map.insert(key, Image {
+                key, image: hal::Image::default(), views: Default::default(), gpu_written, source: None,
+                hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
+                gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+                writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 0, used: UseStamp::new(0),
+            });
+            im.by_base.entry(key.base).or_default().push(key);
+            im.spans.insert(key.base, 1, key);
+        }
+        let now = || super::super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(im.copied_images(FROM, TO, BYTES).is_empty(), "never written");
+        im.map[&src].used.stamp_drawn(now());
+        assert!(im.copied_images(FROM, TO, BYTES / 2).is_empty(), "a part of it");
+        let c = im.copied_images(FROM, TO, BYTES);
+        assert_eq!(c, [CopiedImage { src, dst: ImageKey { base: TO, ..src }, current: false }]);
+        assert_eq!(im.follow_copy(&c[0]).unwrap().0, read);
+        assert!(im.map[&read].gpu_written);
+        assert_eq!(im.copied_images(FROM, TO, BYTES), [CopiedImage { src, dst: read, current: true }]);
+        // Bytes written over the copy, then the source drawn again: copied again each time.
+        im.map.get_mut(&read).unwrap().overwritten = true;
+        assert!(!im.copied_images(FROM, TO, BYTES)[0].current);
+        im.map.get_mut(&read).unwrap().overwritten = false;
+        im.map[&src].used.stamp_drawn(now());
+        assert!(!im.copied_images(FROM, TO, BYTES)[0].current);
+        // The source's own memory written over: its bytes are the copy's, not the image.
+        im.map.get_mut(&src).unwrap().overwritten = true;
+        assert!(im.copied_images(FROM, TO, BYTES).is_empty());
     }
 
     #[test]
