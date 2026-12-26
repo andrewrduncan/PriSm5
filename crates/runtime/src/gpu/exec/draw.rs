@@ -1012,6 +1012,15 @@ fn indx_offset(cp: &Cp) -> i32 {
     cp.reg(Space::Uc, 0x24A).wrapping_add(ctx_reg(cp, 0x28408)) as i32
 }
 
+/// Indexed strips and fans drawn: whole, and with the all-ones index cutting them (`strip_restart`).
+static STRIPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The status line for `STRIPS`.
+pub fn strips_line() -> String {
+    let [whole, cut] = [0, 1].map(|k| STRIPS[k].load(Ordering::Relaxed));
+    format!("    indexed strips and fans drawn: {cut} with the all-ones index cutting them, {whole} without\n")
+}
+
 /// Whether a draw's all-ones index cuts its strip or fan. RDNA keeps RESET_EN in
 /// GE_MULTI_PRIM_IB_RESET_EN (uconfig 0x3092C); GCN's VGT_MULTI_PRIM_IB_RESET_EN (context 0x28A94)
 /// is read as well. A list has nothing to cut. (Text drawn as one strip a letter, five indices
@@ -5326,6 +5335,9 @@ impl Exec {
                 }
                 let topology = if tess { hal::Topology::PatchList } else { topology };
                 let restart = restart && !tess;
+                if matches!(prim, 3 | 5 | 6) && a.index.is_some() {
+                    STRIPS[restart as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without
                 // depth writes pass a little in front of the stored depth instead
                 // (reversed Z when the depth clear value is 0); `always`: they
