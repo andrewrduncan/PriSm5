@@ -9280,6 +9280,15 @@ fn snap_spec() -> Option<(u64, u64, u64)> {
     })
 }
 
+/// `DS_SNAP_CS=<hex code hash>[,...]` (diagnosis, with `DS_SNAP`): in the snapshot flip, after
+/// each dispatch of a program with one of those code hashes (`Prepared::code_hash`, as the
+/// store's code file names them), every buffer resource (up to 4 MiB each) read as `snap_bytes`
+/// reads, as `snap-<order>-<queue>-b<batch>-cs<program>-h<hash>-w<wave>-res<n>-<base>.bin`.
+fn snap_cs() -> &'static [u64] {
+    static S: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::env::var("DS_SNAP_CS").unwrap_or_default().split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
 /// `DS_SNAP`: the flip snapshots are taken in (0: none chosen yet), and how many were taken.
 static SNAP_AT: AtomicU64 = AtomicU64::new(0);
 static SNAP_N: AtomicU64 = AtomicU64::new(0);
@@ -9324,6 +9333,35 @@ impl Exec {
             return Err("not readable");
         }
         Ok(unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) }.to_vec())
+    }
+
+    /// `DS_SNAP_CS`: a listed program's buffers after its dispatch, in the snapshot flip.
+    pub(super) fn snap_program(&mut self, p: &Prepared) {
+        if snap_spec().is_none() || !snap_cs().contains(&p.code_hash) || SNAP_AT.load(Ordering::Relaxed) != snap_flip() {
+            return;
+        }
+        let order = SNAP_N.fetch_add(1, Ordering::Relaxed);
+        if order >= SNAP_MAX {
+            return;
+        }
+        let w = if p.tr.spec.wave64 { 64 } else { 32 };
+        for (i, r) in p.resources.iter().enumerate() {
+            let Resolved::Buffer(v) = r else { continue };
+            let n = (v.stride.max(4) as u64 * v.num_records as u64).min(4 << 20) & !3;
+            if n == 0 {
+                continue;
+            }
+            let name = format!("snap-{order:03}-{}-b{}-cs{:x}-h{:016x}-w{w}-res{i}-{:x}.bin", self.name, self.batch_count, p.addr, p.code_hash, v.base);
+            match self.snap_bytes(v.base, n) {
+                Ok(b) => {
+                    if let Some(dir) = crate::run_dir() {
+                        let _ = std::fs::write(dir.join(&name), b);
+                    }
+                    crate::info!("snap: {name} (flip {})", snap_flip());
+                }
+                Err(why) => crate::warn!("snap: {name} not taken: {why}"),
+            }
+        }
     }
 
     /// `DS_SNAP`: one snapshot of the window's first 64 KiB, named by `what`.
@@ -33506,6 +33544,7 @@ impl Exec {
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {
             self.tap_args(p.addr, buf, off);
         }
+        self.snap_program(&p);
         if snap_spec().is_some() && p.resources.iter().any(|r| matches!(r, Resolved::Buffer(v) if Self::snap_hits(v.base, v.extent().max(1), false))) {
             let kind = p.resources.first().and_then(|r| match r { Resolved::Buffer(v) if super::cp::guest_readable(v.base, 8) => Some(unsafe { std::ptr::read_unaligned((v.base + 4) as *const u32) }), _ => None });
             self.snap(&format!("after-cs-{:x}-r0w1-{}", p.addr, kind.map_or("x".to_string(), |k| k.to_string())));
