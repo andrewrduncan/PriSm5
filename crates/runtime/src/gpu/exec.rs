@@ -7619,7 +7619,8 @@ fn barrier_queue() -> Option<&'static str> {
 /// `tune queue_serial`: 1 every queue as above; 2 only the graphics queue, an asynchronous
 /// compute queue's id (32 = acb0x20, 40 = acb0x28, 82 = acb0x52) only that queue: its
 /// batches run alone (each waits for every earlier batch, and every other queue's submission
-/// waits for its latest one, `SERIAL_LAST`); the others overlap each other as usual.
+/// waits for its latest one); the others overlap each other as usual. One direction only: see
+/// `serial_wait_for`.
 fn queue_serial() -> bool {
     super::tune::queue_serial()
 }
@@ -7629,7 +7630,34 @@ fn serial_queue_is(v: u64, name: &str) -> bool {
     match v {
         1 => true,
         2 => name == "gpu-gfx",
-        id => name.strip_prefix("gpu-acb0x").and_then(|h| u64::from_str_radix(h, 16).ok()) == Some(id),
+        id => compute_id(name) == Some(id),
+    }
+}
+
+/// An asynchronous compute queue's id from its executor's name (`gpu-acb0x28` → 0x28).
+fn compute_id(name: &str) -> Option<u64> {
+    name.strip_prefix("gpu-acb0x").and_then(|h| u64::from_str_radix(h, 16).ok())
+}
+
+/// `tune queue_serial`: the sequence number executor `name`'s submission waits for (all
+/// batches up to it completed; 0: none), from each queue's latest batch `last`, `next` the
+/// sequence its own batch gets. 1: every earlier batch; 2 or a compute queue's id: that queue
+/// alone (it waits for every earlier batch, the others for its latest). One direction only:
+/// `0x100 | q` the graphics queue waits for compute queue q's latest batch (q 0: every compute
+/// queue's), `0x200 | q` compute queue q (0: every one) waits for the graphics queue's latest.
+/// (Completion is counted in order: waiting for a batch waits for every batch before it too.)
+fn serial_wait_for(v: u64, name: &str, last: &std::collections::BTreeMap<String, u64>, next: u64) -> u64 {
+    let gfx = name == "gpu-gfx";
+    let q = v & 0xFF;
+    match v & !0xFF {
+        0x100 if gfx => last.iter().filter(|(n, _)| compute_id(n).is_some_and(|id| q == 0 || id == q)).map(|(_, &s)| s).max().unwrap_or(0),
+        0x200 if compute_id(name).is_some_and(|id| q == 0 || id == q) => last.get("gpu-gfx").copied().unwrap_or(0),
+        0x100 | 0x200 => 0,
+        _ if serial_queue_is(v, name) => next.saturating_sub(1),
+        _ => {
+            let named = last.iter().filter(|(n, _)| serial_queue_is(v, n)).map(|(_, &s)| s).max().unwrap_or(0);
+            if v == 1 { 0 } else { named }
+        }
     }
 }
 #[cfg(test)]
@@ -7638,12 +7666,20 @@ fn serial_queue_names_one_queue() {
     assert!(serial_queue_is(1, "gpu-acb0x52") && serial_queue_is(1, "gpu-gfx"));
     assert!(serial_queue_is(2, "gpu-gfx") && !serial_queue_is(2, "gpu-acb0x28"));
     assert!(serial_queue_is(0x28, "gpu-acb0x28") && !serial_queue_is(0x28, "gpu-acb0x20") && !serial_queue_is(0x28, "gpu-gfx"));
+    let last = std::collections::BTreeMap::from([("gpu-gfx".to_string(), 10), ("gpu-acb0x28".to_string(), 7), ("gpu-acb0x52".to_string(), 9)]);
+    assert_eq!(serial_wait_for(1, "gpu-gfx", &last, 12), 11);
+    assert_eq!(serial_wait_for(2, "gpu-acb0x28", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x100, "gpu-gfx", &last, 12), 9);
+    assert_eq!(serial_wait_for(0x128, "gpu-gfx", &last, 12), 7);
+    assert_eq!(serial_wait_for(0x128, "gpu-acb0x28", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x252, "gpu-acb0x52", &last, 12), 10);
+    assert_eq!(serial_wait_for(0x252, "gpu-acb0x28", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x200, "gpu-gfx", &last, 12), 0);
 }
 
-/// `queue_serial` naming one queue: the sequence number its latest batch was handed over
-/// with (as seen when it took `QUEUE_SERIAL`: no other queue hands over while it is held).
-static SERIAL_LAST: AtomicU64 = AtomicU64::new(0);
-static QUEUE_SERIAL: Mutex<()> = Mutex::new(());
+/// `queue_serial`: each queue's latest batch, by executor name (the sequence its submission
+/// saw as next while holding the lock: no other queue hands over while it is held).
+static QUEUE_SERIAL: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
 /// `DS_QUEUE_SERIAL`: [waits, waits ended by the 2 s limit].
 static QUEUE_SERIAL_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -21936,13 +21972,10 @@ impl Exec {
             st.restart();
         }
         let _serial = (queue_serial() && !self.deferred && !self.par_worker).then(|| {
-            let g = QUEUE_SERIAL.lock();
+            let mut g = QUEUE_SERIAL.lock();
             let v = super::tune::queue_serial_value();
-            let named = serial_queue_is(v, &self.name);
-            let upto = if named { next_seq().saturating_sub(1) } else { SERIAL_LAST.load(Ordering::Relaxed) };
-            if named && v != 1 {
-                SERIAL_LAST.store(next_seq(), Ordering::Relaxed);
-            }
+            let upto = serial_wait_for(v, &self.name, &g, next_seq());
+            g.insert(self.name.clone(), next_seq());
             let n = QUEUE_SERIAL_N[0].fetch_add(1, Ordering::Relaxed);
             if !wait_done_for(upto, std::time::Duration::from_secs(2)) {
                 let t = QUEUE_SERIAL_N[1].fetch_add(1, Ordering::Relaxed);
