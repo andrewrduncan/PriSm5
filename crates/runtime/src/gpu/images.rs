@@ -16320,6 +16320,22 @@ impl Images {
         want
     }
 
+    /// A stencil feed not made (`STENCIL_FEEDS` 2: sample count, 3: size or format): logged once
+    /// for each (view base, reason, view and depth shape), so a status count can be traced to
+    /// its images.
+    fn note_feed_miss(reason: &str, view: &ImageKey, depth: &ImageKey, extra: u32) {
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+        let k = (view.base, depth.base, (view.width as u64) << 32 | view.height as u64, (depth.width as u64) << 32 | depth.height as u64);
+        let mut seen = SEEN.lock();
+        let seen = seen.get_or_insert_with(Default::default);
+        if seen.len() < 256 && seen.insert(k) {
+            crate::info!(
+                "images: stencil feed {reason}: view {:#x} {}x{} {:?} ({} B texels), depth {:#x} {}x{} {:?}, {extra}",
+                view.base, view.width, view.height, view.format, texel_bytes(view.format), depth.base, depth.width, depth.height, depth.format
+            );
+        }
+    }
+
     /// A GPU write of colour image `written` (a storage image of a dispatch, `tune stencil_feed`):
     /// at the base of a depth image's stencil plane, of the depth image's size, with texels of 1,
     /// 2, 4 or 8 bytes: an 8-bit stencil with that many samples, each pixel's samples in its
@@ -16335,6 +16351,7 @@ impl Images {
         let tb = texel_bytes(written.format);
         if !matches!(tb, 1 | 2 | 4 | 8) || depth.width != written.width || depth.height != written.height || !self.map.contains_key(&depth) {
             super::exec::STENCIL_FEEDS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self::note_feed_miss("not taken (size, format)", written, &depth, self.map.contains_key(&depth) as u32);
             return;
         }
         let at = STENCIL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -16398,6 +16415,7 @@ impl Images {
         let Some(img) = self.map.get(&src).filter(|i| i.gpu_written) else { return None };
         if tb != samples {
             super::exec::STENCIL_FEEDS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Self::note_feed_miss("refused (sample count)", &src, depth, samples);
             return None;
         }
         Some((img.image, tb))
