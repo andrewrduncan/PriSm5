@@ -12295,17 +12295,20 @@ pub(crate) mod tests {
     #[test]
     fn long_programs_load_dwords_one_by_one_in_a_loop() {
         let looped = |n: usize| {
-            // s_load_dwordx4 s[16:19], s[0:1], 0; s_waitcnt 0; buffer_load_dwordx4 v[4:7], v0, s[16:19] offen
-            let mut words = vec![0xF408_0400, 0xFA00_0000, 0xBF8C_0000, 0xE038_1000, 0x8004_0400];
+            // s_mul_i32 vcc_lo, s43, 0xc4; s_buffer_load_dwordx4 s[32:35], s[28:31], 0x0 + vcc_lo;
+            // buffer_load_dwordx4 v[4:7], v0, s[32:35], 0 offen
+            let mut words = vec![0x936a_ff2b, 0xc4, 0xf428_080e, 0xd400_0000, 0xe038_1000, 0x8008_0400];
             words.extend(std::iter::repeat_n(0x7e000000, n));
             words.push(0xbf810000);
             let code = crate::decode_program(&words).unwrap();
-            let plan = crate::analysis::analyze(&code, 2, 0);
+            let plan = crate::analysis::analyze(&code, 4, 28);
             assert!(plan.resources.iter().any(|r| r.runtime), "{:?}", plan.resources);
             let mut spec = cs_spec([64, 1, 1]);
-            spec.user_sgprs = 2;
+            spec.user_sgprs = 4;
             spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
-            let m = rspirv::dr::load_words(&translate(&code, &plan, &spec).unwrap().spirv).unwrap();
+            let spirv = translate(&code, &plan, &spec).unwrap().spirv;
+            spirv_val(&spirv).unwrap();
+            let m = rspirv::dr::load_words(&spirv).unwrap();
             let kept = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::LoopMerge && i.operands.contains(&Operand::LoopControl(spirv::LoopControl::DONT_UNROLL))).count();
             let whole = m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.operands.contains(&Operand::LiteralBit32(16))).count();
             (kept, whole)
@@ -12313,8 +12316,9 @@ pub(crate) mod tests {
         set_high_addresses(true);
         let (short, long) = (looped(1), looped(FRESH_HEADER_INSTS));
         set_high_addresses(false);
-        assert_eq!((short, long), ((0, 1), (1, 1)));
-        assert_eq!(looped(FRESH_HEADER_INSTS), (0, 1));
+        let unchecked = looped(FRESH_HEADER_INSTS);
+        assert_eq!([short.0, long.0, unchecked.0], [0, 1, 0]);
+        assert!(short.1 > 0 && long.1 == short.1 && unchecked.1 == short.1, "{short:?} {long:?} {unchecked:?}");
     }
 
     /// NBA 2K27's vertex programs read their geometry through a V# they make of a plain address
