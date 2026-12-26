@@ -1155,12 +1155,17 @@ mod tests {
             0x820D_8001,              // s_addc_u32 s13, s1, 0
             0xF408_0406, 0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0
             0xBF8C_0000,              // s_waitcnt 0
-            0xBE94_03FF, 0x0040_0000, // s_mov_b32 s20, 0x400000: some milliseconds, so that it
-            0x8094_8114,              // s_sub_u32 s20, s20, 1    still runs as the reader is
-            0xBF07_8014,              // s_cmp_lg_u32 s20, 0      recorded
-            0xBF85_FFFD,              // s_cbranch_scc1 to the s_sub
+            // (Some milliseconds, so that it still runs as the reader is recorded: 20000 loads, each
+            // from where the one before says; the loop watchdog stops a loop at 65536 blocks.)
+            0x7E0C_0280,              // v_mov_b32 v6, 0
+            0xBE94_03FF, 0x0000_4E20, // s_mov_b32 s20, 20000
+            0xE030_1000, 0x8001_0606, // buffer_load_dword v6, v6, s[4:7] offen (0: the input's first)
+            0xBF8C_0000,              // s_waitcnt 0
+            0x8094_8114,              // s_sub_u32 s20, s20, 1
+            0xBF07_8014,              // s_cmp_lg_u32 s20, 0
+            0xBF85_FFFA,              // s_cbranch_scc1 to the load
             0x4A08_0105,              // v_add_nc_u32 v4, v5, v0
-            0x4A08_0814,              // v_add_nc_u32 v4, s20, v4
+            0x4A08_0906,              // v_add_nc_u32 v4, v6, v4
             0x3406_0082,              // v_lshlrev_b32 v3, 2, v0
             0xE070_1000, 0x8004_0403, // buffer_store_dword v4, v3, s[16:19] offen
             0xBF81_0000,              // s_endpgm
