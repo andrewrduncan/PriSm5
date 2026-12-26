@@ -17,19 +17,19 @@
 //! (title and page number, instruction, a framed square holding a sun symbol, the value and a bar
 //! of its place in the range under it, a Next button, a tick at each step; the
 //! first page also gives the advice: the TV's HGIG mode, the room's light). Each is adjusted
-//! until the symbol is barely visible: the full-screen brightness (the whole picture at 4000
-//! nits, the settings' top, the symbol at the value), the peak (a square of a tenth of the picture at 4000 nits on
+//! until the symbol is barely visible: the full-screen brightness (the whole picture at the HDR
+//! range maximum, the symbol at the value), the peak (a square of a tenth of the picture at the maximum on
 //! a 1-nit background, the symbol at the value) and the black level (the square at 0 nits, the
 //! symbol at the value). The peak is held at or above the full-screen brightness. The fields are
 //! PQ codes written directly
 //! (`dsconfig::hdr::pq_code`, 8 bits: the overlays are BGRA8; HGIG's screens use 12), not
 //! `textbox::to_pq`'s 203-nit white. Offered only while the frame shown is HDR10
-//! (`note_frame_hdr`). While it is open the HDR10 metadata says 4000 nits
+//! (`note_frame_hdr`). While it is open the HDR10 metadata says the range maximum
 //! (`Metadata::calibration`); `hdrmeta` (the control channel) or `DS_HDR_CAL_METADATA=keep`
 //! changes that, for comparisons: a compositor may tone-map by it (KWin does) and spoil the
 //! fields. The values are kept when the last step is confirmed; closing drops them.
 
-use dsconfig::hdr::{BLACK, FULL_SCREEN, HDR, Metadata, PEAK, Values};
+use dsconfig::hdr::{BLACK, FULL_SCREEN, HDR, Metadata, PEAK, RANGE, Values};
 use dsconfig::advanced::Setting;
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -60,7 +60,7 @@ pub fn init(file: PathBuf, safe: bool, pcsettings: &str) {
         reload();
     }
     let v = values();
-    crate::info!("hdr: {}, peak {} nits, full screen {} nits, black {} nits{}", if v.on { "Automatic" } else { "Off" }, v.peak, v.full_screen, v.black, if safe { " (safe mode: Off)" } else { "" });
+    crate::info!("hdr: {}, range to {} nits, peak {} nits, full screen {} nits, black {} nits{}", if v.on { "Automatic" } else { "Off" }, v.range, v.peak, v.full_screen, v.black, if safe { " (safe mode: Off)" } else { "" });
 }
 
 /// The values read again from advanced.txt (a change made in PriSm5 OS); true when they changed.
@@ -76,7 +76,7 @@ pub fn reload() -> bool {
     drop(g);
     GENERATION.fetch_add(1, Relaxed);
     if !first {
-        crate::info!("hdr: values now {}, peak {} nits, full screen {} nits, black {} nits", if v.on { "Automatic" } else { "Off" }, v.peak, v.full_screen, v.black);
+        crate::info!("hdr: values now {}, range to {} nits, peak {} nits, full screen {} nits, black {} nits", if v.on { "Automatic" } else { "Off" }, v.range, v.peak, v.full_screen, v.black);
     }
     true
 }
@@ -96,11 +96,12 @@ pub fn enabled() -> bool {
 }
 
 /// The panel's settings, in its order.
-pub const SETTINGS: [&Setting; 4] = [&HDR, &PEAK, &FULL_SCREEN, &BLACK];
+pub const SETTINGS: [&Setting; 5] = [&HDR, &RANGE, &PEAK, &FULL_SCREEN, &BLACK];
 
-/// The panel's labels for `s`'s values, in the order of its choices.
+/// The panel's labels for `s`'s values that may be chosen now (the peak's and the full
+/// screen's up to the range maximum: `dsconfig::hdr::allowed`), in the order of its choices.
 pub fn labels(s: &Setting) -> Vec<String> {
-    s.choices.iter().map(|c| if s.id == HDR.id && c.key == "auto" { "Automatic".to_string() } else { c.label.to_string() }).collect()
+    s.choices[..dsconfig::hdr::allowed(s, values().range)].iter().map(|c| if s.id == HDR.id && c.key == "auto" { "Automatic".to_string() } else { c.label.to_string() }).collect()
 }
 
 /// The place among `s`'s choices of the value in force.
@@ -108,6 +109,7 @@ pub fn index(s: &Setting) -> u32 {
     let v = values();
     let key = match s.id {
         id if id == HDR.id => return if v.on { 0 } else { 1 },
+        id if id == RANGE.id => dsconfig::hdr::nearest(&RANGE, v.range),
         id if id == PEAK.id => dsconfig::hdr::nearest(&PEAK, v.peak),
         id if id == FULL_SCREEN.id => dsconfig::hdr::nearest(&FULL_SCREEN, v.full_screen),
         _ => dsconfig::hdr::nearest(&BLACK, v.black),
@@ -115,8 +117,8 @@ pub fn index(s: &Setting) -> u32 {
     s.choices.iter().position(|c| c.key == key).unwrap_or(0) as u32
 }
 
-/// Keeps `s`'s choice `i` in advanced.txt (the full-screen brightness then held to the peak) and
-/// reads the values again.
+/// Keeps `s`'s choice `i` in advanced.txt (the peak then held to the range maximum, the full
+/// screen to the peak) and reads the values again.
 pub fn choose(s: &Setting, i: usize) -> Result<(), String> {
     let file = FILE.lock().clone().ok_or("no advanced settings file")?;
     let key = s.choices.get(i).ok_or_else(|| format!("{}: no value {i}", s.id))?.key;
@@ -127,7 +129,7 @@ pub fn choose(s: &Setting, i: usize) -> Result<(), String> {
 }
 
 /// The calibration's metadata chosen by the control channel (`hdrmeta`): None the default
-/// (4000 nits, or `DS_HDR_CAL_METADATA`); Some(0.0) the usual values; Some(n) n nits.
+/// (the range maximum, or `DS_HDR_CAL_METADATA`); Some(0.0) the usual values; Some(n) n nits.
 static CAL_META: Mutex<Option<f32>> = Mutex::new(None);
 
 /// `hdrmeta <nits|keep|auto>`: the metadata while the calibration shows (comparisons of what a
@@ -154,11 +156,11 @@ fn cal_metadata(v: &Values) -> Metadata {
         Some(n) if n > 0.0 => Metadata { max_luminance: n, min_luminance: min, max_cll: n, max_fall: n },
         Some(_) => v.metadata(),
         None if std::env::var("DS_HDR_CAL_METADATA").is_ok_and(|m| m.trim() == "keep") => v.metadata(),
-        None => Metadata::calibration(min),
+        None => Metadata::calibration(min, v.range),
     }
 }
 
-/// The HDR10 metadata for an HDR swapchain now: the values', or 4000 nits while the
+/// The HDR10 metadata for an HDR swapchain now: the values', or the range maximum while the
 /// calibration shows (`cal_metadata`).
 pub fn metadata() -> Metadata {
     let v = values();
@@ -204,12 +206,15 @@ impl Cal {
         PEAK.choices.iter().position(|c| c.key.parse::<f32>().is_ok_and(|n| n >= full)).unwrap_or(PEAK.choices.len() - 1)
     }
 
-    /// The value moved `by` steps; false at an end.
+    /// The value moved `by` steps (the peak and full screen up to the range maximum); false at
+    /// an end.
     fn step_value(&mut self, by: i32) -> bool {
         let peak_min = self.peak_min();
+        let range = values().range;
         let Some((s, at)) = self.slot() else { return false };
         let min = if s.id == PEAK.id { peak_min } else { 0 };
-        let to = (*at as i64 + by as i64).clamp(min as i64, s.choices.len() as i64 - 1) as usize;
+        let max = dsconfig::hdr::allowed(s, range) - 1;
+        let to = (*at as i64 + by as i64).clamp(min.min(max) as i64, max as i64) as usize;
         let moved = to != *at;
         *at = to;
         moved
@@ -427,12 +432,13 @@ fn sun(px: &mut [u8], pw: u32, (cx, cy): (u32, u32), side: u32, v: u8) {
 /// The calibration's page as BGRA8 PQ codes at `w` x `h`, laid out as a PS5's Adjust HDR pages
 /// (a title with the page's number, the instruction, a framed square holding the symbol, a
 /// Next button; no controller picture) over HGIG's test fields: the full-screen brightness a
-/// picture at 4000 nits with the symbol at the value; the peak a square of a tenth of the
-/// picture at 4000 nits on a 1-nit background, the symbol in it at the value; the black level
+/// picture at the range maximum with the symbol at the value; the peak a square of a tenth of
+/// the picture at the maximum on a 1-nit background, the symbol in it at the value; the black level
 /// the square at 0 nits on the 1-nit background, the symbol at the value. Each is adjusted until
 /// the symbol is barely visible. The words are dark on the bright page, dim on the dark ones.
 fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
-    let (white, one, zero) = (code(dsconfig::hdr::TOP as f32), code(1.0), 0u8);
+    // (The reference white: the range maximum.)
+    let (white, one, zero) = (code(values().range), code(1.0), 0u8);
     let (back, square, value, ink, line) = match c.step {
         Step::FullScreen => (white, white, code(nits_of(&FULL_SCREEN, c.full)), code(20.0), code(60.0)),
         Step::Peak => (one, white, code(nits_of(&PEAK, c.peak)), code(80.0), code(40.0)),
@@ -465,7 +471,7 @@ fn render(c: &Cal, w: u32, h: u32) -> Vec<u8> {
     };
     let v = nits_of(s, at);
     let label = if v < 1.0 { format!("{v} nits") } else { format!("{v:.0} nits") };
-    let meter = (label.as_str(), at as f32 / (s.choices.len() - 1).max(1) as f32);
+    let meter = (label.as_str(), at as f32 / (dsconfig::hdr::allowed(s, values().range) - 1).max(1) as f32);
     draw_words(&mut px, w, h, (sx, sy, side), &format!("Adjust HDR    {n}/3"), title, lines, button, meter, (ink, line, back));
     px
 }
@@ -538,14 +544,15 @@ fn draw_words(px: &mut Vec<u8>, w: u32, h: u32, _sq: (u32, u32, u32), title: &st
 mod tests {
     use super::*;
 
-    /// The test fields are the PQ codes themselves: the 4000-nit top, a 1-nit background, the
+    /// The test fields are the PQ codes themselves: the range maximum, a 1-nit background, the
     /// symbol at the value in the square.
     #[test]
     fn fields_are_pq_codes() {
         assert_eq!(code(10000.0), 255);
         assert_eq!(code(0.0), 0);
-        let top = code(dsconfig::hdr::TOP as f32);
-        assert_eq!(top, (923.0f32 * 255.0 / 1023.0).round() as u8);
+        // (No file: the range maximum's default, 2000 nits.)
+        let top = code(values().range);
+        assert_eq!(top, code(2000.0));
         assert_eq!(code(1000.0), (769.0f32 * 255.0 / 1023.0).round() as u8);
         let (w, h) = (640, 360);
         let side = ((w as f64 * h as f64 * 0.1).sqrt() as u32).min(h * 9 / 20);

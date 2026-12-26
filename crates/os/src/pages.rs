@@ -928,7 +928,7 @@ impl App {
                     self.toast(format!("Could not keep the choice for {}: {e}", s.name));
                 }
                 // (The HDR full-screen brightness is never above the peak: brought down to it.)
-                if (s.id == dsconfig::hdr::PEAK.id || s.id == dsconfig::hdr::FULL_SCREEN.id) && dsconfig::hdr::tidy(&self.paths.advanced_file()).unwrap_or(false) {
+                if [dsconfig::hdr::RANGE.id, dsconfig::hdr::PEAK.id, dsconfig::hdr::FULL_SCREEN.id].contains(&s.id) && dsconfig::hdr::tidy(&self.paths.advanced_file()).unwrap_or(false) {
                     self.toast("HDR full-screen brightness lowered to the peak brightness.".to_string());
                 }
             }

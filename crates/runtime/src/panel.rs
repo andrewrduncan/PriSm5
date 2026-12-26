@@ -366,12 +366,14 @@ fn hdr_rows() -> Vec<Row> {
     const NEXT_START: &str = "Used by games that ask for it: some at once, others the next time they start.";
     let tooltip = |id: &str| match id {
         "hdr" => "Automatic gives the game HDR while the screen is in HDR mode. Off always gives it a standard (SDR) picture.".to_string(),
+        "hdr_range" => "The most the peak and full-screen brightness can be, and the calibration's brightest white. 2000 suits most TVs; the brightest reach about 5,400 nits.".to_string(),
         "hdr_peak" => format!("The brightest a small highlight gets on your screen. Calibrate HDR finds it. {NEXT_START}"),
         "hdr_full_screen" => format!("The brightest your whole screen gets at once, never above the peak. Calibrate HDR finds it. {NEXT_START}"),
         _ => format!("The faintest grey your screen shows above black. Calibrate HDR finds it. {NEXT_START}"),
     };
     let label = |id: &str| match id {
         "hdr" => "HDR",
+        "hdr_range" => "HDR Range Maximum",
         "hdr_peak" => "HDR Peak Brightness",
         "hdr_full_screen" => "HDR Full-Screen Brightness",
         _ => "HDR Black Level",
@@ -392,6 +394,24 @@ fn hdr_rows() -> Vec<Row> {
         pending: 0,
     });
     rows
+}
+
+/// The HDR rows' lists of values made those that may be chosen now (`crate::hdr::labels`: the
+/// range maximum limits the peak and full screen); true when one changed.
+fn hdr_lists(p: &mut Panel) -> bool {
+    let mut changed = false;
+    for r in &mut p.rows {
+        let Some(id) = r.key.strip_prefix(HDR_KEY) else { continue };
+        let Some(s) = crate::hdr::SETTINGS.iter().find(|s| s.id == id) else { continue };
+        let now = Values::Choice(crate::hdr::labels(s));
+        if r.values != now {
+            r.values = now;
+            r.value = r.fit(r.value);
+            r.pending = r.fit(r.pending);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// A row's value in effect now: the PC settings' store, or an HDR value (`hdr_rows`).
@@ -1049,10 +1069,12 @@ pub fn picture(pw: u32, ph: u32, hdr: bool) -> Option<Picture> {
     let hdr_gen = crate::hdr::GENERATION.load(Relaxed);
     if STORE_SEEN.swap(store, Relaxed) != store || HDR_SEEN.swap(hdr_gen, Relaxed) != hdr_gen {
         let mut g = PANEL.lock();
-        if let Some(p) = g.as_mut()
-            && p.refresh(value_now)
-        {
-            EDITS.fetch_add(1, Relaxed);
+        if let Some(p) = g.as_mut() {
+            // (The peak's and full screen's lists follow the range maximum.)
+            let lists = hdr_lists(p);
+            if p.refresh(value_now) || lists {
+                EDITS.fetch_add(1, Relaxed);
+            }
         }
     }
     let key = (EDITS.load(Relaxed), (pw as u64) << 32 | (ph as u64) << 1 | hdr as u64);
@@ -1333,16 +1355,18 @@ mod tests {
     fn hdr_rows_and_the_calibrate_action() {
         let rows = hdr_rows();
         let text: Vec<String> = rows.iter().map(|r| r.text(r.value)).collect();
-        assert_eq!(text, ["Automatic", "1000 nits", "600 nits", "0 nits", "Start"]);
-        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["hdr:hdr", "hdr:hdr_peak", "hdr:hdr_full_screen", "hdr:hdr_black", CALIBRATE_KEY]);
+        assert_eq!(text, ["Automatic", "2000 nits", "1000 nits", "600 nits", "0 nits", "Start"]);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["hdr:hdr", "hdr:hdr_range", "hdr:hdr_peak", "hdr:hdr_full_screen", "hdr:hdr_black", CALIBRATE_KEY]);
+        // (The peak's list ends at the range maximum.)
+        assert_eq!(rows[2].text(match &rows[2].values { Values::Choice(l) => l.len() as u32 - 1, _ => 0 }), "2000 nits");
         let mut p = Panel::new(rows);
-        p.select(4);
-        assert!(!p.rows[4].can_step(1));
+        p.select(5);
+        assert!(!p.rows[5].can_step(1));
         assert_eq!(p.nav(Nav::Apply), Outcome::Action(CALIBRATE_KEY.into()));
         // (A change waiting: Cross applies it, as anywhere in the list.)
-        p.select(1);
+        p.select(2);
         assert_eq!(p.nav(Nav::Right), Outcome::Moved);
-        p.select(4);
+        p.select(5);
         assert!(matches!(p.nav(Nav::Apply), Outcome::Apply(c) if c.len() == 1 && c[0].to == "1037 nits"));
     }
 
