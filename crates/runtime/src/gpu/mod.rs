@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 296] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,9 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_293", env: "DS_RESERVED_293", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "zero_tables", env: "DS_ZERO_TABLES", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1088,6 +1091,20 @@ pub mod tune {
 
     const NGS2_MIX: usize = 292;
 
+    /// An image table's entry whose texture would be made from guest bytes that are all zeros,
+    /// over a card-written image at its address (memory the title's pool gave to a target since),
+    /// is made as zeros on the card instead of uploaded (`images::Images::zero_table_texture`): the
+    /// same texels, size and levels, watched and hashed as an uploaded texture, so any write to its
+    /// range brings the upload back. (Wolverine: 12.2 GB of 33.7 GB of table textures, zeros over
+    /// card-written images, 2885157b.) Live: textures made from then on. (293 and 294 are other
+    /// branches' switches.)
+    #[inline]
+    pub fn zero_tables() -> bool {
+        get(ZERO_TABLES) != 0
+    }
+
+    const ZERO_TABLES: usize = 295;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1719,6 +1736,7 @@ pub mod tune {
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[EMPTY_VIEWS].name, "empty_views");
         assert_eq!(ALL[NGS2_MIX].name, "ngs2_mix");
+        assert_eq!(ALL[ZERO_TABLES].name, "zero_tables");
         assert_eq!(ALL[STENCIL_FEED].name, "stencil_feed");
         assert_eq!(ALL[RELAY_WAITS].name, "relay_waits");
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");

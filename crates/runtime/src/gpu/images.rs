@@ -382,6 +382,18 @@ impl Turns {
 /// shape wrote last: sharing one allocation between the two would change what it reads.
 static TURNS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
 
+/// `tune zero_tables`' textures made as zeros on the card instead of uploaded: [count, bytes].
+static ZERO_TABLE_TEXTURES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the status: `ZERO_TABLE_TEXTURES` (empty while none).
+fn zero_tables_part() -> String {
+    let [n, b] = ZERO_TABLE_TEXTURES.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if n == 0 {
+        return String::new();
+    }
+    format!("; image tables' textures made as zeros on the card, not uploaded (`tune zero_tables`): {n} ({} MiB)", b >> 20)
+}
+
 /// For the status: `TURNS`.
 fn turns_part() -> String {
     let g = |i: usize| format!("{} ({} MiB)", TURNS[i][0].load(std::sync::atomic::Ordering::Relaxed), TURNS[i][1].load(std::sync::atomic::Ordering::Relaxed) >> 20);
@@ -16012,6 +16024,36 @@ impl Images {
         Some(ImageKey { base: t.base, format, width: t.width, height: t.height, layers, levels, ty3d, cube })
     }
 
+    /// A card-written image other than `key` lives at `key`'s address.
+    fn card_written_under(&self, key: &ImageKey) -> bool {
+        self.by_base.get(&key.base).is_some_and(|at| at.iter().any(|k| k != key && self.map.get(k).is_some_and(|i| i.gpu_written)))
+    }
+
+    /// `tune zero_tables`: whether a new texture for an image table's entry (a sampled read,
+    /// `set_table_lookup`) may start as zeros on the card instead of its upload, once its guest
+    /// bytes over `t`'s own layout (`guest_size`) are found all zeros (`image_for` scans them; the
+    /// scan stops at the first non-zero word): a card-written image lives at its address (memory
+    /// the title's pool gave to a target since). Its texels then equal an upload's: the card's
+    /// clear (`to_general`) writes zeros in the image's own format (not block-compressed, depth or
+    /// 3D images). It is watched and hashed as an uploaded texture (`insert_zero_table`), so the
+    /// ways back to an upload are a texture's own: (a) a CPU or host write to the range (`track`:
+    /// the region dirty, `refresh`), (b) a GPU or command-processor write to it
+    /// (`track::gpu_written`: its generation moves, hashed again at the next use), (c) the card
+    /// writing this very description (it becomes card-written as any texture does), (d) the
+    /// card-written image leaving the address changes nothing: guest memory still holds zeros.
+    fn zero_table_ok(&self, key: &ImageKey, storage: bool) -> bool {
+        !storage && super::tune::zero_tables() && TABLE_LOOKUP.with(|c| c.get()) && !key.ty3d && !is_compressed(key.format) && !is_depth(key.format) && self.card_written_under(key)
+    }
+
+    /// `zero_table_ok`'s texture, cleared on the card: its map entry as an uploaded texture's,
+    /// watched (`region`) and hashed over its zero guest bytes. Counted in `ZERO_TABLE_TEXTURES`.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_zero_table(&mut self, key: ImageKey, image: hal::Image, mem: hal::ImageMemory, bytes: u64, region: Option<u32>, hashes: [u64; SLICES], frame: u64) {
+        ZERO_TABLE_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ZERO_TABLE_TEXTURES[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), native_source_gen: None, hashes: Some(hashes), checked_frame: frame, write_gen: 0, unsequenced_write: false, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: 0, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+    }
+
     /// A texture made from guest memory at `key` for `t` (`image_for`, before `map_insert`): counted
     /// in `UPLOADED_FROM` by where its lookup came from (a table's entry or a bound T#) and, when a
     /// card-written image lives at its base, by its guest bytes over `t`'s own span (`guest_size`,
@@ -16019,7 +16061,7 @@ impl Images {
     /// already (begun as zeros, not uploaded). A table's texture is remembered for `TABLE_MADE_GONE`.
     fn note_texture_made(&mut self, key: &ImageKey, t: &Tsharp, bytes: u64, frame: u64, zeros: bool) {
         let table = TABLE_LOOKUP.with(|c| c.get()) as usize;
-        let over_card = self.by_base.get(&key.base).is_some_and(|at| at.iter().any(|k| k != key && self.map.get(k).is_some_and(|i| i.gpu_written)));
+        let over_card = self.card_written_under(key);
         let class = match (over_card, zeros, guest_size(t)) {
             (false, _, _) => 0,
             (true, true, _) => 1,
@@ -18035,6 +18077,16 @@ impl Images {
         // threads binding it meanwhile wait for its copy before their work
         // can be submitted, and its hashes are stored with the copy.
         let poison = if storage { poison_first(&key) } else { None };
+        // (`tune zero_tables`: an image table's texture whose guest bytes are all zeros over a
+        // card-written image: zeros on the card, no upload; watched and hashed as uploaded.)
+        if let Some(n) = self.zero_table_ok(&key, storage).then(|| guest_size(t)).flatten().filter(|&n| super::cp::guest_readable(t.base, n) && guest_all_zero(t.base, n)) {
+            self.to_general(image, key.format);
+            let region = super::track::watch(t.base, n);
+            self.note_texture_made(&key, t, bytes, frame, true);
+            self.insert_zero_table(key, image, mem, bytes, region, all_hashes(t.base, n), frame);
+            self.note_layout(key, t);
+            return Ok(key);
+        }
         let large = large_later(&key, t);
         let deferred = poison.is_none() && REFRESH_DEFER.with(|d| d.get()) && (large || reupload_on_cpu(&key, t));
         let size = deferred.then(|| elem_log2(t.format).and_then(|el| tiling::layout(t.sw_mode, el, key.width, key.height, key.levels, is_block(t.format)))).flatten().map(|lay| lay.size(key.layers));
@@ -22820,7 +22872,7 @@ impl Images {
             EVICTED[0].load(Relaxed),
             EVICTED[1].load(Relaxed) >> 20,
             EVICTED[2].load(Relaxed),
-            evicted_again_part() + &uploaded_from_part() + &self.mirror_under_images_part() + &turns_part(),
+            evicted_again_part() + &uploaded_from_part() + &self.mirror_under_images_part() + &turns_part() + &zero_tables_part(),
             AGED.each_ref().map(|c| c.load(Relaxed)),
             self.uploads,
             self.reuploads,
@@ -23979,6 +24031,67 @@ mod refresh_completion_tests {
         let job = RefreshJob { key, image, t, region, range: (base, 4096), parts: Some(vec![(base, 1)]),
             all: false, cause: 3, remap: None, wait, first: false, keep: vec![], large: false };
         (im, job)
+    }
+
+    /// `tune zero_tables` (one test: the switch is global): a table entry's texture over a
+    /// card-written image may start as zeros, nothing else may (a bound T#, a storage binding, a
+    /// compressed or depth format, no card-written image at the address, the switch off). Made so,
+    /// it is an uploaded texture's state (watched, hashed, not card-written), and each way back
+    /// reaches it: (a) a CPU write dirties its region, (b) a completed GPU write moves its
+    /// region's generation (the view memo's entries refused) and is taken at the next use, (c) the
+    /// card writing this description takes the storage path, which this never answers, (d) the
+    /// card-written image going leaves it as it is (guest memory still holds zeros).
+    #[test]
+    fn a_zero_table_texture_starts_as_zeros_only_when_allowed_and_every_write_brings_its_upload_back() {
+        let base = 0x7656_0000;
+        let mut im = Images::empty(Default::default(), Default::default(), Default::default(), Default::default());
+        let key = |format, width| ImageKey { base, format, width, height: 32, layers: 1, levels: 1, ty3d: false, cube: false };
+        let (card, tex) = (key(hal::Format::B10G11R11_UFLOAT_PACK32, 64), key(hal::Format::R8G8B8A8_UNORM, 32));
+        let image = |gpu_written: bool, key: ImageKey| Image {
+            key, image: hal::Image::default(), views: Default::default(), gpu_written, source: None,
+            hashes: None, checked_frame: 0, write_gen: 0, unsequenced_write: false, block_gen: 0,
+            gpu_parts: vec![], part_gens: Vec::new(), layer_gens: None, mip_gens: vec![], span: 0, volume_guest_span: 0, layout: None, overwritten: false,
+            writer: 0, source_gen: None, native_source_gen: None, mem: test_memory(), bytes: 4096, used: UseStamp::new(0),
+        };
+        im.map_insert(card, image(true, card));
+        let ok = |im: &Images, k: &ImageKey, storage: bool| im.zero_table_ok(k, storage);
+        set_table_lookup(true);
+        assert!(!ok(&im, &tex, false), "switch off");
+        super::super::tune::set("zero_tables", 1);
+        assert!(ok(&im, &tex, false));
+        assert!(!ok(&im, &tex, true), "a storage binding");
+        assert!(!ok(&im, &key(hal::Format::BC7_UNORM_BLOCK, 32), false), "compressed");
+        assert!(!ok(&im, &key(hal::Format::D32_SFLOAT, 32), false), "depth");
+        assert!(!ok(&im, &ImageKey { base: base + 0x10000, ..tex }, false), "no card-written image there");
+        set_table_lookup(false);
+        assert!(!ok(&im, &tex, false), "a bound T#");
+        set_table_lookup(true);
+        // Made: an uploaded texture's state.
+        let region = super::super::track::watch(base, 4096).unwrap();
+        let made = ZERO_TABLE_TEXTURES[0].load(std::sync::atomic::Ordering::Relaxed);
+        im.insert_zero_table(tex, hal::Image::default(), test_memory(), 4096, Some(region), [0; SLICES], 1);
+        assert!(ZERO_TABLE_TEXTURES[0].load(std::sync::atomic::Ordering::Relaxed) > made);
+        let i = &im.map[&tex];
+        assert!(!i.gpu_written && i.source == Some(region) && i.hashes == Some([0; SLICES]) && i.source_gen.is_some());
+        let generation = |im: &Images| im.map[&tex].source_gen.unwrap().load(std::sync::atomic::Ordering::Acquire);
+        // (b) a completed GPU write over it.
+        let g0 = generation(&im);
+        super::super::track::gpu_written(base + 64, 64);
+        assert!(generation(&im) != g0, "a GPU write moves the generation the memo checks");
+        assert!(super::super::track::take_gpu_written(region), "and is taken at the next use");
+        // (a) a CPU write to its range.
+        assert!(!super::super::track::is_dirty(region));
+        super::super::track::cpu_range(base + 128, 4, None);
+        assert!(super::super::track::is_dirty(region), "a CPU write dirties it");
+        // (c) the card writing this very description binds it for storage: never answered here.
+        assert!(!ok(&im, &tex, true));
+        // (d) the card-written image going leaves it as it is.
+        im.map_remove(&card);
+        assert!(im.map.get(&tex).is_some_and(|i| i.source == Some(region)));
+        assert!(!ok(&im, &key(hal::Format::R8G8B8A8_UNORM, 16), false), "and makes no more");
+        set_table_lookup(false);
+        super::super::tune::set("zero_tables", 0);
+        super::super::track::unwatch(region);
     }
 
     #[test]
