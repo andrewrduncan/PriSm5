@@ -25949,14 +25949,18 @@ impl Exec {
         if !super::tune::stencil_feed() {
             return;
         }
+        // (The image cache's lock at most once, and only for an image at a stencil base seen:
+        // `maybe_stencil_base` looks without it.)
+        let mut keys: Vec<super::images::ImageKey> = Vec::new();
         for (i, r) in p.resources.iter().enumerate() {
             let Resolved::Image(t) = r else { continue };
-            if !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
+            if !super::images::maybe_stencil_base(t.base) || !p.tr.plan.resources.get(i).is_some_and(|x| x.written) || t.base_level != 0 {
                 continue;
             }
-            if let Some(k) = super::images::Images::key_of(t) {
-                super::images::with(|im| im.note_stencil_view_write(&k));
-            }
+            keys.extend(super::images::Images::key_of(t));
+        }
+        if !keys.is_empty() {
+            super::images::with(|im| keys.iter().for_each(|k| im.note_stencil_view_write(k)));
         }
     }
 

@@ -2493,6 +2493,30 @@ fn linear_stores_of_layers_and_levels() {
     assert_eq!((v.len(), v[0].layer, v[0].offset, v[0].always), (1, 0, 0, false));
 }
 
+/// Stencil plane bases seen (`stencil_of`'s keys, never taken out), for a look without the
+/// image cache's lock (`maybe_stencil_base`); past the slots, every look says maybe.
+static STENCIL_BASES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static STENCIL_BASES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes a stencil plane base (`STENCIL_BASES`).
+fn note_stencil_base(base: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for slot in &STENCIL_BASES {
+        match slot.compare_exchange(0, base, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(b) if b == base => return,
+            Err(_) => {}
+        }
+    }
+    STENCIL_BASES_FULL.store(true, Relaxed);
+}
+
+/// Whether `base` may be a stencil plane's (no lock: a stale base only costs a look under it).
+pub fn maybe_stencil_base(base: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    base != 0 && (STENCIL_BASES_FULL.load(Relaxed) || STENCIL_BASES.iter().any(|s| s.load(Relaxed) == base))
+}
+
 /// The order of colour writes at stencil planes and of noted fast clears
 /// (`Images::note_stencil_view_write`, `Images::stencil_cleared`).
 static STENCIL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -19970,6 +19994,7 @@ impl Images {
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
             let old = self.stencil_of.insert(s.stencil_base, k);
+            note_stencil_base(s.stencil_base);
             if old != Some(k) {
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed(7);
