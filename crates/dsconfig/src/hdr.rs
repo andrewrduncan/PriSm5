@@ -5,7 +5,9 @@
 //! MaxFFTML (the same over the full frame) and MinTML (the darkest a 10% window keeps detail).
 //!
 //! **Defaults.** HGIG's for a display the console can't identify: MaxTML 1000, MaxFFTML 600,
-//! MinTML 0.1 nits. A console finds better start values in its database of display models; we
+//! MinTML 0 nits, not HGIG's 0.1: a game lifts its blacks to the black level, and 0.1 nits
+//! washes out an OLED's true black (seen on an LG C2), while 0 on an LCD at worst merges its
+//! darkest shades, and its calibration's third page finds its level. A console finds better start values in its database of display models; we
 //! have none, and TVs often give nothing in their EDID (an LG C2's HDR block has its luminances
 //! at 0, "not given"), so the calibration screen is how a player gets their display's values.
 //! (PriSm5 reported 1000, 1000 and 0 before these settings.)
@@ -104,7 +106,7 @@ pub static BLACK: Setting = Setting {
     name: "HDR black level",
     about: "The darkest grey your screen still tells apart from black (HGIG's MinTML). Calibrate HDR finds it. Only games that ask for it use it.",
     choices: BLACK_CHOICES,
-    automatic: "0.1",
+    automatic: "0",
     systems: ALL,
 };
 
@@ -122,9 +124,9 @@ pub struct Values {
 
 impl Default for Values {
     /// HGIG's defaults for a display not identified: HDR on, MaxTML 1000, MaxFFTML 600, MinTML
-    /// 0.1 nits.
+    /// 0 nits (HGIG's 0.1 washes out an OLED's black).
     fn default() -> Self {
-        Values { on: true, peak: 1000.0, full_screen: 600.0, black: 0.1 }
+        Values { on: true, peak: 1000.0, full_screen: 600.0, black: 0.0 }
     }
 }
 
@@ -298,14 +300,14 @@ mod tests {
         }
     }
 
-    /// The defaults are HGIG's for a display not identified: MaxTML 1000, MaxFFTML 600, MinTML
-    /// 0.1; the metadata a 1000-nit peak, 0.1-nit minimum and 400-nit frame average.
+    /// The defaults are HGIG's for a display not identified, MaxTML 1000 and MaxFFTML 600, with
+    /// a black of 0; the metadata a 1000-nit peak, 0.001-nit minimum and 400-nit frame average.
     #[test]
-    fn defaults_are_hgigs() {
+    fn defaults() {
         let v = Values::from_keys(None, None, None, None);
         assert_eq!(v, Values::default());
-        assert_eq!(v.tone_map(), [600.0, 1000.0, 0.1]);
-        assert_eq!(v.metadata(), Metadata { max_luminance: 1000.0, min_luminance: 0.1, max_cll: 1000.0, max_fall: 400.0 });
+        assert_eq!(v.tone_map(), [600.0, 1000.0, 0.0]);
+        assert_eq!(v.metadata(), Metadata { max_luminance: 1000.0, min_luminance: 0.001, max_cll: 1000.0, max_fall: 400.0 });
         let dir = std::env::temp_dir().join(format!("prism5-hdr-defaults-{}", std::process::id()));
         assert_eq!(Values::read(&dir.join("advanced.txt")), Values::default());
     }
@@ -315,7 +317,7 @@ mod tests {
     fn full_screen_never_above_peak() {
         let v = Values::from_keys(None, Some("420"), Some("1000"), None);
         assert_eq!((v.peak, v.full_screen), (420.0, 420.0));
-        assert_eq!(v.tone_map(), [420.0, 420.0, 0.1]);
+        assert_eq!(v.tone_map(), [420.0, 420.0, 0.0]);
         assert!(v.metadata().max_fall <= v.full_screen);
         let v = Values::from_keys(Some("off"), Some("2000"), Some("200"), Some("0.0054"));
         assert_eq!((v.on, v.peak, v.full_screen, v.black), (false, 2000.0, 200.0, 0.0054));

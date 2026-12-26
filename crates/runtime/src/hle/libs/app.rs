@@ -518,7 +518,8 @@ fn safe_area_ratio() -> f32 {
 /// The tone-map luminances the system reports for an output dynamic range (1 SDR, 2 HDR), as
 /// [max full-screen, max peak, min] in nits: with an SDR output its 100-nit reference white for
 /// both maxima and 0; with HDR the player's display values (`crate::hdr`: by default HGIG's for
-/// a display not identified, 600, 1000 and 0.1; 1000, 1000 and 0 were reported before them),
+/// a display not identified, 600 and 1000, and a black of 0; 1000, 1000 and 0 were reported
+/// before them),
 /// which the HDR output's metadata declares too
 /// (`gpu::vk::present`).
 pub fn tone_map_luminance(range: u32) -> [f32; 3] {
@@ -540,7 +541,7 @@ mod tone_map_tests {
     #[test]
     fn sdr_reports_reference_white() {
         assert_eq!(super::tone_map_luminance(1), [100.0, 100.0, 0.0]);
-        assert_eq!(super::tone_map_luminance(2), [600.0, 1000.0, 0.1]);
+        assert_eq!(super::tone_map_luminance(2), [600.0, 1000.0, 0.0]);
     }
 }
 
