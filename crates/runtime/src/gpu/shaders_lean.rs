@@ -2048,7 +2048,7 @@ mod bench {
                 i += n;
             }
             // (The lane takes only programs of a registered shader object.)
-            guest_gpu::shader_metadata::register_shader(ps, 1, 4 * na, || None);
+            guest_gpu::shader_metadata::register_shader(ps, 1, 4 * na, Default::default);
             let ctx = f[i..i + 1024].to_vec();
             i += 1024;
             let mut draws = Vec::new();

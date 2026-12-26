@@ -869,7 +869,8 @@ impl ChunkState {
         let k = if indexed { 3 } else { 2 };
         let (bv, si) = unsafe { (rd32(a + 4 * k), rd32(a + 4 * (k + 1))) };
         let inst_loc = start_instance_register(locations.start_instance, &self.regs.sh, &self.regs.ctx);
-        for (loc, v) in [(locations.base_vertex, bv), (inst_loc, si), number.unwrap_or((0, 0))] {
+        let base = base_vertex_write(locations.base_vertex, bv, &self.regs.sh, &self.regs.ctx);
+        for (loc, v) in [base, (inst_loc, si), number.unwrap_or((0, 0))] {
             if loc != 0 {
                 put_reg(&mut self.regs.sh, Space::Sh, SH_DWORDS, loc as usize, v);
             }
@@ -884,7 +885,8 @@ impl ChunkState {
             _ => return,
         };
         let inst_loc = start_instance_register(locations.start_instance, &self.regs.sh, &self.regs.ctx);
-        for r in [locations.base_vertex, inst_loc, number.map_or(0, |n| n.0)] {
+        let base = base_vertex_write(locations.base_vertex, 0, &self.regs.sh, &self.regs.ctx).0;
+        for r in [base, inst_loc, number.map_or(0, |n| n.0)] {
             if r != 0 && !unknown.contains(&r) {
                 unknown.push(r);
             }
@@ -1630,6 +1632,19 @@ fn start_instance_register(named: u32, sh: &[u32], ctx: &[u32]) -> u32 {
         return named;
     }
     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s)
+}
+
+/// The SH register an indirect draw's base vertex goes to and what is written there: the register
+/// its packet names gets `bv`. Where it names none (our Agc builders), the draw made from the record
+/// carries the base vertex, so the vertex ids have it: the slot in which the bound program adds one
+/// itself gets 0. ((0, _): none.) Left alone it held whatever the title's data was there before:
+/// Resident Evil Requiem's programs added that to every vertex id, read past their buffers, and the
+/// screen stayed black.
+fn base_vertex_write(named: u32, bv: u32, sh: &[u32], ctx: &[u32]) -> (u32, u32) {
+    if named != 0 {
+        return (named, bv);
+    }
+    (crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&ScanRegs { sh, ctx })).map_or(0, |s| 0x8C + s), 0)
 }
 
 /// Packets that leave a run open (state only; see `Cp::scan_commands`).
@@ -6966,10 +6981,11 @@ impl Cp {
                             break;
                         }
                         let inst_loc = start_instance_register(locations.start_instance, &st.sh, &st.ctx);
+                        let base = base_vertex_write(locations.base_vertex, 0, &st.sh, &st.ctx).0;
                         let registers = move |i: u64| {
                             let a = first + i * stride + if indexed { 12 } else { 8 };
                             let (bv, si) = unsafe { (rd32(a), rd32(a + 4)) };
-                            [(locations.base_vertex, bv), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
+                            [(base, if locations.base_vertex != 0 { bv } else { 0 }), (inst_loc, si), draw_index.register(i as u32).unwrap_or((0, 0))]
                         };
                         for (loc, v) in registers(0).into_iter().filter(|r| r.0 != 0) {
                             st.write(Bank::Shader, loc as usize, v);
@@ -6991,8 +7007,9 @@ impl Cp {
                         if want_gfx && indexed && vtx_loc == 0 && (0x8C..0x8C + 32).contains(&inst_loc) && super::tune::cpu_args_base() && (super::hal::ready() && super::hal::caps().draw_parameters) && !super::shaders::cpu_args_program(super::shaders::ngg_addr_of(&ScanRegs { sh: &st.sh, ctx: &st.ctx })) {
                             base_inst = Some((inst_loc - 0x8C) as u16);
                         }
-                        if vtx_loc != 0 {
-                            st.write(Bank::Shader, vtx_loc as usize, bv);
+                        let (base, v) = base_vertex_write(vtx_loc, bv, &st.sh, &st.ctx);
+                        if base != 0 {
+                            st.write(Bank::Shader, base as usize, v);
                         }
                         if inst_loc != 0 && base_inst.is_none() {
                             st.write(Bank::Shader, inst_loc as usize, si);
@@ -7846,6 +7863,15 @@ impl Cp {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr(self)).map_or(0, |s| GS_USER_DATA + s)
     }
 
+    /// Before an indirect draw whose packet names no base-vertex register (`base_vertex_write`).
+    #[inline]
+    fn clear_base_vertex(&mut self, named: u32) {
+        let (r, v) = base_vertex_write(named, 0, &self.regs.sh, &self.regs.ctx);
+        if named == 0 && r != 0 && self.reg(Space::Sh, r) != v {
+            self.set_reg(Space::Sh, r, v);
+        }
+    }
+
     /// Whether an indexed indirect draw's arguments (`first` index, `count`
     /// indices) run past the bound index buffer (INDEX_BUFFER_SIZE, in
     /// indices; 0: not set, not checked). No draw the title makes does: past
@@ -7977,6 +8003,7 @@ impl Cp {
     fn draw_indirect_multi(&mut self, indexed: bool, offset: u32, locations: ir::Locations, draw_index: ir::DrawIndex, max_count: u32, count_address: Option<u64>, stride: u32) -> String {
         let (vtx_loc, inst_loc) = (locations.base_vertex, locations.start_instance);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
+        self.clear_base_vertex(vtx_loc);
         let mut count = max_count;
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -8985,6 +9012,7 @@ impl Cp {
                 let args = match draw {
                     Draw::Auto { .. } | Draw::Indexed { .. } | Draw::IndexOffset { .. } => self.direct_args(&draw),
                     Draw::Indirect { indexed, offset, locations } => 'args: {
+                        self.clear_base_vertex(locations.base_vertex);
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + offset as u64;
                         let ta = super::exec::draw::trace_args_addr();

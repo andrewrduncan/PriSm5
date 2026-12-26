@@ -263,6 +263,9 @@ impl Host for Guest {
     fn start_instance_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32> {
         crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&View(state))).map(|s| 0x8C + s)
     }
+    fn base_vertex_register(&self, state: &GuestState<TrackedRegisters>) -> Option<u32> {
+        crate::hle::libs::agc::base_vertex_slot(super::shaders::ngg_addr_of(&View(state))).map(|s| 0x8C + s)
+    }
     fn submit(&mut self, list: WorkList, why: Seal) -> Option<WorkList> {
         SEALED[why as usize].fetch_add(1, Ordering::Relaxed);
         NODES.fetch_add(list.work().len() as u64, Ordering::Relaxed);

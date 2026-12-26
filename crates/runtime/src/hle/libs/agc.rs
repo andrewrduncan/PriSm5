@@ -254,6 +254,17 @@ pub fn instance_offset_slot(addr: u64) -> Option<u32> {
     guest_gpu::shader_metadata::instance_offset_slot(addr, crate::gpu::tune::plan_fast)
 }
 
+#[inline]
+pub fn base_vertex_slot(addr: u64) -> Option<u32> {
+    guest_gpu::shader_metadata::base_vertex_slot(addr, crate::gpu::tune::plan_fast)
+}
+
+/// The user-data slot in which a primitive shader takes a draw's base vertex, from its draw
+/// modifier: bit 0, slot in [13:9] (see `start_instance_slot`).
+fn base_vertex_slot_in(modifier: u64) -> Option<u8> {
+    (modifier & 1 != 0).then_some((modifier >> 9 & 0x1F) as u8)
+}
+
 /// The user-data slot in which a primitive shader takes the start instance of a draw, from its draw
 /// modifier: bit 0 says that it takes the base vertex, bit 2 the start instance, bit 3 the draw's
 /// index in a multi draw, and [13:9], [23:19] and [29:24] are their slots. (0x5390220d: 17, 18, 19;
@@ -293,32 +304,34 @@ fn the_draw_modifier_names_the_start_instances_slot() {
     ];
     for (m, vertex, index) in seen {
         // The three stand one behind the other, which no wrong reading of the fields gives.
-        assert_eq!((m & 1, m >> 9 & 0x1F), (1, vertex), "{m:#x}");
+        assert_eq!(base_vertex_slot_in(m), Some(vertex as u8), "{m:#x}");
         assert_eq!(start_instance_slot(m), Some(vertex as u8 + 1), "{m:#x}");
         assert_eq!((m & 8 != 0).then_some(m >> 24 & 0x3F), index, "{m:#x}");
         assert!(index.is_none_or(|i| i == vertex + 2), "{m:#x}");
     }
-    assert_eq!(start_instance_slot(0x40100004), Some(2), "a start instance alone");
+    assert_eq!((base_vertex_slot_in(0x40100004), start_instance_slot(0x40100004)), (None, Some(2)), "a start instance alone");
     assert_eq!((start_instance_slot(0x40000000), start_instance_slot(0x4c000008)), (None, None), "none, and a draw index alone");
 }
 
-/// The start-instance slot of a primitive shader object (`start_instance_slot`). On hardware an
+/// The base-vertex and start-instance slots of a primitive shader object (`base_vertex_slot_in`,
+/// `start_instance_slot`). On hardware an
 /// indirect draw has the command processor write its start instance there (START_INST_LOC), the
 /// program adds it to the instance id, and the instance id VGPR counts from 0.
-unsafe fn instance_offset_slot_of(h: u64, stage: u8) -> Option<u8> {
+unsafe fn draw_slots_of(h: u64, stage: u8) -> guest_gpu::shader_metadata::DrawSlots {
     use shader::*;
     let sp = unsafe { rd64(h + SPECIALS) };
     if stage != 2 || sp == 0 {
-        return None;
+        return Default::default();
     }
     let modifier = unsafe { rd64(sp + specials::DRAW_MODIFIER) };
     let end = unsafe { *(::platform::guestspace::host(((sp + specials::USER_DATA_RANGE + 2)) as u64) as *const u16) };
     let slot = start_instance_slot(modifier).filter(|&s| (s as u16) < end);
+    let base_vertex = base_vertex_slot_in(modifier).filter(|&s| (s as u16) < end);
     static SEEN: Mutex<Option<std::collections::HashSet<(u64, Option<u8>)>>> = Mutex::new(None);
     if SEEN.lock().get_or_insert_with(Default::default).insert((modifier, slot)) {
-        crate::info!("agc: primitive shaders with draw modifier {modifier:#x}: start instance in user-data slot {slot:?} (shader {h:#x})");
+        crate::info!("agc: primitive shaders with draw modifier {modifier:#x}: base vertex in user-data slot {base_vertex:?}, start instance in {slot:?} (shader {h:#x})");
     }
-    slot
+    guest_gpu::shader_metadata::DrawSlots { base_vertex, start_instance: slot }
 }
 
 pub mod shader {
@@ -652,9 +665,9 @@ sysv! {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let size = (code + rd32(h + SHADER_SIZE) as u64).saturating_sub(addr) as usize;
                     let extent = guest_gpu::shader_metadata::registered_shader_code_extent(size);
-                    let instance_slot = instance_offset_slot_of(h, stage);
+                    let slots = draw_slots_of(h, stage);
                     if !crate::gpu::backend::register_shader_code(addr, extent, || {
-                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || instance_slot);
+                        guest_gpu::shader_metadata::register_shader(addr, stage, size, || slots);
                     }) {
                         return ERR_INVALID_SHADER_PROGRAM;
                     }
