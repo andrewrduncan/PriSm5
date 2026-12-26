@@ -161,6 +161,37 @@ fn picture_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DS_REPLAY_PICTURE").ok().as_deref() == Some("1"))
 }
 
+/// `DS_REPLAY_PLAN` (diagnosis, with `DS_REPLAY_PICTURE=1`): settings separated by `;`, each
+/// `-` (as the start has them) or `name=value` pairs joined by `+` (`tune` switches). The
+/// replay runs its iterations once per setting on the same recorded frame, the switches set
+/// before each block and put back after it. With pictures on, an iteration whose coarse
+/// signature (`videoout::shown_picture`) differs from the one before it in `JUMP_BLOCKS` blocks
+/// or more by more than `JUMP_LUMA` is a jump; jumps are counted per setting and the first 16
+/// pictures of jumps (and the one before each) written. Empty: one block as the start has it.
+fn plan() -> Vec<Vec<(String, u64)>> {
+    let Ok(v) = std::env::var("DS_REPLAY_PLAN") else { return vec![Vec::new()] };
+    let mut out = Vec::new();
+    for item in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut set = Vec::new();
+        if item != "-" {
+            for kv in item.split('+') {
+                match kv.split_once('=').map(|(k, v)| (k.trim(), v.trim().parse::<u64>())) {
+                    Some((k, Ok(v))) if super::tune::value(k).is_some() => set.push((k.to_string(), v)),
+                    _ => crate::warn!("replay plan: '{kv}' is not a known switch=value: left out"),
+                }
+            }
+        }
+        out.push(set);
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
+}
+/// A jump: at least this many coarse blocks changed by more than `JUMP_LUMA` (of 576).
+const JUMP_BLOCKS: usize = 8;
+const JUMP_LUMA: u8 = 24;
+
 /// Start register snapshots, keyed by queue ID. Save(0) is queued before the
 /// recorded title submissions; all snapshots have arrived by quiesce().
 static INPUT_REGS: Mutex<std::collections::BTreeMap<u32, u64>> =
@@ -644,11 +675,19 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     *RESTORED.lock() = Some(before.iter().flat_map(|(a, b)| (*a & !7..*a + b.len() as u64).step_by(8)).collect());
     let mut runs: Vec<Run> = Vec::new();
     let mut pictures: Vec<u64> = Vec::new();
+    let mut last_sig: Option<Vec<u8>> = None;
+    let blocks = plan();
+    let per_block = iterations;
+    let iterations = per_block * blocks.len() as u32;
+    let mut block_jumps = vec![0u32; blocks.len()];
+    let mut jump_pictures = 0u32;
+    let mut put_back: Vec<(String, u64)> = Vec::new();
     if picture_enabled() {
         match crate::hle::libs::videoout::shown_picture(Some("replay-0")) {
-            Ok((h, w, hh)) => {
+            Ok((h, w, hh, sig)) => {
                 crate::info!("replay picture 0 (as recorded): {h:016x} ({w}x{hh})");
                 pictures.push(h);
+                last_sig = Some(sig);
             }
             Err(e) => crate::warn!("replay picture 0: {e}"),
         }
@@ -656,6 +695,20 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     super::shaders::prep_memo_clear();
     REPLAYING.store(true, Ordering::SeqCst);
     for i in 0..iterations {
+        let block = (i / per_block) as usize;
+        if blocks.len() > 1 && i % per_block == 0 {
+            for (n, v) in put_back.drain(..) {
+                super::tune::set(&n, v);
+            }
+            for (n, v) in &blocks[block] {
+                if let Some(old) = super::tune::value(n) {
+                    put_back.push((n.clone(), old));
+                }
+                super::tune::set(n, *v);
+            }
+            let s: Vec<String> = blocks[block].iter().map(|(n, v)| format!("{n}={v}")).collect();
+            crate::info!("replay plan block {}: {} from iteration {}", block + 1, if s.is_empty() { "as is".to_string() } else { s.join(" + ") }, i + 1);
+        }
         let value = ab.as_ref().map(|(name, a, b)| {
             let v = if i % 2 == 0 { *a } else { *b };
             super::tune::set(name, v);
@@ -722,12 +775,21 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
         if picture_enabled() {
             let name = format!("replay-{}", i + 1);
             match crate::hle::libs::videoout::shown_picture(None) {
-                Ok((h, w, hh)) => {
+                Ok((h, w, hh, sig)) => {
                     let new = !pictures.contains(&h);
-                    if new && (pictures.len() < 8 || i + 10 >= iterations) {
+                    let changed = last_sig.as_ref().map_or(0, |l| l.iter().zip(&sig).filter(|(a, b)| a.abs_diff(**b) > JUMP_LUMA).count());
+                    let jump = changed >= JUMP_BLOCKS && i % per_block >= 10;
+                    if jump {
+                        block_jumps[block] += 1;
+                    }
+                    if jump && jump_pictures < 16 {
+                        jump_pictures += 1;
+                        let _ = crate::hle::libs::videoout::shown_picture(Some(&format!("jump-{}", i + 1)));
+                    } else if blocks.len() == 1 && new && (pictures.len() < 8 || i + 10 >= iterations) {
                         let _ = crate::hle::libs::videoout::shown_picture(Some(&name));
                     }
-                    crate::info!("replay picture {}: {h:016x} ({w}x{hh}){}", i + 1, if new { " NEW" } else { "" });
+                    last_sig = Some(sig);
+                    crate::info!("replay picture {}: {h:016x} ({w}x{hh}){}; {changed} coarse blocks changed{}", i + 1, if new { " NEW" } else { "" }, if jump { " JUMP" } else { "" });
                     if new {
                         pictures.push(h);
                     }
@@ -736,7 +798,14 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             }
         }
     }
+    for (n, v) in put_back.drain(..) {
+        super::tune::set(&n, v);
+    }
     if picture_enabled() {
+        for (b, set) in blocks.iter().enumerate() {
+            let s: Vec<String> = set.iter().map(|(n, v)| format!("{n}={v}")).collect();
+            crate::info!("replay plan block {}: {}: {} jumps in iterations 11-{per_block} of the block", b + 1, if s.is_empty() { "as is".to_string() } else { s.join(" + ") }, block_jumps[b]);
+        }
         crate::info!("replay pictures: {} distinct over {} iterations and the recorded frame", pictures.len(), runs.len());
     }
     REPLAYING.store(false, Ordering::SeqCst);

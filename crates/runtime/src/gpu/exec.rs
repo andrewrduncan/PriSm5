@@ -7617,14 +7617,7 @@ fn barrier_queue() -> Option<&'static str> {
 /// order. Each wait ends after 2 s (counted in `QUEUE_SERIAL_N[1]`): a batch waiting on the GPU
 /// for work not yet handed over cannot deadlock it.
 fn queue_serial() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("DS_QUEUE_SERIAL").ok().as_deref() == Some("1");
-        if on {
-            crate::info!("gpu: DS_QUEUE_SERIAL=1: every submission waits for all earlier batches of every queue");
-        }
-        on
-    })
+    super::tune::queue_serial()
 }
 static QUEUE_SERIAL: Mutex<()> = Mutex::new(());
 /// `DS_QUEUE_SERIAL`: [waits, waits ended by the 2 s limit].
