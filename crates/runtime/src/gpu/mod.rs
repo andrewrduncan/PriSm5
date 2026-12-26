@@ -1001,7 +1001,10 @@ pub mod tune {
     /// path (read-only and back, each call one change); 3: map and unmap of 64 KiB flexible memory
     /// through our whole path (each call one change); 4: the same with 2 MiB; 5: the bare OS calls
     /// alone, mmap and munmap of 64 KiB anonymous memory outside the guest (each call one change);
-    /// 6: bare mprotect of 64 KiB outside the guest, read-only and back.
+    /// 6: bare mprotect of 64 KiB outside the guest, read-only and back; 7: the real AMM path,
+    /// amm_unmap / amm_map of one 2 MiB range in turn (each one change), every page touched after a
+    /// map; 8: the same OS calls alone without MEM (placeholder mmap + alias munmap, then alias
+    /// mmap + MAP_FIXED view of a memfd + the touches).
     pub fn map_dose_kind() -> u64 {
         get(MAP_DOSE_KIND)
     }

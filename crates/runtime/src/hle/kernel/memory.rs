@@ -526,7 +526,7 @@ mod tests {
 
 /// `tune map_dose` (measurement): changes made and ns spent in them, by kind 1..6 (index 0 unused):
 /// [changes, ns].
-pub static MAP_DOSE: [[std::sync::atomic::AtomicU64; 2]; 7] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 7];
+pub static MAP_DOSE: [[std::sync::atomic::AtomicU64; 2]; 9] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 9];
 
 /// Starts the `map_dose` side thread once (a frame replay alternating `map_dose` calls it).
 pub fn map_dose_start() {
@@ -541,7 +541,7 @@ pub fn map_dose_start() {
 /// `map_dose`'s counts, one line (the replay logs it at its end).
 pub fn map_dose_status() -> String {
     use std::sync::atomic::Ordering::Relaxed;
-    let kinds: Vec<String> = (1..7)
+    let kinds: Vec<String> = (1..9)
         .filter(|&k| MAP_DOSE[k][0].load(Relaxed) > 0)
         .map(|k| {
             let (n, ns) = (MAP_DOSE[k][0].load(Relaxed), MAP_DOSE[k][1].load(Relaxed));
@@ -560,9 +560,13 @@ fn map_dose_loop() {
     #[cfg(unix)]
     let mut bare: Option<(*mut libc::c_void, bool)> = None;
     let mut step = 0u64;
+    let mut amm_va = 0u64;
+    let mut amm_mapped = false;
+    #[cfg(target_os = "linux")]
+    let mut bare8: Option<Bare8> = None;
     loop {
         let n = crate::gpu::tune::map_dose();
-        let kind = crate::gpu::tune::map_dose_kind().clamp(1, 6) as usize;
+        let kind = crate::gpu::tune::map_dose_kind().clamp(1, 8) as usize;
         // (Between doses, or the kind changed: what a change left behind goes back.)
         if n == 0 || !matches!(kind, 3 | 4) {
             if let Some((a, len)) = held.take() {
@@ -580,6 +584,26 @@ fn map_dose_loop() {
         if n == 0 {
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
+        }
+        // (Kind 7: a 2 MiB guest range of our own, taken once (mapped, then given back), for AMM.)
+        if amm_va == 0 && kind == 7 {
+            let mut a = 0u64;
+            if flexible(&mut a, REGION, 3, 0, "map_dose amm") != 0 {
+                crate::warn!("map_dose: no range for the AMM path");
+                crate::gpu::tune::set("map_dose", 0);
+                continue;
+            }
+            mem::lock_image_mapping_write(&[(a, REGION)]).unmap_range(a, a + REGION);
+            amm_va = a;
+        }
+        #[cfg(target_os = "linux")]
+        if bare8.is_none() && kind == 8 {
+            bare8 = Bare8::new(REGION as usize);
+            if bare8.is_none() {
+                crate::warn!("map_dose: no memfd for kind 8");
+                crate::gpu::tune::set("map_dose", 0);
+                continue;
+            }
         }
         if region == 0 && kind == 2 {
             let mut a = 0u64;
@@ -636,6 +660,17 @@ fn map_dose_loop() {
                 // SAFETY: our own mapping above.
                 unsafe { libc::mprotect(p as *mut libc::c_void, 64 << 10, prot) };
             }
+            7 => {
+                if crate::hle::libs::ampr::dose_change(amm_va, REGION, !amm_mapped).is_ok() {
+                    amm_mapped = !amm_mapped;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            8 => {
+                if let Some(b) = bare8.as_mut() {
+                    b.change();
+                }
+            }
             _ => {}
         }
         MAP_DOSE[kind][0].fetch_add(1, Relaxed);
@@ -643,5 +678,61 @@ fn map_dose_loop() {
         step += 1;
         let period = std::time::Duration::from_nanos(33_333_333 / n);
         std::thread::sleep(period.saturating_sub(t.elapsed()));
+    }
+}
+
+/// `map_dose` kind 8: the OS calls of one AMM change without MEM or our bookkeeping, on a memfd of
+/// our own and a private placeholder range: unmap = a PROT_NONE placeholder over the view + the
+/// alias view's munmap; map = an alias view (mmap of the memfd) + the view at the range
+/// (MAP_SHARED|MAP_FIXED) + one touch per 4 KiB page.
+#[cfg(target_os = "linux")]
+struct Bare8 {
+    fd: i32,
+    va: usize,
+    len: usize,
+    alias: usize,
+    mapped: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Bare8 {
+    fn new(len: usize) -> Option<Self> {
+        // SAFETY: plain syscalls on resources this struct owns; a placeholder range no one else uses.
+        unsafe {
+            let fd = libc::memfd_create(c"map_dose".as_ptr(), 0);
+            if fd < 0 || libc::ftruncate(fd, len as i64) != 0 {
+                return None;
+            }
+            let va = libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            if va == libc::MAP_FAILED {
+                return None;
+            }
+            Some(Self { fd, va: va as usize, len, alias: 0, mapped: false })
+        }
+    }
+
+    fn change(&mut self) {
+        // SAFETY: as in `new`: only this struct's own mappings are replaced.
+        unsafe {
+            if self.mapped {
+                libc::mmap(self.va as *mut libc::c_void, self.len, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0);
+                libc::munmap(self.alias as *mut libc::c_void, self.len);
+                self.mapped = false;
+            } else {
+                let rw = libc::PROT_READ | libc::PROT_WRITE;
+                let alias = libc::mmap(std::ptr::null_mut(), self.len, rw, libc::MAP_SHARED, self.fd, 0);
+                let view = libc::mmap(self.va as *mut libc::c_void, self.len, rw, libc::MAP_SHARED | libc::MAP_FIXED, self.fd, 0);
+                if alias == libc::MAP_FAILED || view == libc::MAP_FAILED {
+                    return;
+                }
+                self.alias = alias as usize;
+                let mut p = self.va;
+                while p < self.va + self.len {
+                    std::ptr::write_volatile(p as *mut u64, p as u64);
+                    p += 4096;
+                }
+                self.mapped = true;
+            }
+        }
     }
 }
