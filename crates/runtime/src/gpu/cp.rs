@@ -6711,9 +6711,10 @@ impl Cp {
     /// background graphics workers (`compile::submit_draws`), those of draws that always wait
     /// first: the draws after it find theirs made or in flight instead of compiling them one
     /// after another (2026-11-19: a new player's first walk waited 13.1 s at 125 draws, 73 of
-    /// them on the graphics command processor in bursts of 10-21).
-    pub fn prefetch_gfx(&self, written: &dyn Fn(u64, u64) -> bool) {
-        let Some((base, from, end)) = self.compile_ctx.take() else { return };
+    /// them on the graphics command processor in bursts of 10-21). Returns whether it scanned
+    /// (once a buffer: a later draw of it finds the scan taken).
+    pub fn prefetch_gfx(&self, written: &dyn Fn(u64, u64) -> bool) -> bool {
+        let Some((base, from, end)) = self.compile_ctx.take() else { return false };
         let f = Fetched { base, words: Vec::new(), live: false };
         let (cmds, why, ns) = self.scan_commands(&f, from, end, Some(written), true);
         let found = cmds.len();
@@ -6736,6 +6737,7 @@ impl Cp {
             }
         }
         super::compile::submit_draws(draws, ns);
+        true
     }
 
     /// Direct dispatches of program `addr` of 1 to `small` workgroups right
