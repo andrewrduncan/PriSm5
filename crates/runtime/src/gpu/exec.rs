@@ -27768,8 +27768,6 @@ impl Exec {
         }
     }
 
-    /// The value the recording batch writes last to label `a` on the GPU
-    /// (`gpu_cp_write`) and its size.
     /// Whether the batch being recorded or a held one writes a label of its own (`past_any` 2/3's
     /// guard, `Cp::held_wait`: a label gone over may be written by work that waits for one of
     /// these, held until the stretch settles).
@@ -27777,6 +27775,8 @@ impl Exec {
         !self.pending_promises.is_empty() || !self.held_promises.is_empty()
     }
 
+    /// The value the recording batch writes last to label `a` on the GPU
+    /// (`gpu_cp_write`) and its size.
     pub fn open_promise(&self, a: u64) -> Option<(u64, u8)> {
         let find = |v: &[(u64, u64, u8)]| v.iter().rev().find(|p| p.0 == a).map(|p| (p.1, p.2));
         find(&self.pending_promises).or_else(|| find(&self.held_promises))
