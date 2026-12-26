@@ -1332,6 +1332,26 @@ fn direct_pieces(m: &mem::MemState, va: u64, size: u64) -> Result<Vec<(u64, u64,
     Ok(out)
 }
 
+/// `tune map_dose` kind 7 (measurement): one change of the real AMM path at [va, va+size), alternately
+/// amm_unmap and amm_map (pool or free direct memory, read/write), each under the AMM lock and
+/// MEM as the title's own; after a map every 4 KiB page is touched once (first touch).
+pub fn dose_change(va: u64, size: u64, map: bool) -> Result<(), i32> {
+    let mut a = AMM.lock();
+    if map {
+        amm_map(&mut a, va, size, 0, 3, None)?;
+        drop(a);
+        let mut p = va;
+        while p < va + size {
+            // SAFETY: [va, va+size) was just mapped read/write for this thread's private range.
+            unsafe { std::ptr::write_volatile(p as *mut u64, p) };
+            p += 4096;
+        }
+        Ok(())
+    } else {
+        amm_unmap(&mut a, va, size, false)
+    }
+}
+
 /// Remap moves the pages of `src` to `dst`; an alias (MultiMap) maps them at `dst` too.
 fn amm_remap(a: &mut Amm, dst: u64, src: u64, size: u64, prot: i32, alias: bool) -> Result<(), i32> {
     let (mut m, pieces) = mem::lock_image_mapping_plan(|m| direct_pieces(m, src, size), |m, pieces| {
