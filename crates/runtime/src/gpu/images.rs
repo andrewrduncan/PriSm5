@@ -20927,7 +20927,33 @@ impl Images {
             if let Some(rgba) = to_rgba8(k.format, &raw) {
                 std::fs::write(dir.join(format!("{name}.png")), super::png::encode(k.width, k.height, &rgba)).map_err(|e| e.to_string())?;
             }
-            return Ok(format!("{}x{} {:?}{}: {stats}", k.width, k.height, k.format, if self.map[&k].gpu_written { " gpu-written" } else { "" }));
+            // (Diagnosis: the texels as read back, `<name>.bin`.)
+            std::fs::write(dir.join(format!("{name}.bin")), &raw).map_err(|e| e.to_string())?;
+            // `DS_IMG_AS8=<swizzle mode>` (diagnosis): a 4-byte image's texels placed into its
+            // guest bytes in that swizzle and read back as an 8-bit image of the same size in it
+            // (a stencil plane under a 32-bit view): `<name>_as8.png` (0 black, else the byte),
+            // with a count of each byte value.
+            let as8 = std::env::var("DS_IMG_AS8").ok().and_then(|v| v.parse::<u32>().ok());
+            let mut extra = String::new();
+            if let (Some(sw), 4) = (as8, texel_bytes(k.format)) {
+                if let (Some(l32), Some(l8)) = (tiling::layout(sw, 2, k.width, k.height, 1, false), tiling::layout(sw, 0, k.width, k.height, 1, false)) {
+                    let mut guest = vec![0u8; l32.size(1).max(l8.size(1)) as usize];
+                    tile_back(&l32, &raw, k.width, k.height, 4, None, &mut guest);
+                    let mut gray = Vec::with_capacity((k.width * k.height * 4) as usize);
+                    let mut counts = [0u64; 256];
+                    for y in 0..k.height {
+                        for x in 0..k.width {
+                            let b = guest.get(l8.offset(0, 0, x, y) as usize).copied().unwrap_or(0);
+                            counts[b as usize] += 1;
+                            gray.extend_from_slice(&[b, b, b, 255]);
+                        }
+                    }
+                    std::fs::write(dir.join(format!("{name}_as8.png")), super::png::encode(k.width, k.height, &gray)).map_err(|e| e.to_string())?;
+                    let top: Vec<String> = (0..256).filter(|&v| counts[v] != 0).map(|v| format!("{v:#04x}:{}", counts[v])).collect();
+                    extra = format!("; as 8-bit in swizzle {sw}: {}", top.join(" "));
+                }
+            }
+            return Ok(format!("{}x{} {:?}{}: {stats}{extra}", k.width, k.height, k.format, if self.map[&k].gpu_written { " gpu-written" } else { "" }));
         }
         // A depth surface: its depth as R32 floats (`<name>.raw`).
         if let Some(k) = self.map.values().filter(|i| i.key.base == base && is_depth(i.key.format)).max_by_key(|i| i.gpu_written).map(|i| i.key) {
