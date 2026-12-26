@@ -216,6 +216,62 @@ fn new_opus(channels: u32, hz: u32) -> Option<Decoder> {
     (!handle.is_null()).then_some(Decoder::Opus { handle, channels: channels as usize, hz })
 }
 
+/// One Opus stream's decoder for another library (NGS2's sampler, waveform type 0x43): 48 kHz,
+/// 1 or 2 channels, a packet at a time; its own handle, no lock shared with AJM's instances.
+pub struct OpusStream {
+    handle: *mut c_void,
+    channels: usize,
+}
+
+// SAFETY: the handle is libopus's decoder state, used by one owner at a time.
+unsafe impl Send for OpusStream {}
+
+impl OpusStream {
+    pub fn new(channels: u32) -> Option<OpusStream> {
+        if !matches!(channels, 1 | 2) {
+            return None;
+        }
+        let handle = {
+            let _g = OPUS.lock();
+            // SAFETY: libopus's constructor; NULL where it refuses.
+            unsafe { ds_opus_new(48_000, channels as i32) }
+        };
+        (!handle.is_null()).then_some(OpusStream { handle, channels: channels as usize })
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Back to the start of a stream (a new block chain).
+    pub fn reset(&mut self) {
+        // SAFETY: our own handle.
+        unsafe { ds_opus_reset(self.handle) };
+    }
+
+    /// Decodes one packet, appending its frames (interleaved f32) to `out`; the frames, or
+    /// None for a damaged packet.
+    pub fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Option<usize> {
+        let at = out.len();
+        out.resize(at + OPUS_MAX_SAMPLES * self.channels, 0.0);
+        // SAFETY: our handle; room for OPUS_MAX_SAMPLES frames of our channels.
+        let n = unsafe { ds_opus_decode(self.handle, packet.as_ptr(), packet.len() as i32, out[at..].as_mut_ptr(), OPUS_MAX_SAMPLES as i32) };
+        if n < 0 {
+            out.truncate(at);
+            return None;
+        }
+        out.truncate(at + n as usize * self.channels);
+        Some(n as usize)
+    }
+}
+
+impl Drop for OpusStream {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, freed once.
+        unsafe { ds_opus_free(self.handle) };
+    }
+}
+
 static INSTANCES: Mutex<Option<HashMap<u32, Instance>>> = Mutex::new(None);
 static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
 static NEXT_BATCH: AtomicU32 = AtomicU32::new(1);

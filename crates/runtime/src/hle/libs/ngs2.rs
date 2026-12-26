@@ -6,7 +6,7 @@
 
 use crate::hle::{Registry, stub_log};
 use crate::{reg, sysv};
-use super::ngs2_mix::{Block, Buffer, Format, Kind, Mixer, Play, Voice};
+use super::ngs2_mix::{finite, Block, Buffer, Format, Kind, Mixer, Play, Voice};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,7 +83,9 @@ static MIX: Mutex<Mix> = Mutex::new(Mix { systems: BTreeMap::new(), racks: BTree
 static GRAINS: AtomicU64 = AtomicU64::new(0);
 static GRAIN_NS: AtomicU64 = AtomicU64::new(0);
 static GRAIN_MAX_NS: AtomicU64 = AtomicU64::new(0);
-static PLAYING: AtomicU64 = AtomicU64::new(0);
+/// Voices playing at the last render: samplers, submixers, mastering (a mixer voice renders only
+/// after a PLAY, as in the library; without one its sources are not heard).
+static PLAYING: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The status line: grains, the mean and longest time a grain took, voices playing.
 pub fn status() -> String {
@@ -92,11 +94,14 @@ pub fn status() -> String {
         return String::new();
     }
     format!(
-        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; {} voice(s) playing at the last\n",
+        "    ngs2: {} grain(s) rendered, {:.3} ms each on average, {:.3} ms the longest; playing at the last: {} sampler, {} submixer, {} mastering voice(s); {} block read(s) not mapped\n",
         n,
         GRAIN_NS.load(Ordering::Relaxed) as f64 / n as f64 / 1e6,
         GRAIN_MAX_NS.load(Ordering::Relaxed) as f64 / 1e6,
-        PLAYING.load(Ordering::Relaxed)
+        PLAYING[0].load(Ordering::Relaxed),
+        PLAYING[1].load(Ordering::Relaxed),
+        PLAYING[2].load(Ordering::Relaxed),
+        super::ngs2_mix::UNREADABLE.load(Ordering::Relaxed)
     )
 }
 
@@ -118,8 +123,32 @@ impl Mix {
     }
 }
 
-/// Applies one VoiceControl param to its voice; false where the id is not known.
+/// The bytes a param of `id` needs, header included (its fields are read at fixed offsets);
+/// None for an id not handled here.
+fn param_size(id: u32) -> Option<u32> {
+    Some(match id {
+        0x0000_0001 | 0x0000_0005 => 24,
+        0x0000_0002 | 0x0000_0003 | 0x0000_0004 | 0x2000_0000 | 0x3000_0000 => 16,
+        0x0000_0006 | 0x1000_0005 | 0x3000_0005 => 12,
+        0x1000_0000 => 24,
+        0x1000_0001 => 32,
+        _ => return None,
+    })
+}
+
+/// Whether the guest range can be read now, from the memory map's per-thread cache when the
+/// mappings have not changed (the audio thread checks each block it reads, every grain).
+fn guest_readable(a: usize, len: usize) -> bool {
+    let (a, len) = (a as u64, len as u64);
+    a >= 0x10000 && a.checked_add(len).is_some() && crate::mem::readable_span(a).is_some_and(|(lo, hi)| lo <= a && a + len <= hi)
+}
+
+/// Applies one VoiceControl param to its voice; false where the id is not known or the param
+/// is smaller than its fields.
 unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
+    if param_size(id).is_none_or(|need| size < need) {
+        return false;
+    }
     let u = |k: usize| (p.add(8 + 4 * k) as *const u32).read_unaligned();
     let q = |k: usize| (p.add(8 + 8 * k) as *const u64).read_unaligned();
     let ports = super::ngs2_mix::PORTS as u32;
@@ -127,10 +156,10 @@ unsafe fn apply_param(v: &mut Voice, id: u32, p: *const u8, size: u32) -> bool {
         0x0000_0001 => {
             let (m, n, levels) = (u(0) as usize, u(1) as usize, q(1) as *const f32);
             if m < v.matrices.len() && !levels.is_null() {
-                v.matrices[m] = std::slice::from_raw_parts(levels, n.min(64)).to_vec();
+                v.matrices[m] = std::slice::from_raw_parts(levels, n.min(64)).iter().map(|&x| finite(x)).collect();
             }
         }
-        0x0000_0002 if u(0) < ports => v.ports[u(0) as usize].volume = f32::from_bits(u(1)),
+        0x0000_0002 if u(0) < ports => v.ports[u(0) as usize].volume = finite(f32::from_bits(u(1))),
         0x0000_0003 if u(0) < ports => v.ports[u(0) as usize].matrix = u(1) as i32,
         0x0000_0004 => {}
         0x0000_0005 if u(0) < ports => {
@@ -327,7 +356,9 @@ sysv! {
             let w = option.add(8 + 64 + 32 + 4) as *const u32;
             (w.add(1).read_unaligned().clamp(64, 1024) as usize, w.add(2).read_unaligned().clamp(8_000, 192_000))
         };
-        MIX.lock().systems.insert(*out, (Mixer::new(rate), grain));
+        let mut mx = Mixer::new(rate);
+        mx.readable = guest_readable;
+        MIX.lock().systems.insert(*out, (mx, grain));
         if tracing() { trace("SystemCreate option", 0, option, if option.is_null() { 0 } else { SYSTEM_OPTION_BYTES }, format_args!("allocator {allocator:p}, handle {:#x}", *out)); }
         0
     }
@@ -415,8 +446,8 @@ sysv! {
             let (value, index) = ((c.add(8) as *const u64).read_unaligned(), (id >> 24) as usize);
             match id & 0xff_ffff {
                 2 => { if !v.event(value as u32) { unknown("event", value as u32, 16); } }
-                5 if index < v.matrices.len() && value != 0 => v.matrices[index] = std::slice::from_raw_parts(value as *const f32, count.min(64)).to_vec(),
-                6 if index < v.ports.len() => v.ports[index].volume = f32::from_bits(value as u32),
+                5 if index < v.matrices.len() && value != 0 => v.matrices[index] = std::slice::from_raw_parts(value as *const f32, count.min(64)).iter().map(|&x| finite(x)).collect(),
+                6 if index < v.ports.len() => v.ports[index].volume = finite(f32::from_bits(value as u32)),
                 7 if index < v.ports.len() => v.ports[index].matrix = value as u32 as i32,
                 _ => unknown("command", id, 16),
             }
@@ -501,6 +532,20 @@ sysv! {
         if !out.is_null() { *out = 0x4E47_0000_0001 + kind as u64; }
         0
     }
+    /// A system's grain in samples from now on (64..1024 here).
+    fn sceNgs2SystemSetGrainSamples(system: u64, samples: u32) -> i32 {
+        match MIX.lock().systems.get_mut(&system) {
+            Some((_, g)) => { *g = samples.clamp(64, 1024) as usize; 0 }
+            None => ERR_INVALID_SYSTEM_HANDLE,
+        }
+    }
+    /// A system's output rate from now on.
+    fn sceNgs2SystemSetSampleRate(system: u64, rate: u32) -> i32 {
+        match MIX.lock().systems.get_mut(&system) {
+            Some((m, _)) => { m.rate = rate.clamp(8_000, 192_000); 0 }
+            None => ERR_INVALID_SYSTEM_HANDLE,
+        }
+    }
     /// Renders one grain: `infos` are {buffer, size in bytes, waveform type, channels}.
     fn sceNgs2SystemRender(system: u64, infos: *const u64, num: u32) -> i32 {
         if !OBJECTS.lock().is_system(system) { return ERR_INVALID_SYSTEM_HANDLE; }
@@ -515,7 +560,9 @@ sysv! {
         let Some((mx, grain)) = m.systems.get_mut(&system) else { return ERR_INVALID_SYSTEM_HANDLE };
         let grain = *grain;
         mx.render(grain, &buffers);
-        PLAYING.store(mx.voices.values().filter(|v| v.play == Play::Playing).count() as u64, Ordering::Relaxed);
+        for (k, kind) in [Kind::Sampler, Kind::Submixer, Kind::Mastering].into_iter().enumerate() {
+            PLAYING[k].store(mx.voices.values().filter(|v| v.kind == kind && v.play == Play::Playing).count() as u64, Ordering::Relaxed);
+        }
         drop(m);
         let ns = t.elapsed().as_nanos() as u64;
         GRAINS.fetch_add(1, Ordering::Relaxed);
@@ -565,6 +612,7 @@ pub fn register(r: &mut Registry) {
         sceNgs2RackDestroy, sceNgs2RackGetVoiceHandle, sceNgs2VoiceControl, sceNgs2VoiceRunCommands, sceNgs2VoiceGetState,
         sceNgs2VoiceGetPortInfo, sceNgs2CalcWaveformBlock, sceNgs2ReportRegisterHandler,
         sceNgs2VoiceGetStateFlags, sceNgs2SystemResetOption, sceNgs2PanInit, sceNgs2PanGetVolumeMatrix,
+        sceNgs2SystemSetGrainSamples, sceNgs2SystemSetSampleRate,
     ]);
 }
 
@@ -631,6 +679,8 @@ mod tests {
         let (mut sys, mut sr, mut mr, mut sv, mut mv) = (0u64, 0u64, 0u64, 0u64, 0u64);
         unsafe {
             assert_eq!(sceNgs2SystemCreateWithAllocator(std::ptr::null(), std::ptr::null(), &mut sys), 0);
+            // The test's samples are host memory, which the guest memory map does not know.
+            MIX.lock().systems.get_mut(&sys).unwrap().0.readable = |_, _| true;
             assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x1000, std::ptr::null(), std::ptr::null(), &mut sr), 0);
             assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x3000, std::ptr::null(), std::ptr::null(), &mut mr), 0);
             assert_eq!(sceNgs2RackGetVoiceHandle(sr, 0, &mut sv), 0);
@@ -670,6 +720,13 @@ mod tests {
             assert_eq!(flags, 0, "Empty once its block has played");
             assert_eq!(sceNgs2SystemDestroy(sys, std::ptr::null_mut()), 0);
         }
+    }
+
+    #[test]
+    fn guest_ranges_not_mapped_are_not_readable() {
+        assert!(!guest_readable(0x10, 4), "below 64 KiB");
+        assert!(!guest_readable(usize::MAX - 2, 8), "past the end of the address space");
+        assert!(!guest_readable(0x7f1_0000_0000, 4096), "nothing mapped there");
     }
 
     #[test]
