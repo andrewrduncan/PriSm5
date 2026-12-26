@@ -13225,6 +13225,17 @@ mod span_lookup_tests {
             assert_eq!([get(list), get(list + 128), get(last), get(last + 4)], [fill, word, word, 0xBEEF], "round {round}: guest memory");
             assert!((1..len / 4096).all(|k| get(list + 4096 * k) == fill), "round {round}: the fill in guest memory");
         }
+        // Ended when guest memory has it all already (a wait passed): no command, yet no open run goes on.
+        exec.begin();
+        assert!(exec.fill_in_place(list, len, 8).unwrap());
+        exec.note_write(list, len);
+        assert!(exec.gpu_cp_write(out + 0x200, &[8], None, false));
+        assert!(exec.fill_home.as_ref().is_some_and(|h| !h.stale));
+        let uses = exec.cmd_uses.get();
+        exec.fill_home_end();
+        assert!(exec.fill_home.is_none() && exec.cmd_uses.get() != uses, "an open run would go on with the ended home");
+        exec.submit_for("batch home test");
+        exec.wait_own();
         // A batch that ends with a store in the home; what the title writes after it is read by the next.
         super::super::tune::set("fill_homes", 1);
         exec.begin();
@@ -22513,7 +22524,7 @@ impl Exec {
         Ok(true)
     }
 
-    /// (`DS_PROFILE_GPU_STAMPS=seg` times fills apart as ever; nothing else keeps a home away.)
+    /// Whether a diagnosis or mode that follows guest memory's own stores is on: no home then.
     fn profile_skips_homes(&self) -> bool {
         super::census::on() || super::smalltrack::on() || super::resident::mirror_mode()
     }
@@ -22619,6 +22630,9 @@ impl Exec {
     /// before the next on the same queue).
     fn fill_home_gone(&mut self) {
         if let Some(h) = self.fill_home.take() {
+            // (An open run may have bound it. One copied back already ends without a command: none
+            // may join that run, it would read the home after the title wrote the range anew.)
+            self.cmd_uses.set(self.cmd_uses.get().wrapping_add(1));
             self.fill_home_spare = Some(h.buf);
         }
     }
