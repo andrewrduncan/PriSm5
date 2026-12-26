@@ -8055,7 +8055,7 @@ fn a_shifted_recipe_fits_no_plan_and_a_good_one_gives_the_sessions_key() {
     assert!(translate_code_for_spec(&code, h, shifted).is_err());
 }
 
-pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Spec) -> Result<Arc<Translated>, String> {
+pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, mut key_spec: Spec) -> Result<Arc<Translated>, String> {
     if hash_words(code) != code_hash {
         return Err("stored code does not match its hash".into());
     }
@@ -8072,6 +8072,10 @@ pub(crate) fn translate_code_for_spec(code: &[u32], code_hash: u64, key_spec: Sp
             p
         }
     };
+    // (The masks a draw will prepare, as `translate_for_spec`: the learned recipes and exact
+    // specs come here with their kept code, and without them the precompiler made the masks of
+    // the start that learned them, which the next start's draws no longer ask for.)
+    stored_holes(&mut key_spec, plan_key, &plan);
     let spec_hash = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key_spec.hash(&mut h);
@@ -8157,7 +8161,12 @@ fn stored_holes(spec: &mut Spec, plan_key: u64, plan: &Plan) {
     if add != 0 {
         spec.gpu_res |= add;
         spec.pt_linear = false;
-        super::holes::note_stored(plan_key, add);
+        // (Counted as from earlier starts only where the file gave them, not this start's bits
+        // the rebuild takes, `holes::with_kept`.)
+        let file = add & super::holes::from_file(plan_key);
+        if file != 0 {
+            super::holes::note_stored(plan_key, file);
+        }
     }
 }
 

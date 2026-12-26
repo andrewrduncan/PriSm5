@@ -228,6 +228,10 @@ pub fn set_store(path: std::path::PathBuf) {
         let _ = std::fs::create_dir_all(dir);
     }
     super::pipeuse::set_path(&path);
+    // (Compile times beside the learned specs: they outlive translator versions as these do.)
+    if let Some(dir) = path.parent() {
+        super::ctimes::open(dir);
+    }
     let _ = STORE.set(path);
 }
 
@@ -1481,6 +1485,11 @@ pub(crate) fn learned_work() -> (Vec<(u64, std::sync::Arc<Vec<u32>>, Vec<Spec>)>
     (compute, gfx)
 }
 
+/// Learned graphics recipe `i`'s vertex and pixel code hashes (pixel 0: none).
+pub(crate) fn recipe_codes(i: usize) -> (u64, u64) {
+    gfx_learned(|g| g.recipes.get(i).map_or((0, 0), |(_, r)| (r.vs, r.ps)))
+}
+
 /// Makes learned graphics recipe `i`'s pipeline into the store (the preparation's; as a
 /// session's start does, `run_gfx`): whether it was made or found.
 pub(crate) fn prepare_gfx(i: usize) -> bool {
@@ -1914,6 +1923,272 @@ pub(crate) fn keep_shape(key: u64, r: usize, shape: (ImageDim, NumClass)) {
     super::aside::later(move || {
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(line.as_bytes()));
     });
+}
+
+/// The background rebuild of the pairs a plan with grown hole bits is a stage of (`tune
+/// hole_rebuild`, workers 0-2). A start notes a buffer's hole when a draw first meets it, so a
+/// program's bits grow while the session runs, and the pairs it was a stage of before that keep
+/// the masks they were made with. The next start prepares every plan with all the bits from its
+/// first draw on (`holes::stored`), so those pairs were translations no start had made: NBA's
+/// second Windows start with the hole store (2026-12-26, start B) stood still for 28 and 73 s at
+/// the menu, 528 binaries not there, a vertex program's dozen pixel programs compiled one after
+/// another on the drawing thread. So when `holes::keep` adds a bit, every learned graphics recipe
+/// and exact compute spec of that program is made again here with the masks the next start will
+/// take (`holes::with_kept`), the longest compiles first (`ctimes`), and stored, so that the next
+/// start finds them stored. Background only: at most two threads at the lowest priority, paused
+/// while a drawn frame waits for a compile or the free memory is under 4 GiB, holding no lock a
+/// drawing thread takes during a translation or a compile; their compiles count apart from the
+/// shader progress box's (`pcache::quiet_thread`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Rebuild {
+    Gfx(usize),
+    Cs(u64),
+}
+
+/// Waiting rebuilds, the longest compiles first: (known ms, -sequence, job); those queued.
+#[derive(Default)]
+struct RebuildQueue {
+    heap: std::collections::BinaryHeap<(u32, std::cmp::Reverse<u64>, RebuildOrd)>,
+    queued: std::collections::HashSet<Rebuild>,
+    seq: u64,
+}
+
+/// `Rebuild` in the heap (its order only breaks no ties: the sequence before it does).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RebuildOrd(Rebuild);
+impl Ord for RebuildOrd {
+    fn cmp(&self, _: &Self) -> std::cmp::Ordering {
+        std::cmp::Ordering::Equal
+    }
+}
+impl PartialOrd for RebuildOrd {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl RebuildQueue {
+    /// Queues `jobs` (with their known compile ms) not waiting already.
+    fn push(&mut self, jobs: impl IntoIterator<Item = (Rebuild, u32)>) -> usize {
+        let mut n = 0;
+        for (j, ms) in jobs {
+            if self.queued.insert(j) {
+                self.seq += 1;
+                self.heap.push((ms, std::cmp::Reverse(self.seq), RebuildOrd(j)));
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The next job: no longer waiting, so a growth meanwhile queues it again.
+    fn pop(&mut self) -> Option<Rebuild> {
+        let (_, _, RebuildOrd(j)) = self.heap.pop()?;
+        self.queued.remove(&j);
+        Some(j)
+    }
+}
+
+static REBUILD: Mutex<Option<RebuildQueue>> = Mutex::new(None);
+static REBUILD_CV: Condvar = Condvar::new();
+/// [jobs queued, pipelines made from source, there already (stored or made), failed or left
+/// out, ns of the made ones, pauses].
+static REBUILT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// The rebuilds a grown program's code hashes ask for: its learned recipes (`by_hash`) and
+/// exact compute specs (`cs`: the codes with one), each with its known compile ms.
+fn rebuild_jobs(codes: &[u64], by_hash: &HashMap<u64, Vec<usize>>, recipe_ms: impl Fn(usize) -> u32, cs: &std::collections::HashSet<u64>, cs_ms: impl Fn(u64) -> u32) -> Vec<(Rebuild, u32)> {
+    let mut v = Vec::new();
+    for &c in codes {
+        for &i in by_hash.get(&c).into_iter().flatten() {
+            v.push((Rebuild::Gfx(i), recipe_ms(i)));
+        }
+        if cs.contains(&c) {
+            v.push((Rebuild::Cs(c), cs_ms(c)));
+        }
+    }
+    v
+}
+
+/// Starts the rebuild's threads once (`holes::open_store`): one taking the grown programs each
+/// second, two workers.
+pub fn hole_rebuild_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("hole-rebuild".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let codes = super::holes::take_grown();
+            if codes.is_empty() {
+                continue;
+            }
+            // (Each lock alone, none held while the other is taken.)
+            let (by_hash, vs_ps) = gfx_learned(|g| (g.by_hash.clone(), g.recipes.iter().map(|(_, r)| (r.vs, r.ps)).collect::<Vec<_>>()));
+            let cs: std::collections::HashSet<u64> = EXACT.lock().as_ref().map(|m| m.keys().map(|k| k.0).collect()).unwrap_or_default();
+            let jobs = rebuild_jobs(&codes, &by_hash, |i| vs_ps.get(i).map_or(0, |&(v, p)| super::ctimes::gfx_ms(v, p)), &cs, super::ctimes::compute_ms);
+            let n = REBUILD.lock().get_or_insert_with(Default::default).push(jobs);
+            if n > 0 {
+                REBUILT[0].fetch_add(n as u64, Ordering::Relaxed);
+                REBUILD_CV.notify_all();
+            }
+        });
+        for k in 0..2 {
+            let _ = crate::thread::spawn_host(
+                &format!("gpu-hole-rebuild{k}"),
+                8 << 20,
+                Box::new(move || {
+                    crate::log::set_thread_name(&format!("gpu-hole-rebuild{k}"));
+                    super::pcache::quiet_thread();
+                    lower();
+                    rebuild_worker(k);
+                }),
+            );
+        }
+    });
+}
+
+/// Free memory in bytes (None: unknown).
+fn free_memory() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullAvailPhys.min(m.ullAvailPageFile))
+    }
+    #[cfg(not(windows))]
+    {
+        let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+        t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb << 10)
+    }
+}
+
+/// Whether the rebuild waits: worker `k` beyond `tune hole_rebuild`, a frame waiting for a
+/// compile (`shaderprog::frame_waits_for_compile`, which leaves the rebuild's own out), or
+/// under 4 GiB free.
+fn rebuild_paused(k: u64) -> bool {
+    k >= super::tune::hole_rebuild() || crate::shaderprog::frame_waits_for_compile() || free_memory().is_some_and(|b| b < 4 << 30)
+}
+
+fn rebuild_worker(k: u64) {
+    loop {
+        let job = {
+            let mut q = REBUILD.lock();
+            loop {
+                if let Some(j) = q.get_or_insert_with(Default::default).pop() {
+                    break j;
+                }
+                REBUILD_CV.wait(&mut q);
+            }
+        };
+        let mut paused = false;
+        while !crate::gpu::hal::ready() || rebuild_paused(k) {
+            if !paused {
+                paused = true;
+                REBUILT[5].fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let t = std::time::Instant::now();
+        let r = super::holes::with_kept(|| match job {
+            Rebuild::Gfx(i) => rebuild_gfx(i),
+            Rebuild::Cs(h) => rebuild_cs(h),
+        });
+        let slot = match r {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 3,
+        };
+        REBUILT[slot].fetch_add(1, Ordering::Relaxed);
+        if slot == 1 {
+            REBUILT[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        lower();
+    }
+}
+
+/// Learned recipe `i` made again with this start's masks (as `run_gfx` makes it for the store
+/// alone): Some(true) compiled, Some(false) there already, None not made.
+fn rebuild_gfx(i: usize) -> Option<bool> {
+    let r = gfx_learned(|g| g.recipes.get(i).map(|e| e.1.clone()))?;
+    let (vs_addr, ps_addr) = {
+        let m = HASH_ADDR.lock();
+        let m = m.as_ref();
+        (m.and_then(|m| m.get(&r.vs).copied()).unwrap_or(0), m.and_then(|m| m.get(&r.ps).copied()).unwrap_or(0))
+    };
+    let stage = |h: u64, addr: u64, spec: Spec| -> Option<std::sync::Arc<super::shaders::Translated>> {
+        match code_of(h) {
+            Some(code) => super::shaders::translate_code_for_spec(&code, h, spec).ok(),
+            None if addr != 0 => super::shaders::translate_for_spec(addr, spec).ok(),
+            None => None,
+        }
+    };
+    if crate::gpu::hal::caps().mesh_shader && ambiguous_mesh_recipe(r.state.topology_class, || code_of(r.vs).is_some_and(|c| rdna::decode_program(&c).is_ok_and(|i| rdna::translate::mesh::makes_primitives(&i)))) {
+        return None;
+    }
+    let (vs_spec, ps_spec) = gfx_specs(&r, vs_addr, ps_addr)?;
+    super::trcache::wait_backlog(32);
+    let vs_tr = stage(r.vs, vs_addr, vs_spec)?;
+    let ps_tr = match ps_spec {
+        Some(s) => Some((stage(r.ps, ps_addr, s)?, ps_addr)),
+        None => None,
+    };
+    let alive = std::cell::Cell::new(false);
+    let made = super::exec::precompile_gfx_translations((&vs_tr, vs_addr), ps_tr.as_ref().map(|(t, a)| (&**t, *a)), &r.state, false, &alive);
+    if !alive.get() {
+        super::shaders::release_unused(vs_tr);
+        if let Some((t, _)) = ps_tr {
+            super::shaders::release_unused(t);
+        }
+    }
+    made
+}
+
+/// The exact compute specs of the program `h` made again with this start's masks: Some(true)
+/// one compiled at least, Some(false) all there already, None none made.
+fn rebuild_cs(h: u64) -> Option<bool> {
+    let code = code_of(h)?;
+    let specs: Vec<Spec> = EXACT.lock().as_ref().map(|m| m.iter().filter(|((eh, _), _)| *eh == h).map(|(_, s)| s.clone()).collect()).unwrap_or_default();
+    let mut made = None;
+    for spec in specs {
+        super::trcache::wait_backlog(32);
+        if let Some(m) = super::shaders::translate_code_for_spec(&code, h, spec).ok().and_then(|tr| super::exec::precompile_or_warm_release(tr, 0, false)) {
+            made = Some(made.unwrap_or(false) | m);
+        }
+    }
+    made
+}
+
+/// Status line part ("" while nothing grew).
+pub fn hole_rebuild_line() -> String {
+    let [q, made, there, failed, ns, pauses] = std::array::from_fn(|k| REBUILT[k].load(Ordering::Relaxed));
+    let grown = super::holes::GROWTHS.load(Ordering::Relaxed);
+    if grown == 0 && q == 0 {
+        return String::new();
+    }
+    let open = REBUILD.lock().as_ref().map_or(0, |r| r.heap.len());
+    format!(
+        "    pairs rebuilt for hole bits grown this start (`tune hole_rebuild` {}): {grown} growths, {q} jobs queued; rebuilt {} ({made} compiled from source in {:.1} s, {there} there already), {failed} not made, {open} still open; {pauses} pauses for other compiles or memory\n",
+        super::tune::hole_rebuild(),
+        made + there,
+        ns as f64 / 1e9
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_grown_program_rebuilds_its_pairs_and_compute_specs_the_longest_first() {
+    let by_hash = HashMap::from([(0xa, vec![0, 2]), (0xb, vec![1, 2]), (0xc, vec![3])]);
+    let cs = std::collections::HashSet::from([0xa, 0xd]);
+    let ms = [300u32, 0, 9000, 50];
+    // (Only the grown code's recipes and specs: 0xc and 0xd grew nothing.)
+    let jobs = rebuild_jobs(&[0xa, 0xb], &by_hash, |i| ms[i], &cs, |_| 1200);
+    assert_eq!(jobs, vec![(Rebuild::Gfx(0), 300), (Rebuild::Gfx(2), 9000), (Rebuild::Cs(0xa), 1200), (Rebuild::Gfx(1), 0), (Rebuild::Gfx(2), 9000)]);
+    let mut q = RebuildQueue::default();
+    assert_eq!(q.push(jobs), 4, "a pair of two grown programs once");
+    let order: Vec<Rebuild> = std::iter::from_fn(|| q.pop()).collect();
+    assert_eq!(order, vec![Rebuild::Gfx(2), Rebuild::Cs(0xa), Rebuild::Gfx(0), Rebuild::Gfx(1)], "the longest known first, unknown ones in the order they came");
+    // A job taken is queued again by a later growth (made with the bits of then); one waiting is not.
+    assert_eq!(q.push([(Rebuild::Gfx(2), 9000), (Rebuild::Gfx(2), 9000)]), 1);
 }
 
 #[cfg(test)]

@@ -6763,6 +6763,9 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
         crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words, key {key:#x}, program {:#x}) took {ms} ms", addr, tr.spirv_len(), tr.program_hash);
+        if let Ok(h) = super::shaders::program_hash(addr) {
+            super::ctimes::note_compute(h, ms);
+        }
     }
     if let Some(first) = temporary.get() {
         let ticket = fastpipe::made();
@@ -26653,7 +26656,7 @@ impl Exec {
             static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(HashSet::new).insert(b.key.base) {
                 crate::info!(
-                    "images: {:#x} {}x{} {:?}: mips {:?} of blocks copied in from its GPU-written {}x{} view{}",
+                    "images: {:#x} {}x{} {:?}: mips {:?} of blocks copied in from its GPU-written {}x{} view{} ({})",
                     b.key.base,
                     b.key.width,
                     b.key.height,
@@ -26661,7 +26664,8 @@ impl Exec {
                     b.mips,
                     b.width,
                     b.height,
-                    b.tail.as_ref().map_or(String::new(), |(_, r)| format!(", mips {}..{} from its tail block's view", r.first().map_or(0, |x| x.0), r.last().map_or(0, |x| x.0)))
+                    b.tail.as_ref().map_or(String::new(), |(_, r)| format!(", mips {}..{} from its tail block's view", r.first().map_or(0, |x| x.0), r.last().map_or(0, |x| x.0))),
+                    b.note
                 );
             }
         }
@@ -30938,7 +30942,7 @@ impl Exec {
                                     super::holes::note(p.addr, p.code_hash, i, found.tr.out.guest_reads);
                                     // (And for the next starts, by plan: no address, `holes::keep`.)
                                     let ts = &found.tr.spec;
-                                    super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, i);
+                                    super::holes::keep(found.tr.program_hash ^ (ts.user_sgprs as u64) << 48 ^ (ts.user_base as u64) << 56, p.code_hash, i);
                                 }
                                 if end > base {
                                     size = end - base;

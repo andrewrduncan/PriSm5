@@ -588,7 +588,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
     }
     super::fixedva::init();
     let t_all = Instant::now();
-    let (progs, recipes, total_words) = work_list(src, threads);
+    let (progs, recipes, total_words, order) = work_list(src, threads);
     let all = progs.len() + recipes.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -611,6 +611,7 @@ pub fn precompile_all(src: &dsconfig::zar::Source, threads: usize, progress: Opt
                 if i >= all {
                     break;
                 }
+                let i = order[i];
                 let (ns, words, ok) = work_item(&progs, &recipes, i);
                 compile_ns.fetch_add(ns, Relaxed);
                 code_done.fetch_add(words, Relaxed);
@@ -922,12 +923,12 @@ pub fn background(src: dsconfig::zar::Source, threads: usize) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let t0 = Instant::now();
-        let (progs, recipes, total_words) = work_list(&src, threads);
+        let (progs, recipes, total_words, order) = work_list(&src, threads);
         let all = progs.len() + recipes.len();
         BACKGROUND[0].store(all as u64, Relaxed);
         BACKGROUND[3].store(total_words as u64, Relaxed);
         crate::info!("background preparation: {all} items on {threads} threads of the lowest priority (listed in {:.1} s)", t0.elapsed().as_secs_f64());
-        let list = std::sync::Arc::new((progs, recipes, std::sync::atomic::AtomicUsize::new(0)));
+        let list = std::sync::Arc::new((progs, recipes, std::sync::atomic::AtomicUsize::new(0), order));
         let _ = LIST.set((list.clone(), t0));
         for _ in 0..threads.max(1) {
             spawn_list_worker(list.clone(), t0);
@@ -945,7 +946,7 @@ pub fn background(src: dsconfig::zar::Source, threads: usize) {
 
 /// The background list (items, recipes, the next item in order) and when it began, for workers
 /// added later (`tail_mode`).
-type List = (Vec<Prog>, Vec<(usize, usize)>, std::sync::atomic::AtomicUsize);
+type List = (Vec<Prog>, Vec<(usize, usize)>, std::sync::atomic::AtomicUsize, Vec<usize>);
 static LIST: std::sync::OnceLock<(std::sync::Arc<List>, Instant)> = std::sync::OnceLock::new();
 static LIST_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The list's rest after the self-play's levels (`tail_mode`), or the new game's whole list
@@ -972,7 +973,7 @@ fn spawn_list_worker(list: std::sync::Arc<List>, t0: Instant) {
     let name = format!("gpu-prep{n}");
     let _ = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20).spawn(move || {
         crate::log::set_thread_name(&name);
-        let (progs, recipes, next) = (&list.0, &list.1, &list.2);
+        let (progs, recipes, next, order) = (&list.0, &list.1, &list.2, &list.3);
         let all = progs.len() + recipes.len();
         loop {
             if BACKGROUND_STOP.load(Relaxed) {
@@ -984,7 +985,7 @@ fn spawn_list_worker(list: std::sync::Arc<List>, t0: Instant) {
             }
             // (In the tail at normal priority: the game waits for the list.)
             set_priority(TAIL.load(Relaxed));
-            let (_, words, ok) = work_item(progs, recipes, i);
+            let (_, words, ok) = work_item(progs, recipes, order[i]);
             if !ok {
                 BACKGROUND[2].fetch_add(1, Relaxed);
             }
@@ -1038,7 +1039,7 @@ pub fn background_stop() {
 
 /// The precompile's work list: every compute program's variants (guessed, and the engine's image
 /// variants), then the player's own learned specs and graphics recipes; with the code words.
-fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(usize, usize)>, usize) {
+fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(usize, usize)>, usize, Vec<usize>) {
     // Each program's variants as its dispatches prepare them: with LOD statistics in rotation
     // (`shaders::cs_lod_rotation`) a dispatch is prepared without them first (every first use),
     // and a measuring one (one in `tune lod_cs`, binding counted textures: programs that sample
@@ -1160,7 +1161,18 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
         variants[1],
         recipes.len()
     );
-    (progs, recipes, total_words)
+    // (The order: what took longest in earlier sessions first, graphics pairs among compute
+    // (`ctimes`), the rest as listed; 'took' times kept by code hash, so an update keeps them.)
+    let times: Vec<u32> = progs.iter().map(|p| super::ctimes::compute_ms(p.0)).chain(recipes.iter().map(|r| {
+        let (vs, ps) = super::precompile::recipe_codes(r.0);
+        super::ctimes::gfx_ms(vs, ps)
+    })).collect();
+    let order = super::ctimes::order(&times);
+    let known = times.iter().filter(|&&t| t > 0).count();
+    if known > 0 {
+        crate::info!("precompile all: {known} of {} items have a time from earlier sessions: made first, the longest first ({} s in all, the longest {} ms)", times.len(), times.iter().map(|&t| t as u64).sum::<u64>() / 1000, times.iter().max().unwrap_or(&0));
+    }
+    (progs, recipes, total_words, order)
 }
 
 /// Whether `spec` fixes a buffer's format the run-time variant reads at run time
