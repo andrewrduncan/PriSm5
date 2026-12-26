@@ -150,13 +150,19 @@ thread_local! {
 
 /// `mapped_len` from the guest's mapping table, for the CP-write wait of a GPU-resolved buffer's
 /// draw-time snapshot; kept per thread while the mappings (`generation`) stand.
+/// `mapped_extent`'s calls and misses (the mapping table read under its lock), since boot (the
+/// frame replay's round line).
+pub static MAPPED_EXTENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub fn mapped_extent(base: u64, size: u64, generation: (u64, u64)) -> u64 {
+    MAPPED_EXTENT[0].fetch_add(1, Ordering::Relaxed);
     if let Some(v) = EXTENT.with(|c| {
         let c = c.borrow();
         if c.0 == generation { c.1.get(&(base, size)).copied() } else { None }
     }) {
         return v;
     }
+    MAPPED_EXTENT[1].fetch_add(1, Ordering::Relaxed);
     use crate::mem::VmaKind;
     let st = crate::mem::mapping_read();
     let usable = |v: &crate::mem::Vma| (v.start, v.end(), v.kind != VmaKind::Reserved && v.prot != 0);
