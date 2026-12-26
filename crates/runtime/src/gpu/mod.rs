@@ -344,7 +344,7 @@ pub mod tune {
         Tunable { name: "reserved_288", env: "DS_RESERVED_288", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
-        Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
