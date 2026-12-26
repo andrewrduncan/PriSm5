@@ -1141,6 +1141,8 @@ struct Past {
 struct PastWait {
     control: u32,
     a: u64,
+    /// The queue that wrote the label last when it was gone past (`PAST_STOP_BY_QUEUE`).
+    queue: String,
     wide: bool,
     reference: u64,
     mask: u64,
@@ -1201,6 +1203,43 @@ static PAST_WAIT_DROPS: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_l
 /// The graphics CP's waits on labels queue 0x50 wrote last that did not pass at once and were
 /// not gone past, by the first condition of `past_wait_ok` that failed (`past_wait_not`).
 static PAST_WAIT_NOT: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+/// The graphics CP's waits on labels that did not pass at once, by the queue that wrote the label
+/// last: gone past, or the first reason not to (`past_wait_not`); and the first stop of each
+/// stretch, by its label's writer (`past_wait_settle`). Keys 'queue: what' (`queue_key`).
+static PAST_BY_QUEUE: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+static PAST_STOP_BY_QUEUE: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// 'queue: what' as a key that lives on (queues and reasons are few: each pair is made once).
+fn queue_key(queue: &str, what: &str) -> &'static str {
+    static KEYS: parking_lot::Mutex<Option<HashMap<(String, String), &'static str>>> = parking_lot::Mutex::new(None);
+    let mut g = KEYS.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(k) = m.get(&(queue.to_string(), what.to_string())) {
+        return k;
+    }
+    let k: &'static str = Box::leak(format!("{queue}: {what}").into_boxed_str());
+    m.insert((queue.to_string(), what.to_string()), k);
+    k
+}
+
+/// Whether the graphics CP may record past a wait on a label `queue` wrote last: queue 0x50's
+/// always (since 2026-10-27), any compute queue's with `any` (`tune past_any`). A label the
+/// graphics queue or the CPU wrote is never gone past: nothing else writes it meanwhile, so the
+/// wait is for our own work alone.
+///
+/// What the recorded-ahead part reads is the same in either case: the CPU reads it makes
+/// (indirect arguments, V#s and the tables behind them, COPY_DATA sources, labels it polls)
+/// are journalled, and a CP write another queue records meanwhile over one of them drops the
+/// stretch at its settle (`exec::journal_end`, 'read what other queues wrote'), the labels it
+/// passed on memory are checked again there (`held_polls`), and its batches go to the GPU only
+/// after the label's writer (`exec::commit_after`), so the GPU reads see the waited-for work. A
+/// writer that only relays the graphics queue's own end (NBA's 0x30) writes nothing else
+/// meanwhile; what the graphics queue's own earlier batches write is waited for as at any
+/// read of unfinished work (they were submitted at the stretch's start, `past_wait_start`).
+fn writer_gone_past(queue: &str, any: bool) -> bool {
+    queue == "gpu-acb0x50" || (any && queue.starts_with("gpu-acb"))
+}
+
 /// Held runs' chunks collected after their stretch settled and dropped, by reason (`Cp::unheld_collect`).
 static HELD_DROPS: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
 
@@ -1221,6 +1260,8 @@ pub fn past_wait_reset() {
     PAST_WAIT_STOPS.lock().clear();
     PAST_WAIT_DROPS.lock().clear();
     PAST_WAIT_NOT.lock().clear();
+    PAST_BY_QUEUE.lock().clear();
+    PAST_STOP_BY_QUEUE.lock().clear();
     HELD_DROPS.lock().clear();
     for c in HELD_RUNS.iter().chain(super::exec::HELD_RUN_STOPS.iter()).chain(super::exec::PAST_REPAIRS.iter()) {
         c.store(0, Ordering::Relaxed);
@@ -1380,14 +1421,22 @@ pub fn past_wait_window_clause(flips: u64) -> String {
 /// One status line ("" before any stretch past a label wait).
 pub fn past_wait_status() -> String {
     let p = |i: usize| PAST_WAITS[i].load(Ordering::Relaxed);
-    if p(0) == 0 {
-        return String::new();
-    }
     let list = |l: &parking_lot::Mutex<Vec<(&'static str, u64)>>| {
         let mut v = l.lock().clone();
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v.iter().map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
     };
+    let by_queue = {
+        let w = list(&PAST_BY_QUEUE);
+        if w.is_empty() {
+            String::new()
+        } else {
+            format!("    the graphics CP's label waits that did not pass at once, by the label's writer (gone past / why not): {w}; first stop of a stretch by its label's writer: {}\n", list(&PAST_STOP_BY_QUEUE))
+        }
+    };
+    if p(0) == 0 {
+        return by_queue;
+    }
     let n = p(0).max(1) as f64;
     format!(
         "    recording past label waits: {} stretches, {} committed, {} dropped ({}; {} waits not gone past after drops), {} commands recorded past the waits ({:.1} each), {:.0} us from a wait to its settling; settled once promised {}, at a stop {} ({}; {:.0} us waited for the label there on average); checked again at their label for a later epoch {} ({} ranges, {} stale, {:.0} us each); hot pages of small bindings uploaded as they are when the stretch runs: {} runs, {} pages\n",
@@ -1414,7 +1463,7 @@ pub fn past_wait_status() -> String {
         if l.is_empty() {
             String::new()
         } else {
-            format!("    the graphics CP's waits on queue 0x50's labels not gone past, by why: {l}
+            format!("    the graphics CP's waits on labels of the queues gone past (0x50; any compute queue with past_any) not gone past, by why: {l}
 ")
         }
     } + &{
@@ -1442,6 +1491,7 @@ pub fn past_wait_status() -> String {
         let n = super::exec::COMMITS_AFTER.load(Ordering::Relaxed);
         if n == 0 { String::new() } else { format!("    committed stretches whose first batch waits for their label's writer: {n}\n") }
     } + &held_runs_line()
+        + &by_queue
 }
 
 /// The held runs' clause of the status ("" without any).
@@ -6074,9 +6124,8 @@ impl Cp {
 
     /// Whether a wait on `a` that does not pass at once is gone past: the
     /// graphics command processor at command-buffer depth 1 with nothing
-    /// held, the label last written by queue 0x50 (since 2026-10-27; any
-    /// compute queue's, or none, were the switch `past_waits` removed on
-    /// 2026-11-01).
+    /// held, the label last written by a queue `writer_gone_past` takes
+    /// (queue 0x50 since 2026-10-27; any compute queue with `tune past_any`).
     fn past_wait_ok(&self, a: u64) -> bool {
         self.main_gfx
            
@@ -6088,17 +6137,23 @@ impl Cp {
             && self.depth == 1
             && self.exec.is_some()
             && !super::capture::capturing()
-            && last_write(a).is_some_and(|(q, _, _)| q == "gpu-acb0x50")
+            && last_write(a).is_some_and(|(q, _, _)| writer_gone_past(&q, super::tune::past_any()))
             && past_backoff_pass(a)
     }
 
-    /// Why a wait on a label queue 0x50 wrote last is not gone past (`past_wait_ok`'s first
-    /// condition that fails; None: not the graphics CP's, or not 0x50's label).
-    fn past_wait_not(&self, a: u64) -> Option<&'static str> {
-        if !self.main_gfx || !last_write(a).is_some_and(|(q, _, _)| q == "gpu-acb0x50") {
+    /// Why a wait on label `a` is not gone past, with the queue that wrote the label last
+    /// (`past_wait_ok`'s first condition that fails; None: not the graphics CP's, or a label
+    /// nobody wrote yet).
+    fn past_wait_not(&self, a: u64) -> Option<(String, &'static str)> {
+        if !self.main_gfx {
             return None;
         }
-        Some(if self.settling {
+        let (q, _, _) = last_write(a)?;
+        let why = if !q.starts_with("gpu-acb") {
+            "not a compute queue's label"
+        } else if !writer_gone_past(&q, super::tune::past_any()) {
+            "a compute queue other than 0x50 (past_any 0)"
+        } else if self.settling {
             "settling a stretch"
         } else if self.past.is_some() {
             "recording past a run"
@@ -6114,7 +6169,8 @@ impl Cp {
             "no executor or capturing"
         } else {
             "backoff after drops"
-        })
+        };
+        Some((q, why))
     }
 
     /// Goes past a label wait (`past_wait_ok`): this command processor's
@@ -6127,6 +6183,7 @@ impl Cp {
         self.past_wait = Some(Box::new(PastWait {
             control,
             a,
+            queue: last_write(a).map_or_else(String::new, |w| w.0),
             wide,
             reference,
             mask,
@@ -6208,6 +6265,7 @@ impl Cp {
         let writes = super::exec::journal_end();
         PAST_WAITS[3].fetch_add(commands, Ordering::Relaxed);
         PAST_WAITS[4].fetch_add(w.began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        note_why(&PAST_STOP_BY_QUEUE, queue_key(&w.queue, if promised_first { "promised" } else { why }));
         if promised_first {
             PAST_WAITS[5].fetch_add(1, Ordering::Relaxed);
         } else {
@@ -10448,11 +10506,20 @@ impl Cp {
         }
         // Recording goes on past it, held (`Cp::past_wait_ok`).
         if self.past_wait_ok(a) {
+            if self.main_gfx {
+                if let Some((q, _, _)) = last_write(a) {
+                    note_why(&PAST_BY_QUEUE, queue_key(&q, "gone past"));
+                }
+            }
             self.last_wait_kind = b'G';
             return self.past_wait_start(control, a, wide, reference, mask, at);
         }
-        if let Some(why) = self.past_wait_not(a) {
-            note_why(&PAST_WAIT_NOT, why);
+        if let Some((q, why)) = self.past_wait_not(a) {
+            // (The list of before, for the queues gone past: the same figures for queue 0x50.)
+            if writer_gone_past(&q, super::tune::past_any()) {
+                note_why(&PAST_WAIT_NOT, why);
+            }
+            note_why(&PAST_BY_QUEUE, queue_key(&q, why));
         }
         label_event(&self.name, b'S', a, v0, reference, at);
         super::labelhold::blocked(&self.name, at, a);
@@ -11208,6 +11275,37 @@ mod tests {
         assert_eq!(dma_copy(0x1000, 0x2000, 0x1002, false, true), DmaCopy::Cpu);
     }
 
+
+    /// A relay graphics -> compute queue -> graphics (NBA's frame end: queue 0x30 waits for the
+    /// graphics queue's label, then writes the one the graphics CP waits for): the graphics CP
+    /// goes past it only with `past_any`; queue 0x50's labels as before in both; a label the
+    /// graphics queue wrote itself never. Each wait counted by its label's writer.
+    #[test]
+    fn a_relayed_label_is_gone_past_only_with_past_any() {
+        let (own, relayed, x50) = (0x3a00_0000u64, 0x3a00_0040u64, 0x3a00_0080u64);
+        note_write("gpu-gfx", own, 1, 0x100);
+        note_write("gpu-acb0x30", relayed, 1, 0x200);
+        note_write("gpu-acb0x50", x50, 1, 0x300);
+        let q = |a: u64| last_write(a).unwrap().0;
+        assert!(!writer_gone_past(&q(own), false) && !writer_gone_past(&q(own), true));
+        assert!(!writer_gone_past(&q(relayed), false) && writer_gone_past(&q(relayed), true));
+        assert!(writer_gone_past(&q(x50), false) && writer_gone_past(&q(x50), true));
+        assert!(!writer_gone_past("gpu-gfx-par3", true) && !writer_gone_past("cpu", true));
+        // Why not, by writer (no executor in a test: the first condition past the writer's).
+        let gfx = Cp::new("gpu-gfx", false);
+        assert_eq!(gfx.past_wait_not(own), Some(("gpu-gfx".to_string(), "not a compute queue's label")));
+        let relayed_why = gfx.past_wait_not(relayed).unwrap();
+        assert_eq!(relayed_why.0, "gpu-acb0x30");
+        assert_eq!(relayed_why.1, if super::super::tune::past_any() { "no executor or capturing" } else { "a compute queue other than 0x50 (past_any 0)" });
+        assert_eq!(gfx.past_wait_not(x50).unwrap().1, "no executor or capturing");
+        assert!(!gfx.past_wait_ok(relayed) && !gfx.past_wait_ok(x50));
+        // Only the graphics queue's CP: a compute queue's waits are never gone past.
+        assert_eq!(Cp::new("gpu-acb0x20", true).past_wait_not(relayed), None);
+        // Counted under the writer, one key per pair.
+        note_why(&PAST_BY_QUEUE, queue_key("gpu-acb0x30", relayed_why.1));
+        assert!(std::ptr::eq(queue_key("gpu-acb0x30", relayed_why.1), queue_key("gpu-acb0x30", relayed_why.1)));
+        assert!(past_wait_status().contains(&format!("gpu-acb0x30: {}", relayed_why.1)));
+    }
 
     #[test]
     fn early_submit_only_for_a_releasing_value() {
