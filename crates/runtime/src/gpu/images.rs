@@ -741,6 +741,22 @@ pub fn uniform_word(words: &[u32]) -> Option<u32> {
 
 #[cfg(test)]
 mod comeback_tests {
+    /// With the switch, a marked texture (came back within 30 s) goes after every unmarked one,
+    /// however long unused; the unmarked keep their order by last use, and so do the marked among
+    /// themselves. Without it, last use alone decides. Pressure for one texture takes the unmarked.
+    #[test]
+    fn textures_that_came_back_are_evicted_last_only_with_the_switch() {
+        let c = || vec![(5u64, 'a', true), (9, 'b', false), (1, 'c', true), (7, 'd', false)];
+        let mut on = c();
+        super::eviction_order(&mut on, true);
+        assert_eq!(on.iter().map(|x| x.1).collect::<String>(), "dbca");
+        let mut off = c();
+        super::eviction_order(&mut off, false);
+        assert_eq!(off.iter().map(|x| x.1).collect::<String>(), "cadb");
+        // (Room for one: the least recently used unmarked one, not the older marked ones.)
+        assert_eq!(on[0], (7, 'd', false));
+    }
+
     /// Textures back within 10 s are named by kind, the most bytes first, at most 10.
     #[test]
     fn comebacks_are_listed_by_kind_the_most_bytes_first() {
@@ -4538,6 +4554,23 @@ fn shared_of(images: impl Iterator<Item = (u64, u64, bool)>) -> [u64; 5] {
     t
 }
 
+/// A texture made again within this many seconds of its eviction is marked (`Images::came_back`).
+const COMEBACK_SECS: u64 = 30;
+/// A mark lasts this long from its texture's last comeback (`tune evict_comeback`).
+const COMEBACK_MARK_SECS: u64 = 120;
+/// Marked textures `evict` let go anyway (nothing unmarked was left to go): [count, bytes].
+static COMEBACK_EVICTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `evict`'s order: least recently used first, the marked (came back within `COMEBACK_SECS`) after
+/// all the others when `marks` (`tune evict_comeback`). Candidates are (last use, key, marked).
+fn eviction_order<K>(cands: &mut [(u64, K, bool)], marks: bool) {
+    if marks {
+        cands.sort_unstable_by_key(|c| (c.2, c.0));
+    } else {
+        cands.sort_unstable_by_key(|c| c.0);
+    }
+}
+
 /// Which of `AGAIN_SECS` a texture made again `secs` after its eviction counts in.
 fn again_class(secs: u64) -> Option<usize> {
     AGAIN_SECS.iter().position(|&s| secs < s)
@@ -4721,7 +4754,8 @@ fn evicted_again_part() -> String {
         .collect();
     let moved = [0, 1].map(|k| MOVED_OUT[k].load(std::sync::atomic::Ordering::Relaxed));
     let rounds = [0, 1].map(|k| MOVE_ROUNDS[k].load(std::sync::atomic::Ordering::Relaxed));
-    format!(", of them made again within {}; GPU-written images moved to system memory with their contents {} ({} MiB) in {} rounds, the longest {:.1} ms", v.join(", "), moved[0], moved[1] >> 20, rounds[0], rounds[1] as f64 / 1e3)
+    let marked = [0, 1].map(|k| COMEBACK_EVICTED[k].load(std::sync::atomic::Ordering::Relaxed));
+    format!(", of them made again within {}; marked as back within {COMEBACK_SECS} s and evicted anyway (`tune evict_comeback` {}) {} ({} MiB); GPU-written images moved to system memory with their contents {} ({} MiB) in {} rounds, the longest {:.1} ms", v.join(", "), super::tune::evict_comeback() as u8, marked[0], marked[1] >> 20, moved[0], moved[1] >> 20, rounds[0], rounds[1] as f64 / 1e3)
 }
 /// An uploaded image is evicted under pressure only when unused for this
 /// many frames. GPU-written ones, whose contents guest memory does not
@@ -8000,6 +8034,9 @@ pub struct Images {
     aged: HashMap<ImageKey, u64>,
     /// Textures `evict` let go in the last `AGAIN_SECS`, and when (`EVICTED_AGAIN`).
     evicted_at: HashMap<ImageKey, std::time::Instant>,
+    /// Textures made again within 30 s of their eviction, and when last (`tune evict_comeback`:
+    /// evicted last while marked, `COMEBACK_MARK_SECS`).
+    came_back: HashMap<ImageKey, std::time::Instant>,
     /// GPU-written images moved to system memory in the last `OUT_WATCH_MS`: when
     /// (`pressure_clock_ms`) and the flip of their last use then (`OUT_USED_AGAIN`).
     moved_out_at: HashMap<ImageKey, (u64, u64)>,
@@ -13909,7 +13946,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), came_back: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -13959,6 +13996,9 @@ impl Images {
                 EVICTED_AT_ONCE[1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(c) = again_class(at.elapsed().as_secs()) {
+                if AGAIN_SECS[c] <= COMEBACK_SECS {
+                    self.came_back.insert(key, std::time::Instant::now());
+                }
                 EVICTED_AGAIN[c][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 EVICTED_AGAIN[c][1].fetch_add(*bytes, std::sync::atomic::Ordering::Relaxed);
                 if c == 0 {
@@ -19511,15 +19551,22 @@ impl Images {
             superseded.retain(|(_, k)| self.map.get(k).is_some_and(|i| i.bytes <= WRITE_BACK_MAX));
         }
         cands.extend(superseded);
-        cands.sort_unstable_by_key(|c| c.0);
         let now = std::time::Instant::now();
+        self.came_back.retain(|_, at| now.duration_since(*at).as_secs() < COMEBACK_MARK_SECS);
+        let marks = super::tune::evict_comeback();
+        let mut cands: Vec<(u64, ImageKey, bool)> = cands.into_iter().map(|(u, k)| (u, k, marks && self.came_back.contains_key(&k))).collect();
+        eviction_order(&mut cands, marks);
         self.evicted_at.retain(|_, at| again_class(now.duration_since(*at).as_secs()).is_some());
         let (mut out, mut freed) = (Vec::new(), 0u64);
-        for (_, k) in cands {
+        for (_, k, marked) in cands {
             if freed >= want {
                 break;
             }
             if let Some((e, bytes, gpu_written)) = self.drop_image(&k) {
+                if marked {
+                    COMEBACK_EVICTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    COMEBACK_EVICTED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
                 // (An image in system memory frees none of the video memory wanted.)
                 if !<hal::B as hal::Backend>::in_system(&e.mem) {
                     freed += bytes;
