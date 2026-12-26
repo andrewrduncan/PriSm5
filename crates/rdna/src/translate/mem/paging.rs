@@ -30,6 +30,13 @@ pub(in crate::translate) fn load_mirror_address(tr: &mut T, pt: Word) -> R<Word>
     if let Some(base) = tr.base {
         return Ok(base);
     }
+    table_mirror(tr, pt)
+}
+
+/// The mirror's address as the page table holds it ([`crate::translate::PT_MIRROR`]): 0 in a session
+/// without a mirror. The base address programs are handed (`T::base`) does not say so: it lies the
+/// mirror's span in front of the page table either way, and without a mirror others' memory is there.
+fn table_mirror(tr: &mut T, pt: Word) -> R<Word> {
     let u64t = tr.t.u64;
     let off = tr.u64c(crate::translate::PT_MIRROR);
     let a = e(tr.b.i_add(u64t, None, pt, off))?;
@@ -256,11 +263,11 @@ pub(in crate::translate) enum Side {
     Mirror,
 }
 
-/// Guest address `a`'s place in the mirror for a store, and whether to store there: wherever the
-/// mirror is and the span holds `a`, its page flagged [`crate::translate::PT_IN_MIRROR`] or not.
-/// Flags are for reads: pages of regions no program has read through the table have none, and the
-/// mirror may hold them current all the same. (One it does not is taken from guest memory before
-/// its next use, which holds the store too.)
+/// Guest address `a`'s place in the mirror for a store, and whether to store there: where there is a
+/// mirror (the page table says so, [`table_mirror`]) and the span holds `a`, its page flagged
+/// [`crate::translate::PT_IN_MIRROR`] or not. Flags are for reads: pages of regions no program has
+/// read through the table have none, and the mirror may hold them current all the same. (One it does
+/// not is taken from guest memory before its next use, which holds the store too.)
 pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
     use crate::translate::{PT_BASE, PT_END};
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
@@ -269,10 +276,7 @@ pub(super) fn mirror_copy(tr: &mut T, a: Word) -> R<(Word, Word)> {
     let rel = e(tr.b.i_sub(u64t, None, a, first))?;
     let inside = e(tr.b.u_less_than(b, None, rel, span))?;
     let inside = mirror_holds(tr, rel, inside)?;
-    let base = match tr.mirror_addr {
-        Some(x) => x,
-        None => load_mirror_address(tr, pt)?,
-    };
+    let base = table_mirror(tr, pt)?;
     let there = e(tr.b.i_not_equal(b, None, base, z64))?;
     let go = e(tr.b.logical_and(b, None, inside, there))?;
     let at = mirror_place(tr, rel)?;
