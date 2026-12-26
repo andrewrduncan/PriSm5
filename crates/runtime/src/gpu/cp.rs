@@ -1492,6 +1492,14 @@ pub fn past_wait_status() -> String {
         if n == 0 { String::new() } else { format!("    committed stretches whose first batch waits for their label's writer: {n}\n") }
     } + &held_runs_line()
         + &by_queue
+        + &{
+            let c = |i: usize| super::exec::PAST_CPU[i].load(Ordering::Relaxed);
+            if c(0) == 0 && c(3) == 0 {
+                String::new()
+            } else {
+                format!("    held reads' values compared at their stretch's settle (`tune past_cpu_check`): {} stretches, {} bytes, {} with a value stored since; {} reads not compared (large or unreadable)\n", c(0), c(1), c(2), c(3))
+            }
+        }
 }
 
 /// The held runs' clause of the status ("" without any).
@@ -6331,6 +6339,8 @@ impl Cp {
             Some("shutdown")
         } else if conflict {
             Some("read what other queues wrote")
+        } else if super::tune::past_cpu_check() != 0 && e.held_cpu_changed().is_some() && super::tune::past_cpu_check() == 1 {
+            Some("read what the CPU or a shader stored since")
         } else if super::exec::metas_filled(e.held_metas(), &writes) {
             Some("metadata other queues wrote, of no image known")
         } else if !e.held_keys().is_empty() && super::images::any_pending() && {

@@ -13990,6 +13990,63 @@ fn journal_note_one(w: (u64, u64), who: &str) {
 }
 
 /// Kinds of the CPU reads of held recording (`Exec::note_held_reads`).
+/// Held reads' values compared at their stretch's settle (`tune past_cpu_check`): [stretches
+/// compared, bytes compared, stretches with a value changed, reads not compared (over
+/// READ_SUM_MAX or unreadable)].
+pub static PAST_CPU: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The largest held read whose value is kept for `tune past_cpu_check` (larger ones: page copies
+/// and snapshots, front end 2's epoch check covers what the card reads of them).
+const READ_SUM_MAX: u64 = 64 << 10;
+
+/// A held read's value: the bytes themselves up to 8, else a 64-bit sum over them (None: over
+/// READ_SUM_MAX or not readable now).
+fn read_sum(a: u64, len: u64) -> Option<u64> {
+    if len > READ_SUM_MAX || !super::cp::guest_readable(a, len.max(1)) {
+        return None;
+    }
+    // SAFETY: guest memory [a, a+len) is mapped and readable (checked above); guest addresses
+    // are host addresses.
+    let b = unsafe { std::slice::from_raw_parts(a as *const u8, len as usize) };
+    Some(bytes_sum(b))
+}
+
+/// The bytes themselves up to 8 (exact), else a multiply-rotate sum over 8-byte words and the
+/// tail, with the length.
+fn bytes_sum(b: &[u8]) -> u64 {
+    if b.len() <= 8 {
+        let mut w = [0u8; 8];
+        w[..b.len()].copy_from_slice(b);
+        return u64::from_le_bytes(w);
+    }
+    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ b.len() as u64;
+    let mut it = b.chunks_exact(8);
+    for c in &mut it {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+    }
+    for &x in it.remainder() {
+        h = (h ^ x as u64).wrapping_mul(0xC4CE_B9FE_1A85_EC53).rotate_left(13);
+    }
+    h
+}
+
+/// Changing any byte of a held read changes its value; equal bytes give equal values.
+#[test]
+fn a_held_reads_value_changes_with_any_byte() {
+    let mut b: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+    assert_eq!(bytes_sum(&b[..4]), u32::from_le_bytes(b[..4].try_into().unwrap()) as u64);
+    let base = bytes_sum(&b);
+    assert_eq!(bytes_sum(&b.clone()), base);
+    for i in [0usize, 7, 8, 150, 295, 299] {
+        b[i] ^= 1;
+        assert_ne!(bytes_sum(&b), base, "byte {i}");
+        b[i] ^= 1;
+    }
+    assert_ne!(bytes_sum(&b[..299]), base);
+    assert_eq!(read_sum(0, 4), None);
+    assert_eq!(read_sum(crate::mem::GUEST_BASE, READ_SUM_MAX + 1), None);
+}
+
 pub const HELD_READ_KINDS: [&str; 7] = ["shared copy", "texture", "binding", "CP label poll", "CP read", "register pairs", "snapshot"];
 
 thread_local! {
@@ -15824,6 +15881,8 @@ pub struct HeldChunk {
     /// Guest ranges it read on the CPU, the images its commands used, its own image-cache
     /// notes (fast clears pending, images overwritten).
     pub reads: Vec<(u64, u64)>,
+    /// Their values when read (`Exec::held_sums`, `tune past_cpu_check`).
+    pub sums: Vec<(u64, u64, u64)>,
     pub keys: HashSet<super::images::ImageKey>,
     pub clears: HashMap<super::images::ImageKey, super::images::PendingClear>,
     pub over: HashSet<super::images::ImageKey>,
@@ -18925,6 +18984,10 @@ pub struct Exec {
     held_reads: Vec<(u64, u64)>,
     /// Each held read's kind (`HELD_READ_KINDS`), with `DS_TRACE_PAST_DROPS`.
     held_kinds: Vec<u8>,
+    /// With `tune past_cpu_check`: the held reads' values when read (address, length, `read_sum`;
+    /// label polls left out, `held_polls` checks them), compared at the stretch's settle
+    /// (`held_cpu_changed`).
+    held_sums: Vec<(u64, u64, u64)>,
     /// GPU-performed CP writes recorded while held (diagnostics).
     cp_written: Vec<(u64, u64)>,
     /// Held past a label wait (`past_begin_growing`): a slot still holding
@@ -20838,6 +20901,7 @@ impl Exec {
                 held_promises: Vec::new(),
                 held_reads: Vec::new(),
                 held_kinds: Vec::new(),
+                held_sums: Vec::new(),
                 cp_written: Vec::new(),
                 past_grow: false,
                 past_want_min: u32::MAX,
@@ -28884,6 +28948,7 @@ impl Exec {
         self.held_promises.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
+        self.held_sums.clear();
         self.held_keys.clear();
         self.held_extra.clear();
     }
@@ -28923,6 +28988,7 @@ impl Exec {
         self.held_promises.clear();
         self.held_reads.clear();
         self.held_kinds.clear();
+        self.held_sums.clear();
         self.held_keys.clear();
         self.held_extra.clear();
         self.repair = false;
@@ -28937,6 +29003,7 @@ impl Exec {
         self.stop_image = 0;
         self.held_reads.clear();
         self.held_kinds.clear();
+        self.held_sums.clear();
         self.cp_written.clear();
         self.held_clears.clear();
         self.held_over.clear();
@@ -28980,6 +29047,7 @@ impl Exec {
             batches: self.closed.len() - first,
             writes,
             reads: std::mem::take(&mut self.held_reads),
+            sums: std::mem::take(&mut self.held_sums),
             keys: std::mem::take(&mut self.held_keys),
             clears: std::mem::take(&mut self.held_clears),
             over: std::mem::take(&mut self.held_over),
@@ -28998,6 +29066,7 @@ impl Exec {
         self.held_claimed.clear();
         self.held_promises.clear();
         self.held_kinds.clear();
+        self.held_sums.clear();
         self.cp_written.clear();
         h
     }
@@ -29008,6 +29077,7 @@ impl Exec {
     pub fn merge_held_chunk(&mut self, h: &HeldChunk) {
         self.held_extra.extend(&h.writes);
         self.held_reads.extend_from_slice(&h.reads);
+        self.held_sums.extend_from_slice(&h.sums);
         if trace_past_drops() {
             self.held_kinds.resize(self.held_reads.len(), u8::MAX);
         }
@@ -29200,12 +29270,42 @@ impl Exec {
         &self.held_reads
     }
 
-    /// The kinds of the last `n` held reads (`DS_TRACE_PAST_DROPS`).
+    /// The kinds of the last `n` held reads (`DS_TRACE_PAST_DROPS`); their values with `tune
+    /// past_cpu_check` (every held read passes here).
     fn note_kinds(&mut self, kind: u8, n: usize) {
+        if super::tune::past_cpu_check() != 0 && kind != 3 {
+            let from = self.held_reads.len() - n;
+            for i in from..self.held_reads.len() {
+                let (a, len) = self.held_reads[i];
+                match read_sum(a, len) {
+                    Some(v) => self.held_sums.push((a, len, v)),
+                    None => {
+                        PAST_CPU[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         if trace_past_drops() {
             self.held_kinds.resize(self.held_reads.len() - n, u8::MAX);
             self.held_kinds.resize(self.held_reads.len(), kind);
         }
+    }
+
+    /// The first held read whose value changed since it was read (`tune past_cpu_check`): the
+    /// title's CPU, or a queue's shader, stored into it while the stretch was held; its batches
+    /// would use the old value where the console's would read the new one at the wait. Counted.
+    pub fn held_cpu_changed(&self) -> Option<(u64, u64)> {
+        let mut bytes = 0u64;
+        let hit = self.held_sums.iter().find(|&&(a, len, v)| {
+            bytes += len;
+            read_sum(a, len) != Some(v)
+        });
+        PAST_CPU[0].fetch_add(1, Ordering::Relaxed);
+        PAST_CPU[1].fetch_add(bytes, Ordering::Relaxed);
+        if hit.is_some() {
+            PAST_CPU[2].fetch_add(1, Ordering::Relaxed);
+        }
+        hit.map(|&(a, len, _)| (a, len))
     }
 
     /// The kind of held read `i` (`DS_TRACE_PAST_DROPS`).
