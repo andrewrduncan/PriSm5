@@ -306,7 +306,10 @@ fn level_views_part() -> String {
 
 /// A T# from BASE_LEVEL b >= 1 as the T# of the chain whose level 0 is its level b: (width >> b,
 /// height >> b) at least 1, MAX_MIP, BASE_LEVEL and LAST_LEVEL less b, MIN_LOD less b levels (4.8
-/// fixed point, at least 0). None for b = 0, or a T# whose levels end before b.
+/// fixed point, at least 0), in its fields AND its dwords: the lookups' memos key a T# by its dwords
+/// (`memo_raw`), and the original's dwords would let a memo entry of the full-size T# answer for the
+/// shifted one (or the reverse after `tune level_views` changed: the other image, at the wrong
+/// level). None for b = 0, or a T# whose levels end before b.
 fn level_view_of(t: &Tsharp) -> Option<Tsharp> {
     let b = t.base_level;
     if b == 0 || t.last_level < b || t.max_mip < b || t.ty == 10 {
@@ -319,6 +322,14 @@ fn level_view_of(t: &Tsharp) -> Option<Tsharp> {
     s.base_level = 0;
     s.last_level = t.last_level - b;
     s.min_lod = t.min_lod.saturating_sub(b << 8);
+    // (`Tsharp::decode`'s fields put back: MIN_LOD w1[8..20], WIDTH-1 w1[30..32] and w2[0..12],
+    // HEIGHT-1 w2[14..28], BASE_LEVEL w3[12..16], LAST_LEVEL w3[16..20], MAX_MIP w5[4..8].)
+    let put = |w: u32, at: u32, n: u32, v: u32| (w & !(((1u32 << n) - 1) << at)) | ((v & ((1 << n) - 1)) << at);
+    let (w1, h1) = (s.width - 1, s.height - 1);
+    s.raw[1] = put(put(s.raw[1], 8, 12, s.min_lod), 30, 2, w1);
+    s.raw[2] = put(put(s.raw[2], 0, 12, w1 >> 2), 14, 14, h1);
+    s.raw[3] = put(put(s.raw[3], 12, 4, s.base_level), 16, 4, s.last_level);
+    s.raw[5] = put(s.raw[5], 4, 4, s.max_mip);
     Some(s)
 }
 
@@ -825,6 +836,15 @@ mod comeback_tests {
         (t.base_level, t.last_level, t.max_mip, t.min_lod) = (1, 11, 11, 0x180);
         let s = super::level_view_of(&t).unwrap();
         assert_eq!((s.base, s.width, s.height, s.base_level, s.last_level, s.max_mip, s.min_lod, s.sw_mode), (0x112c7b0000, 1664, 936, 0, 10, 10, 0x80, 27));
+        // (Its dwords say the same: they key the lookups' memos, so they differ from the original's.)
+        let mut raw = [0u32; 8];
+        (raw[0], raw[1], raw[2], raw[3], raw[5]) = (0x112c7b00, 0x180 << 8 | 7 << 20 | (3327 & 3) << 30, (3327 >> 2) | 1871 << 14, 1 << 12 | 11 << 16 | 27 << 20 | 9 << 28, 11 << 4);
+        let full = super::Tsharp::decode(&raw);
+        assert_eq!((full.width, full.height, full.base_level, full.last_level, full.max_mip, full.min_lod), (3328, 1872, 1, 11, 11, 0x180));
+        let half = super::level_view_of(&full).unwrap();
+        let again = super::Tsharp::decode(&half.raw);
+        assert_eq!((again.base, again.width, again.height, again.base_level, again.last_level, again.max_mip, again.min_lod, again.sw_mode, again.ty, again.format), (half.base, 1664, 936, 0, 10, 10, 0x80, 27, 9, full.format));
+        assert_ne!(super::memo_raw(&half), super::memo_raw(&full));
         // (An odd size rounds down, as the hardware's level sizes do: 1873 >> 1 = 936.)
         t.height = 1873;
         assert_eq!(super::level_view_of(&t).unwrap().height, 936);
