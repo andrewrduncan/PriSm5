@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 294] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,7 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "block_pass_again", env: "DS_BLOCK_PASS_AGAIN", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1026,6 +1027,14 @@ pub mod tune {
         matches!(slot_pages(), 1 | 3)
     }
     const SLOT_PAGES: usize = 286;
+
+    /// 2: a single-colour clear's pass given again over memory nobody wrote since is counted
+    /// (`repass`, 'clear passes given again' on the status line). Live. Nothing is left out yet.
+    #[inline]
+    pub fn block_pass_again() -> u64 {
+        get(BLOCK_PASS_AGAIN)
+    }
+    const BLOCK_PASS_AGAIN: usize = 293;
     const SLOT_CHECK_ALL: usize = 261;
     const COST_BY_PROGRAM: usize = 262;
     const PICK_BASE: usize = 263;
@@ -1743,6 +1752,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
+        assert_eq!(ALL[BLOCK_PASS_AGAIN].name, "block_pass_again");
     }
 
     #[cfg(test)]
@@ -3700,6 +3710,7 @@ pub mod tune {
 }
 
 pub mod ahead;
+pub mod repass;
 pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;

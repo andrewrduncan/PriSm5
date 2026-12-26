@@ -22030,7 +22030,7 @@ impl Exec {
         // (What the batch writes throws slots out, whoever noted it: chunk table step 3.)
         if super::resident::slots_on() {
             for (a, n) in writes.iter() {
-                super::resident::slots_written(a, n);
+                super::resident::slots_out(a, n);
             }
         }
         crate::cullread::note_submitted(seq, &writes);
@@ -32600,6 +32600,8 @@ impl Exec {
         if let Some((base, bytes, element)) = &block_pass {
             note_block_pass(&self.name, p.addr, *base, *bytes, element.clone());
         }
+        // (Held to the end of this command: what it notes as written are the pass's own writes.)
+        let _again = block_pass.as_ref().filter(|_| super::tune::block_pass_again() != 0).map(|(b, n, e)| super::repass::pass(*b, *n, e));
         if let Some(why) = verify::fill_refused(&p) {
             // Once per program and reason: a fill kernel whose value is not taken (so its
             // writes reload what they cover).
@@ -33724,6 +33726,7 @@ pub fn status() -> String {
         + &stencil_feed_line()
         + &relay_line()
         + &single_clears_line()
+        + &super::repass::line()
         + &super::track::status()
         + &crate::mem::remap_status()
         + &crate::mem::prot_census()

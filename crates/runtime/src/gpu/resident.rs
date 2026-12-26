@@ -1093,7 +1093,9 @@ fn disarm_range(lo: u64, hi: u64) {
 
 /// A guest commit, decommit or protection change of [base, base+len): its
 /// pages are no longer armed or valid (the new protection is the guest's).
+#[track_caller]
 pub fn remapped(base: u64, len: u64) {
+    super::repass::written(base, len);
     if !tracking() || len == 0 {
         return;
     }
@@ -2319,7 +2321,14 @@ fn give_slots(c0: usize, c1: usize, base: u64, end: u64) -> bool {
 /// Guest [base, base+len) is written by anyone but the CPU (a written binding, the command
 /// processor): chunks of it in slots are thrown out for the session (their places stay theirs,
 /// nothing reads them again) and read the old way. The check that step 3 only reads.
+#[track_caller]
 pub fn slots_written(base: u64, len: u64) {
+    super::repass::written(base, len);
+    slots_out(base, len);
+}
+
+/// `slots_written` for a whole batch's writes, each noted by itself before.
+pub fn slots_out(base: u64, len: u64) {
     if len == 0 || SLOT_PLACE.load(Ordering::Relaxed) == u64::MAX {
         return;
     }
