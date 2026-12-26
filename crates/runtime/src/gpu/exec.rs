@@ -12871,6 +12871,50 @@ mod span_lookup_tests {
         MEM.lock().unmap_range(meta, meta + size);
     }
 
+    /// Bytes a zero fill left out of guest memory under GPU-written images (`tune fill_partial`)
+    /// are owed: a binding over part of them stores that part as zeros before it, the rest of the
+    /// memory keeps its bytes, and what a later store wrote whole is owed no longer (m122: a list
+    /// over an old target's memory read its old coordinates).
+    #[cfg(target_os = "linux")]
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn bytes_a_fill_owes_are_stored_before_a_binding_reads_them() {
+        use crate::mem::{MEM, PAGE, VmaKind};
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        super::super::vk::init().unwrap();
+        let len = 0x4_0000u64.next_multiple_of(PAGE);
+        let phys = MEM.lock().dmem_allocate(0, crate::mem::DMEM_SIZE, len, PAGE, 3).unwrap();
+        let prot = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+        let at = crate::mem::MMAP_BASE + 0x7800_0000;
+        MEM.lock().map(at, len, VmaKind::Direct, prot, phys, 0, "owed fill test").unwrap();
+        // Old bytes (an earlier frame's list) over all of it.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xab, len as usize) };
+        super::super::owed::reset_for_test();
+        // The fill stored [at + 0x2_0000, end) and left [at, at + 0x2_0000) out under an image.
+        let left = super::super::owed::left_out(at, len, false, Some(&[(at + 0x2_0000, at + len)]));
+        assert!(super::super::owed::owe(&left, 0));
+        // A later CP write of 16 bytes at the start is a store of them: settled, not overwritten.
+        super::super::owed::settle(at, 16);
+        let mut exec = super::Exec::new("owed-fill").unwrap();
+        exec.begin();
+        // A binding over [at, at + 0x1_0000): that part is stored first.
+        let owed = super::super::owed::take(at, 0x1_0000);
+        assert_eq!(owed.len(), 1);
+        assert_eq!((owed[0].base, owed[0].end), (at + 16, at + 0x1_0000));
+        exec.store_owed(&owed).unwrap();
+        exec.submit_for("owed fill test");
+        exec.wait_own();
+        let b = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+        assert!(b[..16].iter().all(|&x| x == 0xab), "a later store's bytes stay");
+        assert!(b[16..0x1_0000].iter().all(|&x| x == 0), "the bound part holds the fill's zeros");
+        assert!(b[0x1_0000..].iter().all(|&x| x == 0xab), "the rest is not stored by this binding (still owed or stored by the fill on the card)");
+        assert_eq!(super::super::owed::snapshot_for_test().len(), 1, "the part not bound stays owed");
+        super::super::owed::reset_for_test();
+        MEM.lock().unmap_range(at, at + len);
+    }
+
     /// A table of 4 GiB and more that goes on past a hole in the guest's mappings is read through the
     /// page table all the same: 2^30 records of 32 bytes are 0 bytes in 32 bits, and every read of it
     /// was past its end. By a scalar load and by a vector one, bound (no hole yet) and through the table.
@@ -22338,6 +22382,7 @@ impl Exec {
             }
             hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, dst, &[region(dst_off)]);
             super::zk::clear(cmd, a, ls.bytes);
+            super::owed::settle(a, ls.bytes);
             if let Some((mbuf, _)) = mirror {
                 if res::holds_range(a, ls.bytes) && res::back(a, ls.bytes).is_ok() {
                     hal::Cmd::raw(cmd).copy_image_to_buffer(ls.image, hal::Layout::General, mbuf, &[region(res::mirror_at(a))]);
@@ -24526,6 +24571,11 @@ impl Exec {
                 }
             }
             None => store(base, base + len),
+        }
+        // (What a fill stores is owed no longer: `owed`.)
+        match guest {
+            Some(parts) => parts.iter().for_each(|&(x, e)| super::owed::settle(x, e.saturating_sub(x))),
+            None => super::owed::settle(base, len),
         }
         if let Some(p) = zk_pipe {
             // The next dispatch binds its own pipeline and descriptors.
@@ -27446,6 +27496,19 @@ impl Exec {
         if !self.recording {
             return false;
         }
+        // (A copy's source owed by a fill is stored first; what this stores whole is owed no
+        // longer: `owed`.)
+        if super::owed::any() {
+            if let CpData::Copy(src) = what {
+                let owed = super::owed::take(src, bytes);
+                if self.store_owed(&owed).is_err() {
+                    return false;
+                }
+            }
+            if !matches!(what, CpData::Counters(_)) {
+                super::owed::settle(a, bytes);
+            }
+        }
         let from = match what {
             CpData::Words(_) | CpData::Fill(_) | CpData::Counters(_) => None,
             // (Without front end 2, Metal: the source's import, where earlier GPU writes landed;
@@ -28381,6 +28444,42 @@ impl Exec {
     /// A copy or fill of our own into guest [a, a + n) was recorded (`copied`).
     fn note_copied(&mut self, a: u64, n: u64) {
         self.copied.insert(a, n);
+    }
+
+    /// Stores what fills owed guest memory (`owed::take`) before a buffer binding or copy uses it,
+    /// between barriers: into guest memory only (front end 2's mirror got the whole fill). Where
+    /// nothing can be recorded the ranges stay owed.
+    pub(super) fn store_owed(&mut self, owed: &[super::owed::Owed]) -> Result<(), String> {
+        if owed.is_empty() {
+            return Ok(());
+        }
+        self.begin();
+        if !self.recording || DEVICE_LOST.load(Ordering::Relaxed) {
+            for o in owed {
+                super::owed::owe(&[(o.base, o.end)], o.v);
+            }
+            return Ok(());
+        }
+        if hal::labels_on() {
+            let l = format!("{} owed fill bytes ({})", self.name, owed.len());
+            self.label(&l);
+        }
+        // (The fill's range is whole dwords: rounded outward the pieces stay in it.)
+        self.end_rendering_then_barrier();
+        let cmd = self.cmd();
+        for o in owed {
+            let (a, e) = (o.base & !3, o.end.next_multiple_of(4));
+            for (dst, dst_off, ga, len) in guest_pieces(a, e - a) {
+                hal::Cmd::raw(cmd).fill_buffer(dst, dst_off, len, o.v);
+                super::zk::clear(cmd, ga, len);
+            }
+            watch_note(|| format!("{} owed fill bytes stored with {:#x}", self.name, o.v), a, e - a);
+            self.note_copied(a, e - a);
+        }
+        self.barrier();
+        self.barrier_wanted = false;
+        self.dispatched = false;
+        Ok(())
     }
 
     /// A GPU write of [a, a + n) recorded in this batch (`since_barrier`).
@@ -29691,6 +29790,12 @@ impl Exec {
                             super::slotcensus::note(if self.compute_cp { 2 } else if self.deferred { 1 } else { 0 }, p.addr, i as u32, base, size);
                         }
                         BindClock::mark(&mut clk, 0);
+                        // (Bytes a fill owes this memory stored first, before the binding's
+                        // placement copies or reads it: `owed`.)
+                        if size > 0 && super::owed::any() {
+                            let owed = super::owed::take(base, size);
+                            self.store_owed(&owed)?;
+                        }
                         if size > 0 && !found.tr.plan.resources[i].written {
                             bound.reads.push((base, size));
                         }
@@ -32230,6 +32335,17 @@ impl Exec {
                 } else {
                     None
                 };
+                // (`tune fill_owed`: the bytes left out of guest memory are owed to it, stored
+                // before a buffer binding or copy uses them; refused, they are stored now.)
+                let mut parts = parts;
+                let mut skip = skip;
+                if super::tune::fill_owed() {
+                    let left = super::owed::left_out(base, len, skip, parts.as_deref());
+                    if !left.is_empty() && !super::owed::owe(&left, v) {
+                        parts = None;
+                        skip = false;
+                    }
+                }
                 if skip || self.fill_in_place_parts(base, len, v, parts.as_deref())? {
                     let zeroed = if self.held {
                         self.held_fill(base, len, v)
@@ -32602,6 +32718,11 @@ impl Exec {
             });
         }
         let start = [cp.reg(Space::Sh, 0x204), cp.reg(Space::Sh, 0x205), cp.reg(Space::Sh, 0x206)];
+        // (Indirect arguments a fill owes guest memory stored first: `owed`.)
+        if let Some(a) = indirect.filter(|_| super::owed::any()) {
+            let owed = super::owed::take(a, 12);
+            self.store_owed(&owed)?;
+        }
         let args = match indirect {
             // Still held by a resident shadow (binding and batch changes since
             // the check above may have merged it): its working copy.
@@ -33255,6 +33376,7 @@ pub fn status() -> String {
         + &super::resident::spare_line()
         + &super::resident::fill_line()
         + &fill_partial_line()
+        + &super::owed::line()
         + &super::track::status()
         + &crate::mem::remap_status()
         + &crate::mem::prot_census()
