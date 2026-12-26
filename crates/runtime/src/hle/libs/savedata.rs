@@ -1072,6 +1072,11 @@ sysv! {
             let Some(m) = slot.as_mut() else { continue };
             let Some((staging, r)) = m.staging.clone() else { continue };
             if r != resource { continue; }
+            // (A write into it failed: not published; it stays open, and its unmount drops it.)
+            if FAILED_STAGING.lock().contains(&staging) {
+                crate::warn!("sceSaveDataCommit: '{}': one of its writes failed: not committed, the old save stays", dir_label(&m.dir));
+                return ERR_INTERNAL;
+            }
             if let Err(e) = commit_dir(&staging, &m.dir) {
                 crate::error!("sceSaveDataCommit: '{}': {e}", dir_label(&m.dir));
                 return ERR_INTERNAL;
