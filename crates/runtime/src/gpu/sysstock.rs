@@ -19,7 +19,7 @@ use ash::vk;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::resident::BLOCK as MIRROR_BLOCK;
+use super::resident::block_bytes;
 
 /// A piece's size; images over half of it keep an allocation of their own.
 const PIECE: u64 = 32 << 20;
@@ -184,7 +184,7 @@ pub(super) fn give(i: u32, at: u64, size: u64) {
     ask(&mut g);
 }
 
-/// A block of the mirror's pages (`MIRROR_BLOCK` bytes, with device addresses) for memory type
+/// A block of the mirror's pages (`block_bytes` bytes, with device addresses) for memory type
 /// bits `bits`, if one is ready.
 pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
     if wanted() == 0 {
@@ -197,7 +197,7 @@ pub(super) fn take_block(bits: u32) -> Option<vk::DeviceMemory> {
     COUNTS[if got.is_some() { 9 } else { 10 }].fetch_add(1, Relaxed);
     if got.is_some() {
         // (The mirror counts its own.)
-        gvk::SYSTEM_STATS[0].fetch_sub(MIRROR_BLOCK, Relaxed);
+        gvk::SYSTEM_STATS[0].fetch_sub(block_bytes(), Relaxed);
         gvk::SYSTEM_COUNT.fetch_sub(1, Relaxed);
     } else {
         note_bare(&mut g, true);
@@ -333,14 +333,14 @@ fn helper() {
         });
         let block = block_ty.map(|ty| {
             let t0 = std::time::Instant::now();
-            let m = ctx().system_alloc(1 << ty, MIRROR_BLOCK, true);
+            let m = ctx().system_alloc(1 << ty, block_bytes(), true);
             COUNTS[6].fetch_max(t0.elapsed().as_nanos() as u64, Relaxed);
             m
         });
         g = STATE.lock();
         match block {
             Some(Some((memory, ty))) => {
-                let now = gvk::SYSTEM_STATS[0].fetch_add(MIRROR_BLOCK, Relaxed) + MIRROR_BLOCK;
+                let now = gvk::SYSTEM_STATS[0].fetch_add(block_bytes(), Relaxed) + block_bytes();
                 gvk::SYSTEM_PEAK.fetch_max(now, Relaxed);
                 gvk::SYSTEM_COUNT.fetch_add(1, Relaxed);
                 g.block = Some((ty, memory));
