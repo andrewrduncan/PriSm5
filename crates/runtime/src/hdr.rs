@@ -120,12 +120,44 @@ pub fn choose(s: &Setting, i: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The calibration's metadata chosen by the control channel (`hdrmeta`): None the default
+/// (10,000 nits, or `DS_HDR_CAL_METADATA`); Some(0.0) the usual values; Some(n) n nits.
+static CAL_META: Mutex<Option<f32>> = Mutex::new(None);
+
+/// `hdrmeta <nits|keep|auto>`: the metadata while the calibration shows (comparisons of what a
+/// compositor or TV does with it).
+pub fn set_cal_metadata(arg: &str) -> Result<(), String> {
+    let v = match arg {
+        "auto" => None,
+        "keep" => Some(0.0),
+        n => Some(n.parse::<f32>().ok().filter(|n| (1.0..=10000.0).contains(n)).ok_or_else(|| format!("hdrmeta: '{n}': nits (1-10000), keep or auto"))?),
+    };
+    *CAL_META.lock() = v;
+    GENERATION.fetch_add(1, Relaxed);
+    crate::info!("hdr: calibration metadata {arg}: {:?} while it shows", {
+        let v = values();
+        cal_metadata(&v)
+    });
+    Ok(())
+}
+
+/// The metadata while the calibration shows.
+fn cal_metadata(v: &Values) -> Metadata {
+    let min = v.metadata().min_luminance;
+    match *CAL_META.lock() {
+        Some(n) if n > 0.0 => Metadata { max_luminance: n, min_luminance: min, max_cll: n, max_fall: n },
+        Some(_) => v.metadata(),
+        None if std::env::var("DS_HDR_CAL_METADATA").is_ok_and(|m| m.trim() == "keep") => v.metadata(),
+        None => Metadata::calibration(min),
+    }
+}
+
 /// The HDR10 metadata for an HDR swapchain now: the values', or 10,000 nits while the
-/// calibration shows.
+/// calibration shows (`cal_metadata`).
 pub fn metadata() -> Metadata {
     let v = values();
-    if calibrating() && std::env::var("DS_HDR_CAL_METADATA").map_or(true, |m| m.trim() != "keep") {
-        return Metadata::calibration(v.metadata().min_luminance);
+    if calibrating() {
+        return cal_metadata(&v);
     }
     v.metadata()
 }
