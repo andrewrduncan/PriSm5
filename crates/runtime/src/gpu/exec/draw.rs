@@ -2950,14 +2950,14 @@ impl Exec {
         if let Some(w) = &snap {
             self.snap(&format!("before-{w}"));
         }
-        let r = self.draw_inner(cp, args);
+        let r = self.draw_snapped(cp, args);
         if let Some(w) = &snap {
             self.snap(&format!("after-{w}"));
         }
         r
     }
 
-    fn draw_inner(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
+    fn draw_snapped(&mut self, cp: &Cp, args: DrawArgs) -> std::borrow::Cow<'static, str> {
         let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Draw);
         if super::ballast_progs().is_empty() {
             super::ballast_cp(self.ballast_kind, cp.ballast_part());
