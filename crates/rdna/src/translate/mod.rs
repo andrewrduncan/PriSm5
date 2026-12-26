@@ -339,11 +339,40 @@ impl DepthSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Learn {
     No,
-    /// Those read at offsets nothing lists.
-    Tables,
+    /// Those read at offsets nothing lists. The number: how often the tables have grown
+    /// ([`Learn::len`]).
+    Tables(u8),
     /// Those too whose offsets come from any record of a buffer: a pool of thousands, of which a
     /// program that shades what its rays hit reads a few.
-    Pools,
+    Pools(u8),
+}
+
+impl Learn {
+    /// The most growth steps of a table.
+    pub const MOST: u8 = 2;
+
+    pub fn growth(self) -> u8 {
+        match self {
+            Learn::No => 0,
+            Learn::Tables(g) | Learn::Pools(g) => g,
+        }
+    }
+
+    /// The same tables, grown `g` times.
+    pub fn grown(self, g: u8) -> Learn {
+        match self {
+            Learn::No => Learn::No,
+            Learn::Tables(_) => Learn::Tables(g),
+            Learn::Pools(_) => Learn::Pools(g),
+        }
+    }
+
+    /// Entries a learned table binds, the last one empty: [`IMAGE_TABLE_LEN`], four times as many
+    /// with each growth. (The RE Engine shades every surface on the screen in one draw a material
+    /// program: it reads hundreds of textures from a table, and those past the 63 bound were black.)
+    pub fn len(self) -> u32 {
+        IMAGE_TABLE_LEN << (2 * self.growth())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1332,7 +1361,9 @@ impl Spec {
         self.lod_stats.hash(state);
         self.lod_lean.hash(state);
         if self.learn != Learn::No {
-            (0x4C45_4151u32 + self.learn as u32).hash(state);
+            // (Tables that have not grown keep the keys they had.)
+            let kind = if matches!(self.learn, Learn::Pools(_)) { 2 } else { 1 };
+            (0x4C45_4151u32 + kind + ((self.learn.growth() as u32) << 8)).hash(state);
         }
         self.early_tests.hash(state);
         if self.early_ok {
@@ -1948,9 +1979,21 @@ pub const WATCHDOG_PC_AT: u32 = 3;
 pub struct Binding {
     pub binding: u32,
     pub kind: BindingKind,
+    /// Descriptors in it (image tables and storage images bound per mip level are arrays).
+    pub count: u32,
 }
 
 impl Binding {
+    /// A binding of `kind` with as many descriptors as its kind has.
+    pub fn new(binding: u32, kind: BindingKind) -> Self {
+        let count = match kind {
+            BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) | BindingKind::CubeFacesArray(_) => IMAGE_TABLE_LEN,
+            BindingKind::StorageImageMips(_) => MIP_VIEWS,
+            _ => 1,
+        };
+        Binding { binding, kind, count }
+    }
+
     /// Plan resource index of a resource binding.
     pub fn kind_resource(&self) -> Option<usize> {
         match self.kind {
@@ -2065,7 +2108,7 @@ impl DataLayout {
         let mut n = [0u32; 5];
         for (r, x) in plan.resources.iter().enumerate() {
             l.before.push(n);
-            let is = [picked_table(plan, x), x.picked, learned_table_of(plan, r, Learn::Tables), learned_table_of(plan, r, Learn::Pools)];
+            let is = [picked_table(plan, x), x.picked, learned_table_of(plan, r, Learn::Tables(0)), learned_table_of(plan, r, Learn::Pools(0))];
             n[0] += (x.kind == ResKind::ImageTable) as u32;
             for k in 0..4 {
                 n[k + 1] += is[k] as u32;
@@ -2093,8 +2136,8 @@ fn layout(plan: &Plan) -> &DataLayout {
 fn learn_slot(learn: Learn) -> Option<usize> {
     match learn {
         Learn::No => None,
-        Learn::Tables => Some(0),
-        Learn::Pools => Some(1),
+        Learn::Tables(_) => Some(0),
+        Learn::Pools(_) => Some(1),
     }
 }
 
@@ -2203,20 +2246,40 @@ fn learned_table_of(plan: &Plan, r: usize, learn: Learn) -> bool {
     // (A table picked by a branch-bounded record, `BufLoad::by_branch`: its picks fill the list
     // when they can be read, and learning does when not, as before.)
     let by_branch = || x.table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch());
-    table && (!picked_table(plan, x) || learn == Learn::Tables && by_branch() || learn == Learn::Pools && pool())
+    table && (!picked_table(plan, x) || matches!(learn, Learn::Tables(_)) && by_branch() || matches!(learn, Learn::Pools(_)) && pool())
 }
 
-/// Dword offset of learned table `r`'s list under `Spec::learn`: IMAGE_TABLE_LEN offsets as
+/// Entries the binding of image table resource `r` has.
+pub fn table_len(plan: &Plan, r: usize, learn: Learn) -> u32 {
+    if learned_table(plan, r, learn) { learn.len() } else { IMAGE_TABLE_LEN }
+}
+
+/// Dwords of one learned table's list: its offsets and its number, and once it has grown its
+/// entries' LOD information (`lod_info_offset` has room for IMAGE_TABLE_LEN a table).
+fn learn_stride(learn: Learn) -> u32 {
+    learn.len() + 1 + if learn.growth() > 0 { learn.len() } else { 0 }
+}
+
+/// Dword offset of image table resource `r`'s LOD information: with the others', or for a learned
+/// table that has grown after its own list.
+pub fn table_lod_offset(plan: &Plan, r: usize, learn: Learn) -> u32 {
+    match learn_info_offset(plan, r, learn).filter(|_| learn.growth() > 0) {
+        Some(list) => list + learn.len() + 1,
+        None => lod_info_offset(plan) + IMAGE_TABLE_LEN * table_slot(plan, r),
+    }
+}
+
+/// Dword offset of learned table `r`'s list under `Spec::learn`: [`Learn::len`] offsets as
 /// `pick_info_offset`'s, then the table's number (0: its misses are not noted). After all else.
 pub fn learn_info_offset(plan: &Plan, r: usize, learn: Learn) -> Option<u32> {
     let k = learn_slot(learn)?;
     let l = layout(plan);
-    l.is[r][2 + k].then(|| sgpr_data_dwords(plan) + (IMAGE_TABLE_LEN + 1) * l.before[r][3 + k])
+    l.is[r][2 + k].then(|| sgpr_data_dwords(plan) + learn_stride(learn) * l.before[r][3 + k])
 }
 
 /// Dwords of the lists of `learn_info_offset`.
 pub fn learn_dwords(plan: &Plan, learn: Learn) -> u32 {
-    learn_slot(learn).map_or(0, |k| (IMAGE_TABLE_LEN + 1) * layout(plan).all()[3 + k])
+    learn_slot(learn).map_or(0, |k| learn_stride(learn) * layout(plan).all()[3 + k])
 }
 
 pub(crate) struct Types {
@@ -3357,7 +3420,11 @@ impl<'a> T<'a> {
     fn alloc_binding(&mut self, kind: BindingKind) -> u32 {
         let n = self.spec.binding_base + self.next_binding;
         self.next_binding += 1;
-        self.bindings.push(Binding { binding: n, kind });
+        let mut b = Binding::new(n, kind);
+        if let BindingKind::ImageArray(r) | BindingKind::CubeFacesArray(r) = kind {
+            b.count = table_len(&self.plan, r, self.spec.learn);
+        }
+        self.bindings.push(b);
         n
     }
 
@@ -5859,7 +5926,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses || tr.spec.gpu_res.checked_shr(i as u32).unwrap_or(0) & 1 != 0 => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
                 let v = tr.b.id();
-                tr.bindings.push(Binding { binding: u32::MAX, kind: BindingKind::Address(i) });
+                tr.bindings.push(Binding::new(u32::MAX, BindingKind::Address(i)));
                 tr.buffer_res.insert(v, i);
                 tr.buffers.insert(i, v);
             }
@@ -5993,7 +6060,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(if storage { Capability::StorageImageArrayNonUniformIndexing } else { Capability::SampledImageArrayNonUniformIndexing });
                 let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, 0, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
-                let n = tr.u(IMAGE_TABLE_LEN);
+                let n = tr.u(if storage { IMAGE_TABLE_LEN } else { table_len(&tr.plan, i, spec.learn) });
                 let arr = tr.b.type_array(img_ty, n);
                 let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, arr);
                 let v = tr.global_var(pt, StorageClass::UniformConstant);
@@ -9233,10 +9300,10 @@ impl Spec {
             *depth_side == DepthSide::Less,
             *depth_side == DepthSide::Greater,
             *bvh_miss,
-            *learn == Learn::Tables,
+            matches!(learn, Learn::Tables(_)),
             // Bit 40: `bvh_hw` on the gta-rt branch, whose spec files are in use.
             false,
-            *learn == Learn::Pools,
+            matches!(learn, Learn::Pools(_)),
             *bvh_hw,
             *pair_waves,
         ];
@@ -9315,6 +9382,9 @@ impl Spec {
         }
         if *tr_set != 0 {
             w.push(format!("t{tr_set}"));
+        }
+        if learn.growth() != 0 {
+            w.push(format!("g{}", learn.growth()));
         }
         w.join(" ")
     }
@@ -9460,13 +9530,15 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>.)
-        let (mut pos_xform, mut ngg_mesh, mut tr_set) = (0, false, 0);
+        // (Optional tokens: x<pos_xform>, n (ngg_mesh), t<tr_set>, g<Learn::growth>.)
+        let (mut pos_xform, mut ngg_mesh, mut tr_set, mut growth) = (0, false, 0, 0u8);
         for x in t {
             if let Some(v) = x.strip_prefix('x') {
                 pos_xform = v.parse().ok()?;
             } else if let Some(v) = x.strip_prefix('t') {
                 tr_set = v.parse().ok()?;
+            } else if let Some(v) = x.strip_prefix('g') {
+                growth = v.parse().ok().filter(|&g| g <= Learn::MOST)?;
             } else if x == "n" {
                 ngg_mesh = true;
             } else {
@@ -9498,7 +9570,7 @@ impl Spec {
             mip_views: f(8),
             lod_stats: f(9),
             lod_lean: f(10),
-            learn: if f(41) { Learn::Pools } else if f(39) { Learn::Tables } else { Learn::No },
+            learn: if f(41) { Learn::Pools(growth) } else if f(39) { Learn::Tables(growth) } else { Learn::No },
             early_tests: f(11),
             early_ok: f(12),
             depth_side: DepthSide::of(f(36) as u32 | (f(37) as u32) << 1),
@@ -9584,7 +9656,7 @@ pub(crate) mod tests {
         s.mip_views = b();
         s.lod_stats = b();
         s.lod_lean = b();
-        s.learn = Learn::Pools;
+        s.learn = Learn::Pools(1);
         s.early_tests = b();
         s.early_ok = b();
         s.per_lane = b();
@@ -9639,7 +9711,7 @@ pub(crate) mod tests {
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
-        for learn in [Learn::No, Learn::Tables, Learn::Pools] {
+        for learn in [Learn::No, Learn::Tables(0), Learn::Pools(0), Learn::Tables(2)] {
             let one = Spec { learn, ..cs_spec([64, 1, 1]) };
             assert_eq!(Spec::from_words(&one.to_words()).as_ref(), Some(&one));
         }
@@ -11700,8 +11772,14 @@ pub(crate) mod tests {
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 8, 0);
         let r = plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
-        assert_eq!(learn_info_offset(&plan, r, Learn::Tables), Some(sgpr_data_dwords(&plan)));
-        assert_eq!((learn_dwords(&plan, Learn::Tables), learn_dwords(&plan, Learn::No)), (IMAGE_TABLE_LEN + 1, 0));
+        let end = sgpr_data_dwords(&plan);
+        assert_eq!(learn_info_offset(&plan, r, Learn::Tables(0)), Some(end));
+        assert_eq!((learn_dwords(&plan, Learn::Tables(0)), learn_dwords(&plan, Learn::No)), (IMAGE_TABLE_LEN + 1, 0));
+        // Grown: a longer list, then the number, then the entries' LOD information.
+        let long = Learn::Tables(1);
+        assert_eq!((long.len(), learn_info_offset(&plan, r, long), table_lod_offset(&plan, r, long)), (256, Some(end), end + 257));
+        assert_eq!((learn_dwords(&plan, long), table_len(&plan, r, long), table_len(&plan, r, Learn::No)), (513, 256, 64));
+        assert_eq!(table_lod_offset(&plan, r, Learn::Tables(0)), lod_info_offset(&plan));
         // buffer_load_dword v8, v14, s[0:3], 8 idxen before: records name the entry.
         let picked = [&[0xe030_2008, 0x8000_080e][..], &words].concat();
         let module = |words: &[u32], learn: Learn| {
@@ -11716,12 +11794,14 @@ pub(crate) mod tests {
             spirv_val(&out.spirv).unwrap();
             let m = rspirv::dr::load_words(&out.spirv).unwrap();
             let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            assert_eq!(out.bindings.iter().find(|b| matches!(b.kind, BindingKind::ImageArray(_))).unwrap().count, table_len(&plan, plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap(), learn));
             (out.bindings.iter().any(|b| b.kind == BindingKind::Missed), count(spirv::Op::AtomicIAdd))
         };
         assert_eq!(module(&words, Learn::No), (false, 0));
-        assert_eq!(module(&words, Learn::Tables), (true, 1));
-        assert_eq!(module(&picked, Learn::Tables), (false, 0));
-        assert_eq!(module(&picked, Learn::Pools), (true, 1));
+        assert_eq!(module(&words, Learn::Tables(0)), (true, 1));
+        assert_eq!(module(&words, Learn::Tables(2)), (true, 1));
+        assert_eq!(module(&picked, Learn::Tables(0)), (false, 0));
+        assert_eq!(module(&picked, Learn::Pools(0)), (true, 1));
     }
 
     /// `RDNA_TRY_DIR=<dir>` (development): every compute program `*.bin` there analysed with

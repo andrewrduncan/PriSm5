@@ -1501,7 +1501,7 @@ struct Pipe {
 /// Whether a pipeline of these stages gets a push descriptor layout: the
 /// switch on and all their descriptors within maxPushDescriptors.
 fn push_fits(stages: &[&Prepared]) -> bool {
-    super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= hal::caps().max_push_bindings
+    super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| b.count).sum::<u32>() <= hal::caps().max_push_bindings
 }
 
 /// Pipelines with push descriptor layouts are cached under keys of their
@@ -6485,7 +6485,7 @@ pub(crate) fn precompile_or_warm_release(tr: std::sync::Arc<super::shaders::Tran
 /// Whether a compute pipeline of this translation gets a push descriptor
 /// layout (`push_fits` of its stage).
 fn push_fits_tr(tr: &super::shaders::Translated) -> bool {
-    super::tune::push_desc() && descriptor_bindings(&tr.out).map(|b| binding_count(b.kind)).sum::<u32>() <= hal::caps().max_push_bindings
+    super::tune::push_desc() && descriptor_bindings(&tr.out).map(|b| b.count).sum::<u32>() <= hal::caps().max_push_bindings
 }
 
 /// Creates the compute pipeline of a translation made from a shader object
@@ -6962,7 +6962,7 @@ fn compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mode: boo
 
 /// (`spirv`: the module, `out`'s or its `Translated::spirv`, which a packed translation inflates.)
 fn build_compute_pipeline(out: &rdna::translate::Output, spirv: &[u32], push_mode: bool, cache_key: Option<u64>, program_hash: Option<u64>, temporary: Option<&std::cell::Cell<Option<fastpipe::FirstBuildTiming>>>) -> Result<Pipe, String> {
-    let bindings: Vec<hal::BindingDesc> = descriptor_bindings(out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: binding_count(b.kind), stages: hal::ShaderStages::COMPUTE }).collect();
+    let bindings: Vec<hal::BindingDesc> = descriptor_bindings(out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: b.count, stages: hal::ShaderStages::COMPUTE }).collect();
     // (The SGPR data offset, 4 bytes, when the program reads it: the push constant range passed to the backend.)
     let pc = [hal::PushRange { stages: hal::ShaderStages::COMPUTE, offset: 0, size: 4 }];
     let with_bases = bases_range(hal::ShaderStages::COMPUTE);
@@ -7259,15 +7259,6 @@ fn descriptor_type(k: BindingKind) -> hal::DescKind {
     }
 }
 
-/// Descriptors in a binding (image tables and storage images bound per mip
-/// level are arrays).
-fn binding_count(k: BindingKind) -> u32 {
-    match k {
-        BindingKind::ImageArray(_) | BindingKind::StorageImageArray(_) | BindingKind::CubeFacesArray(_) => rdna::translate::IMAGE_TABLE_LEN,
-        BindingKind::StorageImageMips(_) => rdna::translate::MIP_VIEWS,
-        _ => 1,
-    }
-}
 
 
 /// A pushed descriptor's value (`PushedSet`).
@@ -9539,11 +9530,11 @@ type SeenViews = super::fx::Map<(super::desc::Tsharp, Option<hal::ViewDim>), hal
 /// An image table's bindings from this thread's memos (`faces`: a table of cubes as 2D arrays,
 /// `BindingKind::CubeFacesArray`), its images added to `images` (once a command: `seen`); None
 /// when one is not there.
-fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
+fn table_hits(spec: &rdna::translate::Spec, i: usize, faces: bool, count: u32, entries: &[Option<super::desc::Tsharp>], frame: u64, images: &mut Vec<hal::Image>, seen: &mut SeenViews) -> Option<Vec<hal::ImageBinding>> {
     let (dim, class) = spec_image(spec, i)?;
     let dim = if faces { rdna::translate::ImageDim::D2Array } else { dim };
     let none = hal::image_binding(super::images::dummy_hit((dim, class))?);
-    let mut infos = vec![none; rdna::translate::IMAGE_TABLE_LEN as usize];
+    let mut infos = vec![none; count as usize];
     for (info, t) in infos.iter_mut().zip(entries) {
         if let Some(t) = t {
             let want = table_view_dim(dim, t);
@@ -27910,7 +27901,7 @@ impl Exec {
             for b in descriptor_bindings(&p.tr.out) {
                 let ty = descriptor_type(b.kind);
                 if let Some(k) = POOL_TYPES.iter().position(|&t| t == ty) {
-                    need[1 + k] += binding_count(b.kind);
+                    need[1 + k] += b.count;
                 }
             }
         }
@@ -30075,11 +30066,11 @@ impl Exec {
                         let faces = matches!(b.kind, BindingKind::CubeFacesArray(_));
                         done_tables
                             .iter()
-                            .find(|&&(j, f, _)| f == faces && spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
+                            .find(|&&(j, f, at)| f == faces && bound.img_arrays[at].2.len() == b.count as usize && spec_image(&found.tr.spec, j) == spec_image(&found.tr.spec, i) && matches!(found.resources.get(j), Some(Resolved::ImageTable(e)) if e == entries))
                             .map(|&(_, _, at)| bound.img_arrays[at].2.clone())
                             .or_else(|| {
                                 BindClock::mark(&mut clk, 13);
-                                let r = table_hits(&found.tr.spec, i, faces, entries, frame, &mut bound.images, &mut seen);
+                                let r = table_hits(&found.tr.spec, i, faces, b.count, entries, frame, &mut bound.images, &mut seen);
                                 BindClock::mark(&mut clk, 14);
                                 r
                             })
@@ -30230,7 +30221,7 @@ impl Exec {
                         let (dim, class) = b.kind_resource().and_then(|i| spec_image(&found.tr.spec, i)).ok_or("image table without a dimension")?;
                         // (From this thread's memos when all its entries are there, as above.)
                         if memo_in_lock && super::tune::table_views() {
-                            if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), entries, frame, &mut bound.images, &mut seen_in_lock)) {
+                            if let Some(infos) = b.kind_resource().and_then(|i| table_hits(&found.tr.spec, i, matches!(b.kind, BindingKind::CubeFacesArray(_)), b.count, entries, frame, &mut bound.images, &mut seen_in_lock)) {
                                 if profiling_on() {
                                     LOCKED_MEMO_HITS[1].fetch_add(1, Ordering::Relaxed);
                                 }
@@ -30239,8 +30230,8 @@ impl Exec {
                             }
                         }
                         let dim = if matches!(b.kind, BindingKind::CubeFacesArray(_)) { rdna::translate::ImageDim::D2Array } else { dim };
-                        let mut infos = Vec::with_capacity(rdna::translate::IMAGE_TABLE_LEN as usize);
-                        for k in 0..rdna::translate::IMAGE_TABLE_LEN as usize {
+                        let mut infos = Vec::with_capacity(b.count as usize);
+                        for k in 0..b.count as usize {
                             let view = match entries.get(k).copied().flatten() {
                                 // (A table keyed by its instructions' dimension, `shaders::table_keyed`:
                                 // 2D textures and 2D arrays in the keyed view.)

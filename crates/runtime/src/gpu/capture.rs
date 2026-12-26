@@ -766,29 +766,43 @@ fn watch_texels(cp: &Cp, x: u32, y: u32) -> Option<String> {
             });
         }
     };
-    if let Some(s) = super::exec::color_surface(cp, 0).ok().flatten() {
+    let mut failed = Vec::new();
+    for slot in 0..8 {
+        let s = match super::exec::color_surface(cp, slot) {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(e) => {
+                failed.push(format!("cb{slot} not read: {e}"));
+                continue;
+            }
+        };
         let (x, y) = scaled(x, y, s.width, s.height);
         if x < s.width && y < s.height {
-            if let Ok((raw, fmt)) = super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
+            match super::images::with(|im| -> Result<(Vec<u8>, hal::Format), String> {
                 let t = im.target(&s)?;
                 Ok((im.read_back_texel(t.image, t.key.format, super::hal::Aspects::COLOR, x, y)?, t.key.format))
             }) {
-                note((s.base, false), raw, format!("cb0 {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height));
+                Ok((raw, fmt)) => note((s.base, false), raw, format!("cb{slot} {:#x} {}x{} {fmt:?} px({x},{y})", s.base, s.width, s.height)),
+                Err(e) => failed.push(format!("cb{slot} {:#x} not read: {e}", s.base)),
             }
         }
     }
     if let Some(d) = super::exec::depth_surface(cp).filter(|d| super::images::aspects(d.format).contains(super::hal::Aspects::DEPTH)) {
         let (x, y) = scaled(x, y, d.width, d.height);
         if x < d.width && y < d.height {
-            if let Ok(raw) = super::images::with(|im| -> Result<Vec<u8>, String> {
+            match super::images::with(|im| -> Result<Vec<u8>, String> {
                 let t = im.target(&d)?;
                 im.read_back_texel(t.image, t.key.format, super::hal::Aspects::DEPTH, x, y)
             }) {
-                let z = (raw.len() == 4).then(|| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
-                note((d.base, true), raw, format!("depth {:#x} z({x},{y}){}", d.base, z.map(|z| format!(" = {z}")).unwrap_or_default()));
+                Ok(raw) => {
+                    let z = (raw.len() == 4).then(|| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+                    note((d.base, true), raw, format!("depth {:#x} z({x},{y}){}", d.base, z.map(|z| format!(" = {z}")).unwrap_or_default()));
+                }
+                Err(e) => failed.push(format!("depth {:#x} not read: {e}", d.base)),
             }
         }
     }
+    out.append(&mut failed);
     (!out.is_empty()).then(|| out.join("; "))
 }
 

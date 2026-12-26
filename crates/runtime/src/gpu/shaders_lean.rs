@@ -586,7 +586,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         // (`DS_LEAN_RUNTIME=1`: read-only runtime buffers take the lean path.
         // Wolverine: 90% of the preparations left to the full path, 2.3 us there vs 0.9 here.)
         let runtime_ok = r.runtime && r.kind == ResKind::Buffer && !r.written && lean_runtime();
-        let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables) || translate::learned_table(&plan, i, translate::Learn::Pools));
+        let learned = r.kind == ResKind::ImageTable && (translate::learned_table(&plan, i, translate::Learn::Tables(0)) || translate::learned_table(&plan, i, translate::Learn::Pools(0)));
         let table_ok = r.kind == ResKind::ImageTable && !r.written && !learned && lean_tables() != 0;
         let table = table_ok.then(|| (super::image_facts_of(key, insts, &plan, i), r.table.is_some_and(|pc| plan.table_picks.contains_key(&pc))));
         if r.kind == ResKind::ImageTable && !table_ok || (r.runtime && !runtime_ok) || r.open || r.picked {

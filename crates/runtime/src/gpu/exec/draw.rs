@@ -1856,7 +1856,7 @@ pub(crate) fn precompile_gfx_translations(vs: StageTr, ps: Option<StageTr>, stat
         depth_clamp: state.depth_clamp,
         fill: state.fill,
     };
-    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
+    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| b.count).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     if gfx_known(hkey) {
@@ -1921,7 +1921,7 @@ pub(crate) fn gfx_live_ahead(vs: StageTr, ps: Option<StageTr>, state: &GfxState,
         depth_clamp: state.depth_clamp,
         fill: state.fill,
     };
-    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
+    let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| b.count).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= hal::caps().max_push_bindings;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     if gfx_known(hkey) {
@@ -2893,7 +2893,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let geo_stage = if mesh { hal::ShaderStages::MESH } else { hal::ShaderStages::VERTEX };
     for (tr, st) in [(Some(vs.0), geo_stage), (ps.map(|p| p.0), hal::ShaderStages::FRAGMENT)] {
         let Some(tr) = tr else { continue };
-        bindings.extend(super::descriptor_bindings(&tr.out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: super::binding_count(b.kind), stages: st }));
+        bindings.extend(super::descriptor_bindings(&tr.out).map(|b| hal::BindingDesc { binding: b.binding, kind: descriptor_type(b.kind), count: b.count, stages: st }));
     }
     if let Some(n) = shared_binding(&bindings) {
         return Err(format!("vs {:#x} and ps {:#x} both use binding {n}", vs.1, ps.map_or(0, |p| p.1)));

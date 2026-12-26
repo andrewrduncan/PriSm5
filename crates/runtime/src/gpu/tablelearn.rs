@@ -7,12 +7,19 @@
 //! the offset (`BindingKind::Missed`), and the program's next preparation after the batch
 //! completed binds it.
 
-use rdna::translate::{missed_slot, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
+//!
+//! A table that is full grows (`Learn::len`: 64 entries, 256, 1024), its programs translated anew;
+//! only the longest gives up entries for others.
+
+use rdna::translate::{missed_slot, Learn, IMAGE_TABLE_LEN, MISSED_DWORDS, MISSED_SLOTS};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Entries learned per table (the last one bound stays empty: the misses').
+/// Entries learned per table that has not grown (the last one bound stays empty: the misses').
 const KEPT: usize = IMAGE_TABLE_LEN as usize - 1;
+/// Descriptors the learned tables of one program may have together: a batch's pool holds 8192
+/// sampled images (`exec::POOL_LIMITS`), for both stages of a draw and what else they bind.
+const TOGETHER: u32 = 6144;
 /// A full table gives up its oldest entries, at most `TURN` of them in `AGE`, and only those
 /// bound for that long; a note that could not be used is taken away after `AGE`, to come again.
 const AGE: Duration = Duration::from_secs(2);
@@ -29,6 +36,9 @@ struct Table {
     /// Offsets in rising order, with when each was learned; none: bound from the start
     /// (`SEEDED`), which gives way to any learned one, the highest first.
     at: Vec<(u32, Option<Instant>)>,
+    /// How often it has grown, and how often it may (`most_growth`).
+    growth: u8,
+    most: u8,
     /// Entries given up since `turn`.
     given: u32,
     turn: Instant,
@@ -38,12 +48,21 @@ struct Table {
 }
 
 impl Table {
+    /// Entries it holds as long as it is.
+    fn kept(&self) -> usize {
+        Learn::Tables(self.growth).len() as usize - 1
+    }
+
     /// Adds the entry at `off`; false when there is no room for it now.
     fn add(&mut self, off: u32, now: Instant) -> bool {
         if self.at.binary_search_by_key(&off, |e| e.0).is_ok() {
             return true;
         }
-        if self.at.len() >= KEPT {
+        // (Entries bound from the start go first: they were not asked for.)
+        if self.at.len() >= self.kept() && self.growth < self.most && self.at.iter().all(|e| e.1.is_some()) {
+            self.growth += 1;
+        }
+        if self.at.len() >= self.kept() {
             if now.duration_since(self.turn) >= AGE {
                 (self.turn, self.given) = (now, 0);
             }
@@ -88,14 +107,15 @@ pub fn set_notes(p: *mut u32) {
 
 /// The number of table `id` (plan, resource), whose offsets count from `base` and which has
 /// `room` bytes from there, and the offsets of the entries to bind. `of`: how many
-/// entries the table has, and the offset of the k-th (none: before offset 0).
-pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>)) -> (u32, Vec<u32>) {
+/// entries the table has, and the offset of the k-th (none: before offset 0). `most`: how often it
+/// may grow; with the rest, how often it has.
+pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Option<u32>), most: u8) -> (u32, Vec<u32>, u8) {
     let mut g = TABLES.lock();
     let t = g.get_or_insert_with(Tables::default);
     let n = match t.by.get(&id) {
         Some(&n) => n,
         None => {
-            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), given: 0, turn: Instant::now(), watched: 0 });
+            t.all.push(Table { base, room, at: seeds(room, of.0, of.1), growth: 0, most, given: 0, turn: Instant::now(), watched: 0 });
             let n = t.all.len() as u32;
             t.by.insert(id, n);
             n
@@ -103,7 +123,18 @@ pub fn list(id: (u64, u32), base: u64, room: u64, of: (u64, impl Fn(u64) -> Opti
     };
     let e = &mut t.all[n as usize - 1];
     (e.base, e.room) = (base, room);
-    (n, e.at.iter().map(|x| x.0).collect())
+    (n, e.at.iter().map(|x| x.0).collect(), e.growth)
+}
+
+/// How often the learned tables of a program may grow (`DS_LEARN_GROW=0`: never).
+pub fn most_growth(plan: &rdna::analysis::Plan) -> u8 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_LEARN_GROW").ok().as_deref() != Some("0")) {
+        return 0;
+    }
+    let of = |l: Learn| (0..plan.resources.len()).filter(|&r| rdna::translate::learned_table(plan, r, l)).count() as u32;
+    let tables = of(Learn::Tables(0)).max(of(Learn::Pools(0)));
+    (0..=Learn::MOST).rev().find(|&g| tables * Learn::Tables(g).len() <= TOGETHER).unwrap_or(0)
 }
 
 /// The number of table `id` (plan, resource) of program `program`, whose entries the draw's
@@ -117,7 +148,7 @@ pub fn watch(id: (u64, u32), program: u64) -> u32 {
     if let Some(&n) = t.by.get(&id) {
         return n;
     }
-    t.all.push(Table { base: 0, room: 0, at: Vec::new(), given: 0, turn: Instant::now(), watched: program.max(1) });
+    t.all.push(Table { base: 0, room: 0, at: Vec::new(), growth: 0, most: 0, given: 0, turn: Instant::now(), watched: program.max(1) });
     let n = t.all.len() as u32;
     t.by.insert(id, n);
     n
@@ -207,13 +238,14 @@ fn names_texture(a: u64) -> bool {
 pub fn line() -> String {
     let g = TABLES.lock();
     let Some(t) = g.as_ref() else { return String::new() };
-    let full = t.all.iter().filter(|e| e.at.len() >= KEPT).count();
+    let full = t.all.iter().filter(|e| e.at.len() >= e.kept()).count();
+    let grown = t.all.iter().filter(|e| e.growth > 0).count();
     let held: usize = t.all.iter().map(|e| e.at.len()).sum();
     let watched = t.all.iter().filter(|e| e.watched != 0).count();
     let v = [0, 1, 2].map(|k| STATS[k].load(Ordering::Relaxed));
     let by: Vec<String> = MISSED_BY.lock().iter().map(|p| format!("{p:#x}")).collect();
     format!(
-        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {full} tables full; {} entries learned, {} notes without use; picked by records a branch bounds: {watched} tables, {} misses{}\n",
+        "    texture tables read at offsets only the GPU knows: {} tables, {held} entries bound, {grown} tables grown, {full} full; {} entries learned, {} notes without use; picked by records a branch bounds: {watched} tables, {} misses{}\n",
         t.all.len() - watched,
         v[0],
         v[1],
@@ -234,7 +266,7 @@ mod tests {
     #[test]
     fn a_full_table_turns_over_slowly() {
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), given: 0, turn: t0, watched: 0 };
+        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 0, given: 0, turn: t0, watched: 0 };
         for k in (0..KEPT as u32).rev() {
             assert!(t.add(k * 32, t0 + Duration::from_millis((KEPT as u32 - k) as u64)));
         }
@@ -247,6 +279,21 @@ mod tests {
         assert!(t.at.iter().all(|e| e.0 < (KEPT as u32 - TURN) * 32 || e.0 >= 9000 * 32));
     }
 
+    /// A full table grows as often as it may, at once, and turns over only at its longest; entries
+    /// it had from the start go first.
+    #[test]
+    fn a_full_table_grows() {
+        let t0 = Instant::now();
+        let mut t = Table { base: 0, room: 1 << 20, at: Vec::new(), growth: 0, most: 1, given: 0, turn: t0, watched: 0 };
+        assert!((0..255).all(|k| t.add(k * 32, t0)));
+        assert_eq!((t.growth, t.at.len()), (1, 255));
+        assert!(!t.add(9000 * 32, t0));
+        let mut t = Table { base: 0, room: 1 << 20, at: seeds(1 << 20, 200, |k| Some(k as u32 * 32)), growth: 0, most: 1, given: 0, turn: t0, watched: 0 };
+        assert!((100..163).all(|k| t.add(k * 32, t0)));
+        assert_eq!((t.growth, t.at.len()), (0, KEPT));
+        assert!(t.add(163 * 32, t0) && t.growth == 1);
+    }
+
     /// A table of moderate size starts with its first entries; they give way to learned ones at
     /// once, the last first, and not to one another.
     #[test]
@@ -255,7 +302,7 @@ mod tests {
         assert!(seeds(1 << 20, SEEDED + 1, at).is_empty());
         assert_eq!(seeds(100, 200, at).iter().map(|e| e.0).collect::<Vec<_>>(), [0, 32, 64]);
         let t0 = Instant::now();
-        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), given: 0, turn: t0, watched: 0 };
+        let mut t = Table { base: 0, room: 200 * 32, at: seeds(200 * 32, 200, at), growth: 0, most: 0, given: 0, turn: t0, watched: 0 };
         assert!(t.at.len() == KEPT && t.add(32, t0) && t.at[1].1.is_none());
         // (More than `TURN` of them, with no wait.)
         assert!((100..120).all(|k| t.add(k * 32, t0)));
@@ -272,7 +319,7 @@ mod tests {
         let id = (0x5eed_0000_1234, 7);
         let w = watch(id, 0x8011_9013_d00);
         assert_eq!(watch(id, 0x8011_9013_d00), w);
-        let (l, _) = list(id, 0x1000, 1 << 20, (0, |_| None));
+        let (l, ..) = list(id, 0x1000, 1 << 20, (0, |_| None), 0);
         assert!(l != w && is_watched(w) && !is_watched(l));
         let mut notes = vec![0u32; MISSED_DWORDS as usize];
         set_notes(notes.as_mut_ptr());

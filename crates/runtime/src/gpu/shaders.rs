@@ -6415,21 +6415,21 @@ pub fn describe_read_owners(p: &Prepared) -> String {
 fn table_kind(p: &Prepared, i: usize) -> String {
     let plan = &p.tr.plan;
     let by_branch = plan.resources[i].table.and_then(|pc| plan.table_picks.get(&pc)).is_some_and(|l| l.by_branch());
-    let offsets = |at: u32| -> Vec<String> { p.sgpr_data.get(at as usize..).unwrap_or(&[]).iter().take(translate::IMAGE_TABLE_LEN as usize).take_while(|&&o| o != u32::MAX).map(|o| format!("{o:#x}")).collect() };
+    let offsets = |at: u32, len: u32| -> Vec<String> { p.sgpr_data.get(at as usize..).unwrap_or(&[]).iter().take(len as usize).take_while(|&&o| o != u32::MAX).map(|o| format!("{o:#x}")).collect() };
     // (The learning a list was written for: by the data's length, `learn_dwords`.)
     let base = translate::sgpr_data_dwords(plan) as usize;
-    let learn = [translate::Learn::Tables, translate::Learn::Pools].into_iter().find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
-    if let Some(at) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| translate::learn_info_offset(plan, i, l)) {
-        let number = p.sgpr_data.get((at + translate::IMAGE_TABLE_LEN) as usize).copied().unwrap_or(0);
+    let learn = (0..=translate::Learn::MOST).flat_map(|g| [translate::Learn::Tables(g), translate::Learn::Pools(g)]).find(|&l| translate::learn_dwords(plan, l) > 0 && p.sgpr_data.len() == base + translate::learn_dwords(plan, l) as usize);
+    if let Some((at, len)) = learn.filter(|&l| translate::learned_table(plan, i, l)).and_then(|l| Some((translate::learn_info_offset(plan, i, l)?, l.len()))) {
+        let number = p.sgpr_data.get((at + len) as usize).copied().unwrap_or(0);
         let kind = match number {
             _ if by_branch && super::tablelearn::is_watched(number) => "picked by bounded records and a base",
             0 => "listed whole",
             _ => "learned",
         };
-        return format!("{kind} (exact) at [{}]", offsets(at).join(" "));
+        return format!("{kind} (exact) at [{}]", offsets(at, len).join(" "));
     }
     match translate::pick_info_offset(plan, i).filter(|_| plan.resources[i].table.is_some_and(|pc| plan.table_picks.contains_key(&pc))) {
-        Some(at) => format!("picked by records at [{}]", offsets(at).join(" ")),
+        Some(at) => format!("picked by records at [{}]", offsets(at, translate::IMAGE_TABLE_LEN).join(" ")),
         None if by_branch => "bounded records not picked (tune pick_base 0, or learning off): in order".to_string(),
         None => "in order".to_string(),
     }
@@ -9091,6 +9091,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     // Tables with more entries than are bound: the offsets learned (`tablelearn`) and the table's
     // number; and the offsets of those bound whole, which `Spec::learn` lists too.
     let mut learned: Vec<(usize, Vec<u32>, u32)> = Vec::new();
+    // How often its learned tables have grown (`Learn::growth`).
+    let mut growth = 0;
     let mut bound_whole: Vec<usize> = Vec::new();
     spec.learn = translate::Learn::No;
     let many = plan.resources.len() >= MANY_RESOURCES && odd_null();
@@ -9354,7 +9356,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 let pool = !by_branch
                     && !whole
                     && super::tune::learn_tables() > 1
-                    && translate::learned_table(&plan, i, translate::Learn::Pools)
+                    && translate::learned_table(&plan, i, translate::Learn::Pools(0))
                     && pick.is_some_and(|l| had.map_or_else(|| rd.record_count(l, user), |t| t.records) > RECORDS);
                 let read_from = rd.reads.len();
                 let picked = pick.filter(|_| !pool).map(|l| match whole {
@@ -9379,20 +9381,21 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
                 };
                 // (Its list is a learned one's: an offset not in it reads the empty last entry.)
                 if by_branch && picked.is_some() && spec.learn == translate::Learn::No {
-                    spec.learn = translate::Learn::Tables;
+                    spec.learn = translate::Learn::Tables(0);
                 }
-                let learn = translate::learned_table(&plan, i, translate::Learn::Tables);
+                let learn = translate::learned_table(&plan, i, translate::Learn::Tables(0));
                 let mut number = 0;
                 let picked = match picked {
                     None if pool || cut && learn && super::tune::learn_tables() > 0 => {
                         let v = Vsharp::decode(&w);
                         let entries = v.extent().checked_sub(l.start as u64 + 32).map_or(0, |room| room / l.stride as u64 + 1);
-                        let (k, p) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset));
+                        let (k, p, g) = super::tablelearn::list((plan_key, i as u32), v.base + l.first() as u64, v.extent().saturating_sub(l.first() as u64), (entries, offset), super::tablelearn::most_growth(&plan));
                         number = k;
+                        growth = growth.max(g);
                         if pool {
-                            spec.learn = translate::Learn::Pools;
+                            spec.learn = translate::Learn::Pools(0);
                         } else if spec.learn == translate::Learn::No {
-                            spec.learn = translate::Learn::Tables;
+                            spec.learn = translate::Learn::Tables(0);
                         }
                         Some(p)
                     }
@@ -9439,6 +9442,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
     }
+    // (One length for all of a program's: that of its longest.)
+    spec.learn = spec.learn.grown(growth);
     if spec.learn != translate::Learn::No {
         for (i, p) in picks.iter().filter(|(i, _)| translate::learned_table(&plan, *i, spec.learn)) {
             learned.push((*i, p.clone(), 0));
@@ -9650,10 +9655,11 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         sgpr_data.resize((translate::sgpr_data_dwords(&tr.plan) + translate::learn_dwords(&tr.plan, spec.learn)) as usize, 0);
         for (r, p, number) in &learned {
             let Some(at) = translate::learn_info_offset(&tr.plan, *r, spec.learn) else { continue };
-            let list = &mut sgpr_data[at as usize..][..translate::IMAGE_TABLE_LEN as usize + 1];
+            let len = spec.learn.len() as usize;
+            let list = &mut sgpr_data[at as usize..][..len + 1];
             list.fill(u32::MAX);
             list[..p.len()].copy_from_slice(p);
-            list[translate::IMAGE_TABLE_LEN as usize] = *number;
+            list[len] = *number;
         }
     }
     // (The V#s bound for those the program picks.)
@@ -9667,8 +9673,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         match r {
             Resolved::Image(t) => sgpr_data[ri + translate::RES_INFO_DWORDS as usize * k] = super::lodstats::info(t),
             Resolved::ImageTable(entries) => {
-                let at = (translate::lod_info_offset(&tr.plan) + translate::IMAGE_TABLE_LEN * translate::table_slot(&tr.plan, k)) as usize;
-                for (j, t) in entries.iter().enumerate().take(translate::IMAGE_TABLE_LEN as usize) {
+                let at = translate::table_lod_offset(&tr.plan, k, spec.learn) as usize;
+                for (j, t) in entries.iter().enumerate().take(translate::table_len(&tr.plan, k, spec.learn) as usize) {
                     sgpr_data[at + j] = t.as_ref().map(super::lodstats::info).unwrap_or(0);
                 }
             }
