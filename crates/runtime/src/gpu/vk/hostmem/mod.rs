@@ -129,6 +129,7 @@ pub fn sub_buffer(c: &Ctx, parent: vk::Buffer, offset: u64, size: u64) -> Import
         let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(b.handle);
         let bi = c.shared(vk::BufferCreateInfo::default().size(size).usage(b.usage)).push_next(&mut ebi);
         let buf = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        crate::gpu::vk::note_usage(buf, bi.usage);
         let req = c.device.get_buffer_memory_requirements(buf);
         if at % req.alignment.max(1) != 0 || req.size > b.size - offset {
             c.device.destroy_buffer(buf, None);

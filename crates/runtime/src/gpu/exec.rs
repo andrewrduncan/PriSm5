@@ -4400,14 +4400,14 @@ fn cp_store_from_import_or_fe2(src: u64, bytes: u64) -> bool {
     }
 }
 
-/// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
-#[track_caller]
-/// Whether guest [base, base + size) lies in imported, mapped memory (the jump catcher reads it
-/// after the replay's quiesce, `replay_hash::picture`).
+/// Whether guest [base, base + size) is readable memory (the jump catcher reads it after the
+/// replay's quiesce, `replay_hash::picture`).
 pub(super) fn guest_mapped(base: u64, size: u64) -> bool {
     crate::mem::rg_readable(base, size) == Some(true) || span(base, size).is_some()
 }
 
+/// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
+#[track_caller]
 fn span(base: u64, size: u64) -> Option<(hal::Buffer, u64, u64)> {
     revalidate_spans();
     // (A buffer a program does without, at address 0: nothing is mapped there, and asking took
@@ -9671,13 +9671,29 @@ impl Exec {
         }
     }
 
+    /// Whether the hashes may copy from `b`: it was made with TRANSFER_SRC (`vk::transfer_src`);
+    /// any other source is left out and counted by where the binding placed it.
+    fn hash_source_ok(b: hal::Buffer, placement: &str) -> bool {
+        #[cfg(gpu_vulkan)]
+        let ok = super::vk::transfer_src(b) == Some(true);
+        #[cfg(not(gpu_vulkan))]
+        let ok = {
+            let _ = b;
+            false
+        };
+        if !ok {
+            super::replay_hash::no_source(placement);
+        }
+        ok
+    }
+
     /// `DS_REPLAY_HASH`: copies, on the card, the buffer bindings of dispatch `index` the plan
     /// marks read (`after` false: recorded before the dispatch) or written (true: after it) from
     /// the buffers the bindings use into this executor's staging buffer, between barriers that
     /// order them after all earlier work and before all later work and the host's read
     /// (`replay_hash`).
     fn replay_hash_copy(&mut self, p: &Prepared, bound: &Bound, index: u32, after: bool) {
-        let list: Vec<_> = bound.hash_ranges.iter().filter(|r| if after { r.4 } else { r.3 }).cloned().collect();
+        let list: Vec<_> = bound.hash_ranges.iter().filter(|r| if after { r.4 } else { r.3 }).filter(|r| Self::hash_source_ok(r.6.buffer, &format!("{:?}", r.5))).cloned().collect();
         if list.is_empty() {
             return;
         }
@@ -9719,6 +9735,7 @@ impl Exec {
                 list.push((u32::MAX, guest, n, "index buffer".to_string(), hal::BufferRange { buffer, offset, range: n }));
             }
         }
+        list.retain(|r| Self::hash_source_ok(r.4.buffer, &r.3));
         if list.is_empty() {
             return;
         }

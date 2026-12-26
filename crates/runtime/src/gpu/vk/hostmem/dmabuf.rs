@@ -335,6 +335,7 @@ fn import_chunked(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> 
         let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
         let bi = c.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
         let buf = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        crate::gpu::vk::note_usage(buf, bi.usage);
         let req = c.device.get_buffer_memory_requirements(buf);
         let offset = p.off - chunk_off;
         if req.alignment > 1 && offset % req.alignment != 0 || req.size > chunk_len - offset {
@@ -563,6 +564,7 @@ fn import_sparse(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
         let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
         let bi = c.shared(vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING)).push_next(&mut ebi);
         let buf = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer(sparse window): {e}"))?;
+        crate::gpu::vk::note_usage(buf, bi.usage);
         let req = c.device.get_buffer_memory_requirements(buf);
         let al = req.alignment.max(1);
         if size % al != 0 || req.size != size || pieces.iter().any(|p| p.off % al != 0 || p.len % al != 0) {
@@ -703,6 +705,7 @@ fn import_dmabuf(c: &Ctx, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> R
         let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
         let bi = c.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
         let buf = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+        crate::gpu::vk::note_usage(buf, bi.usage);
         let req = c.device.get_buffer_memory_requirements(buf);
         let bits = req.memory_type_bits & props.memory_type_bits;
         let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;

@@ -3600,6 +3600,7 @@ fn make_mirror_sized(note: &dyn Fn(&str)) -> Result<Mirror, String> {
     crate::info!("resident: making the mirror: a sparse buffer of {} GiB, at the address the driver gives", size >> 30);
     note(&format!("mirror: creating a sparse buffer of {} MiB, usage {:#x}", size >> 20, c.addressable(usage).as_raw()));
     let buf = unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} GiB): {e}", size >> 30))?;
+    crate::gpu::vk::note_usage(buf, bi.usage);
     note("mirror: created; asking what memory it needs");
     let req = unsafe { c.device.get_buffer_memory_requirements(buf) };
     note(&format!("mirror: pages of {} KiB, memory types {:#x}; asking for its address", req.alignment >> 10, req.memory_type_bits));
@@ -6530,6 +6531,7 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
             bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
         }
         bufs.push(unsafe { c.device.create_buffer(&bi, None) }.map_err(|e| format!("vkCreateBuffer (sparse, {} MiB): {e}", MARK_BYTES >> 20))?);
+        crate::gpu::vk::note_usage(*bufs.last().unwrap(), bi.usage);
     }
     let drop_all = |bufs: &[hal::Buffer]| unsafe {
         for &b in bufs {

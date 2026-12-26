@@ -25,6 +25,22 @@ fn validation_requested(value: Option<&std::ffi::OsStr>) -> bool {
 
 use ash::vk;
 use parking_lot::Mutex;
+
+/// Each buffer's usage as created, by handle: kept only with `DS_REPLAY_HASH=1` (the jump catcher
+/// copies only from buffers made with TRANSFER_SRC, `transfer_src`). Every `vkCreateBuffer` of the
+/// GPU code notes it, so a handle the driver gives again carries its new buffer's usage.
+static BUFFER_USAGE: Mutex<Option<std::collections::HashMap<u64, u32>>> = Mutex::new(None);
+
+pub fn note_usage(buf: vk::Buffer, usage: vk::BufferUsageFlags) {
+    if crate::gpu::replay_hash::enabled() {
+        BUFFER_USAGE.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(buf), usage.as_raw());
+    }
+}
+
+/// Whether `buf` was made with TRANSFER_SRC (None: not noted).
+pub fn transfer_src(buf: vk::Buffer) -> Option<bool> {
+    BUFFER_USAGE.lock().as_ref()?.get(&vk::Handle::as_raw(buf)).map(|u| u & vk::BufferUsageFlags::TRANSFER_SRC.as_raw() != 0)
+}
 use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3589,6 +3605,7 @@ impl Ctx {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::vk::note_usage(buf, bi.usage);
             let req = self.device.get_buffer_memory_requirements(buf);
             let mem = match self.alloc_buffer_mem(req, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(m) => m,
@@ -3623,6 +3640,7 @@ impl Ctx {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::vk::note_usage(buf, bi.usage);
             let req = self.device.get_buffer_memory_requirements(buf);
             // (The buffer destroyed when its memory fails: a refused allocation retried by every
             // batch had left one buffer behind each time.)
@@ -3664,6 +3682,7 @@ impl Ctx {
             let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::vk::note_usage(buf, bi.usage);
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -3710,6 +3729,7 @@ impl Ctx {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::vk::note_usage(buf, bi.usage);
             let req = self.device.get_buffer_memory_requirements(buf);
             let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let mem = match self.alloc_buffer_mem(req, want) {
@@ -3747,6 +3767,7 @@ impl Ctx {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::vk::note_usage(buf, bi.usage);
             let req = self.device.get_buffer_memory_requirements(buf);
             // Prefer cached host memory: results are read back by the CPU
             // (buffer write-back), which is very slow from write-combined memory.
@@ -3773,6 +3794,7 @@ impl Ctx {
             let mut out = Vec::new();
             for at in (0..n).map(|i| i * size) {
                 let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+                crate::gpu::vk::note_usage(buf, bi.usage);
                 let req = self.device.get_buffer_memory_requirements(buf);
                 if req.size > size || at % req.alignment != 0 {
                     self.device.destroy_buffer(buf, None);
@@ -3793,6 +3815,7 @@ impl Ctx {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            crate::gpu::vk::note_usage(buf, bi.usage);
             let req = self.device.get_buffer_memory_requirements(buf);
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let pick = |not: vk::MemoryPropertyFlags| {

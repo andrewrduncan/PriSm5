@@ -80,6 +80,12 @@ pub fn vs_bind() -> bool {
 /// it split: [before a draw that would have stayed in its pass, after each copied draw].
 static DRAWS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static SPLITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Copies left out: a source buffer not made with TRANSFER_SRC, by its placement.
+static NO_SOURCE: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+pub fn no_source(placement: &str) {
+    *NO_SOURCE.lock().entry(placement.to_string()).or_insert(0) += 1;
+}
+
 pub fn draw_skipped() {
     DRAWS_SKIPPED.fetch_add(1, Ordering::Relaxed);
 }
@@ -419,9 +425,20 @@ pub fn picture(i: u32, jump: bool) {
     }
     let mut d = DRAWS.lock();
     let here = d.values().filter(|e| e.it == i).count();
+    // (A whole iteration with copies on and no draw copied: the catcher sees nothing. Said at the
+    // first, and after five in a row a line the start's script ends on.)
+    static EMPTY_RUN: AtomicU32 = AtomicU32::new(0);
     if here == 0 {
+        let n = EMPTY_RUN.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            crate::warn!("replay catch: iteration {i} with hash_draws 2 copied no draw");
+        }
+        if n == 5 {
+            crate::warn!("replay catch: STOP: 5 iterations in a row with hash_draws 2 and no draw copied (the last {i})");
+        }
         return;
     }
+    EMPTY_RUN.store(0, Ordering::Relaxed);
     if !jump {
         if i >= 2 {
             for e in d.values_mut().filter(|e| e.it == i) {
@@ -618,6 +635,11 @@ pub fn report(iterations: u32) {
     if first.is_empty() {
         crate::info!("replay hash: no command with equal reads and differing writes");
     }
+    let ns = NO_SOURCE.lock();
+    if !ns.is_empty() {
+        crate::info!("replay hash: copies left out, source buffer not made with TRANSFER_SRC (by placement): {:?}", *ns);
+    }
+    drop(ns);
     let addr: Vec<String> = BY_ADDRESS.lock().iter().map(|((cs, code), n)| format!("cs {cs:#x} code {code:016x} ({n})")).collect();
     if !addr.is_empty() {
         crate::info!("replay hash: programs reaching memory by an address of their own (not covered): {}", addr.join(", "));
