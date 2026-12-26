@@ -337,7 +337,7 @@ pub mod tune {
         Tunable { name: "extent_shared", env: "DS_EXTENT_SHARED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "extent_kept", env: "DS_EXTENT_KEPT", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_284", env: "DS_RESERVED_284", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "live_views", env: "DS_LIVE_VIEWS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
@@ -726,6 +726,15 @@ pub mod tune {
         get(EXTENT_SHARED) != 0
     }
 
+    /// The view of a texture the CPU rewrites often kept by each recording thread for the rest of a
+    /// frame, once a use in it took in what was written (`Images::view_as`), instead of asked
+    /// for under the image cache's lock at every use. 0: asked for each time. 2 (diagnosis): asked
+    /// for each time and compared with the kept one (the status line's differences). Live.
+    #[inline]
+    pub fn live_views() -> u64 {
+        get(LIVE_VIEWS)
+    }
+
     /// How far a table is mapped (`holes::mapped_extent`), kept over mapping changes that can't
     /// alter it, instead of asked again by every recording thread, under the mapping table's lock,
     /// after a change anywhere. 0: asked again; 2: both, compared (the status line counts
@@ -1041,6 +1050,7 @@ pub mod tune {
     const SCRUB_STEPS: usize = 273;
     const EXTENT_SHARED: usize = 281;
     const EXTENT_KEPT: usize = 282;
+    const LIVE_VIEWS: usize = 284;
 
     /// The own memory of a block view stored in its texture for `EMPTY_AFTER` flips is given back
     /// (`Images::empty_placed`); made again when the two are parted.
@@ -1762,6 +1772,7 @@ pub mod tune {
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
         assert_eq!(ALL[EXTENT_SHARED].name, "extent_shared");
         assert_eq!(ALL[EXTENT_KEPT].name, "extent_kept");
+        assert_eq!(ALL[LIVE_VIEWS].name, "live_views");
     }
 
     #[cfg(test)]
@@ -5265,6 +5276,7 @@ pub fn status_ex(with_stacks: bool) -> String {
     s.push_str(&gpures::status());
     s.push_str(&holes::line());
     s.push_str(&holes::extents_line());
+    s.push_str(&images::live_views_line());
     s.push_str(&exec::table_windows_line());
     s.push_str(&profile_summary());
     s.push_str(&exec::shader_profile());
