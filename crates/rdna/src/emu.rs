@@ -381,14 +381,6 @@ fn unpack(fmt: u16, raw: &[u32; 4]) -> Option<([u32; 4], usize)> {
     Some((out, fm.components()))
 }
 
-/// The bytes a formatted buffer store (`buffer_store_format_*`, not d16) writes for one element
-/// of the unified format `fmt` from the register values `vals`: each component converted as the
-/// emulator's store converts it (`pack`). None: a format the emulator does not store.
-pub fn buffer_store_element(fmt: u16, vals: [u32; 4]) -> Option<Vec<u8>> {
-    let (raw, n) = pack(fmt, &vals, false)?;
-    Some(raw.iter().flat_map(|x| x.to_le_bytes()).take(n as usize).collect())
-}
-
 fn pack(fmt: u16, vals: &[u32; 4], image_store: bool) -> Option<([u32; 4], u32)> {
     let fm = format::gfx10(fmt).filter(|f| !f.block && f.components() > 0)?;
     let mut raw = [0u32; 4];

@@ -655,7 +655,7 @@ pub mod tune {
     }
 
     /// The fill kernel (`verify::FILL`) through a buffer format that converts its value: 1, its
-    /// element as the formatted store packs it (`rdna::emu::buffer_store_element`) is its value when
+    /// element as the formatted store packs it (`verify::stored_element`) is its value when
     /// that element repeats one 32-bit word over the stride, so the dispatch becomes a buffer fill
     /// in place and a GPU-written colour image it covers whole is cleared to that texel
     /// (`Images::word_filled`) instead of reloaded; 0: such a fill stays a dispatch, its writes

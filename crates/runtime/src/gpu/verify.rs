@@ -328,8 +328,53 @@ pub fn fill_value(p: &Prepared) -> Option<((u64, u64), u32)> {
     Some(((d.base, d.num_records as u64 * d.stride.max(1) as u64), v))
 }
 
+/// The bytes `buffer_store_format_xyzw` writes for one element of the unified format `fmt` from the
+/// register values `vals`: the emulator runs that one store, and what it wrote is the answer (each
+/// pair once). None: a format the emulator does not store.
+fn stored_element(fmt: u16, vals: [u32; 4]) -> Option<Vec<u8>> {
+    struct Caught(Vec<u8>);
+    impl rdna::emu::Env for Caught {
+        fn read(&mut self, _: u64, out: &mut [u8]) -> bool {
+            out.fill(0);
+            false
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            let at = (addr - AT) as usize;
+            self.0.resize(self.0.len().max(at + data.len()), 0);
+            self.0[at..at + data.len()].copy_from_slice(data);
+        }
+        fn texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32) -> Option<[u32; 4]> {
+            None
+        }
+        fn store_texel(&mut self, _: &[u32; 8], _: u32, _: u32, _: u32, _: u32, _: [u32; 4]) {}
+    }
+    const AT: u64 = 0x1000;
+    // v_mov_b32 v0..v3, s4..s7; buffer_store_format_xyzw v0, off, s[0:3], 0; s_endpgm
+    const STORE: [u32; 7] = [0x7E00_0204, 0x7E02_0205, 0x7E04_0206, 0x7E06_0207, 0xE01C_0000, 0x8000_0000, 0xBF81_0000];
+    type Known = std::collections::HashMap<(u16, [u32; 4]), Option<Vec<u8>>>;
+    static KNOWN: parking_lot::Mutex<Option<Known>> = parking_lot::Mutex::new(None);
+    let mut known = KNOWN.lock();
+    let known = known.get_or_insert_with(Default::default);
+    if let Some(e) = known.get(&(fmt, vals)) {
+        return e.clone();
+    }
+    let insts = rdna::decode_program(&STORE).ok()?;
+    let mut to = Caught(Vec::new());
+    // (No stride, bounds by "no records" only: the element itself is all that is asked.)
+    let mut user = vec![AT as u32, 0, 1, 0xFAC | (fmt as u32 & 0x7F) << 12 | 2 << 28];
+    user.extend(vals);
+    let launch = rdna::emu::Launch { wave64: false, local_size: [1; 3], rsrc2: 8 << 1, user, group: [0; 3], threads: [0; 3], lds_bytes: 0, code_base: 0, float_mode: 0xC0, probe: None };
+    let ran = rdna::emu::Group::new(&insts, &mut to, launch).run(100).is_ok();
+    let e = (ran && !to.0.is_empty()).then_some(to.0);
+    if known.len() >= 1 << 12 {
+        known.clear();
+    }
+    known.insert((fmt, vals), e.clone());
+    e
+}
+
 /// The element the fill kernel (`FILL`) stores through its V#: s4..s7 packed by the V#'s format
-/// as the formatted store packs them (`rdna::emu::buffer_store_element`); None when its V# swizzles
+/// as the formatted store packs them (`stored_element`); None when its V# swizzles
 /// (components, thread ids, addresses), when the element does not fill the stride (the bytes
 /// between would keep what they held), or for a format the store does not convert.
 fn fill_element(p: &Prepared) -> Option<(Vsharp, Vec<u8>)> {
@@ -340,7 +385,7 @@ fn fill_element(p: &Prepared) -> Option<(Vsharp, Vec<u8>)> {
     if d.dst_sel != 0xFAC || d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 {
         return None;
     }
-    let e = rdna::emu::buffer_store_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
+    let e = stored_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
     (!e.is_empty() && e.len() == d.stride as usize).then_some((d, e))
 }
 
@@ -560,7 +605,7 @@ pub const DCC_BLOCK_BYTES: u32 = 256;
 /// The fill kernel (`FILL`) storing one element at the start of every DCC block of a range (its
 /// stride `DCC_BLOCK_BYTES`): the pass of a single-colour fast clear, which writes the clear
 /// colour into each block's first texel. (base, bytes the dispatch reaches, the element as the
-/// formatted store packs s4..s7 through the V#'s format, `rdna::emu::buffer_store_element`).
+/// formatted store packs s4..s7 through the V#'s format, `stored_element`).
 pub fn block_origin_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, Vec<u8>)> {
     if p.user.len() < 8 || !is_fill(p) {
         return None;
@@ -569,7 +614,7 @@ pub fn block_origin_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], thread
     if d.stride != DCC_BLOCK_BYTES || d.add_tid || d.raw[1] >> 30 != 0 || d.oob_select > 1 {
         return None;
     }
-    let e = rdna::emu::buffer_store_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
+    let e = stored_element(d.format as u16, [p.user[4], p.user[5], p.user[6], p.user[7]])?;
     if e.is_empty() || e.len() > d.stride as usize || flat_index(p, groups, local).is_err() {
         return None;
     }
@@ -759,10 +804,10 @@ fn fill(c: &Check) -> Result<String, String> {
 }
 
 /// `fill`'s check of a fill through a converting format (`tune fill_formats` 2): sampled elements
-/// against the element `rdna::emu::buffer_store_element` packs from s4..s7, which is the value a
+/// against the element `stored_element` packs from s4..s7, which is the value a
 /// converted fill takes (`fill_element`).
 fn converted_fill_check(c: &Check, v: &Vsharp) -> Result<String, String> {
-    let e = rdna::emu::buffer_store_element(v.format as u16, [c.user[4], c.user[5], c.user[6], c.user[7]]).ok_or_else(|| format!("unverifiable: format {}", v.format))?;
+    let e = stored_element(v.format as u16, [c.user[4], c.user[5], c.user[6], c.user[7]]).ok_or_else(|| format!("unverifiable: format {}", v.format))?;
     if v.stride as usize != e.len() || v.dst_sel != 0xFAC {
         return Err(format!("unverifiable: stride {} dst_sel {:#x} for a {}-byte element", v.stride, v.dst_sel, e.len()));
     }
@@ -868,12 +913,15 @@ mod tests {
     fn a_converted_fill_element_is_one_word_only_when_it_repeats_one() {
         let f = |x: f32| x.to_bits();
         // RGBA8 UNORM (unified format 56): opaque red packs to ff 00 00 ff, one word.
-        let red = rdna::emu::buffer_store_element(56, [f(1.0), f(0.0), f(0.0), f(1.0)]).unwrap();
+        let red = stored_element(56, [f(1.0), f(0.0), f(0.0), f(1.0)]).unwrap();
         assert_eq!(red, [0xff, 0, 0, 0xff]);
+        // (Asked again: the answer kept. No format: nothing stored.)
+        assert_eq!(stored_element(56, [f(1.0), f(0.0), f(0.0), f(1.0)]).as_ref(), Some(&red));
+        assert_eq!(stored_element(0, [0; 4]), None);
         assert_eq!(repeated_word(&red), Some(0xff00_00ff));
         // Four equal 32-bit floats (32_32_32_32_FLOAT, 77): one word; different ones: none.
-        assert_eq!(repeated_word(&rdna::emu::buffer_store_element(77, [f(0.5); 4]).unwrap()), Some(f(0.5)));
-        assert_eq!(repeated_word(&rdna::emu::buffer_store_element(77, [f(0.5), f(0.5), f(0.5), f(1.0)]).unwrap()), None);
+        assert_eq!(repeated_word(&stored_element(77, [f(0.5); 4]).unwrap()), Some(f(0.5)));
+        assert_eq!(repeated_word(&stored_element(77, [f(0.5), f(0.5), f(0.5), f(1.0)]).unwrap()), None);
         // Elements of 1 or 2 bytes repeat themselves; 3 or 6 bytes never make one word.
         assert_eq!(repeated_word(&[0x12, 0x34]), Some(0x3412_3412));
         assert_eq!(repeated_word(&[7]), Some(0x0707_0707));
