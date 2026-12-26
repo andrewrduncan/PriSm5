@@ -1519,7 +1519,7 @@ pub(crate) fn reap_images_now() -> usize {
 const REAP_IMAGE_BYTES: u64 = 256 << 20;
 
 fn reap_dead_spans() {
-    if GRAVEYARD_LEN.load(Ordering::Acquire) == 0 {
+    if GRAVEYARD_LEN.load(Ordering::Acquire) == 0 || super::tune::keep_dead() {
         return;
     }
     backlog_watch(oldest_open_gen());

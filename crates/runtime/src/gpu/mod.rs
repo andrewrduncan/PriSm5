@@ -338,7 +338,7 @@ pub mod tune {
         Tunable { name: "reserved_282", env: "DS_RESERVED_282", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_285", env: "DS_RESERVED_285", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "keep_dead", env: "DS_KEEP_DEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
@@ -1046,6 +1046,7 @@ pub mod tune {
 
     const STENCIL_FEED: usize = 283;
     const QUEUE_SERIAL: usize = 284;
+    const KEEP_DEAD: usize = 285;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
@@ -1725,6 +1726,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_SHARE].name, "mirror_share");
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[QUEUE_SERIAL].name, "queue_serial");
+        assert_eq!(ALL[KEEP_DEAD].name, "keep_dead");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
@@ -1751,6 +1753,13 @@ pub mod tune {
     /// `queue_serial`'s value (1 all queues, else the one queue it names: `exec::queue_serial`).
     pub fn queue_serial_value() -> u64 {
         get(QUEUE_SERIAL)
+    }
+
+    /// `DS_KEEP_DEAD=1` (diagnosis, live): dropped import windows are never freed while it is
+    /// on (`exec::reap_dead_spans`): a card address that outlives its window still reads the
+    /// window's last contents instead of memory reused since. Pins their host memory.
+    pub fn keep_dead() -> bool {
+        get(KEEP_DEAD) != 0
     }
 
     /// Dispatches ordered by the title's synchronization only.
