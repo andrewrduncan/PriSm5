@@ -875,45 +875,198 @@ pub const PT_PAGE_SHIFT: u32 = 12;
 /// The rel space: the guest memory the page table, front end 2's mirror and their tables cover,
 /// as byte offsets from its start ("rel"). It is the one window [PT_BASE, PT_END). Every
 /// conversion between a guest address and a rel offset goes through [`rel`], [`rel_of`],
-/// [`guest`], [`rel_clip`], [`rel_holds`] and [`rel_meets`], and every size of it is [`REL_END`]: one place that
-/// says how guest memory lies in it (further areas behind it come later).
+/// [`guest`], [`rel_pieces`], [`rel_holds`] and [`rel_meets`]: one place that says how guest memory
+/// lies in it. [`REL_END`] is the span's size; up to [`EXTRA_AREAS_MAX`] extra areas (guest windows
+/// outside it) follow it in rel space ([`set_extra_areas`]), up to [`rel_end`].
 pub const REL_END: u64 = PT_END - PT_BASE;
 
-/// The rel offset of guest address `a`, which lies in the rel space or at its end.
+/// One extra area: guest [guest, guest + len) at rel [rel, rel + len), behind the span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub guest: u64,
+    pub len: u64,
+    pub rel: u64,
+}
+
+/// At most this many extra areas.
+pub const EXTRA_AREAS_MAX: usize = 2;
+
+static EXTRA: std::sync::OnceLock<Vec<Area>> = std::sync::OnceLock::new();
+
+/// The session's extra areas, in rel order (none until [`set_extra_areas`]).
 #[inline]
-pub const fn rel(a: u64) -> u64 {
-    a.wrapping_sub(PT_BASE)
+pub fn extra_areas() -> &'static [Area] {
+    EXTRA.get().map_or(&[], |v| v.as_slice())
+}
+
+/// The extra areas for guest windows `windows` ([start, end), page-aligned, outside the span, not
+/// overlapping, at most [`EXTRA_AREAS_MAX`]), laid behind the span in the order given; None if
+/// they break a rule.
+pub fn areas_for(windows: &[(u64, u64)]) -> Option<Vec<Area>> {
+    let page = 1u64 << PT_PAGE_SHIFT;
+    let mut out: Vec<Area> = Vec::new();
+    let mut at = REL_END;
+    for &(lo, hi) in windows {
+        let ok = lo < hi && lo % page == 0 && hi % page == 0 && !rel_meets_in(&[], lo, hi) && out.iter().all(|a| hi <= a.guest || lo >= a.guest + a.len);
+        if !ok || out.len() == EXTRA_AREAS_MAX {
+            return None;
+        }
+        out.push(Area { guest: lo, len: hi - lo, rel: at });
+        at += hi - lo;
+    }
+    Some(out)
+}
+
+/// Sets the session's extra areas, once, before anything converts an address of them (`areas_for`'s
+/// rules); false if they were set before or break a rule.
+pub fn set_extra_areas(windows: &[(u64, u64)]) -> bool {
+    areas_for(windows).is_some_and(|a| EXTRA.set(a).is_ok())
+}
+
+/// The end of the rel space: the span's, plus the extra areas.
+#[inline]
+pub fn rel_end() -> u64 {
+    rel_end_in(extra_areas())
+}
+
+/// [`rel_end`] for areas `x`.
+pub fn rel_end_in(x: &[Area]) -> u64 {
+    x.last().map_or(REL_END, |a| a.rel + a.len)
+}
+
+/// The rel offset of guest address `a`, which lies in the rel space or at the end of one of its
+/// parts (an exclusive end: prefer `rel(end - 1) + 1` past an extra area).
+#[inline]
+pub fn rel(a: u64) -> u64 {
+    rel_in(extra_areas(), a)
+}
+
+/// [`rel`] for areas `x`.
+#[inline]
+pub fn rel_in(x: &[Area], a: u64) -> u64 {
+    let r = a.wrapping_sub(PT_BASE);
+    if r <= REL_END || x.is_empty() {
+        return r;
+    }
+    x.iter().find(|e| a.wrapping_sub(e.guest) <= e.len).map_or(r, |e| e.rel + (a - e.guest))
 }
 
 /// The rel offset of guest address `a`; None outside the rel space.
 #[inline]
-pub const fn rel_of(a: u64) -> Option<u64> {
-    let r = rel(a);
-    if r < REL_END { Some(r) } else { None }
+pub fn rel_of(a: u64) -> Option<u64> {
+    rel_of_in(extra_areas(), a)
 }
 
-/// The guest address of rel offset `r` (at most [`REL_END`]).
+/// [`rel_of`] for areas `x`.
 #[inline]
-pub const fn guest(r: u64) -> u64 {
-    PT_BASE.wrapping_add(r)
+pub fn rel_of_in(x: &[Area], a: u64) -> Option<u64> {
+    let r = a.wrapping_sub(PT_BASE);
+    if r < REL_END {
+        return Some(r);
+    }
+    x.iter().find(|e| a.wrapping_sub(e.guest) < e.len).map(|e| e.rel + (a - e.guest))
 }
 
-/// The part of guest [lo, hi) the rel space holds, as guest addresses (empty when lo >= hi).
+/// The guest address of rel offset `r`, below [`rel_end`] (a part's start gives that part's
+/// start); `rel_end()` itself gives the last part's end. An exclusive end inside the rel space
+/// goes through [`guest_end`].
 #[inline]
-pub fn rel_clip(lo: u64, hi: u64) -> (u64, u64) {
-    (lo.max(PT_BASE), hi.min(PT_END))
+pub fn guest(r: u64) -> u64 {
+    guest_in(extra_areas(), r)
 }
 
-/// Whether the rel space holds all of guest [lo, hi).
+/// [`guest`] for areas `x`.
 #[inline]
-pub const fn rel_holds(lo: u64, hi: u64) -> bool {
-    lo >= PT_BASE && hi <= PT_END
+pub fn guest_in(x: &[Area], r: u64) -> u64 {
+    if r < REL_END || x.is_empty() {
+        return PT_BASE.wrapping_add(r);
+    }
+    match x.iter().find(|e| r.wrapping_sub(e.rel) < e.len) {
+        Some(e) => e.guest + (r - e.rel),
+        None if r == rel_end_in(x) => x[x.len() - 1].guest + x[x.len() - 1].len,
+        None => PT_BASE.wrapping_add(r),
+    }
+}
+
+/// The guest address an exclusive rel end `r` (above 0, at most [`rel_end`]) stands for: the end of
+/// the part its last byte lies in.
+#[inline]
+pub fn guest_end(r: u64) -> u64 {
+    guest(r - 1) + 1
+}
+
+/// The parts of guest [lo, hi) the rel space holds, one piece per part it meets (the span, then the
+/// extra areas, in rel order), as guest addresses; nothing when lo >= hi. Each piece is contiguous
+/// in guest memory and in rel space; two pieces never are together, so a run of rel space never
+/// crosses a part's border.
+#[inline]
+pub fn rel_pieces(lo: u64, hi: u64) -> RelPieces<'static> {
+    rel_pieces_in(extra_areas(), lo, hi)
+}
+
+/// [`rel_pieces`] for areas `x`.
+pub fn rel_pieces_in(x: &[Area], lo: u64, hi: u64) -> RelPieces<'_> {
+    RelPieces { x, lo, hi, k: 0 }
+}
+
+/// The iterator of [`rel_pieces`].
+#[derive(Clone)]
+pub struct RelPieces<'a> {
+    x: &'a [Area],
+    lo: u64,
+    hi: u64,
+    /// The next part: 0 the span, k + 1 extra area k.
+    k: usize,
+}
+
+impl Iterator for RelPieces<'_> {
+    type Item = (u64, u64);
+    fn next(&mut self) -> Option<(u64, u64)> {
+        while self.k <= self.x.len() {
+            let (s, e) = match self.k {
+                0 => (PT_BASE, PT_END),
+                k => (self.x[k - 1].guest, self.x[k - 1].guest + self.x[k - 1].len),
+            };
+            self.k += 1;
+            let (a, b) = (self.lo.max(s), self.hi.min(e));
+            if a < b {
+                return Some((a, b));
+            }
+        }
+        None
+    }
+}
+
+/// Whether one part of the rel space holds all of guest [lo, hi) (one piece: contiguous in rel).
+#[inline]
+pub fn rel_holds(lo: u64, hi: u64) -> bool {
+    rel_holds_in(extra_areas(), lo, hi)
+}
+
+/// [`rel_holds`] for areas `x`.
+#[inline]
+pub fn rel_holds_in(x: &[Area], lo: u64, hi: u64) -> bool {
+    (lo >= PT_BASE && hi <= PT_END) || x.iter().any(|e| lo >= e.guest && hi <= e.guest + e.len)
 }
 
 /// Whether guest [lo, hi) and the rel space have a byte in common.
 #[inline]
-pub const fn rel_meets(lo: u64, hi: u64) -> bool {
-    lo < PT_END && hi > PT_BASE
+pub fn rel_meets(lo: u64, hi: u64) -> bool {
+    rel_meets_in(extra_areas(), lo, hi)
+}
+
+/// [`rel_meets`] for areas `x`.
+#[inline]
+pub fn rel_meets_in(x: &[Area], lo: u64, hi: u64) -> bool {
+    (lo < PT_END && hi > PT_BASE) || x.iter().any(|e| lo < e.guest + e.len && hi > e.guest)
+}
+
+/// Whether a run of guest memory ending (exclusive) at `end` goes on at `p` in rel space too: `p`
+/// is `end` and both lie in the same part. Run builders merge only then, so runs split at the
+/// parts' borders.
+#[inline]
+pub fn rel_continues(end: u64, p: u64) -> bool {
+    p == end && rel_holds(end - 1, p + 1)
 }
 
 #[test]
@@ -923,9 +1076,44 @@ fn guest_addresses_and_rel_offsets_go_both_ways() {
         assert_eq!(guest(rel(a)), a);
     }
     assert_eq!((rel_of(PT_BASE - 1), rel_of(PT_END)), (None, None));
-    assert_eq!(rel_clip(0, u64::MAX), (PT_BASE, PT_END));
+    assert_eq!(rel_pieces(0, u64::MAX).collect::<Vec<_>>(), [(PT_BASE, PT_END)]);
+    assert_eq!(rel_pieces(PT_END, u64::MAX).count(), 0);
     assert!(rel_holds(PT_BASE, PT_END) && !rel_holds(PT_BASE - 1, PT_END) && !rel_holds(PT_BASE, PT_END + 1));
     assert!(rel_meets(PT_END - 1, PT_END + 9) && rel_meets(0, PT_BASE + 1) && !rel_meets(PT_END, PT_END + 9) && !rel_meets(0, PT_BASE));
+    assert!(rel_continues(PT_BASE + 0x2000, PT_BASE + 0x2000) && !rel_continues(PT_BASE + 0x2000, PT_BASE + 0x3000));
+    assert_eq!((rel_end(), guest(REL_END), guest_end(REL_END)), (REL_END, PT_END, PT_END));
+}
+
+#[test]
+fn extra_areas_lie_behind_the_span_and_split_pieces_at_their_borders() {
+    const G: u64 = 0x20_0000_0000;
+    const H: u64 = 0x50_0000_0000;
+    let v = areas_for(&[(H, H + 0x4000_0000), (G, G + 0x1000_0000)]).unwrap();
+    let x = v.as_slice();
+    assert_eq!((x[0].rel, x[1].rel), (REL_END, REL_END + 0x4000_0000));
+    assert_eq!(rel_end_in(x), REL_END + 0x5000_0000);
+    // Both ways, in each part; the parts' ends.
+    for a in [PT_BASE, PT_END - 1, H, H + 0x3fff_ffff, G, G + 0xfff_ffff] {
+        let r = rel_of_in(x, a).unwrap();
+        assert_eq!((guest_in(x, r), rel_in(x, a)), (a, r));
+    }
+    assert_eq!(rel_of_in(x, H + 0x4000_0000), None);
+    assert_eq!(rel_of_in(x, G - 1), None);
+    assert_eq!(guest_in(x, rel_end_in(x)), G + 0x1000_0000);
+    assert_eq!(guest_in(x, REL_END + 0x4000_0000), G);
+    assert_eq!(guest_in(x, REL_END - 1) + 1, PT_END);
+    // A guest range over the span's end and both areas: one piece per part, in rel order.
+    let p: Vec<_> = rel_pieces_in(x, PT_END - 0x1000, u64::MAX).collect();
+    assert_eq!(p, [(PT_END - 0x1000, PT_END), (H, H + 0x4000_0000), (G, G + 0x1000_0000)]);
+    assert_eq!(rel_pieces_in(x, G + 0x1000, G + 0x3000).collect::<Vec<_>>(), [(G + 0x1000, G + 0x3000)]);
+    assert!(rel_holds_in(x, H, H + 0x4000_0000) && !rel_holds_in(x, H, H + 0x4000_1000) && !rel_holds_in(x, PT_END - 1, PT_END + 1));
+    assert!(rel_meets_in(x, G - 1, G + 1) && !rel_meets_in(x, H + 0x4000_0000, G));
+    // The rules: page-aligned, outside the span, no overlap, at most two.
+    assert!(areas_for(&[(PT_END - 0x1000, PT_END + 0x1000)]).is_none());
+    assert!(areas_for(&[(G + 1, G + 0x1000)]).is_none());
+    assert!(areas_for(&[(G, G + 0x2000), (G + 0x1000, G + 0x3000)]).is_none());
+    assert!(areas_for(&[(G, G + 0x1000), (H, H + 0x1000), (H + 0x1000, H + 0x2000)]).is_none());
+    assert!(areas_for(&[]).is_some_and(|v| v.is_empty()));
 }
 
 /// Byte offset, from the table's address, of the u64 device address of

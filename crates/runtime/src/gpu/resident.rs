@@ -53,7 +53,7 @@
 //! here would. Pages another armed through the host (front end 2) are
 //! joined, not taken for read-only to the guest (`host_mark`).
 
-use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds, rel_meets};
+use rdna::translate::{guest, rel, REL_END, rel_holds, rel_meets, rel_pieces, rel_continues};
 use crate::gpu::hal;
 #[cfg(gpu_vulkan)]
 use crate::gpu::vk::FreeTracked as _;
@@ -331,8 +331,7 @@ fn tracked_parts(lo: u64, hi: u64) -> Vec<(u64, u64)> {
         return vec![(lo, hi)];
     }
     if enabled() {
-        let (a, e) = rel_clip(lo, hi);
-        return if a < e { vec![(a, e)] } else { Vec::new() };
+        return rel_pieces(lo, hi).collect();
     }
     let mut out: Vec<(u64, u64)> = Vec::new();
     let mut p = lo;
@@ -1492,17 +1491,18 @@ pub fn gpu_wrote(writes: &super::ranges::Ranges) {
     }
     let mut stale = 0;
     for (a, n) in writes.iter() {
-        let (lo, hi) = rel_clip(a & !(PAGE - 1), a.saturating_add(n).next_multiple_of(PAGE));
-        let mut p = lo;
-        while p < hi {
-            match chunk(p, false) {
-                Some(c) => {
-                    if c.pages[idx(p)].fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s & !ST_VALID) | ST_GPU_W)).is_ok_and(|s| s & ST_VALID != 0) {
-                        stale += 1;
+        for (lo, hi) in rel_pieces(a & !(PAGE - 1), a.saturating_add(n).next_multiple_of(PAGE)) {
+            let mut p = lo;
+            while p < hi {
+                match chunk(p, false) {
+                    Some(c) => {
+                        if c.pages[idx(p)].fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s & !ST_VALID) | ST_GPU_W)).is_ok_and(|s| s & ST_VALID != 0) {
+                            stale += 1;
+                        }
+                        p += PAGE;
                     }
-                    p += PAGE;
+                    None => p = ((p >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT,
                 }
-                None => p = ((p >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT,
             }
         }
     }
@@ -3854,15 +3854,12 @@ pub fn back_ahead_for(base: u64, len: u64) {
 
 fn back_ahead_for_any(base: u64, len: u64) {
     let Some(m) = MIRROR.get() else { return };
-    let (lo, hi) = rel_clip(base, base.saturating_add(len));
-    if lo >= hi {
-        return;
+    for (lo, hi) in rel_pieces(base, base.saturating_add(len)) {
+        let (a, e) = (lo & !(m.page - 1), hi.next_multiple_of(m.page));
+        if !backed_now(a, e - a) {
+            back_ahead_queue(a, e - a);
+        }
     }
-    let (a, e) = (lo & !(m.page - 1), hi.next_multiple_of(m.page));
-    if backed_now(a, e - a) {
-        return;
-    }
-    back_ahead_queue(a, e - a);
 }
 
 /// The helper: backs what in-order growth queued (`back_in`, the same
@@ -5636,7 +5633,7 @@ pub fn own_begin(ranges: &[(u64, u64)]) -> Option<std::sync::Arc<Owned>> {
     let _arming = arm_read(false);
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for &(a, e) in ranges {
-        let (lo, hi) = rel_clip(a & !(PAGE - 1), e.next_multiple_of(PAGE));
+        for (lo, hi) in rel_pieces(a & !(PAGE - 1), e.next_multiple_of(PAGE)) {
         let mut p = lo;
         while p < hi {
             let Some(c) = chunk(p, true) else {
@@ -5650,11 +5647,12 @@ pub fn own_begin(ranges: &[(u64, u64)]) -> Option<std::sync::Arc<Owned>> {
             }
             if !is_gprot(c, i) && c.pages[i].load(Ordering::Acquire) & ST_HOST == 0 {
                 match runs.last_mut() {
-                    Some(r) if r.1 == p => r.1 = p + PAGE,
+                    Some(r) if rel_continues(r.1, p) => r.1 = p + PAGE,
                     _ => runs.push((p, p + PAGE)),
                 }
             }
             p += PAGE;
+        }
         }
     }
     // Registered first: an access that faults from here on finds its
@@ -6220,24 +6218,25 @@ pub fn release_range(base: u64, len: u64) {
     if !mirror_mode() || len == 0 {
         return;
     }
-    let (lo, hi) = rel_clip(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE));
-    let mut p = lo;
-    while p < hi {
-        let Some(c) = chunk(p, false) else {
-            p = ((p >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT;
-            continue;
-        };
-        let i = idx(p);
-        if i & 63 == 0 && c.gdirty[i >> 6].load(Ordering::Acquire) == 0 && c.gprot[i >> 6].load(Ordering::Acquire) == 0 {
-            p += 64 * PAGE;
-            continue;
+    for (lo, hi) in rel_pieces(base & !(PAGE - 1), base.saturating_add(len).next_multiple_of(PAGE)) {
+        let mut p = lo;
+        while p < hi {
+            let Some(c) = chunk(p, false) else {
+                p = ((p >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT;
+                continue;
+            };
+            let i = idx(p);
+            if i & 63 == 0 && c.gdirty[i >> 6].load(Ordering::Acquire) == 0 && c.gprot[i >> 6].load(Ordering::Acquire) == 0 {
+                p += 64 * PAGE;
+                continue;
+            }
+            if is_gprot(c, i) {
+                settle(p, false);
+            } else if is_dirty(c, i) {
+                release_dirty(p, false);
+            }
+            p += PAGE;
         }
-        if is_gprot(c, i) {
-            settle(p, false);
-        } else if is_dirty(c, i) {
-            release_dirty(p, false);
-        }
-        p += PAGE;
     }
 }
 
@@ -6340,12 +6339,13 @@ pub fn cp_wrote(a: u64, n: u64) {
     if n == 0 || !rel_meets(a, a + n) {
         return;
     }
-    let (lo, hi) = rel_clip(a & !(PAGE - 1), (a + n).next_multiple_of(PAGE));
-    let mut g = CP_PAGES.lock();
-    let mut p = lo;
-    while p < hi {
-        g.insert(p);
-        p += PAGE;
+    for (lo, hi) in rel_pieces(a & !(PAGE - 1), (a + n).next_multiple_of(PAGE)) {
+        let mut g = CP_PAGES.lock();
+        let mut p = lo;
+        while p < hi {
+            g.insert(p);
+            p += PAGE;
+        }
     }
 }
 

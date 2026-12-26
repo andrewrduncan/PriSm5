@@ -19,7 +19,7 @@
 //! windows' memory, which stays until no batch can use it (`exec`'s
 //! graveyard).
 
-use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds, rel_of};
+use rdna::translate::{guest, rel, REL_END, rel_holds, rel_of, rel_pieces, guest_end};
 use crate::gpu::hal;
 
 use parking_lot::Mutex;
@@ -63,13 +63,12 @@ fn known(page: u64) -> bool {
 /// (`KNOWN`, from the feedback words). No binding names such memory, so no use of it stamps its
 /// import window (`exec::read_through_table` asks here as well as after misses).
 pub(super) fn programs_read(start: u64, end: u64) -> bool {
-    let (a, b) = rel_clip(start, end);
-    a < b && (rel(a) >> PT_REGION_SHIFT..=rel(b - 1) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0)
+    rel_pieces(start, end).any(|(a, b)| (rel(a) >> PT_REGION_SHIFT..=rel(b - 1) >> PT_REGION_SHIFT).any(|r| KNOWN[r as usize / 64].load(Ordering::Relaxed) >> (r % 64) & 1 != 0))
 }
 
 /// The regions programs were found to read, as ranges of guest memory.
 pub(super) fn regions_read() -> Vec<(u64, u64)> {
-    let region = |r: u64| (guest(r << PT_REGION_SHIFT), guest((r + 1) << PT_REGION_SHIFT));
+    let region = |r: u64| (guest(r << PT_REGION_SHIFT), guest_end((r + 1) << PT_REGION_SHIFT));
     let bits = |(k, w): (usize, &AtomicU64)| {
         let w = w.load(Ordering::Relaxed);
         (0..64u64).filter(move |b| w >> b & 1 != 0).map(move |b| region(64 * k as u64 + b))

@@ -12,7 +12,7 @@
 //!
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
-use rdna::translate::{guest, rel, rel_clip, REL_END, rel_meets};
+use rdna::translate::{guest, rel, REL_END, rel_meets, rel_pieces};
 use crate::gpu::hal;
 use super::cp::{Cp, Space};
 use super::planes::ImageClear;
@@ -4309,17 +4309,18 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
             let (mut pooled, mut pool_other, mut pool_unmapped) = (0u64, 0u64, 0u64);
             let (mut missing, mut missing_first) = (0u64, Vec::new());
             for s in spans_read().iter().filter(|s| s.valid) {
-                let (lo, hi) = rel_clip(s.start, s.end);
-                let mut p = lo;
-                while p < hi {
-                    if t[(rel(p) >> rdna::translate::PT_PAGE_SHIFT) as usize] == 0 {
-                        missing += 1;
-                        bad.insert((p, "missing"));
-                        if missing_first.len() < 4 {
-                            missing_first.push(format!("{p:#x} in {:#x}..{:#x}", s.start, s.end));
+                for (lo, hi) in rel_pieces(s.start, s.end) {
+                    let mut p = lo;
+                    while p < hi {
+                        if t[(rel(p) >> rdna::translate::PT_PAGE_SHIFT) as usize] == 0 {
+                            missing += 1;
+                            bad.insert((p, "missing"));
+                            if missing_first.len() < 4 {
+                                missing_first.push(format!("{p:#x} in {:#x}..{:#x}", s.start, s.end));
+                            }
                         }
+                        p += 1 << rdna::translate::PT_PAGE_SHIFT;
                     }
-                    p += 1 << rdna::translate::PT_PAGE_SHIFT;
                 }
             }
             let mut first: Vec<String> = Vec::new();

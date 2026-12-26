@@ -23,7 +23,7 @@
 //! (diagnosis): pages left out are read and their non-zero dwords counted (status line): a
 //! writer that left a bit set.
 
-use rdna::translate::{guest, rel, rel_clip, REL_END, rel_holds, rel_meets, rel_of};
+use rdna::translate::{guest, rel, REL_END, rel_holds, rel_meets, rel_of, rel_pieces, guest_end};
 use crate::gpu::hal;
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use std::sync::OnceLock;
@@ -201,18 +201,21 @@ fn clear_if(cmd: Option<hal::CmdBuffer>, base: u64, len: u64) -> bool {
     if len == 0 || !rel_meets(base, base.saturating_add(len)) {
         return false;
     }
-    let (lo, hi) = rel_clip(base, base.saturating_add(len));
-    let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
-    // (Tracked words, and the render-target pool's memory: a writer recorded beside the first
-    // zero store of a word, before it marked the word tracked, still clears in GPU order.)
-    if !tracked(p0 / 32, p1.div_ceil(32)) && !rt_touched(lo, hi) {
-        return false;
+    let mut any = false;
+    for (lo, hi) in rel_pieces(base, base.saturating_add(len)) {
+        let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
+        // (Tracked words, and the render-target pool's memory: a writer recorded beside the first
+        // zero store of a word, before it marked the word tracked, still clears in GPU order.)
+        if !tracked(p0 / 32, p1.div_ceil(32)) && !rt_touched(lo, hi) {
+            continue;
+        }
+        any = true;
+        if let Some(cmd) = cmd {
+            STATS[3].fetch_add(1, Ordering::Relaxed);
+            record_clear_pages(cmd, z, p0, p1);
+        }
     }
-    if let Some(cmd) = cmd {
-        STATS[3].fetch_add(1, Ordering::Relaxed);
-        record_clear_pages(cmd, z, p0, p1);
-    }
-    true
+    any
 }
 
 /// Pages a write-watch take found written by the CPU (`mem::take_written`): their bits cleared
@@ -238,18 +241,19 @@ pub fn cpu_dirty_range(base: u64, len: u64) {
     if len == 0 || get().is_none() || !rel_meets(base, base.saturating_add(len)) {
         return;
     }
-    let (lo, hi) = rel_clip(base, base.saturating_add(len));
     let d = dirty();
-    // (Words no zero store tracks hold no set bit: skipped.)
-    let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
-    let mut w = p0 / 32;
-    while w < p1.div_ceil(32) {
-        if TRACKED[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0 {
-            for p in (w * 32).max(p0)..((w + 1) * 32).min(p1) {
-                d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
+    for (lo, hi) in rel_pieces(base, base.saturating_add(len)) {
+        // (Words no zero store tracks hold no set bit: skipped.)
+        let (p0, p1) = (page_of(lo), page_of(hi - 1) + 1);
+        let mut w = p0 / 32;
+        while w < p1.div_ceil(32) {
+            if TRACKED[(w / 64) as usize].load(Ordering::Relaxed) & (1 << (w % 64)) != 0 {
+                for p in (w * 32).max(p0)..((w + 1) * 32).min(p1) {
+                    d[(p / 64) as usize].fetch_or(1 << (p % 64), Ordering::Relaxed);
+                }
             }
+            w += 1;
         }
-        w += 1;
     }
 }
 
@@ -272,7 +276,7 @@ pub fn record_store(cmd: hal::CmdBuffer, dst: u64, base: u64, len: u64) -> Optio
     // CPU writes: pages written since their last take (a query that resets nothing) and pages
     // takes found written since the last store here (`DIRTY`).
     let mut written = Vec::new();
-    crate::mem::written_pages(guest(p0 * PAGE), guest(p1 * PAGE), &mut written)?;
+    crate::mem::written_pages(guest(p0 * PAGE), guest_end(p1 * PAGE), &mut written)?;
     STATS[4].fetch_add(written.len() as u64, Ordering::Relaxed);
     let d = dirty();
     let mut clear_runs: Vec<(u64, u64)> = Vec::new();
