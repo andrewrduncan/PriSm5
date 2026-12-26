@@ -2737,9 +2737,8 @@ pub mod place {
     pub const IMAGE_SOURCE: u8 = 32;
     /// An unbounded pointer a shader reads through (the window up to the mapping's end).
     pub const POINTER: u8 = 64;
-    /// Any other placement.
-    pub const OTHER: u8 = 128;
-    pub const NAMES: [&str; 8] = ["shader-read buffer", "written by the card", "index", "indirect arguments", "command processor", "image source", "unbounded pointer", "other"];
+    /// The names of the bits (bit 7 is not given out).
+    pub const NAMES: [&str; 8] = ["shader-read buffer", "written by the card", "index", "indirect arguments", "command processor", "image source", "unbounded pointer", "bit 7"];
 }
 
 thread_local! {
