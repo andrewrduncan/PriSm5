@@ -320,7 +320,7 @@ fn run_in(app: &Path, threads: u32, seconds: u64, root: Option<&Path>, tour: boo
     // (SIGINT and SIGTERM, the setup app's Stop among them, pause: the child is asked to stop.)
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = ::platform::guestspace::host(cancel as u64) as *const () as usize;
+        sa.sa_sigaction = cancel as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         for sig in [libc::SIGINT, libc::SIGTERM] { if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 { return Err(std::io::Error::last_os_error().to_string()); } }
     }

@@ -205,7 +205,7 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     // sceAgcDriverAgrSubmitDcb: the same packet {addr, dwords, flags} as SubmitDcb, run the same way.
-    r.func("libSceAgcDriver", "sceAgcDriverAgrSubmitDcb", ::platform::guestspace::host(sceAgcDriverSubmitDcb as u64) as *const () as u64);
+    r.func("libSceAgcDriver", "sceAgcDriverAgrSubmitDcb", sceAgcDriverSubmitDcb as *const () as u64);
     reg!(r, "libSceAgcDriver", [
         sceAgcDriverGetResourceRegistrationMaxNameLength, sceAgcDriverQueryResourceRegistrationUserMemoryRequirements,
         sceAgcDriverInitResourceRegistration, sceAgcDriverGetDefaultOwner, sceAgcDriverRegisterOwner,

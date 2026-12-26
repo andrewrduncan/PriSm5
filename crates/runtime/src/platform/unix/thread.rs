@@ -203,7 +203,7 @@ mod tests {
         }
         crate::tls::init_slot().unwrap();
         let threads: Vec<_> = (40..48).map(|value| {
-            let t = thread::new_thread("linux-guest-test", ::platform::guestspace::host(entry as u64) as *const () as u64, value, 1 << 20, 700);
+            let t = thread::new_thread("linux-guest-test", entry as *const () as u64, value, 1 << 20, 700);
             thread::spawn(t).unwrap();
             (t, value)
         }).collect();

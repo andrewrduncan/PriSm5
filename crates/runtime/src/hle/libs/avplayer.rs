@@ -1169,7 +1169,7 @@ fn new_player(s: Settings) -> u64 {
     }
     let prio = s.priority;
     // The event thread delivers events and ends streams on time.
-    let t = crate::thread::new_thread("SceAvPlayer", ::platform::guestspace::host(event_thread as u64) as *const () as u64,
+    let t = crate::thread::new_thread("SceAvPlayer", event_thread as *const () as u64,
         Arc::into_raw(p.clone()) as u64, 1 << 20, if prio > 0 { prio } else { 700 });
     if let Err(e) = crate::thread::spawn(t) {
         crate::warn!("avplayer: event thread: {e}");

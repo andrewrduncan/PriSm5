@@ -652,7 +652,7 @@ unsafe fn prepare_stack(_fiber: u64, f: &Fiber) -> u64 {
     let x = top - 8; // return slot; rsp == top (16-aligned) after `ret`
     unsafe {
         let w = |a: u64, v: u64| std::ptr::write(::platform::guestspace::host(a as u64) as *mut u64, v);
-        w(x, ::platform::guestspace::host(ds_fiber_start as u64) as *const () as u64);
+        w(x, ds_fiber_start as *const () as u64);
         w(x - 8, 0); // rbp
         w(x - 16, 0); // rbx
         w(x - 24, f.entry); // r12
@@ -684,7 +684,7 @@ unsafe fn prepare_stack(fiber: u64, f: &Fiber) -> u64 {
         w(0, f.entry); // x19
         w(8, f.arg_init); // x20
         w(16, 0); // x21 = argOnRun (filled on first activation: ARG_SLOT)
-        w(88, ::platform::guestspace::host(ds_fiber_start as u64) as *const () as u64); // x30
+        w(88, ds_fiber_start as *const () as u64); // x30
         sp
     }
 }
@@ -890,7 +890,7 @@ mod linux_tests {
         let mut object = [0u64; 32];
         let fiber = object.as_mut_ptr() as u64;
         unsafe {
-            assert_eq!(_sceFiberInitializeImpl(fiber, c"linux-test".as_ptr().cast(), ::platform::guestspace::host(entry as u64) as *const () as u64, 17, context.base() as u64, 64 << 10, 0, 0), 0);
+            assert_eq!(_sceFiberInitializeImpl(fiber, c"linux-test".as_ptr().cast(), entry as *const () as u64, 17, context.base() as u64, 64 << 10, 0, 0), 0);
             let mut result = 0;
             assert_eq!(sceFiberRun(fiber, 23, &mut result), 0);
             assert_eq!(result, 43);

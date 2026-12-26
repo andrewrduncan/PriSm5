@@ -135,7 +135,7 @@ pub fn register(r: &mut Registry) {
         ("bgXJD9PYROo", "bgXJD9PYROo (unnamed: flexible content)"),
         ("EP5ByjgbB2Y", "EP5ByjgbB2Y (unnamed: flexible content)"),
     ] {
-        r.func_nid("libSceFlexContent", nid, name, ::platform::guestspace::host(flex_content_unnamed as u64) as *const () as u64);
+        r.func_nid("libSceFlexContent", nid, name, flex_content_unnamed as *const () as u64);
     }
     reg!(r, "libScePlayGoDialog", [scePlayGoDialogInitialize, scePlayGoDialogOpen, scePlayGoDialogGetStatus, scePlayGoDialogUpdateStatus, scePlayGoDialogTerminate]);
     reg!(r, "libSceNpAppLauncher", [sceNpAppLauncherInitialize, sceNpAppLauncherTerminate, sceNpAppLauncherLaunchApp]);

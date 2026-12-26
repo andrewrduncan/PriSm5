@@ -876,8 +876,8 @@ unsafe fn output_mode_check(h: i32, mode: u64, opt: *const u8, reserved_ptr: u64
 }
 
 pub fn register(r: &mut Registry) {
-    r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", ::platform::guestspace::host(videoout_vrr_status_setup as u64) as *const () as usize as u64);
-    r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", ::platform::guestspace::host(videoout_vrr_status_get as u64) as *const () as usize as u64);
+    r.func_nid("libSceVideoOutVrrStatus", "kP2L8t3j-aM", "VideoOutVrrStatus kP2L8t3j-aM", videoout_vrr_status_setup as *const () as usize as u64);
+    r.func_nid("libSceVideoOutVrrStatus", "gWT7X8H0bYs", "VideoOutVrrStatus gWT7X8H0bYs", videoout_vrr_status_get as *const () as usize as u64);
     reg!(r, "libSceVideoOut", [
         sceVideoOutSetGlobalBlendSpace,
         sceVideoOutAllowOutputResolutionWqhdDetection,

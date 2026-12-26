@@ -1367,7 +1367,7 @@ mod tests {
             let text = b"Hi you\nok";
             let mut source = [0u64; 12];
             let sp = source.as_mut_ptr() as u64;
-            assert_eq!(sceFontTextSourceInit(sp, text.as_ptr() as u64, text.len() as u32, ::platform::guestspace::host(ascii_parser as u64) as *const () as u64, 0), OK);
+            assert_eq!(sceFontTextSourceInit(sp, text.as_ptr() as u64, text.len() as u32, ascii_parser as *const () as u64, 0), OK);
             assert_eq!(sceFontTextSourceSetWritingForm(sp, 0x11), OK);
             assert_eq!(sceFontTextSourceSetDefaultFont(sp, f), OK);
             let mut st = out();

@@ -515,7 +515,7 @@ pub fn register(r: &mut Registry) {
         sceVoiceConnectIPortToOPort, sceVoiceDisconnectIPortFromOPort, sceVoiceGetPortInfo, sceVoiceReadFromOPort,
         sceVoiceWriteToIPort, sceVoiceInitHQ, sceVoiceGetPortAttr, sceVoiceSetVolume,
     ]);
-    r.func_nid("libSceVoice", "udAxvCePkUs", "udAxvCePkUs (unnamed: a port call)", ::platform::guestspace::host(ds_voice_port_call as u64) as *const () as u64);
+    r.func_nid("libSceVoice", "udAxvCePkUs", "udAxvCePkUs (unnamed: a port call)", ds_voice_port_call as *const () as u64);
 }
 
 #[cfg(test)]

@@ -1202,7 +1202,7 @@ fn field_azimuth(right: f32, front: f32) -> f32 {
 }
 
 pub fn register(r: &mut Registry) {
-    r.func_nid("libSceAudioOut2", "1hdjgLpYoY0", "1hdjgLpYoY0 (unnamed: a direction's field gains)", ::platform::guestspace::host(ds_audio_out2_field_gains as u64) as *const () as u64);
+    r.func_nid("libSceAudioOut2", "1hdjgLpYoY0", "1hdjgLpYoY0 (unnamed: a direction's field gains)", ds_audio_out2_field_gains as *const () as u64);
     reg!(r, "libSceAudioOut2", [
         sceAudioOut2Set3DLatency,
         sceAudioOut2Initialize, sceAudioOut2ContextResetParam, sceAudioOut2ContextQueryMemory,

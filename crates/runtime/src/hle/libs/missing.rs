@@ -403,7 +403,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libSceSystemService", [sceSystemServiceLoadExec]);
     reg!(r, "libSceVoice", [sceVoiceGetResourceInfo, sceVoiceSetThreadsParams]);
     reg!(r, "libSceSharePlay", [sceSharePlayInitialize, sceSharePlayTerminate, sceSharePlayGetCurrentConnectionInfoA]);
-    r.func_nid("libSceSharePlay", "FzQS6DREDfk", "FzQS6DREDfk (unnamed: a flag)", ::platform::guestspace::host(ds_share_play_set_flag as u64) as *const () as u64);
+    r.func_nid("libSceSharePlay", "FzQS6DREDfk", "FzQS6DREDfk (unnamed: a flag)", ds_share_play_set_flag as *const () as u64);
     reg!(r, "libSceErrorDialog", [sceErrorDialogInitialize, sceErrorDialogOpen, sceErrorDialogUpdateStatus, sceErrorDialogTerminate]);
     reg!(r, "libScePsml_mfsr2", [scePsmlMfsr2Init, scePsmlMfsr2CreateContext]);
     reg!(r, "libSceNpWebApi2", [

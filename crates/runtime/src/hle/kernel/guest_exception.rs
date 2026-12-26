@@ -384,7 +384,7 @@ mod host {
     pub fn arm() {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = ::platform::guestspace::host(on_signal as u64) as *const () as usize;
+            action.sa_sigaction = on_signal as *const () as usize;
             action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
             if libc::sigaction(sig(), &action, std::ptr::null_mut()) != 0 {

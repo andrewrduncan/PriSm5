@@ -549,9 +549,9 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceAcm", [sceAcmContextCreate, sceAcmContextDestroy, sceAcmBatchStartBuffers, sceAcmBatchWait, sceAcmBatchJobPriority]);
-    r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ::platform::guestspace::host(ds_acm_batch_convolution as u64) as *const () as u64);
-    r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ::platform::guestspace::host(ds_acm_batch_fft as u64) as *const () as u64);
-    r.func_nid("libSceAcm", "LA4RCNKnFjg", "sceAcm_Panner (job builder, left undone)", ::platform::guestspace::host(ds_acm_batch_panner as u64) as *const () as u64);
+    r.func_nid("libSceAcm", "u70oWo92SYQ", "sceAcm_ConvReverb_SharedInput (convolution job builder)", ds_acm_batch_convolution as *const () as u64);
+    r.func_nid("libSceAcm", "KovqaFbmtsM", "sceAcm_FFT (job builder)", ds_acm_batch_fft as *const () as u64);
+    r.func_nid("libSceAcm", "LA4RCNKnFjg", "sceAcm_Panner (job builder, left undone)", ds_acm_batch_panner as *const () as u64);
 }
 
 #[cfg(test)]

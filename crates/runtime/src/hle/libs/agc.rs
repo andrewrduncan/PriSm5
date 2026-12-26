@@ -924,11 +924,11 @@ sysv! {
 }
 
 pub fn register(r: &mut Registry) {
-    r.func_nid("libSceAgc", "HV4j+E0MBHE", "agc_create_interpolant_mapping3 (HV4j+E0MBHE)", ::platform::guestspace::host(ds_agc_interpolant_mapping3 as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "dolOmWH+huQ", "agc_link_shaders_size (dolOmWH+huQ)", ::platform::guestspace::host(ds_agc_link_shaders_size as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "fd5Bp5tGTgo", "agc_link_shaders (fd5Bp5tGTgo)", ::platform::guestspace::host(ds_agc_link_shaders as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "23LRUSvYu1M", "agc_init (23LRUSvYu1M)", ::platform::guestspace::host(ds_agc_init as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "dbOlWdppb4o", "agc_create_interpolant_mapping2 (dbOlWdppb4o)", ::platform::guestspace::host(ds_agc_create_interpolant_mapping2 as u64) as *const () as u64);
+    r.func_nid("libSceAgc", "HV4j+E0MBHE", "agc_create_interpolant_mapping3 (HV4j+E0MBHE)", ds_agc_interpolant_mapping3 as *const () as u64);
+    r.func_nid("libSceAgc", "dolOmWH+huQ", "agc_link_shaders_size (dolOmWH+huQ)", ds_agc_link_shaders_size as *const () as u64);
+    r.func_nid("libSceAgc", "fd5Bp5tGTgo", "agc_link_shaders (fd5Bp5tGTgo)", ds_agc_link_shaders as *const () as u64);
+    r.func_nid("libSceAgc", "23LRUSvYu1M", "agc_init (23LRUSvYu1M)", ds_agc_init as *const () as u64);
+    r.func_nid("libSceAgc", "dbOlWdppb4o", "agc_create_interpolant_mapping2 (dbOlWdppb4o)", ds_agc_create_interpolant_mapping2 as *const () as u64);
     reg!(r, "libSceAgc", [
         sceAgcGetRegisterDefaults2, sceAgcGetRegisterDefaults2Internal, sceAgcGetIsTrinityMode, sceAgcCreateShader,
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,

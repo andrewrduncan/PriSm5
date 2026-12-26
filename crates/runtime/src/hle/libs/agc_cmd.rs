@@ -918,11 +918,11 @@ pub fn register(r: &mut Registry) {
     ]);
     // (Names from their NIDs, AnyPS5's sceAgcBranchPatchSet{Then,Else}Target_0300; the
     // (packet, cache policy, target, size) form STAR WARS Galactic Racer calls.)
-    r.func_nid("libSceAgc", "7Wa3aeJgeVU", "sceAgcBranchPatchSetThenTarget_0300 (7Wa3aeJgeVU)", ::platform::guestspace::host(ds_agc_branch_patch_then_0300 as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "rP5xLdOf26k", "sceAgcBranchPatchSetElseTarget_0300 (rP5xLdOf26k)", ::platform::guestspace::host(ds_agc_branch_patch_else_0300 as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ::platform::guestspace::host(ds_agc_dcb_set_index_type as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ::platform::guestspace::host(ds_agc_dcb_context_state_op as u64) as *const () as u64);
-    r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ::platform::guestspace::host(ds_agc_get_data_packet_payload_address as u64) as *const () as u64);
+    r.func_nid("libSceAgc", "7Wa3aeJgeVU", "sceAgcBranchPatchSetThenTarget_0300 (7Wa3aeJgeVU)", ds_agc_branch_patch_then_0300 as *const () as u64);
+    r.func_nid("libSceAgc", "rP5xLdOf26k", "sceAgcBranchPatchSetElseTarget_0300 (rP5xLdOf26k)", ds_agc_branch_patch_else_0300 as *const () as u64);
+    r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);
+    r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
+    r.func_nid("libSceAgc", "V++UgBtQhn0", "V++UgBtQhn0 (unnamed: data packet payload address)", ds_agc_get_data_packet_payload_address as *const () as u64);
 }
 
 /// `DS_TRACE_ZERO_DISPATCH=1` (diagnosis): a dispatch the title builds with no work (a zero

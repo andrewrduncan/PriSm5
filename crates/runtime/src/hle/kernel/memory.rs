@@ -508,7 +508,7 @@ pub fn register(r: &mut Registry) {
         sceKernelIsStack,
     ]);
     reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize, mlock, munlock, mlockall, munlockall]);
-    r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", ::platform::guestspace::host(kernel_map_flexible_heap as u64) as *const () as usize as u64);
+    r.func_nid("libkernel", "4h6F1LLbTiw", "sceKernelMapFlexibleMemory (libc heap form)", kernel_map_flexible_heap as *const () as usize as u64);
 }
 
 #[cfg(test)]

@@ -121,7 +121,7 @@ pub fn install_text_hooks(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) 
         v
     });
     for (i, off) in sites.into_iter().enumerate().take(hooks.len()) {
-        match p.hook(off, ranges, ::platform::guestspace::host(text_hook_entry as u64) as *const () as usize as u64, i as u32) {
+        match p.hook(off, ranges, text_hook_entry as *const () as usize as u64, i as u32) {
             Ok(t) => crate::info!("text hook at eboot+{off:#x} (trampoline {t:#x})"),
             Err(e) => crate::warn!("text hook at eboot+{off:#x}: {e}"),
         }

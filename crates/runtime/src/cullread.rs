@@ -575,7 +575,7 @@ pub fn hold_code(counter: u64) -> Vec<u8> {
     use iced_x86::code_asm::*;
     let (tab, flip, one) = hold_addrs();
     let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
-    let wait = ::platform::guestspace::host(read_wait as u64) as *const () as usize as u64;
+    let wait = read_wait as *const () as usize as u64;
     let asm = || -> Result<Vec<u8>, IcedError> {
         let mut a = CodeAssembler::new(64)?;
         let mut zero = a.create_label();

@@ -707,11 +707,11 @@ pub fn register(r: &mut Registry) {
     ]);
     reg!(r, "libSceRazorCpu", [sceRazorCpuSync]);
     reg!(r, "libSceShare", [sceShareInitialize, sceShareSetContentParam]);
-    r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ::platform::guestspace::host(ds_share_register_callback as u64) as *const () as u64);
-    r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ::platform::guestspace::host(ds_content_export_init as u64) as *const () as u64);
+    r.func_nid("libSceShare", "Sygnk9dr5WQ", "Sygnk9dr5WQ (unnamed: registers a callback)", ds_share_register_callback as *const () as u64);
+    r.func_nid("libSceContentExport", "0GnN4QCgIfs", "0GnN4QCgIfs (unnamed: init with allocator callbacks)", ds_content_export_init as *const () as u64);
     reg!(r, "libSceNpManager", [sceNpRegisterStateCallbackA, sceNpUnregisterStateCallbackA]);
     reg!(r, "libSceNpSessionSignaling", [sceNpSessionSignalingInitialize, sceNpSessionSignalingRequestPrepare]);
-    r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ::platform::guestspace::host(ds_user_service_platform_privacy as u64) as *const () as u64);
+    r.func_nid("libSceUserServicePlatformPrivacyWs1", "D-CzAxQL0XI", "D-CzAxQL0XI (unnamed)", ds_user_service_platform_privacy as *const () as u64);
     reg!(r, "libSceNpEntitlementAccess", [
         sceNpEntitlementAccessInitialize, sceNpEntitlementAccessGetAddcontEntitlementInfoList,
         sceNpEntitlementAccessGetAddcontEntitlementInfo, sceNpEntitlementAccessGetSkuFlag, sceNpEntitlementAccessGetGameTrialsFlag,

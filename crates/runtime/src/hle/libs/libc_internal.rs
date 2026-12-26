@@ -39,7 +39,7 @@ sysv! {
 
 pub fn register(r: &mut Registry) {
     reg!(r, "libSceLibcInternalExt", [sceLibcHeapGetTraceInfo]);
-    r.func_nid("libSceLibcInternalExt", "qBS714-Jr3g", "__cxa_thread_atexit (qBS714-Jr3g)", ::platform::guestspace::host(cxa_thread_atexit as u64) as *const () as u64);
+    r.func_nid("libSceLibcInternalExt", "qBS714-Jr3g", "__cxa_thread_atexit (qBS714-Jr3g)", cxa_thread_atexit as *const () as u64);
 }
 
 sysv! {

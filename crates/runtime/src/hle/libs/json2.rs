@@ -530,7 +530,7 @@ pub fn register(r: &mut Registry) {
     cd("_ZN3sce4Json12MemAllocatorD2Ev", json_nop as _);
     drop(cd);
     for (name, addr) in [
-        ("_ZN3sce4Json5ValueaSERKS1_", ::platform::guestspace::host(json_value_assign as u64) as *const ()),
+        ("_ZN3sce4Json5ValueaSERKS1_", json_value_assign as *const ()),
         ("_ZN3sce4Json5Value3setERKS1_", json_value_set_copy as _),
         ("_ZN3sce4Json5Value3setERKNS0_6StringE", json_value_set_copy as _),
         ("_ZN3sce4Json5Value3setERKNS0_5ArrayE", json_value_set_copy as _),
@@ -594,9 +594,9 @@ pub fn register(r: &mut Registry) {
         r.func(L, name, addr as u64);
     }
     for nid in ["Xbl-LYVFNEE", "ukQodCmg99s", "bJWBpvGCIJU", "6tTbrt1O1SY"] {
-        r.func_nid(L, nid, &format!("sce::Json global callback setter ({nid}, inferred)"), ::platform::guestspace::host(json_initializer_set_callback as u64) as *const () as u64);
+        r.func_nid(L, nid, &format!("sce::Json global callback setter ({nid}, inferred)"), json_initializer_set_callback as *const () as u64);
     }
-    r.func_nid(L, "00oCq0RwSAY", "sce::Json::Initializer::setGlobalNullAccessCallback (00oCq0RwSAY, inferred)", ::platform::guestspace::host(json_initializer_set_null_callback as u64) as *const () as u64);
+    r.func_nid(L, "00oCq0RwSAY", "sce::Json::Initializer::setGlobalNullAccessCallback (00oCq0RwSAY, inferred)", json_initializer_set_null_callback as *const () as u64);
 }
 
 #[cfg(test)]

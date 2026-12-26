@@ -452,7 +452,7 @@ mod entry_tests {
     #[test]
     fn a_threads_entry_starts_the_chain_of_frames() {
         let mut saved = 0u64;
-        let got = unsafe { super::ds_guest_thread_call(::platform::guestspace::host(ds_test_frame_pointer as u64) as *const () as u64, 0, 0, &mut saved) };
+        let got = unsafe { super::ds_guest_thread_call(ds_test_frame_pointer as *const () as u64, 0, 0, &mut saved) };
         assert_eq!(got, 0);
         assert_ne!(saved, 0);
     }
