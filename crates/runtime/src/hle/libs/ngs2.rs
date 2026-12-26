@@ -774,7 +774,7 @@ mod tests {
         let (mut sys, mut xr, mut mr, mut xv, mut mv) = (0u64, 0u64, 0u64, 0u64, 0u64);
         unsafe {
             assert_eq!(sceNgs2SystemCreateWithAllocator(std::ptr::null(), std::ptr::null(), &mut sys), 0);
-            // (Off by default until it has been heard in play.)
+            // (Whatever its default.)
             assert!(crate::gpu::tune::set("ngs2_user_fx", 1));
             MIX.lock().systems.get_mut(&sys).unwrap().0.user_fx = Some(waits);
             assert_eq!(sceNgs2RackCreateWithAllocator(sys, 0x2000, std::ptr::null(), std::ptr::null(), &mut xr), 0);
