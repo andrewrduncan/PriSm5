@@ -1319,6 +1319,103 @@ fn trace_depth_attachment(vs: u64, ps: u64, depth: &Option<Target>, z_write: boo
     }
 }
 
+/// `DS_TAP_PS=<hex ps>[;<hex ps>...]` (diagnosis): right after each draw of those pixel programs
+/// (once a flip per program, from flip `DS_TAP_FROM` on), a 4x4 grid of texels of each colour
+/// and the depth target is copied to host memory, and logged three flips later as raw words
+/// ("tap ps" lines) with the draw's counts and its blend, mask and depth registers: whether the
+/// draw ran, what it left in its targets mid-frame (the frame's end may hold later passes').
+fn tap_ps_list() -> &'static [u64] {
+    static L: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::env::var("DS_TAP_PS").unwrap_or_default().split([',', ';']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// `tap_ps_record`'s host buffer and the taps not logged yet: (slot, flip, header, targets as
+/// (name, texel bytes)).
+struct TapPs {
+    buf: hal::Buffer,
+    ptr: *mut u8,
+    next: u64,
+    seen: std::collections::HashMap<u64, u64>,
+    pending: Vec<(u64, u64, String, Vec<(String, u64)>)>,
+}
+unsafe impl Send for TapPs {}
+static TAP_PS: parking_lot::Mutex<Option<TapPs>> = parking_lot::Mutex::new(None);
+const TAP_PS_SLOTS: u64 = 64;
+const TAP_PS_SLOT: u64 = 4096;
+
+#[allow(clippy::too_many_arguments)]
+fn tap_ps_record(cmd: hal::CmdBuffer, queue: &str, ps: u64, vs: u64, cp: &Cp, a: &DrawArgs, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>) {
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("DS_TAP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let flip = crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1;
+    if flip < from {
+        return;
+    }
+    let mut g = TAP_PS.lock();
+    if g.is_none() {
+        match hal::host_buffer(TAP_PS_SLOTS * TAP_PS_SLOT, hal::BufUsage::TRANSFER_DST) {
+            Ok((buf, _mem, ptr)) => *g = Some(TapPs { buf, ptr, next: 0, seen: std::collections::HashMap::new(), pending: Vec::new() }),
+            Err(e) => {
+                crate::warn!("tap ps: no host buffer ({e})");
+                return;
+            }
+        }
+    }
+    let t = g.as_mut().unwrap();
+    // Taps three flips old are done: logged.
+    let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut t.pending).into_iter().partition(|e| e.1 + 3 <= flip);
+    t.pending = keep;
+    for (slot, f, head, targets) in done {
+        let mut at = slot * TAP_PS_SLOT;
+        let parts: Vec<String> = targets.iter().map(|(name, tb)| {
+            let words: Vec<String> = (0..16u64).map(|k| {
+                let o = at + k * 8;
+                let w = unsafe { std::ptr::read_volatile(t.ptr.add(o as usize) as *const u64) };
+                if *tb <= 4 { format!("{:08x}", w as u32) } else { format!("{w:016x}") }
+            }).collect();
+            at += 16 * 8;
+            format!("{name} [{}]", words.join(" "))
+        }).collect();
+        crate::info!("tap ps {ps:#x} for flip {f}: {head}: {}", parts.join("; "));
+    }
+    if t.seen.get(&ps) == Some(&flip) {
+        return;
+    }
+    t.seen.insert(ps, flip);
+    let slot = t.next % TAP_PS_SLOTS;
+    t.next += 1;
+    let c = hal::Cmd::raw(cmd);
+    let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_READ);
+    c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+    let mut targets = Vec::new();
+    let mut at = slot * TAP_PS_SLOT;
+    let all: Vec<(String, Target, bool)> = colors.iter().enumerate().filter_map(|(i, x)| x.map(|x| (format!("c{i} {:#x} {}x{} {:?}", x.key.base, x.width, x.height, x.format), x, false))).chain(depth.iter().map(|d| (format!("z {:#x} {}x{} {:?}", d.key.base, d.width, d.height, d.format), *d, true))).collect();
+    for (name, x, is_depth) in all {
+        let tb = if is_depth { if x.format == hal::Format::D16_UNORM { 2 } else { 4 } } else { images::texel_bytes(x.format) as u64 };
+        if tb == 0 || tb > 8 || x.width < 4 || x.height < 4 {
+            continue;
+        }
+        let aspect = if is_depth { hal::Aspects::DEPTH } else { hal::Aspects::COLOR };
+        let regions: Vec<hal::BufferImageCopy> = (0..16u32).map(|k| hal::BufferImageCopy {
+            buffer_offset: at + 8 * k as u64,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: hal::ImageLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_offset: hal::Offset3D { x: ((2 * (k % 4) + 1) * x.width / 8) as i32, y: ((2 * (k / 4) + 1) * x.height / 8) as i32, z: 0 },
+            image_extent: hal::Extent3D { width: 1, height: 1, depth: 1 },
+        }).collect();
+        c.copy_image_to_buffer(x.image, hal::Layout::General, t.buf, &regions);
+        targets.push((name, tb));
+        at += 16 * 8;
+    }
+    let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_READ | hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+    c.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    let regs = [0x28800, 0x2880c, 0x28808, 0x28780, 0x28784, 0x28238, 0x2823c, 0x28814, 0x28810, 0x28000];
+    let rv: Vec<String> = regs.iter().map(|&r| format!("{r:x}={:08x}", ctx_reg(cp, r))).collect();
+    let head = format!("{queue} vs {vs:#x} count {} instances {} indexed {} indirect {}, regs {}", a.count, a.instances, a.index.is_some(), a.gpu.is_some(), rv.join(" "));
+    t.pending.push((slot, flip, head, targets));
+}
+
 /// `DS_TRACE_PS`: the traced draw's attachments (key base and image handle).
 fn trace_ps_targets(ps: u64, colors: &[Option<Target>; MAX_RT], depth: &Option<Target>) {
     let addrs = trace_ps_addrs();
@@ -5332,6 +5429,12 @@ impl Exec {
             } else {
                 crate::gpu::framegen::note("HUDless draw skipped", "composite has no colour attachment 0");
             }
+        }
+        // (`DS_TAP_PS`, diagnosis: the draw's targets sampled right after it.)
+        if !tap_ps_list().is_empty() && tap_ps_list().contains(&ps_addr) {
+            self.end_rendering();
+            let cmd = self.cmd();
+            tap_ps_record(cmd, &self.name, ps_addr, vs.addr, cp, a, &colors, &depth);
         }
         lap.mark(16);
         // Real upscaling's stage B: the title's composite drawn again at the upscaler's size.
