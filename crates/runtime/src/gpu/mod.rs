@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 278] = [
+    static ALL: [Tunable; 279] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -331,6 +331,7 @@ pub mod tune {
         Tunable { name: "store_ahead", env: "DS_STORE_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "hole_keep", env: "DS_HOLE_KEEP", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "draw_ahead", env: "DS_DRAW_AHEAD", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "flight_wait", env: "DS_FLIGHT_WAIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -706,6 +707,16 @@ pub mod tune {
         get(DRAW_AHEAD) != 0
     }
 
+    /// A thread that finds another translating the same program and spec waits until that one
+    /// lands (60 s at most) instead of 2 s (`shaders::translate_kept`): translating it again beside
+    /// it never finishes sooner, and its owner is boosted while waited for (MW4's first start:
+    /// programs of a million SPIR-V words take longer than 2 s, and of 265 translations of a key
+    /// made already many were two precompile threads side by side). 0: 2 s, as before. Live.
+    #[inline]
+    pub fn flight_wait() -> bool {
+        get(FLIGHT_WAIT) != 0
+    }
+
     /// The textures that all tables of a stage name are answered at once (`shaders::PickGroup`);
     /// 0: each table's own answer, 2: both, compared (the status line counts differences).
     #[inline]
@@ -1022,6 +1033,7 @@ pub mod tune {
     const EMPTY_VIEWS: usize = 274;
     const HOLE_KEEP: usize = 276;
     const DRAW_AHEAD: usize = 277;
+    const FLIGHT_WAIT: usize = 278;
 
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
@@ -1656,6 +1668,7 @@ pub mod tune {
         assert_eq!(ALL[FILL_INDEX].name, "fill_index");
         assert_eq!(ALL[SCRUB_STEPS].name, "scrub_steps");
         assert_eq!(ALL[DRAW_AHEAD].name, "draw_ahead");
+        assert_eq!(ALL[FLIGHT_WAIT].name, "flight_wait");
     }
 
     #[cfg(test)]
