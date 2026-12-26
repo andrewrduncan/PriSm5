@@ -607,7 +607,8 @@ pub const DCC_BLOCK_BYTES: u32 = 256;
 /// colour into each block's first texel. (base, bytes the dispatch reaches, the element as the
 /// formatted store packs s4..s7 through the V#'s format, `stored_element`).
 pub fn block_origin_fill(p: &Prepared, groups: [u32; 3], local: [u32; 3], threads_x: u64) -> Option<(u64, u64, Vec<u8>)> {
-    if p.user.len() < 8 || !is_fill(p) {
+    // (The stride first: every dispatch comes by here, and next to none has it.)
+    if p.user.len() < 8 || p.user[1] >> 16 & 0x3FFF != DCC_BLOCK_BYTES || !is_fill(p) {
         return None;
     }
     let d = Vsharp::decode(&p.user[0..4]);

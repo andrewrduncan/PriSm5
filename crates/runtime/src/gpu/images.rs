@@ -20464,7 +20464,6 @@ impl Images {
                 trace_image_event(&k, format_args!("bound as a render target (surface {}x{} {:?})", s.width, s.height, s.format));
             }
         }
-        super::exec::note_block_pass_target(k.base, k.width, k.height, k.format);
         let img = self.map.get_mut(&k).unwrap();
         if !img.gpu_written {
             crate::info!("images: {:#x} {}x{} {:?} becomes a render target", k.base, k.width, k.height, k.format);

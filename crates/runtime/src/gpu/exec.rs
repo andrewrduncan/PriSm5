@@ -15979,106 +15979,57 @@ pub(super) fn stamp_worth(work: Option<u64>, big: u64) -> bool {
 /// [fills, bytes left out under GPU-written images, bytes stored].
 pub static FILL_PARTIAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// A single-colour fast clear's pass seen (`verify::block_origin_fill`), kept for the diagnosis
-/// of its image's readers (`note_block_pass_reads`): the range it stores into, its element, the
-/// program, the flip, and whether a render target was bound over its range since.
+/// A single-colour fast clear's pass seen (`verify::block_origin_fill`): the range it stores into,
+/// its element and the program.
 struct BlockPass {
     base: u64,
     bytes: u64,
     element: Vec<u8>,
     program: u64,
-    flip: u64,
-    drawn: bool,
 }
 
 static BLOCK_PASSES: Mutex<Vec<BlockPass>> = Mutex::new(Vec::new());
-/// `BLOCK_PASSES`' length, looked at without the lock.
-static BLOCK_PASS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Their bases, looked at without the lock (0: none).
+static BLOCK_PASS_BASES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Whether a recognised pass stored at `base` (at most 16 loads; one before the first pass).
+fn block_pass_at(base: u64) -> bool {
+    BLOCK_PASS_BASES.iter().map(|b| b.load(Ordering::Relaxed)).take_while(|&b| b != 0).any(|b| b == base)
+}
 
 /// Notes a block-origin pass (diagnosis: once per program and range, logged).
 fn note_block_pass(name: &str, program: u64, base: u64, bytes: u64, element: Vec<u8>) {
-    let flip = super::FRAMES.load(Ordering::Relaxed);
     let mut g = BLOCK_PASSES.lock();
     let at = g.iter().position(|b| b.base == base);
     let new = match at {
         Some(i) => {
             let new = g[i].program != program || g[i].bytes != bytes;
-            g[i] = BlockPass { base, bytes, element: element.clone(), program, flip, drawn: false };
+            g[i] = BlockPass { base, bytes, element: element.clone(), program };
             new
         }
-        None if g.len() < 16 => {
-            g.push(BlockPass { base, bytes, element: element.clone(), program, flip, drawn: false });
+        None => {
+            // (Full: the longest there goes; its image's reload is then as before.)
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let i = NEXT.fetch_add(1, Ordering::Relaxed) as usize % BLOCK_PASS_BASES.len();
+            BLOCK_PASS_BASES[i].store(base, Ordering::Relaxed);
+            let b = BlockPass { base, bytes, element: element.clone(), program };
+            if i < g.len() {
+                g[i] = b;
+            } else {
+                g.push(b);
+            }
             true
         }
-        None => false,
     };
-    BLOCK_PASS_N.store(g.len(), Ordering::Relaxed);
     drop(g);
     if new {
-        crate::info!("gpu[{name}]: block-origin pass cs {program:#x}: element {element:02x?} at the start of every {}-byte block of {base:#x}+{bytes:#x} (flip {flip})", verify::DCC_BLOCK_BYTES);
+        crate::info!("gpu[{name}]: block-origin pass cs {program:#x}: element {element:02x?} at the start of every {}-byte block of {base:#x}+{bytes:#x} (flip {})", verify::DCC_BLOCK_BYTES, super::FRAMES.load(Ordering::Relaxed));
     }
 }
 
-/// A render target bound over a block-origin pass's range (diagnosis, `Images::bind_target`).
-pub(crate) fn note_block_pass_target(base: u64, width: u32, height: u32, format: hal::Format) {
-    if BLOCK_PASS_N.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let mut g = BLOCK_PASSES.lock();
-    let Some(b) = g.iter_mut().find(|b| b.base <= base && base < b.base + b.bytes && !b.drawn) else { return };
-    b.drawn = true;
-    let (pb, prog) = (b.base, b.program);
-    drop(g);
-    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-    let mut s = SEEN.lock();
-    if s.len() < 32 && !s.contains(&(pb, base)) {
-        s.push((pb, base));
-        drop(s);
-        crate::info!("gpu: block-origin image {pb:#x} (pass cs {prog:#x}) drawn over: render target {base:#x} {width}x{height} {format:?} after the pass (flip {})", super::FRAMES.load(Ordering::Relaxed));
-    }
-}
-
-/// Diagnosis of a block-origin pass's readers: once per reading program and T#, its T# with its
-/// DCC metadata (`Tsharp::metadata`), the word a fill left there (`Images::loose_fill_at`) and
-/// whether a render target was bound over the image between the pass and the read.
-fn note_block_pass_reads(name: &str, who: &str, program: u64, textures: &[((u64, u64), super::desc::Tsharp)]) {
-    if BLOCK_PASS_N.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let hits: Vec<(super::desc::Tsharp, u64, u64, Vec<u8>, u64, u64, bool)> = {
-        let g = BLOCK_PASSES.lock();
-        textures.iter().filter_map(|(_, t)| g.iter().find(|b| b.base <= t.base && t.base < b.base + b.bytes).map(|b| (*t, b.base, b.bytes, b.element.clone(), b.program, b.flip, b.drawn))).collect()
-    };
-    if hits.is_empty() {
-        return;
-    }
-    static SEEN: Mutex<Vec<(u64, [u32; 8])>> = Mutex::new(Vec::new());
-    for (t, base, bytes, element, pass, flip, drawn) in hits {
-        {
-            let mut s = SEEN.lock();
-            if s.len() >= 64 || s.contains(&(program, t.raw)) {
-                continue;
-            }
-            s.push((program, t.raw));
-        }
-        let meta = t.metadata();
-        let fill = meta.and_then(|m| super::images::with(|im| im.loose_fill_at(m)));
-        let place = match meta {
-            None => "none",
-            Some(m) if m == base + bytes => "right after the pass's range",
-            Some(_) => "elsewhere",
-        };
-        crate::info!(
-            "gpu[{name}]: block-origin image {base:#x} (pass cs {pass:#x} flip {flip}, element {element:02x?}) read by {who} {program:#x} at flip {}: T# base {:#x} {}x{} format {} type {}, DCC metadata {meta:#x?} ({place}), a fill there {fill:#x?}; a render target over it since the pass: {drawn} (raw {:08x?})",
-            super::FRAMES.load(Ordering::Relaxed), t.base, t.width, t.height, t.format, t.ty, t.raw
-        );
-    }
-}
-
-/// 0x10 keys read behind a T# with no recognised pass over its image (`note_single_reads`), and
-/// target clears by key 0x10 against a recognised pass's colour: [no pass, same, differ, no pass
-/// for a target] (`single_register_check`).
-static SINGLE_OTHER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Target clears by key 0x10 against a recognised pass's colour: [same, differ, no pass for the
+/// target] (`single_register_check`).
+static SINGLE_OTHER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Single-colour clears refused, by reason (`single_clear_pass`).
 static SINGLE_REFUSED: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
@@ -16095,6 +16046,10 @@ fn note_single_reads(textures: &[((u64, u64), super::desc::Tsharp)]) {
     }
     let flip = super::FRAMES.load(Ordering::Relaxed);
     for (_, t) in textures {
+        // (Only where a pass stored: any other image's keys change nothing here.)
+        if !block_pass_at(t.base) {
+            continue;
+        }
         let Some(meta) = t.metadata() else { continue };
         let fresh = SINGLE_LOOKED.with(|m| {
             let mut m = m.borrow_mut();
@@ -16103,18 +16058,8 @@ fn note_single_reads(textures: &[((u64, u64), super::desc::Tsharp)]) {
             }
             m.insert((t.base, meta), flip) != Some(flip)
         });
-        if !fresh || !super::images::with(|im| im.learn_single(t)) {
-            continue;
-        }
-        if !BLOCK_PASSES.lock().iter().any(|b| b.base == t.base) {
-            SINGLE_OTHER[0].fetch_add(1, Ordering::Relaxed);
-            static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-            let mut s = SEEN.lock();
-            if s.len() < 16 && !s.contains(&t.base) {
-                s.push(t.base);
-                drop(s);
-                crate::info!("gpu: image {:#x} {}x{} format {} read with its DCC keys at {meta:#x} all single-colour, no recognised pass over it: as before (flip {flip})", t.base, t.width, t.height, t.format);
-            }
+        if fresh {
+            super::images::with(|im| im.learn_single(t));
         }
     }
 }
@@ -16125,13 +16070,13 @@ fn note_single_reads(textures: &[((u64, u64), super::desc::Tsharp)]) {
 fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
     let element = BLOCK_PASSES.lock().iter().find(|b| b.base == k.base).map(|b| b.element.clone());
     let Some(element) = element else {
-        SINGLE_OTHER[3].fetch_add(1, Ordering::Relaxed);
+        SINGLE_OTHER[2].fetch_add(1, Ordering::Relaxed);
         return;
     };
     let pass = super::images::single_texel(&element, super::images::texel_bytes(k.format)).and_then(|t| super::images::clear_word_color(k.format, t));
     let regs = super::images::clear_word_color(k.format, words);
     let same = format!("{pass:?}") == format!("{regs:?}");
-    SINGLE_OTHER[if same { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    SINGLE_OTHER[if same { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
     if !same {
         static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let mut s = SEEN.lock();
@@ -16161,8 +16106,8 @@ fn single_clears_line() -> String {
         return String::new();
     }
     format!(
-        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys, {} of them read with no recognised pass; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
-        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2], o[3]
+        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
+        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2]
     )
 }
 
@@ -32526,7 +32471,6 @@ impl Exec {
         textures.clear();
         texture_ranges_into(&p, &mut textures);
         self.adopt_stored_textures(&p);
-        note_block_pass_reads(&self.name, "dispatch cs", p.addr, &textures);
         note_single_reads(&textures);
         self.sync_textures(&textures, SYNC_CS_TEXTURES);
         self.tex_scratch = textures;
