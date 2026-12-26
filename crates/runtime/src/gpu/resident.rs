@@ -2558,13 +2558,7 @@ pub fn make_for_fe2() -> Result<String, String> {
 
 /// `make_for_fe2` with a line before and after each call (`mirror_probe::run_child`).
 pub fn make_for_fe2_noted(note: &dyn Fn(&str)) -> Result<String, String> {
-    if MIRROR.get().is_none() {
-        note("mirror: making the sparse buffer");
-        let m = make_mirror(note)?;
-        note(&format!("mirror: made, {} GiB", rdna::translate::block_zero() >> 30));
-        let _ = MIRROR.set(m);
-    }
-    let m = MIRROR.get().ok_or("no mirror")?;
+    let m = mirror_once(note)?;
     let at = held_end() - m.page;
     let data: Vec<u8> = (0..m.page).map(|i| (i * 7 + 3) as u8).collect();
     note("mirror: binding its last page");
@@ -3535,6 +3529,87 @@ pub fn one_off_side(record: impl FnOnce(hal::CmdBuffer)) -> Result<(), String> {
 }
 
 static MIRROR: std::sync::OnceLock<Mirror> = std::sync::OnceLock::new();
+/// Held while the mirror is being made (`make_mirror_once`).
+static MIRROR_MAKING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Why the first attempt to make the mirror failed (`make_mirror_once`: no second attempt).
+static MIRROR_FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The mirror, made by whoever needs it first: front end 2's set-up (`make_for_fe2`) or the first
+/// thread that needs the zero page or the page table (`block::tail`, which settles where they lie
+/// and so must come after the mirror). One attempt: a failure is kept and given to later callers.
+/// Before, a compute queue's first command could settle the block without a mirror while front
+/// end 2's set-up ran on another queue's thread: front end 2 stayed off for the whole session
+/// (Ghost of Yōtei in every start of 2026-12-26, its players included).
+pub fn make_mirror_once(note: &dyn Fn(&str)) -> Result<(), String> {
+    mirror_once(note).map(|_| ())
+}
+
+/// `make_mirror_once`, the mirror itself.
+fn mirror_once(note: &dyn Fn(&str)) -> Result<&'static Mirror, String> {
+    once_made(&MIRROR, &MIRROR_MAKING, &MIRROR_FAILED, || {
+        note("mirror: making the sparse buffer");
+        let m = make_mirror(note)?;
+        note(&format!("mirror: made, {} GiB", rdna::translate::block_zero() >> 30));
+        Ok(m)
+    })
+}
+
+/// `cell`'s value made by `make` once, under `making`; a failure kept in `failed` and given again
+/// without a second call (`make_mirror_once`).
+fn once_made<'a, T>(cell: &'a std::sync::OnceLock<T>, making: &parking_lot::Mutex<()>, failed: &std::sync::OnceLock<String>, make: impl FnOnce() -> Result<T, String>) -> Result<&'a T, String> {
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let _g = making.lock();
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    if let Some(e) = failed.get() {
+        return Err(e.clone());
+    }
+    match make() {
+        Ok(v) => {
+            let _ = cell.set(v);
+            cell.get().ok_or_else(|| "no mirror".into())
+        }
+        Err(e) => {
+            let _ = failed.set(e.clone());
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod mirror_once_tests {
+    use super::*;
+
+    /// Made once by the first caller, whichever thread that is; the others wait and take it. A
+    /// failure is kept: no second attempt, the same reason for every caller.
+    #[test]
+    fn the_mirror_is_made_once_by_whoever_comes_first() {
+        static CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        static MAKING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    *once_made(&CELL, &MAKING, &FAILED, || {
+                        CALLS.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(7)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        assert!(threads.into_iter().all(|t| t.join().unwrap() == 7));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        let (cell, making, failed) = (std::sync::OnceLock::<u32>::new(), parking_lot::Mutex::new(()), std::sync::OnceLock::new());
+        assert_eq!(once_made(&cell, &making, &failed, || Err("no sparse buffers".into())), Err("no sparse buffers".to_string()));
+        assert_eq!(once_made(&cell, &making, &failed, || Ok(1)), Err("no sparse buffers".to_string()));
+    }
+}
 
 /// The size this start asks for, the only one: the player's choice (`dsconfig::address_range`), or
 /// `DS_BLOCK_GIB` (84, 42 or off) over it. Read once: the separate check (`mirror_probe`), shader
@@ -4607,10 +4682,9 @@ pub fn init() {
     if !wanted() || MIRROR.get().is_some() {
         return;
     }
-    match make_mirror(&|_| {}) {
-        Ok(m) => {
-            let _ = MIRROR.set(m);
-        }
+    // (The one maker, as front end 2 and the block's first user: `make_mirror_once`.)
+    match mirror_once(&|_| {}) {
+        Ok(_) => {}
         Err(e) => {
             crate::error!("resident: DS_RESIDENT=1 but no mirror: {e}");
             return;

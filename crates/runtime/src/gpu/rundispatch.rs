@@ -917,6 +917,96 @@ mod tests {
         }
     }
 
+    /// Stores through a V# only the program knows (it lies in a table at an index read from memory),
+    /// into a page no binding ever named: the mirror, sparse, has no memory there, and the store
+    /// made to its copy too is dropped by the card. Guest memory has the values. Then the page is
+    /// read through a binding, so it is current in the mirror with no flag in the page table: the
+    /// next such stores have to be what the CPU and a later binding read.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
+    fn stores_through_run_time_descriptors_reach_memory_and_mirror() {
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_RUNTIME_BUFFER_WRITES", "1"), ("DS_GPU", "1"), ("DS_FE2", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::sections::on(), "run with DS_SECTIONS=1");
+        assert!(crate::gpu::exec::enabled() && crate::gpu::fe2::on(), "front end 2");
+        let [table, input, pad, out, behind, copy]: [u64; 6] = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000, 0x60_0000];
+        const N: u32 = 64;
+        let buffer = |at: u64, len: u32| rdna::conformance::raw_buffer(at, len);
+        let d = |code: Vec<u32>, user: Vec<u32>, buffers: Vec<(u64, Vec<u8>)>| super::Dispatch {
+            wave64: false,
+            rsrc1: super::RSRC1_TITLE,
+            rsrc2: (user.len() as u32) << 1,
+            threads: [N, 1, 1],
+            groups: [1, 1, 1],
+            sized: None,
+            lds: 0,
+            code_orig: 0,
+            code,
+            user,
+            buffers,
+            computes_addresses: true,
+            from: Some(rdna::translate::PT_BASE + (1 << 30)),
+        };
+        let code = vec![
+            0xE030_0000, 0x8001_0200, // buffer_load_dword v2, s[4:7]
+            0xE030_0004, 0x8001_0500, // buffer_load_dword v5, s[4:7], 4
+            0xBF8C_0000,              // s_waitcnt 0
+            0x7E18_0502,              // v_readfirstlane_b32 s12, v2
+            0x8F0C_850C,              // s_lshl_b32 s12, s12, 5
+            0x800C_0C00,              // s_add_u32 s12, s0, s12
+            0x820D_8001,              // s_addc_u32 s13, s1, 0
+            0xF408_0406, 0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0
+            0xBF8C_0000,              // s_waitcnt 0
+            0x4A08_0105,              // v_add_nc_u32 v4, v5, v0
+            0x3406_0082,              // v_lshlrev_b32 v3, 2, v0
+            0xE070_1000, 0x8004_0403, // buffer_store_dword v4, v3, s[16:19] offen
+            0xBF81_0000,              // s_endpgm
+        ];
+        let plan = rdna::analysis::analyze(&rdna::decode_program(&code).unwrap(), 8, 0);
+        assert!(plan.resources.iter().any(|r| r.runtime && r.written), "{:?}", plan.resources);
+        let user = [table as u32, 0, 0, 0].into_iter().chain(buffer(input, 8)).collect();
+        // (The mirror's memory comes in blocks of 64 KiB: none of a neighbour's.)
+        let far = vec![0; 0x4_0000];
+        let store = d(code, user, vec![(table, vec![0; 64]), (input, vec![0; 8]), (pad, far.clone()), (out, vec![0; 4 * N as usize]), (behind, far)]);
+        let placed = store.place().unwrap();
+        // v_lshlrev_b32 v1, 2, v0; buffer_load_dword v2, v1, s[0:3] offen; s_waitcnt 0;
+        // buffer_store_dword v2, v1, s[4:7] offen; s_endpgm
+        let code = vec![0x3402_0082, 0xE030_1000, 0x8000_0201, 0xBF8C_0000, 0xE070_1000, 0x8001_0201, 0xBF81_0000];
+        let user = buffer(out, 4 * N).into_iter().chain(buffer(copy, 4 * N)).collect();
+        let read = d(code, user, vec![(out, vec![0; 4 * N as usize]), (copy, vec![0; 4 * N as usize])]);
+        let mut reading = read.place().unwrap();
+        let at = placed[3].at;
+        reading[0].at = at;
+        // SAFETY: the table and the input placed above, dwords inside them.
+        let put = |k: usize, i: usize, w: u32| unsafe { (::platform::guestspace::host(placed[k].at) as *mut u32).add(i).write_volatile(w) };
+        buffer(at, 4 * N).into_iter().enumerate().for_each(|(i, w)| put(0, i, w));
+        assert!(!crate::gpu::resident::backed_now(at, 4 * N as u64), "the mirror has memory for {at:#x} already");
+        for round in 1..4 {
+            put(1, 1, round << 16);
+            let want: Vec<u32> = (0..N).map(|i| (round << 16) + i).collect();
+            let state = || format!("round {round}: {}, page-table entry {:x?}", crate::gpu::fe2::page_state(at, 0), crate::gpu::pagetable::read_entry(at));
+            assert_eq!(super::words(&store.send(&placed).unwrap().0[3]), want, "guest memory after the stores, {}", state());
+            assert_eq!(super::words(&read.send(&reading).unwrap().0[1]), want, "through a binding, {}", state());
+        }
+        // A session without a mirror (the driver makes none, or something needed the page table before
+        // it): the base address programs get is not 0 then either, it lies where the mirror would,
+        // in front of the page table, and what is there belongs to others. No store may go there.
+        let mirror = || super::words(&crate::gpu::resident::readback_now(at, 4 * N as u64).unwrap());
+        let before = mirror();
+        assert_eq!(before, (0..N).map(|i| (3 << 16) + i).collect::<Vec<_>>(), "the mirror's copy");
+        crate::gpu::pagetable::hand_out_mirror(0).unwrap();
+        put(1, 1, 9 << 16);
+        let want: Vec<u32> = (0..N).map(|i| (9 << 16) + i).collect();
+        assert_eq!(super::words(&store.send(&placed).unwrap().0[3]), want, "guest memory without a mirror");
+        assert_eq!(mirror(), before, "a store went to where the mirror would be");
+    }
+
     #[test]
     #[ignore = "requires a RADV GPU with dma-buf imports and DS_SECTIONS=1; run alone under the GPU lock"]
     fn stores_reach_guest_memory_from_both_areas_of_the_small_block() {
