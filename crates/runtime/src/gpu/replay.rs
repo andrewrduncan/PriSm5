@@ -738,6 +738,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
             super::replay_guest::begin();
         }
         super::replay_hash::begin_iteration(i + 1);
+        super::exec::serial_frame_begin();
         if i == 0 {
             super::replay_hash::access_begin();
         }

@@ -7645,7 +7645,8 @@ fn compute_id(name: &str) -> Option<u64> {
 /// alone (it waits for every earlier batch, the others for its latest). One direction only:
 /// `0x100 | q` the graphics queue waits for compute queue q's latest batch (q 0: every compute
 /// queue's), `0x200 | q` compute queue q (0: every one) waits for the graphics queue's latest,
-/// `0x300 | q` both; `0x400` the graphics queue waits for its own latest batch only.
+/// `0x300 | q` both; `0x400` the graphics queue waits for its own latest batch only, and
+/// `0x400 | k` only before a replayed frame's (k+1)-th graphics batch (the caller's: one join).
 /// (Completion is counted in order: waiting for a batch waits for every batch before it too.)
 fn serial_wait_for(v: u64, name: &str, last: &std::collections::BTreeMap<String, u64>, next: u64) -> u64 {
     let gfx = name == "gpu-gfx";
@@ -7682,6 +7683,17 @@ fn serial_queue_names_one_queue() {
     assert_eq!(serial_wait_for(0x300, "gpu-acb0x28", &last, 12), 10);
     assert_eq!(serial_wait_for(0x400, "gpu-gfx", &last, 12), 10);
     assert_eq!(serial_wait_for(0x400, "gpu-acb0x28", &last, 12), 0);
+    assert_eq!(serial_wait_for(0x403, "gpu-acb0x28", &last, 12), 0, "one join: graphics only");
+}
+
+/// `queue_serial` `0x400 | k`: graphics batches handed over since the replayed frame began
+/// (`serial_frame_begin`), and the most in one frame.
+static SERIAL_GFX_IN_FRAME: AtomicU64 = AtomicU64::new(0);
+static SERIAL_GFX_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// A replayed frame begins (`replay`): `queue_serial` `0x400 | k` counts its graphics batches.
+pub(super) fn serial_frame_begin() {
+    SERIAL_GFX_IN_FRAME.store(0, Ordering::Relaxed);
 }
 
 /// `queue_serial`: each queue's latest batch, by executor name (the sequence its submission
@@ -21980,7 +21992,13 @@ impl Exec {
         }
         let _serial = (queue_serial() && !self.deferred && !self.par_worker).then(|| {
             let mut g = QUEUE_SERIAL.lock();
-            let v = super::tune::queue_serial_value();
+            let mut v = super::tune::queue_serial_value();
+            if v & !0xFF == 0x400 && v & 0xFF != 0 && self.name == "gpu-gfx" {
+                // One join only: before the frame's (k+1)-th graphics batch.
+                let n = SERIAL_GFX_IN_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+                SERIAL_GFX_MOST.fetch_max(n, Ordering::Relaxed);
+                v = if n == (v & 0xFF) + 1 { 0x400 } else { 0 };
+            }
             let upto = serial_wait_for(v, &self.name, &g, next_seq());
             g.insert(self.name.clone(), next_seq());
             let n = QUEUE_SERIAL_N[0].fetch_add(1, Ordering::Relaxed);
@@ -21991,7 +22009,7 @@ impl Exec {
                 }
             }
             if n % 20000 == 0 {
-                crate::info!("gpu: DS_QUEUE_SERIAL: {} waits, {} ended by the limit", n + 1, QUEUE_SERIAL_N[1].load(Ordering::Relaxed));
+                crate::info!("gpu: DS_QUEUE_SERIAL: {} waits, {} ended by the limit; at most {} graphics batches in a replayed frame", n + 1, QUEUE_SERIAL_N[1].load(Ordering::Relaxed), SERIAL_GFX_MOST.load(Ordering::Relaxed));
             }
             g
         });
