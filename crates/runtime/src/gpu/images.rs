@@ -19903,6 +19903,11 @@ impl Images {
         }
         self.marked_only.remove(k);
         self.pending_clears.remove(k);
+        // (What was noted of it as a block view goes with its blocks: `Pack`.)
+        self.packs.remove(k);
+        if !self.pack_refused.is_empty() {
+            self.pack_refused.retain(|(texture, view, _)| texture != k && view != k);
+        }
         self.pending_change += 1;
         self.stencil_of.retain(|_, v| *v != *k);
         self.planes.drop_image(k);
