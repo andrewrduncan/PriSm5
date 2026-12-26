@@ -2566,9 +2566,13 @@ mod gate_tests {
 pub const ARGS_PLAIN: u32 = 0;
 pub const ARGS_INDEXED: u32 = 1;
 pub const ARGS_MESH: u32 = 2;
+/// A plain or indexed draw of triangles by a program that culls them: its workgroups, and the
+/// draw's own record filled in ([`crate::translate::mesh::NGG_TRI_RECORD`]).
+pub const ARGS_TRIS: u32 = 3;
+pub const ARGS_TRIS_INDEXED: u32 = 4;
 /// Dwords of its push constants and of the record it writes; where in the record a mesh draw's
 /// [point count, first vertex, first instance] is (dwords).
-pub const ARGS_PC_WORDS: u32 = 8;
+pub const ARGS_PC_WORDS: u32 = 10;
 pub const ARGS_RECORD: u32 = 8;
 pub const ARGS_MESH_AT: u32 = 4;
 /// Vertices one such draw may have (as `exec::draw` drops a draw of absurd size), and the mesh
@@ -2580,7 +2584,9 @@ const ARGS_MESH_GROUPS: u32 = 1 << 22;
 /// An indirect draw's arguments, which GPU work wrote, checked and written as Vulkan takes them:
 /// the command processor need not wait for that work to read them. Push constants: the arguments'
 /// device address (low, high), the record's (low, high), the kind (`ARGS_*`), a mesh draw's points
-/// per workgroup, the index buffer's size in indices (0: not known), unused. Arguments no draw has
+/// (triangles) per workgroup, the index buffer's size in indices (0: not known), and for triangles
+/// the index size in bytes | 256 for a list, and the device address of the draw's record, whose
+/// index address is the index buffer's and whose counts are filled in. Arguments no draw has
 /// (too many vertices, or indices past their buffer: words read before anything wrote them) become
 /// a draw of nothing.
 pub fn draw_args() -> Vec<u32> {
@@ -2614,9 +2620,10 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
     let fty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
     b.begin_block(None)?;
-    let mut w = [0; 7];
+    let mut w = [0; ARGS_PC_WORDS as usize];
     for (k, d) in w.iter_mut().enumerate() {
-        let p = b.access_chain(p_pcu, None, pcv, [c[k]])?;
+        let kk = b.constant_bit32(u32t, k as u32);
+        let p = b.access_chain(p_pcu, None, pcv, [kk])?;
         *d = b.load(u32t, None, p, None, [])?;
     }
     let join = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
@@ -2632,8 +2639,12 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
         let a = b.i_add(u64t, None, base, o)?;
         b.convert_u_to_ptr(p_dev, None, a)
     };
+    let tris_ix = b.i_equal(bool_, None, kind, c[ARGS_TRIS_INDEXED as usize])?;
+    let tris = b.u_greater_than_equal(bool_, None, kind, c[ARGS_TRIS as usize])?;
     let indexed = b.i_equal(bool_, None, kind, c[ARGS_INDEXED as usize])?;
-    let mesh = b.i_equal(bool_, None, kind, c[ARGS_MESH as usize])?;
+    let indexed = b.logical_or(bool_, None, indexed, tris_ix)?;
+    // (Drawn as mesh workgroups.)
+    let mesh = b.u_greater_than_equal(bool_, None, kind, c[ARGS_MESH as usize])?;
     let mut a = [0; 5];
     for (k, d) in a.iter_mut().enumerate().take(4) {
         let p = at(&mut b, src, k as u32)?;
@@ -2666,8 +2677,18 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
     // A mesh draw's workgroups: subgroups of points by instances.
     let g0 = b.i_equal(bool_, None, group, c[0])?;
     let g = b.select(u32t, None, g0, c[1], group)?;
-    let q = b.u_div(u32t, None, count, g)?;
-    let r = b.u_mod(u32t, None, count, g)?;
+    // (Of triangles: a list's, or a strip's or fan's.)
+    let k256 = b.constant_bit32(u32t, 256);
+    let list = b.bitwise_and(u32t, None, w[7], k256)?;
+    let list = b.i_not_equal(bool_, None, list, c[0])?;
+    let of_list = b.u_div(u32t, None, count, c[3])?;
+    let few = b.u_less_than(bool_, None, count, c[3])?;
+    let of_strip = b.i_sub(u32t, None, count, c[2])?;
+    let of_strip = b.select(u32t, None, few, c[0], of_strip)?;
+    let n = b.select(u32t, None, list, of_list, of_strip)?;
+    let n = b.select(u32t, None, tris, n, count)?;
+    let q = b.u_div(u32t, None, n, g)?;
+    let r = b.u_mod(u32t, None, n, g)?;
     let more = b.i_not_equal(bool_, None, r, c[0])?;
     let more = b.select(u32t, None, more, c[1], c[0])?;
     let gx = b.i_add(u32t, None, q, more)?;
@@ -2691,6 +2712,36 @@ fn build_draw_args() -> Result<Vec<u32>, rspirv::dr::Error> {
         let p = at(&mut b, dst, k as u32)?;
         b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
     }
+    // A triangle draw's record: its first index's address, its count, first vertex, vertex offset
+    // and first instance.
+    let (l_tris, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(tris, l_tris, l_end, [])?;
+    b.begin_block(Some(l_tris))?;
+    let rec = join(&mut b, w[8], w[9])?;
+    let k255 = b.constant_bit32(u32t, 255);
+    let size = b.bitwise_and(u32t, None, w[7], k255)?;
+    let (lo, hi) = (at(&mut b, rec, 0)?, at(&mut b, rec, 1)?);
+    let ix_lo = b.load(u32t, None, lo, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    let ix_hi = b.load(u32t, None, hi, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    let ix = join(&mut b, ix_lo, ix_hi)?;
+    let from = b.select(u32t, None, tris_ix, a[2], c[0])?;
+    let (from, size) = (b.u_convert(u64t, None, from)?, b.u_convert(u64t, None, size)?);
+    let skip = b.i_mul(u64t, None, from, size)?;
+    let ix = b.i_add(u64t, None, ix, skip)?;
+    let ix_lo = b.u_convert(u32t, None, ix)?;
+    let ix_hi = b.shift_right_logical(u64t, None, ix, k32)?;
+    let ix_hi = b.u_convert(u32t, None, ix_hi)?;
+    let count = b.select(u32t, None, ok, count, c[0])?;
+    let start = b.select(u32t, None, tris_ix, c[0], a[2])?;
+    let offset = b.select(u32t, None, tris_ix, a[3], c[0])?;
+    let instance = b.select(u32t, None, tris_ix, a[4], a[3])?;
+    for (k, v) in [(0, ix_lo), (1, ix_hi), (4, count), (5, start), (6, offset), (7, instance)] {
+        let p = at(&mut b, rec, k)?;
+        b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    }
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
     b.ret()?;
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);

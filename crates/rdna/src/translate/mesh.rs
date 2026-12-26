@@ -86,6 +86,9 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
 
     // ---- the interface variables, then private -------------------------------------------
     let mut vars: Vec<Var> = Vec::new();
+    // The lane and the subgroup's size: a mesh stage has them too (its threads' subgroups; a
+    // vertex stage's are as much the driver's packing).
+    let mut lanes: Vec<(u32, u32)> = Vec::new();
     let deco = |m: &dr::Module, id: u32, d: Decoration| -> Option<Vec<Operand>> {
         m.annotations.iter().find(|a| a.class.opcode == Op::Decorate && a.operands[0].unwrap_id_ref() == id && a.operands[1] == Operand::Decoration(d)).map(|a| a.operands[2..].to_vec())
     };
@@ -99,6 +102,10 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
         let pointee = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).map(|p| p.operands[1].unwrap_id_ref()).ok_or("mesh: variable without pointer type")?;
         let kind = if let Some(b) = deco(&m, id, Decoration::BuiltIn) {
             match b[0] {
+                Operand::BuiltIn(BuiltIn::SubgroupLocalInvocationId | BuiltIn::SubgroupSize) => {
+                    lanes.push((id, pointee));
+                    continue;
+                }
                 Operand::BuiltIn(BuiltIn::VertexIndex) => Kind::VertexIndex,
                 Operand::BuiltIn(BuiltIn::InstanceIndex) => Kind::InstanceIndex,
                 Operand::BuiltIn(BuiltIn::BaseInstance) => Kind::BaseInstance,
@@ -184,6 +191,12 @@ pub fn vertex_to_mesh(words: &[u32], spec: &MeshSpec) -> Result<Vec<u32>, String
         b.module_mut().types_global_values.push(dr::Instruction::new(Op::Variable, Some(p), Some(id), vec![Operand::StorageClass(sc)]));
         id
     };
+    for &(id, ty) in &lanes {
+        let p = b.type_pointer(None, StorageClass::Input, ty);
+        let g = &mut b.module_mut().types_global_values;
+        g.retain(|i| i.result_id != Some(id));
+        g.push(dr::Instruction::new(Op::Variable, Some(p), Some(id), vec![Operand::StorageClass(StorageClass::Input)]));
+    }
     let mut new_iface: Vec<u32> = Vec::new();
 
     // Built-in inputs.
@@ -550,8 +563,9 @@ pub const NGG_IN: u32 = 8;
 pub const NGG_TRI_THREADS: u32 = 64;
 pub const NGG_TRI_PRIMS: u32 = NGG_TRI_THREADS / 3;
 /// Its private inputs: the thread's vertex index, the subgroup's vertices, the instance, the
-/// subgroup's primitives, the thread's primitive's vertex offsets (v0, v1) and id.
-pub const NGG_TRI_IN: u32 = 7;
+/// subgroup's primitives, the thread's primitive's vertex offsets (v0, v1) and id, the draw's
+/// first instance.
+pub const NGG_TRI_IN: u32 = 8;
 /// The draw of such subgroups, dwords at the device address in the first two push words:
 /// [index buffer's address (low, high), flags, primitives a subgroup | vertex offsets' unit << 16,
 /// vertices or indices, first of them, vertex offset, first instance]. Flags: bits 0-1 the index
@@ -1279,7 +1293,7 @@ fn assemble_triangles(b: &mut Builder, umin: impl Fn(&mut Builder, u32, u32) -> 
     let g0 = b.select(u32t, None, whole, export, o01).map_err(er)?;
     let g1 = b.select(u32t, None, whole, k[0], o2).map_err(er)?;
     let id = b.i_add(u32t, None, base, li).map_err(er)?;
-    Ok([vertex, verts, instance, prims, g0, g1, id])
+    Ok([vertex, verts, instance, prims, g0, g1, id, first_instance])
 }
 
 /// Mesh stage `words` of [`ngg_to_mesh`] with the outputs its pixel stage reads (locations

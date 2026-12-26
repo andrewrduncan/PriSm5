@@ -355,12 +355,21 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     let vs = ngg.or_else(|| find(StageKind::Vertex)).ok_or("graphics pipeline without a vertex stage")?;
     let fs = find(StageKind::Fragment);
     let route_gs = find(StageKind::Geometry);
+    // (Metal's vertex functions have no subgroups; its mesh functions do.)
+    let alone = if ngg.is_none() { rdna::translate::link::one_lane(vs.spirv)? } else { None };
+    let vs_alone = alone.as_deref().unwrap_or(vs.spirv);
+    // (A mesh's outputs over Metal's limit: without what the pixel stage does not read.)
+    let narrowed = match (ngg, fs) {
+        (Some(m), Some(f)) => rdna::translate::link::narrow(m.spirv, f.spirv, MESH_BYTES)?,
+        _ => None,
+    };
+    let (ngg_spirv, fs_spirv) = narrowed.as_ref().map_or((vs.spirv, fs.map(|f| f.spirv)), |(m, f)| (m, Some(f)));
     // The vertex (or mesh) function.
     let (route, vmsl) = match route_gs {
-        _ if ngg.is_some() => (Route::Ngg { threads: mesh_threads(vs.spirv)? }, msl(vs.spirv)?),
-        None => (Route::Vertex, msl(vs.spirv)?),
+        _ if ngg.is_some() => (Route::Ngg { threads: mesh_threads(vs.spirv)? }, msl(ngg_spirv)?),
+        None => (Route::Vertex, msl(vs_alone)?),
         Some(gs) if is_rect_list(gs.spirv)? => {
-            let mut m = msl(vs.spirv)?;
+            let mut m = msl(vs_alone)?;
             let zeros = locations(gs.spirv, StorageClass::Output)? & !locations(vs.spirv, StorageClass::Output)?;
             m.source = rect_list_msl(&m.source, zeros)?;
             (Route::Rect, m)
@@ -379,7 +388,7 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
             (Route::Mesh { draw_binding }, msl(&mesh)?)
         }
     };
-    let fmsl = fs.map(|f| msl(f.spirv)).transpose()?;
+    let fmsl = fs_spirv.map(msl).transpose()?;
     let vlib = lib(&vmsl.source, &vs.name)?;
     let vf = function(&vlib, &vmsl.entry)?;
     let ff = match (&fmsl, fs) {
@@ -453,6 +462,9 @@ pub(super) fn compile(b: &GfxBuild) -> Result<Arc<Gfx>, String> {
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Cached(g.clone()));
     Ok(g)
 }
+
+/// The most bytes a mesh's outputs take (Metal's limit, by its pipeline creation's error).
+const MESH_BYTES: u32 = 32 << 10;
 
 /// A mesh stage's workgroup size (its LocalSize, x × y × z).
 fn mesh_threads(spirv: &[u32]) -> Result<u32, String> {

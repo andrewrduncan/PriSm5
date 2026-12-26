@@ -418,6 +418,47 @@ fn counted_fill(p: &Prepared) -> Option<(Vsharp, u64, u32)> {
     })
 }
 
+/// The word copy kernel, word for word, of groups of 256 threads that copy 512 words each: elements
+/// (s2 << 9) + v0 and 256 past it, from the first V# at s[0:1] to the second, unformatted. An
+/// engine moves the bytes of anything with it, rendered images among them (`word_copy`).
+const WORD_COPY: [u32; 19] = [
+    0xbfa0_0001, 0xd746_0001, 0x0401_1202, 0x8f6a_8902, 0xf40c_0100, 0xfa00_0000, 0xd76d_0000, 0x0401_fe6a, 0x0000_0100, 0xbf8c_c07f, 0xe030_2000, 0x8001_0201, 0xe030_2000, 0x8001_0300,
+    0xbf8c_3f71, 0xe070_2000, 0x8042_0201, 0xbf8c_3f70, 0xe070_2000,
+];
+/// Its last words: the second store's operands and the end.
+const WORD_COPY_END: [u32; 2] = [0x8042_0300, 0xbf81_0000];
+
+/// Whether a program is the word copy kernel (`WORD_COPY`).
+fn is_word_copy(insts: &[rdna::Inst]) -> bool {
+    insts.len() == 13 && insts.iter().flat_map(|i| [i.w0, i.w1].into_iter().take(i.len.min(2) as usize).chain((i.len > 2).then_some(i.lit).flatten())).eq(WORD_COPY.into_iter().chain(WORD_COPY_END))
+}
+
+/// A dispatch of the word copy kernel over whole groups, as the bytes it moves: (source,
+/// destination, length). The caller checks that it starts at group 0.
+pub fn word_copy(p: &Prepared, groups: [u32; 3], local: [u32; 3]) -> Option<(u64, u64, u64)> {
+    // (The workgroup id X in s2: two user SGPRs, TGID_X_EN.)
+    let rsrc2 = p.tr.spec.cs_rsrc2;
+    if (rsrc2 >> 1) & 0x1F != 2 || rsrc2 & (1 << 7) == 0 || !is_word_copy(&p.insts) {
+        return None;
+    }
+    if local[0] != 256 || local[1] > 1 || local[2] > 1 || groups[1] != 1 || groups[2] != 1 {
+        return None;
+    }
+    let mut v = p.found.resources.iter().zip(&p.tr.plan.resources).filter_map(|(r, plan)| match r {
+        super::shaders::Resolved::Buffer(d) => Some((plan.written, d)),
+        _ => None,
+    });
+    let (a, b) = (v.next()?, v.next()?);
+    let (src, dst) = match (a.0, b.0) {
+        (false, true) => (a.1, b.1),
+        (true, false) => (b.1, a.1),
+        _ => return None,
+    };
+    let plain = |d: &Vsharp| d.stride == 4 && !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1;
+    let words = (groups[0] as u64 * 512).min(src.num_records as u64).min(dst.num_records as u64);
+    (v.next().is_none() && plain(src) && plain(dst) && words > 0).then_some((src.base, dst.base, words * 4))
+}
+
 /// A dispatch of the fill kernel storing one value in every component
 /// (s4..s7 equal; 0 or all ones, the same 32-bit words in any format, or any
 /// word through a format that stores it unchanged): its
@@ -1098,6 +1139,19 @@ mod tests {
             let mut code = COUNTED_FILL;
             code[at] = word;
             assert!(!is_counted_fill(&decode(&code)), "word {at} = {word:#x}");
+        }
+    }
+
+    #[test]
+    fn the_word_copy_is_known_word_for_word() {
+        let code: Vec<u32> = WORD_COPY.into_iter().chain(WORD_COPY_END).collect();
+        assert!(is_word_copy(&decode(&code)));
+        // Another group shift, half-group distance, source V#, a store at an offset, both stores
+        // of the same element.
+        for (at, word) in [(3, 0x8f6a_8802), (8, 0x80), (11, 0x8002_0201), (15, 0xe070_2004), (19, 0x8042_0301)] {
+            let mut c = code.clone();
+            c[at] = word;
+            assert!(!is_word_copy(&decode(&c)), "word {at} = {word:#x}");
         }
     }
 

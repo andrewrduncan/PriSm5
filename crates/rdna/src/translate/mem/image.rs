@@ -634,6 +634,16 @@ pub(super) fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                         let w = e(tr.b.bitwise_or(u64t, None, l, h))?;
                         if signed { e(tr.b.bitcast(ty, None, w)) } else { Ok(w) }
                     };
+                    if crate::translate::image_int64_minmax() {
+                        // (A marked write of the texel, `TEXEL_MAX64`.)
+                        let mark = if op == "umin" { crate::translate::TEXEL_MIN64 } else { crate::translate::TEXEL_MAX64 };
+                        let v = join(tr, v_raw, v_hi)?;
+                        let v4w = tr.b.type_vector(ty, 4);
+                        let (mark, z) = (tr.b.constant_bit64(ty, mark), tr.b.constant_bit64(ty, 0));
+                        let texel = e(tr.b.composite_construct(v4w, None, [v, mark, z, z]))?;
+                        let img = e(tr.b.load(img_ty, None, ptr_img, None, []))?;
+                        return tr.b.image_write(img, coord, texel, None, []).map_err(|e| format!("{e:?}"));
+                    }
                     let pt = tr.b.type_pointer(None, StorageClass::Image, ty);
                     let zero = tr.u(0);
                     let p = e(tr.b.image_texel_pointer(pt, None, ptr_img, coord, zero))?;

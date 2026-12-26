@@ -513,7 +513,7 @@ fn conditional_clears_follow_their_dword() {
             M::end_rendering(c);
             M::begin_conditional(c, words.buffer, at);
             let colors = [Some(ColorAttachment { view: t.view, load: LoadOp::Load, clear: ClearColor::Float([0.0; 4]) })];
-            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: w, height: h } });
+            M::begin_rendering(c, &RenderingDesc { colors: &colors, depth: None, layers: 1, area: Rect { x: 0, y: 0, width: w, height: h } });
             M::clear_attachments(c, &[ClearAttachment::Color { index: 0, value: ClearColor::Float(RED) }], &[Rect { x: 0, y: 0, width: w, height: h }]);
             M::end_rendering(c);
             M::end_conditional(c);
@@ -1095,6 +1095,49 @@ fn ngg_indexed_triangles() {
     }
 }
 
+/// `kernels::draw_args` for triangles: the workgroups and the record of a draw whose arguments the
+/// GPU reads are those the core works out from the same arguments (`draw_triangle_subgroups`), and
+/// arguments no draw has make none.
+#[test]
+fn triangle_arguments_on_the_gpu() {
+    use rdna::kernels::{ARGS_PC_WORDS, ARGS_RECORD, ARGS_TRIS, ARGS_TRIS_INDEXED};
+    let layout = M::create_pipeline_layout(None, &[PushRange { stages: ShaderStages::COMPUTE, offset: 0, size: 4 * ARGS_PC_WORDS }]).unwrap();
+    let code = rdna::kernels::draw_args();
+    let pipe = M::create_compute_pipeline(&crate::gpu::hal::ComputeDesc { spirv: &code, layout, subgroup32: false, dispatch_base: false, store: None }).unwrap();
+    let mem = host(256);
+    let at = M::buffer_address(mem.buffer);
+    let ix = 0x1_FFFF_FFF0u64;
+    // (arguments, index size, list, triangles a group, indices in the buffer, drawn)
+    for (args, size, list, group, indices, drawn) in [
+        ([100u32, 3, 7, 11, 5], 2u32, true, 21u32, 1000u32, true),
+        ([100, 1, 0, 0, 0], 4, false, 21, 1000, true),
+        ([63, 2, 8, 9, 0], 0, true, 21, 0, true),
+        ([2, 1, 0, 0, 0], 0, false, 21, 0, true),
+        ([0, 1, 0, 0, 0], 2, true, 7, 1000, true),
+        ([100, 1, 901, 0, 0], 2, true, 21, 1000, false),
+        ([3 << 30, 1, 0, 0, 0], 0, true, 21, 0, false),
+    ] {
+        put(&mem, 0, &args);
+        put(&mem, 128, &[ix as u32, (ix >> 32) as u32, 77, 78, 0, 0, 0, 0]);
+        let (dst, rec) = (at + 64, at + 128);
+        let kind = if size == 0 { ARGS_TRIS } else { ARGS_TRIS_INDEXED };
+        let pc: [u32; ARGS_PC_WORDS as usize] = [at as u32, (at >> 32) as u32, dst as u32, (dst >> 32) as u32, kind, group, indices, size | (list as u32) << 8, rec as u32, (rec >> 32) as u32];
+        one_shot(|c| {
+            M::bind_pipeline(c, BindPoint::Compute, pipe);
+            M::push_constants(c, layout, ShaderStages::COMPUTE, 0, &pc.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+            M::dispatch(c, 1, 1, 1);
+        });
+        let got = read::<u32>(&mem);
+        let count = if drawn { args[0] } else { 0 };
+        let tris = if list { count / 3 } else { count.saturating_sub(2) };
+        assert_eq!(got[16..19], [tris.div_ceil(group), if drawn { args[1] } else { 0 }, 1], "{args:?}: workgroups");
+        let from = ix + if size == 0 { 0 } else { args[2] as u64 * size as u64 };
+        let (first, offset, instance) = if size == 0 { (args[2], 0, args[3]) } else { (0, args[3], args[4]) };
+        assert_eq!(got[32..40], [from as u32, (from >> 32) as u32, 77, 78, count, first, offset, instance], "{args:?}: record");
+        const _: () = assert!(ARGS_RECORD * 4 <= 64);
+    }
+}
+
 /// A pass over one depth slice of a 3D texture (a 2D-array view of it, as the core asks): that
 /// slice is cleared, the others are not; a sampled view of that kind is refused, not fatal.
 #[test]
@@ -1132,4 +1175,33 @@ fn refusals() {
         assert!(M::build_graphics(&b).is_err(), "{kind:?}");
     }
     assert!(lost().is_ok());
+}
+
+/// The pipelines a run could not make (`METAL_SPV_IN=<METAL_SPV_DUMP's folder>`: its
+/// `failures.txt` and stages) made again.
+#[test]
+fn captured_failures_build() {
+    let Ok(dir) = std::env::var("METAL_SPV_IN") else { return };
+    let Ok(list) = std::fs::read_to_string(format!("{dir}/failures.txt")) else { return };
+    let mut sets: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("g ")?.split_once(':').map(|x| x.0)).collect();
+    sets.sort_unstable();
+    sets.dedup();
+    let (mut made, mut failed) = (0, Vec::new());
+    for set in sets {
+        let Ok(stages) = set.split(',').map(|n| std::fs::read(format!("{dir}/{n}.spv")).map(|b| (n, words(&b)))).collect::<Result<Vec<_>, _>>() else { continue };
+        let kind = |w: &[u32]| match rspirv::dr::load_words(w).unwrap().entry_points[0].operands[0] {
+            Operand::ExecutionModel(rspirv::spirv::ExecutionModel::Vertex) => StageKind::Vertex,
+            Operand::ExecutionModel(rspirv::spirv::ExecutionModel::Geometry) => StageKind::Geometry,
+            Operand::ExecutionModel(rspirv::spirv::ExecutionModel::MeshEXT) => StageKind::Mesh,
+            _ => StageKind::Fragment,
+        };
+        let st: Vec<GfxStage> = stages.iter().map(|(n, w)| GfxStage { kind: kind(w), spirv: w, name: n.to_string() }).collect();
+        let b = GfxBuild { stages: &st, bindings: &[], push_mode: true, push_constants: &[], topology_class: Topology::TriangleList, patches: false, depth_clamp: false, viewport_clamp: false, fill: 0, colors: &[], blend: &[], depth: Format::UNDEFINED, cache_key: 0, code_fingerprint: 0, describe: &|| String::new() };
+        match compile(&b) {
+            Ok(_) => made += 1,
+            Err(e) => failed.push(format!("{set}: {}", e.lines().take(3).collect::<Vec<_>>().join(" | "))),
+        }
+    }
+    eprintln!("captured failures: {made} made, {} failed", failed.len());
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

@@ -676,6 +676,23 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
                 Ok(())
             })?;
         }
+        n if lds_x2_locked(n).is_some() => {
+            let op = lds_x2_locked(n).unwrap_or_default();
+            let rtn = n.contains("_rtn_");
+            tr.guarded(act, &mut |tr| {
+                let a = add(tr, addr, off16)?;
+                let i = e(tr.b.shift_right_logical(u, None, a, two))?;
+                let v = [tr.vreg(d0)?, tr.vreg(d0 + 1)?];
+                // ds_cmpst: data0 = compare value, data1 = new value.
+                let (v, cmp) = if op == "cmpswap" { ([tr.vreg(d1)?, tr.vreg(d1 + 1)?], Some(v)) } else { (v, None) };
+                let (o0, o1) = atomics::lds_locked_x2(tr, op, i, v, cmp)?.ok_or("LDS 64-bit atomic")?;
+                if rtn {
+                    tr.set_vreg_raw(vd, o0)?;
+                    tr.set_vreg_raw(vd + 1, o1)?;
+                }
+                Ok(())
+            })?;
+        }
         "ds_append" | "ds_consume" => {
             // LDS append / consume: the counter is the dword at M0 + offset (compilers put the
             // counter's LDS address in M0, LLVM's DS_APPEND). The pre-op value returned, as GDS.
@@ -695,4 +712,18 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         _ => tr.warn(format!("{:#x}: unsupported {name}", ins.pc)),
     }
     Ok(())
+}
+
+/// 64-bit LDS atomics that need both dwords at once (`atomics::lds_locked_x2`), by the operation's
+/// name there.
+pub(super) fn lds_x2_locked(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ds_min_u64" | "ds_min_rtn_u64" => "umin",
+        "ds_max_u64" | "ds_max_rtn_u64" => "umax",
+        "ds_min_i64" | "ds_min_rtn_i64" => "smin",
+        "ds_max_i64" | "ds_max_rtn_i64" => "smax",
+        "ds_wrxchg_rtn_b64" => "swap",
+        "ds_cmpst_b64" | "ds_cmpst_rtn_b64" => "cmpswap",
+        _ => return None,
+    })
 }

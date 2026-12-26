@@ -144,11 +144,26 @@ pub(super) fn atomic_u64(tr: &mut T, op: &str, p: Word, v: [Word; 2], cmp: Optio
 /// stays the same: programs poll with `or_x2` of 0, and writing back what was read undid what
 /// another wave had published since. `cmpswap_x2` compares both dwords. The old value (low, high).
 pub(super) fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
-    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
     let (ma, ops) = aligned(4);
     let ol = e(tr.b.load(u, None, lo, ma, ops.clone()))?;
     let oh = e(tr.b.load(u, None, hi, ma, ops.clone()))?;
-    let old = u64_of(tr, ol, oh)?;
+    let Some((old, new)) = x2_new(tr, op, [ol, oh], v, cmp)? else { return Ok(None) };
+    let nv = e(tr.b.bitcast(tr.t.v2u, None, new))?;
+    let nl = e(tr.b.composite_extract(u, None, nv, [0]))?;
+    let nh = e(tr.b.composite_extract(u, None, nv, [1]))?;
+    let changed = e(tr.b.i_not_equal(bt, None, new, old))?;
+    tr.guarded(changed, &mut |tr| {
+        ok(tr.b.store(lo, nl, ma, ops.clone()))?;
+        ok(tr.b.store(hi, nh, ma, ops.clone()))
+    })?;
+    Ok(Some((ol, oh)))
+}
+
+/// What a 64-bit atomic makes of the value `old` (low, high): (that value, the new one) as u64.
+fn x2_new(tr: &mut T, op: &str, old: [Word; 2], v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
+    let (u64t, bt) = (tr.t.u64, tr.t.bool_);
+    let old = u64_of(tr, old[0], old[1])?;
     let x = u64_of(tr, v[0], v[1])?;
     let new = match op {
         "swap" => x,
@@ -170,13 +185,88 @@ pub(super) fn atomic_x2(tr: &mut T, op: &str, lo: Word, hi: Word, v: [Word; 2], 
         }
         _ => return Ok(None),
     };
-    let nv = e(tr.b.bitcast(tr.t.v2u, None, new))?;
-    let nl = e(tr.b.composite_extract(u, None, nv, [0]))?;
-    let nh = e(tr.b.composite_extract(u, None, nv, [1]))?;
-    let changed = e(tr.b.i_not_equal(bt, None, new, old))?;
-    tr.guarded(changed, &mut |tr| {
-        ok(tr.b.store(lo, nl, ma, ops.clone()))?;
-        ok(tr.b.store(hi, nh, ma, ops.clone()))
-    })?;
-    Ok(Some((ol, oh)))
+    Ok(Some((old, new)))
+}
+
+/// Locks of `lds_locked_x2`, dwords after the program's own LDS (`T::lds_locks`).
+pub(super) const LDS_LOCKS: u32 = 64;
+
+/// A 64-bit LDS atomic on the dword pair at dword `i`, one invocation at a time under the pair's
+/// lock: workgroup memory has 32-bit atomics only (Metal), and these operations need both halves
+/// at once. The old value (low, high).
+///
+/// A lane that has its turn stays in the loop until every lane of its subgroup has had one: were it
+/// to leave alone, a compiler may move what it does under the lock past the loop, where it waits
+/// for lanes that wait for the lock. (`subgroupAny` as the loop's condition forbids that.)
+pub(super) fn lds_locked_x2(tr: &mut T, op: &str, i: Word, v: [Word; 2], cmp: Option<[Word; 2]>) -> R<Option<(Word, Word)>> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let (z, one) = (tr.u(0), tr.u(1));
+    let i1 = e(tr.b.i_add(u, None, i, one))?;
+    let (lo, hi) = (tr.lds_ptr(i)?, tr.lds_ptr(i1)?);
+    let Some(base) = tr.lds_locks else {
+        // (No room for the locks beside the program's LDS: both halves, not at once.)
+        return atomic_x2(tr, op, lo, hi, v, cmp);
+    };
+    let (kb, km) = (tr.u(base), tr.u(LDS_LOCKS - 1));
+    let k = e(tr.b.shift_right_logical(u, None, i, one))?;
+    let k = e(tr.b.bitwise_and(u, None, k, km))?;
+    let k = e(tr.b.i_add(u, None, kb, k))?;
+    let lock = tr.lds_ptr(k)?;
+    let scope = tr.u(spirv::Scope::Workgroup as u32);
+    let mem = tr.lds_semantics();
+    let acquire = tr.u((spirv::MemorySemantics::ACQUIRE | mem).bits());
+    let release = tr.u((spirv::MemorySemantics::RELEASE | mem).bits());
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    tr.b.capability(spirv::Capability::GroupNonUniform);
+    tr.b.capability(spirv::Capability::GroupNonUniformVote);
+    let (no, yes) = (tr.b.constant_false(bt), tr.b.constant_true(bt));
+    let [pre, hdr, body, attempt, held, tried, turn, cont, merge] = std::array::from_fn(|_| tr.b.id());
+    let [done1, lo1, hi1] = std::array::from_fn(|_| tr.b.id());
+    ok(tr.b.branch(pre))?;
+    e(tr.b.begin_block(Some(pre)))?;
+    ok(tr.b.branch(hdr))?;
+    e(tr.b.begin_block(Some(hdr)))?;
+    let done = e(tr.b.phi(bt, None, [(no, pre), (done1, cont)]))?;
+    let old_lo = e(tr.b.phi(u, None, [(z, pre), (lo1, cont)]))?;
+    let old_hi = e(tr.b.phi(u, None, [(z, pre), (hi1, cont)]))?;
+    ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
+    ok(tr.b.branch(body))?;
+    e(tr.b.begin_block(Some(body)))?;
+    ok(tr.b.selection_merge(turn, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(done, turn, attempt, []))?;
+    e(tr.b.begin_block(Some(attempt)))?;
+    let was = e(tr.b.atomic_exchange(u, None, lock, scope, acquire, one))?;
+    let free = e(tr.b.i_equal(bt, None, was, z))?;
+    ok(tr.b.selection_merge(tried, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(free, held, tried, []))?;
+    e(tr.b.begin_block(Some(held)))?;
+    // (Atomic loads and stores: other lanes read these dwords at any time.)
+    let l = e(tr.b.atomic_load(u, None, lo, scope, z))?;
+    let h = e(tr.b.atomic_load(u, None, hi, scope, z))?;
+    let new = x2_new(tr, op, [l, h], v, cmp)?;
+    if let Some((_, new)) = new {
+        let w = e(tr.b.bitcast(tr.t.v2u, None, new))?;
+        let nl = e(tr.b.composite_extract(u, None, w, [0]))?;
+        let nh = e(tr.b.composite_extract(u, None, w, [1]))?;
+        ok(tr.b.atomic_store(lo, scope, z, nl))?;
+        ok(tr.b.atomic_store(hi, scope, z, nh))?;
+    }
+    ok(tr.b.atomic_store(lock, scope, release, z))?;
+    ok(tr.b.branch(tried))?;
+    e(tr.b.begin_block(Some(tried)))?;
+    let d2 = e(tr.b.phi(bt, None, [(no, attempt), (yes, held)]))?;
+    let l2 = e(tr.b.phi(u, None, [(z, attempt), (l, held)]))?;
+    let h2 = e(tr.b.phi(u, None, [(z, attempt), (h, held)]))?;
+    ok(tr.b.branch(turn))?;
+    e(tr.b.begin_block(Some(turn)))?;
+    e(tr.b.phi(bt, Some(done1), [(yes, body), (d2, tried)]))?;
+    e(tr.b.phi(u, Some(lo1), [(old_lo, body), (l2, tried)]))?;
+    e(tr.b.phi(u, Some(hi1), [(old_hi, body), (h2, tried)]))?;
+    let left = e(tr.b.logical_not(bt, None, done1))?;
+    let any = e(tr.b.group_non_uniform_any(bt, None, sg, left))?;
+    ok(tr.b.branch_conditional(any, cont, merge, []))?;
+    e(tr.b.begin_block(Some(cont)))?;
+    ok(tr.b.branch(hdr))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(new.map(|_| (lo1, hi1)))
 }

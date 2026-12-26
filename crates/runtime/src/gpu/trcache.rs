@@ -299,6 +299,9 @@ mod store_tests {
         assert!(last_used(&store("a")) < hour && last_used(&store("b")) > hour);
         assert_eq!(prune_others(&base, &store("c"), 0), (1, 1));
         assert_eq!(left(), [true, false, true]);
+        // (Unlocked, not only closed: a process another test starts at this moment holds a copy of
+        // the file until it runs its program, and the lock lasts as long as any copy.)
+        other.unlock().unwrap();
         drop(other);
         assert_eq!(prune_others(&base, &store("c"), 0), (0, 1));
         assert_eq!(left(), [false, false, true]);
@@ -677,7 +680,7 @@ pub fn read_ahead(what: &str, dir: &std::path::Path, exts: &[&str], budget: u64)
 
 fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
     // (Translations made with 64-bit image atomics on, a device setting: kept apart.)
-    let wide = if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
+    let wide = if rdna::translate::image_int64_minmax() { "-i64m" } else if rdna::translate::image_int64_atomics() { "-i64" } else { "" };
     // (And those made with Float64 on.)
     let f64s = if rdna::translate::float64() { "-f64" } else { "" };
     // (And with 64-bit buffer atomics on.)
