@@ -210,7 +210,6 @@ pub fn guest_mapped_behind(run_end: u64, end: u64, generation: (u64, u64)) -> bo
     })
 }
 
-/// Status line part ("" while none).
 /// Hole bits kept across starts (`DS_HOLES_STORE=0`: not): which bits a start gets depends on
 /// which pieces of the title's tables are committed when a draw meets them, so two starts noted
 /// them in different orders and made masks the pipeline store didn't hold (NBA on Windows, second
@@ -325,6 +324,7 @@ pub fn note_stored(plan_key: u64, bits: u64) {
     FROM_STORE.lock().get_or_insert_with(HashMap::new).insert(plan_key, bits);
 }
 
+/// Status line part ("" while none).
 pub fn line() -> String {
     let [p, r, n, first, misfit] = std::array::from_fn(|k| HOLES[k].load(Ordering::Relaxed));
     if r == 0 && FROM_STORE.lock().is_none() {
