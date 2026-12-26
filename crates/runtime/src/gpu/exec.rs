@@ -8052,6 +8052,9 @@ pub static SEAMS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// leading full barrier cut (`light`: an attachment-only barrier by region
 /// in its place). The group's prologue buffer returned (None: none).
 fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
+    if super::tune::fuse_in_place() {
+        return fused_in_place(lists, first_cmd);
+    }
     let light = true;
     use super::defer::{Cut, SEAM_LEAD, SEAM_TAIL, SEAM_WB, SKIP_BEGIN, SKIP_END, end_fused};
     SEAMS[0].fetch_add(1, Ordering::Relaxed);
@@ -8149,6 +8152,36 @@ fn seamless_replay(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffe
             l.play_part(0, None, SKIP_END, &cuts);
         } else {
             l.play_part(0, Some(first_cmd), SKIP_BEGIN | SKIP_END, &cuts);
+        }
+    }
+    end_fused(first_cmd);
+    pre_cb
+}
+
+/// A fused group replayed in place (`tune fuse_in_place`): the first batch's prologue in its own
+/// buffer (returned: it goes ahead of the group), then each batch's commands into `first_cmd`, a
+/// later batch's prologue right before its own commands; nothing cut, so every batch keeps its
+/// leading full barriers. Without it a later batch's uploads, fills and copies in ran ahead of the
+/// earlier batches' commands (all prologues first, `seamless_replay`), and the barriers between
+/// them were cut: MW4's all-dark frames, gone with `submit_fuse` 0 (m167). (The group's texture
+/// uploads and page table updates still go ahead of it all, as before: a remaining difference
+/// from `submit_fuse` 0.)
+fn fused_in_place(mut lists: Vec<super::defer::Lists>, first_cmd: hal::CmdBuffer) -> Option<hal::CmdBuffer> {
+    use super::defer::{SKIP_BEGIN, SKIP_END, end_fused};
+    SEAMS[0].fetch_add(1, Ordering::Relaxed);
+    let mut pre_cb = None;
+    for (k, l) in lists.iter_mut().enumerate() {
+        if k == 0 {
+            if l.pre_raw() != 0 {
+                pre_cb = Some(super::defer::cmd_from_raw(l.pre_raw()));
+                l.play_part(1, None, 0, &[]);
+            }
+            l.play_part(0, None, SKIP_END, &[]);
+        } else {
+            if l.pre_raw() != 0 {
+                l.play_part(1, Some(first_cmd), SKIP_BEGIN | SKIP_END, &[]);
+            }
+            l.play_part(0, Some(first_cmd), SKIP_BEGIN | SKIP_END, &[]);
         }
     }
     end_fused(first_cmd);

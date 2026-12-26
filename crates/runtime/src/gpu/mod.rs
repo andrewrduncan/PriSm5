@@ -339,7 +339,7 @@ pub mod tune {
         Tunable { name: "stencil_feed", env: "DS_STENCIL_FEED", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "queue_serial", env: "DS_QUEUE_SERIAL", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "keep_dead", env: "DS_KEEP_DEAD", default: 0, value: AtomicU64::new(UNSET) },
-        Tunable { name: "reserved_286", env: "DS_RESERVED_286", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "fuse_in_place", env: "DS_FUSE_IN_PLACE", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "fill_formats", env: "DS_FILL_FORMATS", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "single_clears", env: "DS_SINGLE_CLEARS", default: 3, value: AtomicU64::new(UNSET) },
         Tunable { name: "relay_waits", env: "DS_RELAY_WAITS", default: 1, value: AtomicU64::new(UNSET) },
@@ -1047,6 +1047,7 @@ pub mod tune {
     const STENCIL_FEED: usize = 283;
     const QUEUE_SERIAL: usize = 284;
     const KEEP_DEAD: usize = 285;
+    const FUSE_IN_PLACE: usize = 286;
     const FILL_FORMATS: usize = 287;
     const SINGLE_CLEARS: usize = 288;
 
@@ -1727,6 +1728,7 @@ pub mod tune {
         assert_eq!(ALL[MIRROR_ROOM].name, "mirror_room");
         assert_eq!(ALL[QUEUE_SERIAL].name, "queue_serial");
         assert_eq!(ALL[KEEP_DEAD].name, "keep_dead");
+        assert_eq!(ALL[FUSE_IN_PLACE].name, "fuse_in_place");
         assert_eq!(ALL[FILL_FORMATS].name, "fill_formats");
         assert_eq!(ALL[SINGLE_CLEARS].name, "single_clears");
     }
@@ -1760,6 +1762,13 @@ pub mod tune {
     /// window's last contents instead of memory reused since. Pins their host memory.
     pub fn keep_dead() -> bool {
         get(KEEP_DEAD) != 0
+    }
+
+    /// `DS_FUSE_IN_PLACE=1` (live): a fused group (`submit_fuse`) plays each batch's prologue
+    /// right before its own commands, every barrier kept, instead of all prologues first and the
+    /// seams cut (`exec::seamless_replay`). MW4's all-dark frames went with fusion (m167).
+    pub fn fuse_in_place() -> bool {
+        get(FUSE_IN_PLACE) != 0
     }
 
     /// Dispatches ordered by the title's synchronization only.
