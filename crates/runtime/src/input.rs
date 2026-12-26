@@ -304,11 +304,16 @@ struct Swipe {
 
 static SWIPE: parking_lot::Mutex<Option<Swipe>> = parking_lot::Mutex::new(None);
 
-/// The touch surface's size in the pad's own units (scePadGetControllerInformation).
-pub const TOUCH_SIZE: (u16, u16) = (1920, 1080);
+/// The touch surface's size as the game is told it (scePadGetControllerInformation's touch pad
+/// resolution, 1920x943 as the console's pad library reports it): every finger the game reads is
+/// in these units, 0..1919 across and 0..942 down. A DualSense's own units (1080 down) are scaled
+/// into them (`pspad::touch_y`); a finger past 942 is off the surface the game maps (a stroke on
+/// the pad's lower part was out of place: Yōtei's names, 2026-12-26).
+pub const TOUCH_SIZE: (u16, u16) = (1920, 943);
 
 /// Control channel `swipe`: a finger touches the pad at `from` and moves in a straight line to
-/// `to` in `dur`, then lifts; no click. (Yōtei has the player write names on the pad.)
+/// `to` in `dur`, then lifts; no click; points in `TOUCH_SIZE` units. (Yōtei has the player
+/// write names on the pad.)
 pub fn swipe(from: (u16, u16), to: (u16, u16), dur: std::time::Duration) {
     static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let on = |p: (u16, u16)| (p.0.min(TOUCH_SIZE.0 - 1), p.1.min(TOUCH_SIZE.1 - 1));
@@ -1376,15 +1381,15 @@ mod tests {
     /// place in the touch surface's units, the far edges inside.
     #[test]
     fn a_real_pads_finger_reaches_the_touch_pad_as_a_contact_of_its_own() {
-        assert_eq!(touch_units(0.5, 0.5), (960, 540));
-        assert_eq!(touch_units(1.0, 1.0), (1919, 1079));
-        assert_eq!(touch_units(-0.2, 2.0), (0, 1079));
+        assert_eq!(touch_units(0.5, 0.5), (960, 471));
+        assert_eq!(touch_units(1.0, 1.0), (1919, 942));
+        assert_eq!(touch_units(-0.2, 2.0), (0, 942));
         pad_touch(true, Some((0.25, 0.5)));
         let a = PAD_FINGER.lock().unwrap();
-        assert!(a.0 & PAD_CONTACTS != 0 && (a.1, a.2) == (480, 540));
+        assert!(a.0 & PAD_CONTACTS != 0 && (a.1, a.2) == (480, 471));
         pad_touch(false, Some((0.75, 0.25)));
         let b = PAD_FINGER.lock().unwrap();
-        assert_eq!(b, (a.0, 1440, 270), "a move keeps its contact");
+        assert_eq!(b, (a.0, 1440, 235), "a move keeps its contact");
         pad_touch(false, None);
         assert_eq!(*PAD_FINGER.lock(), None);
         pad_touch(true, Some((0.5, 0.5)));
