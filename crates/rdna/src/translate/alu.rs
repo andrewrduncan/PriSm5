@@ -253,6 +253,12 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             return ok(tr.b.store(alloc, m0, None, []));
         }
     }
+    // `read_order`: a wait whose vector reads hand another group's data over is an acquire.
+    if matches!(name, "s_waitcnt" | "s_waitcnt_vmcnt") && tr.acquire_waits.contains(&ins.pc) {
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let sem = tr.u((spirv::MemorySemantics::ACQUIRE | spirv::MemorySemantics::UNIFORM_MEMORY | spirv::MemorySemantics::IMAGE_MEMORY).bits());
+        return ok(tr.b.memory_barrier(scope, sem));
+    }
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
         // (No debugger: `Inst::is_debug_branch`.)

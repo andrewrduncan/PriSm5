@@ -429,4 +429,47 @@ mod tests {
         });
         assert!(acquire_waits(&counted).is_empty(), "the exit depends on a counter, not on the read");
     }
+
+    /// With `read_order` the poll's wait is a device-scope acquire in the SPIR-V (one memory
+    /// barrier more, with Acquire semantics), without it nothing changes; a program without an
+    /// ordered read translates the same either way.
+    #[test]
+    fn the_acquire_wait_is_a_device_memory_barrier_only_with_read_order() {
+        use super::super::{translate, tr_set, ResSpec};
+        let poll = program(|a| {
+            glc_load(a, 1);
+            a.sopp("s_waitcnt", 0);
+            a.vop1("v_readfirstlane_b32", 8, V(1));
+            a.sopc("s_cmp_eq_u32", S(8), I(0));
+            a.sopp("s_cbranch_scc1", (-6i16) as u16);
+            glc_load(a, 2);
+            a.sopp("s_waitcnt", 0);
+            a.mubuf("buffer_store_dword", 2, 0, 4, I(0), 4, true, false);
+        });
+        let barriers = |o: &super::super::Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            let acquire = rspirv::spirv::MemorySemantics::ACQUIRE.bits();
+            let consts: std::collections::HashMap<u32, u32> = m
+                .types_global_values
+                .iter()
+                .filter(|i| i.class.opcode == rspirv::spirv::Op::Constant)
+                .filter_map(|i| Some((i.result_id?, match i.operands.first()? { rspirv::dr::Operand::LiteralBit32(v) => *v, _ => return None })))
+                .collect();
+            m.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
+                .filter(|i| i.class.opcode == rspirv::spirv::Op::MemoryBarrier)
+                .filter(|i| matches!(i.operands.get(1), Some(rspirv::dr::Operand::IdRef(id)) if consts.get(id).is_some_and(|v| v & acquire != 0 && v & 0x8 == 0)))
+                .count()
+        };
+        let plan = crate::analysis::analyze(&poll, 8, 0);
+        let mut spec = super::super::tests::cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0xFAC }).collect();
+        spec.tr_set = tr_set::GIVEN;
+        let off = translate(&poll, &plan, &spec).unwrap();
+        spec.tr_set = tr_set::GIVEN | tr_set::READ_ORDER;
+        let on = translate(&poll, &plan, &spec).unwrap();
+        assert_eq!((barriers(&off), barriers(&on)), (0, 1), "acquire-only device barriers without and with read_order");
+    }
 }

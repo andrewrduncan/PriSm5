@@ -5193,6 +5193,10 @@ pub fn status_ex(with_stacks: bool) -> String {
         if !sr.is_empty() {
             s.push_str(&format!("    {sr}\n"));
         }
+        let ro = rdna::translate::read_order_line();
+        if !ro.is_empty() {
+            s.push_str(&format!("    {ro}\n"));
+        }
     }
     // (A leak shows here before the limit stops the title.)
     #[cfg(target_os = "linux")]
