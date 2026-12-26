@@ -44,7 +44,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 293] = [
+    static ALL: [Tunable; 298] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -346,6 +346,11 @@ pub mod tune {
         Tunable { name: "mirror_share", env: "DS_MIRROR_SHARE", default: 30, value: AtomicU64::new(UNSET) },
         Tunable { name: "mirror_room", env: "DS_MIRROR_ROOM", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "ngs2_mix", env: "DS_NGS2_MIX", default: 1, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_293", env: "DS_RESERVED_293", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_294", env: "DS_RESERVED_294", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_295", env: "DS_RESERVED_295", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "reserved_296", env: "DS_RESERVED_296", default: 0, value: AtomicU64::new(UNSET) },
+        Tunable { name: "gs_mesh", env: "DS_GS_MESH", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -1107,6 +1112,16 @@ pub mod tune {
 
     const NGS2_RAMP: usize = 278;
 
+    /// Draws with a geometry stage run its program joined with the front half's
+    /// (`shaders::fused_back_addr`), as a mesh stage. 0: the front half alone, as before. Read
+    /// once: images made for layered drawing and translated programs depend on it.
+    pub fn gs_mesh() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| get(GS_MESH) != 0)
+    }
+
+    const GS_MESH: usize = 297;
+
     /// What `Exec::gpu_hungry` counts as work the card still has when it decides to send the
     /// recording batch early. 0: every numbered batch not completed here (the completion
     /// thread's CPU effects done, any queue's, batches still at the submission thread too). 1:
@@ -1713,6 +1728,7 @@ pub mod tune {
         assert_eq!(ALL[RELOAD_ROWS].name, "reload_rows");
         assert_eq!(ALL[RUN_MULTI_START].name, "run_multi_start");
         assert_eq!(ALL[MULTI_SHARE].name, "multi_share");
+        assert_eq!(ALL[GS_MESH].name, "gs_mesh");
         assert_eq!(ALL[TEXTURES_BACK].name, "textures_back");
         assert_eq!(ALL[EMPTY_SLABS].name, "empty_slabs");
         assert_eq!(ALL[OLD_DROP_L2_OVER].name, "old_drop_l2_over");
@@ -3707,6 +3723,7 @@ pub mod compbench;
 #[cfg(gpu_vulkan)]
 pub mod dispbench;
 pub mod rundispatch;
+mod rundraw;
 pub mod compile;
 pub mod pacing;
 pub mod pagetable;

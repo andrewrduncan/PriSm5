@@ -1126,7 +1126,7 @@ fn submissions_are_ordered() {
         push2(c2, chain.layout, 2, 5);
         M::dispatch(c2, (N / 256) as u32, 1, 1);
         let colors = [Some(crate::gpu::hal::ColorAttachment { view: tview, load: crate::gpu::hal::LoadOp::Clear, clear: ClearColor::Float([0.0; 4]) })];
-        M::begin_rendering(c2, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: 8, height: 8 } });
+        M::begin_rendering(c2, &RenderingDesc { colors: &colors, depth: None, area: Rect { x: 0, y: 0, width: 8, height: 8 }, layers: 1 });
         M::bind_pipeline(c2, BindPoint::Graphics, draw.pipeline);
         M::push_bindings(c2, BindPoint::Graphics, draw.layout, &[(0, DescKind::StorageBuffer, r(v.buffer, 1024))], &[]);
         M::push_constants(c2, draw.layout, ShaderStages::VERTEX, 0, &[0u8; 16]);

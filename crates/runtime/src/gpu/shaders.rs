@@ -2646,7 +2646,8 @@ pub enum StageKind {
 pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
     static LISTS: std::sync::OnceLock<[(Vec<u32>, Vec<u32>); 3]> = std::sync::OnceLock::new();
     let l = LISTS.get_or_init(|| {
-        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).collect();
+        let joined = super::tune::gs_mesh();
+        let vs_sh: Vec<u32> = [ES_PGM_LO, ES_PGM_LO + 1, GS_PGM_LO, GS_PGM_LO + 1, GS_RSRC2].into_iter().chain(GS_USER_DATA..GS_USER_DATA + 32).chain(merged_sh(joined)).collect();
         let ps_sh: Vec<u32> = [PS_PGM_LO, PS_PGM_LO + 1, PS_RSRC2].into_iter().chain(PS_USER_DATA..PS_USER_DATA + 32).collect();
         // (The depth and stencil state `early_ok` and `ps_key` read: without them every pixel
         // stage prepared from a snapshot missed, 2026-11-19.)
@@ -2662,7 +2663,7 @@ pub(super) fn reg_lists(kind: StageKind) -> (&'static [u32], &'static [u32]) {
         }
         // (The clip and viewport state `pos_xform` reads: without it every vertex stage prepared
         // from a snapshot missed, and no draw's pipeline was ever made ahead, 2026-12-17.)
-        let vs_ctx: Vec<u32> = vec![VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL];
+        let vs_ctx: Vec<u32> = [VGT_SHADER_STAGES_EN, 0x28818, 0x28810, 0x2843C, PA_CL_VS_OUT_CNTL].into_iter().chain(joined_ctx(joined)).collect();
         let cs_sh: Vec<u32> = [CS_PGM_LO, CS_PGM_LO + 1, CS_RSRC2, CS_NUM_THREAD, CS_NUM_THREAD + 1, CS_NUM_THREAD + 2].into_iter().chain(CS_USER_DATA..CS_USER_DATA + 16).collect();
         let mut v = [(vs_sh, vs_ctx), (ps_sh, ps_ctx), (cs_sh, Vec::new())];
         for (sh, ctx) in v.iter_mut() {
@@ -3096,6 +3097,8 @@ const CS_PGM_LO: u32 = 0x20C;
 const CS_RSRC2: u32 = 0x213;
 const CS_NUM_THREAD: u32 = 0x207;
 const CS_USER_DATA: u32 = 0x240;
+/// The user-data address a merged stage starts with in s[0:1] (`rdna::analysis::USER_ADDR`).
+const USER_DATA_ADDR_GS: u32 = 0x82;
 
 /// Resolves and translates the compute shader bound on `cp`. `wave64` comes
 /// from the dispatch initiator (CS_W32_EN clear).
@@ -4968,7 +4971,6 @@ const DB_STENCILREFMASK: u32 = 0x28430;
 const DB_STENCILREFMASK_BF: u32 = 0x28434;
 const DB_ALPHA_TO_MASK: u32 = 0x28B70;
 const SPI_SHADER_COL_FORMAT: u32 = 0x28714;
-const CB_SHADER_MASK: u32 = 0x2823C;
 const CB_COLOR0_INFO: u32 = 0x28C70;
 const CB_BLEND0_CONTROL: u32 = 0x28780;
 
@@ -5570,7 +5572,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32, holes: u64) -> Spec 
         user_base: 0,
         code_base: addr,
         wave64: (in_control >> 15) & 1 == 0,
-        ps_input_addr: ps_input_addr(ctx),
+        ps_input_addr: with_layer(ps_input_addr(ctx)),
         barycentric: super::hal::caps().barycentric,
         bary_gs: super::hal::caps().bary_gs,
         ps_inputs,
@@ -5807,13 +5809,16 @@ pub const PS_BINDING_BASE: u32 = 128;
 /// NGG primitive shader: program in the ES registers, resources and user
 /// data in the GS ones (gfx10.3 register database).
 const ES_PGM_LO: u32 = 0xC8;
+/// The geometry stage's program address: a fused pair's back half (`fused_back`).
+const GS_PGM_LO: u32 = 0x88;
 const GS_RSRC2: u32 = 0x8B;
 const GS_USER_DATA: u32 = 0x8C;
 const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
-    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() {
+    // (A fused pair takes the full path: its program is two halves.)
+    if super::tune::r2() && GPU_DRAW_MASKS.with(|c| c.get()).is_none() && fused_back_addr(cp).is_none() {
         let addr = ngg_addr_of(cp);
         if super::capture::vs_dump_for(addr).is_none() {
             return prepare_ngg_r2(cp);
@@ -5825,16 +5830,142 @@ pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
     let stages = cp.ctx(VGT_SHADER_STAGES_EN);
     let addr = ((sh(ES_PGM_LO) as u64) | ((sh(ES_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
     let rsrc2 = sh(GS_RSRC2);
-    let user: [u32; 32] = std::array::from_fn(|i| sh(GS_USER_DATA + i as u32));
+    // (USER_DATA_ADDR_GS after the 32 user words: `rdna::analysis::USER_ADDR`.)
+    let user: [u32; 34] = std::array::from_fn(|i| if i < 32 { sh(GS_USER_DATA + i as u32) } else { sh(USER_DATA_ADDR_GS + i as u32 - 32) });
     prep_lap(0);
     let (insts, code_hash) = program_local(addr)?;
+    let (insts, code_hash, back) = link_fused(fused_back_addr(cp), addr, insts, code_hash);
     prep_lap(1);
     let pos_xform = vertex_xform(cp);
     let mut spec = ngg_spec(addr, rsrc2, stages, &insts, pos_xform, holes_now(addr, code_hash));
+    spec.fused_back = back;
+    if back != 0 && spec.ngg_mesh && translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL)) != 0 {
+        let layered = targets_layered(&|a| cp.ctx(a));
+        note_layer_choice(addr, layered);
+        if layered {
+            spec.pos_xform |= translate::layer_bits(cp.ctx(PA_CL_VS_OUT_CNTL));
+        }
+    }
     prep_lap(2);
     let r = prepare(addr, insts, code_hash, &user, &mut spec, 0);
     spec_vecs_back(spec);
     r
+}
+
+/// A fused pair's back half (sceAgcFuseShaderHalves, `hle::libs::agc`): with the geometry stage
+/// on (VGT_SHADER_STAGES_EN.GS_EN), the program at GS_PGM_LO/HI when it is another than the
+/// front half's at ES_PGM_LO/HI and within 2 GiB of it.
+fn fused_back_addr<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    if NO_MESH.with(|c| c.get()) || !geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) {
+        return None;
+    }
+    fused_pair(cp)
+}
+
+/// Whether draws with VGT_SHADER_STAGES_EN `stages` run a geometry stage that is joined with its
+/// front half (`link_fused`): GS_EN set, and `tune gs_mesh` (default 0 until pictures and speed
+/// with it are compared).
+pub fn geometry_stage(stages: u32) -> bool {
+    stages & 1 << 5 != 0 && gs_mesh_on()
+}
+
+/// `tune gs_mesh`, on a card with mesh shaders.
+pub fn gs_mesh_on() -> bool {
+    super::tune::gs_mesh() && crate::gpu::hal::caps().mesh_shader
+}
+
+/// SPI_PS_INPUT_ADDR with the mark that the ancillary input carries the layer
+/// (`translate::PS_LAYER`), where geometry stages choose one ([`gs_mesh_on`]).
+fn with_layer(ps_input_addr: u32) -> u32 {
+    if ps_input_addr & 1 << 13 != 0 && gs_mesh_on() { ps_input_addr | translate::PS_LAYER } else { ps_input_addr }
+}
+
+/// Whether the draw's program is a fused pair that is joined ([`geometry_stage`]) and that a
+/// mesh stage can run: instanced geometry stages (VGT_GS_INSTANCE_CNT) are not supported.
+pub fn draws_fused<R: RegRead + ?Sized>(cp: &R) -> bool {
+    geometry_stage(cp.ctx(VGT_SHADER_STAGES_EN)) && cp.ctx(0x28B90) & 1 == 0 && fused_pair(cp).is_some()
+}
+
+fn fused_pair<R: RegRead + ?Sized>(cp: &R) -> Option<u64> {
+    let front = ngg_addr_of(cp);
+    let back = ((cp.sh(GS_PGM_LO) as u64) | ((cp.sh(GS_PGM_LO + 1) as u64 & 0xFF) << 32)) << 8;
+    let off = back.wrapping_sub(front) as i64;
+    (back != 0 && off != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&off)).then_some(back)
+}
+
+/// The front half `insts` (at `addr`) with a fused pair's back half linked in at its offset
+/// (`rdna::pcflow::link`), when the front half jumps to it (`s_setpc_b64 s[6:7]`): the
+/// program, its hash (covering both halves and the offset) and `Spec::fused_back`. Otherwise
+/// unchanged, offset 0. (Translated alone, the front half of a fused export and geometry pair
+/// draws nothing.)
+fn link_fused(back: Option<u64>, addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64) -> (Arc<Local<Vec<rdna::Inst>>>, u64, u32) {
+    use std::cell::RefCell;
+    thread_local! {
+        static LINKED: RefCell<HashMap<(u64, u64, u64), Arc<Vec<rdna::Inst>>>> = RefCell::new(HashMap::new());
+    }
+    static NOTED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+    let Some(back) = back else { return (insts, code_hash, 0) };
+    if !insts.iter().any(|i| i.name() == Some("s_setpc_b64") && i.ssrc0() == 6) {
+        return (insts, code_hash, 0);
+    }
+    let (back_insts, back_hash) = match program_local(back) {
+        Ok(p) => p,
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not read: {e}");
+            }
+            return (insts, code_hash, 0);
+        }
+    };
+    // (The front half's own code only: what lies behind its jump is not, `rdna::pcflow::front_half`.)
+    let front = rdna::pcflow::front_half(&insts);
+    let off = fused_offset(front, &back_insts, back.wrapping_sub(addr));
+    let key = (code_hash, back_hash, off);
+    // (Salted: the jump is a branch, `branch_to_back_half`, and the back half's user SGPRs come from memory,
+    // `USER_ADDR`; translations stored before stay unused.)
+    let hash = code_hash.rotate_left(11) ^ back_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ off.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ 0x4252_414E_4348_0004;
+    if let Some(v) = LINKED.with(|m| m.borrow().get(&key).cloned()) {
+        return (Arc::new(Local(v)), hash, off as u32);
+    }
+    match rdna::pcflow::link_decoded(front, &[(off as i64, &back_insts[..])]) {
+        Ok(mut v) => {
+            // (The jump as a branch: a structured program, which real waves need.)
+            rdna::pcflow::branch_to_back_half(&mut v, off as u32);
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::info!("fused shader {addr:#x}: back half {back:#x} ({} instructions) linked at +{off:#x}", back_insts.len());
+                let _ = super::capture::save_program(addr);
+                let _ = super::capture::save_program(back);
+            }
+            let v = Arc::new(v);
+            LINKED.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 4096 {
+                    m.clear();
+                }
+                m.insert(key, v.clone());
+            });
+            (Arc::new(Local(v)), hash, off as u32)
+        }
+        Err(e) => {
+            if NOTED.lock().get_or_insert_with(Default::default).insert((addr, back)) {
+                crate::warn!("fused shader {addr:#x}: back half {back:#x} not linked: {}", e.0);
+            }
+            (insts, code_hash, 0)
+        }
+    }
+}
+
+/// Where the back half is linked, from the front half's start: its own offset `real` when the
+/// front's jump reaches it as an `s_branch` (±128 KiB, `pcflow::branch_to_back_half`), else the first 256-byte
+/// boundary past the front half (back halves can lie megabytes away), unless the
+/// back half reads its own address (`s_getpc_b64`), which only its real place keeps.
+fn fused_offset(front: &[rdna::Inst], back: &[rdna::Inst], real: u64) -> u64 {
+    let end = front.last().map_or(0, |i| i.pc as u64 + i.len as u64 * 4);
+    let reach = (real as i64 - end as i64).abs() < (1 << 17) - 64;
+    if reach || back.iter().any(|i| i.name() == Some("s_getpc_b64") || rdna::pcflow::is_pc_op(i) && i.name() != Some("s_setpc_b64")) {
+        return real;
+    }
+    (end + 255) & !255
 }
 
 /// R2: a vertex (NGG) stage's program and specialization template
@@ -5970,7 +6101,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
 /// The specialization of vertex (NGG) program `addr` for the draw's
 /// registers, before its resources (`prepare` adds them).
 /// `DS_MESH_DUMP=<pc hex>:<workgroup>:<instructions>` (diagnosis): the mesh stage of the
-/// primitive shader of that many instructions dumps the registers of that workgroup's
+/// primitive shader of that many instructions (0: any) dumps the registers of that workgroup's
 /// invocations after the instruction at pc (`exec::mesh_dump_report`).
 pub fn mesh_dump() -> Option<(u32, u32, usize)> {
     static V: std::sync::OnceLock<Option<(u32, u32, usize)>> = std::sync::OnceLock::new();
@@ -5999,6 +6130,68 @@ fn mesh_wanted(addr: u64, n: usize) -> bool {
 
 /// The vertices' exports beside the position: point size, layer, distances.
 const PA_CL_VS_OUT_CNTL: u32 = 0x2881C;
+
+/// CB_TARGET_MASK and CB_SHADER_MASK: four bits a colour target, the draw writes target n when
+/// both have some of its bits.
+const CB_TARGET_MASK: u32 = 0x28238;
+const CB_SHADER_MASK: u32 = 0x2823C;
+/// CB_COLOR0_VIEW (SLICE_START [12:0], SLICE_MAX [25:13]); target n's is 0x3C bytes on.
+const CB_COLOR0_VIEW: u32 = 0x28C6C;
+
+/// What a vertex stage's register snapshot (`reg_lists`) holds besides, where stages can be
+/// merged (`joined`): the user-data address its back half starts with. Without the switches none,
+/// so that a stage prepared ahead is not missed over a register it never reads.
+fn merged_sh(joined: bool) -> Vec<u32> {
+    if joined { vec![USER_DATA_ADDR_GS, USER_DATA_ADDR_GS + 1] } else { Vec::new() }
+}
+
+/// The same for the context registers: the targets' masks and views that `targets_layered` reads.
+fn joined_ctx(joined: bool) -> Vec<u32> {
+    if !joined {
+        return Vec::new();
+    }
+    [CB_TARGET_MASK, CB_SHADER_MASK, DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO].into_iter().chain((0..8).map(|n| CB_COLOR0_VIEW + 0x3C * n)).collect()
+}
+
+/// Whether a draw's vertices can choose among layers: one of the colour targets it writes is a
+/// view of more than one slice. Into a single slice every primitive is drawn whatever layer it
+/// names: the console clamps the index to the view (as D3D draws an out-of-range one into slice
+/// 0), where Vulkan drops it. (Text drawn by a joined geometry stage into the picture itself may
+/// name a layer in its miscellaneous vector all the same; a 3D target's slices are chosen.)
+/// The depth target counts too: a layered depth with single-slice colour still wants the layer.
+fn targets_layered(ctx: &dyn Fn(u32) -> u32) -> bool {
+    let written = ctx(CB_TARGET_MASK) & ctx(CB_SHADER_MASK);
+    let colour = (0..8).any(|n| written >> (4 * n) & 0xF != 0 && {
+        let view = ctx(CB_COLOR0_VIEW + 0x3C * n);
+        (view >> 13 & 0x1FFF).saturating_sub(view & 0x1FFF) > 0
+    });
+    // DB_DEPTH_VIEW: SLICE_START [10:0] with [12:11] above it, SLICE_MAX [23:13] with [31:30], as
+    // `exec::draw` reads it; a depth or stencil plane is bound (Z_INFO FORMAT, STENCIL_INFO FORMAT).
+    let depth = (ctx(DB_Z_INFO) & 3 != 0 || ctx(DB_STENCIL_INFO) & 1 != 0) && {
+        let view = ctx(DB_DEPTH_VIEW);
+        let start = (view & 0x7FF) | (view >> 11 & 3) << 11;
+        let max = (view >> 13 & 0x7FF) | (view >> 30 & 3) << 11;
+        max > start
+    };
+    colour || depth
+}
+
+/// DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO.
+const DB_DEPTH_VIEW: u32 = 0x28008;
+const DB_Z_INFO: u32 = 0x28040;
+const DB_STENCIL_INFO: u32 = 0x28044;
+
+/// Each joined geometry stage's layer choice, once per program and choice (a program drawn
+/// both ways is translated twice, and the log counts them).
+fn note_layer_choice(addr: u64, layered: bool) {
+    static SEEN: Mutex<Option<std::collections::HashSet<(u64, bool)>>> = Mutex::new(None);
+    let mut g = SEEN.lock();
+    let set = g.get_or_insert_with(Default::default);
+    if set.len() < 256 && set.insert((addr, layered)) {
+        let both = set.contains(&(addr, !layered));
+        crate::info!("joined geometry stage {addr:#x}: {} ({} choices noted{})", if layered { "its vertices choose the layer (a target of several slices)" } else { "layer 0 (its targets have one slice each)" }, set.len(), if both { "; drawn both ways: two translations" } else { "" });
+    }
+}
 
 /// `Spec::pos_xform` for the state of `cp`: the window transform's part, and the distances that
 /// clip or cull (`translate::clip_bits`) where the device takes them (cull distances as clip
@@ -6101,12 +6294,18 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst], pos_xform:
     if crate::gpu::hal::caps().mesh_shader && !NO_MESH.with(|c| c.get()) && rdna::translate::mesh::makes_primitives(insts) && mesh_wanted(addr, insts.len()) {
         spec.ngg_mesh = true;
         // (Its wrapped lane reads in subgroups of 64 where the device gives a mesh stage them, as a
-        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.)
+        // compute program's, review C34: GTA VI's face programs 0x10675ab200, 0x10675a9400.
+        // A program that counts its output with ballots runs in real waves then, `rdna::translate`
+        // masked_waves.)
         spec.wave_sg64 = crate::gpu::hal::translation().wave64_compute;
         spec.cs_rsrc2 = rdna::translate::mesh::ngg_rsrc2(rsrc2);
+        // (A joined pair alone: other programs keep what their RSRC2 asks for.)
+        if rdna::pcflow::joined(insts) {
+            spec.cs_rsrc2 = rdna::translate::mesh::ngg_lds_rsrc2(rsrc2, insts);
+        }
         spec.batched = false;
         spec.addresses = false;
-        spec.dump = mesh_dump().filter(|d| d.2 == insts.len()).map(|d| (d.0, [d.1, 0, 0]));
+        spec.dump = mesh_dump().filter(|d| d.2 == insts.len() || d.2 == 0).map(|d| (d.0, [d.1, 0, 0]));
     }
     if spec.batched {
         if let Some((l, r)) = gpu_draw_masks_now(0) {
@@ -6147,6 +6346,74 @@ pub fn ps_addr_run<R: RegRead + ?Sized>(r: &R) -> u64 {
         return 0;
     }
     ps_addr_of(r)
+}
+
+#[cfg(test)]
+mod layer_choice_tests {
+    use super::*;
+
+    fn regs(list: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
+        move |a| list.iter().find(|r| r.0 == a).map_or(0, |r| r.1)
+    }
+
+    /// Target 0 written, a view of one slice (0x0): no layer is chosen, so every
+    /// primitive lands in the picture whatever its miscellaneous vector names.
+    #[test]
+    fn a_single_slice_target_takes_no_layer() {
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 0)];
+        assert!(!targets_layered(&regs(&r)));
+        // (A view of slice 5 alone is one slice too.)
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 5 | 5 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// Target 0 a view of 32 slices: the vertices choose among them.
+    #[test]
+    fn a_layered_target_keeps_its_layers() {
+        let r = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 31 << 13)];
+        assert!(targets_layered(&regs(&r)));
+        // Target 2 layered, written through both masks.
+        let r = [(CB_TARGET_MASK, 0xF00), (CB_SHADER_MASK, 0xF0F), (CB_COLOR0_VIEW + 0x3C * 2, 3 << 13)];
+        assert!(targets_layered(&regs(&r)));
+    }
+
+    /// A layered depth target with a single-slice colour target keeps the layer; a depth view
+    /// of one slice, or a layered view with no depth or stencil plane bound, doesn't.
+    #[test]
+    fn a_layered_depth_target_keeps_its_layers() {
+        let one = [(CB_TARGET_MASK, 0xF), (CB_SHADER_MASK, 0xF), (CB_COLOR0_VIEW, 0)];
+        let with = |extra: &[(u32, u32)]| one.iter().chain(extra).copied().collect::<Vec<_>>();
+        let r = with(&[(DB_Z_INFO, 3), (DB_DEPTH_VIEW, 5 << 13)]);
+        assert!(targets_layered(&regs(&r)));
+        // (SLICE_MAX's high bits [31:30]: slices up to 2048 + .)
+        let r = with(&[(DB_STENCIL_INFO, 1), (DB_DEPTH_VIEW, 1 << 30)]);
+        assert!(targets_layered(&regs(&r)));
+        let r = with(&[(DB_Z_INFO, 3), (DB_DEPTH_VIEW, 4 | 4 << 13)]);
+        assert!(!targets_layered(&regs(&r)));
+        let r = with(&[(DB_DEPTH_VIEW, 5 << 13)]);
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// A layered view the draw doesn't write (either mask without its bits) doesn't count.
+    #[test]
+    fn an_unwritten_layered_target_does_not_count() {
+        let r = [(CB_TARGET_MASK, 0x0F), (CB_SHADER_MASK, 0xFF), (CB_COLOR0_VIEW + 0x3C, 7 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+        let r = [(CB_TARGET_MASK, 0xF0), (CB_SHADER_MASK, 0x0F), (CB_COLOR0_VIEW + 0x3C, 7 << 13)];
+        assert!(!targets_layered(&regs(&r)));
+    }
+
+    /// The vertex stage's register snapshot holds what the choice reads, so a stage prepared ahead
+    /// decides as its draw does; without joined stages it holds nothing more than before.
+    #[test]
+    fn the_vertex_snapshot_holds_the_targets() {
+        let ctx = joined_ctx(true);
+        for a in [CB_TARGET_MASK, CB_SHADER_MASK, DB_DEPTH_VIEW, DB_Z_INFO, DB_STENCIL_INFO].into_iter().chain((0..8).map(|n| CB_COLOR0_VIEW + 0x3C * n)) {
+            assert!(ctx.contains(&a), "{a:#x}");
+        }
+        assert_eq!(merged_sh(true), [USER_DATA_ADDR_GS, USER_DATA_ADDR_GS + 1]);
+        assert!(joined_ctx(false).is_empty() && merged_sh(false).is_empty());
+    }
 }
 
 #[cfg(test)]

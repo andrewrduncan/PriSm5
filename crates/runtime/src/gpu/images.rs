@@ -792,7 +792,7 @@ mod clear_tests {
         let surface = Surface { base: a.base, format: a.format, width: a.width, height: a.height,
             layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0, planes: [None; 2], meta: 0x8000, meta_extent: None, cmask: false, clear: [0; 2] };
         let target = Target { key: a, image: hal::Image::default(), view: hal::ImageView::default(),
-            used: UseStamp::new(0), format: a.format, width: a.width, height: a.height };
+            used: UseStamp::new(0), format: a.format, width: a.width, height: a.height, layers: 1 };
         let mut metadata = std::collections::BTreeMap::new();
         assert!(bind_clear_metadata(&mut metadata, surface.meta, (a, [0; 2])));
         tls(|m| { m.targets.insert(surface_key(&surface), target); });
@@ -1581,6 +1581,11 @@ fn windows_made_line() -> String {
         format!("{n} ({:.1} ms, the longest {:.1})", ns as f64 / 1e6, most as f64 / 1e6)
     };
     format!("    import windows for texture uploads of 0.1 ms or longer: before the image cache's lock {}, under it {}\n", part(0), part(1))
+}
+
+/// `Images::target_layers` (no memo: a few draws a frame).
+pub fn target_layers(s: &Surface, layers: u32) -> Result<Target, String> {
+    with(|im| im.target_layers(s, layers))
 }
 
 /// `Images::target`, from this thread's memo when it holds.
@@ -3412,6 +3417,8 @@ pub struct Target {
     /// Size of the attached mip level.
     pub width: u32,
     pub height: u32,
+    /// Layers of the view (1 but for draws that choose theirs, `target_layers`).
+    pub layers: u32,
 }
 
 /// Color or depth surface described by CB/DB registers.
@@ -20689,7 +20696,7 @@ impl Images {
         }
         let vkey = attachment_view_key(key.format, 0, 0);
         let &view = img.views.get(&vkey).ok_or("dry target lookup needs attachment view creation")?;
-        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height })
+        Ok(Target { key, image: img.image, view, used: img.used, format: key.format, width: key.width, height: key.height, layers: 1 })
     }
 
     #[cfg(target_os = "linux")]
@@ -20728,7 +20735,19 @@ impl Images {
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
         let view = self.attachment_view(k, s.format, mip, layer)?;
         let img = &self.map[&k];
-        Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+        Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1), layers: 1 })
+    }
+
+    /// [`Images::target`] with a view of `layers` layers from the surface's slice on (of a 3D
+    /// image its slices), as many as there are.
+    pub fn target_layers(&mut self, s: &Surface, layers: u32) -> Result<Target, String> {
+        let t = self.target(s)?;
+        let mip = s.mip.min(t.key.levels - 1);
+        let all = if t.key.ty3d { (t.key.layers >> mip).max(1) } else { t.key.layers };
+        let first = s.slice.min(all - 1);
+        let layers = layers.clamp(1, all - first);
+        let view = self.attachment_layers(t.key, s.format, mip, first, layers, true)?;
+        Ok(Target { view, layers, ..t })
     }
 
     /// A storage view of image `k`'s first level and layer that stores its texels' bits
@@ -20761,19 +20780,28 @@ impl Images {
 
     /// The attachment view of one mip level and layer of image `k` as `format`.
     fn attachment_view(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32) -> Result<hal::ImageView, String> {
+        self.attachment_layers(k, format, mip, layer, 1, k.ty3d)
+    }
+
+    /// The same of `layers` layers from `layer` on, as an array view when `array`.
+    fn attachment_layers(&mut self, k: ImageKey, format: hal::Format, mip: u32, layer: u32, layers: u32, array: bool) -> Result<hal::ImageView, String> {
         super::exec::handed_out("attachment_view");
         use hal::Backend;
         let img = self.map.get_mut(&k).ok_or("attachment view: no image")?;
         img.written_otherwise();
-        let vkey = attachment_view_key(format, mip, layer);
+        // (The key as before for the one-layer views of 3D images, whose view is an array's too.)
+        let mut vkey = attachment_view_key(format, mip, layer);
+        if array && !(k.ty3d && layers == 1) {
+            (vkey.1, vkey.5) = (hal::ViewDim::D2Array, layers);
+        }
         if let Some(&v) = img.views.get(&vkey) {
             return Ok(v);
         }
         let d = hal::ViewDesc {
             format,
-            dim: if img.key.ty3d { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
+            dim: if array { hal::ViewDim::D2Array } else { hal::ViewDim::D2 },
             swizzle: [hal::Swizzle::R, hal::Swizzle::G, hal::Swizzle::B, hal::Swizzle::A],
-            range: hal::Subresources { aspects: format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers: 1 },
+            range: hal::Subresources { aspects: format.aspects(), base_level: mip, levels: 1, base_layer: layer, layers },
             usage: if is_depth(format) { hal::ViewUsage::Any } else { hal::ViewUsage::ColorTarget },
             min_lod: 0.0,
         };
@@ -22923,7 +22951,7 @@ mod promote_tests {
             }
             im.stencil_of.insert(rk.base, dk);
             let view = im.attachment_view(dk, dk.format, 0, 0).unwrap();
-            Target { key: dk, image: im.map[&dk].image, view, used: UseStamp::new(0), format: dk.format, width: W, height: H }
+            Target { key: dk, image: im.map[&dk].image, view, used: UseStamp::new(0), format: dk.format, width: W, height: H, layers: 1 }
         });
         // The colour image's words: a pixel's four stencil samples, byte 0 = sample 0.
         let mut store = |words: &dyn Fn(usize) -> u32| {
@@ -23060,6 +23088,7 @@ mod promote_tests {
                             colors: if depth { &[] } else { &color },
                             depth: depth.then(|| hal::DepthAttachment { view, load, depth: true, stencil: false, clear_depth: 0.25, clear_stencil: 0 }),
                             area: hal::Rect { x: 0, y: 0, width: W, height: H },
+                            layers: 1,
                         });
                         let c = if depth { hal::ClearAttachment::Depth(v) } else { hal::ClearAttachment::Color { index: 0, value: hal::ClearColor::Float([v, v, v, 1.0]) } };
                         cmd.clear_attachments(&[c], &[rect]);
