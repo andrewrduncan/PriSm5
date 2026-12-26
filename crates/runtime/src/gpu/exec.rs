@@ -8942,7 +8942,7 @@ fn a_fill_covers_every_metadata_inside_it() {
 }
 
 /// `DS_TAP_ZCS=<hex lo>:<hex hi>` (diagnosis): see the dispatch path.
-fn tap_zcs() -> Option<(u64, u64)> {
+pub(crate) fn tap_zcs() -> Option<(u64, u64)> {
     static R: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     *R.get_or_init(|| {
         let v = std::env::var("DS_TAP_ZCS").ok()?;
@@ -31967,6 +31967,21 @@ impl Exec {
         if super::passmap::armed() {
             super::passmap::dispatch(&self.name, &p, groups);
         }
+        // (`DS_TAP_ZCS=<hex lo>:<hex hi>`, diagnosis: in the tap window, every image of a
+        // dispatch with its base in [lo, hi), with its T# words and whether it is written; before
+        // anything may skip the dispatch.)
+        if let Some((lo, hi)) = tap_zcs() {
+            if draw::tap_window() {
+                for (i, r) in p.resources.iter().enumerate() {
+                    if let Resolved::Image(ti) = r {
+                        if ti.base >= lo && ti.base < hi {
+                            let w = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
+                            crate::info!("tap zcs flip {}: {} cs {:#x} res {i} image {:#x} {}x{} format {} ty {} written {w} groups {groups:?} indirect {indirect:x?} T# {:08x?}", crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, p.addr, ti.base, ti.width, ti.height, ti.format, ti.ty, ti.raw);
+                        }
+                    }
+                }
+            }
+        }
         // (`atprobe <n> <hex cs> <hex image base> <u> <v>` (diagnosis): before each of the next n
         // dispatches of that program, the frame's work before it completed, a 4x4 block of the
         // image at that base.)
@@ -33100,20 +33115,6 @@ impl Exec {
         self.unseen.recorded(why);
         trace_cs_images(&self.name, &p, &bound);
         self.tap_cs(&p, &bound, false);
-        // (`DS_TAP_ZCS=<hex lo>:<hex hi>`, diagnosis: in the tap window, every image of a
-        // dispatch with its base in [lo, hi), with its T# words and whether it is written.)
-        if let Some((lo, hi)) = tap_zcs() {
-            if draw::tap_window() {
-                for (i, r) in p.resources.iter().enumerate() {
-                    if let Resolved::Image(ti) = r {
-                        if ti.base >= lo && ti.base < hi {
-                            let w = p.tr.plan.resources.get(i).is_some_and(|x| x.written);
-                            crate::info!("tap zcs flip {}: {} cs {:#x} res {i} image {:#x} {}x{} format {} ty {} written {w} T# {:08x?}", crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, self.name, p.addr, ti.base, ti.width, ti.height, ti.format, ti.ty, ti.raw);
-                        }
-                    }
-                }
-            }
-        }
         self.tap_recs(&p, &bound);
         self.tap_hist(&p, &bound);
         if let Some((buf, off)) = args.filter(|_| tap_args_list().contains(&p.addr)) {

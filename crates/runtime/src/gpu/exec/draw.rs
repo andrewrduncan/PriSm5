@@ -4441,7 +4441,8 @@ impl Exec {
                 };
                 let z_test = has_z && dctl & 2 != 0;
                 let z_write = z_test && (dctl & 4 != 0 || ztest_always(ps.as_ref().map_or(0, |p| p.addr)) == Some(true));
-                let s_test = has_s && dctl & 1 != 0;
+                // (`tune stencil_pass` 1, diagnosis: EQUAL stencil tests off.)
+                let s_test = has_s && dctl & 1 != 0 && !(super::super::tune::stencil_pass() && (dctl >> 8) & 7 == 2);
                 let sctl = reg(0x2842C);
                 let refm = reg(0x28430);
                 let refm_bf = reg(0x28434);
@@ -4456,7 +4457,7 @@ impl Exec {
                 let clear_z = has_z && db_render & 1 != 0;
                 let clear_s = has_s && db_render & 2 != 0;
                 // (`DS_TAP_Z`, diagnosis: every draw on that depth surface in the tap window.)
-                if let Some(s) = dsurf.as_ref().filter(|s| tap_z_base() == Some(s.base)) {
+                if let Some(s) = dsurf.as_ref().filter(|s| tap_z_base() == Some(s.base) || super::tap_zcs().is_some_and(|(lo, hi)| s.stencil_base >= lo && s.stencil_base < hi)) {
                     if tap_window() {
                         let regs = [0x28000u32, 0x2800c, 0x28014, 0x28028, 0x2802c, 0x28040, 0x28044, 0x28048, 0x2804c, 0x28050, 0x28054, 0x28068, 0x2880c, 0x28abc];
                         let rv: Vec<String> = regs.iter().map(|&r| format!("{r:x}={:08x}", reg(r))).collect();
