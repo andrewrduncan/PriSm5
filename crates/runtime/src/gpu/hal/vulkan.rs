@@ -1121,6 +1121,7 @@ fn create_image(d: &super::ImageDesc, system_first: bool, guest: bool, purpose: 
     unsafe {
         let t0 = std::time::Instant::now();
         let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage {d:?}: {e}"))?;
+        crate::gpu::vk::note_image(image, ci.usage, ci.samples);
         // (Whether the driver requires or prefers the image in an allocation of its own.)
         let mut ded = vk::MemoryDedicatedRequirements::default();
         let mut req2 = vk::MemoryRequirements2::default().push_next(&mut ded);

@@ -3629,6 +3629,77 @@ impl Exec {
         self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
     }
 
+    /// The jump catcher by output (`tune hash_draws` 3): copies the point grid of each target the
+    /// draw is bound to (`replay_points`; colour attachments, then depth or stencil as slot 8)
+    /// into this executor's staging buffer, between barriers that order the copies after all
+    /// earlier work and before all later work and the host's read. Only from images noted as
+    /// copyable (TRANSFER_SRC, one sample: `vk::image_copyable`) at mip level 0 of a one-layer
+    /// image; others are counted. Recorded outside a render pass: the caller ended it.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_points_copy(&mut self, id: &super::super::replay_points::DrawId, order: u32, colors: &[Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32), after: bool, facts: &std::sync::Arc<super::super::replay_points::DrawFacts>) {
+        use super::super::replay_points as rp;
+        let list: Vec<(u8, Target)> = colors.iter().enumerate().filter_map(|(s, t)| t.map(|t| (s as u8, t))).chain(depth.map(|t| (8u8, t))).collect();
+        if list.is_empty() {
+            return;
+        }
+        let cmd = self.cmd();
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL, &[mb], &[]);
+        for (slot, t) in list {
+            #[cfg(gpu_vulkan)]
+            let copyable = super::super::vk::image_copyable(t.image);
+            #[cfg(not(gpu_vulkan))]
+            let copyable: Option<bool> = None;
+            match copyable {
+                Some(true) => {}
+                Some(false) => {
+                    rp::left_out("no TRANSFER_SRC or several samples");
+                    continue;
+                }
+                None => {
+                    rp::left_out("image not noted");
+                    continue;
+                }
+            }
+            if t.width != t.key.width || t.height != t.key.height || t.key.layers > 1 || t.key.ty3d {
+                rp::left_out("other mip level, layers or 3D");
+                continue;
+            }
+            if t.format.is_compressed() {
+                rp::left_out("compressed");
+                continue;
+            }
+            let aspect = if slot < 8 {
+                hal::Aspects::COLOR
+            } else if t.format.aspects().contains(hal::Aspects::DEPTH) {
+                hal::Aspects::DEPTH
+            } else {
+                hal::Aspects::STENCIL
+            };
+            let bpp = if aspect == hal::Aspects::STENCIL {
+                1
+            } else if aspect == hal::Aspects::DEPTH {
+                if matches!(t.format, hal::Format::D16_UNORM | hal::Format::D16_UNORM_S8_UINT) { 2 } else { 4 }
+            } else {
+                t.format.texel_bytes()
+            };
+            if bpp == 0 {
+                rp::left_out("unknown texel size");
+                continue;
+            }
+            match rp::reserve(&self.name, bpp) {
+                Ok(Some((sb, at))) => {
+                    hal::Cmd::raw(cmd).copy_image_to_buffer(t.image, hal::Layout::General, sb, &rp::regions(area, (t.width, t.height), aspect, bpp, at));
+                    rp::note(&self.name, rp::Shot { id: id.clone(), order, after, slot, base: t.key.base, format: t.format, bpp, area, at, facts: facts.clone() });
+                }
+                Ok(None) => {}
+                Err(e) => crate::warn!("replay points: no staging buffer: {e}"),
+            }
+        }
+        let mb = hal::MemoryBarrier::new(hal::Access::MEMORY_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE | hal::Access::HOST_READ);
+        hal::Cmd::raw(cmd).barrier(hal::Stages::ALL, hal::Stages::ALL | hal::Stages::HOST, &[mb], &[]);
+    }
+
     /// The last full draw's results when this draw can take them over (a
     /// buffer-delta draw): right after it (nothing recorded between, the
     /// same batch) with its context state, translations, images and
@@ -4345,6 +4416,8 @@ impl Exec {
         // buffer the draw binds (`tune hash_draws` 2).
         let mut hash_k: Option<u32> = None;
         let mut hash_ib: Option<(hal::Buffer, u64, u64, u64)> = None;
+        // The jump catcher by output (`tune hash_draws` 3): the draw's name, order and facts.
+        let mut hash_pt: Option<(super::super::replay_points::DrawId, u32, std::sync::Arc<super::super::replay_points::DrawFacts>)> = None;
         // Buffer-delta draws (`tune buffer_delta`, RENDERER.md): a draw right
         // after a full draw of the same programs, images and samplers with
         // the same context state takes over that draw's texture sync,
@@ -5175,6 +5248,12 @@ impl Exec {
                     super::super::replay_hash::draw_skipped();
                 } else {
                     hash_k = Some(super::super::replay_hash::next_index(&format!("{}{}", self.name, super::super::replay_hash::DRAWS_SUFFIX)));
+                    if super::super::replay_points::on() {
+                        let (id, order) = super::super::replay_points::begin_draw(&self.name, vs.addr, ps_addr, vs.code_hash);
+                        let ranges = bounds.first().map(|b| b.hash_ranges.iter().filter(|r| r.3).map(|r| (r.0, r.1, r.2)).collect()).unwrap_or_default();
+                        let facts = super::super::replay_points::DrawFacts { count: a.count, instances: a.instances, index: a.index, user: vs.user.to_vec(), ranges };
+                        hash_pt = Some((id, order, std::sync::Arc::new(facts)));
+                    }
                 }
             }
             // (The catcher's copies go outside the pass: one that would go on is split.)
@@ -5189,7 +5268,12 @@ impl Exec {
                 }
                 self.barrier_if_wanted(true);
                 if let (Some(k), Some(b)) = (hash_k, bounds.first()) {
-                    self.replay_hash_draw_copy(&vs, ps_addr, b, k, false, None);
+                    if super::super::replay_hash::draws() == 2 {
+                        self.replay_hash_draw_copy(&vs, ps_addr, b, k, false, None);
+                    }
+                }
+                if let Some((id, order, facts)) = &hash_pt {
+                    self.replay_points_copy(id, *order, &colors, depth, area, false, facts);
                 }
                 // Menu & HUD Size: the interface layer's scaled copy before the composite.
                 if let Some(job) = self.ui_job.take() {
@@ -5656,8 +5740,11 @@ impl Exec {
         if let Some(k) = hash_k {
             self.end_rendering();
             super::super::replay_hash::split(true);
-            if let Some(b) = bounds.first() {
+            if let (Some(b), true) = (bounds.first(), super::super::replay_hash::draws() == 2) {
                 self.replay_hash_draw_copy(&vs, ps_addr, b, k, true, hash_ib);
+            }
+            if let Some((id, order, facts)) = &hash_pt {
+                self.replay_points_copy(id, *order, &colors, depth, area, true, facts);
             }
         }
         #[cfg(unix)]

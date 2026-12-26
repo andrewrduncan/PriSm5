@@ -3894,7 +3894,9 @@ fn create_empty(key: &ImageKey) -> Result<hal::Image, String> {
         if !sp.iter().any(|p| p.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) {
             return Err("no such image without memory".into());
         }
-        c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage (without memory): {e}"))
+        let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage (without memory): {e}"))?;
+        super::vk::note_image(image, ci.usage, ci.samples);
+        Ok(image)
     }
 }
 
@@ -14269,6 +14271,7 @@ impl Images {
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
             let image = c.device.create_image(&ci, None).map_err(|e| format!("vkCreateImage (sparse) {key:?}: {e}"))?;
+            super::vk::note_image(image, ci.usage, ci.samples);
             let req = c.device.get_image_memory_requirements(image);
             let sreq = c.device.get_image_sparse_memory_requirements(image);
             let Some(r) = sreq.iter().find(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) else {

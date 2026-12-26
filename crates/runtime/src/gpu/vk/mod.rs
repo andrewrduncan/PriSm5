@@ -37,6 +37,23 @@ pub fn note_usage(buf: vk::Buffer, usage: vk::BufferUsageFlags) {
     }
 }
 
+/// Images made with TRANSFER_SRC and one sample, by handle, when `DS_REPLAY_HASH=1`: the jump
+/// catcher by output copies points only from these (`replay_points`).
+static IMAGE_COPYABLE: parking_lot::Mutex<Option<std::collections::HashMap<u64, bool>>> = parking_lot::Mutex::new(None);
+
+/// Notes a made image's usage and samples (only under `DS_REPLAY_HASH=1`).
+pub fn note_image(img: vk::Image, usage: vk::ImageUsageFlags, samples: vk::SampleCountFlags) {
+    if crate::gpu::replay_hash::enabled() {
+        let ok = usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) && samples == vk::SampleCountFlags::TYPE_1;
+        IMAGE_COPYABLE.lock().get_or_insert_with(Default::default).insert(vk::Handle::as_raw(img), ok);
+    }
+}
+
+/// Whether `img` may be copied from (TRANSFER_SRC, one sample; None: not noted).
+pub fn image_copyable(img: vk::Image) -> Option<bool> {
+    IMAGE_COPYABLE.lock().as_ref()?.get(&vk::Handle::as_raw(img)).copied()
+}
+
 /// Whether `buf` was made with TRANSFER_SRC (None: not noted).
 pub fn transfer_src(buf: vk::Buffer) -> Option<bool> {
     BUFFER_USAGE.lock().as_ref()?.get(&vk::Handle::as_raw(buf)).map(|u| u & vk::BufferUsageFlags::TRANSFER_SRC.as_raw() != 0)

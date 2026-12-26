@@ -190,6 +190,7 @@ pub fn begin_iteration(i: u32) {
     }
     COUNTERS.lock().clear();
     LAST.lock().clear();
+    super::replay_points::begin_iteration();
     if super::tune::hash_draws() >= 2 {
         let ev = std::mem::take(&mut *EVENTS.lock());
         *PREV_EVENTS.lock() = ev;
@@ -210,6 +211,7 @@ pub fn end_iteration() {
     for n in names {
         drain(&n);
     }
+    super::replay_points::end_iteration();
 }
 
 /// The next dispatch index of executor `name` in this iteration.
@@ -427,7 +429,8 @@ fn event_text(e: &Event) -> String {
 /// three good iterations names the first draw whose copied inputs differ from the good value
 /// (`replay-catch.txt`), and the next good iteration adds its bytes.
 pub fn picture(i: u32, jump: bool) {
-    if !enabled() || super::tune::hash_draws() < 2 {
+    // (`hash_draws` 3 copies outputs, not inputs: `replay_points`.)
+    if !enabled() || super::tune::hash_draws() != 2 {
         return;
     }
     let mut d = DRAWS.lock();

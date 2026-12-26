@@ -3914,6 +3914,7 @@ pub mod titlestamps;
 pub mod replay;
 mod replay_guest;
 pub mod replay_hash;
+pub mod replay_points;
 pub mod retire;
 pub mod threadcpu;
 

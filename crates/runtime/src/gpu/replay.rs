@@ -822,6 +822,8 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
                     // The jump catcher (`tune hash_draws` 2): good iterations set each draw's value,
                     // the first counted jump names the draw whose inputs differ.
                     super::replay_hash::picture(i + 1, jump);
+                    // The jump catcher by output (`tune hash_draws` 3).
+                    super::replay_points::picture(i + 1, jump, &sig, last_sig.as_deref());
                     if (jump || (dark && !was_dark && counted)) && jump_pictures < 16 {
                         jump_pictures += 1;
                         let _ = crate::hle::libs::videoout::shown_picture(Some(&format!("jump-{}", i + 1)));
@@ -860,6 +862,7 @@ fn drive(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) {
     }
     REPLAYING.store(false, Ordering::SeqCst);
     super::replay_hash::report(runs.len() as u32);
+    super::replay_points::report();
     // The title's view as at the hold.
     write_back(&bufs_end);
     write_back(&end);
