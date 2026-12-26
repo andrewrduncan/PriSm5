@@ -1155,6 +1155,8 @@ struct PastWait {
     /// `past_any` 2: the label waits gone over after the first (control, label, wide,
     /// reference, mask, its writer), in order; at most 7.
     more: Vec<(u32, u64, bool, u64, u64, String)>,
+    /// `past_any` 3: an own drain was passed (no further label is gone over after it).
+    drained: bool,
     state: ChunkState,
     stack: Vec<Vec<u32>>,
     markers: Vec<String>,
@@ -1193,13 +1195,15 @@ enum HeldSeg {
 /// without held runs by the backoff].
 pub static HELD_RUNS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
+/// `past_any` 2/3: [label waits gone over inside stretches, stretches that went over one or
+/// more, writers' batches waited for on the CPU at a settle (a second queue's), own drains passed
+/// after their batch, further labels refused because the stretch held a label write of its own
+/// or had passed an own drain].
+pub static PAST_TWINS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Recording past label waits (`Cp::past_wait_ok`): [stretches begun,
 /// committed, dropped, commands recorded past the waits, ns from a wait to
 /// its settling, settled once the label was promised, settled at a stop,
 /// ns the stops waited for the label].
-/// `past_any` 2: label waits gone over inside stretches, stretches that went over one or more,
-/// writers' batches waited for on the CPU at a settle (a second queue's).
-pub static PAST_TWINS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static PAST_WAITS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Label polls of stretches past label waits kept at their settle (`Cp::past_wait_settle`):
 /// [polls kept, stretches they would have dropped].
@@ -1241,6 +1245,13 @@ fn own_drain_after(queue: &str, writer: &str, passes: bool, unfinished: impl FnO
 /// most 8 labels in all.
 fn twin_gone_over(held: usize, writer: &str) -> bool {
     held < 7 && writer_gone_past(writer, true)
+}
+
+/// `past_any` 2/3: whether a further label may be gone over by a stretch that holds a label write
+/// of its own (`own`) or has passed an own drain (`drained`): neither (else the settle could wait
+/// for a writer that waits for the held work).
+fn twin_may_follow(own: bool, drained: bool) -> bool {
+    !own && !drained
 }
 
 /// Whether the graphics CP may record past a wait on a label `queue` wrote last: queue 0x50's
@@ -1460,11 +1471,12 @@ pub fn past_wait_status() -> String {
     let frames = super::FRAMES.load(Ordering::Relaxed).max(1);
     let t = |k: usize| PAST_TWINS[k].load(Ordering::Relaxed);
     let by_queue = format!(
-        "{by_queue}    label waits gone over inside stretches (past_any 2): {}, stretches over one or more {}, other writers' batches waited for at a settle {}, own drains passed after their batch (past_any 3) {}; commands recorded past label waits a frame {:.1}\n",
+        "{by_queue}    label waits gone over inside stretches (past_any 2): {}, stretches over one or more {}, other writers' batches waited for at a settle {}, own drains passed after their batch (past_any 3) {}, further labels refused for a label write of its own held or after an own drain {}; commands recorded past label waits a frame {:.1}\n",
         t(0),
         t(1),
         t(2),
         t(3),
+        t(4),
         p(3) as f64 / frames as f64
     );
     if p(0) == 0 {
@@ -4211,20 +4223,35 @@ impl Cp {
                 let v = if wide { v } else { v & 0xFFFF_FFFF };
                 let unfinished = || super::exec::unfinished_write_seq(a, if wide { 8 } else { 4 });
                 if let Some(seq) = own_drain_after(&self.name, &q, pass(v), unfinished) {
-                        if let Some(e) = self.exec.as_mut() {
-                            e.depend_on(seq, false);
-                        }
-                        PAST_TWINS[3].fetch_add(1, Ordering::Relaxed);
-                        label_event(&self.name, b'd', a, read(), reference, at);
-                        return Flow::Next;
+                    if let Some(e) = self.exec.as_mut() {
+                        e.depend_on(seq, false);
+                    }
+                    if let Some(w) = self.past_wait.as_mut() {
+                        w.drained = true;
+                    }
+                    PAST_TWINS[3].fetch_add(1, Ordering::Relaxed);
+                    label_event(&self.name, b'd', a, read(), reference, at);
+                    return Flow::Next;
                 }
             }
         }
         // (`past_any` 2: another label whose writer may be gone past as the first's: the stretch
         // goes on over it; the settle waits for it too and commits after all the writers.)
+        // (Not while the stretch holds a label write of its own or has passed an own drain: the
+        // further label's writer may wait for that write, held until the settle, which waits for
+        // the further label: nobody goes on. NBA's relay: graphics writes G2, queue 0x30 waits
+        // for G2 and writes L2, graphics waits for L2. Then it stops as before.)
+        let own = self.exec.as_ref().is_some_and(|e| e.holds_own_writes());
         if super::tune::past_twins() {
             if let Some(w) = self.past_wait.as_mut() {
-                if let Some((q, _, _)) = last_write(a).filter(|(q, _, _)| twin_gone_over(w.more.len(), q)) {
+                let writer = last_write(a).map(|w| w.0);
+                if let Some(q) = writer.filter(|q| twin_gone_over(w.more.len(), q)) {
+                    if !twin_may_follow(own, w.drained) {
+                        PAST_TWINS[4].fetch_add(1, Ordering::Relaxed);
+                        label_event(&self.name, b'x', a, read(), reference, at);
+                        self.held_stop("label wait (a write of its own held)", at);
+                        return Flow::Next;
+                    }
                     w.more.push((control, a, wide, reference, mask, q));
                     PAST_TWINS[0].fetch_add(1, Ordering::Relaxed);
                     label_event(&self.name, b't', a, read(), reference, at);
@@ -6274,6 +6301,7 @@ impl Cp {
             runs: 0,
             sharing: false,
             more: Vec::new(),
+            drained: false,
         }));
         self.held = Some(Box::new(HeldCp { stop: None, commands: 0 }));
         label_event(&self.name, b'G', a, 0, reference, at);
@@ -6288,9 +6316,12 @@ impl Cp {
     /// Whether the label gone past passes now (in memory or promised).
     fn past_wait_passes(&self) -> bool {
         let Some(w) = self.past_wait.as_deref() else { return false };
-        let func = w.control & 7;
-        let v = if w.wide { unsafe { rd64(w.a) } } else { (unsafe { rd32(w.a) }) as u64 };
-        compare(func, v & w.mask, w.reference & w.mask) || promised(w.a, w.wide, func, w.mask, w.reference).is_some()
+        // (`past_any` 2: every label gone over too, else the settle waits on the CPU for the rest.)
+        std::iter::once((w.control, w.a, w.wide, w.reference, w.mask)).chain(w.more.iter().map(|m| (m.0, m.1, m.2, m.3, m.4))).all(|(control, a, wide, reference, mask)| {
+            let func = control & 7;
+            let v = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+            compare(func, v & mask, reference & mask) || promised(a, wide, func, mask, reference).is_some()
+        })
     }
 
     /// Recording past a label wait stopped, or the label was promised: the
@@ -6316,10 +6347,16 @@ impl Cp {
         let promised_first = why == "promised";
         let t = Instant::now();
         self.settling = true;
-        let flow = self.wait(w.control, w.a, w.wide, w.reference, w.mask, w.at);
-        // (`past_any` 2: the labels gone over after it, in their order.)
-        for &(control, a, wide, reference, mask, _) in &w.more {
-            self.wait(control, a, wide, reference, mask, w.at);
+        let mut flow = self.wait(w.control, w.a, w.wide, w.reference, w.mask, w.at);
+        // (`past_any` 2: the labels gone over after it, in their order; a stop on one (shutdown)
+        // drops the stretch as on the first.)
+        if !matches!(flow, Flow::Stop) {
+            for &(control, a, wide, reference, mask, _) in &w.more {
+                if matches!(self.wait(control, a, wide, reference, mask, w.at), Flow::Stop) {
+                    flow = Flow::Stop;
+                    break;
+                }
+            }
         }
         self.settling = false;
         let waited = t.elapsed();
@@ -11417,6 +11454,26 @@ mod tests {
         assert!(past_wait_status().contains("label waits gone over inside stretches (past_any 2)"));
         assert!(past_wait_status().contains("commands recorded past label waits a frame"));
         assert!(past_wait_status().contains("own drains passed after their batch (past_any 3)"));
+        assert!(past_wait_status().contains("further labels refused for a label write of its own held"));
+    }
+
+    /// `past_any` 2/3's guard (MAIN 04:33Z): NBA's relay, graphics writes G2, queue 0x30 waits
+    /// for G2 and writes L2, graphics waits for L2. L2's last writer is queue 0x30 (from the frame
+    /// before), so it passes the writer filter; with G2 held in the stretch the settle would wait
+    /// for L2 and L2's writer for G2: refused, the stretch stops there. Free of own writes it is
+    /// gone over; after an own drain never.
+    #[test]
+    fn a_further_label_is_refused_while_the_stretch_holds_a_write_of_its_own() {
+        let l2 = 0x7_7a00_0040u64;
+        history(l2, &[3]);
+        LAST_WRITE.lock().get_or_insert_with(HashMap::new).insert(l2, ("gpu-acb0x30".to_string(), 3, 0, l2));
+        let writer = last_write(l2).map(|w| w.0);
+        assert_eq!(writer.as_deref(), Some("gpu-acb0x30"));
+        assert!(twin_gone_over(0, writer.as_deref().unwrap()), "the relay's label passes the writer filter");
+        assert!(!twin_may_follow(true, false), "G2 held: refused");
+        assert!(twin_may_follow(false, false), "no write of its own: gone over");
+        assert!(!twin_may_follow(false, true), "after an own drain: refused");
+        assert!(!twin_may_follow(true, true));
     }
 
     /// `past_any` 3: a stretch passes its own queue's drain only on its own label, with a value
