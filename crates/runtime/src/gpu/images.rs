@@ -2806,6 +2806,16 @@ mod held_singles_tests {
         assert!(s.0.is_empty());
     }
 
+    /// Of a stretch's kept passes those written over later in it go, by its own notes or a
+    /// chunk's.
+    #[test]
+    fn a_kept_pass_goes_with_a_later_write_of_its_stretch() {
+        let later = |b| SingleLater { key: key(b), base: b, bytes: 256, element: vec![0; 16] };
+        let mut l = vec![later(1), later(2)];
+        SingleLater::written_over(&mut l, &[key(2), key(3)]);
+        assert_eq!(l, [later(1)]);
+    }
+
     #[test]
     fn a_dropped_stretch_leaves_nothing_to_settle() {
         let (mut s, mut over) = (HeldSingles::default(), HashSet::new());
@@ -2894,14 +2904,34 @@ mod held_single_images_tests {
     }
 }
 
+/// A recognised block-origin pass over image `key` (`verify::block_origin_fill`), kept for the
+/// reload its bytes ask for (`tune single_clears` 3): the range it stored into, its element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SingleLater {
+    pub key: ImageKey,
+    pub base: u64,
+    pub bytes: u64,
+    pub element: Vec<u8>,
+}
+
+impl SingleLater {
+    /// Of a held stretch's `later` those that `over`, writes recorded after them, leave standing.
+    pub fn written_over<'a>(later: &mut Vec<SingleLater>, over: impl IntoIterator<Item = &'a ImageKey>) {
+        for k in over {
+            later.retain(|l| l.key != *k);
+        }
+    }
+}
+
 /// DCC keys all of the single-colour code, as a fill stores them four at a word (GFX9-10.3 0x10:
 /// the block's colour is its first texel; Mesa ac_descriptors.h GFX9_DCC_CLEAR_SINGLE).
 pub const SINGLE_KEYS: u32 = 0x1010_1010;
 
 /// Single-colour clears (`tune single_clears`): [made (settled), logged only (2), refused, images
 /// learned with single-colour keys (`Images::learn_single`), recorded in a held stretch that was
-/// dropped, recorded in a held stretch whose image was replaced before its commit].
-pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// dropped, recorded in a held stretch whose image was replaced before its commit, cleared where
+/// the reload stood (3), reloaded all the same as the pass's colour no longer held there (3)].
+pub static SINGLE_ROADS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// The texel words of `element` for an image of `bytes`-byte texels: only an element of exactly
 /// one texel (4 or 8 bytes) is one.
@@ -8074,6 +8104,9 @@ pub struct Images {
     /// Images read through a T# whose DCC keys a fill set to the single-colour code
     /// (`learn_single`): base -> (the keys' address, the image).
     single_meta: HashMap<u64, (u64, ImageKey)>,
+    /// Overwritten images whose last covering write was a recognised single-colour pass (`tune
+    /// single_clears` 3): any later one takes its entry out.
+    single_later: HashMap<ImageKey, SingleLater>,
 }
 
 unsafe impl Send for Images {}
@@ -12409,6 +12442,8 @@ pub(super) struct GpuReload {
     store: Option<RowsStore>,
     /// How often writes had covered it when it was listed (`RELOAD_RACES`).
     notes: u64,
+    /// Its bytes stand for one colour: cleared to it, nothing read (`Images::kept_single`).
+    clear: Option<ImageClear>,
 }
 
 /// A whole image of one level and layer as `rows_to_image` writes it.
@@ -12512,8 +12547,17 @@ impl GpuReload {
     /// Records the reload: the image's tiled bytes from `src` (`at`: where `base` lies in it),
     /// detiled through `tb` and `lb`, `gb` being the gate's (`gate_size`). The caller ordered it
     /// after the writers (and their write-back, `wants_write_back`); all later work follows it.
-    /// Returns the pipeline it leaves bound.
-    pub fn record(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, [tb, lb, gb]: [hal::Buffer; 3]) -> Result<hal::Pipeline, String> {
+    /// Returns the pipeline it leaves bound, if it bound one.
+    pub fn record(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, bufs: [hal::Buffer; 3]) -> Result<Option<hal::Pipeline>, String> {
+        if let Some(c) = &self.clear {
+            c.record(cmd);
+            return Ok(None);
+        }
+        self.record_detiled(cmd, src, at, bufs).map(Some)
+    }
+
+    /// `record` of the bytes themselves.
+    fn record_detiled(&self, cmd: hal::CmdBuffer, src: hal::Buffer, at: u64, [tb, lb, gb]: [hal::Buffer; 3]) -> Result<hal::Pipeline, String> {
         let pipe = detile_pipe()?;
         hal::checkpoint(cmd, hal::mark::UPLOAD, self.base);
         // (Read where they are: a gate left closed then reads nothing either.)
@@ -13785,7 +13829,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 
 impl Images {
     fn empty(pool: hal::CmdPool, cmd: hal::CmdBuffer, fence: hal::Fence, qp: hal::QueryPool) -> Self {
-        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default() }
+        Images { qp, map: HashMap::default(), aged: HashMap::default(), evicted_at: HashMap::default(), placed: HashMap::default(), copied: HashMap::default(), never_placed: Default::default(), by_base: HashMap::default(), #[cfg(target_os = "linux")] native_buffer_spans: None, spans: SpanIndex::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), planes: Default::default(), meta_of: Default::default(), meta_now: MetaNow::default(), #[cfg(target_os = "linux")] dcc_extents: HashMap::default(), native_dcc_unknown: Default::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), shown: Default::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: hal::CmdPool::default(), copy_spare: Vec::new(), copy_timeline: hal::Timeline::default(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: SpanIndex::default(), pending_overwrites: 0, overwritten_keys: Default::default(), borrowed: HashMap::default(), card_bytes: HashMap::default(), card_no: HashMap::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, scrub_set: TurnSet::default(), last_store: HashMap::default(), overwrite_clears: 0, overwrite_uploads: 0, overwrite_superseded: 0, marked_only: HashMap::default(), meta_watch: HashMap::default(), meta_told: [0; 4], clears_gated: 0, overwrite_unwritten: 0, overwrite_untold: 0, dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), stencil_due: HashMap::default(), clear_noted: HashMap::default(), cmask_meta: Default::default(), cmask_expanded: Default::default(), htile_cleared: Default::default(), zero_clears: Default::default(), loose_fills: Default::default(), refreshing: HashMap::default(), rewritten: HashMap::default(), parked: HashMap::default(), moved_out_at: HashMap::default(), placed_at: HashMap::default(), single_meta: HashMap::default(), single_later: HashMap::default() }
     }
 
     fn report(&mut self, msg: String) {
@@ -17093,6 +17137,7 @@ impl Images {
         }
         for k in over {
             self.marked_only.remove(k);
+            self.single_later.remove(k);
             let Some(img) = self.map.get_mut(k) else { continue };
             if !img.overwritten {
                 img.overwritten = true;
@@ -17862,6 +17907,7 @@ impl Images {
             for &k in &keys {
                 let Some(img) = self.map.get_mut(&k).filter(|i| i.gpu_written) else { continue };
                 let span = img.span;
+                self.single_later.remove(&k);
                 if traced_key(k.base, k.width) {
                     trace_image_event(&k, format_args!("GPU buffer write {b:#x}+{n:#x} covers it (overwritten {})", img.overwritten));
                 }
@@ -18191,6 +18237,31 @@ impl Images {
             crate::info!("trace clears: {:#x} ({:?} {}x{}) cleared to {color:?}: its keys single-colour, its block origins stored {element:02x?}", k.base, k.format, k.width, k.height);
         }
         Ok((image, k.format, color))
+    }
+
+    /// Keeps a recognised pass for its image's reload (`tune single_clears` 3): called once the
+    /// pass's own writes are noted, as any noted later takes it out again.
+    pub fn keep_single(&mut self, base: u64, bytes: u64, element: &[u8]) -> Result<hal::ClearColor, &'static str> {
+        let (key, color) = self.single_colour(base, bytes, element)?;
+        if !self.map.get(&key).is_some_and(|i| i.overwritten) {
+            return Err("no reload pending for it");
+        }
+        self.single_later.insert(key, SingleLater { key, base, bytes, element: element.to_vec() });
+        Ok(color)
+    }
+
+    /// The clear that the reload of overwritten image `k` amounts to, if a kept pass was the last
+    /// to write there and its keys still say so (`keep_single`).
+    fn kept_single(&self, k: &ImageKey) -> Option<ImageClear> {
+        if super::tune::single_clears() != 3 {
+            return None;
+        }
+        let l = self.single_later.get(k)?;
+        let r = self.single_colour(l.base, l.bytes, &l.element).ok().filter(|(key, _)| key == k && !self.marked_only.contains_key(k));
+        if r.is_none() {
+            SINGLE_ROADS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(ImageClear::colour(self.image_of(k)?, k.format, r?.1))
     }
 
     /// Images a single-colour clear covered whole, now or as a held stretch settles
@@ -19673,7 +19744,8 @@ impl Images {
             let whole = unless_unwritten.is_some() && reload_store() && !block && k.levels == 1 && k.layers == 1 && plan.zero.1 == 0;
             let m = &lay.mips[0];
             let store = whole.then(|| self.bits_view(k, el)).flatten().map(|view| RowsStore { view, width: m.texel_w, height: m.texel_h, stride: m.width, elem_log2: el });
-            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, notes: over_notes(k.base) });
+            let clear = self.kept_single(k);
+            out.push(GpuReload { image, base: k.base, size, plan, unless_unwritten, store, notes: over_notes(k.base), clear });
         }
         Some(out)
     }
@@ -19741,6 +19813,10 @@ impl Images {
             let Some(img) = self.map.get_mut(k).filter(|i| i.overwritten) else { continue };
             img.overwritten = false;
             note_mark_taken(k, "a reload in the command stream");
+            self.single_later.remove(k);
+            if list.iter().any(|r| r.base == k.base && r.clear.is_some()) {
+                SINGLE_ROADS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if super::exec::profiling() {
                 let site = super::exec::RESOLVE_SITE.with(|s| s.get());
                 let mut by = RELOADS_BY.lock();
@@ -23277,6 +23353,69 @@ mod promote_tests {
             flush_uploads();
             assert_eq!(super::super::exec::reap_images_now(), buried, "it is done: both went");
         });
+    }
+
+    /// An overwritten image's reload where a recognised pass was the last to write there: the image
+    /// is the pass's colour all over, whatever its bytes; with a write after the pass, or keys
+    /// filled anew, it is its bytes as ever.
+    #[cfg(gpu_vulkan)]
+    #[test]
+    #[ignore = "requires a Vulkan GPU; run under the GPU lock"]
+    fn a_kept_single_colour_is_cleared_where_its_reload_stands() {
+        crate::hle::kernel::time::init();
+        super::super::vk::init().unwrap();
+        // (Its keys are 4 KiB then, the smallest fill kept as metadata: `fill_is_loose`.)
+        const SIDE: u32 = 512;
+        let n = (SIDE * SIDE) as usize;
+        let k = ImageKey { width: SIDE, height: SIDE, format: hal::Format::R8G8B8A8_UNORM, ..key(0x7900_0000, 1, 1, false) };
+        // (One texel, as the pass stores at each block's start: `single_texel`.)
+        let element = vec![0x7f, 0x7f, 0x7f, 0xff];
+        let (rows, _r, rows_at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_SRC | hal::BufUsage::TRANSFER_DST).unwrap();
+        let (dst, _d, dst_at) = hal::host_buffer(n as u64 * 4, hal::BufUsage::TRANSFER_DST).unwrap();
+        let [rows_at, dst_at] = [rows_at, dst_at].map(|p| unsafe { std::slice::from_raw_parts_mut(p as *mut u32, n) });
+        // The bytes such a pass leaves: its element at the start of each block, zeros elsewhere.
+        for (i, x) in rows_at.iter_mut().enumerate() {
+            *x = if i % 64 == 0 { 0xff7f_7f7f } else { 0 };
+        }
+        assert!(super::super::tune::set("single_clears", 3));
+        with(|im| {
+            let (image, mem, bytes) = im.create_in(k, false).unwrap();
+            im.to_general(image, k.format);
+            let region = hal::BufferImageCopy { buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0, image_subresource: whole_copy(&k)[0].src_subresource, image_offset: hal::Offset3D::default(), image_extent: hal::Extent3D { width: SIDE, height: SIDE, depth: 1 } };
+            im.one_shot(|cmd| hal::Cmd::raw(cmd).copy_buffer_to_image(rows, image, hal::Layout::General, &[region]));
+            im.map_insert(k, Image { image, key: k, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, native_source_gen: None, hashes: None, checked_frame: 1, write_gen: 0, unsequenced_write: true, block_gen: 0, gpu_parts: Vec::new(), part_gens: Vec::new(), layer_gens: None, mip_gens: Vec::new(), span: bytes, volume_guest_span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(1) });
+            let size = n as u64 * 4;
+            im.map.get_mut(&k).unwrap().span = size;
+            im.owned.insert(k.base, size, k);
+            let meta = 0x7a00_0000;
+            im.note_meta_fill(meta, size / 256, SINGLE_KEYS);
+            im.single_meta.insert(k.base, (meta, k));
+            // Not marked yet: nothing to keep.
+            assert_eq!(im.keep_single(k.base, size, &element).err(), Some("no reload pending for it"));
+            im.note_overwrites(&[(k.base, size)]);
+            assert!(im.keep_single(k.base, size, &element).is_ok());
+            let c = im.kept_single(&k).expect("the pass was the last to write there");
+            im.one_shot(|cmd| {
+                c.record(cmd);
+                hal::Cmd::raw(cmd).copy_image_to_buffer(image, hal::Layout::General, dst, &[region]);
+                let mb = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::HOST_READ);
+                hal::Cmd::raw(cmd).barrier(hal::Stages::TRANSFER, hal::Stages::HOST, &[mb], &[]);
+            });
+            assert!(dst_at.iter().all(|&x| x == 0xff7f_7f7f), "one colour all over, not one texel in 64");
+            // A write after the pass: its bytes count.
+            im.note_overwrites(&[(k.base, size)]);
+            assert!(im.kept_single(&k).is_none(), "written over since");
+            // The same by a held stretch's commit.
+            assert!(im.keep_single(k.base, size, &element).is_ok() && im.kept_single(&k).is_some());
+            im.apply_held(&Default::default(), &[k].into_iter().collect());
+            assert!(im.kept_single(&k).is_none(), "written over in a held stretch");
+            // Keys that no longer say so.
+            assert!(im.keep_single(k.base, size, &element).is_ok());
+            im.note_meta_fill(meta, size / 256, 0xFFFF_FFFF);
+            assert!(im.kept_single(&k).is_none(), "its keys say its bytes are its texels");
+            im.map_remove(&k);
+        });
+        assert!(super::super::tune::set("single_clears", 0));
     }
 
     /// A block view whose stores go into its texture (`placed`) is moved out of video memory and
