@@ -1199,7 +1199,7 @@ pub static HELD_RUNS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// ns the stops waited for the label].
 /// `past_any` 2: label waits gone over inside stretches, stretches that went over one or more,
 /// writers' batches waited for on the CPU at a settle (a second queue's).
-pub static PAST_TWINS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static PAST_TWINS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static PAST_WAITS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Label polls of stretches past label waits kept at their settle (`Cp::past_wait_settle`):
 /// [polls kept, stretches they would have dropped].
@@ -1452,10 +1452,11 @@ pub fn past_wait_status() -> String {
     let frames = super::FRAMES.load(Ordering::Relaxed).max(1);
     let t = |k: usize| PAST_TWINS[k].load(Ordering::Relaxed);
     let by_queue = format!(
-        "{by_queue}    label waits gone over inside stretches (past_any 2): {}, stretches over one or more {}, other writers' batches waited for at a settle {}; commands recorded past label waits a frame {:.1}\n",
+        "{by_queue}    label waits gone over inside stretches (past_any 2): {}, stretches over one or more {}, other writers' batches waited for at a settle {}, own drains passed after their batch (past_any 3) {}; commands recorded past label waits a frame {:.1}\n",
         t(0),
         t(1),
         t(2),
+        t(3),
         p(3) as f64 / frames as f64
     );
     if p(0) == 0 {
@@ -4194,6 +4195,23 @@ impl Cp {
         if self.submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) || counter_passed(a, wide, func, mask, reference, false) {
             label_event(&self.name, b'm', a, read(), reference, at);
             return Flow::Next;
+        }
+        // (`past_any` 3: this queue's own drain, a label its unfinished batch writes with a value
+        // that passes: the stretch after that batch.)
+        if super::tune::past_drains() && self.past_wait.is_some() {
+            if let Some((_, v, _)) = last_write(a).filter(|(q, _, _)| *q == self.name) {
+                let v = if wide { v } else { v & 0xFFFF_FFFF };
+                if pass(v) {
+                    if let Some(seq) = super::exec::unfinished_write_seq(a, if wide { 8 } else { 4 }) {
+                        if let Some(e) = self.exec.as_mut() {
+                            e.depend_on(seq, false);
+                        }
+                        PAST_TWINS[3].fetch_add(1, Ordering::Relaxed);
+                        label_event(&self.name, b'd', a, read(), reference, at);
+                        return Flow::Next;
+                    }
+                }
+            }
         }
         // (`past_any` 2: another label whose writer may be gone past as the first's: the stretch
         // goes on over it; the settle waits for it too and commits after all the writers.)
@@ -11391,6 +11409,7 @@ mod tests {
         }
         assert!(past_wait_status().contains("label waits gone over inside stretches (past_any 2)"));
         assert!(past_wait_status().contains("commands recorded past label waits a frame"));
+        assert!(past_wait_status().contains("own drains passed after their batch (past_any 3)"));
     }
 
     #[test]
