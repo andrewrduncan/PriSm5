@@ -808,6 +808,9 @@ pub struct Plan {
     pub joined: bool,
     /// Problems found (unresolvable descriptors etc.).
     pub errors: Vec<String>,
+    /// Images only read that this run left unresolved, each with its line in `errors`
+    /// (`heap_images`, once every run was tried).
+    unresolved_images: Vec<(usize, String)>,
     /// Fallbacks taken that leave the program translatable (reported as translation warnings).
     pub notes: Vec<String>,
     /// Samplers whose provenance was replaced by a Vulkan translation approximation.
@@ -1694,6 +1697,7 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 /// those become `Resource::open`.
 pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, gpu_lengths: bool) -> Plan {
     let with_data = |mut p: Plan| {
+        heap_images(&mut p);
         p.load_data = data_only_loads(&p);
         let mut opened = p.clone();
         p.load_lengths = if open_lengths(&mut opened) { data_only_loads(&opened) } else { p.load_data.clone() };
@@ -2263,19 +2267,33 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, tho
                 plan.inst_res.retain(|_, x| x.0 != i);
                 continue;
             }
-            if matches!(r.kind, ResKind::Image | ResKind::ImageTable) && !r.written && runtime_images() {
-                // (Read through the heap of image views by its own words when the program
-                // runs: drawn, where the error below drops the program.)
-                // (An image table whose own V# is unknown: each instruction's T# is in its SGPRs
-                // all the same, as the table load left it.)
-                plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, looked up in the image heap ({:?})", r.kind, r.dwords));
-                (r.kind, r.table) = (ResKind::RuntimeImage, None);
-                continue;
+            let e = format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords);
+            if matches!(r.kind, ResKind::Image | ResKind::ImageTable) && !r.written {
+                plan.unresolved_images.push((i, e.clone()));
             }
-            plan.errors.push(format!("resource {i} ({:?}) has unresolvable descriptor dwords {:?}", r.kind, r.dwords));
+            plan.errors.push(e);
         }
     }
     plan
+}
+
+/// With run-time images on, the images of the plan chosen that no run resolved are read through
+/// the heap of image views by their own words when the program runs, where their errors would drop
+/// the program. (Only now: an error is what makes `analyze_opts` try its next run, and an image a
+/// later run resolves, or finds in a table, is bound as it is with the switch off.)
+/// An image table whose own V# is unknown goes the same way: each instruction's T# is in its SGPRs
+/// all the same, as the table load left it.
+fn heap_images(plan: &mut Plan) {
+    let images = std::mem::take(&mut plan.unresolved_images);
+    if !runtime_images() {
+        return;
+    }
+    for (i, e) in images {
+        plan.errors.retain(|x| *x != e);
+        let r = &mut plan.resources[i];
+        plan.notes.push(format!("resource {i} ({:?}): a T# only known when the program runs, looked up in the image heap ({:?})", r.kind, r.dwords));
+        (r.kind, r.table) = (ResKind::RuntimeImage, None);
+    }
 }
 
 /// Whether some path from the first block to an end of the program leaves out block `b`.
@@ -4261,6 +4279,27 @@ mod tests {
         }
         // No room for the number behind the user data: refused, as before.
         assert!(!analyze(&code, 32, 0).errors.is_empty());
+    }
+
+    /// Run-time images take only what no run of the analysis resolves: a program whose image the
+    /// last run finds keeps its plan, and one refused without them reads its image from the heap.
+    #[test]
+    fn run_time_images_come_after_every_run() {
+        let code = crate::decode_program(&material_program()).unwrap();
+        let on = |user: u16, data: bool| {
+            runtime_images_here(true);
+            let p = analyze_opts(&code, user, 0, data, data);
+            runtime_images_here(false);
+            p
+        };
+        for data in [false, true] {
+            let (with, without) = (on(5, data), analyze_opts(&code, 5, 0, data, data));
+            assert!(with.words && with.errors.is_empty() && with.runtime_samplers.is_empty(), "{:?}", with.errors);
+            assert_eq!(with.resources, without.resources);
+        }
+        let heap = on(32, false);
+        assert!(heap.errors.is_empty(), "{:?}", heap.errors);
+        assert!(heap.resources.iter().any(|r| r.kind == ResKind::RuntimeImage));
     }
 
     /// An s_load at a record's offset behind `s_cmp_ge_u32 index, count; s_cbranch_scc1`, with the
