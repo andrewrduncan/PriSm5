@@ -181,7 +181,7 @@ fn main() {
         s.gpu_loads = 0;
         s.gpu_res = 0;
         s.lod_stats = false;
-        s.probe = probe;
+        s.probe = probe.map(|p| [p; 3]);
         match name.as_str() {
             "no-lane-votes" => {
                 s.lane_votes = false;
