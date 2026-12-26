@@ -1,7 +1,7 @@
 //! What the port draws over the game's picture, for the presenters: the system dialogs the PS5
 //! itself would show (the text entry, `hle::libs::ime_dialog`; the save list,
-//! `hle::libs::savedata`), the performance overlay (`perfhud`) and the port's Advanced Settings
-//! panel (`panel`). Each is an opaque picture
+//! `hle::libs::savedata`), the performance overlay (`perfhud`), the port's Advanced Settings
+//! panel (`panel`) and its HDR calibration screen (`hdr`). Each is an opaque picture
 //! (top-down BGRA8, display values; PQ values for HDR10 frames) placed in the picture as shown.
 //! Both presenters draw these (`gpu::hal::metal::present`, `gpu::vk::present`'s `draw_layers`),
 //! in order, each at 1:1.
@@ -63,6 +63,12 @@ static BOX: Mutex<Option<((u64, u32, bool), Arc<Vec<u8>>)>> = Mutex::new(None);
 pub fn layers(picture: (u32, u32, u32, u32), hdr: bool) -> Vec<Layer> {
     let (rx, ry, rw, rh) = picture;
     let mut out = Vec::new();
+    crate::hdr::note_frame_hdr(hdr);
+    // The HDR calibration screen covers the picture, alone (`crate::hdr`).
+    if let Some((key, px)) = crate::hdr::picture(rw, rh, hdr) {
+        out.push(Layer { name: "hdr calibration", key, w: rw, h: rh, px: Pixels::Box(px), x: rx, y: ry });
+        return out;
+    }
     // The text entry's box, or the save list's: centred across the picture at 38% of its height.
     let test = TEST.load(std::sync::atomic::Ordering::Relaxed).then(test_box);
     if let Some((generation, content)) = crate::hle::libs::ime_dialog::overlay().or_else(crate::hle::libs::savedata::overlay).or(test) {

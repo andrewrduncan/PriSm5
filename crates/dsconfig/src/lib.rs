@@ -12,6 +12,7 @@ pub mod convert;
 pub mod display;
 pub mod game;
 pub mod gdeflate;
+pub mod hdr;
 pub mod owned;
 pub mod panel_button;
 pub mod paths;

@@ -9,8 +9,11 @@
 //!
 //! The runtime reads a value once, when the game starts, and keeps it: a change made in the app
 //! takes effect at the next start ([`TAKES_EFFECT`]). Nothing asks here per draw or per frame.
+//! (The HDR values, `crate::hdr`, are also read again when the game's panel opens, and the panel
+//! writes them here: they have no other store.)
 
 use crate::paths::{read_kv, Paths};
+use std::path::Path;
 
 /// Said with the settings in the app: true of every one.
 pub const TAKES_EFFECT: &str = "Changes take effect the next time a game starts.";
@@ -88,7 +91,7 @@ pub static ASYNC_GFX: Setting = Setting {
 };
 
 /// Every advanced setting, in the app's order.
-pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX];
+pub static CATALOGUE: &[&Setting] = &[&ADDRESS_RANGE, &VIDEO_MEMORY_LIMIT, &ASYNC_GFX, &crate::hdr::HDR, &crate::hdr::PEAK, &crate::hdr::FULL_SCREEN, &crate::hdr::BLACK];
 
 /// The settings this system's runtime reads: the app's list.
 pub fn here() -> impl Iterator<Item = &'static Setting> {
@@ -102,7 +105,13 @@ impl Setting {
 
     /// The player's choice; None: automatic (nothing kept, or a value this version has not).
     pub fn chosen(&self, paths: &Paths) -> Option<&'static str> {
-        read_kv(&paths.advanced_file()).iter().rev().find(|(k, _)| k == self.id).and_then(|(_, v)| self.choice(v)).map(|c| c.key)
+        self.chosen_in(&paths.advanced_file())
+    }
+
+    /// The player's choice in the advanced settings file `file` (`chosen`; the runtime, which
+    /// knows the file and not the app's `Paths`).
+    pub fn chosen_in(&self, file: &Path) -> Option<&'static str> {
+        read_kv(file).iter().rev().find(|(k, _)| k == self.id).and_then(|(_, v)| self.choice(v)).map(|c| c.key)
     }
 
     /// The value in force: the player's, else the automatic one ([`AT_START`]: the runtime's own).
@@ -120,11 +129,16 @@ impl Setting {
     /// Keeps the player's choice, or None: automatic again. The file's other lines stay, those of
     /// settings this version doesn't know too.
     pub fn choose(&self, paths: &Paths, key: Option<&str>) -> std::io::Result<()> {
+        self.choose_in(&paths.advanced_file(), key)
+    }
+
+    /// `choose` in the advanced settings file `file` (its folder made if need be). Only this
+    /// setting's line changes: the app and a running game's panel may both write the file.
+    pub fn choose_in(&self, file: &Path, key: Option<&str>) -> std::io::Result<()> {
         if key.is_some_and(|k| self.choice(k).is_none()) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: no such value: {}", self.id, key.unwrap_or_default())));
         }
-        let file = paths.advanced_file();
-        let text = match std::fs::read_to_string(&file) {
+        let text = match std::fs::read_to_string(file) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => "# Advanced settings chosen in PriSm5 OS; one without a line here is automatic\n".into(),
             Err(e) => return Err(e),
@@ -132,7 +146,9 @@ impl Setting {
         let mine = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == self.id);
         let mut lines: Vec<String> = text.lines().filter(|l| !mine(l)).map(String::from).collect();
         lines.extend(key.map(|k| format!("{} = {k}", self.id)));
-        std::fs::create_dir_all(&paths.user)?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         std::fs::write(file, lines.join("\n") + "\n")
     }
 }
@@ -153,12 +169,14 @@ mod tests {
     #[test]
     fn the_catalogue_is_whole() {
         let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        // (A key may hold a decimal point: the HDR black level's nits.)
+        let key = |s: &str| plain(&s.replace('.', "_"));
         for (i, s) in CATALOGUE.iter().enumerate() {
             assert!(plain(s.id) && CATALOGUE[..i].iter().all(|o| o.id != s.id), "{}", s.id);
             assert!(!s.name.is_empty() && s.about.ends_with('.'), "{}", s.id);
             assert!(s.choice(s.automatic).is_some() != (s.automatic == AT_START), "{}: automatic", s.id);
             for (j, c) in s.choices.iter().enumerate() {
-                assert!(plain(c.key) && !c.label.is_empty() && s.choices[..j].iter().all(|o| o.key != c.key), "{}: {}", s.id, c.key);
+                assert!(key(c.key) && !c.label.is_empty() && s.choices[..j].iter().all(|o| o.key != c.key), "{}: {}", s.id, c.key);
             }
         }
     }

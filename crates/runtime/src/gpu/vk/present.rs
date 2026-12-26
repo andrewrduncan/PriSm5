@@ -53,6 +53,9 @@ struct Presenter {
     hdr: bool,
     /// The frames shown are HDR (the title's display buffers' format; the next swapchain's).
     want_hdr: bool,
+    /// The HDR10 metadata's generation sent for this swapchain (`crate::hdr::GENERATION`; None:
+    /// none sent yet).
+    hdr_meta: Option<u64>,
     /// The frame watch (`framewatch`: one-frame flashes), made on first use.
     watch: Option<super::framewatch::Watch>,
     watch_failed: bool,
@@ -302,6 +305,36 @@ unsafe fn upload_box(cmd: vk::CommandBuffer, t: &TextBox, slot: usize, px: &[u8]
             .subresource_range(range);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_src]);
     }
+}
+
+/// The HDR10 metadata of an HDR swapchain `sc`, sent when it is new and again whenever the
+/// values change (`crate::hdr::GENERATION`: the panel's, the calibration's 10,000 nits while it
+/// is open). HDR10's usual mastering description (BT.2020 primaries, D65 white) with the
+/// player's display values: by default a 1000-nit peak and MaxCLL, 0.001-nit minimum and a
+/// 400-nit MaxFALL, what was sent before those values.
+fn send_hdr_metadata(p: &mut Presenter, sc: vk::SwapchainKHR) {
+    if !p.hdr {
+        return;
+    }
+    let generation = crate::hdr::GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    if p.hdr_meta == Some(generation) {
+        return;
+    }
+    p.hdr_meta = Some(generation);
+    let Some(m) = ctx().hdr_metadata.as_ref() else { return };
+    let v = crate::hdr::metadata();
+    let xy = |x: f32, y: f32| vk::XYColorEXT { x, y };
+    let md = vk::HdrMetadataEXT::default()
+        .display_primary_red(xy(0.708, 0.292))
+        .display_primary_green(xy(0.170, 0.797))
+        .display_primary_blue(xy(0.131, 0.046))
+        .white_point(xy(0.3127, 0.3290))
+        .max_luminance(v.max_luminance)
+        .min_luminance(v.min_luminance)
+        .max_content_light_level(v.max_cll)
+        .max_frame_average_light_level(v.max_fall);
+    unsafe { m.set_hdr_metadata(&[sc], &[md]) };
+    crate::info!("present: HDR10 metadata: max {} nits, min {} nits, MaxCLL {}, MaxFALL {}", v.max_luminance, v.min_luminance, v.max_cll, v.max_fall);
 }
 
 /// Draws the overlays (`crate::overlay::layers`: the system dialogs' box, the performance
@@ -698,23 +731,8 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
         crate::gpu::upscale::framegen::note_proxied(want.is_some());
         p.present_id = 0;
         p.hdr = fmt.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
-        if p.hdr {
-            if let Some(m) = c.hdr_metadata.as_ref() {
-                // HDR10's usual mastering description (BT.2020 primaries, D65 white); the title's
-                // own Display Adjustment sets its brightness.
-                let xy = |x: f32, y: f32| vk::XYColorEXT { x, y };
-                let md = vk::HdrMetadataEXT::default()
-                    .display_primary_red(xy(0.708, 0.292))
-                    .display_primary_green(xy(0.170, 0.797))
-                    .display_primary_blue(xy(0.131, 0.046))
-                    .white_point(xy(0.3127, 0.3290))
-                    .max_luminance(1000.0)
-                    .min_luminance(0.001)
-                    .max_content_light_level(1000.0)
-                    .max_frame_average_light_level(400.0);
-                m.set_hdr_metadata(&[sc], &[md]);
-            }
-        }
+        p.hdr_meta = None;
+        send_hdr_metadata(p, sc);
         // (The images and their semaphores made before the presenter takes them: a failure here
         // leaves no swapchain rather than one whose images outnumber their semaphores, which the
         // next present indexed; the review of 2026-11-24. Through Streamline's proxy while frame
@@ -1078,6 +1096,7 @@ pub fn init(title: &str) -> Result<(), String> {
             exclusive: None,
             hdr: false,
             want_hdr: false,
+            hdr_meta: None,
             watch: None,
             watch_failed: false,
             overlays: Vec::new(),
@@ -1345,6 +1364,9 @@ pub fn present(src: Source) -> bool {
         // The overlays over the frame: the system text box (the character's name), the
         // performance overlay (a PC setting) in the picture's corner, the Advanced Settings panel.
         let boxes = draw_layers(p, cmd, f, dst, (rx, ry, rw, rh));
+        // (After the layers: the calibration's opening or closing there changes the metadata.)
+        let sc = p.swapchain;
+        send_hdr_metadata(p, sc);
         // Frame generation's frame without the HUD and the HUD's alpha for this frame, at the
         // window's size, the boxes as UI (`upscale::framegen::present_ui`).
         if let Some(fg) = buffer.filter(|_| crate::gpu::upscale::framegen::active()).and_then(crate::gpu::upscale::framegen::frame_of) {
