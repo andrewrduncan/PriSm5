@@ -151,6 +151,39 @@ fn trace_line() {
     crate::info!("ngs2 trace counts: {}", list.join(", "));
 }
 
+/// The trace of one VoiceControl: its chain of params {u16 size, s16 next (bytes to the next
+/// param, 0 at the last), u32 id, payload}, each by id; a sampler setup (0x10000000) counted by
+/// its waveform type; a waveform block list (0x10000001: {data, u32 flags, u32 count, blocks})
+/// with its blocks (40 bytes each) and the first 64 bytes of the data at the first block.
+unsafe fn trace_params(voice: u64, params: *const u8) {
+    let mut p = params;
+    for _ in 0..16 {
+        let (size, next, id) = ((p as *const u16).read_unaligned(), (p.add(2) as *const i16).read_unaligned(), (p.add(4) as *const u32).read_unaligned());
+        let shown = (size as usize).clamp(8, 64);
+        trace("VoiceControl", id as u64, p, shown, format_args!("voice {voice:#x}, size {size}, next {next}"));
+        if id == 0x1000_0000 {
+            let ty = (p.add(8) as *const u32).read_unaligned();
+            trace("SamplerSetup type", ty as u64, p.add(8), 32, format_args!("voice {voice:#x}"));
+        }
+        if id == 0x1000_0001 && size >= 32 {
+            let data = (p.add(8) as *const u64).read_unaligned() as *const u8;
+            let count = (p.add(20) as *const u32).read_unaligned();
+            let blocks = (p.add(24) as *const u64).read_unaligned() as *const u8;
+            if !blocks.is_null() && count > 0 {
+                trace("WaveformBlocks list", count as u64, blocks, count.min(4) as usize * 40, format_args!("voice {voice:#x}, data {data:p} (40 bytes per block)"));
+                let off = (blocks as *const u64).read_unaligned() as usize;
+                if !data.is_null() {
+                    trace("WaveformBlocks data", count as u64, data.add(off), 64, format_args!("voice {voice:#x}, data {data:p} + first block's offset {off:#x}"));
+                }
+            }
+        }
+        if next <= 0 {
+            break;
+        }
+        p = p.offset(next as isize);
+    }
+}
+
 sysv! {
     fn sceNgs2SystemCreateWithAllocator(option: *const u8, allocator: *const u8, out: *mut u64) -> i32 {
         if out.is_null() { return ERR_INVALID_OUT_ADDRESS; }
@@ -189,7 +222,7 @@ sysv! {
         0
     }
     fn sceNgs2VoiceControl(voice: u64, params: *const u8) -> i32 {
-        if tracing() && !params.is_null() { trace("VoiceControl", (params as *const u32).add(1).read_unaligned() as u64, params, 64, format_args!("voice {voice:#x} (the params' first 64 bytes; key = their second word)")); }
+        if tracing() && !params.is_null() { trace_params(voice, params); }
         if OBJECTS.lock().is_voice(voice) { 0 } else { ERR_INVALID_VOICE_HANDLE }
     }
     fn sceNgs2VoiceRunCommands(voice: u64, commands: *const u8, num: u32) -> i32 {
