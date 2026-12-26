@@ -636,6 +636,8 @@ pub mod tune {
     #[inline]
     pub fn first_tex() -> bool {
         get(FIRST_TEX) != 0
+    }
+
     /// The fill kernel (`verify::FILL`) through a buffer format that converts its value: 1, its
     /// element as the formatted store packs it (`rdna::emu::buffer_store_element`) is its value when
     /// that element repeats one 32-bit word over the stride, so the dispatch becomes a buffer fill
@@ -653,7 +655,9 @@ pub mod tune {
     /// pass stored one element into (`verify::block_origin_fill`): 1, such an image is cleared
     /// to that element where the pass runs, its overwrite mark taken (no reload of the pass's
     /// bytes, which show one texel a block: `Images::single_colour`); 0: the pass's writes reload
-    /// the image as before; 2: as 0, each such pass logged with the clear it would be (once per
+    /// the image as before; 3: as 0, but that reload, where it stands, is the clear (nothing read
+    /// over the bus; the recording stops and goes on as at 0) while the pass is still the last to
+    /// have written there; 2: as 0, each such pass logged with the clear it would be (once per
     /// image and colour). The status line counts them, the refusals, and 0x10 keys of images
     /// read with no such pass.
     #[inline]

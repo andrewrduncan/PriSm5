@@ -15809,6 +15809,8 @@ pub struct HeldChunk {
     pub fills: Vec<super::images::HeldFill>,
     /// Its single-colour clears (`images::HeldSingles`).
     pub singles: super::images::HeldSingles,
+    /// Its recognised single-colour passes nothing wrote over since (`tune single_clears` 3).
+    pub later: Vec<super::images::SingleLater>,
     /// The metadata its commands' textures and targets name.
     pub metas: HashSet<u64>,
     /// Front end 2: the ranges its checks placed, the pages its batches upload, the oldest
@@ -16087,6 +16089,16 @@ fn single_register_check(k: &super::images::ImageKey, words: [u32; 2]) {
     }
 }
 
+/// Counts a single-colour clear refused.
+fn note_single_refused(why: &'static str) {
+    super::images::SINGLE_ROADS[2].fetch_add(1, Ordering::Relaxed);
+    let mut g = SINGLE_REFUSED.lock();
+    match g.iter_mut().find(|x| x.0 == why) {
+        Some(x) => x.1 += 1,
+        None => g.push((why, 1)),
+    }
+}
+
 /// The status line of `tune single_clears` ("" before any).
 fn single_clears_line() -> String {
     let r: Vec<u64> = super::images::SINGLE_ROADS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -16095,8 +16107,8 @@ fn single_clears_line() -> String {
         return String::new();
     }
     format!(
-        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys, {} of them read with no recognised pass; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
-        super::tune::single_clears(), r[0], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2], o[3]
+        "    single-colour DCC (`tune single_clears` {}): {} cleared (settled), {} cleared where the reload stood, {} reloaded as the colour no longer held, {} logged only, {} refused ({}), {} dropped with their held stretch, {} not settled (image replaced before the commit); {} images learned with single-colour keys, {} of them read with no recognised pass; target clears by key 0x10 against a pass's colour: {} same, {} differ, {} with no pass\n",
+        super::tune::single_clears(), r[0], r[6], r[7], r[1], r[2], SINGLE_REFUSED.lock().iter().map(|(w, n)| format!("{n} {w}")).collect::<Vec<_>>().join(", "), r[4], r[5], r[3], o[0], o[1], o[2], o[3]
     )
 }
 
@@ -19124,6 +19136,9 @@ pub struct Exec {
     held_fills: Vec<super::images::HeldFill>,
     /// Images its stretch cleared whole by a single-colour clear (`images::HeldSingles`).
     held_singles: super::images::HeldSingles,
+    /// The held stretch's recognised passes kept for their images' reloads (`tune single_clears`
+    /// 3), to be handed over at its commit; one written over in the stretch goes.
+    held_later: Vec<super::images::SingleLater>,
     /// The metadata its commands' textures and targets name (`metas_filled`).
     held_metas: HashSet<u64>,
     /// `clear_on_gpu`'s buffers with their sizes.
@@ -21015,6 +21030,7 @@ impl Exec {
                 held_over: HashSet::new(),
                 held_fills: Vec::new(),
                 held_singles: Default::default(),
+                held_later: Vec::new(),
                 held_metas: HashSet::new(),
                 clear_bufs: Vec::new(),
                 reload_bufs: Default::default(),
@@ -22350,7 +22366,19 @@ impl Exec {
         if mode == 0 {
             return;
         }
-        let r = if self.held {
+        let r = if mode == 3 {
+            // (Its own writes are noted: what is noted from here on takes it out again.)
+            if self.held {
+                let fills = &self.held_fills;
+                super::images::with(|im| im.single_colour_held(base, bytes, element, fills)).map(|(key, c)| {
+                    self.held_later.retain(|l| l.key != key);
+                    self.held_later.push(super::images::SingleLater { key, base, bytes, element: element.to_vec() });
+                    format!("{c:?} (held, kept at its commit)")
+                })
+            } else {
+                super::images::with(|im| im.keep_single(base, bytes, element)).map(|c| format!("{c:?}"))
+            }
+        } else if self.held {
             // (Recorded in the stretch, settled at its commit: `images::HeldSingles`. The keys'
             // address goes into the stretch's metadata, so a chunk of a held run whose earlier
             // sibling filled them is dropped: `chunk_missed_fill`.)
@@ -22383,14 +22411,9 @@ impl Exec {
         };
         static SEEN: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
         let line = match &r {
-            Ok(c) => format!("{} to {c}", if mode == 1 { "cleared" } else { "would be cleared (tune 2)" }),
+            Ok(c) => format!("{} to {c}", ["cleared", "would be cleared (tune 2)", "to be cleared where its reload stands,"][mode.clamp(1, 3) as usize - 1]),
             Err(why) => {
-                super::images::SINGLE_ROADS[2].fetch_add(1, Ordering::Relaxed);
-                let mut g = SINGLE_REFUSED.lock();
-                match g.iter_mut().find(|x| x.0 == *why) {
-                    Some(x) => x.1 += 1,
-                    None => g.push((why, 1)),
-                }
+                note_single_refused(why);
                 format!("not cleared: {why}")
             }
         };
@@ -25657,10 +25680,11 @@ impl Exec {
             match r.record(self.cmd(), buf, at, bufs) {
                 // The next dispatch binds its own pipeline and pushes all its descriptors: these
                 // were pushed over the last one's.
-                Ok(pipe) => {
+                Ok(Some(pipe)) => {
                     self.dyncache.cs_pipeline = pipe;
                     self.dyncache.pushed[1] = PushedSet::default();
                 }
+                Ok(None) => {}
                 Err(_) => return no(6),
             }
         }
@@ -29047,6 +29071,12 @@ impl Exec {
             let f = std::mem::take(&mut self.held_fills);
             super::images::with(|im| im.apply_held_fills(&f, &self.held_keys));
         }
+        // (After the stretch's overwrites, which hold the passes' own, and its fills of the keys.)
+        for l in std::mem::take(&mut self.held_later) {
+            if let Err(why) = super::images::with(|im| im.keep_single(l.base, l.bytes, &l.element)) {
+                note_single_refused(why);
+            }
+        }
         // The open batch's label writes can be asked for now (`gpu_cp_write`).
         if self.recording && !self.pending_promises.is_empty() {
             let mut g = UNSUBMITTED_LABELS.lock();
@@ -29093,7 +29123,7 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_fills.clear();
-        let dropped = self.held_singles.take().len() as u64;
+        let dropped = (self.held_singles.take().len() + std::mem::take(&mut self.held_later).len()) as u64;
         super::images::SINGLE_ROADS[4].fetch_add(dropped, Ordering::Relaxed);
         self.held_metas.clear();
         self.held_promises.clear();
@@ -29118,6 +29148,7 @@ impl Exec {
         self.held_over.clear();
         self.held_fills.clear();
         self.held_singles.take();
+        self.held_later.clear();
         self.held_metas.clear();
         self.held_keys.clear();
         self.held_extra.clear();
@@ -29162,6 +29193,7 @@ impl Exec {
             over: std::mem::take(&mut self.held_over),
             fills: std::mem::take(&mut self.held_fills),
             singles: std::mem::take(&mut self.held_singles),
+            later: std::mem::take(&mut self.held_later),
             metas: std::mem::take(&mut self.held_metas),
             ranges: std::mem::take(&mut self.past_ranges),
             up: std::mem::take(&mut self.past_up),
@@ -29195,6 +29227,8 @@ impl Exec {
         }
         self.held_over.extend(h.over.iter().copied());
         self.held_singles.merge(&h.singles);
+        super::images::SingleLater::written_over(&mut self.held_later, &h.over);
+        self.held_later.extend(h.later.iter().cloned());
         self.held_metas.extend(h.metas.iter().copied());
         for &f in &h.fills {
             super::images::HeldFill::add(&mut self.held_fills, f);
@@ -29319,6 +29353,7 @@ impl Exec {
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
+        super::images::SingleLater::written_over(&mut self.held_later, &over);
         self.held_over.extend(over);
     }
 
@@ -29338,6 +29373,7 @@ impl Exec {
         for (k, meta, v, layers) in clears {
             super::images::merge_clear(&mut self.held_clears, k, meta, v, layers);
         }
+        super::images::SingleLater::written_over(&mut self.held_later, &over);
         self.held_over.extend(over);
         for k in zeroed.iter().map(|z| &z.0).chain(planes.iter().filter_map(|p| p.0.as_ref())) {
             self.held_over.remove(k);

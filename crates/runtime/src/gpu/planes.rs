@@ -69,6 +69,16 @@ impl ImageClear {
         ImageClear { color, ..Self::zeros(image, format) }
     }
 
+    /// Records it for a colour image, after all work before and before all after it.
+    pub fn record(&self, cmd: hal::CmdBuffer) {
+        let before = hal::MemoryBarrier::new(hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE, hal::Access::TRANSFER_WRITE);
+        let after = hal::MemoryBarrier::new(hal::Access::TRANSFER_WRITE, hal::Access::MEMORY_READ | hal::Access::MEMORY_WRITE);
+        let c = hal::Cmd::raw(cmd);
+        c.barrier(hal::Stages::ALL, hal::Stages::TRANSFER, &[before], &[]);
+        c.clear_color_image(self.image, hal::Layout::General, self.color, &[self.range]);
+        c.barrier(hal::Stages::TRANSFER, hal::Stages::ALL, &[after], &[]);
+    }
+
     /// The clear `f` makes.
     pub fn of_plane(image: hal::Image, f: &PlaneFill) -> Self {
         let aspects = if f.stencil { hal::Aspects::STENCIL } else { hal::Aspects::DEPTH };
