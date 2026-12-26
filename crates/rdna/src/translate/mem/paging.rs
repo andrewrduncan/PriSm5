@@ -525,13 +525,43 @@ pub(super) fn rt_ref(tr: &mut T, v: crate::translate::RtVsharp, off: Word, ty: W
     // (A V# only in the program's registers has no binding, so no address entry either: the
     // header's address, as for scalar loads.)
     let entry = (!tr.plan.resources[v.r].runtime).then_some(v.r);
-    let (dev, mapped) = pt_translate(tr, ga, entry)?;
+    let (dev, mapped) = match tr.fetch_page {
+        Some(page) => on_fetch_page(tr, page, ga, bytes, entry)?,
+        None => pt_translate(tr, ga, entry)?,
+    };
     let inr = e(tr.b.logical_and(b, None, inr, mapped))?;
     let z = zero_page(tr)?;
     let a = e(tr.b.select(u64t, None, inr, dev, z))?;
     let a = checked_address(tr, a)?;
     let p = tr.guest_access_ptr(ty, a)?;
     Ok((p, inr))
+}
+
+/// `pt_translate` of guest address `ga` (`bytes` read there) for an access whose lookup found
+/// `page` (`T::fetch_page`, [`crate::translate::one_walk`]): on that page and not past its end,
+/// the device address follows from the lookup's; otherwise its own lookup, behind a branch (two
+/// pages next to each other in the guest need not be on the host).
+fn on_fetch_page(tr: &mut T, page: (Word, Word, Word), ga: Word, bytes: u32, entry: Option<usize>) -> R<(Word, Word)> {
+    let (u64t, b) = (tr.t.u64, tr.t.bool_);
+    let (first, dev0, mapped0) = page;
+    let low_mask = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - 1);
+    let low = e(tr.b.bitwise_and(u64t, None, ga, low_mask))?;
+    let page_of = e(tr.b.i_sub(u64t, None, ga, low))?;
+    let same = e(tr.b.i_equal(b, None, page_of, first))?;
+    let last = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - bytes as u64);
+    let fits = e(tr.b.u_less_than_equal(b, None, low, last))?;
+    let here = e(tr.b.logical_and(b, None, same, fits))?;
+    let v = either(
+        tr,
+        here,
+        &[u64t, b],
+        &mut |tr| Ok(vec![e(tr.b.i_add(u64t, None, dev0, low))?, mapped0]),
+        &mut |tr| {
+            let (d, m) = pt_translate(tr, ga, entry)?;
+            Ok(vec![d, m])
+        },
+    )?;
+    Ok((v[0], v[1]))
 }
 
 /// The bytes a V# of `records` and `stride` covers (no stride: `records` counts bytes), in 64 bits:
@@ -661,7 +691,18 @@ pub(super) fn check_rt_at(tr: &mut T, v: crate::translate::RtVsharp, off: Word, 
     let (u64t, b) = (tr.t.u64, tr.t.bool_);
     let o = e(tr.b.u_convert(u64t, None, off))?;
     let a = e(tr.b.i_add(u64t, None, v.base, o))?;
-    let (_, mapped) = pt_translate(tr, a, None)?;
+    // (With `one_walk` the access's own lookup, through its binding's address entry as `rt_ref`
+    // reads it: its dwords on this page take their addresses from it.)
+    let one = crate::translate::one_walk() && act.is_some();
+    let entry = (one && !tr.plan.resources[v.r].runtime).then_some(v.r);
+    let (dev, mapped) = pt_translate(tr, a, entry)?;
+    if one {
+        let low_mask = tr.u64c((1u64 << crate::translate::PT_PAGE_SHIFT) - 1);
+        let low = e(tr.b.bitwise_and(u64t, None, a, low_mask))?;
+        let first = e(tr.b.i_sub(u64t, None, a, low))?;
+        let dev0 = e(tr.b.i_sub(u64t, None, dev, low))?;
+        tr.fetch_page = Some((first, dev0, mapped));
+    }
     let inside = e(tr.b.u_less_than(b, None, off, v.range))?;
     let not_mapped = e(tr.b.logical_not(b, None, mapped))?;
     let mut miss = e(tr.b.logical_and(b, None, inside, not_mapped))?;

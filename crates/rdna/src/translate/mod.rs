@@ -1133,6 +1133,8 @@ pub mod tr_set {
     pub const MARK_RUNS: u32 = 1024;
     /// [`super::info_once`].
     pub const INFO_ONCE: u32 = 2048;
+    /// [`super::one_walk`]. (4096 and 8192 left to other branches' switches.)
+    pub const ONE_WALK: u32 = 16384;
 }
 
 thread_local! {
@@ -1212,6 +1214,18 @@ pub fn info_once() -> bool {
     // (Without a given set: `DS_INFO_ONCE=1`.)
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     tr_set_says(tr_set::INFO_ONCE).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_INFO_ONCE").ok().as_deref() == Some("1")))
+}
+
+/// Translation variable ([`tr_set::ONE_WALK`] of a given set; off otherwise): a buffer access
+/// through a V# read by way of the page table looks its address up once, where it checks for a
+/// miss (`mem::check_rt_at`), and its dwords on that page take their addresses from that lookup
+/// (`mem::rt_ref`); one on another page (an access over the page's end) looks its own up as
+/// before, behind a branch. NBA's G-buffer vertex programs looked each fetch up three or four
+/// times: the address, its dword, the next dword (VERTEX-CLASSES.md, 13 walks for 4 fetches).
+/// Part of every spec's hash. Without a given set: `DS_ONE_WALK=1`.
+pub fn one_walk() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    tr_set_says(tr_set::ONE_WALK).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("DS_ONE_WALK").ok().as_deref() == Some("1")))
 }
 
 /// What the set in force says of one of its switches, if a set is given.
@@ -2643,6 +2657,10 @@ pub(crate) struct T<'a> {
     /// While a buffer load of a run is translated (`mem::buf_span`): the run's pages, the offset in
     /// the V#'s range it begins at (u32), and its length in bytes.
     pub rt_span: Option<(mem::Span, Word, u32)>,
+    /// While a buffer access through a page-table V# is translated with [`one_walk`]: its
+    /// lookup's page (the guest address with the low bits cleared, u64), the device address of
+    /// that page's first byte (u64), and whether the table maps it (`mem::check_rt_at`).
+    pub fetch_page: Option<(Word, Word, Word)>,
     /// `DS_TR_COUNTS=1`: per mnemonic, the guest instructions translated and the SPIR-V
     /// instructions they made ([`spirv_counts`]).
     pub counts: HashMap<String, (u32, u32)>,
@@ -5776,6 +5794,7 @@ fn translate_unchecked(code: &[Inst], plan: &Plan, spec: &Spec, subvotes: bool) 
         next_page: None,
         rt_vsharp: None,
         rt_span: None,
+        fetch_page: None,
         counts: HashMap::default(),
         consts64: HashMap::default(),
     };
@@ -11642,6 +11661,36 @@ pub(crate) mod tests {
         assert!(two1 < two0, "{all}");
         assert_eq!(three1, two1, "a third load adds no lookup: {all}");
         assert!(three0 > two0, "{all}");
+    }
+
+    /// [`one_walk`]: a load through a V# over a whole heap (NBA 2K27's vertex streams) looks its
+    /// address up once, where its miss is checked, and its dwords take that lookup on its page:
+    /// the lookups (64-bit loads of table entries, the rare path's included) shrink, and the
+    /// program stays valid. A dword over the page's end keeps a lookup of its own, behind a branch.
+    #[test]
+    fn a_fetch_through_a_heap_window_looks_its_page_up_once() {
+        // The program of `a_window_over_a_heap_is_read_through_the_page_table` (count -1, offen),
+        // as buffer_load_dword and buffer_load_dwordx2.
+        let lookups = |load: u32, set: u32| {
+            let words = [0xbe840300, 0x8705ff01, 0xffff, 0x8805ff05, 0x10000, 0xbe8603ff, u32::MAX, 0xbe8703ff, 0x30005004, load, 0x80010100, 0xbf810000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 2;
+            spec.resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+            let out = with_tr_set(set, || translate(&code, &plan, &spec)).unwrap();
+            assert!(out.guest_reads);
+            spirv_val(&out.spirv).unwrap();
+            let m = rspirv::dr::load_words(&out.spirv).unwrap();
+            let u64t = m.types_global_values.iter().find(|i| i.class.opcode == spirv::Op::TypeInt && i.operands[0] == Operand::LiteralBit32(64)).and_then(|i| i.result_id);
+            m.all_inst_iter().filter(|i| i.class.opcode == spirv::Op::Load && i.result_type == u64t).count()
+        };
+        for (load, name) in [(0xe0301000u32, "dword"), (0xe0341000, "dwordx2")] {
+            assert_eq!(crate::decode_program(&[load, 0x80010100]).unwrap()[0].name(), Some(format!("buffer_load_{name}").as_str()));
+            let (before, after) = (lookups(load, tr_set::GIVEN), lookups(load, tr_set::GIVEN | tr_set::ONE_WALK));
+            assert!(after < before, "{name}: {before} 64-bit loads before, {after} with one_walk");
+        }
     }
 
     /// `DS_BUF_RUNS=2`: two scalar loads through a V# of the program's registers share their

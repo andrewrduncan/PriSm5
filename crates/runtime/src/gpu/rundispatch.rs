@@ -755,4 +755,78 @@ mod tests {
             assert_eq!(got, want, "buffer from {from:#x}");
         }
     }
+
+    /// `tr_set` 16384 (`rdna::translate::one_walk`) against the old way: a load through a V# made
+    /// of a plain address with NUM_RECORDS -1 (NBA 2K27's vertex streams) reads the same bytes
+    /// at aligned and unaligned offsets, at a page's last dword, over a page's end (neighbouring
+    /// guest pages may be apart for the GPU: `Dispatch::computes_addresses`), at the buffer's last
+    /// dword, and past the buffer (whatever lies there, the same both ways).
+    #[test]
+    #[ignore = "requires a RADV GPU with dma-buf imports; run alone under the GPU lock"]
+    fn one_walk_reads_what_a_walk_per_dword_reads() {
+        use rdna::asm::{Asm, Src::*};
+        use rdna::conformance as c;
+        // SAFETY: a test run alone, before any thread of the runtime's.
+        unsafe {
+            for (k, v) in [("DS_BLOCK_GIB", "42"), ("DS_GPU", "1")] {
+                std::env::set_var(k, v);
+            }
+        }
+        crate::mem::reserve_guest_range().unwrap();
+        assert!(crate::gpu::exec::enabled());
+        const DATA: u64 = 0x3_0000_0000;
+        const LEN: usize = 3 * 4096;
+        let data: Vec<u8> = (0..LEN).map(|i| (i * 7 + (i >> 8) * 13 + 1) as u8).collect();
+        let mut offs: Vec<u32> = vec![0, 4, 100, 1, 2, 3, 1001, 4092, 4093, 4094, 4095, 4096, 8188, 8189, 8190, 8191, 12284, 12285, 12286, 12287, 12288 + (1 << 20)];
+        offs.extend((offs.len() as u32..64).map(|k| k * 193 % 12284));
+        // v1 = lane * 4; v2 = offsets[lane]; s[12:15] = V# of the data's address, NUM_RECORDS -1;
+        // v3 = the dword at v2 through it; output[lane] = v3.
+        let mut a = Asm::new();
+        a.vop2("v_lshlrev_b32", 1, I(2), 0);
+        a.mubuf("buffer_load_dword", 2, 1, 0, I(0), 0, true, false);
+        a.sopp("s_waitcnt", 0);
+        a.raw(&[0xbe8c0308, 0x870dff09, 0xffff, 0x880dff0d, 0x10000, 0xbe8e03ff, u32::MAX, 0xbe8f03ff, 0x30005004]);
+        a.mubuf("buffer_load_dword", 3, 2, 12, I(0), 0, true, false);
+        a.sopp("s_waitcnt", 0);
+        a.mubuf("buffer_store_dword", 3, 1, 4, I(0), 0, true, false);
+        a.sopp("s_endpgm", 0);
+        let bytes = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut user = c::raw_buffer(c::INPUT_BASE, 256).to_vec();
+        user.extend(c::raw_buffer(c::OUTPUT_BASE, 256));
+        user.extend([DATA as u32, (DATA >> 32) as u32]);
+        let run = |set: u32| {
+            assert!(crate::gpu::tune::set("tr_set", set as u64));
+            let d = super::Dispatch {
+                wave64: true,
+                rsrc1: super::RSRC1_TITLE,
+                rsrc2: 10 << 1,
+                threads: [64, 1, 1],
+                groups: [1, 1, 1],
+                sized: None,
+                lds: 0,
+                code_orig: 0,
+                code: a.words(),
+                user: user.clone(),
+                buffers: vec![(c::INPUT_BASE, bytes(&offs)), (c::OUTPUT_BASE, bytes(&[c::UNWRITTEN; 64])), (DATA, data.clone())],
+                computes_addresses: true,
+                from: None,
+            };
+            super::words(&d.run().unwrap()[1])
+        };
+        use rdna::translate::tr_set;
+        let old = run(tr_set::GIVEN);
+        let new = run(tr_set::GIVEN | tr_set::ONE_WALK);
+        crate::gpu::tune::set("tr_set", 0);
+        for (lane, &o) in offs.iter().enumerate() {
+            let o = o as usize;
+            if o + 4 <= LEN {
+                let want = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+                assert_eq!(old[lane], want, "old way, lane {lane}, offset {o}");
+                assert_eq!(new[lane], want, "one walk, lane {lane}, offset {o}");
+            } else {
+                assert_eq!(new[lane], old[lane], "past the buffer, lane {lane}, offset {o}");
+            }
+        }
+    }
+
 }

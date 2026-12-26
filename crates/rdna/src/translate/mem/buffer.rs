@@ -197,6 +197,7 @@ pub(super) fn buffer_access(tr: &mut T, ins: &Inst, r: usize, name: &str) -> R<(
     tr.rt_vsharp = None;
     tr.rt_span = None;
     tr.rt_word3 = None;
+    tr.fetch_page = None;
     res
 }
 
